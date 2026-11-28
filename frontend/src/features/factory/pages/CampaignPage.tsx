@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import { ApiHttpError } from "@/lib/api";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignPageResponse, RepositoryDetailResponse } from "@/types/factory";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
@@ -95,7 +96,11 @@ function Recording({ data }: { data: CampaignPageResponse }) {
 
 /** What the page adds around one read: the picker, the notes, the repository that it is recalculating for, and the
  * header's own read (the campaign-wide one, which the picker's options also come from). */
-type Around = { picker?: ReactNode; notes?: string[]; repository?: string | null; recalculating?: string | null; header?: CampaignPageResponse | null };
+type Around = {
+  picker?: ReactNode; notes?: string[]; repository?: string | null; header?: CampaignPageResponse | null;
+  waiting?: string | null; // a read is pending: no figure of another view is shown meanwhile
+  failed?: string | null; // the read of this repository failed: a retryable state within the chosen scope
+};
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
   const data = state.data;
@@ -106,12 +111,19 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
       : <ReadStatus state={state} missing="campaign" back={{ to: "/insights/retrospectives", label: "Back to Retrospectives" }} />;
   }
   const notes = (around.notes ?? []).map((note) => <p key={note} role="note" className="rounded border p-3 text-sm wrap-anywhere">{note}</p>);
-  if (around.recalculating) {
+  if (around.waiting || around.failed) {
     return (
       <div className="space-y-4">
         <Header data={head} onRefresh={onRefresh} picker={around.picker} />
         {notes}
-        <p role="status" className="rounded border p-3 text-sm wrap-anywhere">Recalculating for {around.recalculating}…</p>
+        {around.failed ? (
+          <p role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
+            <span className="min-w-0 wrap-anywhere">
+              The snapshot of {around.failed} could not be read{state.error ? `: ${state.error.message}` : ""}.{state.retrying ? " The page tries again." : ""}
+            </span>
+            <Button variant="outline" size="sm" onClick={onRefresh}>Retry</Button>
+          </p>
+        ) : <p role="status" className="rounded border p-3 text-sm wrap-anywhere">{around.waiting}</p>}
       </div>
     );
   }
@@ -178,13 +190,17 @@ export function CampaignPage() {
   }, [resolved, setParams]);
 
   if (!valid) return <p role="alert" className="rounded border border-destructive p-3 text-sm">{BAD}</p>;
-  const names = [...new Set((whole.data?.snapshot?.repositories ?? []).map((row) => row.repo))];
+  const listed = whole.data?.snapshot?.repositories ?? null;
+  const names = [...new Set((listed ?? []).map((row) => row.repo))];
   const option = chosen ? names.find((name) => name.toLowerCase() === chosen.toLowerCase()) ?? null : null;
-  const notIncluded = chosen !== null && repo.error !== null && repo.data === null; // the route refused it: 404
+  // Only the route's own membership answer (404 repository_not_in_campaign) means that the campaign lacks the repository,
+  // also when an earlier read succeeded. Any other failure is an outage, not a refusal.
+  const notIncluded = chosen !== null && repo.error instanceof ApiHttpError && repo.error.status === 404 && repo.error.message === "repository_not_in_campaign";
+  const lookupFailed = arriving && detail.error !== null && detail.stopped; // a stopped error: the scope is unknown
   const notes: string[] = [];
   if (raw !== null && chosen === null) notes.push("The repository in the address is not valid. Showing the whole campaign.");
   if (notIncluded) notes.push(`This campaign does not include ${chosen}. Showing the whole campaign.`);
-  if (arriving && detail.error) notes.push("The repository of this filter could not be found. Showing the whole campaign.");
+  if (lookupFailed) notes.push("The repository of this filter could not be found. Showing the whole campaign.");
   const select = (value: string) => setParams((current) => {
     const next = new URLSearchParams(current);
     next.delete("scope_id");
@@ -193,16 +209,21 @@ export function CampaignPage() {
     return next;
   });
   const picker = names.length >= 2 || chosen !== null
-    ? <RepositoryPicker names={names} value={chosen !== null && !notIncluded ? option ?? chosen : ""} onChange={select} /> : undefined;
+    ? <RepositoryPicker names={names} total={listed === null ? null : names.length} value={chosen !== null && !notIncluded ? option ?? chosen : ""} onChange={select} />
+    : undefined;
   const showRepository = chosen !== null && !notIncluded;
+  const resolving = arriving && !lookupFailed; // the repository of the filter is not known yet
   const { refresh: refreshWhole, ...wholeState } = whole;
   const { refresh: refreshRepo, ...repoState } = repo;
   const onRefresh = () => void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined]);
   const state = showRepository ? repoState : wholeState;
+  const shown = option ?? chosen;
+  const scoped = showRepository && !repoState.data;
   return (
     <CampaignView state={state} onRefresh={onRefresh} around={{
-      picker, notes, header: wholeState.data, repository: showRepository && repoState.data ? option ?? chosen : null,
-      recalculating: showRepository && !repoState.data ? option ?? chosen : null,
+      picker, notes, header: wholeState.data, repository: showRepository && repoState.data ? shown : null,
+      waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
+      failed: !resolving && scoped && repoState.error ? shown : null,
     }} />
   );
 }

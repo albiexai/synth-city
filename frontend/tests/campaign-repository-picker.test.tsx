@@ -207,6 +207,86 @@ describe("arriving from a repository filter", () => {
   });
 });
 
+// Review 543 on 0562b6aa: a pending filter arrival, a transient outage against a membership refusal, and a picker whose
+// campaign-wide list is unavailable.
+describe("review 543: what the page shows while the repository is not yet known", () => {
+  it("a filtered arrival shows a resolving state, never the campaign-wide totals, until the repository is read", async () => {
+    let release: (response: Response) => void = () => undefined;
+    const pending = new Promise<Response>((resolve) => { release = resolve; });
+    serve((path) => (path === "factory/repositories/7" ? pending : undefined), whole, "/insights/retrospectives/41?scope_id=7");
+    mount();
+    expect(await screen.findByText(/Resolving the repository of this filter/)).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Headline" })).not.toBeInTheDocument();
+    expect(screen.queryByText("41")).not.toBeInTheDocument();
+    await act(async () => { release(jsonResponse(detail("o", "a1", 7))); await Promise.resolve(); });
+    await waitFor(() => expect(merged()).toHaveTextContent("30"));
+    expect(screen.queryByText(/Resolving the repository/)).not.toBeInTheDocument();
+  });
+
+  it("a filter lookup that fails with 503 stays resolving, shows no campaign-wide totals and claims no missing repository", async () => {
+    serve((path) => (path === "factory/repositories/7" ? jsonResponse({ detail: "unavailable" }, 503) : undefined), whole,
+      "/insights/retrospectives/41?scope_id=7");
+    mount();
+    expect(await screen.findByText(/Resolving the repository of this filter/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText(/could not be found/)).not.toBeInTheDocument());
+    expect(screen.queryByRole("group", { name: "Headline" })).not.toBeInTheDocument();
+    expect(search()).toBe("?scope_id=7");
+  });
+
+  it("a first scoped read that fails with 503 says it could not be read, keeps the choice and does not claim a refusal", async () => {
+    let failing = true;
+    serve((path, query) => (path === SNAPSHOT && query.get("repository") === "o/a1" && failing
+      ? jsonResponse({ detail: "unavailable" }, 503) : undefined), whole, "/insights/retrospectives/41?repository=o/a1");
+    mount();
+    expect(await screen.findByText(/The snapshot of o\/a1 could not be read/)).toBeInTheDocument();
+    expect(screen.queryByText(/does not include/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Headline" })).not.toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Repository" })).toHaveValue("o/a1");
+    expect(search()).toBe("?repository=o/a1"); // the address is not rewritten by a failed read
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(merged()).toHaveTextContent("30"));
+  });
+
+  it("a refresh that returns the membership refusal after a good read says so and shows the whole campaign", async () => {
+    let refused = false;
+    serve((path, query) => (path === SNAPSHOT && query.get("repository") === "o/a1" && refused
+      ? jsonResponse({ detail: "repository_not_in_campaign" }, 404) : undefined), whole, "/insights/retrospectives/41?repository=o/a1");
+    mount();
+    await waitFor(() => expect(merged()).toHaveTextContent("30"));
+    refused = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/This campaign does not include o\/a1\. Showing the whole campaign\./)).toBeInTheDocument();
+    await waitFor(() => expect(merged()).toHaveTextContent("41"));
+    expect(merged()).not.toHaveTextContent("30");
+  });
+
+  it("a refresh that fails with 503 after a good read keeps the repository figures and offers a retry", async () => {
+    let failing = false;
+    serve((path, query) => (path === SNAPSHOT && query.get("repository") === "o/a1" && failing
+      ? jsonResponse({ detail: "unavailable" }, 503) : undefined), whole, "/insights/retrospectives/41?repository=o/a1");
+    mount();
+    await waitFor(() => expect(merged()).toHaveTextContent("30"));
+    failing = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(merged()).toHaveTextContent("30");
+    expect(screen.queryByText(/does not include/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the active repository as an option, and the clear action, when only the repository read succeeds", async () => {
+    serve((path, query) => (path === SNAPSHOT && query.get("repository") === null ? jsonResponse({ detail: "unavailable" }, 503) : undefined),
+      whole, "/insights/retrospectives/41?repository=o/a1");
+    mount();
+    const select = await picker();
+    await waitFor(() => expect(merged()).toHaveTextContent("30"));
+    expect(select).toHaveValue("o/a1");
+    expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual(["All repositories in this campaign", "o/a1"]);
+    fireEvent.change(select, { target: { value: "" } });
+    await waitFor(() => expect(search()).toBe(""));
+  });
+});
+
 describe("team-wide fields", () => {
   it("marks cost as team-wide for a repository, and says why", async () => {
     serve(() => undefined, whole, "/insights/retrospectives/41?repository=o/a1");
