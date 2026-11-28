@@ -127,6 +127,27 @@ async def test_real_readers_feed_the_mixed_team_snapshot(db, world, tmp_path, mo
     assert finished.unknown_members == snapshot.cost.unknown_members
 
 
+async def test_priced_current_session_for_every_member_still_has_partial_coverage(
+    db, world, tmp_path, monkeypatch, native_proc,
+):
+    home = tmp_path / "agents"
+    monkeypatch.setattr(settings, "harness_agent_user", "fixture-agents")
+    monkeypatch.setattr("pwd.getpwnam", lambda _: SimpleNamespace(pw_dir=str(home), pw_uid=os.getuid()))
+    used_at = T0.replace(tzinfo=UTC) + timedelta(hours=1)
+    for label, session_id in (("B1", SA), ("B2", SZ)):
+        workspace = tmp_path / label
+        slot = await _slot(db, world.team, workspace, "claude-code", label, session_id)
+        native_proc(slot, ["claude", "--session-id", session_id])
+        _session(home, workspace, session_id, [_row(label, used_at)])
+
+    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+    cost = await costs.campaign_cost(db, campaign, T0.replace(tzinfo=UTC), END.replace(tzinfo=UTC))
+
+    assert cost.members_known == cost.members_total == 2
+    assert cost.coverage == "partial"
+    assert "current_session_only" in cost.reasons
+
+
 async def test_cost_does_not_fall_back_to_the_controllers_home_or_a_retired_roster(db, world, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", None)
     await _slot(db, world.team, tmp_path / "a", "claude-code", "Claude", SA)

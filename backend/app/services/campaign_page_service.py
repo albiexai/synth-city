@@ -1,0 +1,77 @@
+"""#1253 piece 1: the full snapshot of one campaign, for the live campaign page (design section 8).
+
+Read only. It writes nothing and applies nothing. A finished campaign reads its latest frozen version and builds nothing.
+A live or finishing one reads the snapshot that the bottleneck and health routes also use (cached for a short time, so
+a polling page does not read GitHub on every call). A stored version from before a section existed reads back with
+that section null: an absent section is never shown as an empty or a zero one.
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ValidationError
+from sqlalchemy import select
+
+from app.models.database import AgentTeamPreset, Campaign, FactoryContextKey
+from app.services import campaign_snapshot_service as snapshots
+from app.services.factory_metrics_service import _naive_utc
+
+
+class CampaignPageTeam(BaseModel):
+    id: int
+    name: str
+
+
+class CampaignPageHeader(BaseModel):
+    id: int
+    selector: str
+    status: Literal["active", "finishing", "finished"]
+    started_at: datetime
+    finished_at: datetime | None
+    team: CampaignPageTeam | None  # None: the team was retired
+
+
+class CampaignPageResponse(BaseModel):
+    schema_version: Literal[1] = 1
+    campaign: CampaignPageHeader
+    source: Literal["live", "frozen", "unavailable"]
+    frozen_at: datetime | None  # when the frozen version was stored
+    snapshot: snapshots.Snapshot | None
+    reason: str | None  # why there is no snapshot: no_snapshot or snapshot_invalid
+
+
+async def _team(db, campaign: Campaign) -> CampaignPageTeam | None:
+    """The team, only while the campaign's own team lifetime is current (a retired one has no name)."""
+    current = await db.scalar(select(FactoryContextKey.id).where(
+        FactoryContextKey.key_kind == "team", FactoryContextKey.numeric_id == campaign.preset_id,
+        FactoryContextKey.context_key == campaign.team_context_key, FactoryContextKey.retired_at.is_(None)))
+    team = await db.get(AgentTeamPreset, campaign.preset_id) if current is not None else None
+    return CampaignPageTeam(id=team.id, name=team.name) if team is not None else None
+
+
+async def campaign_page(db, campaign: Campaign, client) -> CampaignPageResponse:
+    header = CampaignPageHeader(
+        id=campaign.id, selector=campaign.selector, status=campaign.status, started_at=_naive_utc(campaign.started_at),
+        finished_at=_naive_utc(campaign.finished_at) if campaign.finished_at is not None else None,
+        team=await _team(db, campaign))
+    if campaign.status != "finished":
+        snapshot = await snapshots.build_snapshot(db, campaign, client)
+        return CampaignPageResponse(campaign=header, source="live", frozen_at=None, snapshot=snapshot, reason=None)
+    unreadable = CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None,
+                                      reason="snapshot_invalid")
+    try:
+        stored = await snapshots.latest(db, campaign.id)
+    except json.JSONDecodeError:  # SQLite decodes the stored JSON while it reads the row. Other errors stay errors.
+        return unreadable
+    if stored is None:
+        return CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None, reason="no_snapshot")
+    try:
+        snapshot = snapshots.Snapshot.model_validate(stored.payload)
+    except ValidationError:
+        return unreadable
+    if snapshot.campaign_id != campaign.id:  # a version of another campaign is never shown under this header
+        return unreadable
+    return CampaignPageResponse(campaign=header, source="frozen", frozen_at=_naive_utc(stored.created_at),
+                                snapshot=snapshot, reason=None)
