@@ -1335,6 +1335,17 @@ class CampaignSnapshot(Base):
     fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
+class CampaignFinishRun(Base):
+    """The reply batch and clock for a Director-confirmed staged snapshot."""
+
+    __tablename__ = "campaign_finish_runs"
+
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"), primary_key=True)
+    deadline_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    request_ids: Mapped[list[int]] = mapped_column(JSON, nullable=False)
+    reply_ids: Mapped[list[int | None] | None] = mapped_column(JSON, nullable=True)
+
+
 class CampaignUpgradeCoverage(Base):
     """#1243: when this version was first started; the backfill is enqueued only then."""
 

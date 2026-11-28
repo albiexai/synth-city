@@ -24,6 +24,14 @@ OPEN = [["o/a1", 1]]
 OPEN_ISSUE = {"repo": "o/a1", "issue_number": 1, "title": "Issue 1", "state": "open"}
 
 
+@pytest.fixture(autouse=True)
+def live_campaign_members(monkeypatch):
+    async def has_live_members(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(finish, "no_live_sessions", has_live_members)
+
+
 @pytest_asyncio.fixture
 async def campaign(db, world):
     return await records.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)

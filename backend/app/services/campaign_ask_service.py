@@ -96,6 +96,7 @@ async def _agent(db, preset: AgentTeamPreset, role: str, member_id: int | None):
 def _requests(campaign_id: int):
     return select(MailMessage).where(
         MailMessage.kind.in_(("context_request", "message")), MailMessage.thread_root_id.is_(None),
+        MailMessage.sender_type == "system", MailMessage.delivery_key.startswith(KEY_PREFIX),
         MailMessage.payload["kind"].as_string() == "campaign_ask",
         MailMessage.payload["campaign_id"].as_integer() == campaign_id).order_by(MailMessage.id)
 
@@ -171,6 +172,84 @@ def page_link(campaign_id: int, version_id: int) -> str:
     return f"/insights/retrospectives/{campaign_id}?version={version_id}"
 
 
+async def _send_ask(db, preset_id, version, role, agent_key, member, supervisor, number, director_question=None):
+    campaign_id = version.campaign_id
+    payload = {"kind": "campaign_ask", "campaign_id": campaign_id, "snapshot_version_id": version.id,
+               "snapshot_version": version.version, "calculation_version": version.calculation_version, "role": role,
+               "agent_key": agent_key, "request_token": uuid.uuid4().hex}
+    body = (f"**Campaign {campaign_id}: a question for you ({role}).**\n\n"
+            f"Snapshot version {version.id}, calculated up to {version.payload.get('as_of')}. "
+            f"Page: {page_link(campaign_id, version.id)}\n\n**Key numbers**\n{_numbers(version.payload, role)}\n\n"
+            f"**Question**\n{ROLE_QUESTIONS[role]}")
+    if director_question:
+        body += f"\n\n**The Director also asks**\n{director_question}"
+    key = f"{KEY_PREFIX}{campaign_id}:{agent_key}:{number}"
+    subject = f"Campaign {campaign_id}: a question"
+    if role == "supervisor":
+        # This exact payload is recognized by the bound Supervisor's inbox and reply path.
+        payload["supervisor_actor_id"] = supervisor
+        row = MailMessage(kind="message", sender_type="system", audience_type="team_preset", audience_id=str(preset_id),
+                          subject=subject, body_markdown=body, payload=payload, delivery_key=key)
+        async with db.begin_nested():
+            db.add(row)
+            await db.flush()
+        return row.id
+    request = MailMessageCreate(kind="context_request", subject=subject, recipient_member_id=member,
+                                body_markdown=body, payload=payload)
+    return (await agent_mail_service.send_message(db, request, delivery_key=key, auto_nudge=False, commit=False)).id
+
+
+async def send_finish_batch(db, preset_id: int, version: CampaignSnapshot) -> tuple[list[int], set[int]]:
+    """Send the final questions inside the caller's reserved campaign transaction."""
+    preset = await db.get(AgentTeamPreset, preset_id)
+    roles = await _verifier_roles(db, preset_id)
+    members = (await db.execute(select(MailTeamMember.id, AgentTeamSlot.id, AgentTeamSlot.role)
+        .join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
+        .where(MailTeamMember.team_preset_id == preset_id, AgentTeamSlot.preset_id == preset_id,
+               AgentTeamSlot.enabled.is_not(False))
+        .order_by(MailTeamMember.updated_at.desc(), MailTeamMember.id.desc()))).all()
+    agents: dict[str, tuple[str, int | None, int | None]] = {}
+    seen_slots = set()
+    for member_id, slot_id, role in members:
+        if slot_id in seen_slots:
+            continue
+        seen_slots.add(slot_id)
+        if slot_id == preset.leader_slot_id:
+            agents[f"member:{member_id}"] = ("leader", member_id, None)
+        elif (role or "").strip().lower() in roles:
+            agents[f"member:{member_id}"] = ("verifier", member_id, None)
+    if preset.supervisor_actor_id is not None:
+        agents[f"supervisor:{preset.supervisor_actor_id}"] = ("supervisor", None, preset.supervisor_actor_id)
+
+    earlier = list((await db.scalars(_requests(version.campaign_id))).all())
+    request_ids, recipients = [], set()
+    for key, (role, member, supervisor) in agents.items():
+        prior = [root for root in earlier if root.payload.get("agent_key") == key]
+        for root in prior:
+            if await _unanswered(db, root):
+                root.request_status = "superseded"
+        number = max((_key_number(root) for root in prior), default=0) + 1
+        request_ids.append(await _send_ask(db, preset_id, version, role, key, member, supervisor, number))
+        if member is not None:
+            recipients.add(member)
+    return request_ids, recipients
+
+
+async def _unanswered(db, root):
+    return root.request_status != "superseded" and _valid_reply(root, await _thread(db, root)) is None
+
+
+async def finish_replies(db, request_ids: list[int], *, seal: bool = False) -> list[int | None]:
+    replies = []
+    for request_id in request_ids:
+        root = await db.get(MailMessage, request_id, populate_existing=True)
+        reply = _valid_reply(root, await _thread(db, root)) if root is not None else None
+        replies.append(reply.id if reply is not None else None)
+        if seal and root is not None and reply is None:
+            root.request_status = "superseded"
+    return replies
+
+
 async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None, client, actor: dict,
                      director_question: str | None = None, acknowledge_verifier_warning: bool = False) -> CampaignAskView:
     campaign_id, preset_id = campaign.id, campaign.preset_id
@@ -190,43 +269,20 @@ async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None
     frozen = await snapshots.latest(db, campaign_id)
     if frozen is None and campaign.status == "finished":
         raise AskError("campaign_ask_not_available", "The campaign has finished and has no frozen version to ask about.")
-    agent_key, label, asked_member, supervisor_actor = await _agent(db, preset, role, member_id)
+    agent_key, _, asked_member, supervisor_actor = await _agent(db, preset, role, member_id)
     if role == "verifier" and frozen is None and not acknowledge_verifier_warning:
         raise AskError("campaign_ask_verifier_warning", VERIFIER_WARNING)
 
     earlier = [r for r in (await db.scalars(_requests(campaign_id))).all() if r.payload.get("agent_key") == agent_key]
     for request in earlier:
-        if _valid_reply(request, await _thread(db, request)) is None:
+        if await _unanswered(db, request):
             raise AskError("campaign_ask_open", "This agent has an open request in this campaign.")
     number = max((_key_number(r) for r in earlier), default=0) + 1
 
     version = frozen or await snapshots.ask_version(db, campaign, client)
-    payload = {"kind": "campaign_ask", "campaign_id": campaign_id, "snapshot_version_id": version.id,
-               "snapshot_version": version.version, "calculation_version": version.calculation_version, "role": role,
-               "agent_key": agent_key, "request_token": uuid.uuid4().hex}
-    body = (f"**Campaign {campaign_id}: a question for you ({role}).**\n\n"
-            f"Snapshot version {version.id}, calculated up to {version.payload.get('as_of')}. "
-            f"Page: {page_link(campaign_id, version.id)}\n\n**Key numbers**\n{_numbers(version.payload, role)}\n\n"
-            f"**Question**\n{ROLE_QUESTIONS[role]}")
-    if director_question:
-        body += f"\n\n**The Director also asks**\n{director_question}"
-    key = f"{KEY_PREFIX}{campaign_id}:{agent_key}:{number}"
     try:
-        if role == "supervisor":
-            # Like the other Supervisor notices: a stored root that the Supervisor reads through its inbox.
-            payload["supervisor_actor_id"] = supervisor_actor
-            row = MailMessage(kind="message", sender_type="system", audience_type="team_preset", audience_id=str(preset_id),
-                              subject=f"Campaign {campaign_id}: a question", body_markdown=body, payload=payload,
-                              delivery_key=key)
-            async with db.begin_nested():
-                db.add(row)
-                await db.flush()
-            sent_id = row.id
-        else:
-            message = MailMessageCreate(kind="context_request", subject=f"Campaign {campaign_id}: a question",
-                                        recipient_member_id=asked_member, body_markdown=body, payload=payload)
-            sent_id = (await agent_mail_service.send_message(db, message, delivery_key=key, auto_nudge=False,
-                                                             commit=False)).id
+        sent_id = await _send_ask(db, preset_id, version, role, agent_key, asked_member, supervisor_actor,
+                                  number, director_question)
         await db.commit()
     except (MailDeliveryIntegrityError, IntegrityError):
         await db.rollback()
@@ -245,7 +301,8 @@ async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None
 async def list_asks(db, campaign: Campaign, client=None) -> list[CampaignAskView]:
     """Stores nothing: a reply is already in Mail. A live campaign's current version needs its membership, read from
     GitHub when there is an ask to compare; without a client that reading is unknown, never current."""
-    return await _views(db, campaign, list((await db.scalars(_requests(campaign.id))).all()), client)
+    requests = (await db.scalars(_requests(campaign.id))).all()
+    return await _views(db, campaign, [root for root in requests if root.request_status != "superseded"], client)
 
 
 async def _views(db, campaign: Campaign, requests: list[MailMessage], client=None) -> list[CampaignAskView]:
@@ -296,7 +353,8 @@ async def record_lesson(db, campaign: Campaign, request_id: int, *, text: str, a
     """Record the Director's diagnosis from an answered ask, once. It is a message in the ask's thread."""
     campaign_id = campaign.id
     request = await db.get(MailMessage, request_id)
-    if request is None or request.thread_root_id is not None or (request.payload or {}).get("kind") != "campaign_ask" \
+    if request is None or request.thread_root_id is not None or request.request_status == "superseded" \
+            or (request.payload or {}).get("kind") != "campaign_ask" \
             or request.payload.get("campaign_id") != campaign_id:
         raise AskError("campaign_ask_not_found", "No such ask in this campaign.")
     thread = await _thread(db, request)
