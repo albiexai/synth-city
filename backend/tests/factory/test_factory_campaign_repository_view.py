@@ -6,7 +6,11 @@ from app.api.v1 import factory as factory_api
 from app.models.database import Campaign, CampaignSnapshot
 from app.services import campaign_snapshot_service as snapshots
 from tests.agent_teams.test_campaign_record import db, world  # noqa: F401  (fixtures)
-from tests.agent_teams.test_campaign_snapshot import _campaign, _client  # noqa: F401  (the two-repository campaign)
+from app.models.database import MailTeamMember
+from app.services import factory_audit_service as audit
+from tests.agent_teams.test_campaign_snapshot import (  # noqa: F401  (the two-repository campaign and its recorders)
+    AS_OF, SYSTEM, T0, _campaign, _ci_campaign, _ci_run, _client,
+)
 from tests.factory.test_factory_campaign_health import _snapshot, client, fresh_cache  # noqa: F401  (fixtures and helper)
 
 pytestmark = pytest.mark.asyncio
@@ -130,3 +134,100 @@ async def test_the_read_writes_no_row_and_changes_no_campaign(db, world, client)
     for repository in ("o/a1", "o/a2", None):
         assert (await _read(client, campaign, repository)).status_code == 200
     assert [await r for r in rows()] == before
+
+
+# Review 531: evidence that another repository recorded must not make this repository's covered figure unknown.
+async def _view(db, campaign, repository):
+    return await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False, repository=repository)
+
+
+async def test_a_check_run_without_a_pull_request_of_the_other_repository_leaves_this_repository_known(db, world):
+    campaign = await _ci_campaign(db, world)
+    db.add(_ci_run(world, 1, repo="a1", pr=101))
+    await db.commit()
+    before = {r: (await _view(db, campaign, r)).ci.observed_checks for r in ("o/a1", "o/a2")}
+    whole_before = (await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)).ci.observed_checks
+    db.add(_ci_run(world, 9, repo="a2", pr=None))  # recorded by o/a2, with no pull request number
+    await db.commit()
+    first, second = (await _view(db, campaign, "o/a1")).ci.observed_checks, (await _view(db, campaign, "o/a2")).ci.observed_checks
+    assert first == before["o/a1"] and first.coverage == "full" and first.value == 1
+    assert second.unknown_count == 1 and second.coverage != "full"  # its own repository: the uncertainty stays
+    whole = (await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)).ci.observed_checks
+    assert whole.unknown_count == whole_before.unknown_count + 1  # the campaign-wide control keeps it too
+
+
+async def _member_error(db, world, repo):
+    db.add(MailTeamMember(id=61, identity_key="fixture-61", repo_id=repo, repo_path="/r", repo_name=repo,
+                          display_name="Member 61"))
+    await db.flush()
+    await audit.record_event(db, event_kind="owner_status_report", source="test", occurred_at=T0, scope_id=world.scopes[repo],
+                             actor=audit.derive_actor(actor_kind="member", member_id=61), action_outcome="rejected")
+    await db.commit()
+
+
+async def test_a_member_error_without_an_issue_of_the_other_repository_leaves_this_repository_known(db, world):
+    campaign = await _ci_campaign(db, world)
+    before = (await _view(db, campaign, "o/a1")).friction.agent_errors
+    assert before.coverage == "full" and before.value == 0
+    await _member_error(db, world, "a2")  # a scope-bound error of o/a2 with no issue number
+    assert (await _view(db, campaign, "o/a1")).friction.agent_errors == before
+    own = (await _view(db, campaign, "o/a2")).friction.agent_errors
+    assert own.unknown_count == 1 and own.value is None  # its own repository: unknown stays
+
+
+async def _unplaced_delivery(db, world, repo):
+    await audit.record_event(
+        db, event_kind="delivery_evidence", source="test", occurred_at=T0, fact_time=T0, fact_source="github_pull_request_merged",
+        actor=SYSTEM, scope_id=world.scopes[repo], action_outcome="applied", delivery_outcome="delivered",
+        completion_kind="merged_code", context_snapshot={"artifact": f"o/{repo}/pull/77"})
+    await db.commit()
+
+
+async def test_a_delivery_without_an_issue_of_the_other_repository_leaves_this_repository_known(db, world):
+    campaign = await _ci_campaign(db, world)
+    before = {m.name: m for m in (await _view(db, campaign, "o/a2")).metrics}["closed_without_delivery"]
+    assert before.value == 1 and before.coverage == "full"
+    await _unplaced_delivery(db, world, "a1")  # a scope-bound delivery of o/a1 that no issue number places
+    after = {m.name: m for m in (await _view(db, campaign, "o/a2")).metrics}["closed_without_delivery"]
+    assert after == before
+
+
+async def test_a_delivery_without_an_issue_of_this_repository_keeps_this_repository_unknown(db, world):
+    campaign = await _ci_campaign(db, world)
+    await _unplaced_delivery(db, world, "a2")
+    own = {m.name: m for m in (await _view(db, campaign, "o/a2")).metrics}["closed_without_delivery"]
+    assert own.coverage != "full" and own.unknown_count == 1  # the closed issue may be that delivery's: unknown stays
+    whole = {m.name: m for m in (await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)).metrics}
+    assert whole["closed_without_delivery"].coverage != "full" and whole["closed_without_delivery"].unknown_count == 1
+
+
+# Review 531: a repository that a complete frozen snapshot excludes is refused.
+async def _freeze(db, campaign, repositories):
+    campaign.status = "finished"
+    campaign.finished_at = campaign.started_at
+    payload = _snapshot(campaign).model_copy(update={"repositories": repositories}).model_dump(mode="json")
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version=snapshots.CALCULATION_VERSION,
+                            payload=payload, created_by="operator"))
+    await db.commit()
+
+
+def _repo(name, complete=True):
+    return snapshots.SnapshotRepository(repo=name, issues=1 if complete else None, complete=complete,
+                                        reason=None if complete else "incomplete_read")
+
+
+async def test_a_repository_that_a_complete_frozen_snapshot_excludes_is_404_and_a_known_one_is_unavailable(db, world, client):
+    campaign = await _campaign(db, world)
+    await _freeze(db, campaign, [_repo("o/a1"), _repo("o/a2")])
+    known = await _read(client, campaign, "O/A1")
+    assert known.status_code == 200 and known.json()["reason"] == "repository_view_not_stored"
+    absent = await _read(client, campaign, "o/zzz")
+    assert absent.status_code == 404 and "repository_not_in_campaign" in absent.text
+
+
+@pytest.mark.parametrize("listed", [[], [_repo("o/a1"), _repo("o/a2", complete=False)]])
+async def test_a_frozen_snapshot_that_cannot_show_the_full_set_never_refuses_a_name(db, world, client, listed):
+    campaign = await _campaign(db, world)
+    await _freeze(db, campaign, listed)
+    data = (await _read(client, campaign, "o/zzz")).json()  # an unknown name stays unavailable: the set is not established
+    assert (data["source"], data["snapshot"], data["reason"]) == ("unavailable", None, "repository_view_not_stored")

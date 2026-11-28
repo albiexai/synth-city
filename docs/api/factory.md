@@ -230,7 +230,8 @@ The response also has `total`, `counts` (`live` and `finished`, before the `stat
 
 - `scope` says what the read covers: `kind` is `campaign` or `repository`, `repository` is the name as the campaign spells it, and `team_wide` lists the field paths that a repository read does not split, because they belong to the team's members and the host: `cost`, `size.mail_messages`, `size.mail_by_role`, `size.team_size`, `size.model_changes`, `size.member_changes`, `metrics.rate_limited_seconds` and `friction.rate_limited_time`. In a campaign-wide read `team_wide` is empty.
 - A repository that the campaign does not watch returns 404 with `repository_not_in_campaign`. A malformed value (not `owner/name`, or longer than 200 characters) returns 422.
-- A finished campaign has only its campaign-wide frozen version. A repository read of it returns `source: unavailable`, no snapshot and `reason: repository_view_not_stored`. It never rebuilds from GitHub.
+- A finished campaign has only its campaign-wide frozen version. A repository read of it returns `source: unavailable`, no snapshot and `reason: repository_view_not_stored`. It never rebuilds from GitHub. When that frozen version lists every repository of the campaign with a complete read, a name that it does not list returns 404 `repository_not_in_campaign`. When it cannot establish the full set (an older version, or an incomplete read), the answer stays `unavailable`.
+- In a repository read, evidence that another repository recorded does not make this repository's figures unknown: a check run, a member error or a delivery is counted for the repository that it names. Evidence that names this repository, or whose repository cannot be established, keeps its uncertainty.
 - A repository read has its own short cache entry, so it never replaces the campaign-wide entry that the Overview and the list read.
 
 ## Audit events and delivery metrics

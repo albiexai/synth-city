@@ -80,6 +80,16 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
         return CampaignPageResponse(campaign=header, scope=scope, source="live", frozen_at=None, snapshot=snapshot,
                                     reason=None)
     if repository is not None:  # a finished campaign has only its campaign-wide frozen version: never rebuilt or guessed
+        try:
+            stored = await snapshots.latest(db, campaign.id)
+        except json.JSONDecodeError:
+            stored = None
+        listed = (stored.payload or {}).get("repositories") if stored is not None and isinstance(stored.payload, dict) else None
+        # The frozen version establishes the campaign's repositories only when it lists them all with a complete read.
+        # Then a name that it does not list is refused. Otherwise the view is just not stored.
+        if (isinstance(listed, list) and listed and all(isinstance(row, dict) and row.get("complete") is True for row in listed)
+                and repository.lower() not in {str(row.get("repo", "")).lower() for row in listed}):
+            raise snapshots.RepositoryNotInCampaign(repository)
         return CampaignPageResponse(campaign=header, scope=scope, source="unavailable", frozen_at=None, snapshot=None,
                                     reason="repository_view_not_stored")
     unreadable = CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None,
