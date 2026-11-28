@@ -628,6 +628,23 @@ async def test_no_attempt_before_its_dispatch(db, as_of):
     assert len((await _collect(db, team, as_of=as_of)).attempts) == (0 if as_of < 0 else 1)
 
 
+async def _plan_message(db, item, plan, metadata, binding):
+    """The initial plan's request message, bound as the approval service writes it, or with an incomplete binding (a
+    message the approval matcher rejects: here, from another sender)."""
+    from app.services.github_approval_service import GithubApprovalService
+
+    payload = {"work_item_id": item.id, "dispatch_nonce": plan.dispatch_nonce, "approval_round": plan.approval_round,
+               "summary": "plan", **({"plan_metadata": metadata} if metadata is not None else {})}
+    plan.request_fingerprint = GithubApprovalService.initial_request_fingerprint(summary="plan",
+                                                                                 plan_metadata=metadata or {})
+    root = MailMessage(kind="context_request", body_markdown="plan", payload=payload, request_status="answered",
+                       sender_member_id=OTHER if binding == "incomplete" else OWNER, recipient_member_id=60,
+                       delivery_key=f"github-approval:{plan.id + 1 if binding == 'other_key' else plan.id}:request")
+    db.add(root)
+    await db.flush()
+    return root.id
+
+
 # #1496: each decision wait carries its request kind, outcome and correction class
 async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=("a.py", "b.py", "c.py"),
                       verdicts=(("changes_required", 30), ("accepted", 60)), revision=True, status="approved",
@@ -638,14 +655,11 @@ async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=
         nonce, approved = (rest + ["nonce-a", True])[:2] if rest else ("nonce-a", True)
         row = await _revision(db, item, nonce, number=number)
         row.allowed_paths, row.approved_at = list(paths), _at(5) if approved else None
-    if initial_plan is not None:  # (status, payload): the attempt's initial plan and its request message
-        plan_status, payload = initial_plan
+    if initial_plan is not None:  # (status, plan_metadata, binding): the attempt's initial plan and its request
+        plan_status, metadata, binding = initial_plan
         plan = await _request(db, item, "nonce-a", _at(1), _at(2), status=plan_status)
-        if payload is not None:
-            root = MailMessage(kind="context_request", body_markdown="plan", payload=payload, request_status="answered")
-            db.add(root)
-            await db.flush()
-            plan.request_message_id = root.id
+        if binding is not None:
+            plan.request_message_id = await _plan_message(db, item, plan, metadata, binding)
     request = await _request(db, item, "nonce-a", _at(40), _at(decided) if decided is not None else None,
                              status=status, kind=kind)
     if revision:
@@ -685,14 +699,19 @@ async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=
     ({"base": (), "earlier": ((1, ("a.py",), "nonce-a", False),)}, WaitFacts("continuation", "approved", "unknown")),
     ({"path_set_approved": 130}, WaitFacts("continuation", "approved", "unknown")),  # after the observation at 120
     # V1 review 527: the first ordinary continuation's baseline is the attempt's approved initial plan
-    ({"base": (), "allowed": ("a.py", "b.py"), "initial_plan": ("approved", {"plan_metadata": {"allowed_paths": ["a.py"]}})},
+    ({"base": (), "allowed": ("a.py", "b.py"), "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, "valid")},
      WaitFacts("continuation", "approved", "small")),
     ({"base": (), "allowed": ("a.py", "b.py", "c.py", "d.py"),
-      "initial_plan": ("approved", {"plan_metadata": {"allowed_paths": ["a.py"]}})},
-     WaitFacts("continuation", "approved", "other")),
-    ({"base": (), "initial_plan": ("approved", None)}, WaitFacts("continuation", "approved", "unknown")),  # no message
-    ({"base": (), "initial_plan": ("approved", {"summary": "s"})}, WaitFacts("continuation", "approved", "unknown")),
-    ({"base": (), "initial_plan": ("rejected", {"plan_metadata": {"allowed_paths": ["a.py"]}})},
+      "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, "valid")}, WaitFacts("continuation", "approved", "other")),
+    # V1 review 530: a message the approval service's matcher rejects is not the plan's verified path authority
+    ({"base": (), "allowed": ("a.py", "b.py"), "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, "incomplete")},
+     WaitFacts("continuation", "approved", "unknown")),
+    ({"base": (), "allowed": ("a.py", "b.py"), "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, "other_key")},
+     WaitFacts("continuation", "approved", "unknown")),  # another request's delivery
+    ({"base": (), "initial_plan": ("approved", {"allowed_paths": ["a.py"]}, None)},
+     WaitFacts("continuation", "approved", "unknown")),  # no message
+    ({"base": (), "initial_plan": ("approved", None, "valid")}, WaitFacts("continuation", "approved", "unknown")),
+    ({"base": (), "initial_plan": ("rejected", {"allowed_paths": ["a.py"]}, "valid")},
      WaitFacts("continuation", "approved", "unknown")),
     # the wait-start event's recorded kind is kept: the amendment writer stores a continuation request
     ({"recorded_kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small"))])

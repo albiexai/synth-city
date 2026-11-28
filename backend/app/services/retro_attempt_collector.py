@@ -183,7 +183,8 @@ def _approved_baseline(revision, revisions, as_of: datetime, initial_plans: list
 
 async def _initial_plans(db, requests) -> list[tuple[str, datetime, list[str] | None]]:
     """Each approved initial plan's nonce, decision time and structured paths, read from its request message as the
-    approval service verifies them; paths it can't read are None."""
+    approval service verifies them: only a message its matcher binds to the request (V1 review 530). Paths it can't
+    verify or read are None."""
     from app.services.github_approval_service import (
         GithubApprovalError,
         GithubApprovalService,
@@ -193,12 +194,15 @@ async def _initial_plans(db, requests) -> list[tuple[str, datetime, list[str] | 
     ids = {r.request_message_id for r in plans if r.request_message_id}
     roots = {m.id: m for m in (await db.execute(_columns(MailMessage).where(MailMessage.id.in_(ids)))).all()} if ids else {}
 
-    def paths(root) -> list[str] | None:
+    def paths(plan, root) -> list[str] | None:
+        if root is None or not GithubApprovalService.matches_linked_request_message(
+                plan, root, delivery_key=f"github-approval:{plan.id}:request"):
+            return None
         try:
-            return GithubApprovalService.linked_initial_plan_paths(root) if root is not None else None
+            return GithubApprovalService.linked_initial_plan_paths(root)
         except GithubApprovalError:
             return None
-    return [(r.dispatch_nonce, _naive(r.decided_at), paths(roots.get(r.request_message_id))) for r in plans]
+    return [(r.dispatch_nonce, _naive(r.decided_at), paths(r, roots.get(r.request_message_id))) for r in plans]
 
 
 def _end_of(start: FactoryAuditEvent, family: str, ends: dict[str, datetime]) -> datetime | None:
