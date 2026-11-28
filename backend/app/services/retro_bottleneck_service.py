@@ -48,10 +48,21 @@ class BottleneckStage(BaseModel):
     # #1495: the credit from recorded microseconds, exactly, for the diagnosis's thresholds. Never serialized, so a
     # stored or frozen snapshot reads back without it.
     _credited_exact: Fraction | None = PrivateAttr(default=None)
+    # #1496: the exact credit by wait correction class, and how many items carry each class.
+    _class_exact: dict[str, Fraction] | None = PrivateAttr(default=None)
+    _class_items: dict[str, int] | None = PrivateAttr(default=None)
 
     @property
     def credited_exact(self) -> Fraction | None:
         return self._credited_exact
+
+    @property
+    def class_exact(self) -> dict[str, Fraction] | None:
+        return self._class_exact
+
+    @property
+    def class_items(self) -> dict[str, int] | None:
+        return self._class_items
 
 
 class BottleneckWindow(BaseModel):
@@ -102,6 +113,8 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
     included_groups = {group for group in RANKED_GROUPS if group_coverage[group] != "unavailable"}
     by_stage: dict[StageKey, dict[IssueKey, list[float]]] = defaultdict(lambda: defaultdict(list))
     exact: dict[StageKey, Fraction] = defaultdict(Fraction)
+    classes: dict[StageKey, dict[str, Fraction]] = defaultdict(lambda: defaultdict(Fraction))
+    class_issues: dict[StageKey, dict[str, set[IssueKey]]] = defaultdict(lambda: defaultdict(set))
     observed_items = set()
     for attempt in attempts:
         left, right = max(start, attempt.window.start), min(as_of, attempt.window.end)
@@ -115,6 +128,10 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
             if row.group in included_groups and row.share_seconds > 0:
                 by_stage[row.group, row.stage, row.actor][attempt.issue].append(row.share_seconds)
                 exact[row.group, row.stage, row.actor] += row.share_exact
+                for correction, part in row.class_exact.items():
+                    if part > 0:
+                        classes[row.group, row.stage, row.actor][correction] += part
+                        class_issues[row.group, row.stage, row.actor][correction].add(attempt.issue)
 
     samples = {key: [fsum(parts) for parts in issues.values()] for key, issues in by_stage.items()}
     totals = {key: fsum(times) for key, times in samples.items()}
@@ -143,6 +160,8 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
             share=totals[key] / denominator, items=len(times), median_seconds=median(times),
             small_sample=len(times) < MINIMUM_ITEMS, coverage=coverage)
         row._credited_exact = exact[key]
+        row._class_exact = dict(classes[key])
+        row._class_items = {correction: len(issues) for correction, issues in class_issues[key].items()}
         rows.append(row)
     ranked = [row for row in rows if row.items >= MINIMUM_ITEMS and (
         row.share >= MINIMUM_SHARE or isclose(row.share, MINIMUM_SHARE, rel_tol=1e-12))]

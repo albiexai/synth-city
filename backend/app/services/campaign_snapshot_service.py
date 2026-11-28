@@ -79,8 +79,8 @@ from app.services.retro_bottleneck_service import (
 FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v2 (#1395): missing delivery history is unknown; v3 (#1246): item time; v4 (#1419): where the time went
 # v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction
-# v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5
-CALCULATION_VERSION = "campaign-snapshot-v10"
+# v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5; v11 (#1496): diagnosis rule 1
+CALCULATION_VERSION = "campaign-snapshot-v11"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 30.0  # the Overview panel polls
@@ -152,11 +152,17 @@ class TimeWentSection(BaseModel):
     coverage: str
     unknown_reasons: list[str]
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
+    _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
 
     @property
     def total_exact(self) -> Fraction | None:
         """The item time from recorded microseconds, exactly, for the diagnosis's thresholds (#1495)."""
         return self._total_exact
+
+    @property
+    def waiting_exact(self) -> Fraction | None:
+        """The "waiting on someone" time, exactly, when its recording is full; otherwise None (#1496)."""
+        return self._waiting_exact
 
 
 class WeekRow(BaseModel):
@@ -555,7 +561,7 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         required_checks=ci.required_checks if ci is not None else None,
         queue_under_load=ci.queue_under_load if ci is not None else None,
         item_time_share=ci.item_time_share if ci is not None else None, item_time_seconds=time_went.total_seconds,
-        item_time_exact=time_went.total_exact)
+        item_time_exact=time_went.total_exact, waiting_exact=time_went.waiting_exact)
     return Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
         calculation_version=CALCULATION_VERSION, metrics=sorted(metrics, key=lambda sample: sample.name),
@@ -596,6 +602,10 @@ _LOST_GROUP = {source: "waiting" for source in ("dispatch", "decision", "effort"
     source: "active" for source in ("planning", "building", "approval_request")}
 
 
+_POPULATION_GAPS = frozenset({"ambiguous_tracking", "item_lifetime_changed_during_read", "no_attempt_recorded",
+                              "no_forward_coverage_marker", "dispatch_before_instrumentation"})
+
+
 async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], coverage, as_of: datetime,
                      gaps: list[str]) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], Counter[tuple[str, int]]]:
     """The campaign members' attempt time, split by the stage engine and summed; it reconciles with item time.
@@ -631,7 +641,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     timed = {member_items[a.item_id] for a in attempts}
     groups = dict.fromkeys(GROUPS, 0.0)
     total = unaccounted = overlap = 0.0
-    total_exact = Fraction(0)
+    total_exact = waiting_exact = Fraction(0)
     stages: dict[tuple[str, str, str], list] = {}
     ranking_attempts = []
     wait_durations: list[float] = []
@@ -645,6 +655,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         total, unaccounted, overlap = (total + result.total_seconds, unaccounted + result.unaccounted_seconds,
                                        overlap + result.overlap_seconds)
         total_exact += result.total_exact
+        waiting_exact += result.groups_exact["waiting"]
         for group, seconds in result.groups.items():
             groups[group] += seconds
         for row in result.stages:
@@ -689,6 +700,12 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
                 for (g, st, a), v in sorted(stages.items(), key=lambda kv: (GROUPS.index(kv[0][0]), kv[0][1:]))],
         coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons))
     section._total_exact = total_exact if known else None
+    # The waiting denominator needs the whole population: every member timed, the membership read complete and no
+    # earlier attempt possibly missing (V1 reviews 523, 527). The waiting group's coverage already carries its own
+    # recording gaps and unplaced waits; process-only gaps don't bear on it.
+    whole_population = len(timed) == len(wanted) and not gaps and not reasons & _POPULATION_GAPS
+    section._waiting_exact = (waiting_exact if known and group_coverage["waiting"] == "full" and whole_population
+                              else None)
     rankings = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
                                  group_coverage=group_coverage, unknown_reasons=section.unknown_reasons)
     return section, rankings, wait_durations, placed_required_runs

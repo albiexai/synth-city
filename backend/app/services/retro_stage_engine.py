@@ -28,12 +28,23 @@ class AttemptWindow:
 
 
 @dataclass(frozen=True)
+class WaitFacts:
+    """#1496: a decision wait's request kind and outcome as recorded, and its correction class: ``small`` (a
+    correction batch adding 2 or fewer paths), ``other``, or ``unknown`` when its kind or path baseline isn't
+    recorded."""
+    request_kind: str | None
+    outcome: str | None
+    correction: str
+
+
+@dataclass(frozen=True)
 class StageInterval:
     group: str
     stage: str  # e.g. "decision", "required_check", "review", "planning"
     actor: str  # who had to act: a role, a check name or a verifier
     start: datetime
     end: datetime
+    wait: WaitFacts | None = None  # a decision wait's facts (#1496)
 
 
 @dataclass
@@ -44,6 +55,7 @@ class StageShare:
     share_seconds: float = 0.0  # this stage's part of the attempt's time
     wall_seconds: float = 0.0  # its own time in the window, whatever else ran
     share_exact: Fraction = Fraction(0)  # the same part from recorded microseconds, exactly (#1495)
+    class_exact: dict[str, Fraction] = field(default_factory=dict)  # that part by wait correction class (#1496)
 
 
 @dataclass
@@ -55,13 +67,14 @@ class AttemptStages:
     unaccounted_seconds: float = 0.0
     overlap_seconds: float = 0.0  # time covered by more than one stage
     total_exact: Fraction = Fraction(0)  # the window from recorded microseconds, exactly (#1495)
+    groups_exact: dict[str, Fraction] = field(default_factory=dict)  # each group's time, exactly (#1496)
 
 
 def breakdown(window: AttemptWindow, intervals: list[StageInterval]) -> AttemptStages:
     """Split the window over its intervals. The groups plus the unaccounted time equal the window."""
     if window.end < window.start:
         raise ValueError("an attempt window ends before it starts")
-    clipped: list[tuple[datetime, datetime, tuple[str, str, str]]] = []
+    clipped: list[tuple[datetime, datetime, tuple[str, str, str], WaitFacts | None]] = []
     for interval in intervals:
         if interval.group not in GROUPS:
             raise ValueError(f"unknown stage group: {interval.group}")
@@ -69,15 +82,17 @@ def breakdown(window: AttemptWindow, intervals: list[StageInterval]) -> AttemptS
             raise ValueError("a stage interval ends before it starts")
         start, end = max(interval.start, window.start), min(interval.end, window.end)
         if start < end:
-            clipped.append((start, end, (interval.group, interval.stage, interval.actor)))
-    keys = sorted({key for _, _, key in clipped}, key=lambda key: (GROUPS.index(key[0]), key[1], key[2]))
+            clipped.append((start, end, (interval.group, interval.stage, interval.actor), interval.wait))
+    keys = sorted({key for _, _, key, _ in clipped}, key=lambda key: (GROUPS.index(key[0]), key[1], key[2]))
     shares = {key: StageShare(*key) for key in keys}
     groups = dict.fromkeys(GROUPS, 0.0)
+    groups_exact = dict.fromkeys(GROUPS, Fraction(0))
     unaccounted = overlap = 0.0
-    edges = sorted({window.start, window.end, *(t for start, end, _ in clipped for t in (start, end))})
+    edges = sorted({window.start, window.end, *(t for start, end, _, _ in clipped for t in (start, end))})
     for left, right in pairwise(edges):
         seconds = (right - left).total_seconds()
-        present = {key for start, end, key in clipped if start <= left and right <= end}  # one stage counts once
+        covering = [(key, wait) for start, end, key, wait in clipped if start <= left and right <= end]
+        present = {key for key, _ in covering}  # one stage counts once
         for key in present:
             shares[key].wall_seconds += seconds
         if not present:
@@ -88,13 +103,20 @@ def breakdown(window: AttemptWindow, intervals: list[StageInterval]) -> AttemptS
         top = min(GROUPS.index(key[0]) for key in present)
         sharing = [key for key in present if GROUPS.index(key[0]) == top]
         groups[GROUPS[top]] += seconds
+        groups_exact[GROUPS[top]] += exact_seconds(right - left)
         for key in sharing:
+            part = exact_seconds(right - left) / len(sharing)
             shares[key].share_seconds += seconds / len(sharing)
-            shares[key].share_exact += exact_seconds(right - left) / len(sharing)
+            shares[key].share_exact += part
+            waits = [wait for covered, wait in covering if covered == key]  # its intervals share its part equally
+            for wait in waits:
+                if wait is not None:
+                    classes = shares[key].class_exact
+                    classes[wait.correction] = classes.get(wait.correction, Fraction(0)) + part / len(waits)
     return AttemptStages(
         total_seconds=(window.end - window.start).total_seconds(), start_label=window.start_label, groups=groups,
         stages=[shares[key] for key in keys], unaccounted_seconds=unaccounted,
-        overlap_seconds=overlap, total_exact=exact_seconds(window.end - window.start))
+        overlap_seconds=overlap, total_exact=exact_seconds(window.end - window.start), groups_exact=groups_exact)
 
 
 def exact_seconds(duration: timedelta) -> Fraction:

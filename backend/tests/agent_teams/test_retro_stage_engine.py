@@ -12,7 +12,7 @@ from fractions import Fraction
 
 import pytest
 
-from app.services.retro_stage_engine import AttemptWindow, StageInterval, breakdown
+from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts, breakdown
 
 T0 = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
 
@@ -181,3 +181,16 @@ def test_one_microsecond_less_overlap_is_exactly_a_sixteenth_of_a_microsecond_le
 def test_the_exact_total_keeps_recorded_microseconds():
     result = breakdown(AttemptWindow(T0, T0 + timedelta(seconds=1, microseconds=3)), [])
     assert result.total_exact == Fraction(1_000_003, 1_000_000)
+
+
+# Wait classes (#1496): a decision wait's correction class is credited exactly
+def test_overlapping_waits_share_their_stage_credit_exactly_by_class():
+    small, other = WaitFacts("continuation", "approved", "small"), WaitFacts("initial_plan", "approved", "other")
+    result = breakdown(_window(20), [
+        StageInterval("waiting", "decision", "leader", _at(0), _at(10), wait=small),
+        StageInterval("waiting", "decision", "leader", _at(5), _at(15), wait=other),
+        _iv("process", "review", "V1", 15, 20)])
+    decision = next(s for s in result.stages if s.stage == "decision")
+    assert decision.class_exact == {"small": Fraction(450), "other": Fraction(450)}  # alone, then half each
+    assert next(s for s in result.stages if s.stage == "review").class_exact == {}
+    assert result.groups_exact == {"waiting": Fraction(900), "process": Fraction(300), "active": Fraction(0)}

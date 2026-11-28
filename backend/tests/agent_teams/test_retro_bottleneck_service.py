@@ -4,7 +4,7 @@ from fractions import Fraction
 import pytest
 
 from app.services.retro_bottleneck_service import RankingAttempt, build_bottlenecks
-from app.services.retro_stage_engine import AttemptWindow, StageInterval
+from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts
 
 START = datetime(2026, 11, 26)
 AS_OF = START + timedelta(hours=10)
@@ -142,3 +142,15 @@ def test_exact_credit_sums_the_attempt_shares_after_clipping_and_is_never_serial
     dumped = result.model_dump_json()
     assert "exact" not in dumped
     assert type(result).model_validate_json(dumped).whole_campaign.stages[0].credited_exact is None
+
+
+def test_wait_classes_sum_per_stage_with_the_items_that_carry_them():
+    """#1496: each decision stage carries its exact time per correction class and the items behind each."""
+    small, other = WaitFacts("continuation", "approved", "small"), WaitFacts("initial_plan", "approved", "other")
+    source = [RankingAttempt(("albiexai/repo", issue), AttemptWindow(at(0), at(600)), [
+        StageInterval("waiting", "decision", "leader", at(100), at(130), wait=small if issue < 3 else other),
+        StageInterval("waiting", "decision", "leader", at(200), at(260), wait=other)]) for issue in range(5)]
+    stage = rankings(source).whole_campaign.stages[0]
+    assert stage.class_exact == {"small": 3 * Fraction(30 * 60), "other": 2 * Fraction(30 * 60) + 5 * Fraction(60 * 60)}
+    assert stage.class_items == {"small": 3, "other": 5}
+    assert "class" not in rankings(source).model_dump_json()
