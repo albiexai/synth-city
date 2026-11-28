@@ -78,6 +78,34 @@ DIRECTOR_HEADERS = {"X-Synth-City-Operator-Token": "test-director-key"}
 
 
 @pytest.mark.asyncio
+async def test_external_actor_inventory_requires_director_and_omits_token_material(client):
+    active_token, active = await _actor_token(client, "alpha", "Alpha")
+    revoked_token, revoked = await _actor_token(client, "beta", "Beta")
+    assert (await client.get(f"{ACTORS_PATH}/me", headers=_auth(active_token))).status_code == 200
+    assert (await client.post(f"{ACTORS_PATH}/{revoked['id']}/revoke", headers=DIRECTOR_HEADERS)).status_code == 200
+
+    for headers in ({}, _auth(active_token), {"X-Synth-City-Operator-Token": "invalid"}):
+        assert (await client.get(ACTORS_PATH, headers=headers)).status_code == 401
+
+    response = await client.get(ACTORS_PATH, headers=DIRECTOR_HEADERS)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert '"token"' not in response.text
+    assert '"token_hash"' not in response.text
+    for token in (active_token, revoked_token):
+        assert token not in response.text
+        assert hashlib.sha256(token.encode()).hexdigest() not in response.text
+    active_row, revoked_row = response.json()
+    assert active_row == {
+        "id": active["id"], "actor_key": "alpha", "display_name": "Alpha", "kind": "external_tool",
+        "created_at": active["created_at"], "last_used_at": active_row["last_used_at"], "revoked_at": None,
+    }
+    assert active_row["last_used_at"] is not None
+    assert revoked_row["id"] == revoked["id"]
+    assert revoked_row["revoked_at"] is not None
+
+
+@pytest.mark.asyncio
 async def test_external_actor_credential_lifecycle_and_audit(client, db):
     old, actor = await _actor_token(client)
     path = f"{ACTORS_PATH}/{actor['id']}"

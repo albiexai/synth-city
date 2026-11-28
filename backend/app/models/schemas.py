@@ -2402,15 +2402,18 @@ class MailExternalActorCreate(BaseModel):
     description: Optional[str] = None
 
 
-class MailExternalActorResponse(BaseModel):
+class MailExternalActorInventoryEntry(BaseModel):
     id: int
     actor_key: str
     display_name: str
     kind: str
-    description: Optional[str] = None
     created_at: datetime
     last_used_at: Optional[datetime] = None
     revoked_at: Optional[datetime] = None
+
+
+class MailExternalActorResponse(MailExternalActorInventoryEntry):
+    description: Optional[str] = None
     revoked_by: Optional[str] = None
 
 

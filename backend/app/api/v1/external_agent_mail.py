@@ -2,6 +2,7 @@
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.agent_mail import require_mail_director
@@ -18,6 +19,7 @@ from app.models.schemas import (
     ExternalAgentMailSendResponse,
     MailExternalActorCreate,
     MailExternalActorCreateResponse,
+    MailExternalActorInventoryEntry,
     MailExternalActorResponse,
     MailThreadResponse,
     MailMessageResponse,
@@ -157,6 +159,18 @@ async def restore_external_actor(
 ):
     response.headers["Cache-Control"] = "no-store"
     return await _change_actor_credential(db, actor_id, "restore", write_context)
+
+
+@router.get("/actors", response_model=list[MailExternalActorInventoryEntry],
+            dependencies=[Depends(require_operator)])
+async def list_external_actors(response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    fields = MailExternalActor
+    rows = await db.execute(select(
+        fields.id, fields.actor_key, fields.display_name, fields.kind,
+        fields.created_at, fields.last_used_at, fields.revoked_at,
+    ).order_by(fields.actor_key))
+    return [MailExternalActorInventoryEntry.model_validate(row) for row in rows.mappings()]
 
 
 @router.get("/actors/me", response_model=MailExternalActorResponse)
