@@ -1,0 +1,147 @@
+"""#1261 part 1: confirm, persist and atomically freeze a campaign."""
+import asyncio
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+
+from app.api.v1 import campaigns as routes
+from app.config import settings
+from app.database import get_db
+from app.main import app
+from app.models.database import Campaign, CampaignSnapshot
+from app.services import campaign_finish_service as finish
+from app.services import campaign_record_service as records
+from app.services import campaign_snapshot_service as snapshots
+from tests.agent_teams.test_campaign_record import FakeGithub, _issue, db as db, world as world
+from tests.agent_teams.test_campaign_snapshot import OPERATOR, SYSTEM, T0, _second_session
+from tests.test_audit_via import SESSION_TOKEN, _session
+
+pytestmark = pytest.mark.asyncio
+OPERATOR_KEY = "campaign-finish-test-operator-key"
+OPEN = [["o/a1", 1]]
+
+
+@pytest_asyncio.fixture
+async def campaign(db, world):
+    return await records.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+
+
+@pytest_asyncio.fixture
+async def github(monkeypatch):
+    client = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 2, state="closed")], "a2": []})
+    monkeypatch.setattr(routes, "github_client", client, raising=False)
+    return client
+
+
+@pytest_asyncio.fixture
+async def client(db, github, monkeypatch):
+    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+
+    async def override():
+        yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                 headers={"X-Synth-City-Operator-Token": OPERATOR_KEY}) as session:
+        yield session
+
+
+def path(campaign):
+    return f"/api/v1/agent-teams/campaigns/{campaign.id}/finish"
+
+
+async def start(client, campaign, expected=OPEN, **kwargs):
+    return await client.post(path(campaign), json={"confirm": "FINISH", "expected_open_issues": expected}, **kwargs)
+
+
+async def test_finish_requires_direct_operator_and_confirmation(client, db, campaign, tmp_path):
+    refusal = await start(client, campaign, headers={"X-Synth-City-Operator-Token": "wrong"})
+    assert refusal.status_code == 401
+    await _session(db, tmp_path)
+    refusal = await start(client, campaign, headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    assert refusal.status_code == 403 and "director_action_not_via_mail" in refusal.text
+    refusal = await client.post(path(campaign), json={"expected_open_issues": OPEN})
+    assert refusal.status_code == 400 and "director_confirmation_required" in refusal.text
+    await db.refresh(campaign)
+    assert campaign.status == "active"
+    assert await db.scalar(select(CampaignSnapshot.id)) is None
+
+
+async def test_finish_requires_current_complete_open_issue_observation(client, db, campaign, github):
+    preview = await client.get(path(campaign))
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["open_issues"] == [dict(repo="o/a1", issue_number=1, title="Issue 1", state="open")]
+    github.labelled["a2"].append(_issue("a2", 3))
+    refusal = await start(client, campaign)
+    assert refusal.status_code == 409 and "campaign_finish_preview_changed" in refusal.text
+    github.broken.add("a2")
+    refusal = await start(client, campaign, expected=[])
+    assert refusal.status_code == 409 and "campaign_finish_membership_incomplete" in refusal.text
+    await db.refresh(campaign)
+    assert campaign.status == "active"
+    assert await db.scalar(select(CampaignSnapshot.id)) is None
+
+
+async def test_first_freeze_survives_restart_and_keeps_early_open_issues(client, campaign, github, tmp_path):
+    result = await start(client, campaign)
+    assert result.status_code == 200, result.text
+    started = result.json()
+    assert started["status"] == "finishing"
+    assert (await start(client, campaign)).json() == started
+    github.labelled["a1"][0]["state"] = "closed"
+    campaign_id = campaign.id
+    engine, maker = await _second_session(tmp_path)
+    try:
+        async with maker() as restarted:
+            stored = await restarted.get(Campaign, campaign_id)
+            assert stored.status == "finishing" and stored.finished_at is None
+            staged = await finish.staged_snapshot(restarted, campaign_id)
+            assert staged.id == started["staged_snapshot_id"]
+            assert staged.payload["early_open_issues"] == started["open_issues"]
+            assert await snapshots.latest(restarted, campaign_id) is None
+            with pytest.raises(records.CampaignError, match="campaign_finish_director_only"):
+                await finish.freeze(restarted, campaign_id, actor=SYSTEM)
+            assert stored.status == "finishing"
+
+        async def freeze():
+            async with maker() as worker:
+                return await finish.freeze(worker, campaign_id, actor=OPERATOR)
+
+        first, second = await asyncio.gather(freeze(), freeze())
+        assert first == second == await freeze()
+        assert first.model_dump(mode="json")["early_open_issues"] == started["open_issues"]
+        async with maker() as restarted:
+            stored = await restarted.get(Campaign, campaign_id)
+            assert stored.status == "finished" and stored.finished_at is not None
+            final = await snapshots.latest(restarted, campaign_id)
+            assert final.version == 1
+            assert final.payload == staged.payload
+            versions = await restarted.scalars(select(CampaignSnapshot.version).where(
+                CampaignSnapshot.campaign_id == campaign_id).order_by(CampaignSnapshot.version))
+            assert versions.all() == [0, 1]
+            recalculated = await snapshots.recompute(restarted, stored, github, actor=OPERATOR)
+            assert recalculated.early_open_issues == first.early_open_issues
+    finally:
+        await engine.dispose()
+
+
+async def test_freeze_rolls_back_status_and_version_if_publication_fails(client, db, campaign, monkeypatch):
+    assert (await start(client, campaign)).status_code == 200
+    campaign_id = campaign.id
+
+    async def fail_transition(*args):
+        await db.flush()
+        raise RuntimeError("publication interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(finish, "_record_transition", fail_transition)
+        with pytest.raises(RuntimeError, match="publication interrupted"):
+            await finish.freeze(db, campaign_id, actor=OPERATOR)
+
+    await db.refresh(campaign)
+    assert campaign.status == "finishing" and campaign.finished_at is None
+    assert await snapshots.latest(db, campaign_id) is None
+    await finish.freeze(db, campaign_id, actor=OPERATOR)
+    assert (await snapshots.latest(db, campaign_id)).version == 1
