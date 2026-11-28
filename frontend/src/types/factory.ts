@@ -432,6 +432,27 @@ export type SnapshotFriction = {
   decision_waits: SnapshotMetric;
   decision_wait_seconds: SnapshotMetric;
 };
+export type TimeWentGroup = "waiting" | "process" | "active";
+export type TimeWentStage = {
+  group: TimeWentGroup;
+  stage: string;
+  actor: string;
+  share_seconds: number;
+  attempts: number;
+  coverage: HealthCoverage;
+};
+export type SnapshotTimeWent = {
+  items: number;
+  attempts: number;
+  unknown_items: number;
+  total_seconds: number | null;
+  groups: Partial<Record<TimeWentGroup, number | null>>;
+  group_coverage?: Partial<Record<TimeWentGroup, HealthCoverage>>;
+  unaccounted_seconds: number | null;
+  stages: TimeWentStage[];
+  coverage: HealthCoverage;
+  unknown_reasons: string[];
+};
 export type SnapshotMarkerSide = { items: number; median_seconds: number | null; small_sample: boolean };
 export type SnapshotFlow = {
   merges: number;
@@ -483,6 +504,7 @@ export type CampaignSnapshot = {
   metrics: SnapshotMetric[];
   recorded_coverage: SnapshotRecordedCoverage[];
   item_time: HealthItemTime | null;
+  time_went?: SnapshotTimeWent | null;
   friction: SnapshotFriction | null;
   cost?: HealthCost | null;
   bottlenecks?: CampaignBottlenecksSection | null;
