@@ -17,6 +17,36 @@ export function fetchAgentMailAuthenticationStatus(): Promise<{ director_key_con
   return apiClient<{ director_key_configured: boolean }>('agent-mail/authentication-status')
 }
 
+export interface ExternalActor {
+  id: number
+  actor_key: string
+  display_name: string
+  kind: string
+  created_at: string
+  last_used_at: string | null
+  revoked_at: string | null
+}
+
+export type ExternalActorAction = 'revoke' | 'rotate' | 'restore'
+const externalActorsPath = 'external/agent-mail/actors'
+
+export function fetchExternalActors(operatorToken: string): Promise<ExternalActor[]> {
+  return apiClient(externalActorsPath, {
+    headers: { 'X-Synth-City-Operator-Token': operatorToken },
+    cache: 'no-store',
+  })
+}
+
+export function changeExternalActor(
+  actorId: number, action: ExternalActorAction, operatorToken: string,
+): Promise<ExternalActor | { actor: ExternalActor; token: string }> {
+  return apiClient(`${externalActorsPath}/${actorId}/${action}`, {
+    method: 'POST',
+    headers: { 'X-Synth-City-Operator-Token': operatorToken },
+    cache: 'no-store',
+  })
+}
+
 function directorReadHeaders(): Record<string, string> {
   const token = getOperatorToken()
   return token ? { 'X-Synth-City-Operator-Token': token } : {}

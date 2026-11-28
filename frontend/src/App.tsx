@@ -13,6 +13,7 @@ import { WorkDetailPage } from './features/factory/pages/WorkDetailPage'
 import { RepositoriesPage } from './features/factory/pages/RepositoriesPage'
 import { RepositoryPage } from './features/factory/pages/RepositoryPage'
 import { BridgeEntry, MailEntry } from './features/factory/ContextPages'
+import { ExternalActorsPage } from './features/agent-mail/ExternalActorsPage'
 import { AgentTeamsPage } from './features/agent-teams/AgentTeamsPage'
 import { RepositorySetupPage } from './features/factory/RepositorySetupPage'
 import { AuditMetricsPage } from './features/factory/AuditMetricsPanel'
@@ -70,6 +71,7 @@ function App() {
                 <Route path="agent-bridge" element={<BridgeEntry />} />
                 <Route path="cc-bridge" element={<BridgeEntry />} />
                 <Route path="agent-mail" element={<MailEntry />} />
+                <Route path="agent-mail/external-actors" element={<ExternalActorsPage />} />
                 <Route path="agent-teams" element={<TeamsAlias />} />
                 <Route path="plans/:filename" element={<LegacyNativeRedirect />} />
                 <Route path="plans" element={<LegacyNativeRedirect />} />
