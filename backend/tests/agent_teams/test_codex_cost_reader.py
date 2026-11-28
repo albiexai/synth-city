@@ -1,0 +1,345 @@
+"""#1250 (part 1 of 2): the Codex cost reader (design §4, the #1248 spike's reader rules).
+
+A bound Codex session gives window tokens with their event count: the window difference of the cumulative
+``total_token_usage``, where a decrease is a reset and the new total is new usage. Each failure gives its reason, never
+zero: no recorded session, a session or cwd mismatch, an unsafe or unreadable file (group-writable files included), an
+unknown format, or an unpriced model. Unattributed usage counts only where the rollout's own cwd places it in a team
+workspace.
+"""
+from __future__ import annotations
+
+import json
+import os
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+
+from app.services import claude_cost_reader
+from app.services import codex_cost_reader as reader
+from app.services.pricing_service import PricingService
+
+START = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
+END = START + timedelta(days=1)
+MODEL = "gpt-test-1"  # no dated price, like every Codex model today
+SA, SB, SZ, S1 = (f"{n}{n}{n}{n}{n}{n}{n}{n}-{n}{n}{n}{n}-4{n}{n}{n}-8{n}{n}{n}-{n * 12}" for n in "1234")
+
+
+def _stamp(at):
+    return at.isoformat().replace("+00:00", "Z")
+
+
+def _event(at, totals):
+    """A ``token_count`` event with the cumulative totals (input, cached input, output, reasoning output, total)."""
+    inp, cached, out, reasoning, total = totals
+    return {"type": "event_msg", "timestamp": _stamp(at), "payload": {"type": "token_count", "info": {
+        "total_token_usage": {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": out,
+                              "reasoning_output_tokens": reasoning, "total_tokens": total},
+        "last_token_usage": {}}}}
+
+
+def _model(name, at=START - timedelta(hours=1)):
+    return {"type": "turn_context", "timestamp": _stamp(at), "payload": {"model": name, "cwd": "ignored"}}
+
+
+def _rollout(home, session_id, cwd, rows, *, day=date(2026, 11, 20), mode=0o600, meta=None, model=MODEL):
+    """A rollout as Codex writes it: ``session_meta`` first, then a turn context naming the model, then ``rows``."""
+    folder = home / "sessions" / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"rollout-{day.isoformat()}T08-00-00-{session_id}.jsonl"
+    first = meta if meta is not None else {"type": "session_meta", "timestamp": _stamp(START - timedelta(hours=2)),
+                                           "payload": {"id": session_id, "cwd": str(cwd)}}
+    lines = [json.dumps(first)] + ([json.dumps(_model(model))] if model else [])
+    lines += [json.dumps(row) if isinstance(row, dict) else row for row in rows]
+    path.write_text("\n".join(lines) + "\n")
+    path.chmod(mode)
+    return path
+
+
+@pytest.fixture
+def team(tmp_path):
+    home = tmp_path / "codex"
+    a, b = tmp_path / "work" / "build-1", tmp_path / "work" / "build-2"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    return home, a, b
+
+
+def _read(home, members, **kwargs):
+    return reader.read_codex_usage(START, END, members, codex_home=home, uid=os.getuid(), **kwargs)
+
+
+def _member(report, name):
+    return next(member for member in report.members if member.member == name)
+
+
+# A bound session's window tokens
+def test_window_tokens_are_the_difference_of_cumulative_totals_with_the_event_count(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [
+        _event(START - timedelta(minutes=10), (1000, 800, 100, 20, 1100)),  # the baseline at the window start
+        _event(START + timedelta(hours=1), (3000, 2500, 300, 50, 3300)),
+        _event(START + timedelta(hours=2), (5000, 4000, 400, 60, 5400)),
+        {**_event(START + timedelta(hours=3), (70000, 0, 7000, 0, 77000)),  # another event type carries no usage
+         "payload": {**_event(START, (70000, 0, 7000, 0, 77000))["payload"], "type": "agent_message"}},
+        _event(END + timedelta(minutes=1), (90000, 80000, 9000, 900, 99000))])  # after the window
+    member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
+    [usage] = member.models
+    assert (usage.model, usage.messages, usage.input, usage.cache_read, usage.cache_creation, usage.output) == (
+        MODEL, 2, 4000 - 3200, 3200, 0, 300)  # uncached input, cached input, output (reasoning is part of output)
+    assert member.messages == 2
+    assert (member.cost_usd, member.unknown_reasons) == (None, [f"price_unknown:{MODEL}"])  # tokens shown, cost not
+
+
+def test_an_event_at_the_window_start_is_inside_it_and_one_at_the_end_is_not(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START, (100, 0, 10, 0, 110)), _event(END, (900, 0, 90, 0, 990))])
+    [usage] = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1").models
+    assert (usage.messages, usage.input, usage.output) == (1, 100, 10)
+
+
+def test_a_decreasing_total_is_a_reset_and_the_new_total_is_new_usage(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [
+        _event(START + timedelta(hours=1), (1000, 0, 100, 0, 1100)),  # no earlier total: from zero
+        _event(START + timedelta(hours=2), (2000, 0, 200, 0, 2200)),
+        _event(START + timedelta(hours=3), (500, 0, 50, 0, 550))])  # a reset
+    [usage] = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1").models
+    assert (usage.messages, usage.input, usage.output) == (3, 2500, 250)
+
+
+def test_a_window_without_events_is_a_known_zero_with_its_count(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START - timedelta(hours=1), (1000, 0, 100, 0, 1100))])
+    member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
+    assert (member.messages, member.models, member.cost_usd, member.unknown_reasons) == (0, [], 0.0, [])
+
+
+def test_an_event_without_totals_carries_no_usage(team):
+    home, a, _ = team
+    empty = {"type": "event_msg", "timestamp": _stamp(START + timedelta(hours=1)),
+             "payload": {"type": "token_count", "info": None, "rate_limits": {}}}
+    _rollout(home, SA, a, [empty, _event(START + timedelta(hours=2), (100, 0, 10, 0, 110))])
+    [usage] = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1").models
+    assert (usage.messages, usage.input) == (1, 100)
+
+
+def test_usage_is_split_by_the_model_of_the_latest_turn_context(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [
+        _event(START + timedelta(hours=1), (1000, 0, 100, 0, 1100)),
+        _model("gpt-test-2", START + timedelta(hours=2)),
+        _event(START + timedelta(hours=3), (1500, 0, 160, 0, 1660))])
+    models = {usage.model: (usage.messages, usage.input, usage.output)
+              for usage in _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1").models}
+    assert models == {MODEL: (1, 1000, 100), "gpt-test-2": (1, 500, 60)}
+
+
+def test_usage_without_a_recorded_model_is_unknown_cost(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (1000, 0, 100, 0, 1100))], model=None)
+    member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
+    assert (member.cost_usd, member.unknown_reasons) == (None, ["model_not_recorded"])
+    assert [(usage.messages, usage.input) for usage in member.models] == [(1, 1000)]
+
+
+def test_a_dated_price_prices_uncached_input_cached_input_and_output(team, monkeypatch):
+    home, a, _ = team
+    monkeypatch.setitem(PricingService.MODEL_PRICING, MODEL, {"input": 2e-6, "cache_read": 1e-7, "output": 1e-5,
+                                                             "cache_creation": 9.0})  # Codex writes no cache creation
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (5000, 4000, 300, 100, 5300))])
+    member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
+    assert member.cost_usd == pytest.approx(1000 * 2e-6 + 4000 * 1e-7 + 300 * 1e-5)
+    assert member.unknown_reasons == []
+    report = _read(home, [reader.CodexMember("B1", str(a), SA)])
+    assert (report.members_priced, report.members_total, report.prices_as_of) == (1, 1, PricingService.PRICES_AS_OF)
+
+
+# Each failure gives its reason, never zero
+def _reason(report, name="B1"):
+    member = _member(report, name)
+    assert member.cost_usd is None and member.models == []  # unknown is never zero
+    return member.unknown_reasons
+
+
+@pytest.mark.parametrize("session", [None, "not-a-uuid", "{" + SA + "}"])  # a UUID, not canonical
+def test_a_member_without_a_canonical_recorded_session_is_binding_unverified(team, session):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))])
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), session)])) == ["binding_unverified"]
+
+
+def test_a_member_whose_workspace_cannot_be_resolved_is_binding_unverified(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))])
+    assert _reason(_read(home, [reader.CodexMember("B1", "bad\0path", SA)])) == ["binding_unverified"]
+
+
+@pytest.mark.parametrize("tree", [True, False])  # an empty sessions tree, or none yet
+def test_a_missing_rollout_is_no_native_session(team, tree):
+    home, a, _ = team
+    if tree:
+        (home / "sessions").mkdir(parents=True)
+    report = _read(home, [reader.CodexMember("B1", str(a), SA)])
+    assert (_reason(report), report.unlisted) == (["no_native_session"], [])
+
+
+def test_a_file_that_is_not_a_rollout_is_not_the_session(team):
+    home, a, _ = team
+    folder = home / "sessions" / "2026" / "11" / "20"
+    folder.mkdir(parents=True)
+    path = folder / f"notes-{SA}.jsonl"  # ends in the session id, but Codex names rollouts rollout-<time>-<id>
+    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": SA, "cwd": str(a)}}) + "\n")
+    path.chmod(0o600)
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["no_native_session"]
+
+
+@pytest.mark.parametrize("case", ["other_id", "outside_cwd", "no_cwd", "not_meta"])
+def test_a_session_or_cwd_mismatch_is_session_mismatch(team, case):
+    home, a, b = team
+    meta = {"other_id": {"type": "session_meta", "payload": {"id": SB, "cwd": str(a)}},
+            "outside_cwd": {"type": "session_meta", "payload": {"id": SA, "cwd": str(b)}},
+            "no_cwd": {"type": "session_meta", "payload": {"id": SA}},
+            "not_meta": {"type": "turn_context", "payload": {"id": SA, "cwd": str(a), "model": MODEL}}}[case]
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))], meta=meta)
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["session_mismatch"]
+
+
+def test_a_cwd_inside_the_workspace_matches(team):
+    home, a, _ = team
+    (a / "backend").mkdir()
+    _rollout(home, SA, a / "backend", [_event(START + timedelta(hours=1), (7, 0, 1, 0, 8))])
+    [usage] = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1").models
+    assert usage.input == 7
+
+
+@pytest.mark.parametrize("case", ["group_writable", "world_writable", "link", "other_owner", "over_bound", "directory",
+                                  "fifo"])
+def test_an_unsafe_or_unreadable_file_is_native_log_unreadable(team, case):
+    home, a, _ = team
+    rows = [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))]
+    kwargs, uid = {}, os.getuid()
+    if case in ("group_writable", "world_writable"):
+        _rollout(home, SA, a, rows, mode=0o660 if case == "group_writable" else 0o602)  # 660 as observed live
+    elif case == "link":
+        target = _rollout(home, SZ, a, rows)
+        target.with_name(f"rollout-2026-11-20T08-00-00-{SA}.jsonl").symlink_to(target)
+    elif case == "directory":
+        (home / "sessions" / "2026" / "11" / "20" / f"rollout-2026-11-20T08-00-00-{SA}.jsonl").mkdir(parents=True)
+    elif case == "fifo":  # opens without blocking and reads empty: not a regular file
+        folder = home / "sessions" / "2026" / "11" / "20"
+        folder.mkdir(parents=True)
+        os.mkfifo(folder / f"rollout-2026-11-20T08-00-00-{SA}.jsonl", 0o600)
+    else:
+        _rollout(home, SA, a, rows)
+        uid, kwargs = (uid + 1, {}) if case == "other_owner" else (uid, {"max_bytes": 64})
+    report = reader.read_codex_usage(START, END, [reader.CodexMember("B1", str(a), SA)], codex_home=home, uid=uid,
+                                     **kwargs)
+    assert _reason(report) == ["native_log_unreadable"]
+
+
+@pytest.mark.parametrize("row", ["not json", '["a list"]', '{"no": "type"}',
+                                 json.dumps({k: v for k, v in _event(START, (1, 0, 1, 0, 2)).items() if k != "timestamp"}),
+                                 json.dumps({"type": "event_msg", "timestamp": "yesterday",
+                                             "payload": {"type": "token_count", "info": {"total_token_usage": {}}}})])
+def test_a_row_in_an_unknown_format_is_format_unknown(team, row):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2)), row])
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["format_unknown"]
+
+
+@pytest.mark.parametrize("field", ["input_tokens", "cached_input_tokens", "output_tokens"])
+@pytest.mark.parametrize("value", [None, -1, "12", 1.5, True])
+def test_a_total_that_is_missing_or_not_a_count_is_format_unknown(team, field, value):
+    home, a, _ = team
+    event = _event(START + timedelta(hours=1), (10, 5, 3, 0, 13))
+    if value is None:
+        del event["payload"]["info"]["total_token_usage"][field]
+    else:
+        event["payload"]["info"]["total_token_usage"][field] = value
+    _rollout(home, SA, a, [event])
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["format_unknown"]
+
+
+def test_a_session_two_members_claim_is_competing_binding(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))])
+    report = _read(home, [reader.CodexMember("B1", str(a), SA), reader.CodexMember("B2", str(a), SA)])
+    assert _reason(report, "B1") == _reason(report, "B2") == ["competing_binding"]
+
+
+def test_two_rollouts_for_one_session_are_ambiguous(team):
+    home, a, _ = team
+    rows = [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))]
+    _rollout(home, SA, a, rows)
+    _rollout(home, SA, a, rows, day=date(2026, 11, 21))
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["session_files_ambiguous"]
+
+
+def test_a_sessions_tree_that_cannot_be_listed_is_unreadable_and_unlisted(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))])
+    (home / "sessions").chmod(0o000)
+    try:
+        report = _read(home, [reader.CodexMember("B1", str(a), SA)])
+    finally:
+        (home / "sessions").chmod(0o700)
+    assert _reason(report) == ["native_log_unreadable"]
+    assert [(gap.workspaces, gap.reason) for gap in report.unlisted] == [([str(a.resolve())], "native_log_unlisted")]
+
+
+# Unattributed usage
+def test_an_unbound_rollout_counts_as_unattributed_only_where_its_cwd_is_a_team_workspace(team, tmp_path):
+    home, a, b = team
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))])
+    _rollout(home, S1, b, [_event(START + timedelta(hours=2), (40, 10, 4, 0, 44))])  # an earlier launch in build-2
+    _rollout(home, SZ, elsewhere, [_event(START + timedelta(hours=2), (999, 0, 9, 0, 1008))])  # not the team's
+    report = _read(home, [reader.CodexMember("B1", str(a), SA), reader.CodexMember("B2", str(b), None)])
+    assert [(u.workspace, u.session_id, u.messages, [(m.input, m.cache_read) for m in u.models], u.unknown_reasons)
+            for u in report.unattributed] == [(str(b.resolve()), S1, 1, [(30, 10)], [f"price_unknown:{MODEL}"])]
+    assert report.unlisted == []
+
+
+def test_an_unbound_rollout_without_window_usage_is_not_listed(team):
+    home, a, _ = team
+    _rollout(home, S1, a, [_event(START - timedelta(hours=1), (40, 0, 4, 0, 44))])
+    assert _read(home, [reader.CodexMember("B1", str(a), None)]).unattributed == []
+
+
+def test_an_unbound_rollout_that_cannot_be_read_leaves_the_team_s_unattributed_usage_unknown(team):
+    home, a, _ = team
+    _rollout(home, S1, a, [_event(START + timedelta(hours=1), (40, 0, 4, 0, 44))], mode=0o660)
+    report = _read(home, [reader.CodexMember("B1", str(a), None)])
+    assert report.unattributed == []
+    assert [(gap.workspaces, gap.reason) for gap in report.unlisted] == [([str(a.resolve())], "native_log_unreadable")]
+
+
+def test_a_rollout_begun_after_the_window_is_not_read(team):
+    home, a, _ = team
+    _rollout(home, S1, a, [_event(END + timedelta(hours=1), (40, 0, 4, 0, 44))], day=date(2026, 11, 22), mode=0o660)
+    report = _read(home, [reader.CodexMember("B1", str(a), None)])
+    assert (report.unattributed, report.unlisted) == ([], [])  # its day folder is after the window: no gap
+
+
+# A mixed team: each member is read through its own harness
+def test_a_claude_code_member_and_a_codex_member_are_each_read_by_their_own_harness(team, tmp_path):
+    home, a, b = team
+    _rollout(home, SB, b, [_event(START + timedelta(hours=1), (100, 0, 10, 0, 110))])
+    claude, codex = (reader.CodexMember("C1", str(a), SA, provider="claude-code"),
+                     reader.CodexMember("X1", str(b), SB))
+    report = _read(home, [claude, codex])
+    assert _reason(report, "C1") == ["harness_not_read"]
+    assert _member(report, "X1").models[0].input == 100
+    assert (report.members_total, report.members_priced) == (2, 0)
+    claude_side = claude_cost_reader.read_claude_usage(
+        START, END, [claude_cost_reader.ClaudeMember("C1", str(a), SA),
+                     claude_cost_reader.ClaudeMember("X1", str(b), SB, provider="codex-cli")],
+        home=tmp_path / "agent", uid=os.getuid())
+    assert [m.unknown_reasons for m in claude_side.members if m.member == "X1"] == [["harness_not_read"]]
+
+
+def test_a_window_edge_without_a_time_zone_is_refused(team):
+    home, _, _ = team
+    with pytest.raises(ValueError):
+        reader.read_codex_usage(START.replace(tzinfo=None), END, [], codex_home=home, uid=os.getuid())
