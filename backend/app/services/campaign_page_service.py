@@ -8,6 +8,7 @@ that section null: an absent section is never shown as an empty or a zero one.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from typing import Literal
 
@@ -31,6 +32,17 @@ class CampaignPageHeader(BaseModel):
     started_at: datetime
     finished_at: datetime | None
     team: CampaignPageTeam | None  # None: the team was retired
+
+
+# #1254: what the route accepts as a repository (owner/name, at most 200 characters). The same rule decides which stored
+# names can establish that a repository is absent from a frozen snapshot.
+REPOSITORY_PATTERN = r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+REPOSITORY_MAX = 200
+_REPOSITORY = re.compile(REPOSITORY_PATTERN)
+
+
+def usable_repository(name: str) -> bool:
+    return len(name) <= REPOSITORY_MAX and _REPOSITORY.fullmatch(name) is not None
 
 
 # #1254: the fields that a repository read does not split, because they belong to the team's members and the host,
@@ -97,10 +109,10 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
         except json.JSONDecodeError:
             frozen = None
         # The frozen version establishes the campaign's repositories only when it is valid, is this campaign's, and lists
-        # every repository with a complete read and a usable name. Then a name that it does not list is refused.
+        # every repository with a complete read and a usable owner/name. Then a name that it does not list is refused.
         # Otherwise (invalid, older, foreign or incomplete data) the view is just not stored.
-        if frozen is not None and frozen.repositories and all(row.complete and row.repo.strip() for row in frozen.repositories) \
-                and repository.lower() not in {row.repo.strip().lower() for row in frozen.repositories}:
+        if frozen is not None and frozen.repositories and all(row.complete and usable_repository(row.repo) for row in frozen.repositories) \
+                and repository.lower() not in {row.repo.lower() for row in frozen.repositories}:
             raise snapshots.RepositoryNotInCampaign(repository)
         return CampaignPageResponse(campaign=header, scope=scope, source="unavailable", frozen_at=None, snapshot=None,
                                     reason="repository_view_not_stored")

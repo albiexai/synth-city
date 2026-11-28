@@ -302,3 +302,17 @@ async def test_a_frozen_row_with_an_empty_repository_name_never_refuses_a_name(d
     campaign = await _campaign(db, world)
     await _freeze(db, campaign, [_repo(" "), _repo("o/a2")])
     assert (await _read(client, campaign, "o/zzz")).json()["reason"] == "repository_view_not_stored"
+
+
+@pytest.mark.parametrize("name", ["o", "o/a/2", "o/", "/a2", "o/a 2", "o/" + "x" * 300])
+async def test_a_frozen_list_with_a_malformed_repository_name_never_refuses_a_name(db, world, client, name):
+    campaign = await _campaign(db, world)
+    await _freeze(db, campaign, [_repo("o/a1"), _repo(name)])  # complete rows, but one is not an owner/name identity
+    data = (await _read(client, campaign, "o/a2")).json()
+    assert (data["source"], data["reason"]) == ("unavailable", "repository_view_not_stored")
+
+
+async def test_a_valid_exhaustive_frozen_list_still_refuses_an_absent_name(db, world, client):
+    campaign = await _campaign(db, world)
+    await _freeze(db, campaign, [_repo("o/a1"), _repo("o/a2")])
+    assert (await _read(client, campaign, "o/a3")).status_code == 404

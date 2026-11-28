@@ -415,7 +415,8 @@ async def campaign_health(campaign_id: int, db=Depends(read_snapshot)):
 @router.get("/campaigns/{campaign_id}/snapshot", response_model=campaign_page_service.CampaignPageResponse)
 async def campaign_snapshot(
     campaign_id: int,
-    repository: str | None = Query(None, min_length=3, max_length=200, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"),
+    repository: str | None = Query(None, min_length=3, max_length=campaign_page_service.REPOSITORY_MAX,
+                                   pattern=campaign_page_service.REPOSITORY_PATTERN),
     db=Depends(read_snapshot),
 ):
     """#1253: the campaign header and its full snapshot for the live campaign page. Read only.
