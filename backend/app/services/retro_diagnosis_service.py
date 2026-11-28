@@ -68,12 +68,13 @@ RULES = (
           "Small correction batches after a changes-required review take 25% or more of waiting time across 5 or "
           "more items.", "standing_decision", "a standing decision", frozenset({"decision"}), "#1496"),
     _Rule("effort_ceiling_factory",
-          "Recorded factory-caused intervals overlap 20% or more of measured effort on 2 or more items over the "
-          "item effort ceiling.", "setting", "the item effort ceiling", frozenset({"ceiling", "effort"}), "#1497"),
+          "An item that reached its effort limit or ceiling has 20% or more of its measured effort overlapping "
+          "recorded factory-caused intervals.", "setting", "the item effort ceiling", frozenset({"ceiling", "effort"}), "#1497"),
     _Rule("required_check_dominates", "One required check takes 25% or more of item time across 10 or more items.",
           "repository_change", "the check's workflow", frozenset({"required_check"}), "#1495"),
     _Rule("flaky_check",
-          f"The same check name fails then passes on the same head {FLAKY_HEADS_MINIMUM} or more times.",
+          f"{FLAKY_HEADS_MINIMUM} or more distinct pull-request heads each show a failure followed by a pass for the "
+          "same check.",
           "repository_change", "known-flakes policy", frozenset({"required_check"})),
     _Rule("queue_under_load",
           "The median queue time is twice its quiet-time value or more when 3 or more pull requests run checks at "
@@ -115,21 +116,21 @@ def _evaluate(rule: _Rule, stage: BottleneckStage, window: Window, check_outcome
         return outcome("not_evaluable", reason="evidence_whole_campaign_only")  # the check outcomes are the campaign's
     if check_outcomes is None:
         return outcome("not_evaluable", reason="ci_not_recorded")
-    # The stage is one check as the collector names it, so it covers every recorded app row with that name.
     samples = [row.flaky_heads for row in check_outcomes if _check_actor(row) == stage.actor]
     if not samples:
         return outcome("not_evaluable", reason="check_outcomes_not_recorded")
-    known = sum(sample.value for sample in samples if sample.value is not None)
-    complete = all(sample.value is not None for sample in samples)
-    coverage = "full" if complete and all(sample.coverage == "full" for sample in samples) else "partial"
-    evidence = [RuleEvidence(measure="flaky_heads", count=known if complete or known else None,
-                             sample_count=sum(sample.sample_count for sample in samples), unit="pull_request_head",
-                             window=window, coverage=coverage)]
-    if known >= FLAKY_HEADS_MINIMUM:
+    if len(samples) > 1:  # apps sharing the actor: their per-app counts can't show the distinct heads (V1 review 499)
+        return outcome("not_evaluable", reason="check_identity_ambiguous")
+    [sample] = samples
+    evidence = [RuleEvidence(measure="flaky_heads", count=sample.value, sample_count=sample.sample_count,
+                             unit="pull_request_head", window=window, coverage=sample.coverage)]  # as recorded
+    if sample.value is None:
+        return outcome("not_evaluable", evidence, "flaky_heads_unknown")
+    if sample.value >= FLAKY_HEADS_MINIMUM:
         return outcome("fired", evidence)  # a partial count that already reaches the minimum is a lower bound
-    if coverage == "full":
+    if sample.coverage == "full":
         return outcome("not_fired", evidence)
-    return outcome("not_evaluable", evidence, "flaky_heads_partial" if complete else "flaky_heads_unknown")
+    return outcome("not_evaluable", evidence, "flaky_heads_partial")
 
 
 def _check_actor(row) -> str:

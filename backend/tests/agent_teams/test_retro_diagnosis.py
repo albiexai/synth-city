@@ -63,7 +63,8 @@ def test_rule_4_fires_at_three_flaky_heads_with_its_evidence_and_lever():
     check = _stage(result, "whole_campaign", "required_check")
     flaky = _rule(check, "flaky_check")
     assert flaky.state == "fired"
-    assert flaky.condition == "The same check name fails then passes on the same head 3 or more times."
+    assert flaky.condition == ("3 or more distinct pull-request heads each show a failure followed by a pass for the "
+                               "same check.")
     assert (flaky.lever, flaky.lever_name) == ("repository_change", "known-flakes policy")
     [evidence] = flaky.evidence
     assert (evidence.measure, evidence.count, evidence.sample_count, evidence.unit, evidence.window,
@@ -97,12 +98,20 @@ def test_rule_4_is_not_evaluable_rather_than_negative_when_its_evidence_is_incom
     assert check.diagnosis.investigate_actor == CHECK
     if reason == "flaky_heads_unknown":
         assert flaky.evidence[0].count is None  # unknown, never zero
+        assert flaky.evidence[0].coverage == "unavailable"  # as recorded, never relabelled partial (V1 review 499)
 
 
-def test_rule_4_counts_every_check_app_row_the_stage_covers():
-    rows = [_outcome(_sample(2), app_id=1), _outcome(_sample(1), app_id=2)]  # one actor, two recorded apps
+def test_rule_4_never_pools_apps_that_share_the_stage_s_actor():
+    """V1 review 499: per-app counts can't show how many distinct heads the stage covers."""
+    rows = [_outcome(_sample(3), app_id=1), _outcome(_sample(3), app_id=2)]  # one actor, two recorded apps
     flaky = _rule(_stage(diagnosis.diagnose(_rankings(), rows), "whole_campaign", "required_check"), "flaky_check")
-    assert (flaky.state, flaky.evidence[0].count, flaky.evidence[0].sample_count) == ("fired", 3, 20)
+    assert (flaky.state, flaky.reason, flaky.evidence) == ("not_evaluable", "check_identity_ambiguous", [])
+
+
+def test_rule_4_keeps_the_row_s_partial_coverage():
+    flaky = _rule(_stage(diagnosis.diagnose(_rankings(), [_outcome(_sample(1, coverage="partial", reasons=["g"]))]),
+                         "whole_campaign", "required_check"), "flaky_check")
+    assert (flaky.state, flaky.evidence[0].count, flaky.evidence[0].coverage) == ("not_evaluable", 1, "partial")
 
 
 def test_rule_4_matches_a_check_without_an_app_by_the_collector_s_actor():
@@ -134,6 +143,14 @@ def test_the_pending_rules_are_not_evaluable_with_their_issue_in_both_windows():
         assert [(o.rule, o.state, o.reason) for o in decision.diagnosis.rules] == [
             ("correction_batches_wait", "not_evaluable", "rule_pending:#1496")]
         assert decision.diagnosis.investigate_actor == "leader"
+
+
+def test_the_pending_conditions_follow_their_defining_issues():
+    conditions = {rule.rule: rule.condition for rule in diagnosis.RULES}
+    assert conditions["effort_ceiling_factory"] == (  # #1497
+        "An item that reached its effort limit or ceiling has 20% or more of its measured effort overlapping recorded "
+        "factory-caused intervals.")
+    assert "25% or more of waiting time across 5 or more items" in conditions["correction_batches_wait"]  # #1496
 
 
 def test_the_effort_and_ceiling_stages_carry_rule_2_pending():
@@ -200,13 +217,10 @@ from tests.agent_teams.test_campaign_snapshot import AS_OF as SNAPSHOT_AS_OF
 from tests.agent_teams.test_campaign_snapshot import _ci_campaign, _ci_run, _client
 
 
-@pytest.mark.asyncio
-async def test_a_snapshot_diagnoses_both_windows_from_its_own_ci_section(db, world, monkeypatch):
-    """The real build: three heads of o/a1 Compile fail then pass; the stub only supplies the ranked stage."""
+async def _built(db, world, monkeypatch, runs):
+    """The real build over ``runs``; the stub only supplies the ranked stage for o/a1 Compile."""
     campaign = await _ci_campaign(db, world)
-    for head, base in (("a", 1), ("b", 3), ("c", 5)):
-        db.add_all([_ci_run(world, base, head=head * 40, outcome="failure", completed=40),
-                    _ci_run(world, base + 1, head=head * 40, queued=40, started=60, completed=130)])
+    db.add_all(runs)
     await db.commit()
     original = snapshots._time_went
 
@@ -223,6 +237,41 @@ async def test_a_snapshot_diagnoses_both_windows_from_its_own_ci_section(db, wor
     monkeypatch.setattr(snapshots, "_time_went", ranked)
     snapshots.clear_cache()
     built = await snapshots.build_snapshot(db, campaign, _client(), as_of=SNAPSHOT_AS_OF, cached=False)
-    whole, recent = (_stage(built.bottlenecks, w, "required_check") for w in ("whole_campaign", "last_four_hours"))
+    return [_stage(built.bottlenecks, w, "required_check") for w in ("whole_campaign", "last_four_hours")]
+
+
+def _fail_then_pass(world, base, head, *, app_id=None):
+    runs = [_ci_run(world, base, head=head * 40, outcome="failure", completed=40),
+            _ci_run(world, base + 1, head=head * 40, queued=40, started=60, completed=130)]
+    for run in runs:
+        run.app_id = run.app_id if app_id is None else app_id
+    return runs
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_diagnoses_both_windows_from_its_own_ci_section(db, world, monkeypatch):
+    """Three distinct heads fail then pass, one of them twice: three heads, not four."""
+    runs = [*_fail_then_pass(world, 1, "a"), *_fail_then_pass(world, 3, "b"), *_fail_then_pass(world, 5, "c"),
+            *_fail_then_pass(world, 7, "a")]  # a second cycle on head a counts once
+    whole, recent = await _built(db, world, monkeypatch, runs)
     assert (_rule(whole, "flaky_check").state, _rule(whole, "flaky_check").evidence[0].count) == ("fired", 3)
     assert _rule(recent, "flaky_check").reason == "evidence_whole_campaign_only"
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_never_fires_on_one_head_seen_through_three_apps(db, world, monkeypatch):
+    """V1 review 499: three app ids with one slug, each failing then passing on the same head."""
+    runs = [run for app_id, base in ((1, 1), (2, 3), (3, 5)) for run in _fail_then_pass(world, base, "a", app_id=app_id)]
+    whole, _ = await _built(db, world, monkeypatch, runs)
+    assert (_rule(whole, "flaky_check").state, _rule(whole, "flaky_check").reason) == (
+        "not_evaluable", "check_identity_ambiguous")
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_keeps_unavailable_flaky_evidence_unavailable(db, world, monkeypatch):
+    """V1 review 499: a failure and a success at the same time leave the order, and the count, unknown."""
+    runs = [_ci_run(world, 1, outcome="failure", completed=40), _ci_run(world, 2, completed=40)]
+    whole, _ = await _built(db, world, monkeypatch, runs)
+    flaky = _rule(whole, "flaky_check")
+    assert (flaky.state, flaky.reason, flaky.evidence[0].count, flaky.evidence[0].coverage) == (
+        "not_evaluable", "flaky_heads_unknown", None, "unavailable")
