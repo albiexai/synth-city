@@ -34,10 +34,11 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from fractions import Fraction
 from itertools import groupby
 from statistics import median
 
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import IntegrityError
@@ -78,8 +79,8 @@ from app.services.retro_bottleneck_service import (
 FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v2 (#1395): missing delivery history is unknown; v3 (#1246): item time; v4 (#1419): where the time went
 # v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction
-# v9 (#1258): bottleneck diagnosis
-CALCULATION_VERSION = "campaign-snapshot-v9"
+# v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5
+CALCULATION_VERSION = "campaign-snapshot-v10"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 30.0  # the Overview panel polls
@@ -150,6 +151,12 @@ class TimeWentSection(BaseModel):
     stages: list[StageRow]
     coverage: str
     unknown_reasons: list[str]
+    _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
+
+    @property
+    def total_exact(self) -> Fraction | None:
+        """The item time from recorded microseconds, exactly, for the diagnosis's thresholds (#1495)."""
+        return self._total_exact
 
 
 class WeekRow(BaseModel):
@@ -244,6 +251,17 @@ class CheckOutcomeRow(CheckIdentity):
 class QueueLoadSection(BaseModel):
     quiet_queue_seconds: FactoryMetricSample
     loaded_queue_seconds: FactoryMetricSample
+    # #1495: the medians from recorded microseconds, exactly, for the diagnosis. Never serialized.
+    _quiet_exact: Fraction | None = PrivateAttr(default=None)
+    _loaded_exact: Fraction | None = PrivateAttr(default=None)
+
+    @property
+    def quiet_exact(self) -> Fraction | None:
+        return self._quiet_exact
+
+    @property
+    def loaded_exact(self) -> Fraction | None:
+        return self._loaded_exact
 
 
 class CiSection(BaseModel):
@@ -532,7 +550,12 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs)
     friction = await _friction_measures(db, campaign, members, facts, coverage, as_of, gaps,
                                         [reason] if unknown else [], time_went, wait_durations, rate_limit)
-    bottlenecks = diagnosis.diagnose(bottlenecks, ci.check_outcomes if ci is not None else None)  # #1258
+    bottlenecks = diagnosis.diagnose(  # #1258, #1495
+        bottlenecks, ci.check_outcomes if ci is not None else None,
+        required_checks=ci.required_checks if ci is not None else None,
+        queue_under_load=ci.queue_under_load if ci is not None else None,
+        item_time_share=ci.item_time_share if ci is not None else None, item_time_seconds=time_went.total_seconds,
+        item_time_exact=time_went.total_exact)
     return Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
         calculation_version=CALCULATION_VERSION, metrics=sorted(metrics, key=lambda sample: sample.name),
@@ -608,6 +631,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     timed = {member_items[a.item_id] for a in attempts}
     groups = dict.fromkeys(GROUPS, 0.0)
     total = unaccounted = overlap = 0.0
+    total_exact = Fraction(0)
     stages: dict[tuple[str, str, str], list] = {}
     ranking_attempts = []
     wait_durations: list[float] = []
@@ -620,6 +644,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         ranking_attempts.append(RankingAttempt(member_items[attempt.item_id], attempt.window, attempt.intervals, result))
         total, unaccounted, overlap = (total + result.total_seconds, unaccounted + result.unaccounted_seconds,
                                        overlap + result.overlap_seconds)
+        total_exact += result.total_exact
         for group, seconds in result.groups.items():
             groups[group] += seconds
         for row in result.stages:
@@ -663,6 +688,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
                          coverage=group_coverage[g], basis=FIRST_LABEL if v[3] else None)
                 for (g, st, a), v in sorted(stages.items(), key=lambda kv: (GROUPS.index(kv[0][0]), kv[0][1:]))],
         coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons))
+    section._total_exact = total_exact if known else None
     rankings = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
                                  group_coverage=group_coverage, unknown_reasons=section.unknown_reasons)
     return section, rankings, wait_durations, placed_required_runs
@@ -1255,7 +1281,9 @@ def _check_outcomes(identity: CheckIdentity, runs: list[Row], gaps: list[str]) -
 
 def _queue_under_load(runs: list[Row], gaps: list[str]) -> QueueLoadSection:
     """Compare Actions queues with one versus at least three recorded overlapping PRs in the same repository."""
-    events: dict[str, list[tuple[datetime, bool, int, float]]] = defaultdict(list)
+    from app.services.retro_stage_engine import exact_seconds
+
+    events: dict[str, list[tuple[datetime, bool, int, float, Fraction]]] = defaultdict(list)
     missing = 0
     for run in runs:
         if not _is_actions(run):
@@ -1266,18 +1294,19 @@ def _queue_under_load(runs: list[Row], gaps: list[str]) -> QueueLoadSection:
                 or started > completed or queued >= completed or run.pr_number is None):
             missing += 1
             continue
-        events[run.repository.lower()].extend(((queued, True, run.pr_number, queue),
-                                              (completed, False, run.pr_number, queue)))
+        exact = exact_seconds(_naive_utc(started) - _naive_utc(queued))  # #1495
+        events[run.repository.lower()].extend(((queued, True, run.pr_number, queue, exact),
+                                              (completed, False, run.pr_number, queue, exact)))
     quiet, loaded = [], []
     for repo_events in events.values():
         active: Counter[int] = Counter()
         # Remove completed jobs and add all new arrivals before sampling load at this timestamp.
         for _, at_time in groupby(sorted(repo_events), key=lambda event: event[0]):
             arrivals = []
-            for _, arriving, pr, seconds in at_time:
+            for _, arriving, pr, seconds, exact in at_time:
                 if arriving:
                     active[pr] += 1
-                    arrivals.append(seconds)
+                    arrivals.append((seconds, exact))
                 else:
                     active[pr] -= 1
                     if not active[pr]:
@@ -1288,9 +1317,14 @@ def _queue_under_load(runs: list[Row], gaps: list[str]) -> QueueLoadSection:
                 loaded.extend(arrivals)
     load_gaps = gaps + (["queue_or_runtime_not_recorded"] if missing else [])
     source = "inferred_from_github_actions_pr_overlap"
-    return QueueLoadSection(
-        quiet_queue_seconds=_retro_stat("quiet_queue_seconds", "second", quiet, source, load_gaps, missing=missing),
-        loaded_queue_seconds=_retro_stat("loaded_queue_seconds", "second", loaded, source, load_gaps, missing=missing))
+    section = QueueLoadSection(
+        quiet_queue_seconds=_retro_stat("quiet_queue_seconds", "second", [seconds for seconds, _ in quiet], source,
+                                        load_gaps, missing=missing),
+        loaded_queue_seconds=_retro_stat("loaded_queue_seconds", "second", [seconds for seconds, _ in loaded], source,
+                                         load_gaps, missing=missing))
+    section._quiet_exact = median(exact for _, exact in quiet) if quiet else None  # Fractions: an exact median
+    section._loaded_exact = median(exact for _, exact in loaded) if loaded else None
+    return section
 
 
 async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went: TimeWentSection,

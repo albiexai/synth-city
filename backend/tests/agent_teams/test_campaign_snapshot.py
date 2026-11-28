@@ -1059,3 +1059,53 @@ async def test_campaign_ci_counts_a_shared_pr_once_when_all_its_issues_are_membe
     assert uncertain.ci.observed_checks.value is None
     assert "check_attribution_missing" in uncertain.ci.observed_checks.unknown_reasons
     assert uncertain.ci.required_checks == []
+
+
+async def test_exact_credits_reach_the_diagnosis_but_never_the_stored_snapshot(db, world):
+    """#1495: the exact item time and queue medians are kept on the built sections only."""
+    import json
+    from fractions import Fraction
+
+    campaign = await _ci_campaign(db, world)
+    for number in (3, 4):  # PRs 103 and 104 are campaign PRs too
+        db.add(GithubWorkItem(scope_id=world.scopes["a1"], issue_number=number, issue_title=f"Issue {number}",
+                              issue_url=f"https://x/a1/{number}", github_updated_at=T0, pr_number=100 + number,
+                              created_at=T0))
+    client = _client()
+    client.labelled["a1"].extend([_issue("a1", 3), _issue("a1", 4)])
+    # Quiet queues of 0.1 s and 0.2 s; four PRs at once queue 0.1, 0.2, 0.4 and 0.5 s. Float medians aren't exact.
+    db.add_all([_ci_run(world, 1, queued=0, started=0.1, completed=0.5), _ci_run(world, 2, queued=1, started=1.2,
+                                                                                completed=1.5),
+                *[_ci_run(world, 3 + n, pr=101 + n, queued=10, started=10 + queue, completed=20)
+                  for n, queue in enumerate((0.1, 0.2, 0.4, 0.5))]])
+    await db.commit()
+    built = await snapshots.build_snapshot(db, campaign, client, as_of=AS_OF, cached=False)
+    load = built.ci.queue_under_load
+    assert (load.quiet_exact, load.loaded_exact) == (Fraction(3, 20), Fraction(3, 10))
+    payload = built.model_dump(mode="json")
+    assert "exact" not in json.dumps(payload)
+    readback = snapshots.Snapshot.model_validate(payload)
+    assert readback.ci.queue_under_load.quiet_exact is None and readback.time_went.total_exact is None
+
+
+async def test_the_exact_item_time_sums_recorded_microseconds(db, world, monkeypatch):
+    """#1495: two attempts of 0.1 s and 0.2 s are 3/10 s exactly; their float sum is 0.30000000000000004 s."""
+    from fractions import Fraction
+
+    from app.services import retro_attempt_collector as collector
+    from app.services.retro_stage_engine import AttemptWindow
+
+    campaign = await _ci_campaign(db, world)
+    identity = {world.items["a1", 1]: ("o/a1", 1), world.items["a1", 2]: ("o/a1", 2)}
+    attempts = [collector.CollectedAttempt(item_id=item_id, launch_attempt=f"fixture-{n}", dispatched_at=T0,
+                                           window=AttemptWindow(T0 + timedelta(seconds=n),
+                                                                T0 + timedelta(seconds=n + length)))
+                for n, (item_id, length) in enumerate(zip(identity, (0.1, 0.2), strict=True))]
+
+    async def collect(*args, **kwargs):
+        return collector.TeamAttempts(attempts=attempts, item_identity=identity)
+
+    monkeypatch.setattr(collector, "collect_team_attempts", collect)
+    section, *_ = await snapshots._time_went(db, campaign, list(identity.values()), [], AS_OF, [])
+    assert section.total_seconds == 0.1 + 0.2
+    assert section.total_exact == Fraction(3, 10)
