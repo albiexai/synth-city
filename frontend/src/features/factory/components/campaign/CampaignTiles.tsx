@@ -129,7 +129,7 @@ const money = (value: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: value >= 100 ? 0 : 2 }).format(value);
 
 /** The cost headline (#1488) adds a ``cost`` section. Without it the tile reads unknown, with the reason. */
-function Cost({ cost }: { cost: HealthCost }) {
+function Cost({ cost, teamWide }: { cost: HealthCost; teamWide: boolean }) {
   const covers = cost.members_total !== null && cost.members_known !== null
     ? `covers ${cost.members_known} of ${cost.members_total} members` : null;
   const line = [covers, cost.prices_as_of && `prices as of ${cost.prices_as_of}`].filter(Boolean).join(" · ");
@@ -143,6 +143,7 @@ function Cost({ cost }: { cost: HealthCost }) {
         </>
       )}
       {line && <Note>{line}</Note>}
+      {teamWide && <Note>team-wide, not split by repository</Note>}
       {cost.unknown_members.map((member) => (
         <Note key={member.member}>{member.member} unknown: {reasonText(member.reason)}</Note>
       ))}
@@ -190,14 +191,14 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
   );
 }
 
-export function CampaignTiles({ snapshot }: { snapshot: CampaignSnapshot }) {
+export function CampaignTiles({ snapshot, teamWide = false }: { snapshot: CampaignSnapshot; teamWide?: boolean }) {
   const cost = snapshot.cost ?? { value_usd: null, coverage: "unavailable" as const, members_total: null, members_known: null,
     unknown_members: [], prices_as_of: null, reasons: ["cost_not_recorded"] };
   return (
     <div role="group" aria-label="Headline" className="grid grid-cols-2 gap-3 xl:grid-cols-5">
       <Merged snapshot={snapshot} />
       <ItemTime snapshot={snapshot} />
-      <Cost cost={cost} />
+      <Cost cost={cost} teamWide={teamWide} />
       <Friction snapshot={snapshot} />
     </div>
   );

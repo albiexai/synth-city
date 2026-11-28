@@ -1,13 +1,15 @@
-import { Link, useParams } from "react-router-dom";
+import { useEffect, type ReactNode } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { formatServerTime } from "@/lib/serverTime";
-import type { CampaignPageResponse } from "@/types/factory";
+import type { CampaignPageResponse, RepositoryDetailResponse } from "@/types/factory";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignSize } from "../components/campaign/CampaignSize";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
+import { RepositoryNote, RepositoryPicker } from "../components/campaign/RepositoryPicker";
 import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
@@ -24,7 +26,7 @@ const NO_SNAPSHOT: Record<string, string> = {
   snapshot_invalid: "the stored snapshot cannot be read",
 };
 
-function Header({ data, onRefresh }: { data: CampaignPageResponse; onRefresh: () => void }) {
+function Header({ data, onRefresh, picker }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode }) {
   const { campaign, snapshot } = data;
   return (
     <header className="space-y-2">
@@ -49,7 +51,10 @@ function Header({ data, onRefresh }: { data: CampaignPageResponse; onRefresh: ()
             </p>
           )}
         </div>
-        <Button variant="outline" size="sm" className="min-h-11" onClick={onRefresh}>Refresh</Button>
+        <div className="flex w-full min-w-0 flex-wrap items-end gap-2 sm:w-auto">
+          {picker}
+          <Button variant="outline" size="sm" className="min-h-11" onClick={onRefresh}>Refresh</Button>
+        </div>
       </div>
     </header>
   );
@@ -88,16 +93,34 @@ function Recording({ data }: { data: CampaignPageResponse }) {
   );
 }
 
-export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void }) {
+/** What the page adds around one read: the picker, the notes, the repository that it is recalculating for, and the
+ * header's own read (the campaign-wide one, which the picker's options also come from). */
+type Around = { picker?: ReactNode; notes?: string[]; repository?: string | null; recalculating?: string | null; header?: CampaignPageResponse | null };
+
+export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
   const data = state.data;
-  if (!data) {
+  const head = around.header ?? data;
+  if (!head) {
     return state.refreshing && !state.error
       ? <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>
       : <ReadStatus state={state} missing="campaign" back={{ to: "/insights/retrospectives", label: "Back to Retrospectives" }} />;
   }
+  const notes = (around.notes ?? []).map((note) => <p key={note} role="note" className="rounded border p-3 text-sm wrap-anywhere">{note}</p>);
+  if (around.recalculating) {
+    return (
+      <div className="space-y-4">
+        <Header data={head} onRefresh={onRefresh} picker={around.picker} />
+        {notes}
+        <p role="status" className="rounded border p-3 text-sm wrap-anywhere">Recalculating for {around.recalculating}…</p>
+      </div>
+    );
+  }
+  if (!data) return <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>;
   return (
     <div className="space-y-4">
-      <Header data={data} onRefresh={onRefresh} />
+      <Header data={head} onRefresh={onRefresh} picker={around.picker} />
+      {around.repository && <RepositoryNote repository={around.repository} />}
+      {notes}
       {state.error && (
         <p role="status" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
           <span><strong>Showing the snapshot of {data.snapshot ? formatServerTime(data.snapshot.as_of, { timeStyle: "short" }) : "an earlier read"}.</strong> The latest read failed.</span>
@@ -106,12 +129,14 @@ export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPa
       )}
       {data.snapshot === null ? (
         <p className="rounded border p-3 text-sm">
-          No snapshot is available for this campaign: {NO_SNAPSHOT[data.reason ?? "no_snapshot"] ?? (data.reason ?? "no snapshot recorded").replaceAll("_", " ")}.
+          {data.reason === "repository_view_not_stored"
+            ? "The repository view is not stored for a finished campaign. Choose All repositories to read the campaign's frozen snapshot."
+            : <>No snapshot is available for this campaign: {NO_SNAPSHOT[data.reason ?? "no_snapshot"] ?? (data.reason ?? "no snapshot recorded").replaceAll("_", " ")}.</>}
         </p>
       ) : (
         <>
           <Recording data={data} />
-          <CampaignTiles snapshot={data.snapshot} />
+          <CampaignTiles snapshot={data.snapshot} teamWide={data.scope?.kind === "repository"} />
           <CampaignTimeWent time={data.snapshot.time_went} />
           <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />
           <CampaignFlow snapshot={data.snapshot} teamId={data.campaign.team?.id} />
@@ -124,11 +149,60 @@ export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPa
   );
 }
 
+// The route's own owner/name rule (backend campaign_page_service.REPOSITORY_PATTERN): only a value that fits it is sent.
+const usableRepository = (name: string) => name.length <= 200 && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name);
+
 export function CampaignPage() {
   const { campaignId } = useParams();
   // A campaign id is a positive whole number. Anything else cannot exist, so it sends no request.
   const valid = /^[1-9]\d{0,18}$/.test(campaignId ?? "");
-  const { refresh, ...state } = useObservation<CampaignPageResponse>(valid ? `factory/campaigns/${campaignId}/snapshot` : null);
+  const [params, setParams] = useSearchParams();
+  const raw = params.get("repository");
+  const scopeId = params.get("scope_id");
+  const chosen = raw !== null && usableRepository(raw) ? raw : null;
+  const base = valid ? `factory/campaigns/${campaignId}/snapshot` : null;
+  const whole = useObservation<CampaignPageResponse>(base);
+  const repo = useObservation<CampaignPageResponse>(base && chosen ? `${base}?repository=${encodeURIComponent(chosen)}` : null);
+  // Arriving from a repository filter (?scope_id=N): one read resolves the scope to its repository, which is then chosen.
+  const arriving = raw === null && scopeId !== null && /^[1-9]\d{0,9}$/.test(scopeId);
+  const detail = useObservation<RepositoryDetailResponse>(valid && arriving ? `factory/repositories/${scopeId}` : null);
+  const resolved = detail.data ? `${detail.data.repository.github.owner}/${detail.data.repository.github.name}` : null;
+  useEffect(() => {
+    if (!resolved) return;
+    setParams((current) => {
+      const next = new URLSearchParams(current);
+      next.delete("scope_id");
+      next.set("repository", resolved);
+      return next;
+    }, { replace: true });
+  }, [resolved, setParams]);
+
   if (!valid) return <p role="alert" className="rounded border border-destructive p-3 text-sm">{BAD}</p>;
-  return <CampaignView state={state} onRefresh={() => void refresh()} />;
+  const names = [...new Set((whole.data?.snapshot?.repositories ?? []).map((row) => row.repo))];
+  const option = chosen ? names.find((name) => name.toLowerCase() === chosen.toLowerCase()) ?? null : null;
+  const notIncluded = chosen !== null && repo.error !== null && repo.data === null; // the route refused it: 404
+  const notes: string[] = [];
+  if (raw !== null && chosen === null) notes.push("The repository in the address is not valid. Showing the whole campaign.");
+  if (notIncluded) notes.push(`This campaign does not include ${chosen}. Showing the whole campaign.`);
+  if (arriving && detail.error) notes.push("The repository of this filter could not be found. Showing the whole campaign.");
+  const select = (value: string) => setParams((current) => {
+    const next = new URLSearchParams(current);
+    next.delete("scope_id");
+    if (value) next.set("repository", value);
+    else next.delete("repository");
+    return next;
+  });
+  const picker = names.length >= 2 || chosen !== null
+    ? <RepositoryPicker names={names} value={chosen !== null && !notIncluded ? option ?? chosen : ""} onChange={select} /> : undefined;
+  const showRepository = chosen !== null && !notIncluded;
+  const { refresh: refreshWhole, ...wholeState } = whole;
+  const { refresh: refreshRepo, ...repoState } = repo;
+  const onRefresh = () => void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined]);
+  const state = showRepository ? repoState : wholeState;
+  return (
+    <CampaignView state={state} onRefresh={onRefresh} around={{
+      picker, notes, header: wholeState.data, repository: showRepository && repoState.data ? option ?? chosen : null,
+      recalculating: showRepository && !repoState.data ? option ?? chosen : null,
+    }} />
+  );
 }
