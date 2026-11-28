@@ -12,6 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from app.services.retro_diagnosis_service import StageDiagnosis
 from app.services.retro_stage_engine import AttemptStages, AttemptWindow, StageInterval, breakdown
 
 MINIMUM_SHARE = 0.10
@@ -42,6 +43,7 @@ class BottleneckStage(BaseModel):
     median_seconds: float
     small_sample: bool
     coverage: Coverage
+    diagnosis: StageDiagnosis | None = None  # additive (#1258): None in snapshots frozen before v9
 
 
 class BottleneckWindow(BaseModel):

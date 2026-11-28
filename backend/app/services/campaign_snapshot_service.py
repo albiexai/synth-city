@@ -68,6 +68,7 @@ from app.services.campaign_cost_service import CampaignCost, campaign_cost
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_upgrade_service as upgrade
 from app.services import factory_audit_service as audit
+from app.services import retro_diagnosis_service as diagnosis
 from app.services.factory_metrics_service import _coverage, _naive_utc
 from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.github_rate_limit_history import campaign_rate_limit_time
@@ -77,8 +78,9 @@ from app.services.retro_bottleneck_service import (
 
 FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v2 (#1395): missing delivery history is unknown; v3 (#1246): item time; v4 (#1419): where the time went
-# v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction; v9 (#1488): cost
-CALCULATION_VERSION = "campaign-snapshot-v9"
+# v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction
+# v9 (#1258): bottleneck diagnosis; v10 (#1488): campaign cost
+CALCULATION_VERSION = "campaign-snapshot-v10"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 30.0  # the Overview panel polls
@@ -531,6 +533,7 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs)
     friction = await _friction_measures(db, campaign, members, facts, coverage, as_of, gaps,
                                         [reason] if unknown else [], time_went, wait_durations, rate_limit)
+    bottlenecks = diagnosis.diagnose(bottlenecks, ci.check_outcomes if ci is not None else None)  # #1258
     cost_end = min(as_of, _naive_utc(campaign.finished_at)) if campaign.finished_at else as_of
     cost = await campaign_cost(db, campaign, started.replace(tzinfo=UTC), cost_end.replace(tzinfo=UTC))
     return Snapshot(

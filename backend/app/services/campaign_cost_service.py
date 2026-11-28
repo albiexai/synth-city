@@ -82,9 +82,10 @@ class _RosterSlot:
 
 async def _roster(db: AsyncSession, preset_id: int) -> list[_RosterSlot]:
     slots = (await db.execute(select(AgentTeamSlot.id, AgentTeamSlot.display_name, AgentTeamSlot.provider)
-                             .where(AgentTeamSlot.preset_id == preset_id, AgentTeamSlot.enabled.is_(True))
+                             .where(AgentTeamSlot.preset_id == preset_id)
                              .order_by(AgentTeamSlot.position, AgentTeamSlot.id))).all()
-    # Native activity already verifies the Agent Mail member, slot, provider, and pane binding and rejects reuse.
+    # Keep the full configured roster. An unavailable binding makes a slot unknown, regardless of its enabled status.
+    # Native activity supplies authenticated Mail bindings and records any duplicate native session ids.
     inputs = {entry[0]: entry[1:] for entry in await activity._team_inputs(db, preset_id)}
     roster = []
     for slot_id, name, provider in slots:

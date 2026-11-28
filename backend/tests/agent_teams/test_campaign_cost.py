@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from sqlalchemy import select
 
 from app.config import settings
 from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, MailAgentSession, MailTeamMember
@@ -12,7 +13,7 @@ from app.services import campaign_cost_service as costs
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import claude_activity_service
-from app.services.claude_cost_reader import CostReport, MemberCost, ModelUsage, UnlistedFolder
+from app.services.claude_cost_reader import CostReport, MemberCost, ModelUsage, UnattributedUsage, UnlistedFolder
 from app.services.pricing_service import PricingService
 from tests.agent_teams.test_campaign_record import FakeGithub, OPERATOR, T0, db, world  # noqa: F401
 from tests.agent_teams.test_claude_cost_reader import SA, SZ, _row, _session
@@ -72,15 +73,19 @@ async def test_real_readers_feed_the_mixed_team_snapshot(db, world, tmp_path, mo
     native_proc(codex, ["codex", "resume", SB])
     pi = await _slot(db, world.team, tmp_path / "c", "pi-cli", "Pi")
     now = T0.replace(tzinfo=UTC) + timedelta(hours=1)
-    _session(home, a, SA, [_row("attributed", now), _row("after-window", END.replace(tzinfo=UTC))])
+    _session(home, a, SA, [_row("before-start", T0.replace(tzinfo=UTC) - timedelta(minutes=1)),
+                           _row("attributed", now), _row("after-window", END.replace(tzinfo=UTC))])
     _session(home, a, SZ, [_row("unattributed", now)])
     _rollout(home / ".codex", SB, b, [_event(now, (100, 0, 10, 0, 110))])
     _rollout(home / ".codex", S1, outside, [_event(now, (900, 0, 10, 0, 910))])
     campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
     snapshot = await snapshots.build_snapshot(db, campaign, FakeGithub(), as_of=END, cached=False)
     cost = snapshot.model_dump(mode="json")["cost"]
+    prefix, version = snapshot.calculation_version.rsplit("-v", 1)
+    assert prefix == "campaign-snapshot" and int(version) >= 10
     assert (cost["coverage"], cost["members_known"], cost["members_total"]) == ("partial", 1, 3)
     assert cost["value_usd"] == pytest.approx(0.006525)
+    assert cost["prices_as_of"] == PricingService.PRICES_AS_OF.isoformat()
     assert cost["unknown_members"] == [{"member": "Codex", "reason": f"price_unknown:{MODEL}"},
                                        {"member": "Pi", "reason": "harness_not_read"}]
     assert "current_session_only" in cost["reasons"]
@@ -93,24 +98,33 @@ async def test_real_readers_feed_the_mixed_team_snapshot(db, world, tmp_path, mo
     public = snapshot.model_dump_json()
     assert all(private not in public for private in (SA, SB, SZ, S1, str(tmp_path), "after-window"))
 
-    await _slot(db, world.other, a, "claude-code", "Other team's slot", bind=False)
+    other = await _slot(db, world.other, a, "claude-code", "Other team's slot")
+    mail = await db.scalar(select(MailAgentSession).where(MailAgentSession.team_slot_id == other.id))
+    mail.cwd = str(outside)  # overlap visible only through the other team's configured workspace
+    await db.commit()
     shared = (await snapshots.build_snapshot(db, campaign, FakeGithub(), as_of=END, cached=False)).cost
     assert shared.value_usd == cost["value_usd"]
     assert shared.unattributed.model_dump() == {
         "events": None, "value_usd": None, "reasons": ["unattributed_workspace_shared"],
     }
+    other.repo_path, mail.cwd = str(outside), str(a)  # overlap visible only through the bound Mail session
+    await db.commit()
+    shared_mail = (await snapshots.build_snapshot(db, campaign, FakeGithub(), as_of=END, cached=False)).cost
+    assert shared_mail.unattributed == shared.unattributed
     native_proc(claude, ["claude", "--resume", SZ])
     changed = (await snapshots.build_snapshot(db, campaign, FakeGithub(), as_of=END, cached=False)).cost
     assert changed.value_usd is None
     assert changed.unknown_members[0].reason == "session_mismatch"
     native_proc(claude, ["claude", "--session-id", SA])
-    codex.enabled = pi.enabled = False
+    claude.enabled = codex.enabled = pi.enabled = False
+    campaign.status = "finished"
     campaign.finished_at = END
     await db.commit()
     finished = (await snapshots.build_snapshot(db, campaign, FakeGithub(),
                                                as_of=END + timedelta(hours=1), cached=False)).cost
-    assert (finished.members_total, finished.members_known, finished.coverage) == (1, 1, "partial")
+    assert (finished.members_total, finished.members_known, finished.coverage) == (3, 1, "partial")
     assert finished.value_usd == cost["value_usd"] and finished.members[0].events == 1
+    assert finished.unknown_members == snapshot.cost.unknown_members
 
 
 async def test_cost_does_not_fall_back_to_the_controllers_home_or_a_retired_roster(db, world, tmp_path, monkeypatch):
@@ -143,7 +157,8 @@ async def test_preserves_reader_reasons_without_an_invented_amount(
     slot = await _slot(db, world.team, tmp_path / "work", "codex-cli", "Codex", SB)
     native_proc(slot, ["codex", "resume", SB])
     models = [ModelUsage(reason.split(":", 1)[1], messages=1, cost_usd=None)] if reason.startswith("price_unknown:") else []
-    report = CostReport(PricingService.PRICES_AS_OF, [MemberCost(str(slot.id), models=models, unknown_reasons=[reason])], [],
+    report = CostReport(PricingService.PRICES_AS_OF, [MemberCost(str(slot.id), messages=len(models), models=models,
+                                                               unknown_reasons=[reason])], [],
                         members_priced=0, members_total=1,
                         unlisted=[UnlistedFolder([str(tmp_path / "work")], "native_log_unlisted")])
     monkeypatch.setattr(costs, "read_codex_usage", Mock(return_value=report))
@@ -151,6 +166,7 @@ async def test_preserves_reader_reasons_without_an_invented_amount(
     cost = await costs.campaign_cost(db, campaign, T0.replace(tzinfo=UTC), END.replace(tzinfo=UTC))
     assert (cost.value_usd, cost.coverage, cost.members_known) == (None, "unavailable", 0)
     assert cost.unknown_members[0].reason == public_reason and cost.members[0].reasons == [public_reason]
+    assert cost.members[0].events == (1 if models else None)
     assert "/private/model path" not in cost.model_dump_json()
     assert cost.unattributed.model_dump() == {"events": None, "value_usd": None, "reasons": ["native_log_unlisted"]}
 
@@ -165,7 +181,8 @@ async def test_empty_unbound_and_competing_slots_are_unknown(db, world, tmp_path
 
     empty = await read()
     assert (empty.members_total, empty.value_usd, empty.reasons) == (0, None, ["no_members"])
-    await _slot(db, world.team, tmp_path / "a", "claude-code", "Unbound", SA, bind=False)
+    unbound = await _slot(db, world.team, tmp_path / "a", "claude-code", "Unbound", SA, bind=False)
+    unbound.enabled = False
     await _slot(db, world.team, tmp_path / "b", "codex-cli", "Conflicting", SB)
     await _slot(db, world.other, tmp_path / "c", "codex-cli", "Other team", SB)
     unknown = await read()
@@ -177,3 +194,61 @@ async def test_empty_unbound_and_competing_slots_are_unknown(db, world, tmp_path
     monkeypatch.setattr(costs, "_roster", AsyncMock(side_effect=[roster, [replace(roster[0], name="new")]]))
     changed = await read()
     assert (changed.value_usd, changed.members_total, changed.reasons) == (None, None, ["binding_changed"])
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("stale_pane", "binding_unverified"), ("foreign_uid", "binding_unverified"),
+    ("different_session", "session_mismatch"), ("plain_without_rollout", "session_mismatch"),
+    ("plain_with_rollout", None),
+])
+async def test_codex_session_requires_recorded_process_identity(db, world, tmp_path, monkeypatch, native_proc,
+                                                               case, expected):
+    slot = await _slot(db, world.team, tmp_path / "work", "codex-cli", "Codex", SB)
+    if case.startswith("plain_"):
+        native_proc(slot, ["codex"])
+    else:
+        native_proc(slot, ["codex", "resume", S1 if case == "different_session" else SB])
+    if case == "stale_pane":
+        monkeypatch.setattr(costs.activity, "_process", lambda _: ("S", "other"))
+    if case == "plain_with_rollout":
+        rollout = _rollout(tmp_path / ".codex", SB, tmp_path / "work", [])
+        fds = costs.activity._PROC / str(slot.id) / "fd"
+        fds.mkdir()
+        (fds / "3").symlink_to(rollout)
+    [bound] = await costs._roster(db, world.team)
+    verified = costs._verify_session(bound, tmp_path, os.getuid() + int(case == "foreign_uid"))
+    assert (verified.reason, verified.session_id) == (expected, SB if expected is None else None)
+
+
+@pytest.mark.parametrize("case", ["wrong_provider", "two_bindings"])
+async def test_roster_requires_one_binding_for_its_own_provider(db, world, tmp_path, monkeypatch, case):
+    slot = await _slot(db, world.team, tmp_path / "work", "codex-cli", "Codex", SB)
+    bindings = [costs.activity.ActivityBinding(slot.id, "fixture", str(tmp_path / "work"))]
+    if case == "two_bindings":
+        bindings.append(costs.activity.ActivityBinding(slot.id + 1, "fixture", str(tmp_path / "work")))
+    provider = "claude-code" if case == "wrong_provider" else "codex-cli"
+    monkeypatch.setattr(costs.activity, "_team_inputs",
+                        AsyncMock(return_value=[(slot.id, provider, SB, bindings, False)]))
+    [row] = await costs._roster(db, world.team)
+    assert (row.workspace, row.session_id, row.reason) == (None, None, "binding_unverified")
+
+
+@pytest.mark.parametrize("overlap", ["parent", "subfolder"])
+async def test_unattributed_rejects_workspaces_overlapping_another_team(tmp_path, overlap):
+    workspace = tmp_path / "team" / "work"
+    foreign = workspace.parent if overlap == "parent" else workspace / "other"
+    usage = UnattributedUsage(str(workspace), SZ, 1, [ModelUsage("test", cost_usd=1.0)])
+    report = CostReport(PricingService.PRICES_AS_OF, [], [usage], 0, 0)
+    section = costs._unattributed((report, report), [str(foreign)])
+    assert section.model_dump() == {"events": None, "value_usd": None, "reasons": ["unattributed_workspace_shared"]}
+
+
+@pytest.mark.parametrize("unpriced", [False, True])
+async def test_unattributed_keeps_unknown_reasons_with_and_without_readable_usage(tmp_path, unpriced):
+    reason = f"price_unknown:{MODEL}" if unpriced else "native_log_unreadable"
+    models = [ModelUsage(MODEL, messages=1, cost_usd=None)] if unpriced else []
+    usage = UnattributedUsage(str(tmp_path), SZ, len(models), models, [reason])
+    report = CostReport(PricingService.PRICES_AS_OF, [], [usage], 0, 0)
+    empty = CostReport(PricingService.PRICES_AS_OF, [], [], 0, 0)
+    section = costs._unattributed((report, empty), [])
+    assert section.model_dump() == {"events": 1 if unpriced else None, "value_usd": None, "reasons": [reason]}
