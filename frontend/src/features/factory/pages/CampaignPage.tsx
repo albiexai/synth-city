@@ -3,14 +3,13 @@ import { Button } from "@/components/ui/button";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignPageResponse } from "@/types/factory";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
+import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
 import { useObservation, type ReadState } from "../reads";
 
-// #1491 (#1253 piece 2): the live campaign page, as one page for a live and a frozen campaign. This piece has the
-// header and the five headline tiles. Where the time went and the bottlenecks come next (#1492, #1493). There is no
-// Ask or Finish control and no repository picker here (#1475, #1261, #1254). It reads recorded data only.
+// Campaign snapshots use the same read-only page for live and frozen campaigns.
 
 const STATUS = { active: "Live", finishing: "Finishing", finished: "Finished" } as const;
 const BAD = "This campaign does not exist.";
@@ -108,6 +107,7 @@ export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPa
         <>
           <Recording data={data} />
           <CampaignTiles snapshot={data.snapshot} />
+          <CampaignTimeWent time={data.snapshot.time_went} />
         </>
       )}
     </div>

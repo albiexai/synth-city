@@ -21,6 +21,21 @@ const friction = (over = {}) => ({
   decision_waits: metric("decision_waits", 23, { counting_unit: "wait" }),
   decision_wait_seconds: metric("decision_wait_seconds", 24480, { counting_unit: "second" }), ...over,
 })
+const stage = (group: string, name: string, actor: string, seconds: number, attempts: number, coverage = "full") => ({
+  group, stage: name, actor, share_seconds: seconds, wall_seconds: seconds * 2, attempts, coverage, basis: null,
+})
+const timeWent = (over = {}) => ({
+  items: 3, attempts: 4, unknown_items: 0, unattributed: 0, total_seconds: 14400,
+  groups: { waiting: 3600, process: 1800, active: 7200 },
+  group_coverage: { waiting: "full", process: "full", active: "full" },
+  unaccounted_seconds: 1800, overlap_seconds: 1200, coverage: "full", unknown_reasons: [],
+  stages: [
+    stage("waiting", "decision", "leader", 3600, 2),
+    stage("process", "required_check", "org/repo:Product CI gate", 1800, 4),
+    stage("active", "building", "owner", 7200, 3),
+  ],
+  ...over,
+})
 function snapshot(over: Record<string, unknown> = {}) {
   return {
     campaign_id: 41, started_at: "2026-11-26T08:00:00", as_of: AS_OF,
@@ -98,6 +113,78 @@ describe("the campaign page header", () => {
     mount()
     expect(await screen.findByText(/does not exist/)).toBeInTheDocument()
     expect(fixture.requests.filter((r) => r.path.startsWith("factory/campaigns/"))).toHaveLength(0)
+  })
+})
+
+describe("where the time went", () => {
+  const section = () => screen.findByRole("region", { name: "Where the time went" })
+  const stageRow = (name: RegExp) => screen.getByRole("row", { name })
+
+  it.each(["live", "frozen"])("reconciles the split and compares the credited stages on one scale in a %s snapshot", async (source) => {
+    open(page({ source, snapshot: snapshot({ time_went: timeWent() }) }))
+    mount()
+    const view = within(await section())
+    expect(view.getByText(/4 h of recorded item time/)).toBeInTheDocument()
+    const split = view.getByRole("img", { name: "Recorded item time by group" })
+    expect(Array.from(split.children, (segment) => (segment as HTMLElement).style.width))
+      .toEqual(["25%", "12.5%", "50%", "12.5%"])
+
+    const decisions = stageRow(/Leader decisions/)
+    const checks = stageRow(/Required checks/)
+    const building = stageRow(/Building/)
+    expect(decisions.querySelector("[style]")).toHaveStyle({ width: "50%" })
+    expect(checks.querySelector("[style]")).toHaveStyle({ width: "25%" })
+    expect(building.querySelector("[style]")).toHaveStyle({ width: "100%" })
+    expect(within(decisions).getByRole("cell", { name: "1 h" })).toBeInTheDocument()
+    expect(within(checks).getByRole("cell", { name: "org/repo:Product CI gate" })).toBeInTheDocument()
+    expect(within(checks).getByRole("cell", { name: "4" })).toBeInTheDocument()
+    expect(within(building).getByRole("cell", { name: "50%" })).toBeInTheDocument()
+    expect(stageRow(/Unaccounted/)).toHaveTextContent("30 min")
+    fireEvent.click(view.getByRole("link", { name: "Audit log" }))
+    expect(await screen.findByRole("heading", { name: "Audit page stub" })).toBeInTheDocument()
+  })
+
+  it("keeps partial timings explicit and suppresses unavailable stage values", async () => {
+    open(page({ snapshot: snapshot({ time_went: timeWent({
+      coverage: "partial", unknown_items: 1, unknown_reasons: ["decision_waits: recording_started_late"],
+      groups: { waiting: 3600, process: null, active: 0 },
+      group_coverage: { waiting: "partial", process: "unavailable", active: "partial" },
+      stages: [stage("waiting", "decision", "leader", 3600, 2, "partial"),
+        stage("process", "required_check", "org/repo:Product CI gate", 28800, 1, "unavailable"),
+        stage("active", "building", "owner", 0, 0, "partial")],
+    }) }) }))
+    mount()
+    const view = within(await section())
+    expect(view.getByText(/partial coverage/i)).toHaveTextContent(/1 item.*recording started late/i)
+    expect(stageRow(/Leader decisions/)).toHaveTextContent(/1 h.*partial/i)
+    expect(stageRow(/Leader decisions/).querySelector("[style]")).toHaveStyle({ width: "100%" })
+    expect(stageRow(/Required checks/)).toHaveTextContent(/unknown/i)
+    expect(stageRow(/Required checks/)).not.toHaveTextContent("8 h")
+    expect(stageRow(/Required checks/).querySelector("[style]")).toBeNull()
+    expect(stageRow(/Building/)).toHaveTextContent(/partial/i)
+    expect(stageRow(/Building/)).not.toHaveTextContent("under 1 min")
+    expect(view.queryByText("25%")).not.toBeInTheDocument()
+    expect(Array.from(view.getByRole("img").children, (segment) => (segment as HTMLElement).style.width))
+      .toEqual(["25%", "12.5%"])
+    expect(view.getByText(/unfilled part of the bar has unavailable stage attribution/)).toBeInTheDocument()
+  })
+
+  it.each([
+    { time_went: undefined },
+    { time_went: timeWent({ coverage: "unavailable", total_seconds: null, groups: {}, unaccounted_seconds: null,
+      stages: [], unknown_items: 1, unknown_reasons: ["no_attempt_recorded"] }) },
+  ])("shows unknown without a chart when item time is missing", async ({ time_went }) => {
+    open(page({ source: "frozen", snapshot: snapshot({ time_went }) }))
+    mount()
+    const view = within(await section())
+    expect(view.getByText(/unknown.*item time/i)).toBeInTheDocument()
+    expect(view.queryByRole("img")).not.toBeInTheDocument()
+    expect(view.queryByText(/under 1 min|0 s/)).not.toBeInTheDocument()
+    expect(view.getByRole("link", { name: "Audit log" })).toHaveAttribute("href", "/insights/audit")
+    if (time_went) {
+      expect(view.getByRole("table")).toHaveTextContent(/Waiting on someone\s*Unknown.*Process\s*Unknown.*Active\s*Unknown/)
+      expect(stageRow(/Unaccounted/)).toHaveTextContent("Unknown")
+    }
   })
 })
 
