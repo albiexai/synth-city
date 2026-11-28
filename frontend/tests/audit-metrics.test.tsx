@@ -53,6 +53,8 @@ function stubFetch(keys?: KeyList) {
     // The page table reads. The "Needs a look" refusal reads (#520) carry event_kind.
     audit: () => calls.filter((call) => call.url.pathname.endsWith("/factory/audit-events")
       && !call.url.searchParams.has("event_kind")),
+    changes: () => calls.filter((call) => call.url.pathname.endsWith("/factory/audit-events")
+      && call.url.searchParams.get("event_kind") === "policy_change"),
     refusals: () => calls.filter((call) => call.url.pathname.endsWith("/factory/audit-events")
       && call.url.searchParams.get("event_kind") === "continuation_request"),
   };
@@ -153,6 +155,31 @@ afterEach(() => {
 });
 
 describe("AuditMetricsPage at the HTTP boundary", () => {
+  it("bounds campaign change events by team and start/end without filtering safe metrics", async () => {
+    const stub = stubFetch();
+    const from = "2026-11-22T00:00:00Z";
+    const to = "2026-11-28T11:40:00Z";
+    window.history.replaceState({}, "", `/insights/audit?campaignTeam=9&campaignFrom=${from}&campaignTo=${to}#events`);
+    setOperatorToken("synthetic-operator");
+    try {
+      render(<AuditMetricsPage />);
+      await waitFor(() => expect(stub.metrics()).toHaveLength(1));
+      expect(stub.metrics()[0].url.searchParams.has("team_id")).toBe(false);
+      stub.metrics()[0].respond(windowBody("campaign"));
+      await waitFor(() => expect(stub.changes()).toHaveLength(1));
+      const { url, headers } = stub.changes()[0];
+      expect(url.searchParams.get("team_id")).toBe("9");
+      expect(url.searchParams.get("occurred_after")).toBe(from);
+      expect(url.searchParams.get("occurred_before")).toBe(to);
+      expect(headers["X-Synth-City-Operator-Token"]).toBe("synthetic-operator");
+      expect(stub.audit()).toHaveLength(0);
+      stub.changes()[0].respond(eventsBody("campaign"));
+      expect(await screen.findByText(/Showing configuration changes in the campaign window/)).toBeInTheDocument();
+    } finally {
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
   it("renders metrics, coverage, explanations and named safe snapshot values", async () => {
     const stub = stubFetch();
     setOperatorToken("synthetic-operator");
