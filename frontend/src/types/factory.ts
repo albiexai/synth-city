@@ -414,6 +414,49 @@ export type CampaignHealthResponse = {
   bottleneck: HealthBottleneckWindow | null;
   bottleneck_reason: string | null;
 };
+// #1253 piece 1: GET /factory/campaigns/{id}/snapshot. A number that is not recorded is null with reasons, never 0.
+// The page reads only the sections that it shows. ``cost`` is optional: the cost headline (#1488) adds it.
+export type SnapshotMetric = {
+  name: string;
+  counting_unit: string;
+  value: number | null;
+  sample_count: number;
+  unknown_count: number;
+  unknown_reasons: string[];
+  source: string;
+  coverage: string;
+};
+export type SnapshotRecordedCoverage = { measure: string; started_at: string | null; covered: boolean; reason: string | null };
+export type SnapshotFriction = {
+  hand_merges: SnapshotMetric;
+  decision_waits: SnapshotMetric;
+  decision_wait_seconds: SnapshotMetric;
+};
+export type CampaignSnapshot = {
+  campaign_id: number;
+  started_at: string;
+  as_of: string;
+  metrics: SnapshotMetric[];
+  recorded_coverage: SnapshotRecordedCoverage[];
+  item_time: HealthItemTime | null;
+  friction: SnapshotFriction | null;
+  cost?: HealthCost | null;
+};
+export type CampaignPageResponse = {
+  schema_version: 1;
+  campaign: {
+    id: number;
+    selector: string;
+    status: CampaignStatus;
+    started_at: string;
+    finished_at: string | null;
+    team: TeamReference | null;
+  };
+  source: "live" | "frozen" | "unavailable";
+  frozen_at: string | null;
+  snapshot: CampaignSnapshot | null;
+  reason: string | null;
+};
 export type CampaignListResponse = {
   schema_version: 1;
   generated_at: string;
