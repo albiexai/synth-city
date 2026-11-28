@@ -26,10 +26,12 @@ const stageLabel = (stage: HealthBottleneckStage) => {
 };
 const groupLabel = (stage: HealthBottleneckStage) => (stage.group === "waiting" ? "Waiting on someone" : "Process");
 const percent = (share: number) => `${Math.round(share * 100)}%`;
-/** A share below the cutoff never rounds up to it: near the cutoff it shows one decimal, rounded down. */
-const shareText = (share: number, minShare: number) => {
+/** The share of a stage. The ranking service decides which stages qualify, so a ranked stage always shows its rounded
+ * share, also when the share serializes a hair under the cutoff. Only a stage that it did not qualify shows one
+ * decimal, rounded down, so that it never reads as the cutoff. */
+const shareText = (share: number, minShare: number, qualified: boolean) => {
   const rounded = Math.round(share * 100);
-  return share < minShare && rounded >= Math.round(minShare * 100) ? `${Math.floor(share * 1000) / 10}%` : `${rounded}%`;
+  return !qualified && share < minShare && rounded >= Math.round(minShare * 100) ? `${Math.floor(share * 1000) / 10}%` : `${rounded}%`;
 };
 const items = (count: number) => `${count} ${count === 1 ? "item" : "items"}`;
 const total = (window: HealthBottleneckWindow) => (window.credited_seconds === null ? "unknown" : formatDuration(window.credited_seconds));
@@ -61,7 +63,7 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
     `Window: ${window.label}`,
     `Stage: ${stageName(stage)} (${stage.group === "waiting" ? "waiting on someone" : "process"})`,
     `Actor: ${stage.actor}`,
-    `Time: ${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, minShare)} of waiting and process time (${denominator(window)})`,
+    `Time: ${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, minShare, true)} of waiting and process time (${denominator(window)})`,
     `Items: ${stage.items}`,
     `Median per item: ${formatDuration(stage.median_seconds)}`,
     ...(stage.small_sample ? ["Small sample: yes"] : []),
@@ -105,7 +107,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew }: {
             {isNew && <> · <span className="rounded border px-1.5">New since your last visit</span></>}
           </p>
           <p className="text-sm wrap-anywhere">
-            {formatDuration(stage.credited_seconds)} · {shareText(stage.share, minShare)} of waiting and process time · {items(stage.items)}
+            {formatDuration(stage.credited_seconds)} · {shareText(stage.share, minShare, true)} of waiting and process time · {items(stage.items)}
           </p>
           <p className="text-xs text-muted-foreground">
             median {formatDuration(stage.median_seconds)} per item
@@ -168,7 +170,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId }: { snapshot: Campai
               {window.stages.length > SHOWN && (
                 <p className="text-xs text-muted-foreground wrap-anywhere">
                   Also above the thresholds:{" "}
-                  {window.stages.slice(SHOWN).map((stage) => `${stageLabel(stage)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share)} · ${items(stage.items)})`).join(" · ")}
+                  {window.stages.slice(SHOWN).map((stage) => `${stageLabel(stage)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share, true)} · ${items(stage.items)})`).join(" · ")}
                 </p>
               )}
             </>
@@ -179,7 +181,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId }: { snapshot: Campai
               {largest && (
                 <span className="block text-xs text-muted-foreground">
                   {window.state === "unknown" ? "Largest observed so far" : "Largest so far"}: {stageLabel(largest)} ·{" "}
-                  {formatDuration(largest.credited_seconds)} · {shareText(largest.share, section.minimum_share)} of waiting and process time · {items(largest.items)}
+                  {formatDuration(largest.credited_seconds)} · {shareText(largest.share, section.minimum_share, false)} of waiting and process time · {items(largest.items)}
                   {largest.small_sample && " · small sample"}
                 </span>
               )}

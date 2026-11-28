@@ -312,6 +312,27 @@ describe("review 518", () => {
     expect(top).not.toHaveTextContent(/\b10% of waiting and process time/);
   });
 
+  it("shows a stage that the server qualified as the cutoff, even when its share serializes just under it", async () => {
+    // Five items of 10.001 s of decision wait and 90.009 s of check time: exactly one tenth, serialized as 0.09999999999999999.
+    open(page({ bottlenecks: bottlenecks({ stages: [stage({ key: "k1", actor: "e2e", group: "process", stage: "required_check", share: 0.9 }),
+      stage({ share: 0.09999999999999999 })] }) }));
+    mount();
+    const top = await section();
+    expect(card(top, /Leader/)).toHaveTextContent(/10% of waiting and process time/);
+    expect(card(top, /Leader/)).not.toHaveTextContent(/9\.9%/);
+    fireEvent.click(within(card(top, /Leader/)).getByRole("button", { name: "Copy evidence" }));
+    await waitFor(() => expect(clipboard.writeText).toHaveBeenCalled());
+    expect(clipboard.writeText.mock.calls[0][0]).toContain("· 10% of waiting and process time");
+    expect(clipboard.writeText.mock.calls[0][0]).not.toContain("9.9%");
+  });
+
+  it("shows a qualified stage in the other-stages line as the cutoff too", async () => {
+    open(page({ bottlenecks: bottlenecks({ stages: [stage({ key: "a", actor: "A" }), stage({ key: "b", actor: "B" }), stage({ key: "c", actor: "C" }),
+      stage({ key: "d", actor: "D", share: 0.09999999999999999 })] }) }));
+    mount();
+    expect(await section()).toHaveTextContent(/Waiting for D \(decision\) \(.* · 10% · 14 items\)/);
+  });
+
   it("shows a share exactly at the cutoff as the cutoff, and the card and the copied text agree", async () => {
     open(page({ bottlenecks: bottlenecks({ stages: [stage({ share: 0.1 })] }) }));
     mount();
