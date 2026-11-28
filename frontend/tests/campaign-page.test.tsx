@@ -213,6 +213,19 @@ describe("the five headline tiles", () => {
     const time = tile("Item time, dispatch to merge")
     expect(time).toHaveTextContent(/0-100 lines: unknown · dispatch not recorded · 0 of 2 timed/)
     expect(time).toHaveTextContent(/101-400 lines: unknown · dispatch not recorded · 0 of 1 timed/)
+    // The section says unavailable, so the tile says unavailable: "partial" is for partial coverage only.
+    expect(time).toHaveTextContent(/unavailable/)
+    expect(time).not.toHaveTextContent(/partial/)
+  })
+
+  it("labels an unavailable figure unavailable and a partial one partial", async () => {
+    const unavailable = { coverage: "unavailable", unknown_count: 3 }
+    open(page({ snapshot: snapshot({ metrics: [metric("issues_in_scope", 63), metric("merged", 41), metric("deferred", 3),
+      metric("closed_without_delivery", 1, unavailable)] }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    expect(tile("Merged against scope")).toHaveTextContent(/1 closed without delivery \(unavailable, 3 unknown\)/)
+    expect(tile("Merged against scope")).not.toHaveTextContent(/partial/)
   })
 
   it("shows the generic unknown state when no band holds an item", async () => {

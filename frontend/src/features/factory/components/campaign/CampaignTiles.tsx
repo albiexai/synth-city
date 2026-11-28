@@ -24,7 +24,10 @@ function Unknown({ reasons }: { reasons: string[] }) {
   );
 }
 
-const Partial = () => <span className="rounded border px-1.5 text-xs text-muted-foreground">partial</span>;
+/** The recorded coverage, in its own word: partial or unavailable. Never "partial" for an unavailable figure. */
+const Coverage = ({ coverage }: { coverage: string }) => (
+  <span className="rounded border px-1.5 text-xs text-muted-foreground">{coverage}</span>
+);
 const Note = ({ children }: { children: React.ReactNode }) => (
   <span className="block text-xs text-muted-foreground wrap-anywhere">{children}</span>
 );
@@ -40,7 +43,7 @@ function Tile({ name, children }: { name: string; children: React.ReactNode }) {
 
 /** What a figure's own sample says about it: a partial one gives how many outcomes are unknown. */
 const caveat = (metric: SnapshotMetric) =>
-  metric.coverage === "full" ? "" : ` (partial${metric.unknown_count > 0 ? `, ${metric.unknown_count} unknown` : ""})`;
+  metric.coverage === "full" ? "" : ` (${metric.coverage}${metric.unknown_count > 0 ? `, ${metric.unknown_count} unknown` : ""})`;
 
 const named = (snapshot: CampaignSnapshot, name: string) => snapshot.metrics.find((metric) => metric.name === name) ?? null;
 
@@ -51,7 +54,7 @@ const Count = ({ metric }: { metric: SnapshotMetric | null }) =>
   ) : (
     <>
       <strong className="text-2xl">{metric.value}</strong>
-      {metric.coverage !== "full" && <> <Partial /></>}
+      {metric.coverage !== "full" && <> <Coverage coverage={metric.coverage} /></>}
     </>
   );
 
@@ -114,7 +117,7 @@ function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
             ))}
           </ul>
           {item.coverage !== "full" && (
-            <Note><Partial /> {item.unknown_reasons.length > 0 && reasonsText(item.unknown_reasons)}</Note>
+            <Note><Coverage coverage={item.coverage} /> {item.unknown_reasons.length > 0 && reasonsText(item.unknown_reasons)}</Note>
           )}
         </>
       )}
@@ -136,7 +139,7 @@ function Cost({ cost }: { cost: HealthCost }) {
         <Unknown reasons={cost.reasons} />
       ) : (
         <>
-          <strong className="text-2xl">≈ {money(cost.value_usd)}</strong> {cost.coverage !== "full" && <Partial />}
+          <strong className="text-2xl">≈ {money(cost.value_usd)}</strong> {cost.coverage !== "full" && <Coverage coverage={cost.coverage} />}
         </>
       )}
       {line && <Note>{line}</Note>}
