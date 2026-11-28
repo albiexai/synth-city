@@ -448,3 +448,69 @@ describe("flow and size", () => {
     expect(screen.getByRole("region", { name: "Size" })).toHaveTextContent("Unknown · size was not recorded");
   });
 });
+
+describe("CI and friction", () => {
+  const seconds = (name: string, value: number | null, over = {}) =>
+    metric(name, value, { counting_unit: "second", sample_count: 8, ...over });
+  const check = (over = {}) => ({
+    repository: "team/app", app_id: 11, app_slug: "github-actions", check_name: "Pipeline",
+    median_seconds: seconds("median_seconds", 180), p85_seconds: seconds("p85_seconds", 240),
+    queue_seconds: seconds("median_queue_seconds", 60), runner_seconds: seconds("runner_seconds", 600), ...over,
+  });
+
+  it.each(["live", "frozen"])("renders source-qualified CI and friction on %s reads", async (source) => {
+    const required = check();
+    const nonRequired = check({ repository: "team/site", app_id: 23, app_slug: "cloudflare-pages",
+      queue_seconds: seconds("median_queue_seconds", null, { sample_count: 0, unknown_count: 8,
+        unknown_reasons: ["ci_does_not_report_queue_time"], coverage: "unavailable" }) });
+    const ci = {
+      observed_checks: metric("observed_checks", 16, { counting_unit: "check_run", sample_count: 16 }),
+      required_checks: [required], non_required_checks: [nonRequired], slowest_required_check: required,
+      check_outcomes: [
+        { ...required, reruns: metric("reruns", 2), flaky_heads: metric("flaky_heads", 1) },
+        { ...nonRequired, reruns: metric("reruns", 0), flaky_heads: metric("flaky_heads", 0) },
+      ],
+      item_time_share: metric("ci_item_time_share", 0.19, { counting_unit: "fraction" }),
+      queue_under_load: { quiet_queue_seconds: seconds("quiet_queue_seconds", 0),
+        loaded_queue_seconds: seconds("loaded_queue_seconds", null,
+          { sample_count: 0, coverage: "unavailable", unknown_reasons: ["no_observations"] }) },
+    };
+    const frictionData = friction({
+      outside_merges: [{ artifact: "team/app/pull/23", merged_by: "reviewer", merged_by_type: "User" },
+        { artifact: "javascript:alert(1)", merged_by: null, merged_by_type: null }],
+      rate_limited_time: seconds("rate_limited_seconds", 0),
+      agent_errors: metric("agent_errors", 2, { coverage: "partial", unknown_count: 1,
+        unknown_reasons: ["blocking_audit_event_unattributed"] }),
+    });
+    open(page({ source, frozen_at: source === "frozen" ? AS_OF : null, snapshot: snapshot({ ci, friction: frictionData }) }));
+    mount();
+    const ciRegion = within(await screen.findByRole("region", { name: "CI" }));
+    expect(ciRegion.getByText("19%")).toBeInTheDocument();
+    expect(ciRegion.getByText(/Inferred from overlapping/)).toBeInTheDocument();
+    expect(ciRegion.getByText("0 min")).toBeInTheDocument();
+    const requiredList = within(ciRegion.getByRole("list", { name: "Required checks" }));
+    expect(requiredList.getByText(/team\/app · github-actions · App ID 11/)).toBeInTheDocument();
+    expect(requiredList.getByText("3 min")).toBeInTheDocument();
+    expect(requiredList.getByText("4 min")).toBeInTheDocument();
+    const optionalList = within(ciRegion.getByRole("list", { name: "Non-required checks" }));
+    expect(optionalList.getByText(/team\/site · cloudflare-pages · App ID 23/)).toBeInTheDocument();
+    expect(optionalList.getByText("10 min")).toBeInTheDocument();
+    expect(optionalList.getByText("Unknown", { exact: true })).toBeInTheDocument();
+    expect(optionalList.getByText(/n = 0 · unavailable coverage · 8 unknown · ci does not report queue time/)).toBeInTheDocument();
+    expect(within(ciRegion.getByRole("list", { name: "Check outcomes" })).getAllByText("Flaky heads")).toHaveLength(2);
+
+    const frictionRegion = within(screen.getByRole("region", { name: "Friction" }));
+    expect(frictionRegion.getByText("0 min")).toBeInTheDocument();
+    expect(frictionRegion.getByText(/partial coverage · 1 unknown · blocking audit event unattributed/)).toBeInTheDocument();
+    expect(frictionRegion.getByRole("link", { name: "team/app#23" })).toHaveAttribute("href", "https://github.com/team/app/pull/23");
+    expect(frictionRegion.getByText("Pull request link unavailable")).toBeInTheDocument();
+    expect(frictionRegion.getAllByRole("link")).toHaveLength(1);
+  });
+
+  it("labels CI and friction unknown on a snapshot that lacks the sections", async () => {
+    open(page({ source: "frozen", snapshot: snapshot({ friction: null }) }));
+    mount();
+    expect(await screen.findByRole("region", { name: "CI" })).toHaveTextContent("Unknown · CI was not recorded");
+    expect(screen.getByRole("region", { name: "Friction" })).toHaveTextContent("Unknown · friction was not recorded");
+  });
+});

@@ -3,7 +3,9 @@ import { Button } from "@/components/ui/button";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignPageResponse } from "@/types/factory";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
+import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
+import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignSize } from "../components/campaign/CampaignSize";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
 import { ReadStatus } from "../components/ReadStatus";
@@ -113,6 +115,8 @@ export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPa
           <CampaignTiles snapshot={data.snapshot} />
           <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />
           <CampaignFlow snapshot={data.snapshot} teamId={data.campaign.team?.id} />
+          <CampaignCI ci={data.snapshot.ci} />
+          <CampaignFriction friction={data.snapshot.friction} />
           <CampaignSize size={data.snapshot.size} />
         </>
       )}
