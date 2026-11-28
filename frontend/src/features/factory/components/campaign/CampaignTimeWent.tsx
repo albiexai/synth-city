@@ -163,7 +163,7 @@ export function CampaignTimeWent({ time }: { time?: SnapshotTimeWent | null }) {
   return (
     <section aria-labelledby={heading} className="min-w-0 space-y-3 rounded-lg border bg-card p-3 sm:p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h4 id={heading} className="text-base font-semibold">Where the time went</h4>
+        <h3 id={heading} className="text-lg font-semibold">Where the time went</h3>
         <Link className={`text-sm ${anchor}`} to="/insights/audit">Audit log</Link>
       </div>
       {known && time ? (

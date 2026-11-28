@@ -2,6 +2,7 @@ import { Link, useParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignPageResponse } from "@/types/factory";
+import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
 import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
 import { ReadStatus } from "../components/ReadStatus";
@@ -108,6 +109,7 @@ export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPa
           <Recording data={data} />
           <CampaignTiles snapshot={data.snapshot} />
           <CampaignTimeWent time={data.snapshot.time_went} />
+          <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />
         </>
       )}
     </div>
