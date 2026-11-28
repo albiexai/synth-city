@@ -17,7 +17,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.database import (
+    GithubOwnerObservationPause,
     MailMessage,
+    OperationsFinding,
     AgentTeamPreset,
     AgentTeamSlot,
     Base,
@@ -35,8 +37,8 @@ from app.services import factory_audit_service as audit
 from app.services.campaign_snapshot_service import MeasureCoverageEntry, _time_went
 from app.services.decision_wait_service import record_wait_ended, record_wait_started
 from app.services.github_dispatch_service import observe_work_lifecycle
-from app.services.retro_attempt_collector import _wait_facts, collect_team_attempts
-from app.services.retro_stage_engine import WaitFacts, breakdown
+from app.services.retro_attempt_collector import CollectedAttempt, _factory_spans, _wait_facts, collect_team_attempts
+from app.services.retro_stage_engine import AttemptWindow, WaitFacts, breakdown
 
 T0 = datetime(2026, 11, 20, 9, 0)
 LABEL = "from campaign membership; ready time not recorded"
@@ -756,3 +758,199 @@ async def test_an_unended_decision_wait_has_no_outcome(db):
     (attempt,) = (await _collect(db, team)).attempts
     (wait,) = [i for i in attempt.intervals if i.stage == "decision"]
     assert wait.wait == WaitFacts("initial_plan", None, "other")
+
+
+# #1497: when the effort limit or ceiling was reached, and the attempt's recorded factory-caused spans
+def _observation(item, created, *, paused=None, resumed=None, status="waiting", deadline=200):
+    return GithubOwnerObservationPause(work_item_id=item.id, wait_key=f"k{created}", authority_sha256="a", status=status,
+                                       deadline=_at(deadline), paused_at=_at(paused) if paused is not None else None,
+                                       resumed_at=_at(resumed) if resumed is not None else None,
+                                       notice_status="sent", created_at=_at(created))
+
+
+def _poll(first, resolved=None, *, repo="example/repo"):
+    return OperationsFinding(kind="poll_rolled_back", subject=f"repo:{repo}", detail="d", status="open",
+                             occurrences=1, first_seen_at=_at(first), last_seen_at=_at(first),
+                             resolved_at=_at(resolved) if resolved is not None else None)
+
+
+def _factory(attempt):
+    return sorted((source, (start - T0) / timedelta(minutes=1), (end - T0) / timedelta(minutes=1))
+                  for source, start, end in attempt.factory_spans)
+
+
+async def test_an_attempt_records_when_its_effort_limit_was_reached_and_its_factory_spans(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    key = _key(item, 1)
+    await _wait(db, "provider", "p1", _at(10), _at(20), item=item, after={"provider": "codex-cli"},
+                snapshot={"launch_attempt": key})
+    await _wait(db, "pause", "x1", _at(60), _at(65), item=item, after={"awaited_role": "operator"})
+    first = _observation(item, 22, paused=25, status="paused")  # waiting until it paused
+    second = _observation(item, 30, status="ended")  # waiting until its recorded end
+    db.add_all([first, second, _poll(40, 45), _poll(42, repo="other/repo")])  # one finding row per repository
+    await db.flush()
+    await _ev(db, "observation_wait_ended", _at(33), item=item, op=f"observation_wait_ended:{second.id}",
+              after={"status": "ended", "wait_pause_id": second.id})
+    await _wait(db, "effort", "m1", _at(50), _at(55), item=item, after={"awaited_role": "leader"})
+    await _wait(db, "ceiling", "c1", _at(70), _at(75), item=item, after={"awaited_role": "supervisor"},
+                snapshot={"launch_attempt": key})
+    (attempt,) = (await _collect(db, team)).attempts
+    assert attempt.limit_reached_at == _at(50)  # the earlier of its effort and ceiling waits
+    assert _factory(attempt) == [  # the first row is still paused: to the observation (V1 review 6100372271)
+        ("observation_paused", 25, 120), ("observation_paused", 60, 65), ("observation_waiting", 22, 25),
+        ("observation_waiting", 30, 33), ("poll_rolled_back", 40, 45), ("provider_blocked", 10, 20)]
+
+
+async def test_a_ceiling_alone_marks_the_limit_and_spans_are_clipped_to_the_attempt(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    db.add(_poll(-30, 5))  # began before the attempt's window
+    await db.flush()
+    await _wait(db, "ceiling", "c1", _at(70), _at(75), item=item, after={"awaited_role": "supervisor"},
+                snapshot={"launch_attempt": _key(item, 1)})
+    (attempt,) = (await _collect(db, team)).attempts
+    assert attempt.limit_reached_at == _at(70)
+    assert _factory(attempt) == [("poll_rolled_back", 0, 5)]  # from the recorded dispatch, not before it
+
+
+async def test_an_unresolved_poll_rollback_runs_to_the_observation(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    db.add(_poll(100))
+    await db.flush()
+    (attempt,) = (await _collect(db, team)).attempts
+    assert _factory(attempt) == [("poll_rolled_back", 100, 120)]
+
+
+async def test_an_attempt_that_never_reached_its_limit_has_none(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    (attempt,) = (await _collect(db, team)).attempts
+    assert (attempt.limit_reached_at, attempt.factory_spans) == (None, [])
+
+
+
+# V1 review 6100372271
+async def test_a_limit_reached_and_resolved_at_once_still_marks_the_limit(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _wait(db, "effort", "m1", _at(20), _at(20), item=item, after={"awaited_role": "leader"})
+    (attempt,) = (await _collect(db, team)).attempts
+    assert attempt.limit_reached_at == _at(20)
+
+
+@pytest.mark.parametrize("family", ["ceiling", "effort"])  # placed by its launch, and by time
+async def test_a_limit_reached_at_the_observation_marks_the_limit(db, family):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _wait(db, family, "c1", _at(120), item=item, after={"awaited_role": "supervisor"},
+                snapshot={"launch_attempt": _key(item, 1)})
+    (attempt,) = (await _collect(db, team)).attempts
+    assert attempt.limit_reached_at == _at(120)
+
+
+async def test_an_attempt_before_the_campaign_start_keeps_its_earlier_factory_spans(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _wait(db, "provider", "p1", _at(2), _at(8), item=item, after={"provider": "codex-cli"},
+                snapshot={"launch_attempt": _key(item, 1)})
+    await _wait(db, "pause", "x1", _at(4), _at(12), item=item, after={"awaited_role": "operator"})
+    (attempt,) = (await _collect(db, team, start=10)).attempts
+    assert _factory(attempt) == [("observation_paused", 4, 12), ("provider_blocked", 2, 8)]
+
+
+async def test_a_resumed_observation_contributes_its_paused_stretch(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    db.add(_observation(item, 2, paused=3, resumed=18, status="resumed"))
+    await db.flush()
+    (attempt,) = (await _collect(db, team)).attempts
+    assert _factory(attempt) == [("observation_paused", 3, 18), ("observation_waiting", 2, 3)]
+
+
+
+# V1 review 6100440758: a failed attempt ends at 10 and its retry is dispatched at 20 (its window opens at 10)
+def _retry_pair(item):
+    first = CollectedAttempt(item_id=item.id, launch_attempt="L1", dispatched_at=_at(0), opened_at=_at(0),
+                             window=AttemptWindow(_at(0), _at(10)))
+    retry = CollectedAttempt(item_id=item.id, launch_attempt="L2", dispatched_at=_at(20), opened_at=_at(10),
+                             window=AttemptWindow(_at(10), _at(60)))
+    return first, retry
+
+
+def _event(kind, at, *, launch=None, op=None):
+    return SimpleNamespace(event_kind=kind, fact_time=_at(at), occurred_at=_at(at), operation_id=op or f"{kind}:{at}",
+                           after_values={}, context_snapshot={"launch_attempt": launch} if launch else {})
+
+
+async def test_a_limit_notice_counts_only_inside_its_attempts_dispatch(db):
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    events = [_event("effort_wait_started", 15),  # between the attempts: neither's limit
+              _event("ceiling_wait_started", 20, launch="L1"),  # names a launch that ended at 10
+              _event("effort_wait_started", 50), _event("provider_wait_started", 30, launch="L2"),
+              _event("provider_wait_ended", 36, launch="L2", op="provider_wait_ended:30")]
+    await _factory_spans(db, item, [first, retry], events, _at(60))
+    assert (first.limit_reached_at, retry.limit_reached_at) == (None, _at(50))
+    assert _factory(retry) == [("provider_blocked", 30, 36)]  # 6 of the retry's 30 minutes
+
+
+async def test_a_previous_dispatchs_observation_wait_stays_out_of_a_retry(db):
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    db.add(_observation(item, 2, deadline=3))  # no recorded end: it lasts to its deadline
+    await db.flush()
+    await _factory_spans(db, item, [first, retry], [_event("effort_wait_started", 50)], _at(60))
+    assert (_factory(first), _factory(retry)) == ([("observation_waiting", 2, 3)], [])
+
+
+async def test_an_earlier_dispatchs_observation_wait_ending_in_a_retry_stays_with_its_dispatch(db):
+    """Its recorded end is at 30, inside the retry; the wait opened in the first dispatch and is that dispatch's."""
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    row = _observation(item, 2, status="ended")
+    db.add(row)
+    await db.flush()
+    ended = _event("observation_wait_ended", 30)
+    ended.after_values = {"status": "ended", "wait_pause_id": row.id}
+    await _factory_spans(db, item, [first, retry], [ended, _event("effort_wait_started", 50)], _at(60))
+    assert (_factory(first), _factory(retry)) == ([("observation_waiting", 2, 10)], [])
+
+
+async def test_a_terminal_pause_end_bounds_the_paused_row_and_stays_with_its_dispatch(db):
+    """V1 review 6100498017: the reconciler ends the pause wait at 10 (``item_terminal``) but leaves the row paused;
+    the retry from 20 has no factory span of its own."""
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    row = _observation(item, 2, paused=5, status="paused")
+    db.add(row)
+    await db.flush()
+    started = _event("pause_wait_started", 5, op="pause_wait_started:p1")
+    started.after_values = {"wait_pause_id": row.id}
+    ended = _event("pause_wait_ended", 10, op="pause_wait_ended:p1")
+    await _factory_spans(db, item, [first, retry], [started, ended, _event("effort_wait_started", 50)], _at(60))
+    assert _factory(first) == [("observation_paused", 5, 10), ("observation_paused", 5, 10),
+                               ("observation_waiting", 2, 5)]
+    assert _factory(retry) == []
+
+
+async def test_each_paused_row_ends_at_its_recorded_end_within_its_own_dispatch(db):
+    """One row pauses in the retry at 25 and its wait ends at 30; another pauses in the first dispatch at 5 and its
+    recorded end, at 30, falls in the retry. Both rows stay paused."""
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    late, early = _observation(item, 25, paused=25, status="paused"), _observation(item, 5, paused=5, status="paused")
+    db.add_all([late, early])
+    await db.flush()
+    events = [_event("effort_wait_started", 50)]
+    for row, key in ((late, "late"), (early, "early")):
+        started = _event("pause_wait_started", int((row.paused_at - T0) / timedelta(minutes=1)),
+                         op=f"pause_wait_started:{key}")
+        started.after_values = {"wait_pause_id": row.id}
+        events += [started, _event("pause_wait_ended", 30, op=f"pause_wait_ended:{key}")]
+    await _factory_spans(db, item, [first, retry], events, _at(60))
+    assert [span for span in _factory(retry) if span[0] == "observation_paused"] == [
+        ("observation_paused", 25, 30), ("observation_paused", 25, 30)]  # its own event and its row, to 30
+    assert [span for span in _factory(first) if span[0] == "observation_paused"] == [
+        ("observation_paused", 5, 10), ("observation_paused", 5, 10)]

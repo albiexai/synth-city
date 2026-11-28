@@ -413,14 +413,24 @@ async def campaign_health(campaign_id: int, db=Depends(read_snapshot)):
 
 
 @router.get("/campaigns/{campaign_id}/snapshot", response_model=campaign_page_service.CampaignPageResponse)
-async def campaign_snapshot(campaign_id: int, db=Depends(read_snapshot)):
-    """#1253: the campaign header and its full snapshot for the live campaign page. Read only."""
+async def campaign_snapshot(
+    campaign_id: int,
+    repository: str | None = Query(None, min_length=3, max_length=campaign_page_service.REPOSITORY_MAX,
+                                   pattern=campaign_page_service.REPOSITORY_PATTERN),
+    db=Depends(read_snapshot),
+):
+    """#1253: the campaign header and its full snapshot for the live campaign page. Read only.
+
+    #1254: ``repository`` (owner/name) restricts every member-based section to that repository of the campaign."""
     if not 0 < campaign_id < 2**63:
         raise projections.FactoryReadError("invalid_filter", 422)
     campaign = await db.get(Campaign, campaign_id)
     if campaign is None:
         raise projections.FactoryReadError("resource_not_found", 404)
-    return await campaign_page_service.campaign_page(db, campaign, github_client)
+    try:
+        return await campaign_page_service.campaign_page(db, campaign, github_client, repository)
+    except campaign_snapshots.RepositoryNotInCampaign:
+        raise HTTPException(status_code=404, detail="repository_not_in_campaign") from None
 
 
 @router.get("/repositories/{scope_id}", response_model=wire.RepositoryDetailResponse)

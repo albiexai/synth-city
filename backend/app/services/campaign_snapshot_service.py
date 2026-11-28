@@ -55,6 +55,7 @@ from app.models.database import (
     GithubAttemptScopeRevision,
     GithubCheckRunHistory,
     GithubHeadReview,
+    GithubOwnerObservationPause,
     GithubRequiredCheckRecipient,
     GithubRequiredCheckWatch,
     GithubRevisionReview,
@@ -63,6 +64,7 @@ from app.models.database import (
     MailMessage,
     MailReceipt,
     MailTeamMember,
+    OperationsFinding,
     TeamGithubScope,
 )
 from app.models.schemas import FactoryMetricSample
@@ -82,13 +84,15 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v2 (#1395): missing delivery history is unknown; v3 (#1246): item time; v4 (#1419): where the time went
 # v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction
 # v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5; v11 (#1496): diagnosis rule 1
-# v12 (#1488, #1512): campaign cost
-CALCULATION_VERSION = "campaign-snapshot-v12"
+# v12 (#1488, #1512): campaign cost; v13 (#1497): diagnosis rule 2
+CALCULATION_VERSION = "campaign-snapshot-v13"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 30.0  # the Overview panel polls
 _clock = time.monotonic
-_cache: dict[int, tuple[float, tuple, Snapshot]] = {}
+# The campaign-wide read is keyed by the campaign id. A repository read (#1254) has its own key, so it never replaces
+# the campaign's entry that the Overview, the list and the asks read.
+_cache: dict[int | tuple[int, str], tuple[float, tuple, Snapshot]] = {}
 _item_keys = aliased(FactoryContextKey)
 
 
@@ -156,11 +160,18 @@ class TimeWentSection(BaseModel):
     unknown_reasons: list[str]
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
     _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
+    _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
 
     @property
     def total_exact(self) -> Fraction | None:
         """The item time from recorded microseconds, exactly, for the diagnosis's thresholds (#1495)."""
         return self._total_exact
+
+    @property
+    def factory_results(self) -> list | None:
+        """#1497: per attempt that reached its effort limit or ceiling, (issue, factory time, attempt time, spans):
+        the union of its recorded factory-caused spans and its time from dispatch to the limit, exactly."""
+        return self._factory_results
 
     @property
     def waiting_exact(self) -> Fraction | None:
@@ -348,6 +359,27 @@ class Snapshot(BaseModel):
         return self._ready_to_finish
 
 
+class RepositoryNotInCampaign(ValueError):
+    """#1254: the chosen repository is not one of the campaign's repositories."""
+
+
+def _cache_key(campaign: Campaign, repository: str | None) -> int | tuple[int, str]:
+    return campaign.id if repository is None else (campaign.id, repository.lower())
+
+
+def _restrict(membership, repository: str):
+    """The membership of one repository (its spelling is not case-sensitive): the other repositories' members,
+    departures and coverage are left out, so every section that reads the members is recalculated for it."""
+    wanted = repository.lower()
+    coverage = [row for row in membership.repositories if row.repo.lower() == wanted]
+    if not coverage:
+        raise RepositoryNotInCampaign(repository)
+    return campaigns.CampaignMembership(
+        members=[m for m in membership.members if m.repo.lower() == wanted],
+        departures=[d for d in membership.departures if d.repo.lower() == wanted],
+        repositories=coverage, unavailable=membership.unavailable)
+
+
 def clear_cache() -> None:
     _cache.clear()
 
@@ -432,6 +464,9 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
              .join(FactoryContextKey, _lifetime(campaign.team_context_key)))
     scopes = select(TeamGithubScope.id).join(FactoryContextKey, _lifetime(campaign.team_context_key))
     watches = select(GithubRequiredCheckWatch.id).where(GithubRequiredCheckWatch.work_item_id.in_(items))
+    repositories = [f"repo:{owner}/{name}".lower() for owner, name in (await db.execute(
+        select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
+        .join(FactoryContextKey, _lifetime(campaign.team_context_key)))).all()]
     reads = [
         select(GithubCheckRunHistory.repository, GithubCheckRunHistory.check_run_id, GithubCheckRunHistory.head_sha,
                GithubCheckRunHistory.pr_number, GithubCheckRunHistory.check_name, GithubCheckRunHistory.app_slug,
@@ -458,6 +493,15 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
                MailMessage.recipient_member_id, MailMessage.delivery_key, MailMessage.created_at)
         .outerjoin(MailMessage, MailMessage.id == GithubRequiredCheckRecipient.message_id)
         .where(GithubRequiredCheckRecipient.watch_id.in_(watches)).order_by(GithubRequiredCheckRecipient.id),
+        # #1497: the factory-caused spans rule 2 reads (V1 review 6100372271)
+        select(GithubOwnerObservationPause.id, GithubOwnerObservationPause.status, GithubOwnerObservationPause.created_at,
+               GithubOwnerObservationPause.paused_at, GithubOwnerObservationPause.resumed_at,
+               GithubOwnerObservationPause.deadline)
+        .where(GithubOwnerObservationPause.work_item_id.in_(items)).order_by(GithubOwnerObservationPause.id),
+        select(OperationsFinding.id, OperationsFinding.subject, OperationsFinding.status, OperationsFinding.first_seen_at,
+               OperationsFinding.resolved_at)
+        .where(OperationsFinding.kind == "poll_rolled_back", func.lower(OperationsFinding.subject).in_(repositories))
+        .order_by(OperationsFinding.id),  # this lifetime's repositories only (V1 review 6100440758)
         select(GithubApprovalRequest.id, GithubApprovalRequest.request_kind, GithubApprovalRequest.status,
                GithubApprovalRequest.created_at, GithubApprovalRequest.decided_at,
                GithubApprovalRequest.owner_member_id)
@@ -473,7 +517,7 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
 
 
 async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | None = None, observed_at: datetime | None = None,
-                         cached: bool = True, membership=None) -> Snapshot:
+                         cached: bool = True, membership=None, repository: str | None = None) -> Snapshot:
     """The campaign's snapshot up to ``as_of``; served from the cache while no record it reads has changed.
 
     Omit ``as_of`` for a current read that can reuse a fresh, matching live cutoff.
@@ -481,6 +525,8 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     then, so a read after the cutoff leaves the historical membership unknown (V1 review 6079984028).
     ``membership`` is a read that the caller already made (#1260): the snapshot is built from that one observation,
     never from a second read, and is not cached.
+    ``repository`` (#1254) restricts the snapshot to one repository of the campaign, with every section recalculated
+    for it. It has its own cache entry. A repository that the campaign does not watch raises RepositoryNotInCampaign.
     """
     cached = cached and membership is None
     live_read = as_of is None and observed_at is None
@@ -488,24 +534,25 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     observed = _naive_utc(observed_at) if observed_at is not None else as_of
     if cached:
         key = (await _fingerprint(db, campaign), as_of, observed, live_read)
-        hit = _cache.get(campaign.id)
+        hit = _cache.get(_cache_key(campaign, repository))
         if hit is not None and hit[0] > _clock():
             earlier_key = hit[1]
             current_live_read = (live_read and earlier_key[3] and earlier_key[0] == key[0]
                                  and 0 <= (as_of - hit[2].as_of).total_seconds() < CACHE_SECONDS)
             if earlier_key == key or current_live_read:
                 # The recorder's pending windows are not records: its coverage is read again on every hit.
-                return await _refresh_rate_limited(db, campaign, hit)
-    snapshot = await (_build(db, campaign, client, as_of, observed) if membership is None
-                      else _build(db, campaign, client, as_of, observed, membership))
-    if not live_read:
+                return await _refresh_rate_limited(db, campaign, hit, _cache_key(campaign, repository))
+    # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
+    args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
+    snapshot = await _build(*args, **({} if repository is None else {"repository": repository}))
+    if not live_read or repository is not None:
         snapshot._ready_to_finish = None
     if cached:
-        _cache[campaign.id] = (_clock() + CACHE_SECONDS, key, snapshot)
+        _cache[_cache_key(campaign, repository)] = (_clock() + CACHE_SECONDS, key, snapshot)
     return snapshot
 
 
-async def _refresh_rate_limited(db, campaign: Campaign, hit: tuple) -> Snapshot:
+async def _refresh_rate_limited(db, campaign: Campaign, hit: tuple, cache_key=None) -> Snapshot:
     """The caller's cached snapshot with its rate-limit sample read again. The cache entry is replaced only while it
     is still the one this caller read (V1 review 6080664549): a newer cutoff's entry that landed meanwhile stays."""
     snapshot = hit[2]
@@ -516,21 +563,27 @@ async def _refresh_rate_limited(db, campaign: Campaign, hit: tuple) -> Snapshot:
         return snapshot
     friction = snapshot.friction.model_copy(update={"rate_limited_time": fresh}) if snapshot.friction else None
     refreshed = snapshot.model_copy(update={"metrics": metrics, "friction": friction})
-    if _cache.get(campaign.id) is hit:
-        _cache[campaign.id] = (hit[0], hit[1], refreshed)
+    cache_key = campaign.id if cache_key is None else cache_key
+    if _cache.get(cache_key) is hit:
+        _cache[cache_key] = (hit[0], hit[1], refreshed)
     return refreshed
 
 
-async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None) -> Snapshot:
+async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None,
+                 repository: str | None = None) -> Snapshot:
     started = _naive_utc(campaign.started_at)
     if membership is None:
         membership = await campaigns.members(db, campaign, client)
+    if repository is not None:
+        membership = _restrict(membership, repository)
     gaps = [f"{repository.reason}: {repository.repo}" for repository in membership.repositories
             if not repository.complete]
     if membership.unavailable:
         gaps.append(membership.unavailable)
     complete = membership.complete
-    facts = await _deliveries(db, campaign)
+    only = None if repository is None else repository.lower()
+    # ``only`` is passed to the evidence readers only for a repository view, so a double with the old signature is valid.
+    facts = await _deliveries(db, campaign, **({} if only is None else {"only": only}))
     # One member per GitHub issue: two scopes may spell the same repository differently (V1 review 6086115646).
     members: dict[tuple[str, int], campaigns.CampaignMember] = {}
     for m in membership.members:
@@ -588,15 +641,17 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         db, campaign, list(members), coverage, as_of, gaps)
     flow = await _flow(db, campaign, spans, as_of, gaps + ([reason] if unknown else []), label)
     size = await _size(db, campaign, list(members), facts, coverage, as_of, gaps + ([reason] if unknown else []), label)
-    ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs)
+    scoped = {} if only is None else {"only": only}
+    ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs, **scoped)
     friction = await _friction_measures(db, campaign, members, facts, coverage, as_of, gaps,
-                                        [reason] if unknown else [], time_went, wait_durations, rate_limit)
+                                        [reason] if unknown else [], time_went, wait_durations, rate_limit, **scoped)
     bottlenecks = diagnosis.diagnose(  # #1258, #1495
         bottlenecks, ci.check_outcomes if ci is not None else None,
         required_checks=ci.required_checks if ci is not None else None,
         queue_under_load=ci.queue_under_load if ci is not None else None,
         item_time_share=ci.item_time_share if ci is not None else None, item_time_seconds=time_went.total_seconds,
-        item_time_exact=time_went.total_exact, waiting_exact=time_went.waiting_exact)
+        item_time_exact=time_went.total_exact, waiting_exact=time_went.waiting_exact,
+        factory_results=time_went.factory_results)
     cost_end = min(as_of, _naive_utc(campaign.finished_at)) if campaign.finished_at else as_of
     cost = await campaign_cost(db, campaign, started.replace(tzinfo=UTC), cost_end.replace(tzinfo=UTC))
     snapshot = Snapshot(
@@ -643,6 +698,21 @@ _LOST_GROUP = {source: "waiting" for source in ("dispatch", "decision", "effort"
     source: "active" for source in ("planning", "building", "approval_request")}
 
 
+def _factory_time(attempt) -> tuple[Fraction, Fraction, int]:
+    """#1497: the union of the attempt's factory-caused spans between dispatch and its limit, counted once, its time
+    over that span, and how many spans it recorded there; exact, from recorded microseconds."""
+    from app.services.retro_stage_engine import exact_seconds
+
+    start, end = _naive_utc(attempt.dispatched_at), attempt.limit_reached_at  # the recorded dispatch (V1 6100372271)
+    spans = sorted((max(s, start), min(e, end)) for _, s, e in attempt.factory_spans if max(s, start) < min(e, end))
+    factory, cursor = Fraction(0), start
+    for s, e in spans:
+        if e > cursor:
+            factory += exact_seconds(e - max(s, cursor))
+            cursor = e
+    return factory, exact_seconds(end - start) if end > start else Fraction(0), len(spans)
+
+
 _POPULATION_GAPS = frozenset({"ambiguous_tracking", "item_lifetime_changed_during_read", "no_attempt_recorded",
                               "no_forward_coverage_marker", "dispatch_before_instrumentation"})
 
@@ -683,6 +753,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     groups = dict.fromkeys(GROUPS, 0.0)
     total = unaccounted = overlap = 0.0
     total_exact = waiting_exact = Fraction(0)
+    factory_results = []
     stages: dict[tuple[str, str, str], list] = {}
     ranking_attempts = []
     wait_durations: list[float] = []
@@ -696,6 +767,8 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         total, unaccounted, overlap = (total + result.total_seconds, unaccounted + result.unaccounted_seconds,
                                        overlap + result.overlap_seconds)
         total_exact += result.total_exact
+        if attempt.limit_reached_at is not None:  # #1497
+            factory_results.append((member_items[attempt.item_id], *_factory_time(attempt)))
         waiting_exact += result.groups_exact["waiting"]
         for group, seconds in result.groups.items():
             groups[group] += seconds
@@ -741,6 +814,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
                 for (g, st, a), v in sorted(stages.items(), key=lambda kv: (GROUPS.index(kv[0][0]), kv[0][1:]))],
         coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons))
     section._total_exact = total_exact if known else None
+    section._factory_results = factory_results if known else None
     # The waiting denominator needs the whole population: every member timed, the membership read complete and no
     # earlier attempt possibly missing (V1 reviews 523, 527). The waiting group's coverage already carries its own
     # recording gaps and unplaced waits; process-only gaps don't bear on it.
@@ -1115,7 +1189,7 @@ def _identity(repo: str, number: int) -> tuple[str, int]:
     return repo.lower(), number  # GitHub's owner and repository names are case-insensitive
 
 
-async def _deliveries(db, campaign: Campaign) -> _Deliveries:
+async def _deliveries(db, campaign: Campaign, only: str | None = None) -> _Deliveries:
     """Each issue's recorded delivery outcomes in the campaign team lifetime (#1395).
 
     A fact is read by the team, repository and issue it recorded (T05), so deleting the work item loses nothing; a row
@@ -1136,6 +1210,7 @@ async def _deliveries(db, campaign: Campaign) -> _Deliveries:
     rows = (await db.execute(
         select(FactoryAuditEvent.delivery_outcome, FactoryAuditEvent.fact_time, FactoryAuditEvent.occurred_at,
                FactoryAuditEvent.context_snapshot, FactoryAuditEvent.fact_source, FactoryAuditEvent.item_context_key,
+               FactoryAuditEvent.scope_context_key,
                GithubWorkItem.issue_number, TeamGithubScope.repo_owner,
                TeamGithubScope.repo_name)
         .outerjoin(GithubWorkItem, GithubWorkItem.id == FactoryAuditEvent.item_id)
@@ -1145,8 +1220,15 @@ async def _deliveries(db, campaign: Campaign) -> _Deliveries:
                or_(FactoryAuditEvent.team_context_key == key,
                    FactoryAuditEvent.team_context_key.is_(None) & or_(*references))))).all()
     facts = _Deliveries()
+    scope_repos = (await _scope_repositories(db))[1] if only is not None else {}
     for row in rows:
         recorded = row.context_snapshot or {}
+        if only is not None:  # a repository view: another repository's delivery is not this repository's evidence (#1254)
+            hint = (f"{recorded['repo_owner']}/{recorded['repo_name']}" if recorded.get("repo_owner") and recorded.get("repo_name")
+                    else f"{row.repo_owner}/{row.repo_name}" if row.repo_owner and row.repo_name
+                    else scope_repos.get(row.scope_context_key))
+            if hint is not None and hint.lower() != only:
+                continue
         owner, name, number = (recorded.get("repo_owner"), recorded.get("repo_name"), recorded.get("issue_number"))
         if not (owner and name and isinstance(number, int)):
             owner, name, number = row.repo_owner, row.repo_name, row.issue_number
@@ -1229,8 +1311,20 @@ def _pull_identity(artifact: str | None) -> tuple[str, int] | None:
     return (repo, int(number)) if repo and number.isascii() and number.isdigit() else None
 
 
+async def _scope_repositories(db) -> tuple[dict[int, str], dict[str, str]]:
+    """Each watched scope's repository (lower case), by its id and by its audit context key (#1254)."""
+    by_id = {row.id: f"{row.repo_owner}/{row.repo_name}".lower() for row in
+             (await db.execute(select(TeamGithubScope.id, TeamGithubScope.repo_owner, TeamGithubScope.repo_name))).all()}
+    # Only a current key names its scope's repository. A retired key's numeric id may be reused by another repository,
+    # so its repository is not established and its evidence stays unknown (review 534).
+    by_key = {key: by_id[number] for key, number in (await db.execute(
+        select(FactoryContextKey.context_key, FactoryContextKey.numeric_id)
+        .where(FactoryContextKey.key_kind == "scope", FactoryContextKey.retired_at.is_(None)))).all() if number in by_id}
+    return by_id, by_key
+
+
 async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
-                           began: datetime, as_of: datetime) -> tuple[list[Row], int, bool]:
+                           began: datetime, as_of: datetime, only: str | None = None) -> tuple[list[Row], int, bool]:
     """Use the tracked PR, earlier watched PRs and durable deliveries. A run has one recorded scope and PR."""
     items = (await db.execute(
         select(TeamGithubScope.id.label("scope_id"), TeamGithubScope.repo_owner, TeamGithubScope.repo_name,
@@ -1271,6 +1365,8 @@ async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
         repo, scope_started = scopes[run.scope_id]
         if repo != run.repository.lower() or run.observed_at < scope_started:
             continue  # history retains numeric scope ids after deletion
+        if only is not None and repo != only:
+            continue  # a repository view: another repository's run is not this repository's evidence (#1254)
         candidates = pulls.get((run.scope_id, run.pr_number), set()) if run.pr_number is not None else set()
         matching = not candidates.isdisjoint(members)
         if run.observed_at > as_of or (run.completed_at is not None and run.completed_at > as_of):
@@ -1386,9 +1482,9 @@ def _queue_under_load(runs: list[Row], gaps: list[str]) -> QueueLoadSection:
 
 
 async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went: TimeWentSection,
-                       placed_required_runs: Counter[tuple[str, int]]) -> CiSection:
+                       placed_required_runs: Counter[tuple[str, int]], only: str | None = None) -> CiSection:
     runs, unknown, future_process_evidence = await _campaign_checks(
-        db, campaign, members, facts, _naive_utc(campaign.started_at), as_of)
+        db, campaign, members, facts, _naive_utc(campaign.started_at), as_of, only)
     check_gaps = gaps + _recording_gaps(coverage, "check_runs") + (["check_attribution_missing"] if unknown else [])
     ids_by_slug: dict[tuple[str, str], set[int]] = defaultdict(set)
     for run in runs:
@@ -1488,11 +1584,12 @@ _BLOCKING_AUDIT_OUTCOMES = ("rejected", "refused", "blocked", "error", "failed")
 
 async def _friction_measures(db, campaign, members, facts, coverage, as_of, gaps, delivery_gaps,
                              time_went: TimeWentSection, wait_durations: list[float],
-                             rate_limit: FactoryMetricSample) -> FrictionSection:
+                             rate_limit: FactoryMetricSample, only: str | None = None) -> FrictionSection:
     """Count recorded member failures and outside merges, and use the attributed decision-wait intervals."""
     began = _naive_utc(campaign.started_at)
     ledger = FactoryAuditEvent
     at = func.coalesce(ledger.fact_time, ledger.occurred_at)
+    scope_repos = (await _scope_repositories(db))[1] if only is not None else {}
     rows = (await db.execute(select(ledger.event_kind, ledger.context_snapshot, ledger.scope_context_key,
                                     ledger.after_values, ledger.action_outcome)
                              .where(ledger.team_context_key == campaign.team_context_key, ledger.occurred_at <= as_of,
@@ -1514,6 +1611,9 @@ async def _friction_measures(db, campaign, members, facts, coverage, as_of, gaps
             settlements[identity, row.scope_context_key] = values.get("merge_path")
         elif row.action_outcome in _BLOCKING_AUDIT_OUTCOMES:
             owner, name, issue = context.get("repo_owner"), context.get("repo_name"), context.get("issue_number")
+            home = f"{owner}/{name}".lower() if owner and name else scope_repos.get(row.scope_context_key)
+            if only is not None and home is not None and home != only:
+                continue  # a repository view: an error that another repository recorded is not this one's (#1254)
             if owner and name and isinstance(issue, int):
                 error_count += _identity(f"{owner}/{name}", issue) in members
             else:

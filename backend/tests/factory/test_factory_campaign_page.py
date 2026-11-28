@@ -93,6 +93,17 @@ async def test_live_prompt_does_not_reuse_a_historical_snapshot_without_readines
     assert (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()["ready_to_finish"] is True
 
 
+async def test_a_finished_repository_cannot_trigger_the_campaign_finish_prompt(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    github = FakeGithub(labelled={"a1": [_issue("a1", 1, "closed")], "a2": [_issue("a2", 3)]})
+    monkeypatch.setattr(factory_api, "github_client", github)
+    url = f"{PATH}/{campaign.id}/snapshot"
+    filtered = (await client.get(url, params={"repository": "o/a1"})).json()
+    assert filtered["scope"]["repository"] == "o/a1"
+    assert filtered["ready_to_finish"] is None
+    assert (await client.get(url)).json()["ready_to_finish"] is False
+
+
 async def test_finishing_and_frozen_campaigns_do_not_prompt(db, world, client, monkeypatch):
     campaign = await _campaign(db, world)
     monkeypatch.setattr(factory_api, "github_client", FakeGithub(labelled={"a1": [_issue("a1", 1, "closed")]}))
