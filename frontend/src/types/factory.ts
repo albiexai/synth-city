@@ -441,6 +441,15 @@ export type CampaignSnapshot = {
   item_time: HealthItemTime | null;
   friction: SnapshotFriction | null;
   cost?: HealthCost | null;
+  bottlenecks?: CampaignBottlenecksSection | null;
+};
+// #1257: the ranking in two labelled windows. The page of #1493 shows the whole-campaign one.
+export type CampaignBottlenecksSection = {
+  whole_campaign: HealthBottleneckWindow;
+  last_four_hours: HealthBottleneckWindow;
+  minimum_share: number;
+  minimum_items: number;
+  new_since_last_visit: boolean | null;
 };
 export type CampaignPageResponse = {
   schema_version: 1;
