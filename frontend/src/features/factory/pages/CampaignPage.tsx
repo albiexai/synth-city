@@ -67,7 +67,10 @@ const WHY: Record<string, string> = {
 function Recording({ data }: { data: CampaignPageResponse }) {
   const gaps = data.snapshot?.recorded_coverage.filter((entry) => !entry.covered) ?? [];
   if (gaps.length === 0) return null;
-  const before = gaps.every((entry) => entry.reason === "before_recording");
+  // The pull request facts and the decision waits start with the upgrade to 4.4. When they began after the campaign,
+  // it ran before 4.4. One recorder that began late (rate limits, say) does not date the whole campaign.
+  const before = gaps.some((entry) => (entry.measure === "pull_request_facts" || entry.measure === "decision_waits")
+    && entry.reason === "before_recording");
   const named = gaps.map((entry) => {
     const why = entry.reason ? WHY[entry.reason] ?? entry.reason.replaceAll("_", " ") : null;
     return `${MEASURES[entry.measure] ?? entry.measure.replaceAll("_", " ")}${why ? ` (${why})` : ""}`;

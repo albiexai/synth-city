@@ -88,7 +88,7 @@ function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
   const timed = (row: (typeof occupied)[number]) => row.timed > 0 && row.median_seconds !== null;
   return (
     <Tile name="Item time, dispatch to merge">
-      {!item || !occupied.some(timed) ? (
+      {!item || occupied.length === 0 ? (
         <Unknown reasons={item ? (item.unknown_reasons.length ? item.unknown_reasons : ["no_timed_items"]) : ["snapshot_without_item_time"]} />
       ) : (
         <>
@@ -107,7 +107,7 @@ function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
                   </>
                 ) : (
                   <Note>
-                    {row.band} lines: <em>unknown</em> · {reasonsText(row.unknown_reasons)} · {row.timed} of {row.items} timed
+                    {row.band} lines: <em>unknown</em> · {reasonsText(row.unknown_reasons.length ? row.unknown_reasons : item.unknown_reasons)} · {row.timed} of {row.items} timed
                   </Note>
                 )}
               </li>

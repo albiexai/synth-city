@@ -204,6 +204,26 @@ describe("the five headline tiles", () => {
     expect(time).toHaveTextContent(/101-400 lines: unknown · delivery history missing · 0 of 1 timed/)
   })
 
+  it("keeps every occupied band with its n and reason when no band has a timing", async () => {
+    open(page({ snapshot: snapshot({ item_time: { items: 3, timed: 0, coverage: "unavailable", unknown_reasons: ["dispatch_not_recorded"],
+      bands: [band({ items: 2, timed: 0, median_seconds: null, p85_seconds: null, coverage: "unavailable" }),
+        band({ band: "101-400", items: 1, timed: 0, median_seconds: null, p85_seconds: null, coverage: "unavailable" })] } }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    const time = tile("Item time, dispatch to merge")
+    expect(time).toHaveTextContent(/0-100 lines: unknown · dispatch not recorded · 0 of 2 timed/)
+    expect(time).toHaveTextContent(/101-400 lines: unknown · dispatch not recorded · 0 of 1 timed/)
+  })
+
+  it("shows the generic unknown state when no band holds an item", async () => {
+    open(page({ snapshot: snapshot({ item_time: { items: 0, timed: 0, coverage: "full", unknown_reasons: [],
+      bands: [band({ items: 0, timed: 0, median_seconds: null, p85_seconds: null })] } }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    expect(tile("Item time, dispatch to merge")).toHaveTextContent(/unknown · no item has a recorded time/)
+    expect(tile("Item time, dispatch to merge")).not.toHaveTextContent(/lines:/)
+  })
+
   it("keeps the coverage and the unknown count with each secondary figure", async () => {
     const partial = { coverage: "partial", unknown_count: 2, unknown_reasons: ["delivery_history_missing"] }
     open(page({ snapshot: snapshot({ metrics: [metric("issues_in_scope", 63), metric("merged", 41), metric("deferred", 3),
@@ -318,6 +338,18 @@ describe("the page states", () => {
     expect(screen.getAllByRole("note")).toHaveLength(1)
     expect(note).toHaveTextContent(/rate limits \(ran before recording began\)/)
     expect(note).not.toHaveTextContent(/check runs|waits on decisions/)
+    // One recorder that began late does not date the whole campaign before 4.4: the upgrade markers cover it.
+    expect(note).toHaveTextContent(/Recording is incomplete\./)
+    expect(screen.queryByText(/Recorded before 4\.4/)).not.toBeInTheDocument()
+  })
+
+  it("says before 4.4 when the upgrade markers themselves began after the campaign", async () => {
+    const entry = (measure: string, covered: boolean) => ({ measure, started_at: "2026-11-27T00:00:00", covered, reason: covered ? null : "before_recording" })
+    open(page({ snapshot: snapshot({ recorded_coverage: [entry("check_runs", true), entry("pull_request_facts", false),
+      entry("decision_waits", false), entry("rate_limit_windows", false)] }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    expect(screen.getByRole("note")).toHaveTextContent(/Recorded before 4\.4\./)
   })
 
   it("says recording is incomplete, not before 4.4, when a recorder is not installed", async () => {
