@@ -523,20 +523,26 @@ async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], e
         else:
             own[id(attempt)].append(("provider_blocked" if family == "provider" else "observation_paused", at,
                                      min(_end_of(event, family, ends) or as_of, as_of)))
-    waiting_ended = {}
+    waiting_ended, pause_ended = {}, {}
+    for event in events:  # a paused row's recorded end: its pause wait's end event (V1 review 6100498017)
+        pause_id = (event.after_values or {}).get("wait_pause_id") if event.event_kind == "pause_wait_started" else None
+        end = _end_of(event, "pause", ends) if pause_id is not None else None
+        if end is not None:
+            pause_ended[pause_id] = min(pause_ended.get(pause_id, end), end)
     for event in events:
         pause_id = (event.after_values or {}).get("wait_pause_id") if event.event_kind == "observation_wait_ended" else None
         if pause_id is not None:
             waiting_ended[pause_id] = min(waiting_ended.get(pause_id, _when(event)), _when(event))
-    shared, waiting = [], []
+    shared, waiting, paused = [], [], []
     for row in (await db.execute(_columns(GithubOwnerObservationPause).where(
             GithubOwnerObservationPause.work_item_id == item.id))).all():
         ends_at = [t for t in (waiting_ended.get(row.id), _naive(row.paused_at) if row.paused_at else None) if t]
         waiting_end = min(ends_at) if ends_at else _naive(row.deadline)  # unrecorded: it blocks to its deadline only
         waiting.append(("observation_waiting", _naive(row.created_at), min(waiting_end, as_of)))
-        paused_end = _naive(row.resumed_at) if row.resumed_at else (as_of if row.status == "paused" else None)
+        recorded = [t for t in (pause_ended.get(row.id), _naive(row.resumed_at) if row.resumed_at else None) if t]
+        paused_end = min(recorded) if recorded else (as_of if row.status == "paused" else None)
         if row.paused_at and paused_end is not None:
-            shared.append(("observation_paused", _naive(row.paused_at), min(paused_end, as_of)))
+            paused.append(("observation_paused", _naive(row.paused_at), min(paused_end, as_of)))
     repository = await _repository(db, item)
     if repository is not None:
         shared += [("poll_rolled_back", _naive(row.first_seen_at),
@@ -548,6 +554,7 @@ async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], e
         low, high = _naive(attempt.dispatched_at), attempt.window.end
         attempt.limit_reached_at = reached.get(id(attempt))
         mine = [span for span in waiting if span[1] >= low]  # a wait opened in an earlier dispatch is that dispatch's
+        mine += [span for span in paused if low <= span[1] <= high]  # a pause stays with the dispatch it began in
         attempt.factory_spans = [(source, max(start, low), min(end, high))
                                  for source, start, end in own[id(attempt)] + shared + mine
                                  if max(start, low) < min(end, high)]

@@ -916,3 +916,41 @@ async def test_an_earlier_dispatchs_observation_wait_ending_in_a_retry_stays_wit
     ended.after_values = {"status": "ended", "wait_pause_id": row.id}
     await _factory_spans(db, item, [first, retry], [ended, _event("effort_wait_started", 50)], _at(60))
     assert (_factory(first), _factory(retry)) == ([("observation_waiting", 2, 10)], [])
+
+
+async def test_a_terminal_pause_end_bounds_the_paused_row_and_stays_with_its_dispatch(db):
+    """V1 review 6100498017: the reconciler ends the pause wait at 10 (``item_terminal``) but leaves the row paused;
+    the retry from 20 has no factory span of its own."""
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    row = _observation(item, 2, paused=5, status="paused")
+    db.add(row)
+    await db.flush()
+    started = _event("pause_wait_started", 5, op="pause_wait_started:p1")
+    started.after_values = {"wait_pause_id": row.id}
+    ended = _event("pause_wait_ended", 10, op="pause_wait_ended:p1")
+    await _factory_spans(db, item, [first, retry], [started, ended, _event("effort_wait_started", 50)], _at(60))
+    assert _factory(first) == [("observation_paused", 5, 10), ("observation_paused", 5, 10),
+                               ("observation_waiting", 2, 5)]
+    assert _factory(retry) == []
+
+
+async def test_each_paused_row_ends_at_its_recorded_end_within_its_own_dispatch(db):
+    """One row pauses in the retry at 25 and its wait ends at 30; another pauses in the first dispatch at 5 and its
+    recorded end, at 30, falls in the retry. Both rows stay paused."""
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    late, early = _observation(item, 25, paused=25, status="paused"), _observation(item, 5, paused=5, status="paused")
+    db.add_all([late, early])
+    await db.flush()
+    events = [_event("effort_wait_started", 50)]
+    for row, key in ((late, "late"), (early, "early")):
+        started = _event("pause_wait_started", int((row.paused_at - T0) / timedelta(minutes=1)),
+                         op=f"pause_wait_started:{key}")
+        started.after_values = {"wait_pause_id": row.id}
+        events += [started, _event("pause_wait_ended", 30, op=f"pause_wait_ended:{key}")]
+    await _factory_spans(db, item, [first, retry], events, _at(60))
+    assert [span for span in _factory(retry) if span[0] == "observation_paused"] == [
+        ("observation_paused", 25, 30), ("observation_paused", 25, 30)]  # its own event and its row, to 30
+    assert [span for span in _factory(first) if span[0] == "observation_paused"] == [
+        ("observation_paused", 5, 10), ("observation_paused", 5, 10)]
