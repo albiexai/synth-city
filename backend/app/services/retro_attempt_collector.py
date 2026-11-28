@@ -139,7 +139,7 @@ def _outcomes(events, as_of: datetime) -> dict[str, str]:
 
 
 def _wait_facts(request, recorded_kind: str | None, outcome: str | None, reviews: list, revisions: dict,
-                as_of: datetime) -> WaitFacts:
+                as_of: datetime, initial_plans: list | None = None) -> WaitFacts:
     """#1496: a correction batch is a continuation or scope amendment whose item's latest exact-head or revision
     verdict before it required changes. It is small when its path set, approved at ``as_of``, adds 2 or fewer paths
     to the preceding approved revision's set. The kind is the one the wait recorded at its start (an amendment's
@@ -152,29 +152,53 @@ def _wait_facts(request, recorded_kind: str | None, outcome: str | None, reviews
     before = sorted((_naive(r.created_at), r.id, r.verdict) for r in reviews if _naive(r.created_at) < created)
     if kind not in CORRECTION_KINDS or not before or before[-1][2] != "changes_required":
         return WaitFacts(kind, outcome, "other")
-    if request.decided_at is None or _naive(request.decided_at) > as_of:
-        return WaitFacts(kind, outcome, "unknown" if request.status in ("pending", "approved") else "other")
+    if request.decided_at is None or _naive(request.decided_at) > as_of:  # whatever it became later (V1 review 527)
+        return WaitFacts(kind, outcome, "unknown")
     if request.status != "approved":
         return WaitFacts(kind, outcome, "other")
     revision = revisions.get(request.scope_revision_id)
     if revision is None or revision.approved_at is None or _naive(revision.approved_at) > as_of:
         return WaitFacts(kind, outcome, "unknown")
-    base = _approved_baseline(revision, revisions.values(), as_of)
+    base = _approved_baseline(revision, revisions.values(), as_of, initial_plans or [])
     if base is None:
         return WaitFacts(kind, outcome, "unknown")
     added = set(revision.allowed_paths or ()) - base
     return WaitFacts(kind, outcome, "small" if len(added) <= SMALL_CORRECTION_PATHS else "other")
 
 
-def _approved_baseline(revision, revisions, as_of: datetime) -> set[str] | None:
+def _approved_baseline(revision, revisions, as_of: datetime, initial_plans: list) -> set[str] | None:
     """The preceding approved path set: the amendment's recorded copy, or else the attempt's (same nonce) latest
-    earlier revision approved at ``as_of``. Revision numbers are unique per nonce. None when neither is recorded."""
+    earlier revision approved at ``as_of``, or else, for the first continuation, the attempt's initial plan approved
+    at ``as_of`` with structured paths (V1 review 527). Revision numbers are unique per nonce. None when none is."""
     if revision.amendment_base_paths:
         return set(revision.amendment_base_paths)
     earlier = [r for r in revisions if r.dispatch_nonce == revision.dispatch_nonce and r.revision < revision.revision
                and r.approved_at is not None and _naive(r.approved_at) <= as_of]
     preceding = max(earlier, key=lambda r: r.revision, default=None)
-    return set(preceding.allowed_paths) if preceding is not None and preceding.allowed_paths else None
+    if preceding is not None:
+        return set(preceding.allowed_paths) if preceding.allowed_paths else None
+    plans = [paths for nonce, decided, paths in initial_plans if nonce == revision.dispatch_nonce and decided <= as_of]
+    return set(plans[0]) if len(plans) == 1 and plans[0] else None
+
+
+async def _initial_plans(db, requests) -> list[tuple[str, datetime, list[str] | None]]:
+    """Each approved initial plan's nonce, decision time and structured paths, read from its request message as the
+    approval service verifies them; paths it can't read are None."""
+    from app.services.github_approval_service import (
+        GithubApprovalError,
+        GithubApprovalService,
+    )
+
+    plans = [r for r in requests if r.request_kind == "initial_plan" and r.status == "approved" and r.decided_at]
+    ids = {r.request_message_id for r in plans if r.request_message_id}
+    roots = {m.id: m for m in (await db.execute(_columns(MailMessage).where(MailMessage.id.in_(ids)))).all()} if ids else {}
+
+    def paths(root) -> list[str] | None:
+        try:
+            return GithubApprovalService.linked_initial_plan_paths(root) if root is not None else None
+        except GithubApprovalError:
+            return None
+    return [(r.dispatch_nonce, _naive(r.decided_at), paths(roots.get(r.request_message_id))) for r in plans]
 
 
 def _end_of(start: FactoryAuditEvent, family: str, ends: dict[str, datetime]) -> datetime | None:
@@ -417,6 +441,7 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     by_request = {r.id: r for r in requests}
     ends, outcomes = _ends(events), _outcomes(events, period[1])
     revisions_by_id = {r.id: r for r in revisions}
+    initial_plans = await _initial_plans(db, requests)
     all_reviews = [*reviews, *verdicts]  # both kinds of exact-head verdict, whatever attempt they belong to
     for start in (e for e in events if e.event_kind in {f"{f}_wait_started" for f in ITEM_WAITS}):
         family, at = start.event_kind.removesuffix("_wait_started"), _when(start)
@@ -441,7 +466,7 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             if family == "decision":
                 op = (start.operation_id or "").replace("decision_wait_started", "decision_wait_ended", 1)
                 facts = _wait_facts(by_request.get(start.request_id), values.get("request_kind"), outcomes.get(op),
-                                    all_reviews, revisions_by_id, period[1])
+                                    all_reviews, revisions_by_id, period[1], initial_plans)
             _place(out, period, attempt, "waiting", family, values.get("awaited_role") or "unknown", at, end, facts)
     return attempts
 

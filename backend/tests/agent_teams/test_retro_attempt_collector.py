@@ -17,6 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.database import (
+    MailMessage,
     AgentTeamPreset,
     AgentTeamSlot,
     Base,
@@ -630,13 +631,21 @@ async def test_no_attempt_before_its_dispatch(db, as_of):
 # #1496: each decision wait carries its request kind, outcome and correction class
 async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=("a.py", "b.py", "c.py"),
                       verdicts=(("changes_required", 30), ("accepted", 60)), revision=True, status="approved",
-                      decided=50, path_set_approved=50, earlier=(), recorded_kind=None):
+                      decided=50, path_set_approved=50, earlier=(), recorded_kind=None, initial_plan=None):
     for verdict, at in verdicts:  # a verdict after the request (at 60) doesn't decide what it corrected
         await _head(db, item, "nonce-a", f"h{at}", _at(at - 5), verdict=verdict, reviewed=_at(at))
     for number, paths, *rest in earlier:  # earlier revisions: (number, paths[, nonce[, approved]])
         nonce, approved = (rest + ["nonce-a", True])[:2] if rest else ("nonce-a", True)
         row = await _revision(db, item, nonce, number=number)
         row.allowed_paths, row.approved_at = list(paths), _at(5) if approved else None
+    if initial_plan is not None:  # (status, payload): the attempt's initial plan and its request message
+        plan_status, payload = initial_plan
+        plan = await _request(db, item, "nonce-a", _at(1), _at(2), status=plan_status)
+        if payload is not None:
+            root = MailMessage(kind="context_request", body_markdown="plan", payload=payload, request_status="answered")
+            db.add(root)
+            await db.flush()
+            plan.request_message_id = root.id
     request = await _request(db, item, "nonce-a", _at(40), _at(decided) if decided is not None else None,
                              status=status, kind=kind)
     if revision:
@@ -675,6 +684,16 @@ async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=
     ({"base": (), "earlier": ((1, ("a.py",), "nonce-b"),)}, WaitFacts("continuation", "approved", "unknown")),
     ({"base": (), "earlier": ((1, ("a.py",), "nonce-a", False),)}, WaitFacts("continuation", "approved", "unknown")),
     ({"path_set_approved": 130}, WaitFacts("continuation", "approved", "unknown")),  # after the observation at 120
+    # V1 review 527: the first ordinary continuation's baseline is the attempt's approved initial plan
+    ({"base": (), "allowed": ("a.py", "b.py"), "initial_plan": ("approved", {"plan_metadata": {"allowed_paths": ["a.py"]}})},
+     WaitFacts("continuation", "approved", "small")),
+    ({"base": (), "allowed": ("a.py", "b.py", "c.py", "d.py"),
+      "initial_plan": ("approved", {"plan_metadata": {"allowed_paths": ["a.py"]}})},
+     WaitFacts("continuation", "approved", "other")),
+    ({"base": (), "initial_plan": ("approved", None)}, WaitFacts("continuation", "approved", "unknown")),  # no message
+    ({"base": (), "initial_plan": ("approved", {"summary": "s"})}, WaitFacts("continuation", "approved", "unknown")),
+    ({"base": (), "initial_plan": ("rejected", {"plan_metadata": {"allowed_paths": ["a.py"]}})},
+     WaitFacts("continuation", "approved", "unknown")),
     # the wait-start event's recorded kind is kept: the amendment writer stores a continuation request
     ({"recorded_kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small"))])
 async def test_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(db, case, facts):
@@ -692,14 +711,18 @@ def test_a_wait_without_a_recorded_request_is_of_unknown_kind():
     assert _wait_facts(None, None, "approved", [], {}, _at(120)) == WaitFacts(None, "approved", "unknown")
 
 
-@pytest.mark.parametrize(("as_of", "facts"), [
-    (45, WaitFacts("continuation", None, "unknown")),  # neither the decision nor the outcome is known yet
-    (60, WaitFacts("continuation", "approved", "small"))])
-async def test_a_historical_read_never_shows_a_later_decision(db, as_of, facts):
-    """V1 review 523: the same persisted wait, opened at 40 and approved at 50, read on both sides of its end."""
+@pytest.mark.parametrize(("status", "as_of", "facts"), [
+    ("approved", 45, WaitFacts("continuation", None, "unknown")),  # neither the decision nor the outcome is known yet
+    ("approved", 60, WaitFacts("continuation", "approved", "small")),
+    ("rejected", 45, WaitFacts("continuation", None, "unknown")),  # V1 review 527: a later rejection isn't known yet
+    ("rejected", 60, WaitFacts("continuation", "approved", "other")),
+    ("superseded", 45, WaitFacts("continuation", None, "unknown")),  # nor a later withdrawal
+    ("superseded", 60, WaitFacts("continuation", "approved", "other"))])
+async def test_a_historical_read_never_shows_a_later_decision(db, status, as_of, facts):
+    """V1 reviews 523 and 527: the same persisted wait, opened at 40 and decided at 50, read on both sides of its end."""
     team, (item,) = await _team(db)
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
-    await _correction(db, item, verdicts=(("changes_required", 30),), path_set_approved=42)  # decided only at 50
+    await _correction(db, item, verdicts=(("changes_required", 30),), path_set_approved=42, status=status)
     (attempt,) = (await _collect(db, team, as_of=as_of)).attempts
     (wait,) = [i for i in attempt.intervals if i.stage == "decision"]
     assert wait.wait == facts

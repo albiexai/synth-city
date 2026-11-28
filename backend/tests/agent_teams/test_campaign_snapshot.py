@@ -1112,7 +1112,7 @@ async def test_the_exact_item_time_sums_recorded_microseconds(db, world, monkeyp
     assert section.waiting_exact is None  # #1496: the waits' recording isn't installed, so waiting time isn't full
 
 
-async def _waiting(db, world, monkeypatch, *, ambiguous=False, checks_late=False, gaps=()):
+async def _waiting(db, world, monkeypatch, *, ambiguous=False, checks_late=False, gaps=(), lost_provider=False):
     """#1496: two members each wait 40 minutes on the leader; optionally a third lifetime tracks issue 1 at once."""
     from app.services import retro_attempt_collector as collector
     from app.services.retro_stage_engine import AttemptWindow, StageInterval
@@ -1128,8 +1128,11 @@ async def _waiting(db, world, monkeypatch, *, ambiguous=False, checks_late=False
                                                                     start + timedelta(minutes=40))])
                 for n, (item_id, _) in enumerate(items)]
 
+    lost = [collector.Unattributed("provider", items[0][0], start, start + timedelta(minutes=5), "attempt_not_recorded")
+            ] if lost_provider else []
+
     async def collect(*args, **kwargs):
-        return collector.TeamAttempts(attempts=attempts, item_identity=dict(items))
+        return collector.TeamAttempts(attempts=attempts, item_identity=dict(items), unattributed=lost)
 
     monkeypatch.setattr(collector, "collect_team_attempts", collect)
     coverage = [snapshots.MeasureCoverageEntry(measure="check_runs", covered=True, reason=None,
@@ -1143,6 +1146,16 @@ async def test_a_membership_gap_leaves_the_waiting_denominator_unknown(db, world
     """Every member is timed, but the membership read has a gap: members may be missing from the population."""
     section = await _waiting(db, world, monkeypatch, gaps=["github_membership_unavailable"])
     assert (section.unknown_items, section.group_coverage["waiting"], section.waiting_exact) == (0, "full", None)
+
+
+async def test_an_unplaced_provider_interval_keeps_the_waiting_denominator(db, world, monkeypatch):
+    """V1 review 527: the same population with a provider interval whose launch can't be placed: process evidence is
+    partial, but every member and its waits are known."""
+    from fractions import Fraction
+
+    section = await _waiting(db, world, monkeypatch, lost_provider=True)
+    assert ("attempt_not_recorded" in section.unknown_reasons, section.group_coverage["process"]) == (True, "partial")
+    assert (section.group_coverage["waiting"], section.waiting_exact) == ("full", 2 * Fraction(40 * 60))
 
 
 async def test_the_waiting_denominator_covers_the_whole_population(db, world, monkeypatch):
