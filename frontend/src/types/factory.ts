@@ -432,6 +432,50 @@ export type SnapshotFriction = {
   decision_waits: SnapshotMetric;
   decision_wait_seconds: SnapshotMetric;
 };
+export type SnapshotMarkerSide = { items: number; median_seconds: number | null; small_sample: boolean };
+export type SnapshotFlow = {
+  merges: number;
+  unknown_merges: number;
+  weeks: { week_start: string; merges: number; partial: boolean }[];
+  markers: {
+    at: string;
+    source: string;
+    fields: string[];
+    before: SnapshotMarkerSide;
+    after: SnapshotMarkerSide;
+    straddling: number;
+    unknown: number;
+  }[];
+  marker_coverage: string;
+  coverage: string;
+  unknown_reasons: string[];
+};
+export type SnapshotSizeMeasure = {
+  items: number;
+  median: number | null;
+  largest: number | null;
+  unknown: number;
+  coverage: string;
+  unknown_reasons: string[];
+};
+export type SnapshotSize = {
+  prs_merged: number | null;
+  prs_coverage: string;
+  unknown_prs: number;
+  lines: SnapshotSizeMeasure;
+  files: SnapshotSizeMeasure;
+  team_size: number | null;
+  team_size_basis: string;
+  model_changes: number | null;
+  member_changes: number | null;
+  changes_reason: string;
+  mail_messages: number | null;
+  mail_by_role: { role: string; messages: number }[];
+  mail_scope: string;
+  mail_excludes: string;
+  coverage: string;
+  unknown_reasons: string[];
+};
 export type CampaignSnapshot = {
   campaign_id: number;
   started_at: string;
@@ -442,6 +486,8 @@ export type CampaignSnapshot = {
   friction: SnapshotFriction | null;
   cost?: HealthCost | null;
   bottlenecks?: CampaignBottlenecksSection | null;
+  flow?: SnapshotFlow | null;
+  size?: SnapshotSize | null;
 };
 // #1257: the ranking in two labelled windows. The page of #1493 shows the whole-campaign one.
 export type CampaignBottlenecksSection = {

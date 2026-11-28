@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { formatServerTime } from "@/lib/serverTime";
+import { formatServerTime, parseServerTime } from "@/lib/serverTime";
 import { ApiHttpError } from "@/lib/api";
 import type { AuditEventPage, AuditEventRead, MetricsWindow } from "./auditApi";
 import type { ContextKeyList } from "./auditApi";
@@ -70,6 +70,7 @@ type MetricsResult = { data: MetricsWindow; filters: AppliedFilters; observedAt:
 type EventsResult = {
   data: AuditEventPage;
   filters: AppliedFilters;
+  campaignChanges: boolean;
   page: number;
   observedAt: string;
 };
@@ -77,6 +78,18 @@ type ReadState = "idle" | "pending" | "failed" | "cancelled" | "locked";
 type RefusalResult = { groups: RefusalGroup[]; truncated: boolean };
 // #520: "Show events" narrows the events table to the refused requests of one item.
 type EventFocus = { itemContextKey: string; label: string };
+type CampaignEventFilter = { teamId: number; from: string; to: string };
+
+function campaignEventFilter(): CampaignEventFilter | null {
+  const params = new URLSearchParams(window.location.search);
+  const teamId = Number(params.get("campaignTeam"));
+  const from = params.get("campaignFrom");
+  const to = params.get("campaignTo");
+  if (!Number.isSafeInteger(teamId) || teamId < 1 || !from || !to) return null;
+  const start = parseServerTime(from).getTime();
+  const end = parseServerTime(to).getTime();
+  return Number.isFinite(start) && Number.isFinite(end) && start <= end ? { teamId, from, to } : null;
+}
 
 const NO_FILTERS: AppliedFilters = { teamKey: "", scopeKey: "", windowId: "last7" };
 
@@ -130,6 +143,7 @@ export function AuditMetricsPage() {
   const [namesSettled, setNamesSettled] = useState(false);
   const [teamNames, setTeamNames] = useState<Record<number, string>>({});
   const [focus, setFocus] = useState<EventFocus | null>(null);
+  const [campaignEvents, setCampaignEvents] = useState(campaignEventFilter);
   const [contextKeys, setContextKeys] = useState<ContextKeyList | null>(null);
   const [applied, setApplied] = useState<AppliedFilters>(NO_FILTERS);
   const [status, setStatus] = useState("No audit data loaded yet.");
@@ -257,6 +271,7 @@ export function AuditMetricsPage() {
     requestedPage: number,
     applyId: number = applyEpochRef.current,
     ask = false,
+    campaignFilter = campaignEvents,
   ): Promise<string | null> {
     const epoch = ++auditEpochRef.current;
     const current = () => epoch === auditEpochRef.current && applyId === applyEpochRef.current;
@@ -281,18 +296,22 @@ export function AuditMetricsPage() {
       return null;
     }
     try {
+      const itemContextKey = focusRef.current?.itemContextKey;
+      const campaign = itemContextKey ? null : campaignFilter;
       const data = await fetchAuditEvents({
         page: requestedPage,
         pageSize: PAGE_SIZE,
-        occurredAfter: windowBounds(filters.windowId, instrumentationRef.current, Date.now()).windowStart,
-        eventKind: focusRef.current ? "continuation_request" : undefined,
-        itemContextKey: focusRef.current?.itemContextKey,
+        occurredAfter: campaign?.from ?? windowBounds(filters.windowId, instrumentationRef.current, Date.now()).windowStart,
+        occurredBefore: campaign?.to,
+        eventKind: itemContextKey ? "continuation_request" : campaign ? "policy_change" : undefined,
+        itemContextKey,
+        teamId: campaign?.teamId,
         teamContextKey: filters.teamKey || undefined,
         scopeContextKey: filters.scopeKey || undefined,
         operatorToken: token,
       });
       if (!current()) return token;
-      setEventsResult({ data, filters, page: requestedPage, observedAt: new Date().toISOString() });
+      setEventsResult({ data, filters, campaignChanges: campaign !== null, page: requestedPage, observedAt: new Date().toISOString() });
       setEventsState("idle");
       setUnlocking(false);
       setEventsRefused(false);
@@ -418,7 +437,7 @@ export function AuditMetricsPage() {
   }
 
   // One applied identity drives both reads so the filters always match.
-  async function applyReads(filters: AppliedFilters, requestedPage: number, ask = false) {
+  async function applyReads(filters: AppliedFilters, requestedPage: number, ask = false, campaignFilter = campaignEvents) {
     const applyId = ++applyEpochRef.current;
     await Promise.resolve();
     if (applyId !== applyEpochRef.current) return;
@@ -428,7 +447,7 @@ export function AuditMetricsPage() {
     await loadMetrics(filters, applyId);
     // A delayed old metrics completion must never start an old audit epoch.
     if (applyId !== applyEpochRef.current) return;
-    const token = await loadAudit(filters, requestedPage, applyId, ask);
+    const token = await loadAudit(filters, requestedPage, applyId, ask, campaignFilter);
     if (applyId !== applyEpochRef.current) return;
     if (token) {
       void loadFeedContext(() => applyId === applyEpochRef.current);
@@ -437,6 +456,11 @@ export function AuditMetricsPage() {
     } else {
       setRefusalState("locked");
     }
+  }
+
+  function applyFilters(filters: AppliedFilters) {
+    setCampaignEvents(null);
+    void applyReads(filters, 1, false, null);
   }
 
   useEffect(() => {
@@ -516,7 +540,7 @@ export function AuditMetricsPage() {
         <div className="w-full min-w-0 text-sm sm:w-auto">
           <label htmlFor="audit-filter-team" className={labelClass}>Team</label>
           <select id="audit-filter-team" ref={teamSelectRef} value={applied.teamKey} disabled={optionsLocked}
-            onChange={(event) => void applyReads({ ...applied, teamKey: event.target.value }, 1)}
+            onChange={(event) => applyFilters({ ...applied, teamKey: event.target.value })}
             className="mt-1 w-full rounded-md border bg-background px-3 py-2 sm:w-64">
             <option value="">All teams</option>
             {teamOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
@@ -525,7 +549,7 @@ export function AuditMetricsPage() {
         <div className="w-full min-w-0 text-sm sm:w-auto">
           <label htmlFor="audit-filter-scope" className={labelClass}>Repository</label>
           <select id="audit-filter-scope" value={applied.scopeKey} disabled={optionsLocked}
-            onChange={(event) => void applyReads({ ...applied, scopeKey: event.target.value }, 1)}
+            onChange={(event) => applyFilters({ ...applied, scopeKey: event.target.value })}
             className="mt-1 w-full rounded-md border bg-background px-3 py-2 sm:w-64">
             <option value="">All repositories</option>
             {scopeOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
@@ -535,7 +559,7 @@ export function AuditMetricsPage() {
         <div className="w-full min-w-0 text-sm sm:w-auto">
           <label htmlFor="audit-filter-window" className={labelClass}>Window</label>
           <select id="audit-filter-window" value={applied.windowId}
-            onChange={(event) => void applyReads({ ...applied, windowId: event.target.value as WindowId }, 1)}
+            onChange={(event) => applyFilters({ ...applied, windowId: event.target.value as WindowId })}
             className="mt-1 w-full rounded-md border bg-background px-3 py-2 sm:w-64">
             {WINDOW_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
           </select>
@@ -576,12 +600,19 @@ export function AuditMetricsPage() {
         {focus && (
           <p className="flex flex-wrap items-center gap-2 text-sm">
             Showing refused requests for {focus.label} only.
-            <Button variant="outline" size="sm" onClick={clearEventFocus}>Show all events</Button>
+            <Button variant="outline" size="sm" onClick={clearEventFocus}>{campaignEvents ? "Show campaign changes" : "Show all events"}</Button>
+          </p>
+        )}
+        {campaignEvents && !focus && (
+          <p className="flex flex-wrap items-center gap-2 text-sm">
+            Filtered to campaign configuration changes.
+            <Button variant="outline" size="sm" onClick={() => applyFilters(applied)}>Show all events</Button>
           </p>
         )}
         {eventsResult && (
           <p className="text-sm text-muted-foreground">
-            Showing events for {describeFilters(eventsResult.filters, filterNames)}, page {eventsResult.page}, updated
+            Showing {eventsResult.campaignChanges ? "configuration changes in the campaign window"
+              : `events for ${describeFilters(eventsResult.filters, filterNames)}`}, page {eventsResult.page}, updated
             {formatServerTime(eventsResult.observedAt)}.
           </p>
         )}
