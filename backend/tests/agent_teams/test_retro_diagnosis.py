@@ -136,8 +136,9 @@ def test_the_last_four_hours_never_borrow_whole_campaign_evidence():
 SHARE_FULL = FactoryMetricSample(name="ci_item_time_share", counting_unit="fraction", value=0.3, sample_count=10)
 
 
-def _dominates(*, items=10, total, share=SHARE_FULL, window="whole_campaign"):
-    result = diagnosis.diagnose(_rankings(items=items), [], item_time_share=share, item_time_seconds=total)
+def _dominates(*, items=10, total, share=SHARE_FULL, window="whole_campaign", rows=None, rankings=None):
+    result = diagnosis.diagnose(rankings or _rankings(items=items), [], item_time_share=share, item_time_seconds=total,
+                                required_checks=[_measure()] if rows is None else rows)
     return _rule(_stage(result, window, "required_check"), "required_check_dominates")
 
 
@@ -164,6 +165,35 @@ def test_rule_3_does_not_fire_below_a_quarter_or_below_ten_items(items, total):
 def test_rule_3_is_not_evaluable_unless_the_item_time_share_is_full(share, total):
     rule = _dominates(total=total, share=share)
     assert (rule.state, rule.reason, rule.evidence) == ("not_evaluable", "item_time_share_unavailable", [])
+
+
+@pytest.mark.parametrize(("rows", "reason"), [
+    ("two_apps", "check_identity_ambiguous"), ("other_check", "check_measures_not_recorded"),
+    ("none", "ci_not_recorded")])
+def test_rule_3_needs_one_required_check_identity_behind_the_stage(rows, reason):
+    """V1 review 505: two app ids with one slug, 12.5% each on five items, must not pool into a 25%, ten-item positive."""
+    rows = {"two_apps": [_measure(), _measure(app_id=404)], "other_check": [_measure(name="Other")], "none": None}[rows]
+    result = diagnosis.diagnose(_rankings(items=10), [], item_time_share=SHARE_FULL, item_time_seconds=168000,
+                                required_checks=rows)
+    rule = _rule(_stage(result, "whole_campaign", "required_check"), "required_check_dominates")
+    assert (rule.state, rule.reason, rule.evidence) == ("not_evaluable", reason, [])
+
+
+def _millisecond_rankings(check_ms):
+    """Ten 240.016 s attempts, each crediting ``check_ms`` to the check: V1 review 505's threshold case."""
+    attempts = [RankingAttempt(("o/a1", issue), AttemptWindow(START, START + timedelta(milliseconds=240016)), [
+        StageInterval("process", "required_check", CHECK, START, START + timedelta(milliseconds=check_ms))])
+        for issue in range(10)]
+    return build_bottlenecks(attempts, start=START, as_of=AS_OF, group_coverage={"waiting": "full", "process": "full"},
+                             unknown_reasons=[])
+
+
+@pytest.mark.parametrize(("check_ms", "state"), [(60004, "fired"), (60003, "not_fired")])
+def test_rule_3_keeps_exactly_a_quarter_through_floating_point_sums(check_ms, state):
+    total = 0.0
+    for _ in range(10):  # the item time as the collector sums it: 2400.1600000000003 s
+        total += timedelta(milliseconds=240016).total_seconds()
+    assert _dominates(total=total, rankings=_millisecond_rankings(check_ms)).state == state
 
 
 def test_rule_3_names_the_recorded_reasons_its_share_is_unavailable():
@@ -212,6 +242,10 @@ def test_rule_5_fires_when_the_loaded_queue_median_is_twice_the_quiet_one():
 @pytest.mark.parametrize(("quiet", "loaded"), [(10, 19), (0, 0)])  # under 2x; no queue at all is no growth
 def test_rule_5_does_not_fire_below_twice_the_quiet_median(quiet, loaded):
     assert _load(quiet, loaded).state == "not_fired"
+
+
+def test_rule_5_keeps_exactly_twice_through_floating_point_medians():
+    assert _load((0.1 + 0.2) / 2, 0.3).state == "fired"  # 2 x 0.15000000000000002 is 0.30000000000000004
 
 
 def test_rule_5_fires_on_any_loaded_queue_over_a_zero_quiet_one():
@@ -402,9 +436,13 @@ async def test_a_snapshot_evaluates_rule_5_from_its_own_queue_load(db, world, mo
     assert (dominates.state, dominates.reason.split(":")[0]) == ("not_evaluable", "item_time_share_unavailable")
 
 
+@pytest.mark.parametrize(("app_ids", "state", "reason"), [
+    ((None,), "fired", None), ((None, 404), "not_evaluable", "check_identity_ambiguous")])  # V1 review 505
 @pytest.mark.asyncio
-async def test_a_snapshot_evaluates_rule_3_from_its_own_item_time_and_share(db, world, monkeypatch):
-    """The build's time-went total and CI share, set full here, reach rule 3: ten 2-hour checks in 80 hours."""
+async def test_a_snapshot_evaluates_rule_3_from_its_own_item_time_and_share(db, world, monkeypatch, app_ids, state,
+                                                                            reason):
+    """The build's time-went total and CI share, set full here, reach rule 3: ten 2-hour checks in 80 hours. Its
+    required-check rows come from stored runs: one app, or two app ids with one slug behind the same actor."""
     original_time_went, original_ci = snapshots._time_went, snapshots._ci_measures
 
     async def time_went(*args, **kwargs):
@@ -422,12 +460,19 @@ async def test_a_snapshot_evaluates_rule_3_from_its_own_item_time_and_share(db, 
             name="ci_item_time_share", counting_unit="fraction", value=0.25, sample_count=10)})
 
     campaign = await _ci_campaign(db, world)
+    for run_id, app_id in enumerate(app_ids, start=1):
+        run = _ci_run(world, run_id)
+        run.app_id = run.app_id if app_id is None else app_id
+        db.add(run)
+    await db.commit()
     monkeypatch.setattr(snapshots, "_time_went", time_went)
     monkeypatch.setattr(snapshots, "_ci_measures", ci_measures)
     snapshots.clear_cache()
     built = await snapshots.build_snapshot(db, campaign, _client(), as_of=SNAPSHOT_AS_OF, cached=False)
     rule = _rule(_stage(built.bottlenecks, "whole_campaign", "required_check"), "required_check_dominates")
-    assert (rule.state, [e.count for e in rule.evidence]) == ("fired", [pytest.approx(0.25), 288000.0])
+    assert (rule.state, rule.reason) == (state, reason)
+    if state == "fired":
+        assert [e.count for e in rule.evidence] == [pytest.approx(0.25), 288000.0]
 
 
 @pytest.mark.asyncio

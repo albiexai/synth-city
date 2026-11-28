@@ -12,6 +12,7 @@ CI section and #1419's item time), so the last-4-hours window never borrows it.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -151,11 +152,13 @@ def _check_dominates(stage: BottleneckStage, window: Window, campaign: _Campaign
     if share is None or share.value is None or share.coverage != "full" or not total:
         reasons = ",".join(sorted(share.unknown_reasons)) if share is not None else ""
         return outcome("not_evaluable", reason="item_time_share_unavailable" + (f":{reasons}" if reasons else ""))
+    if (unmatched := _one_required_check(stage, campaign, outcome)) is not None:
+        return unmatched  # the stage's credited time and items would pool apps sharing its actor (V1 review 505)
     evidence = [RuleEvidence(measure="check_item_time_share", count=stage.credited_seconds / total,
                              sample_count=stage.items, unit="fraction", window=window, coverage="full"),
                 RuleEvidence(measure="item_time_seconds", count=total, sample_count=share.sample_count, unit="second",
                              window=window, coverage="full")]
-    fired = stage.credited_seconds >= CHECK_SHARE_MINIMUM * total and stage.items >= CHECK_ITEMS_MINIMUM
+    fired = _at_least(stage.credited_seconds, CHECK_SHARE_MINIMUM * total) and stage.items >= CHECK_ITEMS_MINIMUM
     return outcome("fired" if fired else "not_fired", evidence)
 
 
@@ -163,7 +166,7 @@ def _queue_under_load(stage: BottleneckStage, window: Window, campaign: _Campaig
     """Rule 5: the queue medians come from GitHub Actions jobs only, so they speak only for an Actions check."""
     if campaign.required_checks is None or campaign.queue_under_load is None:
         return outcome("not_evaluable", reason="ci_not_recorded")
-    rows = [row for row in campaign.required_checks if _check_actor(row) == stage.actor]
+    rows = _matching_rows(stage, campaign.required_checks)
     if not rows:
         return outcome("not_evaluable", reason="check_measures_not_recorded")
     if any((row.app_id, row.app_slug) != (ACTIONS_APP_ID, ACTIONS_APP_SLUG) for row in rows):
@@ -175,8 +178,29 @@ def _queue_under_load(stage: BottleneckStage, window: Window, campaign: _Campaig
         return outcome("not_evaluable", evidence, "queue_load_unknown")
     if quiet.coverage != "full" or loaded.coverage != "full":  # a median of partial data is no bound either way
         return outcome("not_evaluable", evidence, "queue_load_partial")
-    fired = loaded.value > quiet.value and loaded.value >= QUEUE_LOAD_FACTOR * quiet.value  # 0 s and 0 s is no growth
+    fired = loaded.value > quiet.value and _at_least(loaded.value, QUEUE_LOAD_FACTOR * quiet.value)  # 0 s, 0 s: none
     return outcome("fired" if fired else "not_fired", evidence)
+
+
+def _one_required_check(stage: BottleneckStage, campaign: _CampaignEvidence, outcome) -> RuleOutcome | None:
+    """None when exactly one required-check identity is behind the stage's actor; otherwise why the rule can't use it."""
+    if campaign.required_checks is None:
+        return outcome("not_evaluable", reason="ci_not_recorded")
+    rows = _matching_rows(stage, campaign.required_checks)
+    if not rows:
+        return outcome("not_evaluable", reason="check_measures_not_recorded")
+    if len(rows) > 1:
+        return outcome("not_evaluable", reason="check_identity_ambiguous")
+    return None
+
+
+def _matching_rows(stage: BottleneckStage, rows: list) -> list:
+    return [row for row in rows if _check_actor(row) == stage.actor]
+
+
+def _at_least(value: float, minimum: float) -> bool:
+    """``value >= minimum``, keeping the equality that sums of millisecond durations lose (V1 review 505)."""
+    return value >= minimum or math.isclose(value, minimum, rel_tol=1e-9)
 
 
 def _flaky_check(stage: BottleneckStage, window: Window, check_outcomes: list | None, outcome) -> RuleOutcome:
