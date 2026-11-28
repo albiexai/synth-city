@@ -288,6 +288,7 @@ class Snapshot(BaseModel):
     size: SizeSection | None = None  # additive (#1454)
     ci: CiSection | None = None  # additive (#1247)
     friction: FrictionSection | None = None
+    early_open_issues: list[campaigns.CampaignMember] | None = None
 
 
 def clear_cache() -> None:
@@ -1535,12 +1536,15 @@ async def recompute(db, campaign: Campaign, client, *, actor: dict, as_of: datet
     if actor.get("actor_kind") != "operator":
         raise campaigns.CampaignError("campaign_recompute_director_only")
     campaign_id = campaign.id
-    if await latest(db, campaign_id) is None:
+    previous = await latest(db, campaign_id)
+    if previous is None:
         raise campaigns.CampaignError("campaign_snapshot_not_frozen")
     now = datetime.now(UTC).replace(tzinfo=None)
     end = as_of or campaign.finished_at or now
     # GitHub is read now (V1 review 6080664549): today's membership is never attributed to an earlier cutoff.
     snapshot = await build_snapshot(db, campaign, client, as_of=end, observed_at=observed_at or now, cached=False)
+    if previous.payload.get("early_open_issues") is not None:
+        snapshot.early_open_issues = Snapshot.model_validate(previous.payload).early_open_issues
     payload = snapshot.model_dump(mode="json")
     for _attempt in range(_RECOMPUTE_ATTEMPTS):
         version = (await db.scalar(select(func.max(CampaignSnapshot.version)).where(
