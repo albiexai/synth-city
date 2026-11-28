@@ -226,6 +226,14 @@ The response also has `total`, `counts` (`live` and `finished`, before the `stat
 - `reason` says why `snapshot` is `null`: `no_snapshot` (a finished campaign with no stored version) or `snapshot_invalid` (the stored version cannot be read). It is `null` when there is a snapshot.
 - An id that is not between 1 and 2^63−1 returns 422. An unknown campaign returns 404.
 
+**One repository.** The optional query parameter `repository` (`owner/name`, not case-sensitive) restricts the read to one repository of a campaign that watches several (#1254). The membership is cut to that repository before the snapshot is built, so every section that reads the members is recalculated by the same rules as the campaign's: the counts, `item_time`, `time_went`, `bottlenecks`, `flow`, the pull request and line counts in `size`, `ci` and `friction`'s merges and waits. The `repositories` list holds that repository only.
+
+- `scope` says what the read covers: `kind` is `campaign` or `repository`, `repository` is the name as the campaign spells it, and `team_wide` lists the field paths that a repository read does not split, because they belong to the team's members and the host: `cost`, `size.mail_messages`, `size.mail_by_role`, `size.team_size`, `size.model_changes`, `size.member_changes`, `metrics.rate_limited_seconds` and `friction.rate_limited_time`. In a campaign-wide read `team_wide` is empty.
+- A repository that the campaign does not watch returns 404 with `repository_not_in_campaign`. A malformed value (not `owner/name`, or longer than 200 characters) returns 422.
+- A finished campaign has only its campaign-wide frozen version. A repository read of it returns `source: unavailable`, no snapshot and `reason: repository_view_not_stored`. It never rebuilds from GitHub. When that frozen version lists every repository of the campaign with a complete read, a name that it does not list returns 404 `repository_not_in_campaign`. When it cannot establish the full set (an older version, or an incomplete read), the answer stays `unavailable`.
+- In a repository read, evidence that another repository recorded does not make this repository's figures unknown: a check run, a member error or a delivery is counted for the repository that it names. Evidence that names this repository, or whose repository cannot be established, keeps its uncertainty.
+- A repository read has its own short cache entry, so it never replaces the campaign-wide entry that the Overview and the list read.
+
 ## Audit events and delivery metrics
 
 These two GET routes read the observation ledger. They never fetch GitHub facts and never change a record. The [audit and metrics guide](/guide/factory-audit-and-metrics) explains the numbers.
