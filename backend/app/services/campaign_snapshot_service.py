@@ -1216,9 +1216,11 @@ async def _scope_repositories(db) -> tuple[dict[int, str], dict[str, str]]:
     """Each watched scope's repository (lower case), by its id and by its audit context key (#1254)."""
     by_id = {row.id: f"{row.repo_owner}/{row.repo_name}".lower() for row in
              (await db.execute(select(TeamGithubScope.id, TeamGithubScope.repo_owner, TeamGithubScope.repo_name))).all()}
+    # Only a current key names its scope's repository. A retired key's numeric id may be reused by another repository,
+    # so its repository is not established and its evidence stays unknown (review 534).
     by_key = {key: by_id[number] for key, number in (await db.execute(
         select(FactoryContextKey.context_key, FactoryContextKey.numeric_id)
-        .where(FactoryContextKey.key_kind == "scope"))).all() if number in by_id}
+        .where(FactoryContextKey.key_kind == "scope", FactoryContextKey.retired_at.is_(None)))).all() if number in by_id}
     return by_id, by_key
 
 

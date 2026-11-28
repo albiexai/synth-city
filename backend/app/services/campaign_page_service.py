@@ -64,6 +64,17 @@ async def _team(db, campaign: Campaign) -> CampaignPageTeam | None:
     return CampaignPageTeam(id=team.id, name=team.name) if team is not None else None
 
 
+def _valid(stored, campaign: Campaign) -> snapshots.Snapshot | None:
+    """The stored version as a snapshot, or None when it is absent, unreadable or another campaign's."""
+    if stored is None:
+        return None
+    try:
+        snapshot = snapshots.Snapshot.model_validate(stored.payload)
+    except ValidationError:
+        return None
+    return snapshot if snapshot.campaign_id == campaign.id else None  # a version of another campaign is never shown here
+
+
 async def campaign_page(db, campaign: Campaign, client, repository: str | None = None) -> CampaignPageResponse:
     header = CampaignPageHeader(
         id=campaign.id, selector=campaign.selector, status=campaign.status, started_at=_naive_utc(campaign.started_at),
@@ -82,13 +93,14 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
     if repository is not None:  # a finished campaign has only its campaign-wide frozen version: never rebuilt or guessed
         try:
             stored = await snapshots.latest(db, campaign.id)
+            frozen = _valid(stored, campaign)
         except json.JSONDecodeError:
-            stored = None
-        listed = (stored.payload or {}).get("repositories") if stored is not None and isinstance(stored.payload, dict) else None
-        # The frozen version establishes the campaign's repositories only when it lists them all with a complete read.
-        # Then a name that it does not list is refused. Otherwise the view is just not stored.
-        if (isinstance(listed, list) and listed and all(isinstance(row, dict) and row.get("complete") is True for row in listed)
-                and repository.lower() not in {str(row.get("repo", "")).lower() for row in listed}):
+            frozen = None
+        # The frozen version establishes the campaign's repositories only when it is valid, is this campaign's, and lists
+        # every repository with a complete read and a usable name. Then a name that it does not list is refused.
+        # Otherwise (invalid, older, foreign or incomplete data) the view is just not stored.
+        if frozen is not None and frozen.repositories and all(row.complete and row.repo.strip() for row in frozen.repositories) \
+                and repository.lower() not in {row.repo.strip().lower() for row in frozen.repositories}:
             raise snapshots.RepositoryNotInCampaign(repository)
         return CampaignPageResponse(campaign=header, scope=scope, source="unavailable", frozen_at=None, snapshot=None,
                                     reason="repository_view_not_stored")
@@ -100,11 +112,8 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
         return unreadable
     if stored is None:
         return CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None, reason="no_snapshot")
-    try:
-        snapshot = snapshots.Snapshot.model_validate(stored.payload)
-    except ValidationError:
-        return unreadable
-    if snapshot.campaign_id != campaign.id:  # a version of another campaign is never shown under this header
+    snapshot = _valid(stored, campaign)
+    if snapshot is None:
         return unreadable
     return CampaignPageResponse(campaign=header, source="frozen", frozen_at=_naive_utc(stored.created_at),
                                 snapshot=snapshot, reason=None)

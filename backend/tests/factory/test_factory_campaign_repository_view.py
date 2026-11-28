@@ -3,7 +3,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.api.v1 import factory as factory_api
-from app.models.database import Campaign, CampaignSnapshot
+from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey
 from app.services import campaign_snapshot_service as snapshots
 from tests.agent_teams.test_campaign_record import db, world  # noqa: F401  (fixtures)
 from app.models.database import MailTeamMember
@@ -231,3 +231,74 @@ async def test_a_frozen_snapshot_that_cannot_show_the_full_set_never_refuses_a_n
     await _freeze(db, campaign, listed)
     data = (await _read(client, campaign, "o/zzz")).json()  # an unknown name stays unavailable: the set is not established
     assert (data["source"], data["snapshot"], data["reason"]) == ("unavailable", None, "repository_view_not_stored")
+
+
+# Review 534: a retired scope key never gives its evidence to the repository that now holds its numeric id.
+async def _retire_and_reuse(db, world, repo, reused_by):
+    """The scope's lifetime ends and its numeric id is reused by another repository's scope."""
+    key = (await db.execute(select(FactoryContextKey).where(
+        FactoryContextKey.key_kind == "scope", FactoryContextKey.numeric_id == world.scopes[repo],
+        FactoryContextKey.retired_at.is_(None)))).scalar_one()
+    key.retired_at = AS_OF
+    key.numeric_id = world.scopes[reused_by]  # the numeric id now names the other repository's scope
+    await db.commit()
+
+
+async def test_a_member_error_of_a_retired_scope_stays_unknown_in_every_repository_view(db, world):
+    campaign = await _ci_campaign(db, world)
+    db.add(MailTeamMember(id=61, identity_key="fixture-61", repo_id="a1", repo_path="/r", repo_name="a1", display_name="Member 61"))
+    await db.flush()
+    # An error under a retired scope key, with no repository name. The numeric id of that key is now o/a1's scope.
+    await audit.record_event(db, event_kind="owner_status_report", source="test", occurred_at=T0,
+                             actor=audit.derive_actor(actor_kind="member", member_id=61), action_outcome="rejected",
+                             team_context_key=campaign.team_context_key, scope_context_key="scope:retired")
+    db.add(FactoryContextKey(key_kind="scope", numeric_id=world.scopes["a1"], context_key="scope:retired", retired_at=AS_OF))
+    await db.commit()
+    for repository in ("o/a1", "o/a2"):
+        errors = (await _view(db, campaign, repository)).friction.agent_errors
+        assert errors.unknown_count == 1 and errors.coverage != "full", repository  # never a covered zero
+
+
+async def test_a_delivery_of_a_retired_scope_stays_unknown_in_every_repository_view(db, world):
+    campaign = await _ci_campaign(db, world)
+    # A merged delivery under a retired scope key, with no repository name and no issue. That key's numeric id is now o/a1's.
+    await audit.record_event(
+        db, event_kind="delivery_evidence", source="test", occurred_at=T0, fact_time=T0, fact_source="github_pull_request_merged",
+        actor=SYSTEM, action_outcome="applied", delivery_outcome="delivered", completion_kind="merged_code",
+        team_context_key=campaign.team_context_key, scope_context_key="scope:retired", context_snapshot={"artifact": "pr:77"})
+    db.add(FactoryContextKey(key_kind="scope", numeric_id=world.scopes["a1"], context_key="scope:retired", retired_at=AS_OF))
+    await db.commit()
+    closed = {m.name: m for m in (await _view(db, campaign, "o/a2")).metrics}["closed_without_delivery"]
+    assert closed.coverage != "full" and closed.unknown_count == 1  # the retired scope's repository is not established
+
+
+# Review 534: frozen evidence is validated before it is read as exhaustive.
+async def _freeze_payload(db, campaign, payload):
+    campaign.status = "finished"
+    campaign.finished_at = campaign.started_at
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version=snapshots.CALCULATION_VERSION,
+                            payload=payload, created_by="operator"))
+    await db.commit()
+
+
+async def test_a_frozen_snapshot_of_another_campaign_never_refuses_a_name(db, world, client):
+    campaign = await _campaign(db, world)
+    payload = _snapshot(campaign).model_copy(update={"campaign_id": campaign.id + 1000,
+                                                     "repositories": [_repo("o/a1"), _repo("o/a2")]}).model_dump(mode="json")
+    await _freeze_payload(db, campaign, payload)
+    data = (await _read(client, campaign, "o/zzz")).json()
+    assert (data["source"], data["reason"]) == ("unavailable", "repository_view_not_stored")
+
+
+async def test_a_frozen_row_without_a_usable_repository_name_never_refuses_a_name(db, world, client):
+    campaign = await _campaign(db, world)
+    payload = _snapshot(campaign).model_dump(mode="json")
+    payload["repositories"] = [{"issues": 1, "complete": True}, {"repo": "o/a2", "issues": 1, "complete": True}]  # one has no name
+    await _freeze_payload(db, campaign, payload)
+    assert (await _read(client, campaign, "o/zzz")).json()["reason"] == "repository_view_not_stored"
+
+
+async def test_a_frozen_row_with_an_empty_repository_name_never_refuses_a_name(db, world, client):
+    campaign = await _campaign(db, world)
+    await _freeze(db, campaign, [_repo(" "), _repo("o/a2")])
+    assert (await _read(client, campaign, "o/zzz")).json()["reason"] == "repository_view_not_stored"
