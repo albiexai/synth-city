@@ -17,15 +17,25 @@ const REASONS: Record<string, string> = {
 const reasonsText = (reasons: string[]) =>
   reasons.length ? reasons.map((reason) => REASONS[reason] ?? reason.replaceAll("_", " ")).join(", ") : "not recorded";
 
+const stageName = (stage: HealthBottleneckStage) => stage.stage.replaceAll("_", " ");
+// Two waits of one actor (a decision and an effort wait, say) are different stages: the label names both.
 const stageLabel = (stage: HealthBottleneckStage) => {
-  if (stage.group === "waiting") return `Waiting for ${stage.actor}`;
-  const name = stage.stage.replaceAll("_", " ");
+  if (stage.group === "waiting") return `Waiting for ${stage.actor} (${stageName(stage)})`;
+  const name = stageName(stage);
   return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${stage.actor}`;
 };
 const groupLabel = (stage: HealthBottleneckStage) => (stage.group === "waiting" ? "Waiting on someone" : "Process");
 const percent = (share: number) => `${Math.round(share * 100)}%`;
+/** A share below the cutoff never rounds up to it: near the cutoff it shows one decimal, rounded down. */
+const shareText = (share: number, minShare: number) => {
+  const rounded = Math.round(share * 100);
+  return share < minShare && rounded >= Math.round(minShare * 100) ? `${Math.floor(share * 1000) / 10}%` : `${rounded}%`;
+};
 const items = (count: number) => `${count} ${count === 1 ? "item" : "items"}`;
 const total = (window: HealthBottleneckWindow) => (window.credited_seconds === null ? "unknown" : formatDuration(window.credited_seconds));
+/** The time that shares are measured against, with the number of items of the window that it covers. */
+const denominator = (window: HealthBottleneckWindow) =>
+  `${total(window)} across ${window.items === null ? "an unknown number of items" : items(window.items)}`;
 
 // The last top stage that the Director saw, per campaign. Browser storage can be blocked: the page works without it.
 const storageKey = (campaignId: number) => `deck:campaign-top:${campaignId}`;
@@ -49,8 +59,9 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
   return [
     `Top bottleneck ${rank} of the live campaign page`,
     `Window: ${window.label}`,
-    `Stage: ${stageLabel(stage)} (${stage.group === "waiting" ? "waiting on someone" : "process"})`,
-    `Time: ${formatDuration(stage.credited_seconds)} · ${percent(stage.share)} of waiting and process time (${total(window)})`,
+    `Stage: ${stageName(stage)} (${stage.group === "waiting" ? "waiting on someone" : "process"})`,
+    `Actor: ${stage.actor}`,
+    `Time: ${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, minShare)} of waiting and process time (${denominator(window)})`,
     `Items: ${stage.items}`,
     `Median per item: ${formatDuration(stage.median_seconds)}`,
     ...(stage.small_sample ? ["Small sample: yes"] : []),
@@ -64,16 +75,17 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew }: {
   teamId: number | null; isNew: boolean;
 }) {
   const [copied, setCopied] = useState(false);
-  const [text, setText] = useState<string | null>(null);
+  const [manual, setManual] = useState(false);
+  // The text is made from the card as it is now, so a refresh cannot leave stale evidence in the box.
+  const body = evidence(rank, stage, window, minShare, minItems);
   const copy = async () => {
-    const body = evidence(rank, stage, window, minShare, minItems);
     try {
       await navigator.clipboard.writeText(body);
       setCopied(true);
-      setText(null);
+      setManual(false);
     } catch {
       setCopied(false);
-      setText(body); // the clipboard is blocked: show the text to select
+      setManual(true); // the clipboard is blocked: show the text to select
     }
   };
   const settings = stage.group === "waiting"
@@ -93,12 +105,12 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew }: {
             {isNew && <> · <span className="rounded border px-1.5">New since your last visit</span></>}
           </p>
           <p className="text-sm wrap-anywhere">
-            {formatDuration(stage.credited_seconds)} · {percent(stage.share)} of waiting and process time · {items(stage.items)}
+            {formatDuration(stage.credited_seconds)} · {shareText(stage.share, minShare)} of waiting and process time · {items(stage.items)}
           </p>
           <p className="text-xs text-muted-foreground">
             median {formatDuration(stage.median_seconds)} per item
             {stage.small_sample && " · small sample"}
-            {stage.coverage !== "full" && ` · ${stage.coverage}`}
+            {` · coverage ${stage.coverage}`}
           </p>
         </div>
       </div>
@@ -107,8 +119,8 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew }: {
         {copied && <span role="status" className="text-xs text-muted-foreground">Copied</span>}
         <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>
       </div>
-      {text !== null && (
-        <textarea readOnly aria-label="Evidence to copy" value={text} rows={9} onFocus={(event) => event.currentTarget.select()}
+      {manual && (
+        <textarea readOnly aria-label="Evidence to copy" value={body} rows={9} onFocus={(event) => event.currentTarget.select()}
           className="w-full rounded border bg-background p-2 font-mono text-xs" />
       )}
     </article>
@@ -143,7 +155,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId }: { snapshot: Campai
           </p>
           <p className="text-xs text-muted-foreground">
             Ranked by the time each one accounts for over the whole campaign so far. Counted only at {percent(section.minimum_share)} or
-            more of waiting-and-process time ({total(window)}) and {section.minimum_items} or more items.
+            more of waiting-and-process time ({denominator(window)}) and {section.minimum_items} or more items.
           </p>
           {window.state === "ranked" && top !== null ? (
             <>
@@ -156,7 +168,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId }: { snapshot: Campai
               {window.stages.length > SHOWN && (
                 <p className="text-xs text-muted-foreground wrap-anywhere">
                   Also above the thresholds:{" "}
-                  {window.stages.slice(SHOWN).map((stage) => `${stageLabel(stage)} (${formatDuration(stage.credited_seconds)} · ${percent(stage.share)} · ${items(stage.items)})`).join(" · ")}
+                  {window.stages.slice(SHOWN).map((stage) => `${stageLabel(stage)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share)} · ${items(stage.items)})`).join(" · ")}
                 </p>
               )}
             </>
@@ -167,7 +179,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId }: { snapshot: Campai
               {largest && (
                 <span className="block text-xs text-muted-foreground">
                   {window.state === "unknown" ? "Largest observed so far" : "Largest so far"}: {stageLabel(largest)} ·{" "}
-                  {formatDuration(largest.credited_seconds)} · {percent(largest.share)} of waiting and process time · {items(largest.items)}
+                  {formatDuration(largest.credited_seconds)} · {shareText(largest.share, section.minimum_share)} of waiting and process time · {items(largest.items)}
                   {largest.small_sample && " · small sample"}
                 </span>
               )}

@@ -96,7 +96,7 @@ describe("the ranking", () => {
     open(page());
     mount();
     const top = await section();
-    expect(top).toHaveTextContent(/10% or more of waiting-and-process time \(15 h 30 min\) and 5 or more items/);
+    expect(top).toHaveTextContent(/10% or more of waiting-and-process time \(15 h 30 min across 41 items\) and 5 or more items/);
   });
 
   it("says which group each stage is in", async () => {
@@ -154,7 +154,7 @@ describe("the other states", () => {
     open(page({ bottlenecks: bottlenecks({ credited_seconds: null }) }));
     mount();
     const top = await section();
-    expect(top).toHaveTextContent(/waiting-and-process time \(unknown\)/);
+    expect(top).toHaveTextContent(/waiting-and-process time \(unknown across 41 items\)/);
   });
 });
 
@@ -215,8 +215,8 @@ describe("new since your last visit", () => {
 
 describe("copy evidence", () => {
   const expected = [
-    "Top bottleneck 1 of the live campaign page", "Window: Whole campaign", "Stage: Waiting for the Leader (waiting on someone)",
-    "Time: 4 h 12 min · 27% of waiting and process time (15 h 30 min)", "Items: 14", "Median per item: 9 min",
+    "Top bottleneck 1 of the live campaign page", "Window: Whole campaign", "Stage: decision (waiting on someone)",
+    "Actor: the Leader", "Time: 4 h 12 min · 27% of waiting and process time (15 h 30 min across 41 items)", "Items: 14", "Median per item: 9 min",
     "Counted at 10% or more and 5 or more items", "Coverage: full",
   ].join("\n");
 
@@ -238,7 +238,8 @@ describe("copy evidence", () => {
     await waitFor(() => expect(clipboard.writeText).toHaveBeenCalled());
     const text = clipboard.writeText.mock.calls[0][0] as string;
     expect(text).toContain("Top bottleneck 2 of the live campaign page");
-    expect(text).toContain("Stage: Required check: e2e (process)");
+    expect(text).toContain("Stage: required check (process)");
+    expect(text).toContain("Actor: e2e");
     expect(text).toContain("Items: 41");
     expect(text).not.toContain("Leader");
   });
@@ -262,6 +263,84 @@ describe("copy evidence", () => {
     fireEvent.click(within(card(top, /Leader/)).getByRole("button", { name: "Copy evidence" }));
     await waitFor(() => expect(clipboard.writeText).toHaveBeenCalled());
     expect(clipboard.writeText.mock.calls[0][0]).not.toMatch(/token|nonce|lease|password|secret/i);
+  });
+});
+
+describe("review 518", () => {
+  const effort = stage({ key: "waiting:effort:the Leader", stage: "effort", credited_seconds: 9000, share: 0.16, items: 6 });
+
+  it("tells two waits of the same actor apart, in the heading and in the copied identity", async () => {
+    open(page({ bottlenecks: bottlenecks({ stages: [stage(), effort] }) }));
+    mount();
+    const top = await section();
+    const headings = within(top).getAllByRole("heading", { level: 4 }).map((h) => h.textContent);
+    expect(headings[0]).toContain("Waiting for the Leader (decision)");
+    expect(headings[1]).toContain("Waiting for the Leader (effort)");
+    fireEvent.click(within(within(top).getAllByRole("article")[1]).getByRole("button", { name: "Copy evidence" }));
+    await waitFor(() => expect(clipboard.writeText).toHaveBeenCalled());
+    expect(clipboard.writeText.mock.calls[0][0]).toContain("Stage: effort (waiting on someone)");
+    expect(clipboard.writeText.mock.calls[0][0]).toContain("Actor: the Leader");
+  });
+
+  it("keeps the manual-copy text current when the snapshot refreshes with the fallback open", async () => {
+    clipboard.writeText.mockRejectedValue(new Error("denied"));
+    let items = 14;
+    window.history.replaceState({}, "", "/insights/retrospectives/41");
+    fixtureFetch((path) => path === "factory/campaigns/41/snapshot"
+      ? jsonResponse(page({ bottlenecks: bottlenecks({ stages: [stage({ items })] }) }))
+      : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }));
+    mount();
+    const top = await section();
+    fireEvent.click(within(card(top, /Leader/)).getByRole("button", { name: "Copy evidence" }));
+    const box = await within(card(top, /Leader/)).findByRole("textbox", { name: "Evidence to copy" });
+    expect((box as HTMLTextAreaElement).value).toContain("Items: 14");
+    items = 19;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(card(top, /Leader/)).toHaveTextContent(/19 items/));
+    const after = (within(card(top, /Leader/)).getByRole("textbox", { name: "Evidence to copy" }) as HTMLTextAreaElement).value;
+    expect(after).toContain("Items: 19");
+    expect(after).not.toContain("Items: 14");
+  });
+
+  it("never rounds a share below the cutoff up to it, in the line and in nothing that implies it qualified", async () => {
+    open(page({ bottlenecks: bottlenecks({ state: "below_thresholds", stages: [], items: 14,
+      largest_observed: stage({ share: 0.0996, credited_seconds: 996, items: 14, small_sample: false }) }) }));
+    mount();
+    const top = await section();
+    expect(top).toHaveTextContent(/None above the thresholds/);
+    expect(top).toHaveTextContent(/9\.9% of waiting and process time/);
+    expect(top).not.toHaveTextContent(/\b10% of waiting and process time/);
+  });
+
+  it("shows a share exactly at the cutoff as the cutoff, and the card and the copied text agree", async () => {
+    open(page({ bottlenecks: bottlenecks({ stages: [stage({ share: 0.1 })] }) }));
+    mount();
+    const top = await section();
+    expect(card(top, /Leader/)).toHaveTextContent(/10% of waiting and process time/);
+    fireEvent.click(within(card(top, /Leader/)).getByRole("button", { name: "Copy evidence" }));
+    await waitFor(() => expect(clipboard.writeText).toHaveBeenCalled());
+    expect(clipboard.writeText.mock.calls[0][0]).toContain("27%".replace("27", "10"));
+  });
+
+  it("shows each stage's coverage, also when it is full, and ties the total time to its own item count", async () => {
+    open(page());
+    mount();
+    const top = await section();
+    expect(card(top, /Leader/)).toHaveTextContent(/coverage full/);
+    expect(top).toHaveTextContent(/\(15 h 30 min across 41 items\)/);
+    // The 14 items belong to the stage. The 41 belong to the window: the two are never mixed.
+    expect(card(top, /Leader/)).toHaveTextContent(/14 items/);
+    expect(card(top, /Leader/)).not.toHaveTextContent(/41 items/);
+  });
+
+  it("says the window item count is unknown, never a number, when the window gives none", async () => {
+    open(page({ bottlenecks: bottlenecks({ items: null }) }));
+    mount();
+    const top = await section();
+    expect(top).toHaveTextContent(/\(15 h 30 min across an unknown number of items\)/);
+    fireEvent.click(within(card(top, /Leader/)).getByRole("button", { name: "Copy evidence" }));
+    await waitFor(() => expect(clipboard.writeText).toHaveBeenCalled());
+    expect(clipboard.writeText.mock.calls[0][0]).toContain("across an unknown number of items");
   });
 });
 
