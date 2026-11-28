@@ -37,6 +37,7 @@ All paths below begin with `/api/v1/factory`. These GET routes read local factor
 | GET `/repositories/{scope_id}` | One repository scope observation |
 | GET `/campaigns` | Paginated campaigns with their repositories and recorded issue counts (see [Campaigns list](#campaigns-list)) |
 | GET `/campaigns/{campaign_id}/health` | Item time, cost and the last-four-hours bottleneck for the Overview health block (see [Campaign health](#campaign-health)) |
+| GET `/campaigns/{campaign_id}/snapshot` | The campaign header and its full snapshot for the live campaign page (see [Campaign snapshot](#campaign-snapshot)) |
 
 ## Filters and pagination
 
@@ -199,6 +200,10 @@ campaign it uses the campaign snapshot service and its short cache.
   qualifying stage has state `unknown`. A fully recorded quiet window reports zero time and zero items.
 - The optional `previous_top` query parameter takes the exact top stage's `key` from the caller's last complete
   whole-campaign view. Use an empty string when that view had no qualifying stage. Omit it on the first visit.
+  `new_since_last_visit` is `null` without a comparison or when current coverage is incomplete. The client
+  owns visit persistence and should keep it scoped to the campaign.
+
+The response also has `total`, `counts` (`live` and `finished`, before the `status` filter), `has_more` and `next_cursor`.
 
 ### Campaign health
 
@@ -209,10 +214,16 @@ campaign it uses the campaign snapshot service and its short cache.
 - `bottleneck` is the `last_four_hours` window of the ranking, with the window label, its start and cutoff, and its stages. When it is missing, `bottleneck` is `null` and `bottleneck_reason` says why.
 - `cost` is the API-equivalent cost so far, with what it covers: `value_usd`, `coverage` (`full`, `partial` or `unavailable`), `members_total`, `members_known`, `unknown_members` (a member and a reason each), `prices_as_of` and `reasons`. Unknown is never zero: `value_usd` is `null` when nothing can be said.
 - **The cost section (for #1250).** The route reads an optional `cost` section of the snapshot payload and passes it through in that shape. No snapshot has the section yet, so the route returns `value_usd: null`, `coverage: unavailable` and `reasons: ["cost_not_recorded"]`. When the cost headline adds a `cost` section to the snapshot with those fields, the Overview block shows the value, a partial badge and "covers N of M members" with no change to the route or the block. A section that does not fit the shape reads `cost_section_invalid`.
-  `new_since_last_visit` is `null` without a comparison or when current coverage is incomplete. The client
-  owns visit persistence and should keep it scoped to the campaign.
 
-The response also has `total`, `counts` (`live` and `finished`, before the `status` filter), `has_more` and `next_cursor`.
+### Campaign snapshot
+
+`GET /api/v1/factory/campaigns/{campaign_id}/snapshot` returns what the live campaign page shows: the campaign header and its full snapshot. It is read only. It writes no row and applies nothing. A finished campaign reads its latest frozen version and builds nothing. A live or finishing campaign uses the campaign snapshot service and its short cache, as the bottleneck and health routes do.
+
+- `campaign` is the header: `id`, `selector`, `status` (`active`, `finishing` or `finished`), `started_at`, `finished_at` and `team` (its `id` and `name`). `team` is `null` when the campaign's team was retired.
+- `source` is `live`, `frozen` or `unavailable`. `frozen_at` is when the frozen version was stored. It is `null` for the other two sources.
+- `snapshot` is the full snapshot, or `null`. It has the counts, `item_time`, `time_went`, `bottlenecks`, `flow`, `size`, `ci` and `friction`. A version stored before a section existed has that section as `null`. An absent section is never an empty or a zero one.
+- `reason` says why `snapshot` is `null`: `no_snapshot` (a finished campaign with no stored version) or `snapshot_invalid` (the stored version cannot be read). It is `null` when there is a snapshot.
+- An id that is not between 1 and 2^63−1 returns 422. An unknown campaign returns 404.
 
 ## Audit events and delivery metrics
 
