@@ -377,6 +377,7 @@ export type HealthCost = {
   unknown_members: { member: string; reason: string }[];
   prices_as_of: string | null;
   reasons: string[];
+  unattributed?: { events: number | null; value_usd: number | null; reasons: string[] };
 };
 export type HealthBottleneckStage = {
   key: string;

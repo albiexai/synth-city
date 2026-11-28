@@ -549,8 +549,8 @@ def test_a_frozen_v8_stage_without_a_diagnosis_reads_back_as_none():
     assert all(stage.diagnosis is None for stage in restored.whole_campaign.stages)
 
 
-def test_the_calculation_version_is_v12():
-    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v12"  # v12 (#1497): rule 2
+def test_the_calculation_version_is_v13():
+    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v13"  # v13 (#1497): rule 2
 
 
 from tests.agent_teams.test_campaign_record import _issue, db, world  # noqa: F401  (fixtures)

@@ -4,9 +4,8 @@ Read only. It reads a snapshot, never applies anything and writes nothing. A fin
 A live one reads the snapshot that the bottleneck route also uses (cached for a short time, so a polling panel does not
 read GitHub on every call). A number that the factory has not recorded is None with a reason, never zero.
 
-Cost: ``cost`` is an optional section of the snapshot payload, written by the cost headline (#1250). This service passes
-it through in the shape of ``HealthCost``. A snapshot without that section reads as unavailable with the reason
-``cost_not_recorded``, so the block picks up the cost when the section appears and nothing else changes.
+Cost: ``cost`` is an optional section of the snapshot payload, written by the cost headline (#1488). A snapshot
+without that section reads as unavailable with the reason ``cost_not_recorded``.
 """
 from __future__ import annotations
 
@@ -17,26 +16,8 @@ from pydantic import BaseModel, ValidationError
 
 from app.models.database import Campaign
 from app.services import campaign_snapshot_service as snapshots
+from app.services.campaign_cost_service import HealthCost, HealthCostWithUnattributed
 from app.services.retro_bottleneck_service import BottleneckWindow
-
-Coverage = Literal["full", "partial", "unavailable"]
-
-
-class HealthUnknownMember(BaseModel):
-    member: str
-    reason: str
-
-
-class HealthCost(BaseModel):
-    """The API-equivalent cost so far, with what it covers. ``value_usd`` is None when nothing can be said."""
-
-    value_usd: float | None = None
-    coverage: Coverage = "unavailable"
-    members_total: int | None = None
-    members_known: int | None = None
-    unknown_members: list[HealthUnknownMember] = []
-    prices_as_of: str | None = None
-    reasons: list[str] = []
 
 
 class CampaignHealthResponse(BaseModel):
@@ -46,7 +27,7 @@ class CampaignHealthResponse(BaseModel):
     as_of: datetime | None  # the cutoff that the numbers describe
     item_time: snapshots.ItemTimeSection | None
     item_time_reason: str | None  # why there is no item time
-    cost: HealthCost
+    cost: HealthCostWithUnattributed | HealthCost
     bottleneck: BottleneckWindow | None  # the last-four-hours window of the ranking
     bottleneck_reason: str | None
 
@@ -56,6 +37,8 @@ def _cost(payload: dict | None, missing: str) -> HealthCost:
     if section is None:
         return HealthCost(reasons=[missing])
     try:
+        if isinstance(section, dict) and section.get("unattributed") is not None:
+            return HealthCostWithUnattributed.model_validate(section)
         return HealthCost.model_validate(section)
     except ValidationError:
         return HealthCost(reasons=["cost_section_invalid"])
