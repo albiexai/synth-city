@@ -1109,3 +1109,4 @@ async def test_the_exact_item_time_sums_recorded_microseconds(db, world, monkeyp
     section, *_ = await snapshots._time_went(db, campaign, list(identity.values()), [], AS_OF, [])
     assert section.total_seconds == 0.1 + 0.2
     assert section.total_exact == Fraction(3, 10)
+    assert section.waiting_exact is None  # #1496: the waits' recording isn't installed, so waiting time isn't full

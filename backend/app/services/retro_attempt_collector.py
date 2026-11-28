@@ -49,10 +49,12 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
-from app.services.retro_stage_engine import AttemptWindow, StageInterval
+from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts
 
 FIRST_LABEL = "from campaign membership; ready time not recorded"
 ITEM_WAITS = ("decision", "effort", "ceiling", "hold", "pause", "provider")
+CORRECTION_KINDS = frozenset({"continuation", "scope_amendment"})  # #1496: requests that can be correction batches
+SMALL_CORRECTION_PATHS = 2  # a configurable default: paths a small batch adds to the preceding approved path set
 TEAM_WAITS = ("mail", "input")
 
 
@@ -107,7 +109,7 @@ def _lose(out: TeamAttempts, period, source: str, item_id: int | None, start: da
 
 
 def _place(out: TeamAttempts, period, attempt: CollectedAttempt, group: str, stage: str, actor: str,
-           start: datetime, end: datetime | None) -> None:
+           start: datetime, end: datetime | None, wait: WaitFacts | None = None) -> None:
     """Clip to the period and the attempt's window; an unended interval runs to ``as_of``, the rest is unattributed."""
     end = period[1] if end is None else min(end, period[1])  # what precedes the campaign is dropped by _lose
     if end <= start:
@@ -118,7 +120,8 @@ def _place(out: TeamAttempts, period, attempt: CollectedAttempt, group: str, sta
     if end > window.end:
         _lose(out, period, stage, attempt.item_id, max(start, window.end), end, "after_attempt_end")
     if max(start, window.start) < min(end, window.end):
-        attempt.intervals.append(StageInterval(group, stage, actor, max(start, window.start), min(end, window.end)))
+        attempt.intervals.append(StageInterval(group, stage, actor, max(start, window.start), min(end, window.end),
+                                               wait))
 
 
 def _ends(events) -> dict[str, datetime]:
@@ -127,6 +130,30 @@ def _ends(events) -> dict[str, datetime]:
         if event.event_kind.endswith("_wait_ended") and event.operation_id:
             ends[event.operation_id] = min(ends.get(event.operation_id, _when(event)), _when(event))
     return ends
+
+
+def _outcomes(events) -> dict[str, str]:
+    """Each ended wait's recorded outcome, by the end event's operation."""
+    return {event.operation_id: (event.after_values or {}).get("wait_outcome") for event in events
+            if event.event_kind.endswith("_wait_ended") and event.operation_id}
+
+
+def _wait_facts(request, outcome: str | None, reviews: list, revisions: dict) -> WaitFacts:
+    """#1496: a correction batch is a continuation or scope amendment whose item's latest exact-head or revision
+    verdict before it required changes. It is small when its approved path set adds 2 or fewer paths to the
+    preceding approved revision's set; a batch whose revision or path baseline isn't recorded is ``unknown``."""
+    if request is None or not request.request_kind:
+        return WaitFacts(None, outcome, "unknown")
+    kind = request.request_kind
+    created = _naive(request.created_at)
+    before = sorted((_naive(r.created_at), r.id, r.verdict) for r in reviews if _naive(r.created_at) < created)
+    if kind not in CORRECTION_KINDS or not before or before[-1][2] != "changes_required":
+        return WaitFacts(kind, outcome, "other")
+    revision = revisions.get(request.scope_revision_id)
+    if revision is None or not revision.amendment_base_paths:
+        return WaitFacts(kind, outcome, "unknown")
+    added = set(revision.allowed_paths or ()) - set(revision.amendment_base_paths)
+    return WaitFacts(kind, outcome, "small" if len(added) <= SMALL_CORRECTION_PATHS else "other")
 
 
 def _end_of(start: FactoryAuditEvent, family: str, ends: dict[str, datetime]) -> datetime | None:
@@ -367,7 +394,9 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
 
     # Waiting on someone, by who had to answer
     by_request = {r.id: r for r in requests}
-    ends = _ends(events)
+    ends, outcomes = _ends(events), _outcomes(events)
+    revisions_by_id = {r.id: r for r in revisions}
+    all_reviews = [*reviews, *verdicts]  # both kinds of exact-head verdict, whatever attempt they belong to
     for start in (e for e in events if e.event_kind in {f"{f}_wait_started" for f in ITEM_WAITS}):
         family, at = start.event_kind.removesuffix("_wait_started"), _when(start)
         if family in ("decision", "hold"):
@@ -387,7 +416,11 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             _place(out, period, attempt, "process", "provider_blocked", values.get("provider") or "unknown",
                    at, min(end or attempt.window.end, attempt.window.end))
         else:
-            _place(out, period, attempt, "waiting", family, values.get("awaited_role") or "unknown", at, end)
+            facts = None
+            if family == "decision":
+                op = (start.operation_id or "").replace("decision_wait_started", "decision_wait_ended", 1)
+                facts = _wait_facts(by_request.get(start.request_id), outcomes.get(op), all_reviews, revisions_by_id)
+            _place(out, period, attempt, "waiting", family, values.get("awaited_role") or "unknown", at, end, facts)
     return attempts
 
 

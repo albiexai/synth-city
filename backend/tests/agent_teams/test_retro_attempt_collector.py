@@ -34,8 +34,8 @@ from app.services import factory_audit_service as audit
 from app.services.campaign_snapshot_service import MeasureCoverageEntry, _time_went
 from app.services.decision_wait_service import record_wait_ended, record_wait_started
 from app.services.github_dispatch_service import observe_work_lifecycle
-from app.services.retro_attempt_collector import collect_team_attempts
-from app.services.retro_stage_engine import breakdown
+from app.services.retro_attempt_collector import _wait_facts, collect_team_attempts
+from app.services.retro_stage_engine import WaitFacts, breakdown
 
 T0 = datetime(2026, 11, 20, 9, 0)
 LABEL = "from campaign membership; ready time not recorded"
@@ -625,3 +625,54 @@ async def test_no_attempt_before_its_dispatch(db, as_of):
     team, (item,) = await _team(db)
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
     assert len((await _collect(db, team, as_of=as_of)).attempts) == (0 if as_of < 0 else 1)
+
+
+# #1496: each decision wait carries its request kind, outcome and correction class
+async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=("a.py", "b.py", "c.py"),
+                      verdicts=(("changes_required", 30), ("accepted", 60)), revision=True):
+    for verdict, at in verdicts:  # a verdict after the request (at 60) doesn't decide what it corrected
+        await _head(db, item, "nonce-a", f"h{at}", _at(at - 5), verdict=verdict, reviewed=_at(at))
+    request = await _request(db, item, "nonce-a", _at(40), _at(50), status="approved", kind=kind)
+    if revision:
+        row = await _revision(db, item, "nonce-a")
+        row.revision, row.amendment_base_paths, row.allowed_paths = 1, list(base), list(allowed)
+        request.scope_revision_id = row.id
+    await _wait(db, "decision", f"request:{request.id}", _at(40), _at(50), item=item, request_id=request.id,
+                after={"awaited_role": "leader", "wait_outcome": "approved"})
+    await _wait(db, "hold", f"request:{request.id}", _at(50), _at(55), item=item, request_id=request.id,
+                after={"awaited_role": "leader"})  # a hold on the same request is not a decision wait
+
+
+@pytest.mark.parametrize(("case", "facts"), [
+    ({}, WaitFacts("continuation", "approved", "small")),  # two paths added to the approved set
+    ({"kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small")),
+    ({"allowed": ("a.py", "b.py", "c.py", "d.py")}, WaitFacts("continuation", "approved", "other")),  # three added
+    ({"base": ()}, WaitFacts("continuation", "approved", "unknown")),  # the path baseline isn't recorded
+    ({"revision": False}, WaitFacts("continuation", "approved", "unknown")),
+    ({"verdicts": ()}, WaitFacts("continuation", "approved", "other")),  # no review before it: not a correction
+    ({"verdicts": (("changes_required", 20), ("accepted", 30))}, WaitFacts("continuation", "approved", "other")),
+    ({"kind": "initial_plan"}, WaitFacts("initial_plan", "approved", "other"))])
+async def test_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(db, case, facts):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _correction(db, item, **case)
+    (attempt,) = (await _collect(db, team)).attempts
+    (wait,) = [i for i in attempt.intervals if i.stage == "decision"]
+    assert (wait.actor, wait.wait) == ("leader", facts)
+    assert [i.stage for i in attempt.intervals if i.group == "waiting"].count("hold") == 1
+    assert all(i.wait is None for i in attempt.intervals if i.stage != "decision")
+
+
+def test_a_wait_without_a_recorded_request_is_of_unknown_kind():
+    assert _wait_facts(None, "approved", [], {}) == WaitFacts(None, "approved", "unknown")
+
+
+async def test_an_unended_decision_wait_has_no_outcome(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    request = await _request(db, item, "nonce-a", _at(40), kind="initial_plan")
+    await _wait(db, "decision", f"request:{request.id}", _at(40), item=item, request_id=request.id,
+                after={"awaited_role": "leader"})
+    (attempt,) = (await _collect(db, team)).attempts
+    (wait,) = [i for i in attempt.intervals if i.stage == "decision"]
+    assert wait.wait == WaitFacts("initial_plan", None, "other")

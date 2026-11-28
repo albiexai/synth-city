@@ -6,9 +6,10 @@ as a negative. When no rule fired, the stage says "Investigate" and names its re
 the page's (#1260). A rule gives the evidence and the lever (the kind of change and what it acts on), never a value or
 a repository-specific change: the prescription comes from the Director or an agent.
 
-Rules 3 (one check dominates, #1495), 4 (flaky check) and 5 (queue under load, #1495) are implemented here. Rules 1
-and 2 are not evaluable until their parts land (#1496, #1497). The evidence of rules 3 to 5 is the campaign's (#1247's
-CI section and #1419's item time), so the last-4-hours window never borrows it.
+Rules 1 (small correction batches waiting, #1496), 3 (one check dominates, #1495), 4 (flaky check) and 5 (queue under
+load, #1495) are implemented here. Rule 2 is not evaluable until its part lands (#1497). The evidence of rules 1 and 3
+to 5 is the campaign's (#1247's CI section, #1419's item time and its waiting time), so the last-4-hours window never
+borrows it.
 """
 from __future__ import annotations
 
@@ -31,6 +32,8 @@ FLAKY_HEADS_MINIMUM = 3  # a configurable default: the same check fails then pas
 CHECK_SHARE_MINIMUM = 0.25  # a configurable default: one required check's share of the campaign's item time
 CHECK_ITEMS_MINIMUM = 10  # a configurable default: ... across at least this many items
 QUEUE_LOAD_FACTOR = 2  # a configurable default: the loaded queue median over the quiet one
+CORRECTION_SHARE_MINIMUM = 0.25  # a configurable default: small correction batches' share of waiting time (#1496)
+CORRECTION_ITEMS_MINIMUM = 5  # a configurable default: ... across at least this many items
 ACTIONS_APP_SLUG = "github-actions"  # with ACTIONS_APP_ID: the queue-load section's only source (#1247)
 Window = Literal["whole_campaign", "last_four_hours"]
 Lever = Literal["standing_decision", "setting", "repository_change"]
@@ -80,12 +83,14 @@ class _CampaignEvidence:
     item_time_share: object | None = None
     item_time_seconds: float | None = None
     item_time_exact: Fraction | None = None  # from recorded microseconds (#1495)
+    waiting_exact: Fraction | None = None  # the campaign's waiting-on-someone time, when fully recorded (#1496)
 
 
 RULES = (
     _Rule("correction_batches_wait",
-          "Small correction batches after a changes-required review take 25% or more of waiting time across 5 or "
-          "more items.", "standing_decision", "a standing decision", frozenset({"decision"}), "#1496"),
+          f"Small correction batches (2 or fewer paths added after a changes-required review) take "
+          f"{CORRECTION_SHARE_MINIMUM:.0%} or more of waiting time across {CORRECTION_ITEMS_MINIMUM} or more items.",
+          "standing_decision", "decision latency for small corrections", frozenset({"decision"})),
     _Rule("effort_ceiling_factory",
           "An item that reached its effort limit or ceiling has 20% or more of its measured effort overlapping "
           "recorded factory-caused intervals.", "setting", "the item effort ceiling", frozenset({"ceiling", "effort"}), "#1497"),
@@ -104,7 +109,7 @@ RULES = (
 
 def diagnose(bottlenecks: CampaignBottlenecks, check_outcomes: list | None, *, required_checks: list | None = None,
              queue_under_load=None, item_time_share=None, item_time_seconds: float | None = None,
-             item_time_exact: Fraction | None = None) -> CampaignBottlenecks:
+             item_time_exact: Fraction | None = None, waiting_exact: Fraction | None = None) -> CampaignBottlenecks:
     """Both windows' ranked stages and largest observed stage, each with its diagnosis.
 
     The inputs are the snapshot's CI section (check outcomes, required-check measures, queue under load and the
@@ -113,7 +118,7 @@ def diagnose(bottlenecks: CampaignBottlenecks, check_outcomes: list | None, *, r
     the queue section's exact medians): floats can't keep equality without admitting a genuinely lower value.
     """
     evidence = _CampaignEvidence(check_outcomes, required_checks, queue_under_load, item_time_share,
-                                 item_time_seconds, item_time_exact)
+                                 item_time_seconds, item_time_exact, waiting_exact)
     return bottlenecks.model_copy(update={
         "whole_campaign": _window(bottlenecks.whole_campaign, evidence),
         "last_four_hours": _window(bottlenecks.last_four_hours, evidence)})
@@ -147,6 +152,8 @@ def _evaluate(rule: _Rule, stage: BottleneckStage, window: Window, campaign: _Ca
         return _check_dominates(stage, window, campaign, outcome)
     if rule.rule == "queue_under_load":
         return _queue_under_load(stage, window, campaign, outcome)
+    if rule.rule == "correction_batches_wait":
+        return _correction_batches_wait(stage, window, campaign, outcome)
     return _flaky_check(stage, window, campaign.check_outcomes, outcome)
 
 
@@ -190,6 +197,30 @@ def _queue_under_load(stage: BottleneckStage, window: Window, campaign: _Campaig
         return outcome("not_evaluable", evidence, "exact_queue_unavailable")
     fired = loaded_exact > quiet_exact and loaded_exact >= QUEUE_LOAD_FACTOR * quiet_exact  # 0 s and 0 s: no growth
     return outcome("fired" if fired else "not_fired", evidence)
+
+
+def _correction_batches_wait(stage: BottleneckStage, window: Window, campaign: _CampaignEvidence,
+                             outcome) -> RuleOutcome:
+    """Rule 1 (#1496): the Leader's waits on small correction batches against all waiting-on-someone time, exactly.
+    A wait of unrecorded kind or path baseline can only add to the share, so a recorded share that already reaches
+    the threshold fires; otherwise it leaves the rule not evaluable, never negative."""
+    if stage.actor != "leader":
+        return outcome("not_evaluable", reason="not_a_leader_decision")
+    waiting, classes, items = campaign.waiting_exact, stage.class_exact, stage.class_items
+    if not waiting:  # None when not recorded in full, and nothing to share when zero
+        return outcome("not_evaluable", reason="waiting_time_unavailable")
+    if classes is None or items is None:
+        return outcome("not_evaluable", reason="exact_credit_unavailable")
+    small, unknown = classes.get("small", Fraction(0)), classes.get("unknown", Fraction(0))
+    evidence = [RuleEvidence(measure="small_correction_wait_share", count=float(small / waiting),
+                             sample_count=items.get("small", 0), unit="fraction", window=window, coverage="full"),
+                RuleEvidence(measure="unknown_kind_wait_share", count=float(unknown / waiting),
+                             sample_count=items.get("unknown", 0), unit="fraction", window=window, coverage="full")]
+    if small >= Fraction(CORRECTION_SHARE_MINIMUM) * waiting and items.get("small", 0) >= CORRECTION_ITEMS_MINIMUM:
+        return outcome("fired", evidence)
+    if unknown:
+        return outcome("not_evaluable", evidence, "wait_kind_not_recorded")
+    return outcome("not_fired", evidence)
 
 
 def _one_required_check(stage: BottleneckStage, campaign: _CampaignEvidence, outcome) -> RuleOutcome | None:

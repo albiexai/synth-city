@@ -19,7 +19,7 @@ from app.models.schemas import FactoryMetricSample
 from app.services import campaign_snapshot_service as snapshots
 from app.services import retro_diagnosis_service as diagnosis
 from app.services.retro_bottleneck_service import RankingAttempt, build_bottlenecks
-from app.services.retro_stage_engine import AttemptWindow, StageInterval
+from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts
 
 START = datetime(2026, 11, 26)
 AS_OF = START + timedelta(hours=10)
@@ -355,15 +355,87 @@ def test_rules_3_and_5_are_not_evaluable_without_their_ci_inputs():
         ("required_check_dominates", "item_time_share_unavailable"), ("queue_under_load", "ci_not_recorded")}
 
 
+# Rule 1: small correction batches waiting on a decision (#1496)
+SMALL, OTHER, UNKNOWN = (WaitFacts("continuation", "approved", "small"), WaitFacts("initial_plan", "approved", "other"),
+                         WaitFacts(None, None, "unknown"))
+
+
+def _waits(*, items=5, small=25, other=75, unknown=0, actor="leader", as_of=AS_OF):
+    """Each 100-minute attempt waits on ``actor``: ``small`` minutes on a small correction batch, then ``unknown``
+    minutes on a wait of unrecorded kind, then ``other`` minutes on another request."""
+    def intervals():
+        spans, at = [], 0
+        for minutes, facts in ((small, SMALL), (unknown, UNKNOWN), (other, OTHER)):
+            if minutes:
+                spans.append(StageInterval("waiting", "decision", actor, _at(at), _at(at + minutes), wait=facts))
+                at += minutes
+        return spans
+    attempts = [RankingAttempt(("o/a1", issue), AttemptWindow(_at(0), _at(100)), intervals()) for issue in range(items)]
+    rankings = build_bottlenecks(attempts, start=START, as_of=as_of, group_coverage={"waiting": "full", "process": "full"},
+                                 unknown_reasons=[])
+    return rankings, items * Fraction((small + other + unknown) * 60)
+
+
+def _corrections(*, window="whole_campaign", waiting="from_waits", **kwargs):
+    rankings, total = _waits(**kwargs)
+    result = diagnosis.diagnose(rankings, [], waiting_exact=total if waiting == "from_waits" else waiting)
+    stage = next(row for row in [*getattr(result, window).stages, getattr(result, window).largest_observed]
+                 if row.stage == "decision")
+    return _rule(stage, "correction_batches_wait")
+
+
+def test_rule_1_fires_when_small_correction_batches_take_a_quarter_of_waiting_time_across_five_items():
+    rule = _corrections()
+    assert (rule.state, rule.lever, rule.lever_name) == (
+        "fired", "standing_decision", "decision latency for small corrections")
+    share, unknown = rule.evidence
+    assert (share.measure, share.count, share.sample_count, share.unit, share.coverage) == (
+        "small_correction_wait_share", 0.25, 5, "fraction", "full")
+    assert (unknown.measure, unknown.count) == ("unknown_kind_wait_share", 0)
+
+
+@pytest.mark.parametrize("kwargs", [{"small": 24, "other": 76}, {"items": 4}])
+def test_rule_1_does_not_fire_below_a_quarter_or_below_five_items(kwargs):
+    assert _corrections(**kwargs).state == "not_fired"
+
+
+def test_rule_1_is_not_evaluable_when_waits_of_unrecorded_kind_could_change_it():
+    rule = _corrections(small=20, unknown=10, other=70)
+    assert (rule.state, rule.reason) == ("not_evaluable", "wait_kind_not_recorded")  # never negative
+
+
+def test_rule_1_fires_when_the_recorded_share_already_reaches_a_quarter():
+    assert _corrections(small=30, unknown=10, other=60).state == "fired"  # unknown waits can only add
+
+
+@pytest.mark.parametrize(("kwargs", "reason"), [
+    ({"actor": "supervisor"}, "not_a_leader_decision"),
+    ({"window": "last_four_hours", "as_of": _at(100)}, "evidence_whole_campaign_only"),  # the waits are recent
+    ({"waiting": None}, "waiting_time_unavailable"),
+    ({"waiting": Fraction(0)}, "waiting_time_unavailable")])
+def test_rule_1_is_not_evaluable_without_its_evidence(kwargs, reason):
+    rule = _corrections(**kwargs)
+    assert (rule.state, rule.reason) == ("not_evaluable", reason)
+
+
+def test_rule_1_is_not_evaluable_without_exact_wait_classes():
+    rankings, total = _waits()
+    stage = next(row for row in rankings.whole_campaign.stages if row.stage == "decision")
+    stage._class_exact = None  # e.g. a stored snapshot read back
+    result = diagnosis.diagnose(rankings, [], waiting_exact=total)
+    rule = _rule(_stage(result, "whole_campaign", "decision"), "correction_batches_wait")
+    assert (rule.state, rule.reason) == ("not_evaluable", "exact_credit_unavailable")
+
+
 # The pending rules
 def test_the_pending_rules_are_not_evaluable_with_their_issue_in_both_windows():
     result = diagnosis.diagnose(_rankings(), [_outcome(_sample(0))])
     for window in ("whole_campaign", "last_four_hours"):
         check = _stage(result, window, "required_check")  # rules 3 and 5 landed in #1495
         assert not [o for o in check.diagnosis.rules if (o.reason or "").startswith("rule_pending")]
-        decision = _stage(result, window, "decision")
-        assert [(o.rule, o.state, o.reason) for o in decision.diagnosis.rules] == [
-            ("correction_batches_wait", "not_evaluable", "rule_pending:#1496")]
+        decision = _stage(result, window, "decision")  # rule 1 landed in #1496
+        assert [o.rule for o in decision.diagnosis.rules] == ["correction_batches_wait"]
+        assert decision.diagnosis.rules[0].reason != "rule_pending:#1496"
         assert decision.diagnosis.investigate_actor == "leader"
 
 
@@ -372,7 +444,9 @@ def test_the_pending_conditions_follow_their_defining_issues():
     assert conditions["effort_ceiling_factory"] == (  # #1497
         "An item that reached its effort limit or ceiling has 20% or more of its measured effort overlapping recorded "
         "factory-caused intervals.")
-    assert "25% or more of waiting time across 5 or more items" in conditions["correction_batches_wait"]  # #1496
+    assert conditions["correction_batches_wait"] == (  # #1496, as the Supervisor revised it
+        "Small correction batches (2 or fewer paths added after a changes-required review) take 25% or more of "
+        "waiting time across 5 or more items.")
 
 
 def test_the_effort_and_ceiling_stages_carry_rule_2_pending():
@@ -438,8 +512,8 @@ def test_a_frozen_v8_stage_without_a_diagnosis_reads_back_as_none():
     assert all(stage.diagnosis is None for stage in restored.whole_campaign.stages)
 
 
-def test_the_calculation_version_is_v10():
-    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v10"  # v10 (#1495): rules 3 and 5
+def test_the_calculation_version_is_v11():
+    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v11"  # v11 (#1496): rule 1
 
 
 from tests.agent_teams.test_campaign_record import _issue, db, world  # noqa: F401  (fixtures)
@@ -565,3 +639,34 @@ async def test_a_snapshot_keeps_unavailable_flaky_evidence_unavailable(db, world
     flaky = _rule(whole, "flaky_check")
     assert (flaky.state, flaky.reason, flaky.evidence[0].count, flaky.evidence[0].coverage) == (
         "not_evaluable", "flaky_heads_unknown", None, "unavailable")
+
+
+@pytest.mark.parametrize(("minimum", "state"), [(5, "not_fired"), (3, "fired")])
+@pytest.mark.asyncio
+async def test_a_snapshot_evaluates_rule_1_from_its_own_waits(db, world, monkeypatch, minimum, state):
+    """#1496: the build's collector waits, time-went total and bottleneck classes reach rule 1. Three members each
+    wait 30 minutes on a small correction batch and 90 on another request: a quarter, across three items."""
+    from app.services import retro_attempt_collector as collector
+
+    campaign = await _ci_campaign(db, world)
+    identity = {world.items[key]: key for key in (("a1", 1), ("a1", 2), ("a2", 3))}
+    start = SNAPSHOT_AS_OF - timedelta(hours=2)
+    attempts = [collector.CollectedAttempt(item_id=item_id, launch_attempt=f"fixture-{n}", dispatched_at=start,
+                                           window=AttemptWindow(start, SNAPSHOT_AS_OF), intervals=[
+        StageInterval("waiting", "decision", "leader", start, start + timedelta(minutes=30), wait=SMALL),
+        StageInterval("waiting", "decision", "leader", start + timedelta(minutes=30), SNAPSHOT_AS_OF, wait=OTHER)])
+        for n, item_id in enumerate(identity)]
+    identity = {item_id: (f"o/{repo}", number) for item_id, (repo, number) in identity.items()}
+
+    async def collect(*args, **kwargs):
+        return collector.TeamAttempts(attempts=attempts, item_identity=identity)
+
+    monkeypatch.setattr(collector, "collect_team_attempts", collect)
+    monkeypatch.setattr(diagnosis, "CORRECTION_ITEMS_MINIMUM", minimum)
+    snapshots.clear_cache()
+    built = await snapshots.build_snapshot(db, campaign, _client(), as_of=SNAPSHOT_AS_OF, cached=False)
+    assert built.time_went.waiting_exact == 3 * Fraction(120 * 60)
+    stage = built.bottlenecks.whole_campaign.largest_observed  # three items: below the ranking minimum
+    assert (stage.stage, stage.actor) == ("decision", "leader")
+    rule = _rule(stage, "correction_batches_wait")
+    assert (rule.state, rule.evidence[0].count, rule.evidence[0].sample_count) == (state, 0.25, 3)
