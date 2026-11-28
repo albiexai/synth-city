@@ -1,0 +1,194 @@
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { Button } from "@/components/ui/button";
+import type { CampaignSnapshot, HealthBottleneckStage, HealthBottleneckWindow } from "@/types/factory";
+import { formatDuration } from "../../auditSummary";
+import { anchor } from "../styles";
+
+// #1493 (#1253 piece 4): the top bottlenecks of the live campaign page (design sections 5 and 8). The ranking and its
+// thresholds are the snapshot's. This section shows them with their evidence, over the whole campaign so far. It names
+// no kind of fix and never applies anything. A ranking that is unknown never reads as "none".
+
+const SHOWN = 3;
+const REASONS: Record<string, string> = {
+  snapshot_without_bottlenecks: "the snapshot has no ranking",
+  actor_unavailable: "the actor is not known",
+};
+const reasonsText = (reasons: string[]) =>
+  reasons.length ? reasons.map((reason) => REASONS[reason] ?? reason.replaceAll("_", " ")).join(", ") : "not recorded";
+
+const stageName = (stage: HealthBottleneckStage) => stage.stage.replaceAll("_", " ");
+// Two waits of one actor (a decision and an effort wait, say) are different stages: the label names both.
+const stageLabel = (stage: HealthBottleneckStage) => {
+  if (stage.group === "waiting") return `Waiting for ${stage.actor} (${stageName(stage)})`;
+  const name = stageName(stage);
+  return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${stage.actor}`;
+};
+const groupLabel = (stage: HealthBottleneckStage) => (stage.group === "waiting" ? "Waiting on someone" : "Process");
+const percent = (share: number) => `${Math.round(share * 100)}%`;
+/** The share of a stage. The ranking service decides which stages qualify, so a ranked stage always shows its rounded
+ * share, also when the share serializes a hair under the cutoff. Only a stage that it did not qualify shows one
+ * decimal, rounded down, so that it never reads as the cutoff. */
+const shareText = (share: number, minShare: number, qualified: boolean) => {
+  const rounded = Math.round(share * 100);
+  return !qualified && share < minShare && rounded >= Math.round(minShare * 100) ? `${Math.floor(share * 1000) / 10}%` : `${rounded}%`;
+};
+const items = (count: number) => `${count} ${count === 1 ? "item" : "items"}`;
+const total = (window: HealthBottleneckWindow) => (window.credited_seconds === null ? "unknown" : formatDuration(window.credited_seconds));
+/** The time that shares are measured against, with the number of items of the window that it covers. */
+const denominator = (window: HealthBottleneckWindow) =>
+  `${total(window)} across ${window.items === null ? "an unknown number of items" : items(window.items)}`;
+
+// The last top stage that the Director saw, per campaign. Browser storage can be blocked: the page works without it.
+const storageKey = (campaignId: number) => `deck:campaign-top:${campaignId}`;
+function lastSeen(campaignId: number): string | null {
+  try {
+    return window.localStorage.getItem(storageKey(campaignId));
+  } catch {
+    return null;
+  }
+}
+function remember(campaignId: number, key: string) {
+  try {
+    window.localStorage.setItem(storageKey(campaignId), key);
+  } catch {
+    // Without storage there is no "new since your last visit", and nothing else changes.
+  }
+}
+
+/** The plain text of one card: exactly the figures that the card shows, and the rule that counted them. */
+function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBottleneckWindow, minShare: number, minItems: number) {
+  return [
+    `Top bottleneck ${rank} of the live campaign page`,
+    `Window: ${window.label}`,
+    `Stage: ${stageName(stage)} (${stage.group === "waiting" ? "waiting on someone" : "process"})`,
+    `Actor: ${stage.actor}`,
+    `Time: ${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, minShare, true)} of waiting and process time (${denominator(window)})`,
+    `Items: ${stage.items}`,
+    `Median per item: ${formatDuration(stage.median_seconds)}`,
+    ...(stage.small_sample ? ["Small sample: yes"] : []),
+    `Counted at ${percent(minShare)} or more and ${minItems} or more items`,
+    `Coverage: ${stage.coverage}`,
+  ].join("\n");
+}
+
+function Card({ rank, stage, window, minShare, minItems, teamId, isNew }: {
+  rank: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
+  teamId: number | null; isNew: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [manual, setManual] = useState(false);
+  // The text is made from the card as it is now, so a refresh cannot leave stale evidence in the box.
+  const body = evidence(rank, stage, window, minShare, minItems);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(body);
+      setCopied(true);
+      setManual(false);
+    } catch {
+      setCopied(false);
+      setManual(true); // the clipboard is blocked: show the text to select
+    }
+  };
+  const settings = stage.group === "waiting"
+    ? { to: teamId === null ? "/teams" : `/teams/${teamId}`, label: "Open the team's settings" }
+    : { to: "/repositories", label: "Open repository settings" };
+  return (
+    <article className="min-w-0 space-y-2 rounded-lg border bg-card p-3">
+      <div className="flex min-w-0 items-start gap-2">
+        <span aria-hidden="true" className="rounded-full border px-2 text-sm font-semibold">{rank}</span>
+        <div className="min-w-0 space-y-1">
+          <h4 className="text-base font-semibold wrap-anywhere">
+            <span className="sr-only">{rank}. </span>
+            {stageLabel(stage)}
+          </h4>
+          <p className="text-xs text-muted-foreground">
+            {groupLabel(stage)}
+            {isNew && <> · <span className="rounded border px-1.5">New since your last visit</span></>}
+          </p>
+          <p className="text-sm wrap-anywhere">
+            {formatDuration(stage.credited_seconds)} · {shareText(stage.share, minShare, true)} of waiting and process time · {items(stage.items)}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            median {formatDuration(stage.median_seconds)} per item
+            {stage.small_sample && " · small sample"}
+            {` · coverage ${stage.coverage}`}
+          </p>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" className="min-h-11" onClick={() => void copy()}>Copy evidence</Button>
+        {copied && <span role="status" className="text-xs text-muted-foreground">Copied</span>}
+        <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>
+      </div>
+      {manual && (
+        <textarea readOnly aria-label="Evidence to copy" value={body} rows={9} onFocus={(event) => event.currentTarget.select()}
+          className="w-full rounded border bg-background p-2 font-mono text-xs" />
+      )}
+    </article>
+  );
+}
+
+export function Bottlenecks({ snapshot, campaignId, teamId }: { snapshot: CampaignSnapshot; campaignId: number; teamId: number | null }) {
+  const section = snapshot.bottlenecks ?? null;
+  const window = section?.whole_campaign ?? null;
+  // The stage that the Director saw last time, read once for this view. A change shows only on a complete read.
+  const [previous] = useState(() => lastSeen(campaignId));
+  const top = window?.state === "ranked" ? window.stages[0] ?? null : null;
+  const complete = window !== null && window.coverage === "full" && window.state !== "unknown";
+  const topKey = top?.key ?? "";
+  useEffect(() => {
+    if (complete) remember(campaignId, topKey);
+  }, [complete, campaignId, topKey]);
+  const changed = complete && previous !== null && top !== null && top.key !== previous;
+
+  const largest = window?.largest_observed ?? null;
+  return (
+    <section aria-labelledby="campaign-bottlenecks" className="space-y-3 rounded-lg border bg-card p-4">
+      <h3 id="campaign-bottlenecks" className="text-lg font-semibold">Top bottlenecks</h3>
+      {section === null || window === null ? (
+        <p className="text-sm text-muted-foreground"><em>unknown</em> · {reasonsText(["snapshot_without_bottlenecks"])}</p>
+      ) : (
+        <>
+          <p className="text-xs text-muted-foreground">
+            {window.label}
+            {window.coverage !== "full" && ` · ${window.coverage}`}
+            {window.unknown_reasons.length > 0 && ` · ${reasonsText(window.unknown_reasons)}`}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Ranked by the time each one accounts for over the whole campaign so far. Counted only at {percent(section.minimum_share)} or
+            more of waiting-and-process time ({denominator(window)}) and {section.minimum_items} or more items.
+          </p>
+          {window.state === "ranked" && top !== null ? (
+            <>
+              <div className="space-y-2">
+                {window.stages.slice(0, SHOWN).map((stage, index) => (
+                  <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
+                    minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} />
+                ))}
+              </div>
+              {window.stages.length > SHOWN && (
+                <p className="text-xs text-muted-foreground wrap-anywhere">
+                  Also above the thresholds:{" "}
+                  {window.stages.slice(SHOWN).map((stage) => `${stageLabel(stage)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share, true)} · ${items(stage.items)})`).join(" · ")}
+                </p>
+              )}
+            </>
+          ) : (
+            <div className="space-y-1 wrap-anywhere">
+              {/* An unknown ranking is not a negative result: it never says that no stage qualified. */}
+              <strong className="block text-base">{window.state === "unknown" ? "Ranking unknown" : "None above the thresholds"}</strong>
+              {largest && (
+                <span className="block text-xs text-muted-foreground">
+                  {window.state === "unknown" ? "Largest observed so far" : "Largest so far"}: {stageLabel(largest)} ·{" "}
+                  {formatDuration(largest.credited_seconds)} · {shareText(largest.share, section.minimum_share, false)} of waiting and process time · {items(largest.items)}
+                  {largest.small_sample && " · small sample"}
+                </span>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
