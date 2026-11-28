@@ -1,4 +1,5 @@
 """#1500: Mail and the four ways to publish a confirmed campaign snapshot."""
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -6,15 +7,19 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
+from app import main
 from app.models.database import MailAgentSession, MailMessage
+from app.services import campaign_ask_service as asks
 from app.services import campaign_finish_service as finish
 from app.services import campaign_snapshot_service as snapshots
+from app.services import provider_upgrade
 from app.services.agent_mail_service import agent_mail_service
 from tests.agent_teams.test_campaign_asks import _answer, _ask, _supervisor_reply, team  # noqa: F401
 from tests.agent_teams.test_campaign_finish import client, github, path, start  # noqa: F401
 from tests.agent_teams.test_campaign_record import db, world  # noqa: F401
-from tests.agent_teams.test_campaign_snapshot import _second_session
+from tests.agent_teams.test_campaign_snapshot import OPERATOR, _second_session
 from tests.test_audit_via import SESSION_TOKEN, _session
+from tests.test_test_instance import startup_calls  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 
@@ -104,15 +109,19 @@ async def test_known_absence_of_live_sessions_freezes_during_confirmation(db, te
     assert (await final_for(db, team.campaign)).version == 1
 
 
-async def test_unknown_native_liveness_does_not_freeze(db, team, client, monkeypatch):
+@pytest.mark.parametrize("read_error", [None, TimeoutError, OSError])
+async def test_unproven_native_liveness_does_not_freeze(db, team, client, monkeypatch, read_error):
     async def unknown(*args, **kwargs):
+        if read_error is not None:
+            raise read_error
         return SimpleNamespace(slots=[SimpleNamespace(state="unknown", reason="binding_changed")])
 
     monkeypatch.setattr(finish, "observe_team", unknown, raising=False)
+    campaign_id = team.campaign.id
     response = await start(client, team.campaign)
     assert response.status_code == 200 and response.json()["status"] == "finishing"
-    assert await finish.advance(db, team.campaign.id) is None
-    assert await snapshots.latest(db, team.campaign.id) is None
+    assert await finish.advance(db, campaign_id) is None
+    assert await snapshots.latest(db, campaign_id) is None
 
 
 async def test_director_only_controls_and_repeat_freeze(db, team, client, tmp_path, live_member):
@@ -165,3 +174,63 @@ async def test_the_poller_enrolls_a_pre_upgrade_finish_once(db, team, client, li
         assert (await run_for(db, campaign)).request_ids == recovered
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("test_instance", [False, True])
+async def test_running_app_starts_and_cancels_the_finish_poller(monkeypatch, startup_calls, test_instance):
+    monkeypatch.setattr(main.settings, "test_instance", test_instance)
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def no_upgrade():
+        pass
+
+    async def observe_poll():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(provider_upgrade, "upgrade_providers", no_upgrade)
+    monkeypatch.setattr(finish, "poll_once", observe_poll)
+    async with main.lifespan(main.app):
+        await asyncio.sleep(0)
+        assert entered.is_set()
+        assert not cancelled.is_set()
+    assert cancelled.is_set()
+
+
+async def test_freeze_seals_missing_asks_and_allows_a_fresh_ask(db, team, client, github):
+    campaign = team.campaign
+    assert (await start(client, campaign)).json()["status"] == "finished"
+    run = await run_for(db, campaign)
+    roots = [await db.get(MailMessage, request_id, populate_existing=True) for request_id in run.request_ids]
+    leader = next(root for root in roots if root.recipient_member_id == team.leader.id)
+    assert leader.request_status == "superseded"
+    with pytest.raises(asks.AskError) as refused:
+        await asks.record_lesson(db, campaign, leader.id, text="Test lesson", actor=OPERATOR)
+    assert refused.value.code == "campaign_ask_not_found"
+    new_ask = await _ask(db, team, client=github)
+    assert new_ask.id != leader.id
+    assert [view.id for view in await asks.list_asks(db, campaign, github)] == [new_ask.id]
+
+
+@pytest.mark.parametrize("sender_type,delivery_prefix", [("member", ""), ("system", "other:")])
+async def test_only_owned_campaign_ask_roots_are_listed_or_superseded(db, team, client, github, live_member,
+                                                                    sender_type, delivery_prefix):
+    campaign = team.campaign
+    prior = await _ask(db, team, client=github)
+    request = await db.get(MailMessage, prior.id)
+    copy = MailMessage(
+        kind="context_request", sender_type=sender_type, recipient_member_id=team.leader.id,
+        sender_member_id=team.builder.id if sender_type == "member" else None,
+        request_status="pending", body_markdown="Unrelated request",
+        payload=dict(request.payload), delivery_key=f"{delivery_prefix}{request.delivery_key}10",
+    )
+    db.add(copy)
+    await db.commit()
+    assert [view.id for view in await asks.list_asks(db, campaign, github)] == [prior.id]
+    assert (await start(client, campaign)).json()["status"] == "finishing"
+    await db.refresh(copy)
+    assert copy.request_status == "pending"
+    assert copy.id not in [view.id for view in await asks.list_asks(db, campaign, github)]
