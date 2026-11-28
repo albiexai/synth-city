@@ -154,6 +154,101 @@ def test_a_dated_price_prices_uncached_input_cached_input_and_output(team, monke
     assert (report.members_priced, report.members_total, report.prices_as_of) == (1, 1, PricingService.PRICES_AS_OF)
 
 
+
+# V1 head review 494
+@pytest.mark.parametrize("payload", [{"type": "token_count"}, {"type": "token_count", "info": None},
+                                     {"type": "token_count", "info": "totals"}, {"type": "token_count", "info": []}])
+def test_a_token_row_without_totals_that_is_not_rate_limit_only_is_format_unknown(team, payload):
+    home, a, _ = team
+    _rollout(home, SA, a, [{"type": "event_msg", "timestamp": _stamp(START + timedelta(hours=1)), "payload": payload},
+                           _event(START + timedelta(hours=2), (100, 0, 10, 0, 110))])
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["format_unknown"]
+
+
+@pytest.mark.parametrize("context", [{}, {"model": None}])
+def test_a_turn_context_without_a_model_resets_it_and_its_usage_is_not_priced_as_the_last(team, context, monkeypatch):
+    home, a, _ = team
+    monkeypatch.setitem(PricingService.MODEL_PRICING, MODEL, {"input": 1e-6, "cache_read": 1e-7, "output": 1e-5})
+    _rollout(home, SA, a, [
+        _event(START + timedelta(hours=1), (100, 0, 10, 0, 110)),
+        {"type": "turn_context", "timestamp": _stamp(START + timedelta(hours=2)), "payload": context},
+        _event(START + timedelta(hours=3), (300, 0, 30, 0, 330))])
+    member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
+    assert {u.model: (u.messages, u.input) for u in member.models} == {MODEL: (1, 100), "unrecorded": (1, 200)}
+    assert (member.cost_usd, member.unknown_reasons) == (None, ["model_not_recorded"])
+
+
+@pytest.mark.parametrize("context", [{"type": "turn_context", "payload": {"model": 7}},
+                                     {"type": "turn_context", "payload": "gpt"}])
+def test_a_malformed_turn_context_is_format_unknown(team, context):
+    home, a, _ = team
+    _rollout(home, SA, a, [context, _event(START + timedelta(hours=1), (100, 0, 10, 0, 110))])
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["format_unknown"]
+
+
+@pytest.mark.parametrize("events", [
+    [(100, 120, 10, 0, 110)],  # more cached than input in one observation
+    [(100, 0, 10, 0, 110), (110, 30, 12, 0, 122)]])  # cached grew more than input
+def test_cached_input_beyond_input_is_token_totals_inconsistent(team, events):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1 + i), totals) for i, totals in enumerate(events)])
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["token_totals_inconsistent"]
+
+
+def test_a_reset_is_checked_as_a_new_observation(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (1000, 900, 100, 0, 1100)),
+                           _event(START + timedelta(hours=2), (50, 40, 5, 0, 55))])  # a valid reset: 40 of 50 cached
+    [usage] = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1").models
+    assert (usage.input, usage.cache_read) == (100 + 10, 900 + 40)
+
+
+def test_a_failed_claim_whose_rollout_is_another_team_workspace_s_stays_visible_once(team):
+    home, a, b = team
+    _rollout(home, SA, b, [_event(START + timedelta(hours=1), (40, 10, 4, 0, 44))])  # B1's session, run in build-2
+    report = _read(home, [reader.CodexMember("B1", str(a), SA), reader.CodexMember("B2", str(b), None)])
+    assert _reason(report, "B1") == ["session_mismatch"]
+    assert [(u.workspace, u.session_id, u.messages, u.unknown_reasons) for u in report.unattributed] == [
+        (str(b.resolve()), SA, 1, [f"price_unknown:{MODEL}"])]
+
+
+def test_competing_claims_leave_the_verified_usage_visible_once(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (40, 10, 4, 0, 44))])
+    report = _read(home, [reader.CodexMember("B1", str(a), SA), reader.CodexMember("B2", str(a), SA)])
+    assert [(u.session_id, u.messages, u.unknown_reasons) for u in report.unattributed] == [
+        (SA, 1, ["competing_binding", f"price_unknown:{MODEL}"])]
+
+
+def test_a_charged_or_unreadable_claimed_session_is_not_unattributed_again(team):
+    home, a, b = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (40, 10, 4, 0, 44))])
+    _rollout(home, SB, b, ["not json"])
+    report = _read(home, [reader.CodexMember("B1", str(a), SA), reader.CodexMember("B2", str(b), SB)])
+    assert (report.unattributed, report.unlisted) == ([], [])  # charged once; the unreadable one is B2's unknown
+
+
+def test_two_copies_of_an_unclaimed_session_are_one_ambiguous_entry_without_usage(team):
+    home, a, _ = team
+    rows = [_event(START + timedelta(hours=1), (40, 10, 4, 0, 44))]
+    _rollout(home, S1, a, rows)
+    _rollout(home, S1, a, rows, day=date(2026, 11, 21))
+    report = _read(home, [reader.CodexMember("B1", str(a), None)])
+    assert [(u.workspace, u.session_id, u.messages, u.models, u.unknown_reasons) for u in report.unattributed] == [
+        (str(a.resolve()), S1, 0, [], ["session_files_ambiguous"])]
+
+
+def test_copies_of_an_unclaimed_session_outside_the_team_are_not_listed(team, tmp_path):
+    home, a, _ = team
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    rows = [_event(START + timedelta(hours=1), (40, 10, 4, 0, 44))]
+    _rollout(home, S1, elsewhere, rows)
+    _rollout(home, S1, elsewhere, rows, day=date(2026, 11, 21))
+    report = _read(home, [reader.CodexMember("B1", str(a), None)])
+    assert (report.unattributed, report.unlisted) == ([], [])
+
+
 # Each failure gives its reason, never zero
 def _reason(report, name="B1"):
     member = _member(report, name)
@@ -272,7 +367,9 @@ def test_two_rollouts_for_one_session_are_ambiguous(team):
     rows = [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))]
     _rollout(home, SA, a, rows)
     _rollout(home, SA, a, rows, day=date(2026, 11, 21))
-    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["session_files_ambiguous"]
+    report = _read(home, [reader.CodexMember("B1", str(a), SA)])
+    assert _reason(report) == ["session_files_ambiguous"]
+    assert report.unattributed == []  # reported once, on its member
 
 
 def test_a_sessions_tree_that_cannot_be_listed_is_unreadable_and_unlisted(team):

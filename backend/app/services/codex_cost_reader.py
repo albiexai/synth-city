@@ -66,6 +66,9 @@ def read_codex_usage(start: datetime, end: datetime, members: list[CodexMember],
         if member.provider == "codex-cli" and _canonical(member.session_id):
             claims.setdefault(member.session_id, []).append(member.member)
     results = []
+    # Sessions settled on their member: charged, or unknown for a reason the file can't change. A failed claim
+    # (session_mismatch) or a competing one is classified with the unclaimed sessions (V1 review 494).
+    settled: set[str] = set()
     for member in members:
         if member.provider != "codex-cli":
             reason = "harness_not_read"
@@ -79,13 +82,17 @@ def read_codex_usage(start: datetime, end: datetime, members: list[CodexMember],
             reason = "no_native_session"
         elif len(rollouts[member.session_id]) > 1:
             reason = "session_files_ambiguous"  # a session in two files: which totals are its own isn't known
+            settled.add(member.session_id)
         else:
             try:
                 models, _ = _read(rollouts[member.session_id][0], member.session_id, (resolved[member.workspace],),
                                   uid, max_bytes, start, end, pricing)
             except _Unknown as unknown:
                 reason = unknown.reason
+                if reason != "session_mismatch":
+                    settled.add(member.session_id)
             else:
+                settled.add(member.session_id)
                 results.append(_member(member.member, models))
                 continue
         results.append(MemberCost(member.member, unknown_reasons=[reason]))
@@ -94,17 +101,22 @@ def read_codex_usage(start: datetime, end: datetime, members: list[CodexMember],
         unlisted.append(UnlistedFolder([str(path) for path in workspaces], "native_log_unlisted"))
     unread = False  # an unclaimed rollout that couldn't be read may be the team's: its usage is unknown, not none
     for session_id, paths in sorted(rollouts.items()):
-        if session_id in claims or not workspaces:
+        if session_id in settled or not workspaces:
             continue
+        reasons = ["competing_binding"] if len(claims.get(session_id, ())) > 1 else []
+        read = []
         for path in paths:
             try:
-                models, workspace = _read(path, session_id, workspaces, uid, max_bytes, start, end, pricing)
+                read.append(_read(path, session_id, workspaces, uid, max_bytes, start, end, pricing))
             except _Unknown as unknown:
                 unread = unread or unknown.reason != "session_mismatch"  # a mismatch is another workspace's
-                continue
-            if models:
-                unattributed.append(UnattributedUsage(str(workspace), session_id, sum(m.messages for m in models),
-                                                      models, _price_reasons(models)))
+        if len(paths) > 1 and read:  # copies of one session: which totals are its own isn't known, so no count
+            unattributed.append(UnattributedUsage(str(read[0][1]), session_id, 0, [],
+                                                  [*reasons, "session_files_ambiguous"]))
+        elif read and (read[0][0] or reasons):
+            models, workspace = read[0]
+            unattributed.append(UnattributedUsage(str(workspace), session_id, sum(m.messages for m in models),
+                                                  models, reasons + _price_reasons(models)))
     if unread:
         unlisted.append(UnlistedFolder([str(path) for path in workspaces], "native_log_unreadable"))
     return CostReport(prices_as_of=PricingService.PRICES_AS_OF, members=results, unattributed=unattributed,
@@ -221,25 +233,32 @@ def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, m
     by_model: dict[str, ModelUsage] = {}
     for row in rows[1:]:
         payload = row.get("payload")
-        if row["type"] == "turn_context" and isinstance(payload, dict) and isinstance(payload.get("model"), str):
-            model = payload["model"] or _UNRECORDED
+        if row["type"] == "turn_context":  # each turn names its own model (V1 review 494): never the last one's
+            name = payload.get("model") if isinstance(payload, dict) else 0
+            if name is not None and not isinstance(name, str):
+                raise _Unknown("format_unknown")
+            model = name or _UNRECORDED
             continue
         if row["type"] != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
             continue  # a response, a tool call or another event carries no usage
-        if payload.get("info") is None:
-            continue  # a token count without totals (rate limits only) carries no usage
+        if "info" in payload and payload["info"] is None and isinstance(payload.get("rate_limits"), dict):
+            continue  # a rate-limit-only count carries no usage; any other row without totals is unknown
         at, totals = _event(row)
         # The increase over the event before; a decrease is a reset, so the new total is new usage.
         if previous is None or any(totals[name] < previous[name] for name in _TOTALS):
             gained = totals
         else:
             gained = {name: totals[name] - previous[name] for name in _TOTALS}
+        # Cached input is part of input (V1 review 494). The first total and a reset are their own increase, so this
+        # also checks every total.
+        if gained["cached_input"] > gained["input"]:
+            raise _Unknown("token_totals_inconsistent")
         previous = totals
         if not start <= at < end:
             continue
         usage = by_model.setdefault(model, ModelUsage(model))
         usage.messages += 1  # the event count
-        uncached = max(gained["input"] - gained["cached_input"], 0)  # cached input is part of input
+        uncached = gained["input"] - gained["cached_input"]
         usage.input += uncached
         usage.cache_read += gained["cached_input"]
         usage.output += gained["output"]  # reasoning output is part of output
@@ -253,7 +272,7 @@ def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, m
 
 
 def _event(row: dict) -> tuple[datetime, dict[str, int]]:
-    info = row["payload"]["info"]
+    info = row["payload"].get("info")
     usage = info.get("total_token_usage") if isinstance(info, dict) else None
     stamp = row.get("timestamp")
     if not isinstance(usage, dict) or not isinstance(stamp, str):
