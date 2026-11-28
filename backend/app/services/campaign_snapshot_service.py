@@ -37,6 +37,7 @@ from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 from itertools import groupby
 from statistics import median
+from typing import Literal
 
 from pydantic import BaseModel, PrivateAttr
 from sqlalchemy import and_, func, or_, select
@@ -297,6 +298,28 @@ class FrictionSection(BaseModel):
     agent_errors: FactoryMetricSample
 
 
+class FrozenLessonSuggestion(BaseModel):
+    id: int
+    text: str
+
+
+class FrozenFinishView(BaseModel):
+    request_id: int
+    role: Literal["leader", "supervisor", "verifier"]
+    agent_label: str
+    status: Literal["received", "not_received"]
+    body: str | None
+
+
+class CampaignLessons(BaseModel):
+    changes: list[ChangeMarker] | None
+    change_coverage: str
+    timing_coverage: str
+    timing_unknown_reasons: list[str]
+    unacted_suggestions: list[FrozenLessonSuggestion]
+    views: list[FrozenFinishView]
+
+
 class Snapshot(BaseModel):
     campaign_id: int
     selector: str
@@ -316,6 +339,13 @@ class Snapshot(BaseModel):
     friction: FrictionSection | None = None
     cost: CampaignCost | None = None
     early_open_issues: list[campaigns.CampaignMember] | None = None
+    lessons: CampaignLessons | None = None  # captured on publication of the first final version
+    _ready_to_finish: bool | None = PrivateAttr(default=None)
+
+    @property
+    def ready_to_finish(self) -> bool | None:
+        """Readiness belongs to the live membership observation, outside the frozen measurements."""
+        return self._ready_to_finish
 
 
 def clear_cache() -> None:
@@ -500,7 +530,7 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     complete = membership.complete
     facts = await _deliveries(db, campaign)
     # One member per GitHub issue: two scopes may spell the same repository differently (V1 review 6086115646).
-    members: dict[tuple[str, int], object] = {}
+    members: dict[tuple[str, int], campaigns.CampaignMember] = {}
     for m in membership.members:
         members.setdefault(_identity(m.repo, m.issue_number), m)
     delivered = {key: facts.delivered.get(key, []) for key in members}
@@ -567,13 +597,17 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         item_time_exact=time_went.total_exact, waiting_exact=time_went.waiting_exact)
     cost_end = min(as_of, _naive_utc(campaign.finished_at)) if campaign.finished_at else as_of
     cost = await campaign_cost(db, campaign, started.replace(tzinfo=UTC), cost_end.replace(tzinfo=UTC))
-    return Snapshot(
+    snapshot = Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
         calculation_version=CALCULATION_VERSION, metrics=sorted(metrics, key=lambda sample: sample.name),
         recorded_coverage=[MeasureCoverageEntry(measure=c.measure, started_at=c.started_at, covered=c.covered,
                                                 reason=c.reason) for c in coverage], item_time=item_time,
         time_went=time_went, bottlenecks=bottlenecks, flow=flow, size=size, ci=ci, friction=friction, cost=cost,
         repositories=_repositories(membership, members, [gap for gap in gaps if gap in _CUTOFF_GAPS]))
+    if known:
+        snapshot._ready_to_finish = bool(members or membership.departures) and all(
+            member.state == "closed" or key in done for key, member in members.items())
+    return snapshot
 
 
 _CUTOFF_GAPS = ("membership_read_after_cutoff", "departure_after_cutoff", "delivery_after_cutoff")
@@ -1599,8 +1633,10 @@ async def recompute(db, campaign: Campaign, client, *, actor: dict, as_of: datet
     end = as_of or campaign.finished_at or now
     # GitHub is read now (V1 review 6080664549): today's membership is never attributed to an earlier cutoff.
     snapshot = await build_snapshot(db, campaign, client, as_of=end, observed_at=observed_at or now, cached=False)
-    if previous.payload.get("early_open_issues") is not None:
-        snapshot.early_open_issues = Snapshot.model_validate(previous.payload).early_open_issues
+    if previous.payload.get("early_open_issues") is not None or previous.payload.get("lessons") is not None:
+        frozen = Snapshot.model_validate(previous.payload)
+        snapshot.early_open_issues = frozen.early_open_issues
+        snapshot.lessons = frozen.lessons
     payload = snapshot.model_dump(mode="json")
     for _attempt in range(_RECOMPUTE_ATTEMPTS):
         version = (await db.scalar(select(func.max(CampaignSnapshot.version)).where(
@@ -1789,4 +1825,5 @@ def metrics_digest(payload: dict) -> str:
         later_marker = False
     body = _comparable(payload, as_of, later_marker)
     body.pop("campaign_id", None)
+    body.pop("lessons", None)  # The comparisons in Flow are measurements. The finish record also holds judgement.
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()

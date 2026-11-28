@@ -282,13 +282,24 @@ async def _publish(db, campaign_id, *, actor, now, due_at=None):
         run, _ = await _enroll(db, team.preset_id, staged)
         if due_at is not None and run.deadline_at > due_at:
             return None
-        run.reply_ids = await asks.finish_replies(db, run.request_ids, seal=True)
+        reply_ids = await asks.finish_replies(db, run.request_ids, seal=True)
+        run.reply_ids = reply_ids
+        suggestions, views = await asks.frozen_lesson_mail(db, staged, run.request_ids, reply_ids, cutoff=now)
+        snapshot = snapshots.Snapshot.model_validate(staged.payload)
+        flow = snapshot.flow
+        lessons = snapshots.CampaignLessons(
+            changes=flow.markers if flow is not None else None,
+            change_coverage=flow.marker_coverage if flow is not None else "unavailable",
+            timing_coverage=flow.coverage if flow is not None else "unavailable",
+            timing_unknown_reasons=flow.unknown_reasons if flow is not None else ["change_comparison_not_recorded"],
+            unacted_suggestions=suggestions, views=views)
+        snapshot.lessons = lessons
         await db.execute(update(Campaign).where(Campaign.id == campaign_id).values(
             status="finished", finished_at=now, finished_by=actor["actor_reference"],
         ))
-        snapshot = snapshots.Snapshot.model_validate(staged.payload)
         db.add(CampaignSnapshot(campaign_id=campaign_id, version=1, purpose=snapshots.FINAL,
-                                payload=staged.payload, calculation_version=staged.calculation_version,
+                                payload=staged.payload | {"lessons": lessons.model_dump(mode="json")},
+                                calculation_version=staged.calculation_version,
                                 created_by=actor["actor_kind"], created_at=now))
         await _record_transition(db, campaign_id, team, now, actor, "finished")
         return snapshot

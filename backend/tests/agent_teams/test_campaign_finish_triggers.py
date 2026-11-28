@@ -2,6 +2,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -14,9 +15,13 @@ from app.services import campaign_finish_service as finish
 from app.services import campaign_snapshot_service as snapshots
 from app.services import provider_upgrade
 from app.services.agent_mail_service import agent_mail_service
-from tests.agent_teams.test_campaign_asks import _answer, _ask, _supervisor_reply, team  # noqa: F401
-from tests.agent_teams.test_campaign_finish import client, github, path, start  # noqa: F401
-from tests.agent_teams.test_campaign_record import db, world  # noqa: F401
+from tests.agent_teams.test_campaign_asks import _answer, _ask, _supervisor_reply
+from tests.agent_teams.test_campaign_asks import team as team
+from tests.agent_teams.test_campaign_finish import path, start
+from tests.agent_teams.test_campaign_finish import client as client
+from tests.agent_teams.test_campaign_finish import github as github
+from tests.agent_teams.test_campaign_record import db as db
+from tests.agent_teams.test_campaign_record import world as world
 from tests.agent_teams.test_campaign_snapshot import OPERATOR, _second_session
 from tests.test_audit_via import SESSION_TOKEN, _session
 from tests.test_test_instance import startup_calls  # noqa: F401
@@ -83,6 +88,50 @@ async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team,
     assert all((await run_for(db, campaign)).reply_ids)
     assert await finish.advance(db, campaign.id) is None
     assert (await final_for(db, campaign)).id == final.id
+
+
+async def test_frozen_lessons_keep_changes_recorded_suggestions_and_the_sealed_finish_views(
+        db, team, client, github, live_member, monkeypatch):
+    campaign = team.campaign
+    prior = await _ask(db, team, client=github)
+    await _answer(db, prior.id, team.leader, "A view from an earlier ask.")
+    await asks.record_lesson(db, campaign, prior.id, text="Consider splitting the queue.", actor=OPERATOR, client=github)
+    marker = snapshots.ChangeMarker(
+        at=campaign.started_at + timedelta(hours=1), source="agent_team_service.update_work_settings",
+        fields=["max_item_effort_minutes"], before=snapshots.MarkerSide(items=3, median_seconds=120, small_sample=True),
+        after=snapshots.MarkerSide(items=0, median_seconds=None, small_sample=False), straddling=1, unknown=1,
+    )
+    flow = snapshots.FlowSection(merges=5, unknown_merges=0, weeks=[], markers=[marker], marker_coverage="full",
+                                 coverage="partial", unknown_reasons=["dispatch_not_recorded"])
+    monkeypatch.setattr(snapshots, "_flow", AsyncMock(return_value=flow))
+    assert (await start(client, campaign)).json()["status"] == "finishing"
+    run = await run_for(db, campaign)
+    roots = [await db.get(MailMessage, request_id) for request_id in run.request_ids]
+    leader = next(root for root in roots if root.recipient_member_id == team.leader.id)
+    await _answer(db, leader.id, team.leader, "A view captured at the finish.")
+    frozen = await client.post(path(campaign) + "/freeze-now")
+    assert frozen.status_code == 200
+
+    snapshot_url = f"/api/v1/factory/campaigns/{campaign.id}/snapshot"
+    lessons = (await client.get(snapshot_url)).json()["snapshot"]["lessons"]
+    assert lessons["changes"] == [marker.model_dump(mode="json")]
+    assert lessons["change_coverage"] == "full" and lessons["timing_coverage"] == "partial"
+    assert lessons["timing_unknown_reasons"] == ["dispatch_not_recorded"]
+    assert [row["text"] for row in lessons["unacted_suggestions"]] == ["Consider splitting the queue."]
+    assert {view["agent_label"]: (view["status"], view["body"]) for view in lessons["views"]} == {
+        team.leader.display_name: ("received", "A view captured at the finish."),
+        team.v1.display_name: ("not_received", None),
+        team.v2.display_name: ("not_received", None),
+        team.actor.display_name: ("not_received", None),
+    }
+    assert (await final_for(db, campaign)).payload["lessons"] == lessons
+
+    later = await _ask(db, team, client=github)
+    await _answer(db, later.id, team.leader, "A view from after the freeze.")
+    await asks.record_lesson(db, campaign, later.id, text="A later note.", actor=OPERATOR, client=github)
+    recalculated = await snapshots.recompute(db, campaign, github, actor=OPERATOR)
+    assert recalculated.lessons.model_dump(mode="json") == lessons
+    assert (await client.get(snapshot_url)).json()["snapshot"]["lessons"] == lessons
 
 
 @pytest.mark.parametrize("duration", [None, 60])

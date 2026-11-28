@@ -40,6 +40,7 @@ class CampaignPageResponse(BaseModel):
     frozen_at: datetime | None  # when the frozen version was stored
     snapshot: snapshots.Snapshot | None
     reason: str | None  # why there is no snapshot: no_snapshot or snapshot_invalid
+    ready_to_finish: bool | None = None  # None when the active membership is unknown or the campaign is not active
 
 
 async def _team(db, campaign: Campaign) -> CampaignPageTeam | None:
@@ -58,7 +59,9 @@ async def campaign_page(db, campaign: Campaign, client) -> CampaignPageResponse:
         team=await _team(db, campaign))
     if campaign.status != "finished":
         snapshot = await snapshots.build_snapshot(db, campaign, client)
-        return CampaignPageResponse(campaign=header, source="live", frozen_at=None, snapshot=snapshot, reason=None)
+        return CampaignPageResponse(
+            campaign=header, source="live", frozen_at=None, snapshot=snapshot, reason=None,
+            ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" else None)
     unreadable = CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None,
                                       reason="snapshot_invalid")
     try:
