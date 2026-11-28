@@ -1210,3 +1210,58 @@ async def test_factory_time_is_the_union_of_an_attempts_spans_up_to_its_limit(db
     section, *_ = await snapshots._time_went(db, campaign, [("o/a1", 1), ("o/a1", 2)], [], AS_OF, [])
     assert section.factory_results == [(("o/a1", 1), Fraction(20 * 60), Fraction(50 * 60), 3)]
     assert "factory" not in section.model_dump_json()
+
+
+async def test_factory_time_runs_from_the_recorded_dispatch(db, world, monkeypatch):
+    """V1 review 6100372271: 12 blocked minutes in the hour from dispatch to the limit, whatever the wider window, and
+    a rollback wholly before the dispatch doesn't count."""
+    from fractions import Fraction
+
+    from app.services import retro_attempt_collector as collector
+    from app.services.retro_stage_engine import AttemptWindow
+
+    campaign = await _ci_campaign(db, world)
+    item_id = world.items["a1", 1]
+    dispatched = T0 + timedelta(minutes=20)
+
+    def at(minutes):
+        return dispatched + timedelta(minutes=minutes)
+    attempt = collector.CollectedAttempt(item_id=item_id, launch_attempt="fixture-1", dispatched_at=dispatched,
+                                         window=AttemptWindow(at(-10), at(80)), limit_reached_at=at(60), factory_spans=[
+        ("poll_rolled_back", at(-9), at(-2)), ("provider_blocked", at(10), at(22))])
+
+    async def collect(*args, **kwargs):
+        return collector.TeamAttempts(attempts=[attempt], item_identity={item_id: ("o/a1", 1)})
+
+    monkeypatch.setattr(collector, "collect_team_attempts", collect)
+    section, *_ = await snapshots._time_went(db, campaign, [("o/a1", 1)], [], AS_OF, [])
+    assert section.factory_results == [(("o/a1", 1), Fraction(12 * 60), Fraction(60 * 60), 1)]
+
+
+async def test_factory_evidence_changes_miss_the_snapshot_cache(db, world):
+    """V1 review 6100372271: a poll rollback or an owner-observation row, inserted or updated, rebuilds the snapshot."""
+    from app.models.database import GithubOwnerObservationPause, OperationsFinding
+
+    campaign = await _ci_campaign(db, world)
+    first = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is first  # cached
+    finding = OperationsFinding(kind="poll_rolled_back", subject="repo:o/a1", detail="d", status="open", occurrences=1,
+                                first_seen_at=T0, last_seen_at=T0)
+    db.add(finding)
+    await db.commit()
+    second = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    assert second is not first
+    finding.resolved_at = T0 + timedelta(minutes=20)
+    await db.commit()
+    third = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    assert third is not second
+    pause = GithubOwnerObservationPause(work_item_id=world.items["a1", 1], wait_key="k", authority_sha256="a",
+                                        status="waiting", deadline=T0 + timedelta(hours=1), notice_status="sent",
+                                        created_at=T0)
+    db.add(pause)
+    await db.commit()
+    fourth = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    assert fourth is not third
+    pause.paused_at, pause.status = T0 + timedelta(minutes=5), "paused"
+    await db.commit()
+    assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is not fourth

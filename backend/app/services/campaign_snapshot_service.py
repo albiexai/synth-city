@@ -54,6 +54,7 @@ from app.models.database import (
     GithubAttemptScopeRevision,
     GithubCheckRunHistory,
     GithubHeadReview,
+    GithubOwnerObservationPause,
     GithubRequiredCheckRecipient,
     GithubRequiredCheckWatch,
     GithubRevisionReview,
@@ -62,6 +63,7 @@ from app.models.database import (
     MailMessage,
     MailReceipt,
     MailTeamMember,
+    OperationsFinding,
     TeamGithubScope,
 )
 from app.models.schemas import FactoryMetricSample
@@ -435,6 +437,14 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
                MailMessage.recipient_member_id, MailMessage.delivery_key, MailMessage.created_at)
         .outerjoin(MailMessage, MailMessage.id == GithubRequiredCheckRecipient.message_id)
         .where(GithubRequiredCheckRecipient.watch_id.in_(watches)).order_by(GithubRequiredCheckRecipient.id),
+        # #1497: the factory-caused spans rule 2 reads (V1 review 6100372271)
+        select(GithubOwnerObservationPause.id, GithubOwnerObservationPause.status, GithubOwnerObservationPause.created_at,
+               GithubOwnerObservationPause.paused_at, GithubOwnerObservationPause.resumed_at,
+               GithubOwnerObservationPause.deadline)
+        .where(GithubOwnerObservationPause.work_item_id.in_(items)).order_by(GithubOwnerObservationPause.id),
+        select(OperationsFinding.id, OperationsFinding.subject, OperationsFinding.status, OperationsFinding.first_seen_at,
+               OperationsFinding.resolved_at)
+        .where(OperationsFinding.kind == "poll_rolled_back").order_by(OperationsFinding.id),
         select(GithubApprovalRequest.id, GithubApprovalRequest.request_kind, GithubApprovalRequest.status,
                GithubApprovalRequest.created_at, GithubApprovalRequest.decided_at,
                GithubApprovalRequest.owner_member_id)
@@ -620,7 +630,7 @@ def _factory_time(attempt) -> tuple[Fraction, Fraction, int]:
     over that span, and how many spans it recorded there; exact, from recorded microseconds."""
     from app.services.retro_stage_engine import exact_seconds
 
-    start, end = attempt.window.start, attempt.limit_reached_at
+    start, end = _naive_utc(attempt.dispatched_at), attempt.limit_reached_at  # the recorded dispatch (V1 6100372271)
     spans = sorted((max(s, start), min(e, end)) for _, s, e in attempt.factory_spans if max(s, start) < min(e, end))
     factory, cursor = Fraction(0), start
     for s, e in spans:

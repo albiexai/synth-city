@@ -761,9 +761,10 @@ async def test_an_unended_decision_wait_has_no_outcome(db):
 
 
 # #1497: when the effort limit or ceiling was reached, and the attempt's recorded factory-caused spans
-def _observation(item, created, *, paused=None, status="waiting", deadline=200):
+def _observation(item, created, *, paused=None, resumed=None, status="waiting", deadline=200):
     return GithubOwnerObservationPause(work_item_id=item.id, wait_key=f"k{created}", authority_sha256="a", status=status,
                                        deadline=_at(deadline), paused_at=_at(paused) if paused is not None else None,
+                                       resumed_at=_at(resumed) if resumed is not None else None,
                                        notice_status="sent", created_at=_at(created))
 
 
@@ -796,9 +797,9 @@ async def test_an_attempt_records_when_its_effort_limit_was_reached_and_its_fact
                 snapshot={"launch_attempt": key})
     (attempt,) = (await _collect(db, team)).attempts
     assert attempt.limit_reached_at == _at(50)  # the earlier of its effort and ceiling waits
-    assert _factory(attempt) == [
-        ("observation_paused", 60, 65), ("observation_waiting", 22, 25), ("observation_waiting", 30, 33),
-        ("poll_rolled_back", 40, 45), ("provider_blocked", 10, 20)]
+    assert _factory(attempt) == [  # the first row is still paused: to the observation (V1 review 6100372271)
+        ("observation_paused", 25, 120), ("observation_paused", 60, 65), ("observation_waiting", 22, 25),
+        ("observation_waiting", 30, 33), ("poll_rolled_back", 40, 45), ("provider_blocked", 10, 20)]
 
 
 async def test_a_ceiling_alone_marks_the_limit_and_spans_are_clipped_to_the_attempt(db):
@@ -810,8 +811,7 @@ async def test_a_ceiling_alone_marks_the_limit_and_spans_are_clipped_to_the_atte
                 snapshot={"launch_attempt": _key(item, 1)})
     (attempt,) = (await _collect(db, team)).attempts
     assert attempt.limit_reached_at == _at(70)
-    assert _factory(attempt) == [("poll_rolled_back", (attempt.window.start - T0) / timedelta(minutes=1), 5)]
-    assert attempt.window.start > _at(-30)
+    assert _factory(attempt) == [("poll_rolled_back", 0, 5)]  # from the recorded dispatch, not before it
 
 
 async def test_an_unresolved_poll_rollback_runs_to_the_observation(db):
@@ -828,3 +828,42 @@ async def test_an_attempt_that_never_reached_its_limit_has_none(db):
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
     (attempt,) = (await _collect(db, team)).attempts
     assert (attempt.limit_reached_at, attempt.factory_spans) == (None, [])
+
+
+
+# V1 review 6100372271
+async def test_a_limit_reached_and_resolved_at_once_still_marks_the_limit(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _wait(db, "effort", "m1", _at(20), _at(20), item=item, after={"awaited_role": "leader"})
+    (attempt,) = (await _collect(db, team)).attempts
+    assert attempt.limit_reached_at == _at(20)
+
+
+@pytest.mark.parametrize("family", ["ceiling", "effort"])  # placed by its launch, and by time
+async def test_a_limit_reached_at_the_observation_marks_the_limit(db, family):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _wait(db, family, "c1", _at(120), item=item, after={"awaited_role": "supervisor"},
+                snapshot={"launch_attempt": _key(item, 1)})
+    (attempt,) = (await _collect(db, team)).attempts
+    assert attempt.limit_reached_at == _at(120)
+
+
+async def test_an_attempt_before_the_campaign_start_keeps_its_earlier_factory_spans(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _wait(db, "provider", "p1", _at(2), _at(8), item=item, after={"provider": "codex-cli"},
+                snapshot={"launch_attempt": _key(item, 1)})
+    await _wait(db, "pause", "x1", _at(4), _at(12), item=item, after={"awaited_role": "operator"})
+    (attempt,) = (await _collect(db, team, start=10)).attempts
+    assert _factory(attempt) == [("observation_paused", 4, 12), ("provider_blocked", 2, 8)]
+
+
+async def test_a_resumed_observation_contributes_its_paused_stretch(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    db.add(_observation(item, 2, paused=3, resumed=18, status="resumed"))
+    await db.flush()
+    (attempt,) = (await _collect(db, team)).attempts
+    assert _factory(attempt) == [("observation_paused", 3, 18), ("observation_waiting", 2, 3)]
