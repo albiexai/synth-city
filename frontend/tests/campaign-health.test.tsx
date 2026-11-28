@@ -89,12 +89,15 @@ describe('the Overview campaign health block (#1256)', () => {
 
   it('shows a recorded partial cost with its coverage and the members that are unknown', () => {
     const cost = { value_usd: 412.4, coverage: 'partial' as const, members_total: 7, members_known: 6,
-      unknown_members: [{ member: 'B3', reason: 'harness_not_read' }], prices_as_of: '2026-11-15', reasons: [] }
+      unknown_members: [{ member: 'B3', reason: 'harness_not_read' }], prices_as_of: '2026-11-15', reasons: ['current_session_only'],
+      unattributed: { events: 3, value_usd: 1.25, reasons: ['native_log_unlisted'] } }
     const block = within(show(read(health({ cost })))!)
     expect(block.getByText(/≈ \$412/)).toBeInTheDocument()
     expect(block.getByText('partial')).toBeInTheDocument()
     expect(block.getByText(/covers 6 of 7 members · prices as of 2026-11-15/)).toBeInTheDocument()
     expect(block.getByText(/B3 unknown: its harness is not read yet/)).toBeInTheDocument()
+    expect(block.getByText(/current sessions only/i)).toBeInTheDocument()
+    expect(block.getByText(/unattributed.*\$1\.25.*3 usage records/i)).toBeInTheDocument()
   })
 
   it('never shows a missing number as zero', () => {

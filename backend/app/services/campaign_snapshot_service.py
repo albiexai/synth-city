@@ -64,6 +64,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.models.schemas import FactoryMetricSample
+from app.services.campaign_cost_service import CampaignCost, campaign_cost
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_upgrade_service as upgrade
 from app.services import factory_audit_service as audit
@@ -76,8 +77,8 @@ from app.services.retro_bottleneck_service import (
 
 FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v2 (#1395): missing delivery history is unknown; v3 (#1246): item time; v4 (#1419): where the time went
-# v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction
-CALCULATION_VERSION = "campaign-snapshot-v8"
+# v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction; v9 (#1488): cost
+CALCULATION_VERSION = "campaign-snapshot-v9"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 30.0  # the Overview panel polls
@@ -286,6 +287,7 @@ class Snapshot(BaseModel):
     size: SizeSection | None = None  # additive (#1454)
     ci: CiSection | None = None  # additive (#1247)
     friction: FrictionSection | None = None
+    cost: CampaignCost | None = None
 
 
 def clear_cache() -> None:
@@ -529,12 +531,14 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs)
     friction = await _friction_measures(db, campaign, members, facts, coverage, as_of, gaps,
                                         [reason] if unknown else [], time_went, wait_durations, rate_limit)
+    cost_end = min(as_of, _naive_utc(campaign.finished_at)) if campaign.finished_at else as_of
+    cost = await campaign_cost(db, campaign, started.replace(tzinfo=UTC), cost_end.replace(tzinfo=UTC))
     return Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
         calculation_version=CALCULATION_VERSION, metrics=sorted(metrics, key=lambda sample: sample.name),
         recorded_coverage=[MeasureCoverageEntry(measure=c.measure, started_at=c.started_at, covered=c.covered,
                                                 reason=c.reason) for c in coverage], item_time=item_time,
-        time_went=time_went, bottlenecks=bottlenecks, flow=flow, size=size, ci=ci, friction=friction,
+        time_went=time_went, bottlenecks=bottlenecks, flow=flow, size=size, ci=ci, friction=friction, cost=cost,
         repositories=_repositories(membership, members, [gap for gap in gaps if gap in _CUTOFF_GAPS]))
 
 

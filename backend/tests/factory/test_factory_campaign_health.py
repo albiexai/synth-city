@@ -131,6 +131,20 @@ async def test_a_cost_section_that_does_not_fit_reads_unavailable_never_a_number
     assert (cost["value_usd"], cost["coverage"], cost["reasons"]) == (None, "unavailable", ["cost_section_invalid"])
 
 
+async def test_health_passes_verified_unattributed_usage_separately_from_member_cost(db, world, client):
+    campaign = await _campaign(db, world)
+    payload = _snapshot(campaign).model_dump(mode="json") | {"cost": {
+        "value_usd": 4.25, "coverage": "partial", "members_total": 2, "members_known": 1,
+        "unattributed": {"events": 3, "value_usd": 1.25, "reasons": ["native_log_unlisted"]},
+    }}
+    await _finish(db, campaign, payload)
+    response = await client.get(f"{PATH}/{campaign.id}/health")
+    assert response.status_code == 200
+    cost = response.json()["cost"]
+    assert (cost["value_usd"], cost["members_known"]) == (4.25, 1)
+    assert cost["unattributed"] == {"events": 3, "value_usd": 1.25, "reasons": ["native_log_unlisted"]}
+
+
 async def test_an_unknown_campaign_is_404_and_a_bad_id_is_422(client):
     assert (await client.get(f"{PATH}/9999/health")).status_code == 404
     assert (await client.get(f"{PATH}/0/health")).status_code == 422

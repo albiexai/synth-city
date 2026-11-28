@@ -26,6 +26,9 @@ const REASONS: Record<string, string> = {
   no_attempts_in_window: "no work in the window",
   actor_unavailable: "the actor is not known",
   harness_not_read: "its harness is not read yet",
+  current_session_only: "current sessions only",
+  agent_user_unavailable: "the agents' OS account is unavailable",
+  unattributed_workspace_shared: "another team shares the workspace",
   before_recording: "ran before recording began",
 };
 const reasonText = (reason: string) => REASONS[reason] ?? reason.replaceAll("_", " ");
@@ -97,14 +100,25 @@ function CostCoverage({ cost }: { cost: HealthCost }) {
       ? `covers ${cost.members_known} of ${cost.members_total} members`
       : null;
   const line = [covers, cost.prices_as_of && `prices as of ${cost.prices_as_of}`].filter(Boolean).join(" · ");
+  const unattributed = cost.unattributed;
   return (
     <>
       {line && <span className="block text-xs text-muted-foreground">{line}</span>}
-      {cost.unknown_members.map((member) => (
-        <span key={member.member} className="block text-xs text-muted-foreground wrap-anywhere">
+      {cost.value_usd !== null && cost.reasons.length > 0 && (
+        <span className="block text-xs text-muted-foreground">{reasonsText(cost.reasons)}</span>
+      )}
+      {cost.unknown_members.map((member, index) => (
+        <span key={`${member.member}-${index}`} className="block text-xs text-muted-foreground wrap-anywhere">
           {member.member} unknown: {reasonText(member.reason)}
         </span>
       ))}
+      {unattributed && (
+        <span className="block text-xs text-muted-foreground wrap-anywhere">
+          Unattributed: {unattributed.value_usd === null ? "unknown cost" : `≈ ${money(unattributed.value_usd)}`}
+          {unattributed.events !== null && ` · ${unattributed.events} usage records`}
+          {unattributed.reasons.length > 0 && ` · ${reasonsText(unattributed.reasons)}`}
+        </span>
+      )}
     </>
   );
 }
