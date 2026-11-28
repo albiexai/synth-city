@@ -3,7 +3,8 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import OperationalError
 
 from app.api.v1 import factory as factory_api
 from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey
@@ -93,6 +94,41 @@ async def test_a_stored_payload_that_cannot_be_read_is_unavailable_never_a_parti
     await _finish(db, campaign, {"campaign_id": campaign.id, "metrics": "not a list"})
     data = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
     assert (data["source"], data["snapshot"], data["reason"]) == ("unavailable", None, "snapshot_invalid")
+
+
+async def test_a_stored_version_of_another_campaign_is_unavailable_and_keeps_the_requested_header(db, world, client):
+    campaign = await _campaign(db, world)
+    other = _snapshot(campaign).model_dump(mode="json") | {"campaign_id": campaign.id + 1000}
+    await _finish(db, campaign, other)
+    data = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
+    assert (data["source"], data["snapshot"], data["frozen_at"], data["reason"]) == ("unavailable", None, None, "snapshot_invalid")
+    assert data["campaign"]["id"] == campaign.id and data["campaign"]["status"] == "finished"
+
+
+async def test_a_stored_value_that_is_not_json_is_unavailable_with_the_header_and_builds_nothing(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    await _finish(db, campaign, _snapshot(campaign).model_dump(mode="json"))
+    await db.execute(text("UPDATE campaign_snapshots SET payload = '{not json' WHERE campaign_id = :id"), {"id": campaign.id})
+    await db.commit()
+    builder = AsyncMock(side_effect=AssertionError("a frozen read builds nothing"))
+    monkeypatch.setattr(snapshots, "_build", builder)
+    result = await client.get(f"{PATH}/{campaign.id}/snapshot")
+    assert result.status_code == 200 and builder.await_count == 0
+    data = result.json()
+    assert (data["source"], data["snapshot"], data["reason"]) == ("unavailable", None, "snapshot_invalid")
+    assert data["campaign"]["id"] == campaign.id and data["campaign"]["selector"] == "label:v4.4"
+
+
+async def test_a_genuine_database_error_is_not_hidden_as_an_unreadable_version(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    await _finish(db, campaign, None)
+
+    async def broken(db, campaign_id):
+        raise OperationalError("SELECT", {}, Exception("disk I/O error"))
+
+    monkeypatch.setattr(snapshots, "latest", broken)
+    result = await client.get(f"{PATH}/{campaign.id}/snapshot")
+    assert result.status_code == 500 and "snapshot_invalid" not in result.text  # an error stays an error
 
 
 async def test_an_older_stored_version_reads_back_with_the_later_sections_null(db, world, client):

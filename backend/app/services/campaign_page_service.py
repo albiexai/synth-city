@@ -7,6 +7,7 @@ that section null: an absent section is never shown as an empty or a zero one.
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Literal
 
@@ -58,13 +59,19 @@ async def campaign_page(db, campaign: Campaign, client) -> CampaignPageResponse:
     if campaign.status != "finished":
         snapshot = await snapshots.build_snapshot(db, campaign, client)
         return CampaignPageResponse(campaign=header, source="live", frozen_at=None, snapshot=snapshot, reason=None)
-    stored = await snapshots.latest(db, campaign.id)
+    unreadable = CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None,
+                                      reason="snapshot_invalid")
+    try:
+        stored = await snapshots.latest(db, campaign.id)
+    except json.JSONDecodeError:  # SQLite decodes the stored JSON while it reads the row. Other errors stay errors.
+        return unreadable
     if stored is None:
         return CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None, reason="no_snapshot")
     try:
         snapshot = snapshots.Snapshot.model_validate(stored.payload)
     except ValidationError:
-        return CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None,
-                                    reason="snapshot_invalid")
+        return unreadable
+    if snapshot.campaign_id != campaign.id:  # a version of another campaign is never shown under this header
+        return unreadable
     return CampaignPageResponse(campaign=header, source="frozen", frozen_at=_naive_utc(stored.created_at),
                                 snapshot=snapshot, reason=None)
