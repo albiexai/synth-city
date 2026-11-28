@@ -17,7 +17,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.database import (
+    GithubOwnerObservationPause,
     MailMessage,
+    OperationsFinding,
     AgentTeamPreset,
     AgentTeamSlot,
     Base,
@@ -756,3 +758,73 @@ async def test_an_unended_decision_wait_has_no_outcome(db):
     (attempt,) = (await _collect(db, team)).attempts
     (wait,) = [i for i in attempt.intervals if i.stage == "decision"]
     assert wait.wait == WaitFacts("initial_plan", None, "other")
+
+
+# #1497: when the effort limit or ceiling was reached, and the attempt's recorded factory-caused spans
+def _observation(item, created, *, paused=None, status="waiting", deadline=200):
+    return GithubOwnerObservationPause(work_item_id=item.id, wait_key=f"k{created}", authority_sha256="a", status=status,
+                                       deadline=_at(deadline), paused_at=_at(paused) if paused is not None else None,
+                                       notice_status="sent", created_at=_at(created))
+
+
+def _poll(first, resolved=None, *, repo="example/repo"):
+    return OperationsFinding(kind="poll_rolled_back", subject=f"repo:{repo}", detail="d", status="open",
+                             occurrences=1, first_seen_at=_at(first), last_seen_at=_at(first),
+                             resolved_at=_at(resolved) if resolved is not None else None)
+
+
+def _factory(attempt):
+    return sorted((source, (start - T0) / timedelta(minutes=1), (end - T0) / timedelta(minutes=1))
+                  for source, start, end in attempt.factory_spans)
+
+
+async def test_an_attempt_records_when_its_effort_limit_was_reached_and_its_factory_spans(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    key = _key(item, 1)
+    await _wait(db, "provider", "p1", _at(10), _at(20), item=item, after={"provider": "codex-cli"},
+                snapshot={"launch_attempt": key})
+    await _wait(db, "pause", "x1", _at(60), _at(65), item=item, after={"awaited_role": "operator"})
+    first = _observation(item, 22, paused=25, status="paused")  # waiting until it paused
+    second = _observation(item, 30, status="ended")  # waiting until its recorded end
+    db.add_all([first, second, _poll(40, 45), _poll(42, repo="other/repo")])  # one finding row per repository
+    await db.flush()
+    await _ev(db, "observation_wait_ended", _at(33), item=item, op=f"observation_wait_ended:{second.id}",
+              after={"status": "ended", "wait_pause_id": second.id})
+    await _wait(db, "effort", "m1", _at(50), _at(55), item=item, after={"awaited_role": "leader"})
+    await _wait(db, "ceiling", "c1", _at(70), _at(75), item=item, after={"awaited_role": "supervisor"},
+                snapshot={"launch_attempt": key})
+    (attempt,) = (await _collect(db, team)).attempts
+    assert attempt.limit_reached_at == _at(50)  # the earlier of its effort and ceiling waits
+    assert _factory(attempt) == [
+        ("observation_paused", 60, 65), ("observation_waiting", 22, 25), ("observation_waiting", 30, 33),
+        ("poll_rolled_back", 40, 45), ("provider_blocked", 10, 20)]
+
+
+async def test_a_ceiling_alone_marks_the_limit_and_spans_are_clipped_to_the_attempt(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    db.add(_poll(-30, 5))  # began before the attempt's window
+    await db.flush()
+    await _wait(db, "ceiling", "c1", _at(70), _at(75), item=item, after={"awaited_role": "supervisor"},
+                snapshot={"launch_attempt": _key(item, 1)})
+    (attempt,) = (await _collect(db, team)).attempts
+    assert attempt.limit_reached_at == _at(70)
+    assert _factory(attempt) == [("poll_rolled_back", (attempt.window.start - T0) / timedelta(minutes=1), 5)]
+    assert attempt.window.start > _at(-30)
+
+
+async def test_an_unresolved_poll_rollback_runs_to_the_observation(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    db.add(_poll(100))
+    await db.flush()
+    (attempt,) = (await _collect(db, team)).attempts
+    assert _factory(attempt) == [("poll_rolled_back", 100, 120)]
+
+
+async def test_an_attempt_that_never_reached_its_limit_has_none(db):
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    (attempt,) = (await _collect(db, team)).attempts
+    assert (attempt.limit_reached_at, attempt.factory_spans) == (None, [])

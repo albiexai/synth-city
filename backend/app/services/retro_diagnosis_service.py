@@ -6,10 +6,10 @@ as a negative. When no rule fired, the stage says "Investigate" and names its re
 the page's (#1260). A rule gives the evidence and the lever (the kind of change and what it acts on), never a value or
 a repository-specific change: the prescription comes from the Director or an agent.
 
-Rules 1 (small correction batches waiting, #1496), 3 (one check dominates, #1495), 4 (flaky check) and 5 (queue under
-load, #1495) are implemented here. Rule 2 is not evaluable until its part lands (#1497). The evidence of rules 1 and 3
-to 5 is the campaign's (#1247's CI section, #1419's item time and its waiting time), so the last-4-hours window never
-borrows it.
+Rules 1 (small correction batches waiting, #1496), 2 (effort limit reached for factory reasons, #1497), 3 (one check
+dominates, #1495), 4 (flaky check) and 5 (queue under load, #1495) are implemented here. Their evidence is the
+campaign's (#1247's CI section, #1419's item time and its waiting time, the attempts' factory-caused spans), so the
+last-4-hours window never borrows it.
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ CHECK_ITEMS_MINIMUM = 10  # a configurable default: ... across at least this man
 QUEUE_LOAD_FACTOR = 2  # a configurable default: the loaded queue median over the quiet one
 CORRECTION_SHARE_MINIMUM = 0.25  # a configurable default: small correction batches' share of waiting time (#1496)
 CORRECTION_ITEMS_MINIMUM = 5  # a configurable default: ... across at least this many items
+FACTORY_SHARE_MINIMUM = 0.20  # a configurable default: factory-caused time in an attempt that reached its limit (#1497)
 ACTIONS_APP_SLUG = "github-actions"  # with ACTIONS_APP_ID: the queue-load section's only source (#1247)
 Window = Literal["whole_campaign", "last_four_hours"]
 Lever = Literal["standing_decision", "setting", "repository_change"]
@@ -84,6 +85,7 @@ class _CampaignEvidence:
     item_time_seconds: float | None = None
     item_time_exact: Fraction | None = None  # from recorded microseconds (#1495)
     waiting_exact: Fraction | None = None  # the campaign's waiting-on-someone time, when fully recorded (#1496)
+    factory_results: list | None = None  # per attempt that reached its limit: (issue, factory, attempt, spans) (#1497)
 
 
 RULES = (
@@ -92,8 +94,9 @@ RULES = (
           f"{CORRECTION_SHARE_MINIMUM:.0%} or more of waiting time across {CORRECTION_ITEMS_MINIMUM} or more items.",
           "standing_decision", "decision latency for small corrections", frozenset({"decision"})),
     _Rule("effort_ceiling_factory",
-          "An item that reached its effort limit or ceiling has 20% or more of its measured effort overlapping "
-          "recorded factory-caused intervals.", "setting", "the item effort ceiling", frozenset({"ceiling", "effort"}), "#1497"),
+          f"Recorded factory-caused intervals take {FACTORY_SHARE_MINIMUM:.0%} or more of the attempt time of an item "
+          "that reached its effort limit or ceiling.", "setting", "the item effort ceiling",
+          frozenset({"ceiling", "effort"})),
     _Rule("required_check_dominates",
           f"One required check takes {CHECK_SHARE_MINIMUM:.0%} or more of item time across {CHECK_ITEMS_MINIMUM} or "
           "more items.", "repository_change", "the check's workflow", frozenset({"required_check"})),
@@ -109,7 +112,8 @@ RULES = (
 
 def diagnose(bottlenecks: CampaignBottlenecks, check_outcomes: list | None, *, required_checks: list | None = None,
              queue_under_load=None, item_time_share=None, item_time_seconds: float | None = None,
-             item_time_exact: Fraction | None = None, waiting_exact: Fraction | None = None) -> CampaignBottlenecks:
+             item_time_exact: Fraction | None = None, waiting_exact: Fraction | None = None,
+             factory_results: list | None = None) -> CampaignBottlenecks:
     """Both windows' ranked stages and largest observed stage, each with its diagnosis.
 
     The inputs are the snapshot's CI section (check outcomes, required-check measures, queue under load and the
@@ -118,7 +122,7 @@ def diagnose(bottlenecks: CampaignBottlenecks, check_outcomes: list | None, *, r
     the queue section's exact medians): floats can't keep equality without admitting a genuinely lower value.
     """
     evidence = _CampaignEvidence(check_outcomes, required_checks, queue_under_load, item_time_share,
-                                 item_time_seconds, item_time_exact, waiting_exact)
+                                 item_time_seconds, item_time_exact, waiting_exact, factory_results)
     return bottlenecks.model_copy(update={
         "whole_campaign": _window(bottlenecks.whole_campaign, evidence),
         "last_four_hours": _window(bottlenecks.last_four_hours, evidence)})
@@ -154,6 +158,8 @@ def _evaluate(rule: _Rule, stage: BottleneckStage, window: Window, campaign: _Ca
         return _queue_under_load(stage, window, campaign, outcome)
     if rule.rule == "correction_batches_wait":
         return _correction_batches_wait(stage, window, campaign, outcome)
+    if rule.rule == "effort_ceiling_factory":
+        return _effort_ceiling_factory(window, campaign, outcome)
     return _flaky_check(stage, window, campaign.check_outcomes, outcome)
 
 
@@ -220,6 +226,30 @@ def _correction_batches_wait(stage: BottleneckStage, window: Window, campaign: _
         return outcome("fired", evidence)
     if unknown:
         return outcome("not_evaluable", evidence, "wait_kind_not_recorded")
+    return outcome("not_fired", evidence)
+
+
+def _effort_ceiling_factory(window: Window, campaign: _CampaignEvidence, outcome) -> RuleOutcome:
+    """Rule 2 (#1497): an item that reached its effort limit or ceiling with recorded factory-caused time (provider
+    blocks, observation pauses, poll rollbacks; counted once) of 20% or more of its attempt time, exactly. An item
+    with no factory interval recorded in its window leaves the rule not evaluable unless another item fires."""
+    results = campaign.factory_results
+    if results is None:
+        return outcome("not_evaluable", reason="exact_credit_unavailable")
+    if not results:
+        return outcome("not_evaluable", reason="limit_not_reached")
+    over = {issue for issue, factory, attempt, spans in results
+            if spans and attempt and factory >= Fraction(str(FACTORY_SHARE_MINIMUM)) * attempt}  # 0.2 is not binary
+    reached = {issue for issue, *_ in results}
+    unrecorded = {issue for issue, _, _, spans in results if not spans}
+    evidence = [RuleEvidence(measure=measure, count=len(items), sample_count=len(reached), unit="item", window=window,
+                             coverage="full")
+                for measure, items in (("items_over_factory_share", over), ("items_reaching_limit", reached),
+                                       ("items_without_factory_intervals", unrecorded))]
+    if over:
+        return outcome("fired", evidence)
+    if unrecorded:
+        return outcome("not_evaluable", evidence, "factory_intervals_not_recorded")
     return outcome("not_fired", evidence)
 
 

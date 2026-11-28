@@ -79,8 +79,9 @@ from app.services.retro_bottleneck_service import (
 FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v2 (#1395): missing delivery history is unknown; v3 (#1246): item time; v4 (#1419): where the time went
 # v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction
-# v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5; v11 (#1496): diagnosis rule 1
-CALCULATION_VERSION = "campaign-snapshot-v11"
+# v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5; v11 (#1496): diagnosis rule 1;
+# v12 (#1497): diagnosis rule 2
+CALCULATION_VERSION = "campaign-snapshot-v12"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 30.0  # the Overview panel polls
@@ -153,11 +154,18 @@ class TimeWentSection(BaseModel):
     unknown_reasons: list[str]
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
     _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
+    _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
 
     @property
     def total_exact(self) -> Fraction | None:
         """The item time from recorded microseconds, exactly, for the diagnosis's thresholds (#1495)."""
         return self._total_exact
+
+    @property
+    def factory_results(self) -> list | None:
+        """#1497: per attempt that reached its effort limit or ceiling, (issue, factory time, attempt time, spans):
+        the union of its recorded factory-caused spans and its time from dispatch to the limit, exactly."""
+        return self._factory_results
 
     @property
     def waiting_exact(self) -> Fraction | None:
@@ -561,7 +569,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         required_checks=ci.required_checks if ci is not None else None,
         queue_under_load=ci.queue_under_load if ci is not None else None,
         item_time_share=ci.item_time_share if ci is not None else None, item_time_seconds=time_went.total_seconds,
-        item_time_exact=time_went.total_exact, waiting_exact=time_went.waiting_exact)
+        item_time_exact=time_went.total_exact, waiting_exact=time_went.waiting_exact,
+        factory_results=time_went.factory_results)
     return Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
         calculation_version=CALCULATION_VERSION, metrics=sorted(metrics, key=lambda sample: sample.name),
@@ -600,6 +609,21 @@ _LOST_GROUP = {source: "waiting" for source in ("dispatch", "decision", "effort"
     source: "process" for source in ("required_check", "review", "check_watch", "head_review", "revision_review",
                                      "provider", "provider_blocked")} | {
     source: "active" for source in ("planning", "building", "approval_request")}
+
+
+def _factory_time(attempt) -> tuple[Fraction, Fraction, int]:
+    """#1497: the union of the attempt's factory-caused spans between dispatch and its limit, counted once, its time
+    over that span, and how many spans it recorded there; exact, from recorded microseconds."""
+    from app.services.retro_stage_engine import exact_seconds
+
+    start, end = attempt.window.start, attempt.limit_reached_at
+    spans = sorted((max(s, start), min(e, end)) for _, s, e in attempt.factory_spans if max(s, start) < min(e, end))
+    factory, cursor = Fraction(0), start
+    for s, e in spans:
+        if e > cursor:
+            factory += exact_seconds(e - max(s, cursor))
+            cursor = e
+    return factory, exact_seconds(end - start) if end > start else Fraction(0), len(spans)
 
 
 _POPULATION_GAPS = frozenset({"ambiguous_tracking", "item_lifetime_changed_during_read", "no_attempt_recorded",
@@ -642,6 +666,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     groups = dict.fromkeys(GROUPS, 0.0)
     total = unaccounted = overlap = 0.0
     total_exact = waiting_exact = Fraction(0)
+    factory_results = []
     stages: dict[tuple[str, str, str], list] = {}
     ranking_attempts = []
     wait_durations: list[float] = []
@@ -655,6 +680,8 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         total, unaccounted, overlap = (total + result.total_seconds, unaccounted + result.unaccounted_seconds,
                                        overlap + result.overlap_seconds)
         total_exact += result.total_exact
+        if attempt.limit_reached_at is not None:  # #1497
+            factory_results.append((member_items[attempt.item_id], *_factory_time(attempt)))
         waiting_exact += result.groups_exact["waiting"]
         for group, seconds in result.groups.items():
             groups[group] += seconds
@@ -700,6 +727,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
                 for (g, st, a), v in sorted(stages.items(), key=lambda kv: (GROUPS.index(kv[0][0]), kv[0][1:]))],
         coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons))
     section._total_exact = total_exact if known else None
+    section._factory_results = factory_results if known else None
     # The waiting denominator needs the whole population: every member timed, the membership read complete and no
     # earlier attempt possibly missing (V1 reviews 523, 527). The waiting group's coverage already carries its own
     # recording gaps and unplaced waits; process-only gaps don't bear on it.

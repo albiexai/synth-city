@@ -41,11 +41,13 @@ from app.models.database import (
     GithubAttemptScopeRevision,
     GithubCheckRunHistory,
     GithubHeadReview,
+    GithubOwnerObservationPause,
     GithubRequiredCheckRecipient,
     GithubRequiredCheckWatch,
     GithubRevisionReview,
     GithubWorkItem,
     MailMessage,
+    OperationsFinding,
     TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
@@ -79,6 +81,10 @@ class CollectedAttempt:
     owner_member_id: int | None = None
     opened_at: datetime | None = None  # the window's start before the campaign clip, for lookups at a wait's start
     placed_required_runs: set[tuple[str, int]] = field(default_factory=set)
+    # #1497: when the attempt reached its effort limit or ceiling (its first effort or ceiling wait), and its recorded
+    # factory-caused spans (source, start, end) within its window, apart from the stage intervals
+    limit_reached_at: datetime | None = None
+    factory_spans: list[tuple[str, datetime, datetime]] = field(default_factory=list)
 
 
 @dataclass
@@ -472,7 +478,39 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
                 facts = _wait_facts(by_request.get(start.request_id), values.get("request_kind"), outcomes.get(op),
                                     all_reviews, revisions_by_id, period[1], initial_plans)
             _place(out, period, attempt, "waiting", family, values.get("awaited_role") or "unknown", at, end, facts)
+    await _factory_spans(db, item, attempts, events, as_of)
     return attempts
+
+
+async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], events, as_of: datetime) -> None:
+    """#1497: each attempt's limit time and recorded factory-caused spans: its provider-blocked and paused intervals,
+    the item's owner-observation waiting (to its recorded end, its pause or its deadline) and the poll rollbacks of the
+    item's repository (to their resolution, or ``as_of`` while open)."""
+    ended = {}
+    for event in events:
+        pause_id = (event.after_values or {}).get("wait_pause_id") if event.event_kind == "observation_wait_ended" else None
+        if pause_id is not None:
+            ended[pause_id] = min(ended.get(pause_id, _when(event)), _when(event))
+    observed = []
+    for row in (await db.execute(_columns(GithubOwnerObservationPause).where(
+            GithubOwnerObservationPause.work_item_id == item.id))).all():
+        ends = [t for t in (ended.get(row.id), _naive(row.paused_at) if row.paused_at else None) if t is not None]
+        end = min(ends) if ends else (as_of if row.status == "waiting" else _naive(row.deadline))
+        observed.append(("observation_waiting", _naive(row.created_at), min(end, as_of)))
+    repository = await _repository(db, item)
+    polls = [] if repository is None else [
+        ("poll_rolled_back", _naive(row.first_seen_at), min(_naive(row.resolved_at), as_of) if row.resolved_at else as_of)
+        for row in (await db.execute(_columns(OperationsFinding).where(
+            OperationsFinding.kind == "poll_rolled_back"))).all() if row.subject.lower() == f"repo:{repository}"]
+    for attempt in attempts:
+        window = attempt.window
+        reached = [i.start for i in attempt.intervals if i.group == "waiting" and i.stage in ("effort", "ceiling")]
+        attempt.limit_reached_at = min(reached, default=None)
+        spans = [("provider_blocked" if i.stage == "provider_blocked" else "observation_paused", i.start, i.end)
+                 for i in attempt.intervals if i.stage in ("provider_blocked", "pause")]
+        spans += [(source, max(start, window.start), min(end, window.end)) for source, start, end in observed + polls
+                  if max(start, window.start) < min(end, window.end)]
+        attempt.factory_spans = spans
 
 
 async def _repository(db, item: _ItemRow) -> str | None:

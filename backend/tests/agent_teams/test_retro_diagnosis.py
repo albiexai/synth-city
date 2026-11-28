@@ -441,24 +441,61 @@ def test_the_pending_rules_are_not_evaluable_with_their_issue_in_both_windows():
 
 def test_the_pending_conditions_follow_their_defining_issues():
     conditions = {rule.rule: rule.condition for rule in diagnosis.RULES}
-    assert conditions["effort_ceiling_factory"] == (  # #1497
-        "An item that reached its effort limit or ceiling has 20% or more of its measured effort overlapping recorded "
-        "factory-caused intervals.")
+    assert conditions["effort_ceiling_factory"] == (  # #1497, as the Supervisor revised it
+        "Recorded factory-caused intervals take 20% or more of the attempt time of an item that reached its effort "
+        "limit or ceiling.")
     assert conditions["correction_batches_wait"] == (  # #1496, as the Supervisor revised it
         "Small correction batches (2 or fewer paths added after a changes-required review) take 25% or more of "
         "waiting time across 5 or more items.")
 
 
-def test_the_effort_and_ceiling_stages_carry_rule_2_pending():
+# Rule 2: an effort limit or ceiling reached for factory reasons (#1497)
+def _limit_rankings():
     attempts = [RankingAttempt(("o/a1", issue), AttemptWindow(_at(0), _at(600)), [
         StageInterval("waiting", "ceiling", "supervisor", _at(400), _at(470)),
         StageInterval("waiting", "effort", "leader", _at(470), _at(540))]) for issue in range(5)]
-    result = diagnosis.diagnose(build_bottlenecks(attempts, start=START, as_of=AS_OF, unknown_reasons=[],
-                                                  group_coverage={"waiting": "full", "process": "full"}), [])
-    for stage in ("ceiling", "effort"):
-        row = _stage(result, "whole_campaign", stage)
-        assert [(o.rule, o.state, o.reason) for o in row.diagnosis.rules] == [
-            ("effort_ceiling_factory", "not_evaluable", "rule_pending:#1497")]
+    return build_bottlenecks(attempts, start=START, as_of=AS_OF, unknown_reasons=[],
+                             group_coverage={"waiting": "full", "process": "full"})
+
+
+def _factory_rule(results, *, stage="effort", window="whole_campaign"):
+    result = diagnosis.diagnose(_limit_rankings(), [], factory_results=results)
+    return _rule(_stage(result, window, stage), "effort_ceiling_factory")
+
+
+def _result(issue, factory_minutes, *, attempt_minutes=50, spans=1):
+    return (("o/a1", issue), Fraction(factory_minutes * 60), Fraction(attempt_minutes * 60), spans)
+
+
+@pytest.mark.parametrize("stage", ["effort", "ceiling"])
+def test_rule_2_fires_when_factory_time_is_a_fifth_of_an_attempt_that_reached_its_limit(stage):
+    rule = _factory_rule([_result(0, 10), _result(1, 2)], stage=stage)  # exactly 20%, and 4%
+    assert (rule.state, rule.lever, rule.lever_name) == ("fired", "setting", "the item effort ceiling")
+    over, reached, unrecorded = rule.evidence
+    assert [(e.measure, e.count, e.sample_count) for e in rule.evidence] == [
+        ("items_over_factory_share", 1, 2), ("items_reaching_limit", 2, 2), ("items_without_factory_intervals", 0, 2)]
+
+
+def test_rule_2_does_not_fire_below_a_fifth():
+    assert _factory_rule([_result(0, 9.5), _result(1, 2)]).state == "not_fired"  # 19%
+
+
+def test_rule_2_is_not_evaluable_when_no_factory_interval_is_recorded():
+    rule = _factory_rule([_result(0, 0, spans=0), _result(1, 2)])
+    assert (rule.state, rule.reason) == ("not_evaluable", "factory_intervals_not_recorded")  # never negative
+
+
+def test_rule_2_fires_on_one_item_whatever_the_others_record():
+    assert _factory_rule([_result(0, 0, spans=0), _result(1, 15)]).state == "fired"
+
+
+@pytest.mark.parametrize(("results", "window", "reason"), [
+    ([], "whole_campaign", "limit_not_reached"),
+    (None, "whole_campaign", "exact_credit_unavailable"),
+    ([_result(0, 25)], "last_four_hours", "evidence_whole_campaign_only")])
+def test_rule_2_is_not_evaluable_without_its_evidence(results, window, reason):
+    rule = _factory_rule(results, window=window)
+    assert (rule.state, rule.reason) == ("not_evaluable", reason)
 
 
 # Investigate
@@ -512,8 +549,8 @@ def test_a_frozen_v8_stage_without_a_diagnosis_reads_back_as_none():
     assert all(stage.diagnosis is None for stage in restored.whole_campaign.stages)
 
 
-def test_the_calculation_version_is_v11():
-    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v11"  # v11 (#1496): rule 1
+def test_the_calculation_version_is_v12():
+    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v12"  # v12 (#1497): rule 2
 
 
 from tests.agent_teams.test_campaign_record import _issue, db, world  # noqa: F401  (fixtures)
@@ -670,3 +707,33 @@ async def test_a_snapshot_evaluates_rule_1_from_its_own_waits(db, world, monkeyp
     assert (stage.stage, stage.actor) == ("decision", "leader")
     rule = _rule(stage, "correction_batches_wait")
     assert (rule.state, rule.evidence[0].count, rule.evidence[0].sample_count) == (state, 0.25, 3)
+
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_evaluates_rule_2_from_its_own_attempts(db, world, monkeypatch):
+    """#1497: the build's collected limit times and factory spans reach rule 2: 12 of 60 minutes provider-blocked."""
+    from app.services import retro_attempt_collector as collector
+
+    campaign = await _ci_campaign(db, world)
+    item_id = world.items["a1", 1]
+    start = SNAPSHOT_AS_OF - timedelta(hours=2)
+
+    def at(minutes):
+        return start + timedelta(minutes=minutes)
+    attempts = [collector.CollectedAttempt(item_id=item_id, launch_attempt="fixture-1", dispatched_at=start,
+                                           window=AttemptWindow(start, SNAPSHOT_AS_OF), intervals=[
+        StageInterval("process", "provider_blocked", "codex-cli", at(10), at(22)),
+        StageInterval("waiting", "effort", "leader", at(60), at(90))], limit_reached_at=at(60),
+        factory_spans=[("provider_blocked", at(10), at(22))])]
+
+    async def collect(*args, **kwargs):
+        return collector.TeamAttempts(attempts=attempts, item_identity={item_id: ("o/a1", 1)})
+
+    monkeypatch.setattr(collector, "collect_team_attempts", collect)
+    snapshots.clear_cache()
+    built = await snapshots.build_snapshot(db, campaign, _client(), as_of=SNAPSHOT_AS_OF, cached=False)
+    stage = next(row for row in [*built.bottlenecks.whole_campaign.stages, built.bottlenecks.whole_campaign.largest_observed]
+                 if row.stage == "effort")
+    rule = _rule(stage, "effort_ceiling_factory")
+    assert (rule.state, rule.evidence[0].count) == ("fired", 1)

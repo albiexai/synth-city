@@ -1178,3 +1178,33 @@ async def test_a_process_only_gap_keeps_the_waiting_denominator(db, world, monke
     section = await _waiting(db, world, monkeypatch, checks_late=True)
     assert "check_runs: recording_started_late" in section.unknown_reasons
     assert section.waiting_exact == 2 * Fraction(40 * 60)
+
+
+async def test_factory_time_is_the_union_of_an_attempts_spans_up_to_its_limit(db, world, monkeypatch):
+    """#1497: overlapping sources count once, and nothing after the limit was reached counts."""
+    from fractions import Fraction
+
+    from app.services import retro_attempt_collector as collector
+    from app.services.retro_stage_engine import AttemptWindow
+
+    campaign = await _ci_campaign(db, world)
+    item_id = world.items["a1", 1]
+    start = T0 + timedelta(minutes=10)
+
+    def at(minutes):
+        return start + timedelta(minutes=minutes)
+    reached = collector.CollectedAttempt(item_id=item_id, launch_attempt="fixture-1", dispatched_at=start,
+                                         window=AttemptWindow(start, at(80)), limit_reached_at=at(50), factory_spans=[
+        ("provider_blocked", at(10), at(20)), ("poll_rolled_back", at(15), at(25)),
+        ("observation_waiting", at(45), at(60))])  # 15 minutes once, then 5 before the limit
+    other = collector.CollectedAttempt(item_id=world.items["a1", 2], launch_attempt="fixture-2", dispatched_at=start,
+                                       window=AttemptWindow(start, at(30)))  # never reached its limit
+
+    async def collect(*args, **kwargs):
+        return collector.TeamAttempts(attempts=[reached, other], item_identity={item_id: ("o/a1", 1),
+                                                                               other.item_id: ("o/a1", 2)})
+
+    monkeypatch.setattr(collector, "collect_team_attempts", collect)
+    section, *_ = await snapshots._time_went(db, campaign, [("o/a1", 1), ("o/a1", 2)], [], AS_OF, [])
+    assert section.factory_results == [(("o/a1", 1), Fraction(20 * 60), Fraction(50 * 60), 3)]
+    assert "factory" not in section.model_dump_json()
