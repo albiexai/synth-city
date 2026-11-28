@@ -249,6 +249,37 @@ def test_copies_of_an_unclaimed_session_outside_the_team_are_not_listed(team, tm
     assert (report.unattributed, report.unlisted) == ([], [])
 
 
+
+# V1 head review 496
+@pytest.mark.parametrize("payload", [{}, {"type": ""}, {"type": 7}, "agent_message", None])
+def test_an_event_without_a_kind_is_format_unknown(team, payload):
+    home, a, _ = team
+    _rollout(home, SA, a, [{"type": "event_msg", "timestamp": _stamp(START + timedelta(hours=1)), "payload": payload},
+                           _event(START + timedelta(hours=2), (100, 0, 10, 0, 110))])
+    assert _reason(_read(home, [reader.CodexMember("B1", str(a), SA)])) == ["format_unknown"]
+
+
+def test_a_known_event_without_usage_is_still_skipped(team):
+    home, a, _ = team
+    _rollout(home, SA, a, [{"type": "event_msg", "timestamp": _stamp(START + timedelta(hours=1)),
+                            "payload": {"type": "agent_message", "message": "x"}},
+                           _event(START + timedelta(hours=2), (100, 0, 10, 0, 110))])
+    [usage] = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1").models
+    assert (usage.messages, usage.input) == (1, 100)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_copies_naming_different_workspaces_name_every_candidate_whatever_the_file_order(team, swap):
+    home, a, b = team
+    rows = [_event(START + timedelta(hours=1), (40, 10, 4, 0, 44))]
+    first, second = (b, a) if swap else (a, b)
+    _rollout(home, S1, first, rows)
+    _rollout(home, S1, second, rows, day=date(2026, 11, 21))
+    report = _read(home, [reader.CodexMember("B1", str(a), None), reader.CodexMember("B2", str(b), None)])
+    assert [(u.workspace, u.session_id, u.messages, u.unknown_reasons) for u in report.unattributed] == [
+        (", ".join(sorted([str(a.resolve()), str(b.resolve())])), S1, 0, ["session_files_ambiguous"])]
+
+
 # Each failure gives its reason, never zero
 def _reason(report, name="B1"):
     member = _member(report, name)

@@ -111,8 +111,8 @@ def read_codex_usage(start: datetime, end: datetime, members: list[CodexMember],
             except _Unknown as unknown:
                 unread = unread or unknown.reason != "session_mismatch"  # a mismatch is another workspace's
         if len(paths) > 1 and read:  # copies of one session: which totals are its own isn't known, so no count
-            unattributed.append(UnattributedUsage(str(read[0][1]), session_id, 0, [],
-                                                  [*reasons, "session_files_ambiguous"]))
+            places = ", ".join(sorted({str(workspace) for _, workspace in read}))  # every candidate, not the first
+            unattributed.append(UnattributedUsage(places, session_id, 0, [], [*reasons, "session_files_ambiguous"]))
         elif read and (read[0][0] or reasons):
             models, workspace = read[0]
             unattributed.append(UnattributedUsage(str(workspace), session_id, sum(m.messages for m in models),
@@ -239,8 +239,12 @@ def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, m
                 raise _Unknown("format_unknown")
             model = name or _UNRECORDED
             continue
-        if row["type"] != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
-            continue  # a response, a tool call or another event carries no usage
+        if row["type"] != "event_msg":
+            continue  # a response or a tool call carries no usage
+        if not isinstance(payload, dict) or not isinstance(payload.get("type"), str) or not payload["type"]:
+            raise _Unknown("format_unknown")  # an event of no known kind may have carried usage (V1 review 496)
+        if payload["type"] != "token_count":
+            continue  # another event kind carries no usage
         if "info" in payload and payload["info"] is None and isinstance(payload.get("rate_limits"), dict):
             continue  # a rate-limit-only count carries no usage; any other row without totals is unknown
         at, totals = _event(row)
