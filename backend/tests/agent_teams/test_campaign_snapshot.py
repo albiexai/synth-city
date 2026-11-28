@@ -981,11 +981,13 @@ async def test_ci_friction_are_additive_to_older_frozen_snapshots(db, world, ver
     assert new.size is not None
     assert new.ci.item_time_share.value is None
     assert new.friction.decision_waits.value is None and new.friction.agent_errors.value is None
-    old = new.model_dump(exclude={"ci", "friction", *sections_to_omit})
+    assert new.cost is not None
+    old = new.model_dump(exclude={"ci", "friction", "cost", *sections_to_omit})
     old["calculation_version"] = version
     restored = snapshots.Snapshot.model_validate(old)
     assert restored.calculation_version == version
     assert restored.ci is None and restored.friction is None
+    assert restored.cost is None
     assert restored.size == (None if "size" in sections_to_omit else new.size)
 
 
