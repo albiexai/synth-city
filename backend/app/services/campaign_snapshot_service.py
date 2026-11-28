@@ -487,17 +487,19 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     as_of = _naive_utc(as_of if as_of is not None else datetime.now(UTC))
     observed = _naive_utc(observed_at) if observed_at is not None else as_of
     if cached:
-        key = (await _fingerprint(db, campaign), as_of, observed)
+        key = (await _fingerprint(db, campaign), as_of, observed, live_read)
         hit = _cache.get(campaign.id)
         if hit is not None and hit[0] > _clock():
             earlier_key = hit[1]
-            current_live_read = (live_read and earlier_key[0] == key[0] and earlier_key[1] == earlier_key[2]
+            current_live_read = (live_read and earlier_key[3] and earlier_key[0] == key[0]
                                  and 0 <= (as_of - hit[2].as_of).total_seconds() < CACHE_SECONDS)
             if earlier_key == key or current_live_read:
                 # The recorder's pending windows are not records: its coverage is read again on every hit.
                 return await _refresh_rate_limited(db, campaign, hit)
     snapshot = await (_build(db, campaign, client, as_of, observed) if membership is None
                       else _build(db, campaign, client, as_of, observed, membership))
+    if not live_read:
+        snapshot._ready_to_finish = None
     if cached:
         _cache[campaign.id] = (_clock() + CACHE_SECONDS, key, snapshot)
     return snapshot

@@ -1,5 +1,5 @@
 """#1253 piece 1: the read-only snapshot route behind the live campaign page."""
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -82,6 +82,15 @@ async def test_finish_prompt_uses_the_campaign_membership_and_disposition(db, wo
     data = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
     assert data["ready_to_finish"] is ready
     assert github.read == ["a1", "a2"]  # the prompt uses the snapshot's observation
+
+
+async def test_live_prompt_does_not_reuse_a_historical_snapshot_without_readiness(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    github = FakeGithub(labelled={"a1": [_issue("a1", 1, "closed")]})
+    monkeypatch.setattr(factory_api, "github_client", github)
+    historical = await snapshots.build_snapshot(db, campaign, github, as_of=datetime.now(UTC))
+    assert historical.ready_to_finish is None
+    assert (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()["ready_to_finish"] is True
 
 
 async def test_finishing_and_frozen_campaigns_do_not_prompt(db, world, client, monkeypatch):
