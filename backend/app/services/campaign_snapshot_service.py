@@ -696,7 +696,12 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
                 for (g, st, a), v in sorted(stages.items(), key=lambda kv: (GROUPS.index(kv[0][0]), kv[0][1:]))],
         coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons))
     section._total_exact = total_exact if known else None
-    section._waiting_exact = waiting_exact if known and group_coverage["waiting"] == "full" else None
+    # The waiting denominator needs the whole population: every member timed, and no gap but a process-only one
+    # (V1 review 523). An excluded member's waits could change any share of it.
+    whole_population = len(timed) == len(wanted) and all(reason.startswith(("check_runs:", "process:"))
+                                                         for reason in reasons)
+    section._waiting_exact = (waiting_exact if known and group_coverage["waiting"] == "full" and whole_population
+                              else None)
     rankings = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
                                  group_coverage=group_coverage, unknown_reasons=section.unknown_reasons)
     return section, rankings, wait_durations, placed_required_runs

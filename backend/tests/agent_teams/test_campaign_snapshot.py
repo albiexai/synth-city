@@ -1110,3 +1110,58 @@ async def test_the_exact_item_time_sums_recorded_microseconds(db, world, monkeyp
     assert section.total_seconds == 0.1 + 0.2
     assert section.total_exact == Fraction(3, 10)
     assert section.waiting_exact is None  # #1496: the waits' recording isn't installed, so waiting time isn't full
+
+
+async def _waiting(db, world, monkeypatch, *, ambiguous=False, checks_late=False, gaps=()):
+    """#1496: two members each wait 40 minutes on the leader; optionally a third lifetime tracks issue 1 at once."""
+    from app.services import retro_attempt_collector as collector
+    from app.services.retro_stage_engine import AttemptWindow, StageInterval
+
+    campaign = await _ci_campaign(db, world)
+    start = T0 + timedelta(minutes=10)
+    items = [(world.items["a1", 1], ("o/a1", 1)), (world.items["a1", 2], ("o/a1", 2))]
+    if ambiguous:
+        items.append((world.items["b1", 9], ("o/a1", 1)))
+    attempts = [collector.CollectedAttempt(item_id=item_id, launch_attempt=f"fixture-{n}", dispatched_at=start,
+                                           window=AttemptWindow(start, start + timedelta(minutes=40)),
+                                           intervals=[StageInterval("waiting", "decision", "leader", start,
+                                                                    start + timedelta(minutes=40))])
+                for n, (item_id, _) in enumerate(items)]
+
+    async def collect(*args, **kwargs):
+        return collector.TeamAttempts(attempts=attempts, item_identity=dict(items))
+
+    monkeypatch.setattr(collector, "collect_team_attempts", collect)
+    coverage = [snapshots.MeasureCoverageEntry(measure="check_runs", covered=True, reason=None,
+                                               started_at=start + timedelta(minutes=5) if checks_late else T0),
+                snapshots.MeasureCoverageEntry(measure="decision_waits", started_at=T0, covered=True, reason=None)]
+    section, *_ = await snapshots._time_went(db, campaign, [("o/a1", 1), ("o/a1", 2)], coverage, AS_OF, list(gaps))
+    return section
+
+
+async def test_a_membership_gap_leaves_the_waiting_denominator_unknown(db, world, monkeypatch):
+    """Every member is timed, but the membership read has a gap: members may be missing from the population."""
+    section = await _waiting(db, world, monkeypatch, gaps=["github_membership_unavailable"])
+    assert (section.unknown_items, section.group_coverage["waiting"], section.waiting_exact) == (0, "full", None)
+
+
+async def test_the_waiting_denominator_covers_the_whole_population(db, world, monkeypatch):
+    from fractions import Fraction
+
+    section = await _waiting(db, world, monkeypatch)
+    assert (section.group_coverage["waiting"], section.waiting_exact) == ("full", 2 * Fraction(40 * 60))
+
+
+async def test_an_ambiguous_member_leaves_the_waiting_denominator_unknown(db, world, monkeypatch):
+    """V1 review 523: an item with overlapping lifetimes is left out, so the campaign's waiting time isn't known."""
+    section = await _waiting(db, world, monkeypatch, ambiguous=True)
+    assert (section.unknown_items, "ambiguous_tracking" in section.unknown_reasons) == (1, True)
+    assert section.waiting_exact is None
+
+
+async def test_a_process_only_gap_keeps_the_waiting_denominator(db, world, monkeypatch):
+    from fractions import Fraction
+
+    section = await _waiting(db, world, monkeypatch, checks_late=True)
+    assert "check_runs: recording_started_late" in section.unknown_reasons
+    assert section.waiting_exact == 2 * Fraction(40 * 60)

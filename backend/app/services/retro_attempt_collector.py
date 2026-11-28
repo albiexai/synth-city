@@ -132,28 +132,49 @@ def _ends(events) -> dict[str, datetime]:
     return ends
 
 
-def _outcomes(events) -> dict[str, str]:
-    """Each ended wait's recorded outcome, by the end event's operation."""
+def _outcomes(events, as_of: datetime) -> dict[str, str]:
+    """Each wait's recorded outcome, by its end event's operation, as known at ``as_of`` (V1 review 523)."""
     return {event.operation_id: (event.after_values or {}).get("wait_outcome") for event in events
-            if event.event_kind.endswith("_wait_ended") and event.operation_id}
+            if event.event_kind.endswith("_wait_ended") and event.operation_id and _when(event) <= as_of}
 
 
-def _wait_facts(request, outcome: str | None, reviews: list, revisions: dict) -> WaitFacts:
+def _wait_facts(request, recorded_kind: str | None, outcome: str | None, reviews: list, revisions: dict,
+                as_of: datetime) -> WaitFacts:
     """#1496: a correction batch is a continuation or scope amendment whose item's latest exact-head or revision
-    verdict before it required changes. It is small when its approved path set adds 2 or fewer paths to the
-    preceding approved revision's set; a batch whose revision or path baseline isn't recorded is ``unknown``."""
-    if request is None or not request.request_kind:
+    verdict before it required changes. It is small when its path set, approved at ``as_of``, adds 2 or fewer paths
+    to the preceding approved revision's set. The kind is the one the wait recorded at its start (an amendment's
+    request is stored as a continuation), else the request's. A batch whose approval, revision or path baseline isn't
+    established at ``as_of`` is ``unknown``; one rejected or withdrawn has no approved path set (V1 review 523)."""
+    kind = recorded_kind or (request.request_kind if request is not None else None)
+    if request is None or not kind:
         return WaitFacts(None, outcome, "unknown")
-    kind = request.request_kind
     created = _naive(request.created_at)
     before = sorted((_naive(r.created_at), r.id, r.verdict) for r in reviews if _naive(r.created_at) < created)
     if kind not in CORRECTION_KINDS or not before or before[-1][2] != "changes_required":
         return WaitFacts(kind, outcome, "other")
+    if request.decided_at is None or _naive(request.decided_at) > as_of:
+        return WaitFacts(kind, outcome, "unknown" if request.status in ("pending", "approved") else "other")
+    if request.status != "approved":
+        return WaitFacts(kind, outcome, "other")
     revision = revisions.get(request.scope_revision_id)
-    if revision is None or not revision.amendment_base_paths:
+    if revision is None or revision.approved_at is None or _naive(revision.approved_at) > as_of:
         return WaitFacts(kind, outcome, "unknown")
-    added = set(revision.allowed_paths or ()) - set(revision.amendment_base_paths)
+    base = _approved_baseline(revision, revisions.values(), as_of)
+    if base is None:
+        return WaitFacts(kind, outcome, "unknown")
+    added = set(revision.allowed_paths or ()) - base
     return WaitFacts(kind, outcome, "small" if len(added) <= SMALL_CORRECTION_PATHS else "other")
+
+
+def _approved_baseline(revision, revisions, as_of: datetime) -> set[str] | None:
+    """The preceding approved path set: the amendment's recorded copy, or else the attempt's (same nonce) latest
+    earlier revision approved at ``as_of``. Revision numbers are unique per nonce. None when neither is recorded."""
+    if revision.amendment_base_paths:
+        return set(revision.amendment_base_paths)
+    earlier = [r for r in revisions if r.dispatch_nonce == revision.dispatch_nonce and r.revision < revision.revision
+               and r.approved_at is not None and _naive(r.approved_at) <= as_of]
+    preceding = max(earlier, key=lambda r: r.revision, default=None)
+    return set(preceding.allowed_paths) if preceding is not None and preceding.allowed_paths else None
 
 
 def _end_of(start: FactoryAuditEvent, family: str, ends: dict[str, datetime]) -> datetime | None:
@@ -394,7 +415,7 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
 
     # Waiting on someone, by who had to answer
     by_request = {r.id: r for r in requests}
-    ends, outcomes = _ends(events), _outcomes(events)
+    ends, outcomes = _ends(events), _outcomes(events, period[1])
     revisions_by_id = {r.id: r for r in revisions}
     all_reviews = [*reviews, *verdicts]  # both kinds of exact-head verdict, whatever attempt they belong to
     for start in (e for e in events if e.event_kind in {f"{f}_wait_started" for f in ITEM_WAITS}):
@@ -419,7 +440,8 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             facts = None
             if family == "decision":
                 op = (start.operation_id or "").replace("decision_wait_started", "decision_wait_ended", 1)
-                facts = _wait_facts(by_request.get(start.request_id), outcomes.get(op), all_reviews, revisions_by_id)
+                facts = _wait_facts(by_request.get(start.request_id), values.get("request_kind"), outcomes.get(op),
+                                    all_reviews, revisions_by_id, period[1])
             _place(out, period, attempt, "waiting", family, values.get("awaited_role") or "unknown", at, end, facts)
     return attempts
 

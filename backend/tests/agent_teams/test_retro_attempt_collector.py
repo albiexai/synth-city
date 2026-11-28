@@ -99,9 +99,9 @@ async def _dispatch(db, item, launch, at, *, current_nonce=None):
               snapshot={"launch_attempt": _key(item, launch)})
 
 
-async def _revision(db, item, nonce, owner=OWNER):
+async def _revision(db, item, nonce, owner=OWNER, number=0):
     row = GithubAttemptScopeRevision(
-        work_item_id=item.id, dispatch_nonce=nonce, revision=0, owner_slot_id=item.owner_slot_id,
+        work_item_id=item.id, dispatch_nonce=nonce, revision=number, owner_slot_id=item.owner_slot_id,
         owner_member_id=owner, phase="initial", execution_target="workspace", summary="s", allowed_paths=[],
         allowed_actions=[], allowed_commands=[], prohibited_actions=[], tool_fallbacks=[], baseline_head_sha="b",
         baseline_tree_sha="t", originating_escalation_reason="none", expected_workspace_id="w",
@@ -629,16 +629,25 @@ async def test_no_attempt_before_its_dispatch(db, as_of):
 
 # #1496: each decision wait carries its request kind, outcome and correction class
 async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=("a.py", "b.py", "c.py"),
-                      verdicts=(("changes_required", 30), ("accepted", 60)), revision=True):
+                      verdicts=(("changes_required", 30), ("accepted", 60)), revision=True, status="approved",
+                      decided=50, path_set_approved=50, earlier=(), recorded_kind=None):
     for verdict, at in verdicts:  # a verdict after the request (at 60) doesn't decide what it corrected
         await _head(db, item, "nonce-a", f"h{at}", _at(at - 5), verdict=verdict, reviewed=_at(at))
-    request = await _request(db, item, "nonce-a", _at(40), _at(50), status="approved", kind=kind)
+    for number, paths, *rest in earlier:  # earlier revisions: (number, paths[, nonce[, approved]])
+        nonce, approved = (rest + ["nonce-a", True])[:2] if rest else ("nonce-a", True)
+        row = await _revision(db, item, nonce, number=number)
+        row.allowed_paths, row.approved_at = list(paths), _at(5) if approved else None
+    request = await _request(db, item, "nonce-a", _at(40), _at(decided) if decided is not None else None,
+                             status=status, kind=kind)
     if revision:
-        row = await _revision(db, item, "nonce-a")
-        row.revision, row.amendment_base_paths, row.allowed_paths = 1, list(base), list(allowed)
+        row = await _revision(db, item, "nonce-a", number=2)
+        row.amendment_base_paths, row.allowed_paths = list(base), list(allowed)
+        row.approved_at = _at(path_set_approved) if path_set_approved is not None else None
         request.scope_revision_id = row.id
+    after = {"awaited_role": "leader", "wait_outcome": "approved", **({"request_kind": recorded_kind}
+                                                                       if recorded_kind else {})}
     await _wait(db, "decision", f"request:{request.id}", _at(40), _at(50), item=item, request_id=request.id,
-                after={"awaited_role": "leader", "wait_outcome": "approved"})
+                after=after)
     await _wait(db, "hold", f"request:{request.id}", _at(50), _at(55), item=item, request_id=request.id,
                 after={"awaited_role": "leader"})  # a hold on the same request is not a decision wait
 
@@ -651,7 +660,23 @@ async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=
     ({"revision": False}, WaitFacts("continuation", "approved", "unknown")),
     ({"verdicts": ()}, WaitFacts("continuation", "approved", "other")),  # no review before it: not a correction
     ({"verdicts": (("changes_required", 20), ("accepted", 30))}, WaitFacts("continuation", "approved", "other")),
-    ({"kind": "initial_plan"}, WaitFacts("initial_plan", "approved", "other"))])
+    ({"kind": "initial_plan"}, WaitFacts("initial_plan", "approved", "other")),
+    # V1 review 523: only a path set approved as of the observation counts
+    ({"status": "pending", "decided": None}, WaitFacts("continuation", "approved", "unknown")),
+    ({"status": "rejected"}, WaitFacts("continuation", "approved", "other")),  # no approved path set
+    ({"path_set_approved": None}, WaitFacts("continuation", "approved", "unknown")),
+    # the ordinary continuation's baseline is the attempt's preceding approved revision
+    ({"base": (), "earlier": ((1, ("a.py",)),), "allowed": ("a.py", "b.py")},
+     WaitFacts("continuation", "approved", "small")),
+    ({"base": (), "earlier": ((1, ("a.py",)),), "allowed": ("a.py", "b.py", "c.py", "d.py")},
+     WaitFacts("continuation", "approved", "other")),
+    ({"base": (), "earlier": ((0, ("x.py",)), (1, ("a.py",)))}, WaitFacts("continuation", "approved", "small")),
+    ({"base": (), "earlier": ((1, ()),)}, WaitFacts("continuation", "approved", "unknown")),  # no recorded paths
+    ({"base": (), "earlier": ((1, ("a.py",), "nonce-b"),)}, WaitFacts("continuation", "approved", "unknown")),
+    ({"base": (), "earlier": ((1, ("a.py",), "nonce-a", False),)}, WaitFacts("continuation", "approved", "unknown")),
+    ({"path_set_approved": 130}, WaitFacts("continuation", "approved", "unknown")),  # after the observation at 120
+    # the wait-start event's recorded kind is kept: the amendment writer stores a continuation request
+    ({"recorded_kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small"))])
 async def test_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(db, case, facts):
     team, (item,) = await _team(db)
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
@@ -664,7 +689,20 @@ async def test_a_decision_wait_carries_its_request_kind_outcome_and_correction_c
 
 
 def test_a_wait_without_a_recorded_request_is_of_unknown_kind():
-    assert _wait_facts(None, "approved", [], {}) == WaitFacts(None, "approved", "unknown")
+    assert _wait_facts(None, None, "approved", [], {}, _at(120)) == WaitFacts(None, "approved", "unknown")
+
+
+@pytest.mark.parametrize(("as_of", "facts"), [
+    (45, WaitFacts("continuation", None, "unknown")),  # neither the decision nor the outcome is known yet
+    (60, WaitFacts("continuation", "approved", "small"))])
+async def test_a_historical_read_never_shows_a_later_decision(db, as_of, facts):
+    """V1 review 523: the same persisted wait, opened at 40 and approved at 50, read on both sides of its end."""
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _correction(db, item, verdicts=(("changes_required", 30),), path_set_approved=42)  # decided only at 50
+    (attempt,) = (await _collect(db, team, as_of=as_of)).attempts
+    (wait,) = [i for i in attempt.intervals if i.stage == "decision"]
+    assert wait.wait == facts
 
 
 async def test_an_unended_decision_wait_has_no_outcome(db):
