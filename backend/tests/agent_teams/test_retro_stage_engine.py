@@ -8,6 +8,7 @@ wall time and the overlap are reported beside its share.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 
 import pytest
 
@@ -156,3 +157,27 @@ def test_the_start_label_is_carried_through():
     """Q1: waiting for dispatch before the first attempt starts at campaign membership, and says so."""
     label = "from campaign membership; ready time not recorded"
     assert breakdown(_window(10, label), []).start_label == label
+
+
+# Exact credit (#1495, V1 review 506)
+def _sixteen_way(end):
+    return breakdown(AttemptWindow(T0, T0 + timedelta(seconds=60)),
+                     [StageInterval("process", "required_check", f"check-{n}", T0, end) for n in range(16)])
+
+
+def test_a_sixteen_way_overlap_credits_each_stage_exactly_a_sixteenth():
+    full = _sixteen_way(T0 + timedelta(seconds=16))
+    assert [stage.share_exact for stage in full.stages] == [Fraction(1)] * 16
+    assert full.total_exact == Fraction(60)
+
+
+def test_one_microsecond_less_overlap_is_exactly_a_sixteenth_of_a_microsecond_less_credit():
+    full = _sixteen_way(T0 + timedelta(seconds=16))
+    short = _sixteen_way(T0 + timedelta(seconds=16, microseconds=-1))
+    assert [a.share_exact - b.share_exact for a, b in zip(full.stages, short.stages, strict=True)] == [
+        Fraction(1, 16_000_000)] * 16
+
+
+def test_the_exact_total_keeps_recorded_microseconds():
+    result = breakdown(AttemptWindow(T0, T0 + timedelta(seconds=1, microseconds=3)), [])
+    assert result.total_exact == Fraction(1_000_003, 1_000_000)

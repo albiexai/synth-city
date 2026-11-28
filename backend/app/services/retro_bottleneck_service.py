@@ -4,13 +4,14 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from hashlib import sha256
 import json
 from math import fsum, isclose
 from statistics import median
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 
 from app.services.retro_diagnosis_service import StageDiagnosis
 from app.services.retro_stage_engine import AttemptStages, AttemptWindow, StageInterval, breakdown
@@ -44,6 +45,13 @@ class BottleneckStage(BaseModel):
     small_sample: bool
     coverage: Coverage
     diagnosis: StageDiagnosis | None = None  # additive (#1258): None in snapshots frozen before v9
+    # #1495: the credit from recorded microseconds, exactly, for the diagnosis's thresholds. Never serialized, so a
+    # stored or frozen snapshot reads back without it.
+    _credited_exact: Fraction | None = PrivateAttr(default=None)
+
+    @property
+    def credited_exact(self) -> Fraction | None:
+        return self._credited_exact
 
 
 class BottleneckWindow(BaseModel):
@@ -93,6 +101,7 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
     label = "Whole campaign" if window == "whole_campaign" else "Last 4 hours"
     included_groups = {group for group in RANKED_GROUPS if group_coverage[group] != "unavailable"}
     by_stage: dict[StageKey, dict[IssueKey, list[float]]] = defaultdict(lambda: defaultdict(list))
+    exact: dict[StageKey, Fraction] = defaultdict(Fraction)
     observed_items = set()
     for attempt in attempts:
         left, right = max(start, attempt.window.start), min(as_of, attempt.window.end)
@@ -105,6 +114,7 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
         for row in result.stages:
             if row.group in included_groups and row.share_seconds > 0:
                 by_stage[row.group, row.stage, row.actor][attempt.issue].append(row.share_seconds)
+                exact[row.group, row.stage, row.actor] += row.share_exact
 
     samples = {key: [fsum(parts) for parts in issues.values()] for key, issues in by_stage.items()}
     totals = {key: fsum(times) for key, times in samples.items()}
@@ -127,11 +137,13 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
     for key in ordered:
         group, stage, actor = key
         times = samples[key]
-        rows.append(BottleneckStage(
+        row = BottleneckStage(
             key=sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest(),
             group=group, stage=stage, actor=actor, credited_seconds=totals[key],
             share=totals[key] / denominator, items=len(times), median_seconds=median(times),
-            small_sample=len(times) < MINIMUM_ITEMS, coverage=coverage))
+            small_sample=len(times) < MINIMUM_ITEMS, coverage=coverage)
+        row._credited_exact = exact[key]
+        rows.append(row)
     ranked = [row for row in rows if row.items >= MINIMUM_ITEMS and (
         row.share >= MINIMUM_SHARE or isclose(row.share, MINIMUM_SHARE, rel_tol=1e-12))]
     return BottleneckWindow(

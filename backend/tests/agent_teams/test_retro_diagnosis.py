@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta
+from fractions import Fraction
 
 import pytest
 
@@ -136,9 +137,11 @@ def test_the_last_four_hours_never_borrow_whole_campaign_evidence():
 SHARE_FULL = FactoryMetricSample(name="ci_item_time_share", counting_unit="fraction", value=0.3, sample_count=10)
 
 
-def _dominates(*, items=10, total, share=SHARE_FULL, window="whole_campaign", rows=None, rankings=None):
+def _dominates(*, items=10, total, exact="from_total", share=SHARE_FULL, window="whole_campaign", rows=None,
+               rankings=None):
+    exact = (Fraction(total) if total is not None else None) if exact == "from_total" else exact
     result = diagnosis.diagnose(rankings or _rankings(items=items), [], item_time_share=share, item_time_seconds=total,
-                                required_checks=[_measure()] if rows is None else rows)
+                                item_time_exact=exact, required_checks=[_measure()] if rows is None else rows)
     return _rule(_stage(result, window, "required_check"), "required_check_dominates")
 
 
@@ -174,7 +177,7 @@ def test_rule_3_needs_one_required_check_identity_behind_the_stage(rows, reason)
     """V1 review 505: two app ids with one slug, 12.5% each on five items, must not pool into a 25%, ten-item positive."""
     rows = {"two_apps": [_measure(), _measure(app_id=404)], "other_check": [_measure(name="Other")], "none": None}[rows]
     result = diagnosis.diagnose(_rankings(items=10), [], item_time_share=SHARE_FULL, item_time_seconds=168000,
-                                required_checks=rows)
+                                item_time_exact=Fraction(168000), required_checks=rows)
     rule = _rule(_stage(result, "whole_campaign", "required_check"), "required_check_dominates")
     assert (rule.state, rule.reason, rule.evidence) == ("not_evaluable", reason, [])
 
@@ -193,7 +196,48 @@ def test_rule_3_keeps_exactly_a_quarter_through_floating_point_sums(check_ms, st
     total = 0.0
     for _ in range(10):  # the item time as the collector sums it: 2400.1600000000003 s
         total += timedelta(milliseconds=240016).total_seconds()
-    assert _dominates(total=total, rankings=_millisecond_rankings(check_ms)).state == state
+    rule = _dominates(total=total, exact=10 * Fraction(240016, 1000), rankings=_millisecond_rankings(check_ms))
+    assert rule.state == state
+
+
+def _hours_rankings(short_ms):
+    """V1 review 506: 100 twelve-hour attempts; the check takes 3 h on 99 and 3 h minus ``short_ms`` on one."""
+    def check_end(issue):
+        return START + timedelta(hours=3, milliseconds=-short_ms if issue == 0 else 0)
+    attempts = [RankingAttempt(("o/a1", issue), AttemptWindow(START, START + timedelta(hours=12)), [
+        StageInterval("process", "required_check", CHECK, START, check_end(issue))]) for issue in range(100)]
+    return build_bottlenecks(attempts, start=START, as_of=START + timedelta(hours=12),
+                             group_coverage={"waiting": "full", "process": "full"}, unknown_reasons=[])
+
+
+@pytest.mark.parametrize(("short_ms", "state"), [(0, "fired"), (1, "not_fired"), (2, "not_fired")])
+def test_rule_3_tells_a_recorded_millisecond_below_a_quarter_from_a_quarter(short_ms, state):
+    rule = _dominates(total=100 * 43200.0, rankings=_hours_rankings(short_ms))
+    assert rule.state == state
+
+
+def _overlap_rankings(short_us):
+    """V1 review 506: fixed 100 s attempts; the check runs alone for 21 s, then shares 64 s with 15 other checks. The
+    first item's shared stretch is ``short_us`` shorter: 1/16 us less credit in all, below any float tolerance."""
+    def attempt(issue):
+        end = START + timedelta(seconds=85, microseconds=-short_us if issue == 0 else 0)
+        return RankingAttempt(("o/a1", issue), AttemptWindow(START, START + timedelta(seconds=100)), [
+            StageInterval("process", "required_check", CHECK, START, end),
+            *[StageInterval("process", "required_check", f"o/a1[github-actions]:Other {n}",
+                            START + timedelta(seconds=21), end) for n in range(15)]])
+    return build_bottlenecks([attempt(issue) for issue in range(10)], start=START, as_of=START + timedelta(seconds=100),
+                             group_coverage={"waiting": "full", "process": "full"}, unknown_reasons=[])
+
+
+@pytest.mark.parametrize(("short_us", "state"), [(0, "fired"), (1, "not_fired")])
+def test_rule_3_tells_a_sixteenth_of_a_microsecond_below_a_quarter_from_a_quarter(short_us, state):
+    """The check's credit is exactly a quarter of the item time, or 1/16 us less: the attempt length stays 100 s."""
+    assert _dominates(total=1000.0, rankings=_overlap_rankings(short_us)).state == state
+
+
+def test_rule_3_is_not_evaluable_without_exact_credits():
+    rule = _dominates(total=168000, exact=None)
+    assert (rule.state, rule.reason) == ("not_evaluable", "exact_credit_unavailable")
 
 
 def test_rule_3_names_the_recorded_reasons_its_share_is_unavailable():
@@ -222,10 +266,14 @@ def _measure(*, app_id=15368, app_slug="github-actions", name="Compile"):
                                      runner_seconds=_sample(1))
 
 
-def _load(quiet, loaded, *, quiet_coverage="full", loaded_coverage="full", rows=None, window="whole_campaign"):
+def _load(quiet, loaded, *, quiet_coverage="full", loaded_coverage="full", rows=None, window="whole_campaign",
+          exact="from_values"):
     queue = snapshots.QueueLoadSection(quiet_queue_seconds=_queue("quiet_queue_seconds", quiet, coverage=quiet_coverage),
                                        loaded_queue_seconds=_queue("loaded_queue_seconds", loaded,
                                                                    coverage=loaded_coverage))
+    if exact == "from_values":  # the recorded decimal seconds, exactly
+        exact = tuple(Fraction(str(value)) if value is not None else None for value in (quiet, loaded))
+    queue._quiet_exact, queue._loaded_exact = exact
     result = diagnosis.diagnose(_rankings(), [], required_checks=[_measure()] if rows is None else rows,
                                 queue_under_load=queue)
     return _rule(_stage(result, window, "required_check"), "queue_under_load")
@@ -244,8 +292,27 @@ def test_rule_5_does_not_fire_below_twice_the_quiet_median(quiet, loaded):
     assert _load(quiet, loaded).state == "not_fired"
 
 
-def test_rule_5_keeps_exactly_twice_through_floating_point_medians():
-    assert _load((0.1 + 0.2) / 2, 0.3).state == "fired"  # 2 x 0.15000000000000002 is 0.30000000000000004
+@pytest.mark.parametrize(("loaded", "state"), [(1800, "fired"), (1799.999999, "not_fired")])  # V1 review 506
+def test_rule_5_tells_a_recorded_microsecond_below_twice_from_twice(loaded, state):
+    assert _load(900, loaded).state == state
+
+
+@pytest.mark.parametrize(("loaded_us", "state"), [(1, "fired"), (0, "not_fired")])
+def test_rule_5_keeps_a_half_microsecond_median_exact(loaded_us, state):
+    """The quiet median of 900 s and 900.000001 s is 900.0000005 s; twice it is 1800.000001 s."""
+    quiet = Fraction(900) + Fraction(1, 2_000_000)
+    loaded = Fraction(1800) + Fraction(loaded_us, 1_000_000)
+    assert _load(float(quiet), float(loaded), exact=(quiet, loaded)).state == state
+
+
+def test_rule_5_compares_exactly_below_any_float_tolerance():
+    loaded = Fraction(1800) - Fraction(1, 10**8)
+    assert _load(900, float(loaded), exact=(Fraction(900), loaded)).state == "not_fired"
+
+
+def test_rule_5_is_not_evaluable_without_exact_medians():
+    rule = _load(10, 40, exact=(None, None))
+    assert (rule.state, rule.reason) == ("not_evaluable", "exact_queue_unavailable")
 
 
 def test_rule_5_fires_on_any_loaded_queue_over_a_zero_quiet_one():
@@ -342,8 +409,10 @@ def test_every_ranked_stage_and_the_largest_observed_carry_a_diagnosis():
 def test_no_rule_outcome_carries_a_value_or_a_repository_specific_change(flaky):
     queue = snapshots.QueueLoadSection(quiet_queue_seconds=_queue("quiet_queue_seconds", 10),
                                        loaded_queue_seconds=_queue("loaded_queue_seconds", 20))
+    queue._quiet_exact, queue._loaded_exact = Fraction(10), Fraction(20)
     result = diagnosis.diagnose(_rankings(items=10), [_outcome(flaky)], required_checks=[_measure()],
-                                queue_under_load=queue, item_time_share=SHARE_FULL, item_time_seconds=168000)
+                                queue_under_load=queue, item_time_share=SHARE_FULL, item_time_seconds=168000,
+                                item_time_exact=Fraction(168000))
     check = _stage(result, "whole_campaign", "required_check")
     assert {o.rule for o in check.diagnosis.rules if o.state == "fired"} >= {"required_check_dominates",
                                                                               "queue_under_load"}
@@ -420,18 +489,20 @@ async def test_a_snapshot_diagnoses_both_windows_from_its_own_ci_section(db, wor
 
 
 @pytest.mark.asyncio
-async def test_a_snapshot_evaluates_rule_5_from_its_own_queue_load(db, world, monkeypatch):
-    """One PR alone queues 10 s; three at once queue 30 s each. Issues 3 and 4 make PRs 103 and 104 campaign PRs."""
+@pytest.mark.parametrize(("loaded_start", "state"), [(130, "fired"), (129.999999, "not_fired")])  # V1 review 506
+async def test_a_snapshot_evaluates_rule_5_from_its_own_queue_load(db, world, monkeypatch, loaded_start, state):
+    """One PR alone queues 15 s; three at once queue 30 s each, or 1 us less, from the stored timestamps.
+    Issues 3 and 4 make PRs 103 and 104 campaign PRs."""
     client = _client()
     client.labelled["a1"].extend([_issue("a1", 3), _issue("a1", 4)])
     items = [GithubWorkItem(scope_id=world.scopes["a1"], issue_number=n, issue_title=f"Issue {n}",
                             issue_url=f"https://x/a1/{n}", github_updated_at=T0, pr_number=100 + n, created_at=T0)
              for n in (3, 4)]
-    runs = [_ci_run(world, 1, pr=101, queued=0, started=10, completed=20),
-            *[_ci_run(world, 2 + i, pr=102 + i, queued=100, started=130, completed=200) for i in range(3)]]
+    runs = [_ci_run(world, 1, pr=101, queued=0, started=15, completed=20),
+            *[_ci_run(world, 2 + i, pr=102 + i, queued=100, started=loaded_start, completed=200) for i in range(3)]]
     whole, _ = await _built(db, world, monkeypatch, items + runs, client)
     queue = _rule(whole, "queue_under_load")
-    assert (queue.state, [e.count for e in queue.evidence]) == ("fired", [10, 30])
+    assert (queue.state, [e.count for e in queue.evidence]) == (state, [15, pytest.approx(loaded_start - 100)])
     dominates = _rule(whole, "required_check_dominates")  # this build records no attempts: no item time to share
     assert (dominates.state, dominates.reason.split(":")[0]) == ("not_evaluable", "item_time_share_unavailable")
 
@@ -450,7 +521,9 @@ async def test_a_snapshot_evaluates_rule_3_from_its_own_item_time_and_share(db, 
         attempts = [RankingAttempt(("o/a1", issue), AttemptWindow(SNAPSHOT_AS_OF - timedelta(hours=3), SNAPSHOT_AS_OF), [
             StageInterval("process", "required_check", CHECK, SNAPSHOT_AS_OF - timedelta(hours=2), SNAPSHOT_AS_OF)])
             for issue in range(10)]
-        return section.model_copy(update={"total_seconds": 288000.0}), build_bottlenecks(
+        section = section.model_copy(update={"total_seconds": 288000.0})
+        section._total_exact = Fraction(288000)
+        return section, build_bottlenecks(
             attempts, start=SNAPSHOT_AS_OF - timedelta(days=1), as_of=SNAPSHOT_AS_OF,
             group_coverage={"waiting": "full", "process": "full"}, unknown_reasons=[]), waits, placed
 

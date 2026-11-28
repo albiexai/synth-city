@@ -12,8 +12,8 @@ CI section and #1419's item time), so the last-4-hours window never borrows it.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
@@ -79,6 +79,7 @@ class _CampaignEvidence:
     queue_under_load: object | None = None
     item_time_share: object | None = None
     item_time_seconds: float | None = None
+    item_time_exact: Fraction | None = None  # from recorded microseconds (#1495)
 
 
 RULES = (
@@ -102,14 +103,17 @@ RULES = (
 
 
 def diagnose(bottlenecks: CampaignBottlenecks, check_outcomes: list | None, *, required_checks: list | None = None,
-             queue_under_load=None, item_time_share=None, item_time_seconds: float | None = None) -> CampaignBottlenecks:
+             queue_under_load=None, item_time_share=None, item_time_seconds: float | None = None,
+             item_time_exact: Fraction | None = None) -> CampaignBottlenecks:
     """Both windows' ranked stages and largest observed stage, each with its diagnosis.
 
     The inputs are the snapshot's CI section (check outcomes, required-check measures, queue under load and the
-    required checks' item-time share) and the campaign's item time; each is None when the snapshot has none.
+    required checks' item-time share) and the campaign's item time; each is None when the snapshot has none. Rules 3
+    and 5 compare the exact values from recorded microseconds (``item_time_exact``, each stage's ``credited_exact``,
+    the queue section's exact medians): floats can't keep equality without admitting a genuinely lower value.
     """
     evidence = _CampaignEvidence(check_outcomes, required_checks, queue_under_load, item_time_share,
-                                 item_time_seconds)
+                                 item_time_seconds, item_time_exact)
     return bottlenecks.model_copy(update={
         "whole_campaign": _window(bottlenecks.whole_campaign, evidence),
         "last_four_hours": _window(bottlenecks.last_four_hours, evidence)})
@@ -158,7 +162,10 @@ def _check_dominates(stage: BottleneckStage, window: Window, campaign: _Campaign
                              sample_count=stage.items, unit="fraction", window=window, coverage="full"),
                 RuleEvidence(measure="item_time_seconds", count=total, sample_count=share.sample_count, unit="second",
                              window=window, coverage="full")]
-    fired = _at_least(stage.credited_seconds, CHECK_SHARE_MINIMUM * total) and stage.items >= CHECK_ITEMS_MINIMUM
+    credited, total_exact = stage.credited_exact, campaign.item_time_exact
+    if credited is None or total_exact is None:
+        return outcome("not_evaluable", evidence, "exact_credit_unavailable")
+    fired = credited >= Fraction(CHECK_SHARE_MINIMUM) * total_exact and stage.items >= CHECK_ITEMS_MINIMUM
     return outcome("fired" if fired else "not_fired", evidence)
 
 
@@ -178,7 +185,10 @@ def _queue_under_load(stage: BottleneckStage, window: Window, campaign: _Campaig
         return outcome("not_evaluable", evidence, "queue_load_unknown")
     if quiet.coverage != "full" or loaded.coverage != "full":  # a median of partial data is no bound either way
         return outcome("not_evaluable", evidence, "queue_load_partial")
-    fired = loaded.value > quiet.value and _at_least(loaded.value, QUEUE_LOAD_FACTOR * quiet.value)  # 0 s, 0 s: none
+    quiet_exact, loaded_exact = campaign.queue_under_load.quiet_exact, campaign.queue_under_load.loaded_exact
+    if quiet_exact is None or loaded_exact is None:
+        return outcome("not_evaluable", evidence, "exact_queue_unavailable")
+    fired = loaded_exact > quiet_exact and loaded_exact >= QUEUE_LOAD_FACTOR * quiet_exact  # 0 s and 0 s: no growth
     return outcome("fired" if fired else "not_fired", evidence)
 
 
@@ -196,11 +206,6 @@ def _one_required_check(stage: BottleneckStage, campaign: _CampaignEvidence, out
 
 def _matching_rows(stage: BottleneckStage, rows: list) -> list:
     return [row for row in rows if _check_actor(row) == stage.actor]
-
-
-def _at_least(value: float, minimum: float) -> bool:
-    """``value >= minimum``, keeping the equality that sums of millisecond durations lose (V1 review 505)."""
-    return value >= minimum or math.isclose(value, minimum, rel_tol=1e-9)
 
 
 def _flaky_check(stage: BottleneckStage, window: Window, check_outcomes: list | None, outcome) -> RuleOutcome:

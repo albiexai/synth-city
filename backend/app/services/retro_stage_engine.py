@@ -13,7 +13,8 @@ The rules are the Supervisor's design answers (2026-11-27):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
+from fractions import Fraction
 from itertools import pairwise
 
 GROUPS = ("waiting", "process", "active")  # precedence, highest first
@@ -42,6 +43,7 @@ class StageShare:
     actor: str
     share_seconds: float = 0.0  # this stage's part of the attempt's time
     wall_seconds: float = 0.0  # its own time in the window, whatever else ran
+    share_exact: Fraction = Fraction(0)  # the same part from recorded microseconds, exactly (#1495)
 
 
 @dataclass
@@ -52,6 +54,7 @@ class AttemptStages:
     stages: list[StageShare] = field(default_factory=list)
     unaccounted_seconds: float = 0.0
     overlap_seconds: float = 0.0  # time covered by more than one stage
+    total_exact: Fraction = Fraction(0)  # the window from recorded microseconds, exactly (#1495)
 
 
 def breakdown(window: AttemptWindow, intervals: list[StageInterval]) -> AttemptStages:
@@ -87,7 +90,13 @@ def breakdown(window: AttemptWindow, intervals: list[StageInterval]) -> AttemptS
         groups[GROUPS[top]] += seconds
         for key in sharing:
             shares[key].share_seconds += seconds / len(sharing)
+            shares[key].share_exact += exact_seconds(right - left) / len(sharing)
     return AttemptStages(
         total_seconds=(window.end - window.start).total_seconds(), start_label=window.start_label, groups=groups,
         stages=[shares[key] for key in keys], unaccounted_seconds=unaccounted,
-        overlap_seconds=overlap)
+        overlap_seconds=overlap, total_exact=exact_seconds(window.end - window.start))
+
+
+def exact_seconds(duration: timedelta) -> Fraction:
+    """A recorded duration in seconds, exactly: timestamps keep whole microseconds (#1495)."""
+    return Fraction(duration // timedelta(microseconds=1), 1_000_000)

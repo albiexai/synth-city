@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 
 import pytest
 
@@ -126,3 +127,18 @@ def test_previous_top_comparison_respects_first_visit_and_incomplete_coverage():
 def test_recent_window_never_starts_before_campaign(elapsed):
     result = build_bottlenecks([], start=START, as_of=at(elapsed), group_coverage=FULL, unknown_reasons=[])
     assert result.whole_campaign.started_at == result.last_four_hours.started_at == START.replace(tzinfo=UTC)
+
+
+def test_exact_credit_sums_the_attempt_shares_after_clipping_and_is_never_serialized():
+    """#1495: each stage carries its exact credit beside the float, for the diagnosis only."""
+    source = [attempt(issue, ("process", "required_check", "e2e", 0, 600),
+                      ("process", "review", "V1", 300, 600)) for issue in range(5)]
+    result = rankings(source)
+    whole = {row.actor: row for row in result.whole_campaign.stages}
+    recent = {row.actor: row for row in result.last_four_hours.stages}
+    assert whole["e2e"].credited_exact == 5 * (Fraction(300 * 60) + Fraction(300 * 60, 2))  # alone, then shared
+    assert recent["e2e"].credited_exact == 5 * Fraction(240 * 60, 2)  # the last four hours: all shared
+    assert float(whole["e2e"].credited_exact) == pytest.approx(whole["e2e"].credited_seconds)
+    dumped = result.model_dump_json()
+    assert "exact" not in dumped
+    assert type(result).model_validate_json(dumped).whole_campaign.stages[0].credited_exact is None
