@@ -85,7 +85,9 @@ SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 30.0  # the Overview panel polls
 _clock = time.monotonic
-_cache: dict[int, tuple[float, tuple, Snapshot]] = {}
+# The campaign-wide read is keyed by the campaign id. A repository read (#1254) has its own key, so it never replaces
+# the campaign's entry that the Overview, the list and the asks read.
+_cache: dict[int | tuple[int, str], tuple[float, tuple, Snapshot]] = {}
 _item_keys = aliased(FactoryContextKey)
 
 
@@ -309,6 +311,27 @@ class Snapshot(BaseModel):
     early_open_issues: list[campaigns.CampaignMember] | None = None
 
 
+class RepositoryNotInCampaign(ValueError):
+    """#1254: the chosen repository is not one of the campaign's repositories."""
+
+
+def _cache_key(campaign: Campaign, repository: str | None) -> int | tuple[int, str]:
+    return campaign.id if repository is None else (campaign.id, repository.lower())
+
+
+def _restrict(membership, repository: str):
+    """The membership of one repository (its spelling is not case-sensitive): the other repositories' members,
+    departures and coverage are left out, so every section that reads the members is recalculated for it."""
+    wanted = repository.lower()
+    coverage = [row for row in membership.repositories if row.repo.lower() == wanted]
+    if not coverage:
+        raise RepositoryNotInCampaign(repository)
+    return campaigns.CampaignMembership(
+        members=[m for m in membership.members if m.repo.lower() == wanted],
+        departures=[d for d in membership.departures if d.repo.lower() == wanted],
+        repositories=coverage, unavailable=membership.unavailable)
+
+
 def clear_cache() -> None:
     _cache.clear()
 
@@ -434,7 +457,7 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
 
 
 async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | None = None, observed_at: datetime | None = None,
-                         cached: bool = True, membership=None) -> Snapshot:
+                         cached: bool = True, membership=None, repository: str | None = None) -> Snapshot:
     """The campaign's snapshot up to ``as_of``; served from the cache while no record it reads has changed.
 
     Omit ``as_of`` for a current read that can reuse a fresh, matching live cutoff.
@@ -442,6 +465,8 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     then, so a read after the cutoff leaves the historical membership unknown (V1 review 6079984028).
     ``membership`` is a read that the caller already made (#1260): the snapshot is built from that one observation,
     never from a second read, and is not cached.
+    ``repository`` (#1254) restricts the snapshot to one repository of the campaign, with every section recalculated
+    for it. It has its own cache entry. A repository that the campaign does not watch raises RepositoryNotInCampaign.
     """
     cached = cached and membership is None
     live_read = as_of is None and observed_at is None
@@ -449,22 +474,23 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     observed = _naive_utc(observed_at) if observed_at is not None else as_of
     if cached:
         key = (await _fingerprint(db, campaign), as_of, observed)
-        hit = _cache.get(campaign.id)
+        hit = _cache.get(_cache_key(campaign, repository))
         if hit is not None and hit[0] > _clock():
             earlier_key = hit[1]
             current_live_read = (live_read and earlier_key[0] == key[0] and earlier_key[1] == earlier_key[2]
                                  and 0 <= (as_of - hit[2].as_of).total_seconds() < CACHE_SECONDS)
             if earlier_key == key or current_live_read:
                 # The recorder's pending windows are not records: its coverage is read again on every hit.
-                return await _refresh_rate_limited(db, campaign, hit)
-    snapshot = await (_build(db, campaign, client, as_of, observed) if membership is None
-                      else _build(db, campaign, client, as_of, observed, membership))
+                return await _refresh_rate_limited(db, campaign, hit, _cache_key(campaign, repository))
+    # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
+    args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
+    snapshot = await _build(*args, **({} if repository is None else {"repository": repository}))
     if cached:
-        _cache[campaign.id] = (_clock() + CACHE_SECONDS, key, snapshot)
+        _cache[_cache_key(campaign, repository)] = (_clock() + CACHE_SECONDS, key, snapshot)
     return snapshot
 
 
-async def _refresh_rate_limited(db, campaign: Campaign, hit: tuple) -> Snapshot:
+async def _refresh_rate_limited(db, campaign: Campaign, hit: tuple, cache_key=None) -> Snapshot:
     """The caller's cached snapshot with its rate-limit sample read again. The cache entry is replaced only while it
     is still the one this caller read (V1 review 6080664549): a newer cutoff's entry that landed meanwhile stays."""
     snapshot = hit[2]
@@ -475,15 +501,19 @@ async def _refresh_rate_limited(db, campaign: Campaign, hit: tuple) -> Snapshot:
         return snapshot
     friction = snapshot.friction.model_copy(update={"rate_limited_time": fresh}) if snapshot.friction else None
     refreshed = snapshot.model_copy(update={"metrics": metrics, "friction": friction})
-    if _cache.get(campaign.id) is hit:
-        _cache[campaign.id] = (hit[0], hit[1], refreshed)
+    cache_key = campaign.id if cache_key is None else cache_key
+    if _cache.get(cache_key) is hit:
+        _cache[cache_key] = (hit[0], hit[1], refreshed)
     return refreshed
 
 
-async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None) -> Snapshot:
+async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None,
+                 repository: str | None = None) -> Snapshot:
     started = _naive_utc(campaign.started_at)
     if membership is None:
         membership = await campaigns.members(db, campaign, client)
+    if repository is not None:
+        membership = _restrict(membership, repository)
     gaps = [f"{repository.reason}: {repository.repo}" for repository in membership.repositories
             if not repository.complete]
     if membership.unavailable:

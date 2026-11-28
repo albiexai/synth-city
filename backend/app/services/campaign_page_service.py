@@ -33,13 +33,26 @@ class CampaignPageHeader(BaseModel):
     team: CampaignPageTeam | None  # None: the team was retired
 
 
+# #1254: the fields that a repository read does not split, because they belong to the team's members and the host,
+# not to a repository. The page marks them team-wide.
+TEAM_WIDE = ["cost", "size.mail_messages", "size.mail_by_role", "size.team_size", "size.model_changes",
+             "size.member_changes", "metrics.rate_limited_seconds", "friction.rate_limited_time"]
+
+
+class CampaignPageScope(BaseModel):
+    kind: Literal["campaign", "repository"] = "campaign"
+    repository: str | None = None  # as the campaign names it, for a repository read
+    team_wide: list[str] = []  # the field paths that stay team-wide in a repository read
+
+
 class CampaignPageResponse(BaseModel):
     schema_version: Literal[1] = 1
     campaign: CampaignPageHeader
+    scope: CampaignPageScope = CampaignPageScope()
     source: Literal["live", "frozen", "unavailable"]
     frozen_at: datetime | None  # when the frozen version was stored
     snapshot: snapshots.Snapshot | None
-    reason: str | None  # why there is no snapshot: no_snapshot or snapshot_invalid
+    reason: str | None  # why there is no snapshot: no_snapshot, snapshot_invalid or repository_view_not_stored
 
 
 async def _team(db, campaign: Campaign) -> CampaignPageTeam | None:
@@ -51,14 +64,24 @@ async def _team(db, campaign: Campaign) -> CampaignPageTeam | None:
     return CampaignPageTeam(id=team.id, name=team.name) if team is not None else None
 
 
-async def campaign_page(db, campaign: Campaign, client) -> CampaignPageResponse:
+async def campaign_page(db, campaign: Campaign, client, repository: str | None = None) -> CampaignPageResponse:
     header = CampaignPageHeader(
         id=campaign.id, selector=campaign.selector, status=campaign.status, started_at=_naive_utc(campaign.started_at),
         finished_at=_naive_utc(campaign.finished_at) if campaign.finished_at is not None else None,
         team=await _team(db, campaign))
+    scope = CampaignPageScope()
+    if repository is not None:
+        scope = CampaignPageScope(kind="repository", repository=repository, team_wide=TEAM_WIDE)
     if campaign.status != "finished":
-        snapshot = await snapshots.build_snapshot(db, campaign, client)
-        return CampaignPageResponse(campaign=header, source="live", frozen_at=None, snapshot=snapshot, reason=None)
+        snapshot = await (snapshots.build_snapshot(db, campaign, client) if repository is None
+                          else snapshots.build_snapshot(db, campaign, client, repository=repository))
+        if repository is not None and snapshot.repositories:
+            scope = scope.model_copy(update={"repository": snapshot.repositories[0].repo})
+        return CampaignPageResponse(campaign=header, scope=scope, source="live", frozen_at=None, snapshot=snapshot,
+                                    reason=None)
+    if repository is not None:  # a finished campaign has only its campaign-wide frozen version: never rebuilt or guessed
+        return CampaignPageResponse(campaign=header, scope=scope, source="unavailable", frozen_at=None, snapshot=None,
+                                    reason="repository_view_not_stored")
     unreadable = CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None,
                                       reason="snapshot_invalid")
     try:
