@@ -78,8 +78,8 @@ from app.services.retro_bottleneck_service import (
 FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v2 (#1395): missing delivery history is unknown; v3 (#1246): item time; v4 (#1419): where the time went
 # v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction
-# v9 (#1258): bottleneck diagnosis
-CALCULATION_VERSION = "campaign-snapshot-v9"
+# v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5
+CALCULATION_VERSION = "campaign-snapshot-v10"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 30.0  # the Overview panel polls
@@ -531,7 +531,11 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs)
     friction = await _friction_measures(db, campaign, members, facts, coverage, as_of, gaps,
                                         [reason] if unknown else [], time_went, wait_durations, rate_limit)
-    bottlenecks = diagnosis.diagnose(bottlenecks, ci.check_outcomes if ci is not None else None)  # #1258
+    bottlenecks = diagnosis.diagnose(  # #1258, #1495
+        bottlenecks, ci.check_outcomes if ci is not None else None,
+        required_checks=ci.required_checks if ci is not None else None,
+        queue_under_load=ci.queue_under_load if ci is not None else None,
+        item_time_share=ci.item_time_share if ci is not None else None, item_time_seconds=time_went.total_seconds)
     return Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
         calculation_version=CALCULATION_VERSION, metrics=sorted(metrics, key=lambda sample: sample.name),
