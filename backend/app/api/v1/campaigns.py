@@ -1,6 +1,6 @@
 """#1243: the Director's campaign actions. Director only: the operator key over the UI or the operator API."""
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, PositiveInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import operator_write_context, require_director_action
@@ -13,7 +13,7 @@ from app.services.github_client import github_client
 
 router = APIRouter()
 _STATUS = {"campaign_not_found": 404, "campaign_not_active": 409, "campaign_start_changed": 409,
-           "campaign_start_in_future": 422}
+           "campaign_start_in_future": 422, "campaign_finish_deadline_invalid": 422}
 
 
 @router.patch("/{preset_id}/campaign/start", dependencies=[Depends(require_director_action())])
@@ -37,10 +37,35 @@ class CampaignFinishRequest(BaseModel):
     expected_open_issues: list[tuple[str, int]]
 
 
+class CampaignFinishTimeLimit(BaseModel):
+    duration_seconds: PositiveInt
+
+
 @router.get("/campaigns/{campaign_id}/finish", dependencies=[Depends(require_director_action())])
 async def preview_campaign_finish(campaign_id: int, db: AsyncSession = Depends(get_db)):
     try:
         return await finish.preview(db, campaign_id, github_client)
+    except campaigns.CampaignError as error:
+        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
+
+
+@router.patch("/campaigns/{campaign_id}/finish/time-limit", dependencies=[Depends(require_director_action())])
+async def update_campaign_finish_time_limit(campaign_id: int, request: CampaignFinishTimeLimit,
+                                           context: dict = Depends(operator_write_context),
+                                           db: AsyncSession = Depends(get_db)):
+    actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
+    try:
+        return await finish.set_time_limit(db, campaign_id, duration_seconds=request.duration_seconds, actor=actor)
+    except campaigns.CampaignError as error:
+        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
+
+
+@router.post("/campaigns/{campaign_id}/finish/freeze-now", dependencies=[Depends(require_director_action())])
+async def freeze_campaign_now(campaign_id: int, context: dict = Depends(operator_write_context),
+                              db: AsyncSession = Depends(get_db)):
+    actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
+    try:
+        return await finish.freeze(db, campaign_id, actor=actor)
     except campaigns.CampaignError as error:
         raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
 
