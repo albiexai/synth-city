@@ -41,11 +41,13 @@ from app.models.database import (
     GithubAttemptScopeRevision,
     GithubCheckRunHistory,
     GithubHeadReview,
+    GithubOwnerObservationPause,
     GithubRequiredCheckRecipient,
     GithubRequiredCheckWatch,
     GithubRevisionReview,
     GithubWorkItem,
     MailMessage,
+    OperationsFinding,
     TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
@@ -79,6 +81,10 @@ class CollectedAttempt:
     owner_member_id: int | None = None
     opened_at: datetime | None = None  # the window's start before the campaign clip, for lookups at a wait's start
     placed_required_runs: set[tuple[str, int]] = field(default_factory=set)
+    # #1497: when the attempt reached its effort limit or ceiling (its first effort or ceiling wait), and its recorded
+    # factory-caused spans (source, start, end) within its window, apart from the stage intervals
+    limit_reached_at: datetime | None = None
+    factory_spans: list[tuple[str, datetime, datetime]] = field(default_factory=list)
 
 
 @dataclass
@@ -472,7 +478,86 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
                 facts = _wait_facts(by_request.get(start.request_id), values.get("request_kind"), outcomes.get(op),
                                     all_reviews, revisions_by_id, period[1], initial_plans)
             _place(out, period, attempt, "waiting", family, values.get("awaited_role") or "unknown", at, end, facts)
+    await _factory_spans(db, item, attempts, events, as_of)
     return attempts
+
+
+async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], events, as_of: datetime) -> None:
+    """#1497: each attempt's limit time and recorded factory-caused spans, from its recorded dispatch to its end.
+
+    The limit time is the attempt's first recorded effort or ceiling wait start at or before ``as_of``, however short
+    the wait. Provider blocks and paused waits come from their own wait events, placed as the stage collector places
+    them (a provider or ceiling wait by its launch, the others by time), so evidence before the campaign start is
+    kept. The item's owner-observation rows add their waiting stretch (to its recorded end, its pause or its
+    deadline) and their paused stretch (to its resumption, or ``as_of`` while paused), and the poll rollbacks of the
+    item's repository add their window (to their resolution, or ``as_of`` while open) (V1 review 6100372271)."""
+    by_key = {a.launch_attempt: a for a in attempts}
+    ends = _ends(events)
+
+    def holder(event, family: str) -> CollectedAttempt | None:
+        at = _when(event)
+        named = by_key.get((event.context_snapshot or {}).get("launch_attempt"))
+        if family == "provider":
+            return named
+        if family == "pause":
+            return next((a for a in attempts if _naive(a.opened_at or a.dispatched_at) <= at <= a.window.end), None)
+        # A limit notice belongs to the attempt whose dispatch it falls in; a ceiling must also name it, and an effort
+        # notice at a retry boundary goes to the later dispatch (V1 review 6100440758).
+        live = [a for a in attempts if _naive(a.dispatched_at) <= at <= a.window.end]
+        if family == "ceiling":
+            return named if any(named is a for a in live) else None
+        return max(live, key=lambda a: _naive(a.dispatched_at), default=None)
+
+    reached: dict[int, datetime] = {}
+    own: dict[int, list[tuple[str, datetime, datetime]]] = defaultdict(list)
+    for event in events:
+        family = event.event_kind.removesuffix("_wait_started")
+        if family not in ("effort", "ceiling", "provider", "pause") or family == event.event_kind:
+            continue
+        at = _when(event)
+        attempt = holder(event, family) if at <= as_of else None
+        if attempt is None:
+            continue
+        if family in ("effort", "ceiling"):
+            reached[id(attempt)] = min(reached.get(id(attempt), at), at)
+        else:
+            own[id(attempt)].append(("provider_blocked" if family == "provider" else "observation_paused", at,
+                                     min(_end_of(event, family, ends) or as_of, as_of)))
+    waiting_ended, pause_ended = {}, {}
+    for event in events:  # a paused row's recorded end: its pause wait's end event (V1 review 6100498017)
+        pause_id = (event.after_values or {}).get("wait_pause_id") if event.event_kind == "pause_wait_started" else None
+        end = _end_of(event, "pause", ends) if pause_id is not None else None
+        if end is not None:
+            pause_ended[pause_id] = min(pause_ended.get(pause_id, end), end)
+    for event in events:
+        pause_id = (event.after_values or {}).get("wait_pause_id") if event.event_kind == "observation_wait_ended" else None
+        if pause_id is not None:
+            waiting_ended[pause_id] = min(waiting_ended.get(pause_id, _when(event)), _when(event))
+    shared, waiting, paused = [], [], []
+    for row in (await db.execute(_columns(GithubOwnerObservationPause).where(
+            GithubOwnerObservationPause.work_item_id == item.id))).all():
+        ends_at = [t for t in (waiting_ended.get(row.id), _naive(row.paused_at) if row.paused_at else None) if t]
+        waiting_end = min(ends_at) if ends_at else _naive(row.deadline)  # unrecorded: it blocks to its deadline only
+        waiting.append(("observation_waiting", _naive(row.created_at), min(waiting_end, as_of)))
+        recorded = [t for t in (pause_ended.get(row.id), _naive(row.resumed_at) if row.resumed_at else None) if t]
+        paused_end = min(recorded) if recorded else (as_of if row.status == "paused" else None)
+        if row.paused_at and paused_end is not None:
+            paused.append(("observation_paused", _naive(row.paused_at), min(paused_end, as_of)))
+    repository = await _repository(db, item)
+    if repository is not None:
+        shared += [("poll_rolled_back", _naive(row.first_seen_at),
+                    min(_naive(row.resolved_at), as_of) if row.resolved_at else as_of)
+                   for row in (await db.execute(_columns(OperationsFinding).where(
+                       OperationsFinding.kind == "poll_rolled_back"))).all()
+                   if row.subject.lower() == f"repo:{repository}"]
+    for attempt in attempts:
+        low, high = _naive(attempt.dispatched_at), attempt.window.end
+        attempt.limit_reached_at = reached.get(id(attempt))
+        mine = [span for span in waiting if span[1] >= low]  # a wait opened in an earlier dispatch is that dispatch's
+        mine += [span for span in paused if low <= span[1] <= high]  # a pause stays with the dispatch it began in
+        attempt.factory_spans = [(source, max(start, low), min(end, high))
+                                 for source, start, end in own[id(attempt)] + shared + mine
+                                 if max(start, low) < min(end, high)]
 
 
 async def _repository(db, item: _ItemRow) -> str | None:
