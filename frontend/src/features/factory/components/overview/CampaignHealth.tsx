@@ -10,10 +10,9 @@ import type { ReadState } from "../../reads";
 import { RelativeTime } from "../RelativeTime";
 import { anchor } from "../styles";
 
-/** Where "Live retrospective" goes. The Retrospectives list shows the team's live campaign today. The live page of
- * #1253 changes this one function to /insights/retrospectives/{campaign id}, which the page then gets as a prop. */
-function campaignLiveLink(teamId: number) {
-  return `/insights/retrospectives?team_id=${teamId}&status=live`;
+/** Where "Live retrospective" goes: the live page of the campaign that this block reads (#1494). */
+function campaignLiveLink(campaignId: number) {
+  return `/insights/retrospectives/${campaignId}`;
 }
 
 // What a reason code means to a person. Unknown is never shown as zero.
@@ -176,11 +175,10 @@ function Bottleneck({ data }: { data: CampaignHealthResponse }) {
 
 /** #1256: the campaign health block of the Overview Progress card. It only reads and links. It never applies anything. */
 export function CampaignHealth({
-  teamId,
   campaignId,
   state,
 }: {
-  teamId: number;
+  teamId: number; // the card passes it; the link follows the campaign, not the team
   campaignId: number;
   state: ReadState<CampaignHealthResponse>;
 }) {
@@ -189,7 +187,7 @@ export function CampaignHealth({
     <div className="space-y-2 border-t border-dashed pt-3 text-sm" role="group" aria-label="Campaign health" data-campaign-id={campaignId}>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h5 className="font-semibold">Campaign health</h5>
-        <Link className={anchor} to={campaignLiveLink(teamId)}>
+        <Link className={anchor} to={campaignLiveLink(campaignId)}>
           Live retrospective ›
         </Link>
       </div>

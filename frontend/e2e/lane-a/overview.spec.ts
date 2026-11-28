@@ -157,10 +157,14 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
       expect(page_fits, 'the page does not scroll sideways').toBe(true)
       expect(await contrastFailures(block)).toEqual([])
       if (process.env.E2E_SHOT_DIR) await card.screenshot({ path: `${process.env.E2E_SHOT_DIR}/health-${viewport.width}-${theme}.png` })
-      // The link works: it opens the Retrospectives list for this team's live campaigns.
+      // The link opens the live page of this campaign (#1494). The page reads its snapshot: a header-only answer keeps the
+      // isolated instance free of an unexpected 404 for the mocked campaign.
+      await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: {
+        schema_version: 1, campaign: { id: 41, selector: row.selector, status: 'active', started_at: row.started_at, finished_at: null,
+          team: row.team }, source: 'unavailable', frozen_at: null, snapshot: null, reason: 'no_snapshot' } }))
       await block.getByRole('link', { name: /Live retrospective/ }).click()
-      await expect(page).toHaveURL(new RegExp(`/insights/retrospectives\\?team_id=${team.id}&status=live`))
-      await expect(page.getByRole('main').getByText('health-check').first()).toBeVisible()
+      await expect(page).toHaveURL(/\/insights\/retrospectives\/41$/)
+      await expect(page.getByRole('heading', { name: /label:health-check/ })).toBeVisible()
     })
   }
 }

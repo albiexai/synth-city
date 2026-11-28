@@ -82,9 +82,22 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(block.getByText('Waiting for the Leader')).toBeInTheDocument()
     expect(block.getByText(/62% of waiting and process time · 9 items/)).toBeInTheDocument()
     expect(block.getByText(/^Last 4 hours/)).toBeInTheDocument()
-    // The link works today: the Retrospectives list, filtered to this team's live campaigns.
-    expect(block.getByRole('link', { name: /Live retrospective/ })).toHaveAttribute(
-      'href', '/insights/retrospectives?team_id=9&status=live')
+    // The link opens the live page of this campaign (#1494).
+    expect(block.getByRole('link', { name: /Live retrospective/ })).toHaveAttribute('href', '/insights/retrospectives/41')
+  })
+
+  it('links each team card to its own campaign, not to another one', () => {
+    const second = { ...preset, id: 10, name: 'other-team' } as unknown as AgentTeamPreset
+    const other = { ...summary(), preset_id: 10, description: 'The other team' }
+    render(
+      <MemoryRouter>
+        <CampaignProgress presets={[preset, second]} summaries={[summary(), other]}
+          health={{ 9: { campaignId: 41, state: read(health()) }, 10: { campaignId: 52, state: read(health()) } }} />
+      </MemoryRouter>,
+    )
+    const hrefOf = (name: RegExp) => within(screen.getByRole('article', { name })).getByRole('link', { name: /Live retrospective/ }).getAttribute('href')
+    expect(hrefOf(/Progress: The v4\.4 release/)).toBe('/insights/retrospectives/41')
+    expect(hrefOf(/Progress: The other team/)).toBe('/insights/retrospectives/52')
   })
 
   it('shows a recorded partial cost with its coverage and the members that are unknown', () => {
