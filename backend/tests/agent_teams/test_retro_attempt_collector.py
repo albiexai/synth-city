@@ -37,8 +37,8 @@ from app.services import factory_audit_service as audit
 from app.services.campaign_snapshot_service import MeasureCoverageEntry, _time_went
 from app.services.decision_wait_service import record_wait_ended, record_wait_started
 from app.services.github_dispatch_service import observe_work_lifecycle
-from app.services.retro_attempt_collector import _wait_facts, collect_team_attempts
-from app.services.retro_stage_engine import WaitFacts, breakdown
+from app.services.retro_attempt_collector import CollectedAttempt, _factory_spans, _wait_facts, collect_team_attempts
+from app.services.retro_stage_engine import AttemptWindow, WaitFacts, breakdown
 
 T0 = datetime(2026, 11, 20, 9, 0)
 LABEL = "from campaign membership; ready time not recorded"
@@ -867,3 +867,52 @@ async def test_a_resumed_observation_contributes_its_paused_stretch(db):
     await db.flush()
     (attempt,) = (await _collect(db, team)).attempts
     assert _factory(attempt) == [("observation_paused", 3, 18), ("observation_waiting", 2, 3)]
+
+
+
+# V1 review 6100440758: a failed attempt ends at 10 and its retry is dispatched at 20 (its window opens at 10)
+def _retry_pair(item):
+    first = CollectedAttempt(item_id=item.id, launch_attempt="L1", dispatched_at=_at(0), opened_at=_at(0),
+                             window=AttemptWindow(_at(0), _at(10)))
+    retry = CollectedAttempt(item_id=item.id, launch_attempt="L2", dispatched_at=_at(20), opened_at=_at(10),
+                             window=AttemptWindow(_at(10), _at(60)))
+    return first, retry
+
+
+def _event(kind, at, *, launch=None, op=None):
+    return SimpleNamespace(event_kind=kind, fact_time=_at(at), occurred_at=_at(at), operation_id=op or f"{kind}:{at}",
+                           after_values={}, context_snapshot={"launch_attempt": launch} if launch else {})
+
+
+async def test_a_limit_notice_counts_only_inside_its_attempts_dispatch(db):
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    events = [_event("effort_wait_started", 15),  # between the attempts: neither's limit
+              _event("ceiling_wait_started", 20, launch="L1"),  # names a launch that ended at 10
+              _event("effort_wait_started", 50), _event("provider_wait_started", 30, launch="L2"),
+              _event("provider_wait_ended", 36, launch="L2", op="provider_wait_ended:30")]
+    await _factory_spans(db, item, [first, retry], events, _at(60))
+    assert (first.limit_reached_at, retry.limit_reached_at) == (None, _at(50))
+    assert _factory(retry) == [("provider_blocked", 30, 36)]  # 6 of the retry's 30 minutes
+
+
+async def test_a_previous_dispatchs_observation_wait_stays_out_of_a_retry(db):
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    db.add(_observation(item, 2, deadline=3))  # no recorded end: it lasts to its deadline
+    await db.flush()
+    await _factory_spans(db, item, [first, retry], [_event("effort_wait_started", 50)], _at(60))
+    assert (_factory(first), _factory(retry)) == ([("observation_waiting", 2, 3)], [])
+
+
+async def test_an_earlier_dispatchs_observation_wait_ending_in_a_retry_stays_with_its_dispatch(db):
+    """Its recorded end is at 30, inside the retry; the wait opened in the first dispatch and is that dispatch's."""
+    team, (item,) = await _team(db)
+    first, retry = _retry_pair(item)
+    row = _observation(item, 2, status="ended")
+    db.add(row)
+    await db.flush()
+    ended = _event("observation_wait_ended", 30)
+    ended.after_values = {"status": "ended", "wait_pause_id": row.id}
+    await _factory_spans(db, item, [first, retry], [ended, _event("effort_wait_started", 50)], _at(60))
+    assert (_factory(first), _factory(retry)) == ([("observation_waiting", 2, 10)], [])

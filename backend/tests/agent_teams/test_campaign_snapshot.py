@@ -1245,6 +1245,10 @@ async def test_factory_evidence_changes_miss_the_snapshot_cache(db, world):
     campaign = await _ci_campaign(db, world)
     first = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is first  # cached
+    db.add(OperationsFinding(kind="poll_rolled_back", subject="repo:elsewhere/unwatched", detail="d", status="open",
+                             occurrences=1, first_seen_at=T0, last_seen_at=T0))
+    await db.commit()
+    assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is first  # not this campaign's
     finding = OperationsFinding(kind="poll_rolled_back", subject="repo:o/a1", detail="d", status="open", occurrences=1,
                                 first_seen_at=T0, last_seen_at=T0)
     db.add(finding)

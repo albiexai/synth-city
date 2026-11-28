@@ -495,10 +495,18 @@ async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], e
     ends = _ends(events)
 
     def holder(event, family: str) -> CollectedAttempt | None:
-        if family in ("ceiling", "provider"):
-            return by_key.get((event.context_snapshot or {}).get("launch_attempt"))
         at = _when(event)
-        return next((a for a in attempts if _naive(a.opened_at or a.dispatched_at) <= at <= a.window.end), None)
+        named = by_key.get((event.context_snapshot or {}).get("launch_attempt"))
+        if family == "provider":
+            return named
+        if family == "pause":
+            return next((a for a in attempts if _naive(a.opened_at or a.dispatched_at) <= at <= a.window.end), None)
+        # A limit notice belongs to the attempt whose dispatch it falls in; a ceiling must also name it, and an effort
+        # notice at a retry boundary goes to the later dispatch (V1 review 6100440758).
+        live = [a for a in attempts if _naive(a.dispatched_at) <= at <= a.window.end]
+        if family == "ceiling":
+            return named if any(named is a for a in live) else None
+        return max(live, key=lambda a: _naive(a.dispatched_at), default=None)
 
     reached: dict[int, datetime] = {}
     own: dict[int, list[tuple[str, datetime, datetime]]] = defaultdict(list)
@@ -520,12 +528,12 @@ async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], e
         pause_id = (event.after_values or {}).get("wait_pause_id") if event.event_kind == "observation_wait_ended" else None
         if pause_id is not None:
             waiting_ended[pause_id] = min(waiting_ended.get(pause_id, _when(event)), _when(event))
-    shared = []
+    shared, waiting = [], []
     for row in (await db.execute(_columns(GithubOwnerObservationPause).where(
             GithubOwnerObservationPause.work_item_id == item.id))).all():
         ends_at = [t for t in (waiting_ended.get(row.id), _naive(row.paused_at) if row.paused_at else None) if t]
-        waiting_end = min(ends_at) if ends_at else (as_of if row.status == "waiting" else _naive(row.deadline))
-        shared.append(("observation_waiting", _naive(row.created_at), min(waiting_end, as_of)))
+        waiting_end = min(ends_at) if ends_at else _naive(row.deadline)  # unrecorded: it blocks to its deadline only
+        waiting.append(("observation_waiting", _naive(row.created_at), min(waiting_end, as_of)))
         paused_end = _naive(row.resumed_at) if row.resumed_at else (as_of if row.status == "paused" else None)
         if row.paused_at and paused_end is not None:
             shared.append(("observation_paused", _naive(row.paused_at), min(paused_end, as_of)))
@@ -539,7 +547,9 @@ async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], e
     for attempt in attempts:
         low, high = _naive(attempt.dispatched_at), attempt.window.end
         attempt.limit_reached_at = reached.get(id(attempt))
-        attempt.factory_spans = [(source, max(start, low), min(end, high)) for source, start, end in own[id(attempt)] + shared
+        mine = [span for span in waiting if span[1] >= low]  # a wait opened in an earlier dispatch is that dispatch's
+        attempt.factory_spans = [(source, max(start, low), min(end, high))
+                                 for source, start, end in own[id(attempt)] + shared + mine
                                  if max(start, low) < min(end, high)]
 
 

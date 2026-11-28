@@ -411,6 +411,9 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
              .join(FactoryContextKey, _lifetime(campaign.team_context_key)))
     scopes = select(TeamGithubScope.id).join(FactoryContextKey, _lifetime(campaign.team_context_key))
     watches = select(GithubRequiredCheckWatch.id).where(GithubRequiredCheckWatch.work_item_id.in_(items))
+    repositories = [f"repo:{owner}/{name}".lower() for owner, name in (await db.execute(
+        select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
+        .join(FactoryContextKey, _lifetime(campaign.team_context_key)))).all()]
     reads = [
         select(GithubCheckRunHistory.repository, GithubCheckRunHistory.check_run_id, GithubCheckRunHistory.head_sha,
                GithubCheckRunHistory.pr_number, GithubCheckRunHistory.check_name, GithubCheckRunHistory.app_slug,
@@ -444,7 +447,8 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
         .where(GithubOwnerObservationPause.work_item_id.in_(items)).order_by(GithubOwnerObservationPause.id),
         select(OperationsFinding.id, OperationsFinding.subject, OperationsFinding.status, OperationsFinding.first_seen_at,
                OperationsFinding.resolved_at)
-        .where(OperationsFinding.kind == "poll_rolled_back").order_by(OperationsFinding.id),
+        .where(OperationsFinding.kind == "poll_rolled_back", func.lower(OperationsFinding.subject).in_(repositories))
+        .order_by(OperationsFinding.id),  # this lifetime's repositories only (V1 review 6100440758)
         select(GithubApprovalRequest.id, GithubApprovalRequest.request_kind, GithubApprovalRequest.status,
                GithubApprovalRequest.created_at, GithubApprovalRequest.decided_at,
                GithubApprovalRequest.owner_member_id)
