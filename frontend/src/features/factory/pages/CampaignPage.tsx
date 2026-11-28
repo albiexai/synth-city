@@ -24,7 +24,7 @@ function Header({ data, onRefresh }: { data: CampaignPageResponse; onRefresh: ()
   const { campaign, snapshot } = data;
   return (
     <header className="space-y-2">
-      <nav aria-label="Breadcrumb" className="text-sm text-muted-foreground">
+      <nav aria-label="Breadcrumb" className="min-w-0 text-sm text-muted-foreground wrap-anywhere">
         <Link className={anchor} to="/insights/retrospectives">Retrospectives</Link> › {campaign.selector}
       </nav>
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -51,15 +51,31 @@ function Header({ data, onRefresh }: { data: CampaignPageResponse; onRefresh: ()
   );
 }
 
-/** One note for a campaign that began before a measure was recorded. The tiles that need it read unknown. */
+const MEASURES: Record<string, string> = {
+  check_runs: "check runs",
+  merge_path: "merge path",
+  rate_limit_windows: "rate limits",
+  pull_request_facts: "pull request facts",
+  decision_waits: "waits on decisions",
+};
+const WHY: Record<string, string> = {
+  before_recording: "ran before recording began",
+  recording_not_installed: "recording is not installed",
+};
+
+/** One note, naming only the measures that were not recorded for all of this campaign, with their reasons. */
 function Recording({ data }: { data: CampaignPageResponse }) {
   const gaps = data.snapshot?.recorded_coverage.filter((entry) => !entry.covered) ?? [];
   if (gaps.length === 0) return null;
-  const before = gaps.some((entry) => entry.reason === "before_recording");
+  const before = gaps.every((entry) => entry.reason === "before_recording");
+  const named = gaps.map((entry) => {
+    const why = entry.reason ? WHY[entry.reason] ?? entry.reason.replaceAll("_", " ") : null;
+    return `${MEASURES[entry.measure] ?? entry.measure.replaceAll("_", " ")}${why ? ` (${why})` : ""}`;
+  });
   return (
-    <p role="note" className="rounded border p-3 text-sm">
-      <strong>{before ? "Recorded before 4.4." : "Recording is not installed."}</strong>{" "}
-      Waits, checks and rate limits were not recorded for all of this campaign, so the tiles that need them show unknown.
+    <p role="note" className="rounded border p-3 text-sm wrap-anywhere">
+      <strong>{before ? "Recorded before 4.4." : "Recording is incomplete."}</strong>{" "}
+      Not recorded for all of this campaign: {named.join(", ")}. The tiles that need them show unknown.
       Counts and item time are shown.
     </p>
   );

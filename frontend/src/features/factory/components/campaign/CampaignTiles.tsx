@@ -38,6 +38,10 @@ function Tile({ name, children }: { name: string; children: React.ReactNode }) {
   );
 }
 
+/** What a figure's own sample says about it: a partial one gives how many outcomes are unknown. */
+const caveat = (metric: SnapshotMetric) =>
+  metric.coverage === "full" ? "" : ` (partial${metric.unknown_count > 0 ? `, ${metric.unknown_count} unknown` : ""})`;
+
 const named = (snapshot: CampaignSnapshot, name: string) => snapshot.metrics.find((metric) => metric.name === name) ?? null;
 
 /** A recorded count with its unknown outcomes: a partial count says how many are unknown. */
@@ -62,8 +66,8 @@ function Merged({ snapshot }: { snapshot: CampaignSnapshot }) {
   const unknown = merged?.unknown_count ?? 0;
   const parts = [
     percent,
-    deferred?.value != null ? `${deferred.value} deferred` : "deferred: unknown",
-    closed?.value != null ? `${closed.value} closed without delivery` : "closed without delivery: unknown",
+    deferred?.value != null ? `${deferred.value} deferred${caveat(deferred)}` : "deferred: unknown",
+    closed?.value != null ? `${closed.value} closed without delivery${caveat(closed)}` : "closed without delivery: unknown",
   ].filter(Boolean);
   return (
     <Tile name="Merged against scope">
@@ -80,22 +84,32 @@ function Merged({ snapshot }: { snapshot: CampaignSnapshot }) {
 
 function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
   const item = snapshot.item_time;
-  const bands = item?.bands.filter((row) => row.timed > 0 && row.median_seconds !== null) ?? [];
+  const occupied = item?.bands.filter((row) => row.items > 0 || row.timed > 0) ?? [];
+  const timed = (row: (typeof occupied)[number]) => row.timed > 0 && row.median_seconds !== null;
   return (
     <Tile name="Item time, dispatch to merge">
-      {!item || bands.length === 0 ? (
+      {!item || !occupied.some(timed) ? (
         <Unknown reasons={item ? (item.unknown_reasons.length ? item.unknown_reasons : ["no_timed_items"]) : ["snapshot_without_item_time"]} />
       ) : (
         <>
           <ul className="space-y-1">
-            {bands.map((row) => (
+            {occupied.map((row) => (
               <li key={row.band}>
-                <strong className="text-lg">{formatDuration(row.median_seconds!)}</strong>{" "}
-                <span className="text-xs text-muted-foreground">median</span>
-                <Note>
-                  {row.band} lines · p85 {row.p85_seconds === null ? "unknown" : formatDuration(row.p85_seconds)} · n = {row.timed}
-                  {row.small_sample && " · small sample"}
-                </Note>
+                {timed(row) ? (
+                  <>
+                    <strong className="text-lg">{formatDuration(row.median_seconds!)}</strong>{" "}
+                    <span className="text-xs text-muted-foreground">median</span>
+                    <Note>
+                      {row.band} lines · p85 {row.p85_seconds === null ? "unknown" : formatDuration(row.p85_seconds)} · n = {row.timed}
+                      {row.small_sample && " · small sample"}
+                      {row.coverage !== "full" && ` · ${row.coverage}`}
+                    </Note>
+                  </>
+                ) : (
+                  <Note>
+                    {row.band} lines: <em>unknown</em> · {reasonsText(row.unknown_reasons)} · {row.timed} of {row.items} timed
+                  </Note>
+                )}
               </li>
             ))}
           </ul>
@@ -135,8 +149,8 @@ function Cost({ cost }: { cost: HealthCost }) {
 
 function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
   const friction = snapshot.friction;
-  const merged = named(snapshot, "merged");
   const none = <Unknown reasons={["snapshot_without_friction"]} />;
+  const hand = friction?.hand_merges ?? null;
   const waits = friction?.decision_waits ?? null;
   const seconds = friction?.decision_wait_seconds ?? null;
   return (
@@ -144,11 +158,12 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
       <Tile name="Hand merges">
         {friction === null ? none : (
           <>
-            <Count metric={friction.hand_merges} />
-            {friction.hand_merges.value !== null && (
-              <span className="text-sm text-muted-foreground"> of {merged?.value ?? "an unknown number of"} merges</span>
+            <Count metric={hand} />
+            {hand?.value != null && (
+              <span className="text-sm text-muted-foreground"> of {hand.sample_count} pull requests classified</span>
             )}
-            <Note>merged by a person, not Synth City</Note>
+            {hand?.value != null && hand.unknown_count > 0 && <Note>{hand.unknown_count} unknown · {reasonsText(hand.unknown_reasons)}</Note>}
+            <Note>merged outside Synth City, by a person or a bot</Note>
           </>
         )}
       </Tile>
@@ -156,10 +171,14 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
         {friction === null ? none : (
           <>
             <Count metric={waits} />
-            {waits?.value != null && (
-              <span className="text-sm text-muted-foreground">
-                {" "}{seconds?.value != null ? formatDuration(seconds.value) : "time unknown"}
-              </span>
+            {waits?.value != null && seconds?.value != null && (
+              <span className="text-sm text-muted-foreground"> {formatDuration(seconds.value)}{caveat(seconds)}</span>
+            )}
+            {waits?.value != null && seconds?.value == null && (
+              <Note>time <em>unknown</em> · {reasonsText(seconds?.unknown_reasons ?? [])}</Note>
+            )}
+            {waits?.value != null && seconds?.value != null && seconds.coverage !== "full" && (
+              <Note>time: {reasonsText(seconds.unknown_reasons)}</Note>
             )}
           </>
         )}

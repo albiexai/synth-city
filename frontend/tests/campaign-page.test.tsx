@@ -174,22 +174,56 @@ describe("the five headline tiles", () => {
     expect(cost).toHaveTextContent(/B3 unknown: its harness is not read yet/)
   })
 
-  it("shows hand merges against merges and the waits on a decision with their time", async () => {
-    open(page())
+  it("shows hand merges against the classified pull requests, not the delivered issues", async () => {
+    open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 2, { counting_unit: "pull_request", sample_count: 39 }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(tile("Hand merges")).toHaveTextContent(/2\s*of 41 merges/)
-    expect(tile("Hand merges")).toHaveTextContent(/merged by a person, not Synth City/)
+    expect(tile("Hand merges")).toHaveTextContent(/2\s*of 39 pull requests/)
+    expect(tile("Hand merges")).toHaveTextContent(/merged outside Synth City, by a person or a bot/)
+    expect(tile("Hand merges")).not.toHaveTextContent(/of 41/) // 41 is the delivered issues: two can share one pull request
     expect(tile("Waits on a decision")).toHaveTextContent(/23/)
     expect(tile("Waits on a decision")).toHaveTextContent(/6 h 48 min/)
   })
-
-  it("says the merge total is unknown when hand merges are known but merged is not", async () => {
-    open(page({ snapshot: snapshot({ metrics: [metric("issues_in_scope", 63), metric("merged", null)] }) }))
+  it("says how many pull requests are classified and how many are unknown when hand merges are partial", async () => {
+    open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 1, {
+      counting_unit: "pull_request", sample_count: 3, coverage: "partial", unknown_count: 2, unknown_reasons: ["merge_path_unknown"] }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(tile("Hand merges")).toHaveTextContent(/of an unknown number of merges/)
-    expect(tile("Hand merges")).not.toHaveTextContent(/of 0 merges/)
+    expect(tile("Hand merges")).toHaveTextContent(/1\s*partial\s*of 3 pull requests classified/)
+    expect(tile("Hand merges")).toHaveTextContent(/partial/)
+    expect(tile("Hand merges")).toHaveTextContent(/2 unknown · merge path unknown/)
+  })
+  it("keeps an occupied size band whose timing is unknown, with its n and its reason", async () => {
+    open(page({ snapshot: snapshot({ item_time: { items: 2, timed: 1, coverage: "partial", unknown_reasons: ["delivery_history_missing"],
+      bands: [band({ items: 1, timed: 1 }), band({ band: "101-400", items: 1, timed: 0, median_seconds: null, p85_seconds: null,
+        coverage: "partial", unknown_reasons: ["delivery_history_missing"] })] } }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    const time = tile("Item time, dispatch to merge")
+    expect(time).toHaveTextContent("38 min")
+    expect(time).toHaveTextContent(/101-400 lines: unknown · delivery history missing · 0 of 1 timed/)
+  })
+
+  it("keeps the coverage and the unknown count with each secondary figure", async () => {
+    const partial = { coverage: "partial", unknown_count: 2, unknown_reasons: ["delivery_history_missing"] }
+    open(page({ snapshot: snapshot({ metrics: [metric("issues_in_scope", 63), metric("merged", 41), metric("deferred", 3),
+      metric("closed_without_delivery", 1, partial)],
+    friction: friction({ decision_wait_seconds: metric("decision_wait_seconds", 24480, { coverage: "partial", unknown_count: 1,
+      unknown_reasons: ["wait_attribution_incomplete"] }) }) }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    expect(tile("Merged against scope")).toHaveTextContent(/1 closed without delivery \(partial, 2 unknown\)/)
+    expect(tile("Merged against scope")).toHaveTextContent(/3 deferred(?! \()/) // a full count carries no note
+    expect(tile("Waits on a decision")).toHaveTextContent(/6 h 48 min \(partial, 1 unknown\)/)
+  })
+
+  it("says the wait time is unknown, with its reason, when the count is known and the duration is not", async () => {
+    open(page({ snapshot: snapshot({ friction: friction({ decision_wait_seconds: metric("decision_wait_seconds", null,
+      { unknown_reasons: ["wait_attribution_incomplete"] }) }) }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    expect(tile("Waits on a decision")).toHaveTextContent(/23/)
+    expect(tile("Waits on a decision")).toHaveTextContent(/time unknown · wait attribution incomplete/)
   })
 
   it("shows both friction tiles as unknown, never zero, for a version that has no friction section", async () => {
@@ -272,6 +306,37 @@ describe("the page states", () => {
     open(page({ source: "unavailable", snapshot: null, reason: "snapshot_invalid" }))
     mount()
     expect(await screen.findByText(/No snapshot is available/)).toHaveTextContent("the stored snapshot cannot be read")
+  })
+
+  it("names only the measures that were not recorded, in one notice", async () => {
+    const entry = (measure: string, covered: boolean, reason: string | null) => ({ measure, started_at: "2026-11-20T00:00:00", covered, reason })
+    open(page({ snapshot: snapshot({ recorded_coverage: [entry("check_runs", true, null), entry("decision_waits", true, null),
+      entry("rate_limit_windows", false, "before_recording")] }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    const note = screen.getByRole("note")
+    expect(screen.getAllByRole("note")).toHaveLength(1)
+    expect(note).toHaveTextContent(/rate limits \(ran before recording began\)/)
+    expect(note).not.toHaveTextContent(/check runs|waits on decisions/)
+  })
+
+  it("says recording is incomplete, not before 4.4, when a recorder is not installed", async () => {
+    open(page({ snapshot: snapshot({ recorded_coverage: [
+      { measure: "merge_path", started_at: null, covered: false, reason: "recording_not_installed" }] }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    expect(screen.getByRole("note")).toHaveTextContent(/Recording is incomplete\./)
+    expect(screen.getByRole("note")).toHaveTextContent(/merge path \(recording is not installed\)/)
+    expect(screen.queryByText(/Recorded before 4\.4/)).not.toBeInTheDocument()
+  })
+
+  it("wraps a long unbroken selector in the breadcrumb and the title", async () => {
+    const selector = "label:" + "release-candidate-".repeat(3)
+    open(page({ campaign: { ...page().campaign, selector } }))
+    mount()
+    const title = await screen.findByRole("heading", { name: new RegExp(selector) })
+    expect(title.className).toMatch(/wrap-anywhere/)
+    expect(screen.getByRole("navigation", { name: "Breadcrumb" }).className).toMatch(/wrap-anywhere/)
   })
 
   it("gives one note for a campaign recorded before 4.4 and keeps the counts", async () => {
