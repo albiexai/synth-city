@@ -431,6 +431,58 @@ export type SnapshotFriction = {
   hand_merges: SnapshotMetric;
   decision_waits: SnapshotMetric;
   decision_wait_seconds: SnapshotMetric;
+  outside_merges?: { artifact: string; merged_by: string | null; merged_by_type: string | null }[];
+  rate_limited_time?: SnapshotMetric;
+  agent_errors?: SnapshotMetric;
+};
+export type SnapshotCheckIdentity = {
+  repository: string;
+  app_id: number | null;
+  app_slug: string | null;
+  check_name: string;
+};
+export type SnapshotCheckMeasure = SnapshotCheckIdentity & {
+  median_seconds: SnapshotMetric;
+  p85_seconds: SnapshotMetric;
+  queue_seconds: SnapshotMetric;
+  runner_seconds: SnapshotMetric;
+};
+export type SnapshotCheckOutcome = SnapshotCheckIdentity & {
+  reruns: SnapshotMetric;
+  flaky_heads: SnapshotMetric;
+};
+export type SnapshotCI = {
+  observed_checks: SnapshotMetric;
+  required_checks: SnapshotCheckMeasure[];
+  non_required_checks: SnapshotCheckMeasure[];
+  check_outcomes: SnapshotCheckOutcome[];
+  slowest_required_check: SnapshotCheckMeasure | null;
+  item_time_share: SnapshotMetric;
+  queue_under_load: {
+    quiet_queue_seconds: SnapshotMetric;
+    loaded_queue_seconds: SnapshotMetric;
+  };
+};
+export type TimeWentGroup = "waiting" | "process" | "active";
+export type TimeWentStage = {
+  group: TimeWentGroup;
+  stage: string;
+  actor: string;
+  share_seconds: number;
+  attempts: number;
+  coverage: HealthCoverage;
+};
+export type SnapshotTimeWent = {
+  items: number;
+  attempts: number;
+  unknown_items: number;
+  total_seconds: number | null;
+  groups: Partial<Record<TimeWentGroup, number | null>>;
+  group_coverage?: Partial<Record<TimeWentGroup, HealthCoverage>>;
+  unaccounted_seconds: number | null;
+  stages: TimeWentStage[];
+  coverage: HealthCoverage;
+  unknown_reasons: string[];
 };
 export type SnapshotMarkerSide = { items: number; median_seconds: number | null; small_sample: boolean };
 export type SnapshotFlow = {
@@ -483,7 +535,9 @@ export type CampaignSnapshot = {
   metrics: SnapshotMetric[];
   recorded_coverage: SnapshotRecordedCoverage[];
   item_time: HealthItemTime | null;
+  time_went?: SnapshotTimeWent | null;
   friction: SnapshotFriction | null;
+  ci?: SnapshotCI | null;
   cost?: HealthCost | null;
   bottlenecks?: CampaignBottlenecksSection | null;
   flow?: SnapshotFlow | null;
