@@ -10,7 +10,7 @@ from app.api.v1 import campaigns as routes
 from app.config import settings
 from app.database import get_db
 from app.main import app
-from app.models.database import Campaign, CampaignSnapshot
+from app.models.database import Campaign, CampaignSnapshot, FactoryAuditEvent
 from app.services import campaign_finish_service as finish
 from app.services import campaign_record_service as records
 from app.services import campaign_snapshot_service as snapshots
@@ -21,6 +21,7 @@ from tests.test_audit_via import SESSION_TOKEN, _session
 pytestmark = pytest.mark.asyncio
 OPERATOR_KEY = "campaign-finish-test-operator-key"
 OPEN = [["o/a1", 1]]
+OPEN_ISSUE = {"repo": "o/a1", "issue_number": 1, "title": "Issue 1", "state": "open"}
 
 
 @pytest_asyncio.fixture
@@ -57,9 +58,13 @@ async def start(client, campaign, expected=OPEN, **kwargs):
 
 
 async def test_finish_requires_direct_operator_and_confirmation(client, db, campaign, tmp_path):
+    refusal = await client.get(path(campaign), headers={"X-Synth-City-Operator-Token": ""})
+    assert refusal.status_code == 401 and "operator_token_required" in refusal.text
     refusal = await start(client, campaign, headers={"X-Synth-City-Operator-Token": "wrong"})
     assert refusal.status_code == 401
     await _session(db, tmp_path)
+    refusal = await client.get(path(campaign), headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    assert refusal.status_code == 403 and "director_action_not_via_mail" in refusal.text
     refusal = await start(client, campaign, headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
     assert refusal.status_code == 403 and "director_action_not_via_mail" in refusal.text
     refusal = await client.post(path(campaign), json={"expected_open_issues": OPEN})
@@ -72,7 +77,7 @@ async def test_finish_requires_direct_operator_and_confirmation(client, db, camp
 async def test_finish_requires_current_complete_open_issue_observation(client, db, campaign, github):
     preview = await client.get(path(campaign))
     assert preview.status_code == 200, preview.text
-    assert preview.json()["open_issues"] == [dict(repo="o/a1", issue_number=1, title="Issue 1", state="open")]
+    assert preview.json()["open_issues"] == [OPEN_ISSUE]
     github.labelled["a2"].append(_issue("a2", 3))
     refusal = await start(client, campaign)
     assert refusal.status_code == 409 and "campaign_finish_preview_changed" in refusal.text
@@ -89,8 +94,13 @@ async def test_first_freeze_survives_restart_and_keeps_early_open_issues(client,
     assert result.status_code == 200, result.text
     started = result.json()
     assert started["status"] == "finishing"
-    assert (await start(client, campaign)).json() == started
+    assert started["open_issues"] == [OPEN_ISSUE]
     github.labelled["a1"][0]["state"] = "closed"
+    reads = github.read.copy()
+    assert (await start(client, campaign)).json() == started
+    preview = await client.get(path(campaign))
+    assert preview.status_code == 200 and preview.json() == started
+    assert github.read == reads
     campaign_id = campaign.id
     engine, maker = await _second_session(tmp_path)
     try:
@@ -99,11 +109,20 @@ async def test_first_freeze_survives_restart_and_keeps_early_open_issues(client,
             assert stored.status == "finishing" and stored.finished_at is None
             staged = await finish.staged_snapshot(restarted, campaign_id)
             assert staged.id == started["staged_snapshot_id"]
-            assert staged.payload["early_open_issues"] == started["open_issues"]
+            assert staged.payload["early_open_issues"] == [OPEN_ISSUE]
+            assert await finish.preview(restarted, campaign_id, github) == started
+            assert github.read == reads
             assert await snapshots.latest(restarted, campaign_id) is None
-            with pytest.raises(records.CampaignError, match="campaign_finish_director_only"):
-                await finish.freeze(restarted, campaign_id, actor=SYSTEM)
+            for actor in (SYSTEM, OPERATOR | {"via": "mail_tool"}):
+                with pytest.raises(records.CampaignError, match="campaign_finish_director_only"):
+                    await finish.freeze(restarted, campaign_id, actor=actor)
             assert stored.status == "finishing"
+            finishing_events = await restarted.scalars(select(FactoryAuditEvent).where(
+                FactoryAuditEvent.event_kind == "campaign_finishing",
+                FactoryAuditEvent.correlation_id == f"campaign:{campaign_id}",
+            ))
+            (finishing_event,) = finishing_events.all()
+            assert finishing_event.after_values == {"status": "finishing"}
 
         async def freeze():
             async with maker() as worker:
@@ -111,13 +130,15 @@ async def test_first_freeze_survives_restart_and_keeps_early_open_issues(client,
 
         first, second = await asyncio.gather(freeze(), freeze())
         assert first == second == await freeze()
-        assert first.model_dump(mode="json")["early_open_issues"] == started["open_issues"]
+        assert first.model_dump(mode="json")["early_open_issues"] == [OPEN_ISSUE]
         async with maker() as restarted:
             stored = await restarted.get(Campaign, campaign_id)
             assert stored.status == "finished" and stored.finished_at is not None
+            assert stored.finished_by == OPERATOR["actor_reference"]
             final = await snapshots.latest(restarted, campaign_id)
             assert final.version == 1
             assert final.payload == staged.payload
+            assert final.payload["early_open_issues"] == [OPEN_ISSUE]
             versions = await restarted.scalars(select(CampaignSnapshot.version).where(
                 CampaignSnapshot.campaign_id == campaign_id).order_by(CampaignSnapshot.version))
             assert versions.all() == [0, 1]
