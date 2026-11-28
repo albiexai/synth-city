@@ -977,7 +977,7 @@ async def test_friction_uses_scoped_merge_path_waits_and_errors_through_the_cuto
 async def test_ci_friction_are_additive_to_older_frozen_snapshots(db, world, version, sections_to_omit):
     campaign = await _campaign(db, world, recording=None)
     new = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
-    assert new.calculation_version == "campaign-snapshot-v8"
+    assert new.calculation_version == snapshots.CALCULATION_VERSION
     assert new.size is not None
     assert new.ci.item_time_share.value is None
     assert new.friction.decision_waits.value is None and new.friction.agent_errors.value is None
