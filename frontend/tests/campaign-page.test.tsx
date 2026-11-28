@@ -397,3 +397,54 @@ describe("the page states", () => {
     expect(tile("Waits on a decision")).toHaveTextContent(/unknown · ran before recording began/)
   })
 })
+
+describe("flow and size", () => {
+  it.each(["live", "frozen"])("shows weeks, marker samples, size coverage and team-wide Mail on %s reads", async (source) => {
+    const flow = {
+      merges: 2, unknown_merges: 1, coverage: "partial", marker_coverage: "partial",
+      unknown_reasons: ["merge_time_not_recorded"],
+      weeks: [{ week_start: "2026-11-23", merges: 2, partial: true }],
+      markers: [{ at: "2026-11-27T10:00:00Z", source: "test", fields: ["effort_limit_minutes"],
+        before: { items: 2, median_seconds: 1800, small_sample: true },
+        after: { items: 0, median_seconds: null, small_sample: false }, straddling: 1, unknown: 1 }],
+    };
+    const measure = { items: 2, median: 12.5, largest: 20, unknown: 1, coverage: "partial",
+      unknown_reasons: ["pull_request_facts_missing"] };
+    const size = { prs_merged: 2, prs_coverage: "partial", unknown_prs: 1, lines: measure,
+      files: { ...measure, items: 0, median: null, largest: null, coverage: "unavailable" },
+      team_size: 6, team_size_basis: "current_configured_slots_including_disabled",
+      model_changes: null, member_changes: null, changes_reason: "slot_history_not_recorded",
+      mail_messages: 3, mail_by_role: [{ role: "leader", messages: 3 }],
+      mail_scope: "team", mail_excludes: "campaign_asks_and_replies",
+      coverage: "partial", unknown_reasons: [] };
+    open(page({ source, frozen_at: source === "frozen" ? AS_OF : null, snapshot: snapshot({ flow, size }) }));
+    mount();
+    const flowRegion = await screen.findByRole("region", { name: "Flow" });
+    fireEvent.click(within(flowRegion).getByText("Weekly merge counts"));
+    expect(flowRegion).toHaveTextContent("2 observed merges · partial week");
+    expect(flowRegion).toHaveTextContent("1 merge without a recorded week");
+    expect(flowRegion).toHaveTextContent("30 min · n = 2");
+    expect(flowRegion).toHaveTextContent("Small sample");
+    expect(flowRegion).toHaveTextContent("Unknown · n = 0");
+    expect(flowRegion).toHaveTextContent("Excluded 1 across the change and 1 with unknown time");
+    const href = within(flowRegion).getByRole("link", { name: "Audit log for configuration changes" }).getAttribute("href")!;
+    expect(new URL(href, window.location.origin).searchParams.get("campaignTeam")).toBe("9");
+    const sizeRegion = screen.getByRole("region", { name: "Size" });
+    expect(sizeRegion).toHaveTextContent("2 · lower bound · 1 unresolved");
+    expect(sizeRegion).toHaveTextContent("Median 12.5 · largest 20");
+    expect(sizeRegion).toHaveTextContent("Median unknown · largest unknown");
+    expect(sizeRegion).toHaveTextContent("6 · includes disabled slots");
+    expect(sizeRegion).toHaveTextContent("slot history not recorded");
+    expect(sizeRegion).toHaveTextContent("3 · team-wide · excludes campaign asks and replies");
+    expect(within(sizeRegion).getByRole("list", { name: "Agent Mail by sender role" })).toHaveTextContent("leader 3");
+  });
+
+  it("labels old snapshots unknown without generating zero counts", async () => {
+    open(page({ source: "frozen", snapshot: snapshot({ flow: null }) }));
+    mount();
+    const flow = await screen.findByRole("region", { name: "Flow" });
+    expect(flow).toHaveTextContent("Unknown · flow was not recorded");
+    expect(within(flow).queryByRole("figure")).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Size" })).toHaveTextContent("Unknown · size was not recorded");
+  });
+});
