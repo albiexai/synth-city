@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import type { CampaignSnapshot, HealthBottleneckStage, HealthBottleneckWindow } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
+import type { AskRole } from "./AskDialog";
 
 // #1493 (#1253 piece 4): the top bottlenecks of the live campaign page (design sections 5 and 8). The ranking and its
 // thresholds are the snapshot's. This section shows them with their evidence, over the whole campaign so far. It names
@@ -76,9 +77,9 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
   ].join("\n");
 }
 
-function Card({ rank, stage, window, minShare, minItems, teamId, isNew }: {
+function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk }: {
   rank: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
-  teamId: number | null; isNew: boolean;
+  teamId: number | null; isNew: boolean; onAsk?: (role: AskRole, question: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);
@@ -124,6 +125,12 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew }: {
         <Button variant="outline" size="sm" className="min-h-11" onClick={() => void copy()}>Copy evidence</Button>
         {copied && <span role="status" className="text-xs text-muted-foreground">Copied</span>}
         <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>
+        {onAsk && (["leader", "supervisor"] as const).map((role) => (
+          <Button key={role} variant="outline" size="sm" className="min-h-11"
+            onClick={() => onAsk(role, `About the bottleneck: ${stageLabel(stage)}.`)}>
+            Ask the {role === "leader" ? "Leader" : "Supervisor"} about this
+          </Button>
+        ))}
       </div>
       {manual && (
         <textarea readOnly aria-label="Evidence to copy" value={body} rows={9} onFocus={(event) => event.currentTarget.select()}
@@ -133,7 +140,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew }: {
   );
 }
 
-export function Bottlenecks({ snapshot, campaignId, teamId }: { snapshot: CampaignSnapshot; campaignId: number; teamId: number | null }) {
+export function Bottlenecks({ snapshot, campaignId, teamId, onAsk }: { snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; onAsk?: (role: AskRole, question: string) => void }) {
   const section = snapshot.bottlenecks ?? null;
   const window = section?.whole_campaign ?? null;
   // The stage that the Director saw last time, read once for this view. A change shows only on a complete read.
@@ -168,7 +175,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId }: { snapshot: Campai
               <div className="space-y-2">
                 {window.stages.slice(0, SHOWN).map((stage, index) => (
                   <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
-                    minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} />
+                    minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} onAsk={onAsk} />
                 ))}
               </div>
               {window.stages.length > SHOWN && (

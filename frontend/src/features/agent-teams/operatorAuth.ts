@@ -1,6 +1,17 @@
 import { clearSessionStorageValue, migrateBrowserStorage, PRODUCT_STORAGE_KEYS } from '@/lib/browserStorageMigration'
 
 const OPERATOR_TOKEN_KEY = PRODUCT_STORAGE_KEYS.operator
+// Sent on this window whenever the key is stored or cleared, so a control that shows only with a key can follow it.
+const OPERATOR_TOKEN_EVENT = 'synth-city:operator-token'
+
+function announce(): void {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(OPERATOR_TOKEN_EVENT))
+}
+
+export function subscribeOperatorToken(listener: () => void): () => void {
+  window.addEventListener(OPERATOR_TOKEN_EVENT, listener)
+  return () => window.removeEventListener(OPERATOR_TOKEN_EVENT, listener)
+}
 
 function storage(): Storage | null {
   migrateBrowserStorage()
@@ -30,6 +41,7 @@ export function setOperatorToken(token: string): void {
   } catch {
     return
   }
+  announce()
 }
 
 export function clearOperatorToken(): void {
@@ -38,4 +50,5 @@ export function clearOperatorToken(): void {
   } catch {
     return
   }
+  announce()
 }

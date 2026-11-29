@@ -1,10 +1,11 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { ApiHttpError } from "@/lib/api";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignPageResponse, RepositoryDetailResponse } from "@/types/factory";
 import { AgentViews } from "../components/campaign/AgentViews";
+import { AskDialog, type AskRole } from "../components/campaign/AskDialog";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
@@ -22,6 +23,7 @@ import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
 import { useObservation, type ReadState } from "../reads";
+import { useOperatorKeyStored } from "../useOperatorKeyStored";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.
 
@@ -121,7 +123,8 @@ type Around = {
   picker?: ReactNode; notes?: string[]; repository?: string | null; header?: CampaignPageResponse | null;
   waiting?: string | null; // a read is pending: no figure of another view is shown meanwhile
   failed?: string | null; // the read of this repository failed: a retryable state within the chosen scope
-  asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views, read only
+  asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views
+  ask?: (role: AskRole, question?: string) => void; // #1535: Ask, only with a Director key, on a live or finishing campaign
 };
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
@@ -178,13 +181,13 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <CampaignTimeWent time={data.snapshot.time_went} />
           {data.source === "frozen"
             ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
-            : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />}
+            : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} onAsk={around.ask} />}
           {data.scope?.kind !== "repository" && <CampaignRepositories rows={data.snapshot.repositories} />}
           <CampaignFlow snapshot={data.snapshot} teamId={data.campaign.team?.id} />
           <CampaignCI ci={data.snapshot.ci} />
           <CampaignFriction friction={data.snapshot.friction} />
           <CampaignSize size={data.snapshot.size} />
-          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} />}
+          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role) => around.ask?.(role))} />}
         </>
       )}
     </div>
@@ -211,6 +214,11 @@ export function CampaignPage() {
   // The asks are read only for a page that shows the section: a campaign without a snapshot has none.
   const hasSnapshot = Boolean((whole.data ?? repo.data)?.snapshot);
   const asks = useObservation<unknown>(valid && hasSnapshot ? `agent-teams/campaigns/${campaignId}/asks` : null);
+  // #1535: Ask is a Director action on a live or finishing campaign; a frozen page shows its asks read only.
+  const keyStored = useOperatorKeyStored();
+  const [asking, setAsking] = useState<{ role: AskRole; question: string } | null>(null);
+  const status = (whole.data ?? repo.data)?.campaign.status;
+  const canAsk = keyStored && hasSnapshot && status !== undefined && status !== "finished";
   const resolved = detail.data ? `${detail.data.repository.github.owner}/${detail.data.repository.github.name}` : null;
   useEffect(() => {
     if (!resolved) return;
@@ -254,10 +262,17 @@ export function CampaignPage() {
   const shown = option ?? chosen;
   const scoped = showRepository && !repoState.data;
   return (
-    <CampaignView state={state} onRefresh={onRefresh} around={{
-      picker, notes, header: wholeState.data, asks: { state: asksState, onRetry: () => void refreshAsks() }, repository: showRepository && repoState.data ? shown : null,
-      waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
-      failed: !resolving && scoped && repoState.error ? shown : null,
-    }} />
+    <>
+      <CampaignView state={state} onRefresh={onRefresh} around={{
+        picker, notes, header: wholeState.data, asks: { state: asksState, onRetry: () => void refreshAsks() }, repository: showRepository && repoState.data ? shown : null,
+        waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
+        failed: !resolving && scoped && repoState.error ? shown : null,
+        ask: canAsk ? (role, question = "") => setAsking({ role, question }) : undefined,
+      }} />
+      {asking && (
+        <AskDialog campaignId={Number(campaignId)} role={asking.role} initialQuestion={asking.question} repository={showRepository ? shown : null}
+          onClose={() => setAsking(null)} onSent={() => setAsking(null)} /* a successful write already refreshes the shared reads */ onUnknown={() => void refreshAsks()} />
+      )}
+    </>
   );
 }
