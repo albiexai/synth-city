@@ -387,15 +387,18 @@ async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None
     return (await _views(db, campaign, [await db.get(MailMessage, sent_id)], client))[0]
 
 
-async def list_asks(db, campaign: Campaign, client=None) -> list[CampaignAskView]:
-    """Stores nothing: a reply is already in Mail. A live campaign's current version needs its membership, read from
-    GitHub when there is an ask to compare; without a client that reading is unknown, never current."""
+async def list_asks(db, campaign: Campaign, client=None, *, cache_membership: bool = False) -> list[CampaignAskView]:
+    """Read asks and their replies from Mail. Polls can reuse a recent GitHub membership observation."""
     requests = (await db.scalars(_requests(campaign.id))).all()
-    return await _views(db, campaign, [root for root in requests if root.request_status != "superseded"], client)
+    return await _views(db, campaign, [root for root in requests if root.request_status != "superseded"], client,
+                        cache_membership=cache_membership)
 
 
-async def _views(db, campaign: Campaign, requests: list[MailMessage], client=None) -> list[CampaignAskView]:
-    current, current_reason = (await snapshots.current_version(db, campaign, client)) if requests else (None, None)
+async def _views(db, campaign: Campaign, requests: list[MailMessage], client=None, *,
+                 cache_membership: bool = False) -> list[CampaignAskView]:
+    current, current_reason = (
+        await snapshots.current_version(db, campaign, client, cache_membership=cache_membership)
+        if requests else (None, None))
     views = []
     for request in requests:
         payload = request.payload
