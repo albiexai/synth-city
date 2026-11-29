@@ -932,7 +932,7 @@ describe("the finishing campaign", () => {
     freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: [] } }))
     mount()
     const status = await screen.findByRole("status", { name: "Finishing" })
-    expect(status).toHaveTextContent(`No views were requested (0 of 0). The page freezes at ${formatServerTime(FINISHING.deadline_at, TIME)}.`)
+    expect(status).toHaveTextContent(`No views were requested (0 of 0). The page freezes at ${formatServerTime(FINISHING.deadline_at, TIME)} at the latest.`)
     expect(status).not.toHaveTextContent(/shortly/)
     fireEvent.click(screen.getByRole("button", { name: "Freeze now…" }))
     expect(await screen.findByRole("alertdialog", { name: "Freeze now?" })).toHaveTextContent("The snapshot freezes at once. No views were requested.")

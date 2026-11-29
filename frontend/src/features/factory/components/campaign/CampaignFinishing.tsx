@@ -37,7 +37,7 @@ export function FinishingStatus({ finishing }: { finishing: CampaignFinishingSta
       <p>
         <strong>Final snapshot taken {formatServerTime(finishing.snapshot_taken_at, TIME)}.</strong>{" "}
         {finishing.views.length === 0
-          ? `No views were requested (0 of 0). The page freezes at ${deadline}.`
+          ? `No views were requested (0 of 0). The page freezes at ${deadline} at the latest.`
           : `${finishing.views.length - waiting.length} of ${finishing.views.length} views received. ${waiting.length > 0
             ? `The page freezes when ${names(waiting)} ${waiting.length === 1 ? "answers" : "answer"}, or at ${deadline}.`
             : `The page freezes at ${deadline} at the latest.`}`}
