@@ -59,7 +59,7 @@ function Card({ ask, action }: { ask: CampaignAsk; action?: ReactNode }) {
       </p>
       <div className="text-muted-foreground"><Staleness ask={ask} /></div>
       {ask.director_question && (
-        <p className="wrap-anywhere"><span className="font-medium">Director's question: </span>{ask.director_question}</p>
+        <p className="whitespace-pre-wrap wrap-anywhere"><span className="font-medium">Director's question: </span>{ask.director_question}</p>
       )}
       {ask.reply && (
         <div className="space-y-1">

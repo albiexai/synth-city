@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models.database import (
@@ -21,6 +21,7 @@ from app.models.database import (
     AgentTeamSlot,
     CampaignSnapshot,
     FactoryAuditEvent,
+    GithubCheckRunHistory,
     GithubCheckRunHistoryCoverage,
     GithubRateLimitHistoryCoverage,
     GithubRateLimitWindow,
@@ -45,6 +46,7 @@ from tests.agent_teams.test_campaign_record import (  # noqa: F401  (fixtures)
     world,
 )
 from tests.agent_teams.test_campaign_snapshot import _client, fresh_cache  # noqa: F401
+from tests.agent_teams.test_campaign_time_went import _checked_items
 
 pytestmark = pytest.mark.asyncio
 T0 = datetime(2026, 11, 20, 9, 0, 0)
@@ -1022,6 +1024,71 @@ async def test_the_frontend_create_route_is_registered_and_takes_the_body_that_t
     summary = await client.request(read["method"], read["path"].format(preset_id=preset_id))
     assert summary.status_code == 200
     assert summary.json()["preset_id"] == preset_id and "supervisor_observation" in summary.json()
+
+
+@pytest.mark.parametrize("role", ["leader", "supervisor", "verifier"])
+async def test_bottleneck_evidence_travels_with_the_pinned_ask_and_its_reply(client, db, team, role):
+    fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/factory/campaign-ask-create-route.json"
+    route = json.loads(fixture.read_text(encoding="utf-8"))
+    evidence = route["bottleneck_question"]
+    campaign_id = team.campaign.id
+    member = team.v1 if role == "verifier" else team.leader
+    supervisor = team.actor
+    body: dict[str, str | int | bool] = {"role": role, "director_question": evidence}
+    if role == "verifier":
+        body.update(member_id=member.id, acknowledge_verifier_warning=True)
+    url = route["path"].format(campaign_id=campaign_id)
+    response = await client.request(route["method"], url, json=body)
+    assert response.status_code == 201
+    created = response.json()
+    version_id = created["referenced_version_id"]
+    assert created["director_question"] == evidence
+    assert created["page_link"] == f"/insights/retrospectives/{campaign_id}?version={version_id}"
+    request = await db.get(MailMessage, created["id"])
+    assert request.payload["snapshot_version_id"] == version_id and request.body_markdown.endswith(evidence)
+    read = await client.get(f"/api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}")
+    assert read.status_code == 200 and read.json()["snapshot_version_id"] == version_id
+    assert read.json()["snapshot"]["campaign_id"] == campaign_id
+
+    judgement = "Batch the decision waits."
+    if role == "supervisor":
+        await _supervisor_reply(db, created["id"], supervisor, judgement)
+    else:
+        await _answer(db, created["id"], member, judgement)
+    [view] = (await client.get(url)).json()
+    assert (view["id"], view["status"], view["director_question"]) == (created["id"], "answered", evidence)
+    assert (view["reply"]["snapshot_version_id"], view["reply"]["body"]) == (version_id, judgement)
+
+
+@pytest.mark.parametrize("ranking_changed", [False, True])
+async def test_the_pin_records_the_whole_campaign_at_send_time(client, db, team, monkeypatch, ranking_changed):
+    from app.api.v1 import campaign_asks as ask_routes, factory
+
+    numbers = await _checked_items(db, team.world, ["github-actions"] * 5)
+    github = FakeGithub(labelled={"a1": [_issue("a1", number, state="closed") for number in numbers]})
+    monkeypatch.setattr(factory, "github_client", github)
+    monkeypatch.setattr(ask_routes, "github_client", github)
+    await db.commit()
+    campaign_id = team.campaign.id
+    snapshot_url = f"/api/v1/factory/campaigns/{campaign_id}/snapshot"
+    live = await client.get(snapshot_url)
+    assert live.status_code == 200
+    [selected] = live.json()["snapshot"]["bottlenecks"]["whole_campaign"]["stages"]
+    assert (selected["stage"], selected["items"], selected["credited_seconds"]) == ("required_check", 5, 18_000)
+    evidence = f"Actor: {selected['actor']}\nItems: {selected['items']}\nTime: 5 h"
+    if ranking_changed:
+        await db.execute(update(GithubCheckRunHistory).values(check_name="new gate"))
+        await db.commit()
+
+    sent = await client.post(_url(team.campaign), json={"role": "leader", "director_question": evidence})
+    assert sent.status_code == 201 and sent.json()["director_question"] == evidence
+    pinned = await client.get(f"{snapshot_url}/versions/{sent.json()['referenced_version_id']}")
+    assert pinned.status_code == 200
+    [stage] = pinned.json()["snapshot"]["bottlenecks"]["whole_campaign"]["stages"]
+    if ranking_changed:
+        assert stage["actor"] != selected["actor"] and stage["actor"].endswith(":new gate")
+    else:
+        assert stage == selected
 
 
 async def test_the_frontend_lesson_route_is_registered_and_takes_the_body_that_the_frontend_sends(client, db, team):

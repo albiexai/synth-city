@@ -96,6 +96,58 @@ const PINNED_ASK = {
   state: 'known', stale: true, metrics_unchanged: false, reply: null, lesson: null,
 }
 
+const BOTTLENECK_VERIFIER = 'V2 Release Candidate Integration and Deployment Verification Reviewer'
+const BOTTLENECK_ROLES = {
+  leader: { label: 'Leader', recipient: 'the Leader', agentKey: 'member:1' },
+  supervisor: { label: 'Supervisor', recipient: 'the Supervisor', agentKey: 'supervisor:6' },
+  verifier: { label: BOTTLENECK_VERIFIER, recipient: BOTTLENECK_VERIFIER, agentKey: 'member:4' },
+}
+
+for (const [width, theme, role] of [[1280, 'light', 'leader'], [1280, 'dark', 'supervisor'], [390, 'light', 'verifier'], [390, 'dark', 'verifier']] as const) {
+  test(`@active a bottleneck Ask carries its evidence to the ${role} at ${width} px in ${theme}`, async ({ page }) => {
+    await open(page, width, theme)
+    const to = BOTTLENECK_ROLES[role]
+    let posted: unknown
+    let list: object[] = []
+    await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({
+      json: { preset_id: 9, supervisor_observation: { status: 'healthy', actor_id: 6 } },
+    }))
+    await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({
+      json: { members: [{ id: 4, team_preset_id: 9, team_slot_id: 4, role: 'verifier', display_name: BOTTLENECK_VERIFIER }] },
+    }))
+    await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({
+      json: { id: 9, slots: [{ id: 4, role: 'verifier', enabled: true }] },
+    }))
+    await page.route(PIN_READ, route => route.fulfill({ json: { ...PIN, snapshot: { ...PIN.snapshot, bottlenecks: SNAPSHOT.snapshot.bottlenecks } } }))
+    await page.route(ASK_LIST, route => {
+      if (route.request().method() !== 'POST') return route.fulfill({ json: list })
+      const question = route.request().postDataJSON()
+      posted = question
+      const ask = { ...PINNED_ASK, role, agent_key: to.agentKey, agent_label: to.label, director_question: question.director_question }
+      list = [{ ...ask, status: 'answered', reply: { id: 19, body: 'Batch the decision waits.', created_at: PIN_CUTOFF, snapshot_version_id: 7 } }]
+      return route.fulfill({ status: 201, json: ask })
+    })
+    await enterDirectorKey(page)
+    const card = page.getByRole('region', { name: 'Top bottlenecks' }).getByRole('article').first()
+    await expect(card.getByRole('button', { name: /about this$/ })).toHaveCount(3)
+    await fits(page, card)
+    await card.getByRole('button', { name: 'Copy evidence' }).click()
+    const [evidence] = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied)
+    await card.getByRole('button', { name: `Ask ${to.recipient} about this` }).click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog.getByLabel('Your question (optional)')).toHaveValue(evidence)
+    await fits(page, dialog)
+    await dialog.getByRole('button', { name: 'Send' }).click()
+    const answered = page.getByRole('article', { name: `${to.label}'s view` })
+    await expect(answered.getByText('Judgement')).toBeVisible()
+    await expect(answered).toContainText('Batch the decision waits.')
+    expect(posted).toEqual({ role, director_question: evidence, ...(role === 'verifier' ? { member_id: 4 } : {}) })
+    await answered.getByRole('link', { name: 'snapshot version 3' }).click()
+    await expect(page).toHaveURL(new RegExp(`${PIN_URL.replace('?', '\\?')}$`))
+    await expect(page.getByRole('region', { name: 'Top bottlenecks' })).toContainText('Waiting for the Leader')
+  })
+}
+
 for (const width of [1280, 390]) {
   for (const theme of ['light', 'dark'] as const) {
     test(`@active an ask opens its recorded snapshot at ${width}px in ${theme} mode`, async ({ page }) => {

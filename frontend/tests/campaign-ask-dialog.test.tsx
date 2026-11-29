@@ -520,7 +520,8 @@ describe("what a late answer and a changing binding do", () => {
 
 // #1536: the verifier roster, the verifier Ask in the agents' views and the warning flow.
 describe("the verifier Ask", () => {
-  const verifierAsks = () => screen.queryAllByRole("button", { name: /^Ask V\d|^Ask R\d/ });
+  const verifierAsks = () => within(screen.getByRole("region", { name: "Agents' views" }))
+    .queryAllByRole("button", { name: /^Ask V\d|^Ask R\d/ });
   const V1 = ask(12, "member:3", "V1", "verifier");
 
   it("lists the team's verifiers by the default role and by a role that a scope configures, and no other member", async () => {
@@ -755,18 +756,88 @@ describe("the dialog says what the ask covers", () => {
 });
 
 describe("a bottleneck card", () => {
-  it("opens the dialog with one editable line that names the bottleneck, and sends it as the question", async () => {
-    const fixture = serve();
+  const firstCard = async () => within(within(await screen.findByRole("region", { name: "Top bottlenecks" })).getAllByRole("article")[0]);
+  const evidence = askCreateRoute.bottleneck_question;
+  const pin = "/insights/retrospectives/41?version=7";
+
+  it.each([
+    { role: "leader", name: "the Leader", view: "Leader", key: "member:1" },
+    { role: "supervisor", name: "the Supervisor", view: "Supervisor", key: "supervisor:6" },
+    { role: "verifier", name: "V2", view: "V2", key: "member:4", memberId: 4 },
+  ])("sends the selected evidence to the $role and shows its pin and reply as judgement", async ({ role, name, view, key, memberId }) => {
+    let list: unknown[] = [];
+    const question = `${evidence}\n\nWhat would help?`;
+    const answered = ask(20, key, view, role, { director_question: question, page_link: pin });
+    const fixture = serve({
+      asks: () => list,
+      post: (body) => {
+        if (role === "verifier" && body.acknowledge_verifier_warning !== true) {
+          return jsonResponse({ detail: { code: "campaign_ask_verifier_warning", message: WARNING } }, 409);
+        }
+        const open = { ...answered, status: "open", reply: null };
+        list = [open];
+        return jsonResponse(open, 201);
+      },
+    });
     mount();
-    const card = (await screen.findByRole("region", { name: "Top bottlenecks" })).querySelector("article") as HTMLElement;
-    fireEvent.click(within(card).getByRole("button", { name: "Ask the Supervisor about this" }));
+    fireEvent.click(await (await firstCard()).findByRole("button", { name: `Ask ${name} about this` }));
     const dlg = await dialog();
-    const box = within(dlg).getByLabelText("Your question (optional)") as HTMLTextAreaElement;
-    expect(box.value).toBe("About the bottleneck: Waiting for the Leader (decision).");
-    type(dlg, `${box.value} Why so long?`);
+    const draft = within(dlg);
+    expect(draft.getByLabelText("Your question (optional)")).toHaveValue(evidence);
+    type(dlg, question);
+    fireEvent.click(draft.getByRole("button", { name: "Send" }));
+    const sent = { method: askCreateRoute.method, path: ASKS, body: { role, director_question: question, ...(memberId && { member_id: memberId }) } };
+    if (role === "verifier") {
+      expect(await draft.findByText(WARNING)).toBeInTheDocument();
+      expect(draft.getByRole("button", { name: "Send" })).toBeDisabled();
+      expect(draft.getByLabelText("Your question (optional)")).toHaveValue(question);
+      fireEvent.click(draft.getByRole("checkbox", { name: /takes the verifier from review/ }));
+      fireEvent.click(draft.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(fixture.posted).toEqual([sent, { ...sent, body: { ...sent.body, acknowledge_verifier_warning: true } }]));
+    } else {
+      await waitFor(() => expect(fixture.posted).toEqual([sent]));
+    }
+    await waitFor(() => expect(dlg).not.toBeInTheDocument());
+    const card = within(await screen.findByRole("article", { name: `${view}'s view` }));
+    expect(await card.findByRole("link", { name: "snapshot version 3" })).toHaveAttribute("href", pin);
+    expect(card.getByText("Open · waiting for a reply")).toBeInTheDocument();
+    list = [answered];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await card.findByText("Judgement")).toBeInTheDocument();
+    expect(card.getByText(`${view} replied.`)).toBeInTheDocument();
+    expect(card.getByText(/Top bottleneck 1/)).toHaveClass("whitespace-pre-wrap");
+  });
+
+  it("uses the selected card in a repository view and still sends a whole-campaign ask", async () => {
+    const second = { ...stage, key: "process:required_check:e2e", group: "process", stage: "required_check", actor: "e2e", items: 5 };
+    const page = { ...live, scope: { kind: "repository", repository: "o/a1", team_wide: ["cost"] },
+      snapshot: { ...snapshot, bottlenecks: { ...snapshot.bottlenecks, whole_campaign: ranking({ stages: [stage, second] }) } } };
+    const fixture = serve({ page, url: "/insights/retrospectives/41?repository=o/a1" });
+    mount();
+    const region = within(await screen.findByRole("region", { name: "Top bottlenecks" }));
+    const [, card] = region.getAllByRole("article");
+    fireEvent.click(within(card).getByRole("button", { name: "Ask the Leader about this" }));
+    const dlg = await dialog();
+    expect(dlg).toHaveTextContent("You are viewing o/a1. This ask covers the whole campaign");
+    const expected = evidence.replace("bottleneck 1", "bottleneck 2").replace("decision (waiting on someone)", "required check (process)")
+      .replace("Actor: the Leader", "Actor: e2e").replace("Items: 6", "Items: 5");
+    expect(within(dlg).getByLabelText("Your question (optional)")).toHaveValue(expected);
     fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(fixture.posted).toEqual([{ method: "POST", path: ASKS,
-      body: { role: "supervisor", director_question: "About the bottleneck: Waiting for the Leader (decision). Why so long?" } }]));
+    await waitFor(() => expect(fixture.posted).toEqual([{ method: "POST", path: ASKS, body: { role: "leader", director_question: expected } }]));
+  });
+
+  it("offers only the bound roles and eligible verifiers on the bottleneck card", async () => {
+    let slots = [slotOf(3, "verifier", false), slotOf(4, "verifier")];
+    serve({ summary: unbound, preset: () => presetOf(slots) });
+    mount();
+    const card = await firstCard();
+    expect(await card.findByRole("button", { name: "Ask V2 about this" })).toBeEnabled();
+    expect(card.getAllByRole("button", { name: /about this/ }).map((button) => button.textContent)).toEqual([
+      "Ask the Leader about this", "Ask V2 about this",
+    ]);
+    slots = [slotOf(4, "verifier", false)];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(card.queryByRole("button", { name: "Ask V2 about this" })).not.toBeInTheDocument());
   });
 
   it("offers no Ask on a bottleneck card without a Director key", async () => {

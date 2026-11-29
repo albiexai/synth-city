@@ -202,7 +202,8 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <SnapshotSections snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id}
             diagnosis={data.source === "frozen"
               ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
-              : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} onAsk={around.ask?.open} supervisor={around.ask?.supervisor} />} />
+              : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
+                  onAsk={around.ask?.open} supervisor={around.ask?.supervisor} verifiers={around.ask?.verifiers} />} />
           {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, "", verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
             verifiers={around.ask?.verifiers} />}
         </>
