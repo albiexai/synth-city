@@ -120,7 +120,7 @@ export function CampaignChangeComparisons({ markers }: { markers: Marker[] }) {
           {after.items === 0 ? (
             <div>
               <dt className="font-medium">After</dt>
-              <dd className="text-muted-foreground">No item dispatched since</dd>
+              <dd className="text-muted-foreground">No item dispatched and merged since</dd>
             </div>
           ) : <Comparison label="After" side={after} />}
         </dl>

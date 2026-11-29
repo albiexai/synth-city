@@ -117,7 +117,10 @@ function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
   const began = new Map<string, string[]>();
   const missing: { name: string; why: string | null }[] = [];
   for (const entry of gaps) {
-    if (entry.started_at) {
+    // V2 review (PR #1566): a recorder that began after this snapshot's cutoff recorded nothing of it
+    if (entry.started_at && new Date(entry.started_at) > new Date(snapshot.as_of)) {
+      missing.push({ name: measureName(entry.measure), why: "its recording began after this snapshot" });
+    } else if (entry.started_at) {
       const at = formatServerTime(entry.started_at, { dateStyle: "medium", timeStyle: "short" });
       began.set(at, [...(began.get(at) ?? []), measureName(entry.measure)]);
     } else {

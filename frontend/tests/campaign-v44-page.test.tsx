@@ -97,7 +97,7 @@ describe("before and after each change (#1565 item 8)", () => {
     const flow = await region("Flow");
     fireEvent.click(flow.getByRole("button", { name: "Show the change" }));
     const item = within(flow.getByRole("list", { name: "Changes" })).getByRole("listitem");
-    expect(item).toHaveTextContent("No item dispatched since");
+    expect(item).toHaveTextContent("No item dispatched and merged since");
     expect(item).not.toHaveTextContent("n = 0");
     expect(item).not.toHaveTextContent("Unknown");
   });
@@ -313,6 +313,18 @@ describe("the recording notice (#1565 item 15)", () => {
       + `merge path, pull request facts and waits on decisions on ${at("2026-11-26T22:44:35.913256")}, `
       + "so the figures that use them cover only the time since.");
     expect(screen.queryByText(/before 4\.4|Recording is incomplete/)).not.toBeInTheDocument();
+  });
+});
+
+describe("the recording notice for a recorder that began after the snapshot (V2 review, PR #1566)", () => {
+  it("says the measure is not recorded instead of 'began during this campaign'", async () => {
+    open(page((snapshot) => {
+      const coverage = snapshot.recorded_coverage as Json[];
+      coverage[0] = { ...coverage[0], covered: false, started_at: "2099-01-01T00:00:00", reason: null };
+    }));
+    mount();
+    await screen.findByRole("group", { name: "Headline" });
+    expect(screen.getByRole("note")).toHaveTextContent("not recorded (its recording began after this snapshot)");
   });
 });
 
