@@ -4,7 +4,7 @@ import { expect, test } from '../support/guard'
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
 // top bottlenecks with their evidence. The snapshot route is mocked. The page reads recorded data only and applies nothing.
-const metric = (name: string, value: number, over = {}) => ({ name, counting_unit: 'issue', value, sample_count: 63, unknown_count: 0,
+const metric = (name: string, value: number | null, over = {}) => ({ name, counting_unit: 'issue', value, sample_count: 63, unknown_count: 0,
   unknown_reasons: [], source: 'x', coverage: 'full', ...over })
 const stage = (over = {}) => ({ key: 'waiting:decision:the Leader', group: 'waiting', stage: 'decision', actor: 'the Leader', credited_seconds: 15120,
   share: 0.27, items: 14, median_seconds: 540, small_sample: false, coverage: 'full', ...over })
@@ -146,6 +146,132 @@ const fits = async (page: import('@playwright/test').Page, root: import('@playwr
   expect(clipped, 'no clipped text').toEqual([])
   expect(await contrastFailures(root)).toEqual([])
 }
+
+const APP = 'o/app'
+const DOCS = 'o/documentation-campaign-reference-and-examples'
+const fixtureRows = [
+  {
+    repo: APP, issues: 6, complete: true, reason: null,
+    issue_count: metric('issues_in_scope', 6, { sample_count: 6 }),
+    merged: metric('merged', 5, { sample_count: 6 }),
+    item_time: metric('median_item_time_seconds', 1800, {
+      counting_unit: 'second', sample_count: 4, unknown_count: 1, coverage: 'partial',
+      unknown_reasons: ['dispatch_time_not_recorded'],
+    }),
+    ci_share: metric('ci_item_time_share', 0.2, { counting_unit: 'fraction', sample_count: 4 }),
+    top_bottleneck: { state: 'ranked', coverage: 'partial', sample_count: 5,
+      stage: stage({ items: 5 }), unknown_reasons: ['attempt_time_not_recorded'] },
+  },
+  {
+    repo: DOCS, issues: 2, complete: true, reason: null,
+    issue_count: metric('issues_in_scope', 2, { sample_count: 2 }),
+    merged: metric('merged', 0, { sample_count: 2 }),
+    item_time: metric('median_item_time_seconds', null, { counting_unit: 'second', sample_count: 0, coverage: 'unavailable' }),
+    ci_share: metric('ci_item_time_share', null, { counting_unit: 'fraction', sample_count: 0, coverage: 'unavailable' }),
+    top_bottleneck: { state: 'below_thresholds', coverage: 'full', sample_count: 0, stage: null, unknown_reasons: [] },
+  },
+]
+const TWO_REPOSITORIES = {
+  ...SNAPSHOT,
+  snapshot: { ...SNAPSHOT.snapshot, repositories: fixtureRows, metrics: [metric('issues_in_scope', 8), metric('merged', 5)] },
+}
+const scopedSnapshot = (row: typeof fixtureRows[number]) => ({
+  ...TWO_REPOSITORIES,
+  scope: { kind: 'repository', repository: row.repo, team_wide: ['cost', 'size.mail_messages'] },
+  snapshot: { ...TWO_REPOSITORIES.snapshot, repositories: [row], metrics: [row.issue_count, row.merged] },
+})
+
+for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) {
+  test(`@active the two-repository comparison and picker work at ${width} px`, async ({ page }) => {
+    await page.route(/\/api\/v1\/factory\/campaigns\/41\/snapshot\?repository=/, route => {
+      const name = new URL(route.request().url()).searchParams.get('repository')
+      const row = fixtureRows.find(repository => repository.repo === name)
+      return row ? route.fulfill({ json: scopedSnapshot(row) }) : route.fallback()
+    })
+    await page.route('**/api/v1/factory/repositories/902', route =>
+      route.fulfill({ json: { repository: { github: { owner: 'o', name: 'app' } } } }))
+    await open(page, width, theme, TWO_REPOSITORIES)
+
+    const comparison = page.getByRole('table', { name: 'By repository' })
+    const measureLabels = ['Issues', 'Merged', 'Item time (median)', 'CI share of item time', 'Top bottleneck']
+    if (width === 1440) await expect(comparison.getByRole('columnheader')).toHaveText(['Repository', ...measureLabels])
+    await expect(comparison.getByRole('rowheader')).toHaveText([APP, DOCS])
+    const app = comparison.getByRole('row', { name: /^o\/app / }).getByRole('cell')
+    const docs = comparison.getByRole('row', { name: /^o\/documentation-/ }).getByRole('cell')
+    await expect(app).toHaveText([
+      /6\s+n = 6 · full coverage/,
+      /5\s+n = 6 · full coverage/,
+      /30 min\s+n = 4 · partial coverage · 1 unknown · dispatch time not recorded/,
+      /20%\s+n = 4 · full coverage/,
+      /Waiting for the Leader \(decision\)\s+n = 5 · partial coverage · attempt time not recorded/,
+    ], { useInnerText: true })
+    await expect(docs).toHaveText([
+      /2\s+n = 2 · full coverage/,
+      /0\s+n = 2 · full coverage/,
+      /Unknown\s+n = 0 · unavailable coverage/,
+      /Unknown\s+n = 0 · unavailable coverage/,
+      /None above the thresholds\s+n = 0 · full coverage/,
+    ], { useInnerText: true })
+    if (width === 390) {
+      for (const [index, label] of measureLabels.entries()) {
+        await expect(app.nth(index).getByText(label, { exact: true })).toBeVisible()
+        await expect(docs.nth(index).getByText(label, { exact: true })).toBeVisible()
+      }
+    }
+    await fits(page, page.locator('main'))
+
+    const picker = page.getByRole('combobox', { name: 'Repository', exact: true })
+    await expect(picker.locator('option')).toHaveText(['All repositories in this campaign (2)', APP, DOCS])
+    const mergedTile = page.getByRole('group', { name: 'Headline' }).getByText('Merged against scope', { exact: true }).locator('..')
+    await expect(mergedTile).toContainText('5 of 8')
+    await picker.selectOption(DOCS)
+    await expect(page).toHaveURL(url => url.searchParams.get('repository') === DOCS)
+    await expect(mergedTile).toContainText('0 of 2')
+    await expect(page.getByText(/Cost and Agent Mail stay team-wide/)).toBeVisible()
+    await expect(comparison).toHaveCount(0)
+    await page.reload()
+    await expect(picker).toHaveValue(DOCS)
+    await expect(mergedTile).toContainText('0 of 2')
+
+    await picker.selectOption('')
+    await expect(page).toHaveURL(url => !url.searchParams.has('repository'))
+    await expect(comparison.getByRole('rowheader')).toHaveText([APP, DOCS])
+    await expect(mergedTile).toContainText('5 of 8')
+
+    await page.goto('/insights/retrospectives/41?scope_id=902')
+    await expect(page).toHaveURL(url => url.searchParams.get('repository') === APP && !url.searchParams.has('scope_id'))
+    await expect(picker).toHaveValue(APP)
+    await expect(mergedTile).toContainText('5 of 6')
+    await expect(comparison).toHaveCount(0)
+  })
+}
+
+test('@active the repository comparison distinguishes unknown rankings and legacy missing measurements', async ({ page }) => {
+  const repositories = [
+    { ...fixtureRows[0], top_bottleneck: {
+      state: 'unknown', coverage: 'unavailable', sample_count: null, stage: null, unknown_reasons: ['ranking_not_recorded'],
+    } },
+    { repo: DOCS, issues: 2, complete: true, reason: null },
+  ]
+  await open(page, 1440, 'light', {
+    ...TWO_REPOSITORIES, source: 'frozen', frozen_at: TWO_REPOSITORIES.snapshot.as_of,
+    campaign: { ...TWO_REPOSITORIES.campaign, status: 'finished' },
+    snapshot: { ...TWO_REPOSITORIES.snapshot, repositories },
+  })
+  const comparison = page.getByRole('table', { name: 'By repository' })
+  const app = comparison.getByRole('row', { name: /^o\/app / }).getByRole('cell')
+  const docs = comparison.getByRole('row', { name: /^o\/documentation-/ }).getByRole('cell')
+  await expect(app.last()).toHaveText(/Unknown\s+n = unknown · unavailable coverage · ranking not recorded/, { useInnerText: true })
+  await expect(docs).toHaveText(Array.from({ length: 5 }, () => /Unknown\s+Not recorded/), { useInnerText: true })
+})
+
+test('@active a campaign with one repository does not show a repository comparison', async ({ page }) => {
+  await open(page, 1440, 'light', {
+    ...TWO_REPOSITORIES,
+    snapshot: { ...TWO_REPOSITORIES.snapshot, repositories: [fixtureRows[0]] },
+  })
+  await expect(page.getByRole('table', { name: 'By repository' })).toHaveCount(0)
+})
 
 for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
   test(`@active the finish prompt and its confirmation fit ${width} px in the ${theme} theme`, async ({ page }) => {

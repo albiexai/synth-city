@@ -24,6 +24,10 @@ const stageLabel = (stage: HealthBottleneckStage) => {
   const name = stageName(stage);
   return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${stage.actor}`;
 };
+export function BottleneckStageLabel({ stage }: { stage: HealthBottleneckStage }) {
+  return <>{stageLabel(stage)}</>;
+}
+
 const groupLabel = (stage: HealthBottleneckStage) => (stage.group === "waiting" ? "Waiting on someone" : "Process");
 const percent = (share: number) => `${Math.round(share * 100)}%`;
 /** The share of a stage. The ranking service decides which stages qualify, so a ranked stage always shows its rounded
@@ -100,7 +104,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew }: {
         <div className="min-w-0 space-y-1">
           <h4 className="text-base font-semibold wrap-anywhere">
             <span className="sr-only">{rank}. </span>
-            {stageLabel(stage)}
+            <BottleneckStageLabel stage={stage} />
           </h4>
           <p className="text-xs text-muted-foreground">
             {groupLabel(stage)}

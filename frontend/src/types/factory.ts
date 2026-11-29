@@ -543,8 +543,25 @@ export type SnapshotSize = {
   coverage: string;
   unknown_reasons: string[];
 };
-// #1252: one repository of the campaign with its issue count. The picker takes its options from these rows.
-export type SnapshotRepositoryRow = { repo: string; issues: number | null; complete: boolean; reason: string | null };
+export type SnapshotRepositoryBottleneck = {
+  state: HealthBottleneckWindow["state"];
+  coverage: HealthCoverage;
+  sample_count: number | null;
+  stage: HealthBottleneckStage | null;
+  unknown_reasons: string[];
+};
+// Older snapshots have the picker count without the measurements added in #1519.
+export type SnapshotRepositoryRow = {
+  repo: string;
+  issues: number | null;
+  complete: boolean;
+  reason: string | null;
+  issue_count?: SnapshotMetric | null;
+  merged?: SnapshotMetric | null;
+  item_time?: SnapshotMetric | null;
+  ci_share?: SnapshotMetric | null;
+  top_bottleneck?: SnapshotRepositoryBottleneck | null;
+};
 export type CampaignSnapshot = {
   repositories?: SnapshotRepositoryRow[];
   campaign_id: number;

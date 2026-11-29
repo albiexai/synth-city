@@ -17,12 +17,11 @@ function valueText(sample: SnapshotMetric): string {
   return String(sample.value);
 }
 
-export function SnapshotSample({ label, sample }: { label: string; sample?: SnapshotMetric | null }) {
+export function SnapshotSampleValues({ sample, as: Value = "dd" }: { sample?: SnapshotMetric | null; as?: "dd" | "span" }) {
   return (
-    <div className="min-w-0 wrap-anywhere">
-      <dt className="font-medium">{label}</dt>
-      <dd className="font-semibold">{sample == null ? "Unknown" : valueText(sample)}</dd>
-      <dd className="text-xs text-muted-foreground">
+    <>
+      <Value className="block font-semibold">{sample == null ? "Unknown" : valueText(sample)}</Value>
+      <Value className="block text-xs text-muted-foreground">
         {sample == null ? "Not recorded" : (
           <>
             n = {sample.sample_count} · {sample.coverage} coverage
@@ -30,7 +29,16 @@ export function SnapshotSample({ label, sample }: { label: string; sample?: Snap
             {sample.unknown_reasons.length > 0 && ` · ${sample.unknown_reasons.join(", ").replaceAll("_", " ")}`}
           </>
         )}
-      </dd>
+      </Value>
+    </>
+  );
+}
+
+export function SnapshotSample({ label, sample }: { label: string; sample?: SnapshotMetric | null }) {
+  return (
+    <div className="min-w-0 wrap-anywhere">
+      <dt className="font-medium">{label}</dt>
+      <SnapshotSampleValues sample={sample} />
     </div>
   );
 }

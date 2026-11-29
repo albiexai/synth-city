@@ -12,6 +12,7 @@ import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignLessons } from "../components/campaign/CampaignLessons";
 import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFinish";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
+import { CampaignRepositories } from "../components/campaign/CampaignRepositories";
 import { CampaignSize } from "../components/campaign/CampaignSize";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
 import { RepositoryNote, RepositoryPicker } from "../components/campaign/RepositoryPicker";
@@ -174,6 +175,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           {data.source === "frozen"
             ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
             : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />}
+          {data.scope?.kind !== "repository" && <CampaignRepositories rows={data.snapshot.repositories} />}
           <CampaignFlow snapshot={data.snapshot} teamId={data.campaign.team?.id} />
           <CampaignCI ci={data.snapshot.ci} />
           <CampaignFriction friction={data.snapshot.friction} />
