@@ -866,6 +866,117 @@ def _url(campaign, tail=""):
     return f"/api/v1/agent-teams/campaigns/{campaign.id}/asks{tail}"
 
 
+async def test_ask_polls_share_membership_until_it_expires(client, db, team, monkeypatch):
+    from app.api.v1 import campaign_asks as routes
+
+    await _ask(db, team)
+    github = routes.github_client
+    now = 0.0
+    monkeypatch.setattr(snapshots, "_clock", lambda: now)
+
+    async def poll():
+        response = await client.get(_url(team.campaign))
+        assert response.status_code == 200
+        return response.json()[0]
+
+    assert (await poll())["stale"] is False
+    assert github.read == ["a1", "a2"]
+    now = 15.0
+    assert (await poll())["stale"] is False
+    await _record_changes(db, team.world)
+    now = 29.0
+    assert (await poll())["stale"] is True
+    assert github.read == ["a1", "a2"]
+
+    now = 30.0
+    assert (await poll())["stale"] is True
+    assert github.read == ["a1", "a2"] * 2
+    github.broken.add("a2")
+    for now in (60.0, 75.0):
+        view = await poll()
+        assert (view["state"], view["stale"], view["unknown_reason"]) == ("unknown", None, "membership_incomplete")
+    assert github.read == ["a1", "a2"] * 3
+
+
+async def test_ask_polls_isolate_concurrent_campaigns(client, db, team, monkeypatch):
+    from app.api.v1 import campaign_asks as routes
+
+    other = await db.get(AgentTeamPreset, team.world.other)
+    leader_slot, _ = await _member(db, other.id, "L1", "leader", 0)
+    other.leader_slot_id = leader_slot.id
+    other_campaign = await campaigns.start(db, other.id, "label:v4.5", started_at=T0, actor=OPERATOR)
+    github = routes.github_client
+    github.labelled["b1"] = [_issue("b1", 9, labels=("v4.5",))]
+    await _ask(db, team)
+    assert (await client.post(_url(other_campaign), json={"role": "leader"})).status_code == 201
+    github.broken.add("b1")
+    monkeypatch.setattr(snapshots, "_clock", lambda: 0.0)
+
+    lookups = []
+    list_issues = github.list_label_issues
+
+    async def observe_lookup(owner, repo, label):
+        lookups.append((owner, repo, label))
+        return await list_issues(owner, repo, label)
+
+    monkeypatch.setattr(github, "list_label_issues", observe_lookup)
+    for campaign, expected in ((team.campaign, ("known", False)), (other_campaign, ("unknown", None))) * 2:
+        response = await client.get(_url(campaign))
+        assert response.status_code == 200
+        view = response.json()[0]
+        assert (view["state"], view["stale"]) == expected
+    assert lookups == [("o", "a1", "v4.4"), ("o", "a2", "v4.4"), ("o", "b1", "v4.5")]
+
+
+async def test_ask_polls_isolate_a_successor_with_the_same_selector_and_start(client, db, team, monkeypatch):
+    from app.api.v1 import campaign_asks as routes
+
+    await _ask(db, team)
+    monkeypatch.setattr(snapshots, "_clock", lambda: 0.0)
+    response = await client.get(_url(team.campaign))
+    assert response.status_code == 200 and response.json()[0]["stale"] is False
+    team.campaign.status = "finished"
+    team.campaign.finished_at = CUTOFF
+    await db.commit()
+    successor = await campaigns.start(db, team.world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+    github = routes.github_client
+    github.labelled["a1"].append(_issue("a1", 4))
+    assert (await client.post(_url(successor), json={"role": "leader"})).status_code == 201
+
+    github.read.clear()
+    response = await client.get(_url(successor))
+    assert response.status_code == 200 and response.json()[0]["stale"] is False
+    assert github.read == ["a1", "a2"]
+
+
+async def test_overlapping_ask_polls_share_one_membership_refresh(client, db, team, monkeypatch):
+    from app.api.v1 import campaign_asks as routes
+    from app.database import get_db
+    from app.main import app
+
+    await _ask(db, team)
+    session = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    async def get_session():
+        async with session() as request_db:
+            yield request_db
+
+    both_polling = asyncio.Barrier(2)
+    live_identity = snapshots._live_identity
+
+    async def observe_poll(*args, **kwargs):
+        await both_polling.wait()
+        return await live_identity(*args, **kwargs)
+
+    monkeypatch.setattr(snapshots, "_live_identity", observe_poll)
+    url = _url(team.campaign)
+    with monkeypatch.context() as patch:
+        patch.setitem(app.dependency_overrides, get_db, get_session)
+        responses = await asyncio.wait_for(asyncio.gather(client.get(url), client.get(url)), timeout=5)
+    assert [(r.status_code, r.json()[0]["stale"]) for r in responses] == [(200, False)] * 2
+    assert routes.github_client.read == ["a1", "a2"]
+
+
 async def test_the_routes_ask_list_and_record_a_lesson(client, db, team):
     from app.main import app
 

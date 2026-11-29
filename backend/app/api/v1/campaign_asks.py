@@ -32,7 +32,7 @@ def _refused(error: asks.AskError) -> HTTPException:
 
 @router.get("/campaigns/{campaign_id}/asks", response_model=list[CampaignAskView])
 async def list_campaign_asks(campaign_id: int, db: AsyncSession = Depends(get_db)):
-    return await asks.list_asks(db, await _campaign(db, campaign_id), github_client)
+    return await asks.list_asks(db, await _campaign(db, campaign_id), github_client, cache_membership=True)
 
 
 @router.post("/campaigns/{campaign_id}/asks", response_model=CampaignAskView, status_code=201,

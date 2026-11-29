@@ -24,6 +24,7 @@ recorded attempt is unknown, never zero time.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -90,6 +91,7 @@ CALCULATION_VERSION = "campaign-snapshot-v13"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 30.0  # the Overview panel polls
+ASK_MEMBERSHIP_CACHE_SECONDS = 30.0
 _clock = time.monotonic
 # The campaign-wide read is keyed by the campaign id. A repository read (#1254) has its own key, so it never replaces
 # the campaign's entry that the Overview, the list and the asks read.
@@ -399,6 +401,7 @@ def _restrict(membership, repository: str):
 
 def clear_cache() -> None:
     _cache.clear()
+    _ask_membership_cache.clear()
 
 
 def cached_snapshot(campaign_id: int) -> Snapshot | None:
@@ -1887,12 +1890,45 @@ async def _identity_of(db, campaign: Campaign, membership, rate: tuple) -> str:
     return hashlib.sha256(repr((records, _membership_part(membership), rate)).encode()).hexdigest()
 
 
-async def _live_identity(db, campaign: Campaign, client) -> tuple[str | None, str | None]:
+@dataclass
+class _AskMembershipEntry:
+    client: object  # Retain the client while its identity is part of the key.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    expires_at: float = 0.0
+    membership: campaigns.CampaignMembership | None = None
+
+
+_ask_membership_cache: dict[tuple[int, str, str, datetime, datetime | None, int], _AskMembershipEntry] = {}
+
+
+async def _cached_ask_membership(db, campaign: Campaign, client) -> campaigns.CampaignMembership:
+    """Reuse a completed poll observation, including an incomplete one, for the same campaign and client."""
+    key = (campaign.id, campaign.team_context_key, campaign.selector, campaign.started_at,
+           campaign.finished_at, id(client))
+    entry = _ask_membership_cache.get(key)
+    if entry is None:
+        now = _clock()
+        for old_key, old_entry in list(_ask_membership_cache.items()):
+            if old_entry.expires_at <= now and not old_entry.lock.locked():
+                del _ask_membership_cache[old_key]
+        entry = _ask_membership_cache[key] = _AskMembershipEntry(client)
+
+    async with entry.lock:
+        if entry.membership is None or _clock() >= entry.expires_at:
+            entry.membership = await campaigns.members(db, campaign, client)
+            entry.expires_at = _clock() + ASK_MEMBERSHIP_CACHE_SECONDS
+        return entry.membership
+
+
+async def _live_identity(
+    db, campaign: Campaign, client, *, cache_membership: bool = False,
+) -> tuple[str | None, str | None]:
     """The identity of the campaign's records now, and why it cannot be told. A membership that cannot be read
     completely gives no identity."""
     if client is None:
         return None, "membership_not_read"
-    membership = await campaigns.members(db, campaign, client)
+    read_membership = _cached_ask_membership if cache_membership else campaigns.members
+    membership = await read_membership(db, campaign, client)
     if not membership.complete:
         return None, membership.unavailable or "membership_incomplete"
     return await _identity_of(db, campaign, membership, _rate_part(await _rate_sample(db, campaign))), None
@@ -1950,7 +1986,9 @@ async def ask_version(db, campaign: Campaign, client) -> CampaignSnapshot:
     raise campaigns.CampaignError("campaign_snapshot_version_conflict")
 
 
-async def current_version(db, campaign: Campaign, client=None) -> tuple[CampaignSnapshot | None, str | None]:
+async def current_version(
+    db, campaign: Campaign, client=None, *, cache_membership: bool = False,
+) -> tuple[CampaignSnapshot | None, str | None]:
     """The campaign's current version and, when it cannot be told, why not. A frozen campaign's current version is
     its latest final row; a finished campaign without one is unknown (``final_version_missing``). A live campaign's
     is the ask row for its records and membership now, or None while no ask holds them."""
@@ -1961,7 +1999,7 @@ async def current_version(db, campaign: Campaign, client=None) -> tuple[Campaign
         return None, "final_version_missing"
     if await audit.current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key:
         return None, "team_lifetime_ended"
-    fingerprint, reason = await _live_identity(db, campaign, client)
+    fingerprint, reason = await _live_identity(db, campaign, client, cache_membership=cache_membership)
     if fingerprint is None:
         return None, reason
     return await _ask_row(db, campaign.id, fingerprint), None
