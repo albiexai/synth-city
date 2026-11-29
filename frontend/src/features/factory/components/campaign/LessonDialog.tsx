@@ -44,7 +44,7 @@ export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onR
   // Only a 4xx answer is a definite refusal. A 5xx answer or a lost connection does not establish whether the lesson
   // was recorded, so the dialog says so, the page reads the asks again, and Record stays off.
   async function record() {
-    if (working.current || locked || frozen) return;
+    if (working.current || locked || frozen || ask.lesson) return;
     working.current = true;
     setSending(true);
     setResult(null);
@@ -92,11 +92,16 @@ export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onR
           <Textarea id="lesson-text" rows={6} value={text} onChange={(event) => setText(event.target.value)} />
           <p className="text-xs text-muted-foreground">{text.length} / {LIMIT}</p>
         </div>
+        {ask.lesson && (
+          <p role="status" className="rounded border p-3 text-sm whitespace-pre-wrap wrap-anywhere">
+            A lesson is already recorded for this ask: {ask.lesson.text}
+          </p>
+        )}
         {frozen && <p role="status" className="rounded border border-amber-500/60 p-3 text-sm">This campaign is frozen. A lesson can no longer be recorded.</p>}
         {result && <p role="alert" className="text-sm wrap-anywhere">{result}</p>}
         <DialogFooter>
           <Button variant="outline" disabled={sending} onClick={onClose}>Cancel</Button>
-          <Button disabled={sending || locked || frozen || lesson === "" || text.length > LIMIT} onClick={() => void record()}>Record</Button>
+          <Button disabled={sending || locked || frozen || ask.lesson !== null || lesson === "" || text.length > LIMIT} onClick={() => void record()}>Record</Button>
         </DialogFooter>
         {tokenDialog}
       </DialogContent>

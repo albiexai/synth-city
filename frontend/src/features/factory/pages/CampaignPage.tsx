@@ -228,8 +228,8 @@ export function CampaignPage() {
   // A draft belongs to the campaign where it opened: going to another campaign (Back, a link) drops it. React renders
   // again at once, so the other campaign's page never shows the dialog.
   if (asking && asking.campaignId !== campaignNumber) setAsking(null);
-  // #1537: the lesson draft belongs to its campaign too.
-  const [recording, setRecording] = useState<{ campaignId: number; ask: CampaignAsk } | null>(null);
+  // #1537: the lesson draft has an identity and belongs to its campaign too (review 142).
+  const [recording, setRecording] = useState<{ id: number; campaignId: number; ask: CampaignAsk } | null>(null);
   if (recording && recording.campaignId !== campaignNumber) setRecording(null);
   const read = whole.data ?? repo.data;
   const status = read?.campaign.status;
@@ -291,11 +291,15 @@ export function CampaignPage() {
         ask: canAsk && campaignNumber !== null
           ? { open: (role, question = "") => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question }), supervisor: supervisorBound } : undefined,
         // A frozen page stays read-only: a lesson recorded after the freeze would not reach its lessons.
-        lesson: canAsk && campaignNumber !== null ? (ask) => setRecording({ campaignId: campaignNumber, ask }) : undefined,
+        lesson: canAsk && campaignNumber !== null ? (ask) => setRecording({ id: ++drafts.current, campaignId: campaignNumber, ask }) : undefined,
       }} />
       {recording && (
-        <LessonDialog key={recording.ask.id} campaignId={recording.campaignId} ask={recording.ask} frozen={status === "finished"} onClose={() => setRecording(null)}
-          onRecorded={() => setRecording(null)} /* a successful write already refreshes the shared reads */
+        // The dialog shows the ask as the latest read has it (stale, or a lesson recorded elsewhere). The ask captured at
+        // open stands in only while no list has been read. The end of a save clears only the draft that started it.
+        <LessonDialog key={recording.id} campaignId={recording.campaignId} frozen={status === "finished"}
+          ask={(Array.isArray(asksState.data) ? (asksState.data as CampaignAsk[]).find((ask) => ask.id === recording.ask.id) : undefined) ?? recording.ask}
+          onClose={() => setRecording((now) => (now?.id === recording.id ? null : now))}
+          onRecorded={() => setRecording((now) => (now?.id === recording.id ? null : now))} /* a successful write already refreshes the shared reads */
           onReread={() => void refreshAsks()} />
       )}
       {asking && (

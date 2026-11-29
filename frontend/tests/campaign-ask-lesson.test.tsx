@@ -34,12 +34,16 @@ const LEADER = ask(10, "member:1", "L1", "leader");
 const RECORDED = { id: 2001, text: "Batch the approvals.", created_at: "2026-11-28T14:30:00", snapshot_version_id: 7 };
 
 type Posted = { path: string; body: Record<string, unknown>; key: string | null };
-function serve(opts: { asks?: () => unknown; post?: (body: Record<string, unknown>) => Response | Promise<Response>; page?: unknown | (() => unknown) } = {}) {
+// ``other`` is a second campaign (42) with its own page and asks.
+function serve(opts: { asks?: () => unknown; post?: (body: Record<string, unknown>) => Response | Promise<Response>; page?: unknown | (() => unknown);
+  other?: { page: unknown; asks: unknown[] } } = {}) {
   const posted: Posted[] = [];
   window.history.replaceState({}, "", "/insights/retrospectives/41");
   const fixture = fixtureFetch((path, _query, options) => {
     if (path === "factory/campaigns/41/snapshot") return jsonResponse((typeof opts.page === "function" ? (opts.page as () => unknown)() : opts.page) ?? live);
-    if (/^agent-teams\/campaigns\/41\/asks\/\d+\/lesson$/.test(path) && options?.method === "POST") {
+    if (opts.other && path === "factory/campaigns/42/snapshot") return jsonResponse(opts.other.page);
+    if (opts.other && path === "agent-teams/campaigns/42/asks") return jsonResponse(opts.other.asks);
+    if (/^agent-teams\/campaigns\/4[12]\/asks\/\d+\/lesson$/.test(path) && options?.method === "POST") {
       const body = JSON.parse(String(options.body));
       posted.push({ path, body, key: new Headers(options.headers).get("X-Synth-City-Operator-Token") });
       return (opts.post ?? (() => jsonResponse({ ...LEADER, lesson: RECORDED })))(body);
@@ -177,6 +181,70 @@ describe("the stale state", () => {
     const dlg = await openDialog();
     expect(dlg).toHaveTextContent("The lesson is recorded against snapshot version 3.");
     expect(dlg).not.toHaveTextContent(/Stale:|Unknown whether/);
+  });
+});
+
+// Revision review 142: the draft has an identity, and the dialog follows the current ask.
+describe("the draft and the current ask", () => {
+  const goTo = (path: string) => act(() => { window.history.pushState({}, "", path); window.dispatchEvent(new PopStateEvent("popstate")); });
+
+  it("keeps the next campaign's open draft and its text when an earlier campaign's save succeeds late", async () => {
+    let release: (response: Response) => void = () => undefined;
+    const other = { ...live, campaign: { ...campaign, id: 42, selector: "label:other" }, snapshot: { ...snapshot, campaign_id: 42 } };
+    const fixture = serve({ other: { page: other, asks: [ask(30, "member:1", "L1", "leader", { campaign_id: 42 })] },
+      post: () => new Promise<Response>((resolve) => { release = resolve; }) });
+    mount();
+    fireEvent.click(record(await openDialog()));
+    await waitFor(() => expect(fixture.posted).toHaveLength(1));
+    goTo("/insights/retrospectives/42");
+    expect(await screen.findByRole("heading", { name: /label:other/ })).toBeInTheDocument();
+    const dlg = await openDialog();
+    fireEvent.change(text(dlg), { target: { value: "The lesson for the second campaign" } });
+    await act(async () => { release(jsonResponse({ ...LEADER, lesson: RECORDED })); await Promise.resolve(); });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(text(screen.getByRole("dialog"))).toHaveValue("The lesson for the second campaign");
+    expect(fixture.posted).toHaveLength(1);
+  });
+
+  it("updates the note when a refresh turns the ask stale, and keeps the edited text", async () => {
+    let list = [LEADER];
+    serve({ asks: () => list });
+    mount();
+    const dlg = await openDialog();
+    fireEvent.change(text(dlg), { target: { value: "My edited lesson" } });
+    expect(dlg).not.toHaveTextContent("Stale:");
+    list = [ask(10, "member:1", "L1", "leader", { stale: true, version_changed: true, current_version_id: 9 })];
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await waitFor(() => expect(dlg).toHaveTextContent("Stale: the pinned snapshot is out of date."));
+    expect(text(dlg)).toHaveValue("My edited lesson");
+  });
+
+  it("shows the lesson and turns Record off when a 409 and the next read show that it is recorded already", async () => {
+    let list = [LEADER];
+    const fixture = serve({ asks: () => list, post: () => {
+      list = [{ ...LEADER, lesson: { ...RECORDED, text: "Recorded in another tab." } }];
+      return jsonResponse({ detail: { code: "campaign_ask_lesson_recorded", message: "A lesson is already recorded for this ask." } }, 409);
+    } });
+    mount();
+    const dlg = await openDialog();
+    fireEvent.click(record(dlg));
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("The lesson was refused: A lesson is already recorded for this ask.");
+    await waitFor(() => expect(dlg).toHaveTextContent("A lesson is already recorded for this ask: Recorded in another tab."));
+    expect(record(dlg)).toBeDisabled();
+    fireEvent.click(record(dlg));
+    expect(fixture.posted).toHaveLength(1);
+  });
+
+  it("does the same, without a 409, when a refresh shows a lesson recorded in another tab", async () => {
+    let list = [LEADER];
+    const fixture = serve({ asks: () => list });
+    mount();
+    const dlg = await openDialog();
+    list = [{ ...LEADER, lesson: { ...RECORDED, text: "Recorded in another tab." } }];
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await waitFor(() => expect(dlg).toHaveTextContent("A lesson is already recorded for this ask: Recorded in another tab."));
+    expect(record(dlg)).toBeDisabled();
+    expect(fixture.posted).toEqual([]);
   });
 });
 
