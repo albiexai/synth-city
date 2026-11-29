@@ -10,12 +10,16 @@ numbers are the same anyway; it never hides staleness. A reading that cannot be 
 """
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import datetime
+from typing import Any
 
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import (
     AgentTeamPreset,
@@ -61,6 +65,14 @@ class AskError(Exception):
         self.code, self.detail = code, detail or code
 
 
+class PinnedCampaignSnapshot(BaseModel):
+    snapshot_version_id: int
+    snapshot_version: int
+    calculation_version: str
+    cutoff: str
+    snapshot: dict[str, Any]
+
+
 async def _verifier_roles(db, preset_id: int) -> frozenset[str]:
     roles = set(DEFAULT_VERIFIER_ROLES)
     for configured in await db.scalars(select(TeamGithubScope.verifier_roles).where(TeamGithubScope.preset_id == preset_id)):
@@ -100,6 +112,33 @@ def _requests(campaign_id: int):
         MailMessage.sender_type == "system", MailMessage.delivery_key.startswith(KEY_PREFIX),
         MailMessage.payload["kind"].as_string() == "campaign_ask",
         MailMessage.payload["campaign_id"].as_integer() == campaign_id).order_by(MailMessage.id)
+
+
+async def read_pinned_snapshot(db: AsyncSession, campaign_id: int, version_id: int) -> PinnedCampaignSnapshot:
+    """Read the immutable payload saved for an ask, including superseded asks."""
+    pin = await db.scalar(_requests(campaign_id).with_only_columns(MailMessage.payload).where(
+        MailMessage.payload["snapshot_version_id"].as_integer() == version_id).limit(1))
+    if pin is None:
+        raise AskError("campaign_ask_pin_not_found", "No ask in this campaign references this snapshot version.")
+
+    unavailable = AskError("campaign_ask_snapshot_unavailable", "The snapshot stored for this ask is unavailable.")
+    try:
+        stored = await db.scalar(select(CampaignSnapshot).where(
+            CampaignSnapshot.id == version_id, CampaignSnapshot.campaign_id == campaign_id))
+        if stored is None:
+            raise unavailable
+        snapshot = snapshots.Snapshot.model_validate(stored.payload)
+    except (json.JSONDecodeError, ValidationError):
+        raise unavailable from None
+    cutoff = stored.payload["as_of"]
+    if (snapshot.campaign_id != campaign_id or stored.version != pin.get("snapshot_version")
+            or snapshot.calculation_version != stored.calculation_version
+            or stored.calculation_version != pin.get("calculation_version") or not isinstance(cutoff, str)):
+        raise unavailable
+
+    return PinnedCampaignSnapshot(snapshot_version_id=stored.id, snapshot_version=stored.version,
+                                  calculation_version=stored.calculation_version, cutoff=cutoff,
+                                  snapshot=stored.payload)
 
 
 async def _thread(db, request: MailMessage) -> list[MailMessage]:
