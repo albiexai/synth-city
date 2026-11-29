@@ -162,10 +162,11 @@ async def _watch(db, item, nonce, sha, at, *, pr=5):
     return row
 
 
-async def _revision_verdict(db, item, revision, watch, at, *, nonce="nonce-a", verdict="changes_required"):
+async def _revision_verdict(db, item, revision, watch, at, *, nonce="nonce-a", verdict="changes_required", status=None):
     db.add(GithubRevisionReview(work_item_id=item.id, revision_id=revision.id, watch_id=watch.id, dispatch_nonce=nonce,
                                 head_sha=watch.head_sha, reviewer_member_id=57, expected_lease_token_hash="h",
-                                verdict=verdict, summary="s", evidence_url="u", created_at=at))
+                                verdict=verdict, summary="s", evidence_url="u", created_at=at,
+                                **({"status": status} if status else {})))
     await db.flush()
 
 
@@ -292,6 +293,20 @@ async def test_an_attempt_counts_its_changes_required_verdicts_in_its_window(db)
     await _revision_verdict(db, item, revision, watch, _at(35))
     (attempt,) = (await _collect(db, team, as_of=60)).attempts
     assert attempt.changes_required == 2
+
+
+async def test_a_withdrawn_verdict_is_no_rework_and_two_verdicts_on_one_head_are_one(db):
+    """V2 review (PR #1566): rework counts distinct PR heads asked to change; a withdrawn verdict doesn't count."""
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    revision = await _revision(db, item, "nonce-a")
+    watch = await _watch(db, item, "nonce-a", "h1", _at(5))
+    await _head(db, item, "nonce-a", "h1", _at(5), verdict="changes_required", reviewed=_at(10))
+    await _revision_verdict(db, item, revision, watch, _at(11))  # the same head again: still one rework
+    other = await _watch(db, item, "nonce-a", "h2", _at(20))
+    await _revision_verdict(db, item, revision, other, _at(25), status="withdrawn")  # retracted: none
+    (attempt,) = (await _collect(db, team, as_of=60)).attempts
+    assert attempt.changes_required == 1
 
 
 # Several attempts: windows and evidence-only attribution

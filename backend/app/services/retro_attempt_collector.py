@@ -423,9 +423,13 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     # Active: planning and building, from recorded times only
     for attempt in attempts:
         mine = rows[attempt.launch_attempt]
-        attempt.changes_required = sum(
-            1 for r in mine["head_review"] + [v for _, v in mine["revision_review"]]
-            if r.verdict == "changes_required" and attempt.window.start <= _naive(r.created_at) <= attempt.window.end)
+        # V2 review (PR #1566): a rework is one PR head that a verifier asked to change: a withdrawn verdict is not one,
+        # and two verdicts on the same head (its exact-head and its revision verdict, or a repeat) are one rework.
+        attempt.changes_required = len({
+            (pr, review.head_sha)
+            for pr, review in [(r.pr_number, r) for r in mine["head_review"]] + mine["revision_review"]
+            if review.verdict == "changes_required" and getattr(review, "status", None) != "withdrawn"
+            and attempt.window.start <= _naive(review.created_at) <= attempt.window.end})
         owners = ({r.owner_member_id for r in mine["approval_request"]}
                   | {r.owner_member_id for r in revisions if mapped(r.dispatch_nonce)[0] is attempt})
         attempt.owner_member_id = owners.pop() if len(owners) == 1 else None
