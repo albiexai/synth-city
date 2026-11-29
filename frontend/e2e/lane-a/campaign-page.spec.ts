@@ -1,9 +1,11 @@
+import askListRoute from '../../tests/fixtures/factory/campaign-asks-route.json' with { type: 'json' }
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
 // top bottlenecks with their evidence. The snapshot route is mocked. The page reads recorded data only and applies nothing.
+const ASK_LIST = `**${askListRoute.path.replace('{campaign_id}', '41')}`
 const metric = (name: string, value: number | null, over = {}) => ({ name, counting_unit: 'issue', value, sample_count: 63, unknown_count: 0,
   unknown_reasons: [], source: 'x', coverage: 'full', ...over })
 const stage = (over = {}) => ({ key: 'waiting:decision:the Leader', group: 'waiting', stage: 'decision', actor: 'the Leader', credited_seconds: 15120,
@@ -39,7 +41,7 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text: string) => { copied.push(text) } }, configurable: true })
   })
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: body }))
-  await page.route('**/api/v1/factory/campaigns/41/asks', route => route.fulfill({ json: [] }))
+  await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
   await page.goto('/insights/retrospectives/41')
   await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
 }
@@ -125,7 +127,7 @@ test('@active with a repository chosen whose snapshot fails, no whole-campaign F
   const repositories = ['o/app', 'o/docs'].map(repo => ({ repo, issues: 1, complete: true, reason: null }))
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: { ...READY, snapshot: { ...READY.snapshot, repositories } } }))
   await page.route(REPOSITORY, route => route.fulfill({ status: 503, json: { detail: 'unavailable' } }))
-  await page.route('**/api/v1/factory/campaigns/41/asks', route => route.fulfill({ json: [] }))
+  await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
   await page.goto('/insights/retrospectives/41')
   await enterDirectorKey(page)
   await expect(page.getByRole('button', { name: 'Finish campaign…' })).toBeVisible()

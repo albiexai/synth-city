@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../src/contexts/ThemeContext";
 import { resetFactoryReads } from "../src/features/factory/reads";
+import askListRoute from "./fixtures/factory/campaign-asks-route.json";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
 
 vi.mock("../src/features/factory/AuditMetricsPanel", () => ({ AuditMetricsPage: () => <h2>Audit page stub</h2> }));
@@ -11,10 +12,10 @@ import App from "../src/App";
 // #1475 (#1260 part 2, part 1 of the split): the agents' views of the campaign page. One read-only card per asked agent
 // shows its latest ask, its reply marked as judgement, whether it is stale, and its lesson. Unknown is never "current".
 const SNAPSHOT = "factory/campaigns/41/snapshot";
-const ASKS = "factory/campaigns/41/asks";
 const AS_OF = "2026-11-28T14:20:00";
 const campaign = { id: 41, selector: "label:release:v4.4", status: "active", started_at: "2026-11-26T08:00:00", finished_at: null,
   team: { id: 9, name: "synth-city-v4.4" } };
+const ASKS = askListRoute.path.replace("/api/v1/", "").replace("{campaign_id}", String(campaign.id));
 const metric = (name: string, value: number) => ({ name, counting_unit: "issue", value, sample_count: 63, unknown_count: 0,
   unknown_reasons: [], source: "github_membership", coverage: "full" });
 const snapshot = { campaign_id: 41, started_at: "2026-11-26T08:00:00", as_of: AS_OF, item_time: null, friction: null,
@@ -39,11 +40,11 @@ const VERIFIER = ask(12, "member:3", "V1", "verifier", { status: "open", reply: 
 type Handler = (path: string, query: URLSearchParams) => Response | undefined;
 function serve(asks: unknown = [LEADER, SUPERVISOR, VERIFIER], body: unknown = live, url = "/insights/retrospectives/41", over: Handler = () => undefined) {
   window.history.replaceState({}, "", url);
-  return fixtureFetch((path, query) => {
+  return fixtureFetch((path, query, options) => {
     const special = over(path, query);
     if (special) return special;
     if (path === SNAPSHOT) return jsonResponse(body);
-    if (path === ASKS) return jsonResponse(asks);
+    if (path === ASKS && (options?.method ?? "GET") === askListRoute.method) return jsonResponse(asks);
     return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] });
   });
 }
@@ -242,16 +243,20 @@ describe("reads", () => {
     await waitFor(() => expect(reads()).toBe(before + 1));
   });
 
-  it("reads the asks every 15 seconds, like the snapshot, not every 5", async () => {
+  it("reads and polls the registered Ask list route every 15 seconds", async () => {
     vi.useFakeTimers();
     const fixture = serve();
     mount();
+    const reads = () => fixture.requests.filter(({ path }) => path.endsWith("/asks"));
+    const expectedRead = { path: ASKS, method: askListRoute.method, query: new URLSearchParams() };
+
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });
-    const reads = () => fixture.requests.filter((r) => r.path === ASKS).length;
-    expect(reads()).toBe(1);
+    expect(reads()).toEqual([expectedRead]);
+    expect(screen.getByRole("article", { name: "Leader's view" })).toHaveTextContent("L1 says the queue was the limit.");
+
     await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
-    expect(reads()).toBe(1);
+    expect(reads()).toEqual([expectedRead]);
     await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
-    expect(reads()).toBe(2);
+    expect(reads()).toEqual([expectedRead, expectedRead]);
   });
 });

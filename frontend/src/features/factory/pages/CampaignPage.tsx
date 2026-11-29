@@ -210,7 +210,7 @@ export function CampaignPage() {
   const detail = useObservation<RepositoryDetailResponse>(valid && arriving ? `factory/repositories/${scopeId}` : null);
   // The asks are read only for a page that shows the section: a campaign without a snapshot has none.
   const hasSnapshot = Boolean((whole.data ?? repo.data)?.snapshot);
-  const asks = useObservation<unknown>(valid && hasSnapshot ? `factory/campaigns/${campaignId}/asks` : null);
+  const asks = useObservation<unknown>(valid && hasSnapshot ? `agent-teams/campaigns/${campaignId}/asks` : null);
   const resolved = detail.data ? `${detail.data.repository.github.owner}/${detail.data.repository.github.name}` : null;
   useEffect(() => {
     if (!resolved) return;
