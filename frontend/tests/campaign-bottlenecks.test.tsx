@@ -244,6 +244,18 @@ describe("copy evidence", () => {
     expect(text).not.toContain("Leader");
   });
 
+  it("shows a required check by name and copies its full identity", async () => {
+    open(page({ bottlenecks: bottlenecks({ stages: [stage({ key: "process:required_check:o/a1[github-actions]:e2e",
+      group: "process", stage: "required_check", actor: "o/a1[github-actions]:e2e", items: 41 })] }) }));
+    mount();
+    const top = await section();
+    const shown = card(top, /e2e/);
+    expect(shown.textContent).not.toContain("github-actions");
+    fireEvent.click(within(shown).getByRole("button", { name: "Copy evidence" }));
+    await waitFor(() => expect(clipboard.writeText).toHaveBeenCalled());
+    expect(clipboard.writeText.mock.calls[0][0]).toContain("Actor: e2e (o/a1[github-actions]:e2e)");
+  });
+
   it("shows the text to select when the clipboard is blocked", async () => {
     clipboard.writeText.mockRejectedValue(new Error("denied"));
     open(page());
