@@ -5,8 +5,9 @@ import type { ReadState } from "../../reads";
 import { panel } from "../styles";
 
 // #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent shows
-// its latest ask, its reply marked as judgement, whether the numbers have moved since, and its lesson. Unknown is never
-// "current". Asking, the pinned link and lessons are written by the later parts (#1534 to #1537).
+// its latest ask, its reply marked as judgement, whether a newer snapshot version exists (stale), and its lesson. Unknown is never
+// "current". Asking, the pinned link and lessons are written by the later parts (#1534 to #1537). The list holds only the
+// asks that the read returned: a request that a finished campaign sealed unanswered is not in it (its outcome is in Lessons).
 
 const RANK = { leader: 0, supervisor: 1, verifier: 2 } as const;
 const title = (ask: CampaignAsk) =>
@@ -28,10 +29,13 @@ function Staleness({ ask }: { ask: CampaignAsk }) {
     return <p>Unknown whether stale{ask.unknown_reason && ` · ${words(ask.unknown_reason)}`}</p>;
   }
   if (!ask.stale) return <p>Current</p>;
+  // Stale means that a newer snapshot version exists. Whether its numbers differ is a separate, recorded result:
+  // true (unchanged), false (changed) or null (the versions could not be compared).
+  const compared = ask.metrics_unchanged === true ? "The recorded numbers are unchanged."
+    : ask.metrics_unchanged === false ? "The recorded numbers have changed." : "The recorded numbers could not be compared.";
   return (
     <p>
-      <strong>Stale: the numbers have moved since this ask.</strong>
-      {ask.metrics_unchanged === true && " The recorded numbers are unchanged."}
+      <strong>Stale: the pinned snapshot is out of date.</strong> {compared}
     </p>
   );
 }
@@ -91,7 +95,7 @@ export function AgentViews({ state, onRetry, wholeCampaign }: { state: ReadState
             </p>
           )}
           {asks.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No agent has been asked about this campaign yet.</p>
+            <p className="text-sm text-muted-foreground">No asks are available to display.</p>
           ) : (
             <div className="grid min-w-0 gap-3 md:grid-cols-2">{latestAsks(asks).map((ask) => <Card key={ask.agent_key} ask={ask} />)}</div>
           )}

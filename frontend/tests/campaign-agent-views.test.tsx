@@ -73,7 +73,7 @@ describe("the cards", () => {
     expect(leader).toHaveTextContent("Answered");
     expect(leader).toHaveTextContent("Judgement");
     const supervisor = await card("Supervisor's view");
-    expect(supervisor).toHaveTextContent("Stale: the numbers have moved since this ask");
+    expect(supervisor).toHaveTextContent("Stale: the pinned snapshot is out of date.");
     expect(supervisor).toHaveTextContent("Why did hand merges rise?");
     expect(supervisor).toHaveTextContent("Lesson recorded");
     expect(supervisor).toHaveTextContent("Raise the hand-merge quota.");
@@ -106,16 +106,29 @@ describe("the cards", () => {
     expect(v3).not.toHaveTextContent(/Current/);
   });
 
-  it("says that the recorded numbers are unchanged only for a stale ask, and never turns it into Current", async () => {
-    const same = ask(15, "member:1", "L1", "leader", { stale: true, version_changed: true, metrics_unchanged: true });
-    const moved = ask(16, "supervisor:6", "Supervisor", "supervisor", { stale: true, version_changed: true, metrics_unchanged: false });
-    serve([same, moved, ask(17, "member:3", "V1", "verifier")]);
+  it.each([
+    [true, "The recorded numbers are unchanged."],
+    [false, "The recorded numbers have changed."],
+    [null, "The recorded numbers could not be compared."],
+  ])("keeps Stale and the out-of-date pin when the metric comparison is %s, and says what it recorded", async (same, sentence) => {
+    serve([ask(15, "member:1", "L1", "leader", { stale: true, version_changed: true, metrics_unchanged: same })]);
     mount();
-    expect(await card("Leader's view")).toHaveTextContent("The recorded numbers are unchanged");
-    expect(await card("Leader's view")).toHaveTextContent(/Stale/);
-    expect(await card("Leader's view")).not.toHaveTextContent(/Current/);
-    expect(await card("Supervisor's view")).not.toHaveTextContent("recorded numbers are unchanged");
-    expect(await card("V1's view")).not.toHaveTextContent("recorded numbers are unchanged");
+    const leader = await card("Leader's view");
+    expect(leader).toHaveTextContent("Stale: the pinned snapshot is out of date.");
+    expect(leader).toHaveTextContent(sentence);
+    for (const other of ["The recorded numbers are unchanged.", "The recorded numbers have changed.", "The recorded numbers could not be compared."]) {
+      if (other !== sentence) expect(leader).not.toHaveTextContent(other);
+    }
+    expect(leader).not.toHaveTextContent(/numbers have moved/);
+    expect(leader).not.toHaveTextContent(/Current/);
+  });
+
+  it("says nothing about the recorded numbers on a current ask or an unknown one", async () => {
+    const unknown = ask(16, "member:3", "V1", "verifier", { stale: null, state: "unknown", unknown_reason: "version_missing", metrics_unchanged: null });
+    serve([LEADER, unknown]);
+    mount();
+    expect(await card("Leader's view")).not.toHaveTextContent("recorded numbers");
+    expect(await card("V1's view")).not.toHaveTextContent("recorded numbers");
   });
 
   it("shows the pin as a version and a time, with no link, and no Ask or lesson control", async () => {
@@ -139,10 +152,11 @@ describe("the cards", () => {
 });
 
 describe("what is not known", () => {
-  it("says that no agent has been asked, for an empty list", async () => {
+  it("says that no asks are available to display, for an empty list", async () => {
     serve([]);
     mount();
-    expect(await section()).toHaveTextContent("No agent has been asked about this campaign yet.");
+    expect(await section()).toHaveTextContent("No asks are available to display.");
+    expect(await section()).not.toHaveTextContent("No agent has been asked");
   });
 
   it.each([["a failed read", () => jsonResponse({ detail: "boom" }, 500)], ["an answer that is not a list", () => jsonResponse({ rows: [] })]])(
@@ -152,7 +166,7 @@ describe("what is not known", () => {
       mount();
       const region = await section();
       expect(await within(region).findByText(/Unknown · the asks could not be read/)).toBeInTheDocument();
-      expect(region).not.toHaveTextContent("No agent has been asked");
+      expect(region).not.toHaveTextContent("No asks are available");
       failing = false;
       fireEvent.click(within(region).getByRole("button", { name: "Retry reading the agents' views" }));
       expect(await card("Leader's view")).toBeInTheDocument();
@@ -188,6 +202,18 @@ describe("hosts", () => {
     mount();
     expect(await card("Leader's view")).toBeInTheDocument();
     expect(within(await section()).queryAllByRole("button")).toHaveLength(0);
+  });
+
+  it("on a frozen campaign with a stored view that was not received and no listed asks, claims no agent was never asked", async () => {
+    const lessons = { changes: [], change_coverage: "full", timing_coverage: "full", timing_unknown_reasons: [], unacted_suggestions: [],
+      views: [{ request_id: 31, role: "leader", agent_label: "L1", status: "not_received", body: null }] };
+    const frozen = { ...live, source: "frozen", frozen_at: "2026-11-27T10:00:00", snapshot: { ...snapshot, lessons },
+      campaign: { ...campaign, status: "finished", finished_at: "2026-11-27T09:00:00" } };
+    serve([], frozen);
+    mount();
+    expect(await screen.findByRole("region", { name: "Lessons" })).toHaveTextContent("Not received");
+    expect(await section()).toHaveTextContent("No asks are available to display.");
+    expect(await section()).not.toHaveTextContent("No agent has been asked");
   });
 
   it("says in a repository view that asks cover the whole campaign, and leaves the cards unchanged", async () => {

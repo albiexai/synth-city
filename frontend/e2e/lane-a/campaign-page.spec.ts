@@ -56,7 +56,7 @@ test('@active the page shows the header, the five tiles and the top three bottle
   await expect(top.getByRole('article').first()).toContainText('Waiting for the Leader')
   await expect(top).toContainText('Also above the thresholds: Review: V1')
   await expect(page.getByRole('button', { name: /ask|finish/i })).toHaveCount(0)
-  await expect(page.getByRole('region', { name: "Agents' views" })).toContainText('No agent has been asked')
+  await expect(page.getByRole('region', { name: "Agents' views" })).toContainText('No asks are available to display.')
 })
 
 test('@active Copy evidence copies the text that the card shows, and the settings link has no value', async ({ page }) => {
