@@ -87,15 +87,27 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction
 # v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5; v11 (#1496): diagnosis rule 1
 # v12 (#1488, #1512): campaign cost; v13 (#1497): diagnosis rule 2
-CALCULATION_VERSION = "campaign-snapshot-v13"
+# v14 (#1565, 4.4.1 retrospective audit): an automatic merge's untimed fact is dated by its PR's facts or the item's
+# auto_merged_at and joined to its PR, and ends its attempt; item time starts at the first dispatch; a required gate
+# check counts from its workflow run's first job; skipped check runs are dropped; a measured zero whose only gap is
+# the time before recording is a partial lower bound; a bottleneck window under partial coverage can be below the
+# thresholds; time went counts the changes-required verdicts; pause and resume are paused spans, not change markers;
+# a change marker carries its fields' recorded before and after values, and saves less than a second apart are one
+# change; the flow also counts merges per UTC day; the snapshot names its member actors (outside the digest); a check
+# row names its workflow file; a sample lists each unknown reason once; friction adds the median and the longest
+# decision wait
+CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
-CACHE_SECONDS = 30.0  # the Overview panel polls
+CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
 ASK_MEMBERSHIP_CACHE_SECONDS = 30.0
 _clock = time.monotonic
 # The campaign-wide read is keyed by the campaign id. A repository read (#1254) has its own key, so it never replaces
 # the campaign's entry that the Overview, the list and the asks read.
 _cache: dict[int | tuple[int, str], tuple[float, tuple, Snapshot]] = {}
+# #1565: the build running now for a cache key. A second live read of the same campaign waits for it instead of
+# starting its own; before, every concurrent request built in parallel and they slowed each other down.
+_building: dict[int | tuple[int, str], asyncio.Future] = {}
 _item_keys = aliased(FactoryContextKey)
 
 
@@ -159,7 +171,7 @@ class StageRow(BaseModel):
     wall_seconds: float  # its own time, whatever else ran (Q2)
     attempts: int = 0  # the attempts it was recorded in
     coverage: str = "full"  # its group's recording coverage
-    basis: str | None = None  # e.g. waiting for dispatch from campaign membership, when ready time was not recorded
+    basis: str | None = None  # e.g. waiting for dispatch: from the previous attempt's end to the next dispatch (#1565)
 
 
 class TimeWentSection(BaseModel):
@@ -176,6 +188,9 @@ class TimeWentSection(BaseModel):
     stages: list[StageRow]
     coverage: str
     unknown_reasons: list[str]
+    # #1565 audit A2: changes-required verdicts (exact-head and revision reviews) in the members' attempts, the rework
+    # inside one attempt; None in versions before it and when no attempt is known
+    changes_required: int | None = None
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
     _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
     _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
@@ -203,21 +218,47 @@ class WeekRow(BaseModel):
     partial: bool  # the campaign start or the cutoff falls inside the week
 
 
+class DayRow(BaseModel):
+    """#1565 audit F1: merges per UTC day, so a campaign of a few days is not a single weekly bar."""
+    day: date
+    merges: int
+    partial: bool  # the campaign start or the cutoff falls inside the day
+
+
 class MarkerSide(BaseModel):
     items: int  # timed items wholly on this side of the marker
     median_seconds: float | None
     small_sample: bool
 
 
+class FieldChange(BaseModel):
+    """#1565 audit F3: one changed field's recorded value before and after the change. The ledger keeps only allowlisted
+    values (``factory_audit_service.SAFE_VALUE_FIELDS``); a value it did not keep is ``recorded=False``, never guessed."""
+    field: str
+    before: bool | int | float | str | list[str] | None = None
+    after: bool | int | float | str | list[str] | None = None
+    recorded: bool = False  # both values are in the ledger
+
+
 class ChangeMarker(BaseModel):
     """An applied configuration change, with the item time on each side of it. Never a verdict (design §8)."""
     at: datetime
-    source: str
-    fields: list[str]  # the changed field names, never their values
+    source: str  # the first save's source when saves less than a second apart make one change (#1565)
+    fields: list[str]  # the changed field names
+    changes: list[FieldChange] = []  # additive (#1565): per field, its recorded before and after values
     before: MarkerSide  # dispatched and merged before the marker
     after: MarkerSide  # dispatched at or after it
     straddling: int  # dispatched before it, merged at or after it: excluded (design answer Q3)
     unknown: int  # merged in the campaign with an unknown item time: excluded
+
+
+class PausedSpan(BaseModel):
+    """#1565 (the Director's decision): an operator pause of the team, shown as a span, never as a configuration change
+    with a before and an after. ``field`` is what paused it: autonomy off, or the dispatch limit at 0."""
+    field: str  # autonomy_enabled or max_concurrent_dispatched
+    source: str
+    start: datetime  # the pause, or the campaign start when it was paused then
+    end: datetime | None  # the resume; None while still paused at the cutoff
 
 
 class FlowSection(BaseModel):
@@ -225,7 +266,9 @@ class FlowSection(BaseModel):
     merges: int  # members whose first merge in the campaign has a time
     unknown_merges: int  # PR merges GitHub gave no time: never placed in a week
     weeks: list[WeekRow]
-    markers: list[ChangeMarker]
+    days: list[DayRow] = []  # additive (#1565): an older payload reads back with none
+    markers: list[ChangeMarker]  # #1565: pause and resume are not markers; they are ``paused`` spans
+    paused: list[PausedSpan] = []  # additive (#1565): an older payload reads back with none
     marker_coverage: str  # partial when audit recording began after the campaign start, or isn't marked
     coverage: str
     unknown_reasons: list[str]
@@ -275,6 +318,9 @@ class CheckIdentity(BaseModel):
 
 
 class CheckMeasureRow(CheckIdentity):
+    # #1565 item 15: the workflow file of its runs, so the page can group a workflow's jobs (shards); None when no run
+    # recorded one or its runs name different files. Additive.
+    workflow_path: str | None = None
     median_seconds: FactoryMetricSample
     p85_seconds: FactoryMetricSample
     queue_seconds: FactoryMetricSample
@@ -323,6 +369,9 @@ class FrictionSection(BaseModel):
     outside_merges: list[OutsideMerge]
     decision_waits: FactoryMetricSample
     decision_wait_seconds: FactoryMetricSample
+    # #1565 item 15 (audit T4): the median and the longest wait, as the mockup shows them. Additive.
+    decision_wait_median_seconds: FactoryMetricSample | None = None
+    decision_wait_longest_seconds: FactoryMetricSample | None = None
     rate_limited_time: FactoryMetricSample
     agent_errors: FactoryMetricSample
 
@@ -370,6 +419,9 @@ class Snapshot(BaseModel):
     cost: CampaignCost | None = None
     early_open_issues: list[campaigns.CampaignMember] | None = None
     lessons: CampaignLessons | None = None  # captured on publication of the first final version
+    # #1565 item 11: the name of each ``member:N`` actor in time went and the bottlenecks, its team slot's display name
+    # (the member's own without a slot). Names, not measurements: outside the version digest. Additive.
+    actor_labels: dict[str, str] = {}
     _ready_to_finish: bool | None = PrivateAttr(default=None)
 
     @property
@@ -401,6 +453,7 @@ def _restrict(membership, repository: str):
 
 def clear_cache() -> None:
     _cache.clear()
+    _building.clear()
     _ask_membership_cache.clear()
 
 
@@ -413,7 +466,7 @@ def cached_snapshot(campaign_id: int) -> Snapshot | None:
 
 def _sample(name: str, unit: str, value: float | None, sample_count: int, *, source: str,
             reasons: list[str] | None = None, coverage: str = "full", unknown: int | None = None) -> FactoryMetricSample:
-    reasons = sorted(reasons or [])
+    reasons = sorted(set(reasons or []))  # #1565: a reason once, also when two recorders give the same one
     unknown = unknown if unknown is not None else (1 if value is None else 0)
     return FactoryMetricSample(name=name, counting_unit=unit, value=value, sample_count=sample_count,
                                unknown_count=unknown, unknown_reasons=reasons, source=source,
@@ -553,7 +606,9 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     as_of = _naive_utc(as_of if as_of is not None else datetime.now(UTC))
     observed = _naive_utc(observed_at) if observed_at is not None else as_of
     if cached:
-        key = (await _fingerprint(db, campaign), as_of, observed, live_read)
+        # #1565: this team lifetime's own records key the cache. The factory-wide newest audit event changed on almost
+        # every request, so the cache never hit; the ask identity already reads the team's events the same way.
+        key = (await _fingerprint(db, campaign, scoped=True), as_of, observed, live_read)
         hit = _cache.get(_cache_key(campaign, repository))
         if hit is not None and hit[0] > _clock():
             earlier_key = hit[1]
@@ -562,13 +617,38 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
             if earlier_key == key or current_live_read:
                 # The recorder's pending windows are not records: its coverage is read again on every hit.
                 return await _refresh_rate_limited(db, campaign, hit, _cache_key(campaign, repository))
-    # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
-    args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
-    snapshot = await _build(*args, **({} if repository is None else {"repository": repository}))
+    single_flight = cached and live_read
+    pending = _building.get(_cache_key(campaign, repository)) if single_flight else None
+    if pending is not None:
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            if not pending.cancelled():
+                raise  # this request itself was cancelled
+            # V2 review (PR #1566): the building request was cancelled; this one builds instead of failing with it
+    future = asyncio.get_running_loop().create_future() if single_flight else None
+    if future is not None:
+        _building[_cache_key(campaign, repository)] = future
+    try:
+        # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
+        args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
+        snapshot = await _build(*args, **({} if repository is None else {"repository": repository}))
+    except BaseException as error:
+        if future is not None:
+            _building.pop(_cache_key(campaign, repository), None)
+            if isinstance(error, asyncio.CancelledError):
+                future.cancel()  # waiters see a cancelled build and build again themselves
+            elif not future.done():
+                future.set_exception(error)
+                future.exception()  # marks it retrieved when no request is waiting
+        raise
     if not live_read or repository is not None:
         snapshot._ready_to_finish = None
     if cached:
         _cache[_cache_key(campaign, repository)] = (_clock() + CACHE_SECONDS, key, snapshot)
+    if future is not None:
+        _building.pop(_cache_key(campaign, repository), None)
+        future.set_result(snapshot)
     return snapshot
 
 
@@ -724,8 +804,39 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
                                                 reason=c.reason) for c in coverage], item_time=measured.item_time,
         time_went=time_went, bottlenecks=bottlenecks, flow=flow, size=size, ci=ci, friction=friction, cost=cost,
         repositories=repositories, repository_team_wide=["cost", "size.mail_messages", "size.mail_by_role"])
+    snapshot.actor_labels = await _actor_labels(db, snapshot)
     snapshot._ready_to_finish = measured.ready_to_finish
     return snapshot
+
+
+_MEMBER_ACTOR = re.compile(r"member:([1-9]\d{0,18})")
+
+
+def _member_actors(snapshot: Snapshot) -> set[str]:
+    actors = [row.actor for row in (snapshot.time_went.stages if snapshot.time_went else [])]
+    sections = [snapshot.bottlenecks] if snapshot.bottlenecks else []
+    for section in sections:
+        for window in (section.whole_campaign, section.last_four_hours):
+            stages = [*window.stages, *([window.largest_observed] if window.largest_observed else [])]
+            actors += [stage.actor for stage in stages]  # a diagnosis investigates its own stage's actor
+    for row in snapshot.repositories:
+        if row.top_bottleneck is not None and row.top_bottleneck.stage is not None:
+            actors.append(row.top_bottleneck.stage.actor)
+    return {actor for actor in actors if _MEMBER_ACTOR.fullmatch(actor)}
+
+
+async def _actor_labels(db, snapshot: Snapshot) -> dict[str, str]:
+    """#1565 item 11: each member actor's slot display name, or the member's own name when it has no slot."""
+    actors = _member_actors(snapshot)
+    if not actors:
+        return {}
+    ids = [int(actor.split(":", 1)[1]) for actor in actors]
+    rows = (await db.execute(
+        select(MailTeamMember.id, MailTeamMember.display_name, AgentTeamSlot.display_name)
+        .outerjoin(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
+        .where(MailTeamMember.id.in_(ids)))).all()
+    return {f"member:{member}": slot_name or member_name for member, member_name, slot_name in rows
+            if slot_name or member_name}
 
 
 _CUTOFF_GAPS = ("membership_read_after_cutoff", "departure_after_cutoff", "delivery_after_cutoff")
@@ -810,6 +921,18 @@ _POPULATION_GAPS = frozenset({"ambiguous_tracking", "item_lifetime_changed_durin
                               "no_forward_coverage_marker", "dispatch_before_instrumentation"})
 
 
+# v4.4.1: "Waits on a decision" counts the waits for someone to decide: a plan approval or continuation (decision), an
+# effort extension (effort), a decision past the ceiling (ceiling) and a checkpoint hold, which the Supervisor or the
+# Director releases (hold). A wait for a Mail reply or an answer on screen, for dispatch, or an observation pause is
+# "waiting on someone" in where the time went, but not a decision; before, 469 short Mail waits on the Leader inflated
+# the tile. An allowlist, so a new waiting stage is never counted as a decision by default (V2 review, PR #1566).
+_DECISIONS = frozenset({"decision", "effort", "ceiling", "hold"})
+
+
+def _is_decision_wait(span) -> bool:
+    return span.group == "waiting" and span.stage in _DECISIONS
+
+
 async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], coverage, as_of: datetime,
                      gaps: list[str], *, collected: retro_attempt_collector.TeamAttempts | None = None
                      ) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], Counter[tuple[str, int]]]:
@@ -818,7 +941,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     A member whose attempts come from two overlapping item lifetimes (two rows tracking one issue) is ambiguous and
     unknown, never counted twice. Each group carries its recorder's coverage: a recorder not installed makes the group
     unknown, one that began inside the measured windows makes it a lower bound (V1 review 118)."""
-    from app.services.retro_attempt_collector import FIRST_LABEL
+    from app.services.retro_attempt_collector import DISPATCH_BASIS
     from app.services.retro_stage_engine import GROUPS, breakdown
 
     started = _naive_utc(campaign.started_at)
@@ -855,7 +978,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     placed_required_runs: Counter[tuple[str, int]] = Counter()
     for attempt in attempts:
         wait_durations.extend((span.end - span.start).total_seconds() for span in attempt.intervals
-                              if span.group == "waiting" and span.stage != "dispatch")
+                              if _is_decision_wait(span))
         placed_required_runs.update(attempt.placed_required_runs)
         result = breakdown(attempt.window, attempt.intervals)
         ranking_attempts.append(RankingAttempt(member_items[attempt.item_id], attempt.window, attempt.intervals, result))
@@ -870,7 +993,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         for row in result.stages:
             sums = stages.setdefault((row.group, row.stage, row.actor), [0.0, 0.0, 0, False])
             sums[0], sums[1], sums[2] = sums[0] + row.share_seconds, sums[1] + row.wall_seconds, sums[2] + 1
-            sums[3] = sums[3] or (row.stage == "dispatch" and attempt.window.start_label == FIRST_LABEL)
+            sums[3] = sums[3] or row.stage == "dispatch"  # #1565: only a re-dispatch wait is waiting for dispatch
     reasons |= {u.reason for u in lost}
     if wanted - set(by_member) - unstable:  # members with no recorded attempt; ambiguous or unstable ones say so
         reasons.add("no_attempt_recorded")
@@ -878,8 +1001,10 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     marker = await audit.instrumentation_start(db)
     if marker is None:
         reasons.add("no_forward_coverage_marker")
-    elif earliest is not None and _naive_utc(marker) > earliest:
-        reasons.add("dispatch_before_instrumentation")  # an earlier dispatch in the windows may be missing
+    elif earliest is not None and _naive_utc(marker) > started:
+        # An earlier dispatch in the campaign may be missing. The windows start at their dispatch now (#1565), so the
+        # campaign start, not the earliest window, is where an unrecorded dispatch could lie.
+        reasons.add("dispatch_before_instrumentation")
     recorders = {c.measure: c for c in coverage}
     group_coverage = dict.fromkeys(GROUPS, "full")
     for group, measure in (("process", "check_runs"), ("waiting", "decision_waits")):
@@ -905,9 +1030,10 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         group_coverage=group_coverage, unaccounted_seconds=unaccounted if known else None,
         overlap_seconds=overlap if known else None,
         stages=[StageRow(group=g, stage=st, actor=a, share_seconds=v[0], wall_seconds=v[1], attempts=v[2],
-                         coverage=group_coverage[g], basis=FIRST_LABEL if v[3] else None)
+                         coverage=group_coverage[g], basis=DISPATCH_BASIS if v[3] else None)
                 for (g, st, a), v in sorted(stages.items(), key=lambda kv: (GROUPS.index(kv[0][0]), kv[0][1:]))],
-        coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons))
+        coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons),
+        changes_required=sum(a.changes_required for a in attempts) if known else None)
     section._total_exact = total_exact if known else None
     section._factory_results = factory_results if known else None
     # The waiting denominator needs the whole population: every member timed, the membership read complete and no
@@ -1020,7 +1146,8 @@ _MARKER_SOURCES = ("agent_teams.update_github_scope", "agent_teams.update_github
 
 
 async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list[str], membership: str) -> FlowSection:
-    """Merges per UTC ISO week, each member once in its first merge's week, and before-and-after at each marker."""
+    """Merges per UTC ISO week and per UTC day, each member once in its first merge's, and before-and-after at each
+    marker."""
     began = _naive_utc(campaign.started_at)
     ends = [end for _, end, _ in spans if end is not None]
     unknown_merges = len(spans) - len(ends)
@@ -1030,12 +1157,20 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
         weeks.append(WeekRow(week_start=monday.date(), merges=sum(monday <= end < following for end in ends),
                              partial=began > monday or as_of < following))
         monday = following
+    days, midnight = [], began.replace(hour=0, minute=0, second=0, microsecond=0)
+    while midnight <= as_of:
+        following = midnight + timedelta(days=1)
+        days.append(DayRow(day=midnight.date(), merges=sum(midnight <= end < following for end in ends),
+                           partial=began > midnight or as_of < following))
+        midnight = following
     timed = [(start, end) for start, end, _ in spans if start is not None and end is not None]
     markers = []
-    for at, source, fields in await _markers(db, campaign, began, as_of):
+    changes, paused = await _markers(db, campaign, began, as_of)
+    for at, source, fields, values in changes:
         before = [(end - start).total_seconds() for start, end in timed if end < at]
         after = [(end - start).total_seconds() for start, end in timed if start >= at]
-        markers.append(ChangeMarker(at=at, source=source, fields=fields, before=_side(before), after=_side(after),
+        markers.append(ChangeMarker(at=at, source=source, fields=fields, changes=values,
+                                    before=_side(before), after=_side(after),
                                     straddling=sum(start < at <= end for start, end in timed),
                                     unknown=len(spans) - len(timed)))
     # Changes before audit recording began are unknown, so the marker list is only complete from its start on
@@ -1048,7 +1183,8 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
                      | {why for start, _, whys in spans if start is None for why in whys}
                      | ({marker_gap} if marker_gap else set()))
     label = "unavailable" if membership == "unavailable" else ("partial" if reasons else "full")
-    return FlowSection(merges=len(ends), unknown_merges=unknown_merges, weeks=weeks, markers=markers,
+    return FlowSection(merges=len(ends), unknown_merges=unknown_merges, weeks=weeks, days=days, markers=markers,
+                       paused=paused,
                        marker_coverage="partial" if marker_gap else "full", coverage=label, unknown_reasons=reasons)
 
 
@@ -1057,10 +1193,52 @@ def _side(seconds: list[float]) -> MarkerSide:
                       small_sample=0 < len(seconds) < SMALL_SAMPLE)
 
 
-async def _markers(db, campaign: Campaign, began: datetime, as_of: datetime) -> list[tuple[datetime, str, list[str]]]:
-    """The team lifetime's applied configuration changes in the campaign, with the names of the fields they changed.
-    A save that changed nothing is not a change."""
-    found = []
+# #1565 (the Director's decision): pause and resume, not configuration changes. Each field's value when paused.
+_PAUSE_FIELDS = {"autonomy_enabled": False, "max_concurrent_dispatched": 0}
+
+
+def _pause_value(field: str, value) -> bool | None:
+    """Whether the recorded value is the paused one; None when it isn't recorded."""
+    if value is None:
+        return None
+    return value == _PAUSE_FIELDS[field] and type(value) is type(_PAUSE_FIELDS[field])
+
+
+# #1565 audit F2: one operation writes its saves milliseconds apart (a scope save and a settings save). Saves less than
+# this after the first save of a change are the same change.
+_SAME_CHANGE = timedelta(seconds=1)
+
+
+def _field_change(name: str, before: dict, after: dict) -> FieldChange:
+    recorded = name in before and name in after
+    return FieldChange(field=name, before=before.get(name), after=after.get(name), recorded=recorded)
+
+
+def _same_change(found: list) -> list[tuple[datetime, str, list[str], list[FieldChange]]]:
+    """Saves less than a second after a change's first save join it: their fields together, each field from its first
+    recorded value to its last."""
+    merged: list[tuple[datetime, str, dict[str, FieldChange]]] = []
+    for at, source, fields, values in found:
+        if merged and at - merged[-1][0] < _SAME_CHANGE:
+            joined = merged[-1][2]
+            for name in fields:
+                now = values[name]
+                kept = joined.get(name)
+                joined[name] = now if kept is None else FieldChange(
+                    field=name, before=kept.before, after=now.after, recorded=kept.recorded and now.recorded)
+        else:
+            merged.append((at, source, {name: values[name] for name in fields}))
+    return [(at, source, sorted(joined), [joined[name] for name in sorted(joined)]) for at, source, joined in merged]
+
+
+async def _markers(db, campaign: Campaign, began: datetime, as_of: datetime
+                   ) -> tuple[list[tuple[datetime, str, list[str], list[FieldChange]]], list[PausedSpan]]:
+    """The team lifetime's applied configuration changes in the campaign, with the fields they changed and each one's
+    recorded before and after values. A save that changed nothing is not a change; saves less than a second apart are
+    one change (#1565). A pause (autonomy off, the dispatch limit to 0) and its resume are not changes (#1565): they
+    make the paused spans, from the pause (or the campaign start, when the first recorded event is a resume) to the
+    resume, or open at the cutoff. A save that also changed other fields keeps those."""
+    found, paused, open_since = [], [], {}
     for row in (await db.execute(
             select(FactoryAuditEvent.occurred_at, FactoryAuditEvent.source, FactoryAuditEvent.context_snapshot,
                    FactoryAuditEvent.before_values, FactoryAuditEvent.after_values)
@@ -1074,9 +1252,21 @@ async def _markers(db, campaign: Campaign, began: datetime, as_of: datetime) -> 
         named = (row.context_snapshot or {}).get("scope_changed_fields")
         before, after = row.before_values or {}, row.after_values or {}
         fields = sorted(named) if named is not None else sorted(k for k in after if before.get(k) != after.get(k))
+        for name in [f for f in fields if f in _PAUSE_FIELDS]:
+            was, now = _pause_value(name, before.get(name)), _pause_value(name, after.get(name))
+            if was is None or now is None or was == now:
+                continue  # a change between two running values (dispatch limit 4 to 3) stays a change
+            fields.remove(name)
+            if now:
+                open_since.setdefault(name, (at, row.source))
+            else:
+                start, source = open_since.pop(name, (began, row.source))
+                paused.append(PausedSpan(field=name, source=source, start=start, end=at))
         if fields:
-            found.append((at, row.source, fields))
-    return found
+            found.append((at, row.source, fields, {name: _field_change(name, before, after) for name in fields}))
+    paused += [PausedSpan(field=name, source=source, start=start, end=None)
+               for name, (start, source) in open_since.items()]
+    return _same_change(found), sorted(paused, key=lambda span: (span.start, span.field))
 
 
 async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,
@@ -1292,7 +1482,8 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None) -> _Deliv
     lifetime, so another team's fact never counts here, whatever its item is now (V1 review 6086115646). Only a row
     without that key is placed by its surviving references: its live item, its live scope, or its team (the foreign
     keys are ``SET NULL``, so a value names the live resource). A legacy item's ``auto_merged_at`` is a merge. The time
-    is the fact's own, or its record time when GitHub gave none.
+    is the fact's own; when GitHub gave none, its PR's recorded ``merged_at`` or its item lifetime's ``auto_merged_at``
+    (which is then the same merge, not a second one), else its record time, untimed (#1565).
     """
     key = campaign.team_context_key
     lifetime = (select(GithubWorkItem.id).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
@@ -1316,6 +1507,8 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None) -> _Deliv
                    FactoryAuditEvent.team_context_key.is_(None) & or_(*references))))).all()
     facts = _Deliveries()
     scope_repos = (await _scope_repositories(db))[1] if only is not None else {}
+    sourced: set[tuple[str, str | None]] = set()  # each sourced merge's (PR artifact, item lifetime)
+    pending: list[tuple[tuple[str, int], datetime, str | None, str | None]] = []  # untimed sourced merges
     for row in rows:
         recorded = row.context_snapshot or {}
         if only is not None:  # a repository view: another repository's delivery is not this repository's evidence (#1254)
@@ -1341,37 +1534,70 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None) -> _Deliv
             artifact = recorded.get("artifact") or None
             evidence = _MergeEvidence(observed_at, fact_time, artifact, row.item_context_key)
             facts.merge_evidence.setdefault(member, []).append(evidence)
+            if artifact:
+                sourced.add((artifact.lower(), row.item_context_key))
             if fact_time is not None:
                 facts.merges.setdefault(member, []).append((at, artifact, row.item_context_key))
             else:
-                facts.untimed.setdefault(member, []).append(at)
-                facts.untimed_prs.setdefault(member, []).append((at, artifact))
+                pending.append((member, at, artifact, row.item_context_key))
+    # #1565: GitHub's merge time of each PR, from the facts the watcher records after the merge
+    merged_at: dict[str, datetime] = {}
+    for row in (await db.execute(select(FactoryAuditEvent.context_snapshot, FactoryAuditEvent.fact_time).where(
+            FactoryAuditEvent.event_kind == audit.PULL_FACTS_KIND, FactoryAuditEvent.team_context_key == key,
+            FactoryAuditEvent.fact_time.is_not(None)))).all():
+        if name := str((row.context_snapshot or {}).get("artifact") or "").lower():
+            merged_at[name] = min(merged_at.get(name, _naive_utc(row.fact_time)), _naive_utc(row.fact_time))
     legacy = (await db.execute(
         select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, GithubWorkItem.issue_number,
                GithubWorkItem.auto_merged_at, GithubWorkItem.id, GithubWorkItem.pr_number)
         .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
         .join(FactoryContextKey, _lifetime(key))
         .where(GithubWorkItem.auto_merged_at.is_not(None)))).all()
+    fallback_times: dict[tuple[str, str | None], datetime] = {}
     for row in legacy:
         member = _identity(f"{row.repo_owner}/{row.repo_name}", row.issue_number)
         at = _naive_utc(row.auto_merged_at)
         item_key = await audit.current_context_key(db, "item", row.id)
         artifact = f"{member[0]}/pull/{row.pr_number}" if row.pr_number is not None else None
         facts.delivered.setdefault(member, []).append(at)
+        facts.merge_evidence.setdefault(member, []).append(_MergeEvidence(at, at, artifact, item_key, fallback=True))
+        if artifact is not None and (artifact, item_key) in sourced:
+            # #1565: the automatic merge records both its sourced fact and ``auto_merged_at``: one merge, counted once
+            fallback_times[artifact, item_key] = min(fallback_times.get((artifact, item_key), at), at)
+            continue
         facts.merges.setdefault(member, []).append((at, None, item_key))
         facts.fallback.add((member, at))
-        facts.merge_evidence.setdefault(member, []).append(_MergeEvidence(at, at, artifact, item_key, fallback=True))
+    # #1565: an untimed sourced merge (the automatic merge's) is dated by its PR's facts (GitHub's ``merged_at``), else
+    # by the same item lifetime's ``auto_merged_at``, as hand merges are (``_friction_prs``); otherwise it stays untimed.
+    for member, at, artifact, item_key in pending:
+        name = artifact.lower() if artifact else None
+        dated = name and (merged_at.get(name) or fallback_times.get((name, item_key)))
+        if dated:
+            facts.merges.setdefault(member, []).append((dated, artifact, item_key))
+        else:
+            facts.untimed.setdefault(member, []).append(at)
+            facts.untimed_prs.setdefault(member, []).append((at, artifact))
     return facts
 
 
 async def _rate_limited(db, coverage, started: datetime, as_of: datetime) -> FactoryMetricSample:
     entry = next(c for c in coverage if c.measure == "rate_limit_windows")
-    label, _available, missing = _coverage(entry.started_at and _naive_utc(entry.started_at), started, as_of)
-    if not entry.covered or label != "full":
+    recorded_from = entry.started_at and _naive_utc(entry.started_at)
+    label, _available, missing = _coverage(recorded_from, started, as_of)
+    late = entry.reason == BEFORE_RECORDING and label == "partial"  # recording began inside the campaign
+    if (not entry.covered or label != "full") and not late:
         return _sample("rate_limited_seconds", "second", None, 0, source="github_rate_limit_windows",
                        reasons=[entry.reason or "before_recording", *missing], coverage=label)
     if as_of <= started:
         return _sample("rate_limited_seconds", "second", 0.0, 0, source="github_rate_limit_windows")
+    if late:
+        # #1565 (the Director's decision): the time since recording began, a lower bound with its start
+        measured = await campaign_rate_limit_time(db, recorded_from.replace(tzinfo=UTC), as_of.replace(tzinfo=UTC))
+        return _sample("rate_limited_seconds", "second", measured.seconds, measured.sample_count,
+                       source="github_rate_limit_windows",
+                       reasons=[BEFORE_RECORDING] if measured.seconds is not None
+                       else [BEFORE_RECORDING, "rate_limit_history_incomplete"],
+                       coverage="partial" if measured.seconds is not None else "unavailable")
     measured = await campaign_rate_limit_time(db, started.replace(tzinfo=UTC), as_of.replace(tzinfo=UTC))
     if measured.seconds is None:
         return _sample("rate_limited_seconds", "second", None, measured.sample_count,
@@ -1382,10 +1608,15 @@ async def _rate_limited(db, coverage, started: datetime, as_of: datetime) -> Fac
 
 
 # CI and friction (#1247)
+# #1565 (the Director's decision, audit C-1 option 3): the reason a recorder gives for the time before it was installed
+BEFORE_RECORDING = "before_recording"
+
+
 def _retro_population_sample(name: str, unit: str, value: float, count: int, source: str, gaps: list[str],
                              *, missing: int = 0) -> FactoryMetricSample:
-    # A positive observed population may be a lower bound. Zero requires complete coverage.
-    known = value > 0 or not gaps
+    # A positive observed population may be a lower bound. Zero requires complete coverage, or a population whose only
+    # gap is the time before its recording began: then the measured zero is shown as a partial lower bound (#1565).
+    known = value > 0 or not gaps or all(gap == BEFORE_RECORDING for gap in gaps)
     return _sample(name, unit, value if known else None, count, source=source, reasons=gaps,
                    coverage=("partial" if gaps else "full") if known else "unavailable", unknown=missing or None)
 
@@ -1457,6 +1688,8 @@ async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
                              .order_by(GithubCheckRunHistory.repository, GithubCheckRunHistory.check_run_id))).all()
     runs, unknown, future_process_evidence = [], 0, False
     for run in rows:
+        if run.conclusion == "skipped":
+            continue  # #1565 audit C1: a job that never ran, e.g. a skipped matrix job under its unexpanded name
         repo, scope_started = scopes[run.scope_id]
         if repo != run.repository.lower() or run.observed_at < scope_started:
             continue  # history retains numeric scope ids after deletion
@@ -1493,8 +1726,9 @@ def _check_row(identity: CheckIdentity, runs: list[Row], gaps: list[str]) -> Che
     runtime_gaps = gaps + (["runtime_not_recorded"] if missing_runtime else [])
     queue_gaps = gaps + (["ci_does_not_report_queue_time"] if identity.app_slug and not any(_is_actions(r) for r in runs)
                          else ["queue_time_not_recorded"] if len(queues) < len(runs) else [])
+    paths = {run.workflow_path for run in runs}
     return CheckMeasureRow(
-        **identity.model_dump(),
+        **identity.model_dump(), workflow_path=next(iter(paths)) if len(paths) == 1 else None,
         median_seconds=_retro_stat("median_seconds", "second", durations, source, runtime_gaps, missing=missing_runtime),
         p85_seconds=_retro_stat("p85_seconds", "second", durations, source, runtime_gaps, reduce=_p85,
                                 missing=missing_runtime),
@@ -1639,10 +1873,12 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
         queue_under_load=_queue_under_load(runs, check_gaps))
 
 
-def _friction_prs(members, facts: _Deliveries, began: datetime, as_of: datetime) -> tuple[dict[tuple[str, int], str], int]:
-    """Use a fallback only with a recorded PR of the same issue and item lifetime."""
+def _friction_prs(members, facts: _Deliveries, began: datetime, as_of: datetime
+                  ) -> tuple[dict[tuple[str, int], tuple[str, datetime]], list[datetime | None]]:
+    """Use a fallback only with a recorded PR of the same issue and item lifetime. Each merged PR with its artifact and
+    merge time, and each unknown merge's time (None when it has none), for the recording boundary (#1565)."""
     merges = {}
-    unknown = int(facts.unidentified)
+    unknown: list[datetime | None] = [None] if facts.unidentified else []
     for member in members:
         entries = []
         for event in facts.merge_evidence.get(member, ()):
@@ -1659,7 +1895,7 @@ def _friction_prs(members, facts: _Deliveries, began: datetime, as_of: datetime)
             when = event.fact_time
             if event.fallback:
                 if bound not in audited and began <= event.observed_at <= as_of:
-                    unknown += 1
+                    unknown.append(event.observed_at)
                 continue
             if when is None:
                 if bound in timed:
@@ -1668,9 +1904,9 @@ def _friction_prs(members, facts: _Deliveries, began: datetime, as_of: datetime)
                     when = fallback_times.get(bound)
             if when is None or pull is None:
                 if began <= (when or event.observed_at) <= as_of:
-                    unknown += 1
+                    unknown.append(when or event.observed_at)
             elif began <= when <= as_of:
-                merges[pull] = f"{pull[0]}/pull/{pull[1]}"
+                merges[pull] = (f"{pull[0]}/pull/{pull[1]}", min(when, merges.get(pull, (None, when))[1]))
     return merges, unknown
 
 
@@ -1713,17 +1949,17 @@ async def _friction_measures(db, campaign, members, facts, coverage, as_of, gaps
                 error_count += _identity(f"{owner}/{name}", issue) in members
             else:
                 error_unknown += 1
-    merges, unknown = _friction_prs(members, facts, began, as_of)
+    merges, unknown_times = _friction_prs(members, facts, began, as_of)
     outside = []
     classified = 0
-    for identity, artifact in sorted(merges.items()):
+    for identity, (artifact, merged) in sorted(merges.items()):
         paths = {}
         for scope, values in observations[identity].items():
             path = settlements.get((identity, scope), values.get("merge_path"))
             if path in ("automatic", "outside"):
                 paths[path] = values
         if len(paths) != 1:
-            unknown += 1
+            unknown_times.append(merged)
             continue
         classified += 1
         if "outside" in paths:
@@ -1732,7 +1968,12 @@ async def _friction_measures(db, campaign, members, facts, coverage, as_of, gaps
                                         merged_by_type=values.get("merged_by_type")))
     merge_gaps = [*gaps, *delivery_gaps, *_recording_gaps(coverage, "merge_path"),
                   *_recording_gaps(coverage, "pull_request_facts")]
-    if unknown:
+    # #1565: a merge before both recorders began is the "before recording" gap they already report; any other unknown
+    # merge is its own gap, so the measured count stays unknown
+    starts = [c.started_at for c in coverage if c.measure in ("merge_path", "pull_request_facts")]
+    recorded_from = max(map(_naive_utc, starts)) if starts and None not in starts else None
+    unknown = len(unknown_times)
+    if any(recorded_from is None or when is None or when >= recorded_from for when in unknown_times):
         merge_gaps.append("merge_path_unknown")
     wait_gaps = gaps + _recording_gaps(coverage, "decision_waits")
     if members and (time_went.unknown_items or time_went.group_coverage["waiting"] != "full"):
@@ -1750,6 +1991,10 @@ async def _friction_measures(db, campaign, members, facts, coverage, as_of, gaps
                                                 "campaign_attempt_waits", wait_gaps),
         decision_wait_seconds=_retro_population_sample("decision_wait_seconds", "second", sum(wait_durations),
                                                        len(wait_durations), "campaign_attempt_waits", wait_gaps),
+        decision_wait_median_seconds=_retro_stat("decision_wait_median_seconds", "second", wait_durations,
+                                                 "campaign_attempt_waits", wait_gaps),
+        decision_wait_longest_seconds=_retro_stat("decision_wait_longest_seconds", "second", wait_durations,
+                                                  "campaign_attempt_waits", wait_gaps, reduce=max),
         rate_limited_time=rate_limit,
         agent_errors=_retro_population_sample("agent_errors", "audit_event", error_count, error_count,
                                               "factory_audit_events", error_gaps, missing=error_unknown))
@@ -2067,4 +2312,5 @@ def metrics_digest(payload: dict) -> str:
     body = _comparable(payload, as_of, later_marker)
     body.pop("campaign_id", None)
     body.pop("lessons", None)  # The comparisons in Flow are measurements. The finish record also holds judgement.
+    body.pop("actor_labels", None)  # #1565: names, not measurements; a renamed slot changes nothing measured
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()

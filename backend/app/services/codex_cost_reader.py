@@ -7,9 +7,10 @@ each ``token_count`` event in ``[start, end)`` adds its increase over the event 
 its new total is new usage. Every total carries its event count. Usage of a rollout no member claims is unattributed,
 shown and never dropped, but only where the rollout's own working directory places it in a team workspace.
 
-The read is bounded and fails closed: a file that isn't the agents' own regular file, is writable by its group or by
-others (the Leader's rule for #1250: live rollouts, observed as mode 660, read unknown), is over the bound or fails to
-read; an unknown format; a missing session; or a model without a dated price reads unknown with a reason, never zero.
+The read is bounded and fails closed: a file that isn't the agents' own regular file, is writable by others, or by its
+group unless that group is the agent's own private group with no other member (#1565, the Director's decision, which
+replaces the Leader's rule for #1250 that read the live rollouts, observed as mode 660 and 664, as unknown), is over
+the bound or fails to read; an unknown format; a missing session; or a model without a dated price reads unknown with a reason, never zero.
 The report types are #1249's; the cost headline that reads them is #1488.
 """
 from __future__ import annotations
@@ -22,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+from app.services import claude_cost_reader
 from app.services.claude_cost_reader import (
     MAX_BYTES,
     CostReport,
@@ -187,77 +189,130 @@ def _member(name: str, models: list[ModelUsage]) -> MemberCost:
     return MemberCost(name, sum(m.messages for m in models), models, cost, unpriced)
 
 
-def _bounded(path: Path, uid: int, max_bytes: int) -> bytes:
-    """The file's bytes, only when it is the agents' own regular file that nobody else can write, within the bound."""
+# #1565: a rollout is parsed once per version of its file (same device, inode, size and modification time) and kept as
+# compact per-event facts; each build only filters them by its window. Before, every snapshot build read every rollout
+# whole into memory, kept every row in a list and parsed it again.
+_FACTS_CACHE: dict[tuple, tuple] = {}
+_FACTS_CACHE_LIMIT = 512
+
+
+def clear_cache() -> None:
+    _FACTS_CACHE.clear()
+
+
+def _lines(path: Path, uid: int, max_bytes: int):
+    """The file's complete lines, streamed, with the identity they were read at. Only the agents' own regular file that
+    nobody else can write, within the bound. A final line still being written (no newline yet) is not read."""
     try:
         descriptor: int | None = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         raise _Unknown("native_log_unreadable") from None
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or claude_cost_reader.writable_by_others(info, uid):
             raise _Unknown("native_log_unreadable")
+        if info.st_size > max_bytes:
+            raise _Unknown("native_log_unreadable")
+        identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         stream = os.fdopen(descriptor, "rb")
         descriptor = None  # the stream closes it now
-        with stream:
-            data = stream.read(max_bytes + 1)  # one byte past the bound shows the file is over it
     except OSError:
         raise _Unknown("native_log_unreadable") from None
     finally:
         if descriptor is not None:
             os.close(descriptor)
-    if len(data) > max_bytes:
-        raise _Unknown("native_log_unreadable")
-    return data
+
+    def rows():
+        remaining = identity[2]  # never past the size the identity names, so a growing file reads consistently
+        with stream:
+            for line in stream:
+                if remaining <= 0:
+                    return
+                remaining -= len(line)
+                if remaining < 0 or not line.endswith(b"\n"):
+                    return  # the line being written now: read on a later build
+                if line.strip():
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        raise _Unknown("format_unknown") from None
+                    if not isinstance(row, dict) or not isinstance(row.get("type"), str):
+                        raise _Unknown("format_unknown")
+                    yield row
+    return identity, rows
+
+
+def _facts(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, max_bytes: int):
+    """The rollout's usage events as (at, model, gained totals) and its workspace, or the reason it is unknown.
+    Cached per file version, session and workspaces."""
+    try:
+        identity, rows = _lines(path, uid, max_bytes)
+    except _Unknown as unknown:
+        return None, None, unknown.reason
+    key = (str(path), identity, session_id, workspaces)
+    hit = _FACTS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    events: list[tuple[datetime, str, dict[str, int]]] = []
+    workspace: Path | None = None
+    result: tuple
+    try:
+        iterator = rows()
+        first = next(iterator, None)
+        meta = first.get("payload") if first is not None and first["type"] == "session_meta" else None
+        cwd = meta.get("cwd") if isinstance(meta, dict) else None
+        place = _resolve(cwd) if isinstance(cwd, str) and Path(cwd).is_absolute() else None
+        workspace = next((w for w in workspaces if place is not None and place.is_relative_to(w)), None)
+        if not isinstance(meta, dict) or meta.get("id") != session_id or workspace is None:
+            raise _Unknown("session_mismatch")
+        model, previous = _UNRECORDED, None
+        for row in iterator:
+            payload = row.get("payload")
+            if row["type"] == "turn_context":  # each turn names its own model (V1 review 494): never the last one's
+                name = payload.get("model") if isinstance(payload, dict) else 0
+                if name is not None and not isinstance(name, str):
+                    raise _Unknown("format_unknown")
+                model = name or _UNRECORDED
+                continue
+            if row["type"] != "event_msg":
+                continue  # a response or a tool call carries no usage
+            if not isinstance(payload, dict) or not isinstance(payload.get("type"), str) or not payload["type"]:
+                raise _Unknown("format_unknown")  # an event of no known kind may have carried usage (V1 review 496)
+            if payload["type"] != "token_count":
+                continue  # another event kind carries no usage
+            if "info" in payload and payload["info"] is None and isinstance(payload.get("rate_limits"), dict):
+                continue  # a rate-limit-only count carries no usage; any other row without totals is unknown
+            at, totals = _event(row)
+            # The increase over the event before; a decrease is a reset, so the new total is new usage.
+            if previous is None or any(totals[name] < previous[name] for name in _TOTALS):
+                gained = totals
+            else:
+                gained = {name: totals[name] - previous[name] for name in _TOTALS}
+            # Cached input is part of input (V1 review 494). The first total and a reset are their own increase, so
+            # this also checks every total.
+            if gained["cached_input"] > gained["input"]:
+                raise _Unknown("token_totals_inconsistent")
+            previous = totals
+            events.append((at, model, gained))
+        result = (tuple(events), workspace, None)
+    except _Unknown as unknown:
+        result = (None, None, unknown.reason)
+    except OSError:
+        result = (None, None, "native_log_unreadable")
+    if len(_FACTS_CACHE) >= _FACTS_CACHE_LIMIT:
+        _FACTS_CACHE.pop(next(iter(_FACTS_CACHE)))
+    _FACTS_CACHE[key] = result
+    return result
 
 
 def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, max_bytes: int, start: datetime,
           end: datetime, pricing: PricingService) -> tuple[list[ModelUsage], Path]:
     """One rollout's window usage by model, and the workspace its ``session_meta`` places it in."""
-    rows = []
-    for line in _bounded(path, uid, max_bytes).splitlines():
-        if line.strip():
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                raise _Unknown("format_unknown") from None
-    if any(not isinstance(row, dict) or not isinstance(row.get("type"), str) for row in rows):
-        raise _Unknown("format_unknown")
-    meta = rows[0].get("payload") if rows and rows[0]["type"] == "session_meta" else None
-    cwd = meta.get("cwd") if isinstance(meta, dict) else None
-    place = _resolve(cwd) if isinstance(cwd, str) and Path(cwd).is_absolute() else None
-    workspace = next((w for w in workspaces if place is not None and place.is_relative_to(w)), None)
-    if not isinstance(meta, dict) or meta.get("id") != session_id or workspace is None:
-        raise _Unknown("session_mismatch")
-    model, previous = _UNRECORDED, None
+    events, workspace, reason = _facts(path, session_id, workspaces, uid, max_bytes)
+    if reason is not None:
+        raise _Unknown(reason)
     by_model: dict[str, ModelUsage] = {}
-    for row in rows[1:]:
-        payload = row.get("payload")
-        if row["type"] == "turn_context":  # each turn names its own model (V1 review 494): never the last one's
-            name = payload.get("model") if isinstance(payload, dict) else 0
-            if name is not None and not isinstance(name, str):
-                raise _Unknown("format_unknown")
-            model = name or _UNRECORDED
-            continue
-        if row["type"] != "event_msg":
-            continue  # a response or a tool call carries no usage
-        if not isinstance(payload, dict) or not isinstance(payload.get("type"), str) or not payload["type"]:
-            raise _Unknown("format_unknown")  # an event of no known kind may have carried usage (V1 review 496)
-        if payload["type"] != "token_count":
-            continue  # another event kind carries no usage
-        if "info" in payload and payload["info"] is None and isinstance(payload.get("rate_limits"), dict):
-            continue  # a rate-limit-only count carries no usage; any other row without totals is unknown
-        at, totals = _event(row)
-        # The increase over the event before; a decrease is a reset, so the new total is new usage.
-        if previous is None or any(totals[name] < previous[name] for name in _TOTALS):
-            gained = totals
-        else:
-            gained = {name: totals[name] - previous[name] for name in _TOTALS}
-        # Cached input is part of input (V1 review 494). The first total and a reset are their own increase, so this
-        # also checks every total.
-        if gained["cached_input"] > gained["input"]:
-            raise _Unknown("token_totals_inconsistent")
-        previous = totals
+    for at, model, gained in events:
         if not start <= at < end:
             continue
         usage = by_model.setdefault(model, ModelUsage(model))
@@ -269,9 +324,11 @@ def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, m
         price = pricing.dated_price(model) if model != _UNRECORDED else None
         if price is None or usage.cost_usd is None:
             usage.cost_usd = None
-        else:
-            usage.cost_usd += (uncached * price["input"] + gained["cached_input"] * price["cache_read"]
-                               + gained["output"] * price["output"])
+        else:  # the event's whole prompt picks the tier, and that tier prices every class, output included
+            tier = ("_above_272k" if gained["input"] > PricingService.OPENAI_LONG_CONTEXT_THRESHOLD
+                    and "input_above_272k" in price else "")
+            usage.cost_usd += (uncached * price[f"input{tier}"] + gained["cached_input"] * price[f"cache_read{tier}"]
+                               + gained["output"] * price[f"output{tier}"])
     return sorted(by_model.values(), key=lambda usage: usage.model), workspace
 
 

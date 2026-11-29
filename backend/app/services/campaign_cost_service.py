@@ -67,6 +67,9 @@ class CampaignCostMember(BaseModel):
 class CampaignCost(HealthCost):
     members: list[CampaignCostMember] = []
     unattributed: UnattributedCost | None = None
+    # #1565 audit K4: each member's usage is read from its current session only; true whenever a session was read,
+    # even when no amount is known, so the page can say so. Additive: older payloads read back as false.
+    current_session_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -177,6 +180,7 @@ def _read(roster: list[_RosterSlot], other_workspaces: list[str], start: datetim
     members: dict[str, MemberCost] = {}
     prices: date | None = None
     unattributed = None
+    reports: tuple[CostReport, ...] = ()
     if agent and any(slot.workspace is not None for slot in roster):
         home = Path(agent.pw_dir)
         roster = [_verify_session(slot, home, agent.pw_uid) for slot in roster]
@@ -190,7 +194,8 @@ def _read(roster: list[_RosterSlot], other_workspaces: list[str], start: datetim
         members = {row.member: row for row in claude.members if row.unknown_reasons != ["harness_not_read"]}
         members.update((row.member, row) for row in codex.members if row.unknown_reasons != ["harness_not_read"])
         prices = claude.prices_as_of
-        unattributed = _unattributed((claude, codex), other_workspaces)
+        reports = (claude, codex)
+        unattributed = _unattributed(reports, other_workspaces)
 
     rows = []
     for slot in roster:
@@ -210,10 +215,14 @@ def _read(roster: list[_RosterSlot], other_workspaces: list[str], start: datetim
                for row in rows if row.value_usd is None]
     # Every attributed subtotal covers only the current session, even when every member has a priced record.
     reasons = ["current_session_only"] if known else sorted({reason for row in rows for reason in row.reasons})
+    read = any(row.events is not None for row in rows)
+    # #1565 audit K5: the price date only when a price was applied to a member's or unattributed usage
+    priced = any(model.cost_usd is not None for report in reports for usage in [*report.members, *report.unattributed]
+                 for model in usage.models)
     return CampaignCost(value_usd=fsum(known) if known else None, coverage="partial" if known else "unavailable",
                         members_known=len(known), members_total=len(rows), unknown_members=unknown,
-                        prices_as_of=prices.isoformat() if prices else None, reasons=reasons,
-                        members=rows, unattributed=unattributed)
+                        prices_as_of=prices.isoformat() if prices and priced else None, reasons=reasons,
+                        members=rows, unattributed=unattributed, current_session_only=read)
 
 
 async def campaign_cost(db: AsyncSession, campaign: Campaign, start: datetime, end: datetime) -> CampaignCost:

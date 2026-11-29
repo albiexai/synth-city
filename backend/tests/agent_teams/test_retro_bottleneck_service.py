@@ -87,7 +87,8 @@ def test_excludes_time_taken_by_the_higher_group_from_process_sample_count():
 def test_incomplete_evidence_has_unknown_or_lower_bound_results():
     source = [attempt(1, ("process", "review", "V1", 500, 510))]
     result = rankings(source, {"waiting": "partial", "process": "full"}, ["late_wait_recording"]).last_four_hours
-    assert (result.coverage, result.state, result.credited_seconds) == ("partial", "unknown", 600)
+    # #1565 audit B3: recorded stages below the thresholds say so under partial coverage too, never "unknown"
+    assert (result.coverage, result.state, result.credited_seconds) == ("partial", "below_thresholds", 600)
     assert result.largest_observed.actor == "V1"
     assert result.largest_observed.coverage == "partial"
     absent = rankings(source, {"waiting": "partial", "process": "unavailable"},
@@ -99,10 +100,21 @@ def test_incomplete_evidence_has_unknown_or_lower_bound_results():
         "unavailable", None, ["no_attempts_in_window"])
 
 
+def test_a_ranked_group_that_is_not_recorded_keeps_the_window_unknown():
+    # V2 review (PR #1566): long decision waits with the waiting recorder not installed, beside five short reviews;
+    # the waits are never ranked, so the window cannot say that nothing is above the thresholds
+    source = [attempt(issue, ("waiting", "decision", "leader", 0, 500), ("process", "review", "V1", 500, 510))
+              for issue in range(4)]  # four reviews: below the five-item minimum, so no recorded stage qualifies
+    result = rankings(source, {"waiting": "unavailable", "process": "full"}, ["missing_wait_recording"]).whole_campaign
+    assert result.state == "unknown"
+    assert result.largest_observed.actor == "V1"
+
+
 def test_unidentified_actor_contributes_to_total_without_becoming_a_ranked_actor():
     source = [attempt(issue, ("waiting", "decision", "unknown", 500, 595),
                       ("process", "review", "V1", 595, 600)) for issue in range(5)]
     result = rankings(source).last_four_hours
+    # the unnamed waiting time would qualify, so the window can't say that nothing is above the thresholds
     assert (result.coverage, result.state, result.credited_seconds) == ("partial", "unknown", 5 * 6000)
     assert result.stages == []
     assert result.unknown_reasons == ["actor_unavailable"]

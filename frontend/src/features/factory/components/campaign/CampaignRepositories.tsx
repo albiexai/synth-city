@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { SnapshotRepositoryBottleneck, SnapshotRepositoryRow } from "@/types/factory";
 import { panel } from "../styles";
+import type { ActorLabels } from "../../actorNames";
 import { BottleneckStageLabel } from "./Bottlenecks";
 import { SnapshotSampleValues } from "./SnapshotSample";
 
@@ -22,12 +23,12 @@ function MeasureCell({ label, children }: { label: string; children: ReactNode }
   );
 }
 
-function TopBottleneck({ ranking }: { ranking?: SnapshotRepositoryBottleneck | null }) {
+function TopBottleneck({ ranking, labels }: { ranking?: SnapshotRepositoryBottleneck | null; labels?: ActorLabels }) {
   const stage = ranking?.state === "ranked" ? ranking.stage : null;
   const fallback = ranking?.state === "below_thresholds" ? "None above the thresholds" : "Unknown";
   return (
     <>
-      <span className="block font-semibold">{stage ? <BottleneckStageLabel stage={stage} /> : fallback}</span>
+      <span className="block font-semibold">{stage ? <BottleneckStageLabel stage={stage} labels={labels} /> : fallback}</span>
       <span className="block text-xs text-muted-foreground">
         {ranking == null ? "Not recorded" : (
           <>
@@ -40,7 +41,7 @@ function TopBottleneck({ ranking }: { ranking?: SnapshotRepositoryBottleneck | n
   );
 }
 
-export function CampaignRepositories({ rows }: { rows?: SnapshotRepositoryRow[] }) {
+export function CampaignRepositories({ rows, labels }: { rows?: SnapshotRepositoryRow[]; labels?: ActorLabels }) {
   if (!rows || rows.length < 2) return null;
   return (
     <section className={`${panel} min-w-0`} aria-labelledby="campaign-repositories">
@@ -62,7 +63,7 @@ export function CampaignRepositories({ rows }: { rows?: SnapshotRepositoryRow[] 
                   <SnapshotSampleValues as="span" sample={row[key]} />
                 </MeasureCell>
               ))}
-              <MeasureCell label={topLabel}><TopBottleneck ranking={row.top_bottleneck} /></MeasureCell>
+              <MeasureCell label={topLabel}><TopBottleneck ranking={row.top_bottleneck} labels={labels} /></MeasureCell>
             </tr>
           ))}
         </tbody>

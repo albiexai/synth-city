@@ -14,6 +14,8 @@ export function CampaignFriction({ friction }: { friction?: SnapshotFriction | n
             <SnapshotSample label="Hand merges" sample={friction.hand_merges} />
             <SnapshotSample label="Waits on decisions" sample={friction.decision_waits} />
             <SnapshotSample label="Total decision wait time" sample={friction.decision_wait_seconds} />
+            {friction.decision_wait_median_seconds && <SnapshotSample label="Median decision wait" sample={friction.decision_wait_median_seconds} />}
+            {friction.decision_wait_longest_seconds && <SnapshotSample label="Longest decision wait" sample={friction.decision_wait_longest_seconds} />}
             <SnapshotSample label="GitHub rate limit time" sample={friction.rate_limited_time} />
             <SnapshotSample label="Synth City errors that blocked an agent" sample={friction.agent_errors} />
           </dl>

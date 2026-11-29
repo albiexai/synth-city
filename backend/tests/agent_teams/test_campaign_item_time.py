@@ -318,8 +318,9 @@ async def test_a_design_artifact_acceptance_does_not_displace_the_pr_merge(db, w
 
 
 async def test_a_merge_record_without_its_merge_time_is_unknown(db, world):
+    # #1565: with no PR facts and no auto_merged_at; recorded PR facts would date it (GitHub's merged_at)
     await _snapshot(db, world, [(10, 0, None, None)])
-    await _merge(db, world, await _item(db, 10), 10, 30, 10, timed=False)
+    await _merge(db, world, await _item(db, 10), 10, 30, None, timed=False)
     await db.commit()
     snapshot = await _again(db, world, [10])
     assert (snapshot.item_time.items, snapshot.item_time.timed) == (1, 0)
@@ -329,7 +330,7 @@ async def test_a_merge_record_without_its_merge_time_is_unknown(db, world):
 async def test_an_untimed_merge_recorded_after_the_cutoff_adds_no_item(db, world):
     """With no merge time, the record time places the merge: one recorded after the cutoff is not counted."""
     await _snapshot(db, world, [(10, 0, None, None)])
-    await _merge(db, world, await _item(db, 10), 10, 30, 10, timed=False)  # recorded now, after the cutoff
+    await _merge(db, world, await _item(db, 10), 10, 30, None, timed=False)  # recorded now, after the cutoff
     await db.commit()
     assert (await _again(db, world, [10], as_of=_m(60))).item_time.items == 0
 
@@ -351,6 +352,35 @@ async def test_a_legacy_automatic_merge_time_still_counts(db, world):
     row = _band(await _again(db, world, [10]), "unknown")
     assert (row.items, row.median_seconds) == (1, 30 * 60)
     assert "artifact_not_recorded" in row.unknown_reasons
+
+
+@pytest.mark.parametrize(("lines", "band", "reason"), [(30, "0-100", None), (None, "unknown", "pull_request_facts_missing")])
+async def test_an_automatic_merge_recorded_as_production_does_has_its_time_and_band(db, world, lines, band, reason):
+    """#1565 audit T1: the automatic merge records an untimed sourced fact of its PR and the item's pr_number and
+    auto_merged_at; the watcher then records the PR's facts with GitHub's merged_at. The facts date the merge (else
+    the auto_merged_at does) and name its PR, so the item gets a size band and is counted once."""
+    await _snapshot(db, world, [(10, 10, None, None)])
+    item = await db.get(GithubWorkItem, await _item(db, 10))
+    # With facts, the local auto_merged_at is a minute before GitHub's merged_at (a clock behind GitHub's): it is the
+    # same merge, so it never becomes an earlier merge without a PR.
+    item.pr_number, item.auto_merged_at = 10, _m(40 if lines is None else 39)
+    event = await audit.record_delivery_fact(
+        db, item_id=item.id, delivery_outcome="delivered", completion_kind="merged_code",
+        fact_source="github_pull_request_merged", fact_time=None, artifact="o/a1/pull/10",
+        attempt=f"item:{item.id}:launch:1")
+    event.occurred_at = _m(41)
+    if lines is not None:
+        await audit.record_event(
+            db, event_kind=audit.PULL_FACTS_KIND, source="test", occurred_at=_m(45), fact_time=_m(40),
+            actor=audit.derive_actor(actor_kind="system"), scope_id=world.scopes["a1"], team_preset_id=world.team,
+            context_snapshot={"artifact": "o/a1/pull/10"}, after_values={"additions": 20, "deletions": 10},
+            action_outcome="applied", operation_id="pull_facts:o/a1/pull/10")
+    await db.commit()
+    snapshot = await _again(db, world, [10])
+    assert snapshot.item_time.items == 1
+    row = _band(snapshot, band)
+    assert (row.items, row.median_seconds) == (1, 30 * 60)
+    assert row.unknown_reasons == ([reason] if reason else [])
 
 
 # V1 review 448: tied deliveries

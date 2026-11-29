@@ -7,6 +7,8 @@ a freeze or the Director's recompute adds a version and leaves the earlier ones 
 """
 from __future__ import annotations
 
+import asyncio
+
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -133,12 +135,14 @@ async def test_a_partial_membership_is_unknown_with_a_reason(db, world):
     assert by_name["deferred"].value == 0  # departures are recorded facts, not GitHub reads
 
 
-async def test_a_campaign_from_before_the_recording_is_unknown_with_a_reason(db, world):
+async def test_a_campaign_from_before_the_recording_is_a_lower_bound_with_a_reason(db, world):
     campaign = await _campaign(db, world, recording=T0 + timedelta(days=2))
     snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
     rate = _measures(snapshot)["rate_limited_seconds"]
-    assert rate.value is None and rate.coverage == "partial"  # the recording began during the campaign
-    assert any("before_recording" in reason for reason in rate.unknown_reasons)
+    # #1565 (the Director's decision): the recording began during the campaign, so the time since then is measured and
+    # shown as a lower bound; before, it was unknown
+    assert rate.value == 0.0 and rate.coverage == "partial"
+    assert rate.unknown_reasons == ["before_recording"]
     coverage = {entry.measure: entry for entry in snapshot.recorded_coverage}
     assert not coverage["rate_limit_windows"].covered
 
@@ -198,6 +202,81 @@ async def test_the_cache_expires_after_its_lifetime(db, world, monkeypatch):
     assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is first
     now[0] += 2
     assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is not first
+
+
+# #1565: a live read is served from the cache while this team's records are unchanged, and concurrent live reads share
+# one build
+async def test_another_teams_audit_event_leaves_a_live_read_cached(db, world):
+    campaign = await _campaign(db, world)
+    first = await snapshots.build_snapshot(db, campaign, _client())
+    await audit.record_event(db, event_kind="owner_status_report", source="test",
+                             occurred_at=datetime.now(UTC).replace(tzinfo=None), actor=SYSTEM,
+                             action_outcome="rejected")  # no team, scope or item of this campaign
+    await db.commit()
+    assert await snapshots.build_snapshot(db, campaign, _client()) is first
+
+
+async def test_concurrent_live_reads_of_one_campaign_share_one_build(db, world, monkeypatch):
+    campaign = await _campaign(db, world)
+    builds, release = [], asyncio.Event()
+    real_build = snapshots._build
+
+    async def slow_build(*args, **kwargs):
+        builds.append(1)
+        await release.wait()
+        return await real_build(*args, **kwargs)
+    monkeypatch.setattr(snapshots, "_build", slow_build)
+
+    async def fingerprint(*_args, **_kwargs):  # the second read must not touch the shared test session meanwhile
+        return ("records",)
+    monkeypatch.setattr(snapshots, "_fingerprint", fingerprint)
+    first = asyncio.ensure_future(snapshots.build_snapshot(db, campaign, _client()))
+    await asyncio.sleep(0)
+    second = asyncio.ensure_future(snapshots.build_snapshot(db, campaign, _client()))
+    await asyncio.sleep(0)
+    release.set()
+    one, two = await asyncio.gather(first, second)
+    assert builds == [1] and one is two
+
+
+async def test_a_cancelled_build_lets_a_waiting_read_build_itself(db, world, monkeypatch):
+    # V2 review (PR #1566): the request that builds is cancelled; a read waiting for it builds instead of failing
+    campaign = await _campaign(db, world)
+    builds, gate = [], asyncio.Event()
+    real_build = snapshots._build
+
+    async def build(*args, **kwargs):
+        builds.append(1)
+        if len(builds) == 1:
+            await gate.wait()  # the first build never finishes: its request is cancelled
+        return await real_build(*args, **kwargs)
+    monkeypatch.setattr(snapshots, "_build", build)
+
+    async def fingerprint(*_args, **_kwargs):
+        return ("records",)
+    monkeypatch.setattr(snapshots, "_fingerprint", fingerprint)
+    first = asyncio.ensure_future(snapshots.build_snapshot(db, campaign, _client()))
+    await asyncio.sleep(0)
+    second = asyncio.ensure_future(snapshots.build_snapshot(db, campaign, _client()))
+    await asyncio.sleep(0)
+    first.cancel()
+    snapshot = await second
+    assert snapshot is not None and len(builds) == 2
+    assert first.cancelled()
+
+
+async def test_a_failed_build_does_not_leave_later_reads_waiting(db, world, monkeypatch):
+    campaign = await _campaign(db, world)
+
+    async def failing(*_args, **_kwargs):
+        raise RuntimeError("build failed")
+    real_build = snapshots._build
+    monkeypatch.setattr(snapshots, "_build", failing)
+    with pytest.raises(RuntimeError):
+        await snapshots.build_snapshot(db, campaign, _client())
+    monkeypatch.setattr(snapshots, "_build", real_build)
+    assert not snapshots._building  # the failed build is no longer waited on
+    assert await snapshots.build_snapshot(db, campaign, _client()) is not None
 
 
 # Frozen snapshots: append-only versions
@@ -800,7 +879,7 @@ async def _ci_campaign(db, world):
 
 
 def _ci_run(world, run_id, *, repo="a1", pr=101, head="a" * 40, name="Compile", app="github-actions",
-            required=True, outcome="success", queued=0, started=10, completed=30, observed=None):
+            required=True, outcome="success", queued=0, started=10, completed=30, observed=None, workflow=None):
     def at(seconds):
         return T0 + timedelta(seconds=seconds) if seconds is not None else None
 
@@ -808,7 +887,8 @@ def _ci_run(world, run_id, *, repo="a1", pr=101, head="a" * 40, name="Compile", 
     return GithubCheckRunHistory(
         repository=f"o/{repo}", check_run_id=run_id, scope_id=world.scopes[repo], pr_number=pr, head_sha=head,
         required=required, check_name=name, app_id=app_id, app_slug=app, conclusion=outcome, job_created_at=at(queued),
-        started_at=at(started), completed_at=at(completed), observed_at=observed or at(completed or 1))
+        started_at=at(started), completed_at=at(completed), observed_at=observed or at(completed or 1),
+        workflow_path=workflow)
 
 
 async def test_ci_measures_work_for_two_apps_and_preserve_their_evidence(db, world):
@@ -855,6 +935,43 @@ async def test_ci_measures_work_for_two_apps_and_preserve_their_evidence(db, wor
     assert refreshed_actions.flaky_heads.value == 0
 
 
+async def test_a_skipped_check_run_is_not_a_ci_measure(db, world):
+    """#1565 audit C1: GitHub reports a skipped matrix job under its unexpanded name with no run time. It is dropped
+    from the timings, the outcomes and the observed checks."""
+    campaign = await _ci_campaign(db, world)
+    skipped = "E2E shard ${{ matrix.shard }} of ${{ strategy.job-total }}"
+    db.add_all([_ci_run(world, 1), _ci_run(world, 2, name=skipped, required=False, outcome="skipped", queued=0,
+                                           started=1, completed=1),
+                _ci_run(world, 3, name="e2e", outcome="skipped", queued=0, started=1, completed=1)])
+    await db.commit()
+    ci = (await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)).ci
+    assert [row.check_name for row in ci.required_checks] == ["Compile"]
+    assert ci.non_required_checks == []
+    assert [row.check_name for row in ci.check_outcomes] == ["Compile"]
+    assert ci.observed_checks.value == 1
+
+
+async def test_a_check_row_names_its_workflow_file_when_its_runs_agree(db, world):
+    """#1565 item 15 (audit C4): the page groups the non-required checks by workflow file, one row per workflow with
+    its shards' totals. A check row carries its runs' workflow path; none when no run recorded one or they differ."""
+    campaign = await _ci_campaign(db, world)
+    db.add_all([
+        _ci_run(world, 1, name="E2E shard 1 of 2", required=False, workflow=".github/workflows/e2e.yml"),
+        _ci_run(world, 2, name="E2E shard 1 of 2", required=False, pr=102, workflow=".github/workflows/e2e.yml"),
+        _ci_run(world, 3, name="E2E shard 2 of 2", required=False, workflow=".github/workflows/e2e.yml"),
+        _ci_run(world, 4, name="Lint", required=False),
+        _ci_run(world, 5, name="Docs", required=False, workflow=".github/workflows/docs.yml"),
+        _ci_run(world, 6, name="Docs", required=False, pr=102, workflow=".github/workflows/site.yml"),
+        _ci_run(world, 7, name="Pages", required=False, workflow=".github/workflows/site.yml"),
+        _ci_run(world, 8, name="Pages", required=False, pr=102),  # one run without a recorded path: not assumed
+    ])
+    await db.commit()
+    ci = (await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)).ci
+    assert {row.check_name: row.workflow_path for row in ci.non_required_checks} == {
+        "E2E shard 1 of 2": ".github/workflows/e2e.yml", "E2E shard 2 of 2": ".github/workflows/e2e.yml",
+        "Lint": None, "Docs": None, "Pages": None}
+
+
 async def test_ci_unknowns_and_queue_load_use_only_observed_overlapping_prs(db, world):
     campaign = await _ci_campaign(db, world)
     db.add(GithubWorkItem(scope_id=world.scopes["a1"], issue_number=4, issue_title="Issue 4",
@@ -897,6 +1014,9 @@ async def test_friction_uses_scoped_merge_path_waits_and_errors_through_the_cuto
                 request_id=request.id, after={"awaited_role": "leader"})
     await _wait(db, "mail", "message:1247", T0 + timedelta(seconds=20), T0 + timedelta(seconds=30),
                 team=world.team, after={"owner_member_id": request.owner_member_id, "awaited_member_id": 60})
+    # V2 review (PR #1566): a second decision (an effort extension, 40 s), so the median and the longest differ
+    await _wait(db, "effort", "message:1248", T0 + timedelta(seconds=60), T0 + timedelta(seconds=100), item=item,
+                after={"awaited_role": "leader"})
     db.add(GithubRequiredCheckWatch(
         work_item_id=item.id, dispatch_nonce="fixture-1247", scope_revision=0, pr_number=101, head_sha="a" * 40,
         owner_slot_id=1, policy_digest="fixture-1247", observed_at=T0, changed_at=T0))
@@ -918,7 +1038,20 @@ async def test_friction_uses_scoped_merge_path_waits_and_errors_through_the_cuto
 
     before = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     assert before.friction.hand_merges.value is None
-    assert before.friction.decision_waits.value == 2 and before.friction.decision_wait_seconds.value == 30
+    # v4.4.1: the Leader's two decisions (20 s and 40 s) are decision waits; the Mail wait (10 s) is waiting on
+    # someone in where the time went, not a decision
+    assert before.friction.decision_waits.value == 2 and before.friction.decision_wait_seconds.value == 60
+    assert any(stage.stage == "mail" for stage in before.time_went.stages)
+    # #1565 item 15 (audit T4): the median and the longest wait, with the same n and coverage as the total
+    friction = before.friction
+    assert (friction.decision_wait_median_seconds.value, friction.decision_wait_longest_seconds.value) == (30, 40)
+    for sample in (friction.decision_wait_median_seconds, friction.decision_wait_longest_seconds):
+        assert (sample.sample_count, sample.coverage, sample.unknown_reasons) == (
+            2, friction.decision_wait_seconds.coverage, friction.decision_wait_seconds.unknown_reasons)
+    payload = before.model_dump(mode="json")
+    payload["friction"].pop("decision_wait_median_seconds")
+    payload["friction"].pop("decision_wait_longest_seconds")
+    assert snapshots.Snapshot.model_validate(payload).friction.decision_wait_median_seconds is None
     assert before.friction.agent_errors.value == 1 and before.friction.agent_errors.sample_count == 1
     assert before.friction.rate_limited_time == _measures(before)["rate_limited_seconds"]
 
@@ -1022,6 +1155,58 @@ async def test_friction_reconciles_the_automatic_merge_fallback_by_pr_and_item(
     result = await snapshots.build_snapshot(db, campaign, client, as_of=AS_OF, cached=False)
     assert result.friction.hand_merges.value is None
     assert "merge_path_unknown" in result.friction.hand_merges.unknown_reasons
+
+
+@pytest.mark.parametrize(("gaps", "value", "coverage"), [
+    (["before_recording", "before_recording"], 0, "partial"),  # the merge-path and PR-facts recorders' own reason
+    ([], 0, "full"),
+    (["before_recording", "merge_path_unknown"], None, "unavailable"),
+    (["delivery_history_missing"], None, "unavailable")])
+def test_a_measured_zero_is_a_lower_bound_only_when_its_one_gap_is_before_recording(gaps, value, coverage):
+    """#1565 (the Director's decision, audit C-1 option 3): zero over a population whose only gap is the time before its
+    recording began is that zero, partial; any other gap leaves it unknown, never zero."""
+    sample = snapshots._retro_population_sample("hand_merges", "pull_request", 0, 123, "pull_request_facts", gaps,
+                                                missing=21)
+    assert (sample.value, sample.coverage, sample.sample_count, sample.unknown_count) == (value, coverage, 123, 21)
+
+
+@pytest.mark.parametrize("unknown_after_recording", [False, True])
+async def test_hand_merges_reruns_and_rate_limit_measured_since_recording_began_are_lower_bounds(
+        db, world, unknown_after_recording):
+    """#1565: recorders that began an hour into the campaign. A merge before them is the "before recording" gap they
+    report; an unclassified merge after them is a gap of its own, so hand merges stay unknown then."""
+    began = T0 + timedelta(hours=1)
+    db.add_all([CampaignUpgradeCoverage(id=1, started_at=began), GithubCheckRunHistoryCoverage(id=1, started_at=began),
+                GithubMergeAttemptCoverage(id=1, started_at=began), GithubRateLimitHistoryCoverage(id=1, started_at=began)])
+    await audit.install_forward_coverage(await db.connection(), installed_at=T0 - timedelta(days=1))
+    for scope_id in world.scopes.values():
+        (await db.get(TeamGithubScope, scope_id)).created_at = T0 - timedelta(days=1)
+    classified, other = world.items["a1", 1], world.items["a1", 2]
+    merged = T0 + timedelta(hours=2)
+    await _record_merge_fixture(db, classified, observed_at=merged, fact_time=merged, artifact="o/a1/pull/101",
+                                source=audit.AUTOMATIC_MERGE_SOURCE)
+    await audit.record_event(
+        db, event_kind=audit.PULL_FACTS_KIND, source="test", occurred_at=merged, fact_time=merged, actor=SYSTEM,
+        scope_id=world.scopes["a1"], context_snapshot={"artifact": "o/a1/pull/101"},
+        after_values={"merge_path": "automatic"})
+    unclassified = T0 + timedelta(hours=3 if unknown_after_recording else 0, minutes=30)
+    await _record_merge_fixture(db, other, observed_at=unclassified, fact_time=unclassified, artifact="o/a1/pull/102")
+    db.add(_ci_run(world, 1, completed=2 * 3600, observed=merged))
+    await db.commit()
+    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+    client = FakeGithub(labelled={"a1": [_issue("a1", 1, state="closed"), _issue("a1", 2, state="closed")]})
+    snapshot = await snapshots.build_snapshot(db, campaign, client, as_of=AS_OF, cached=False)
+    hand = snapshot.friction.hand_merges
+    if unknown_after_recording:
+        assert (hand.value, hand.coverage) == (None, "unavailable")
+        assert "merge_path_unknown" in hand.unknown_reasons
+    else:
+        assert (hand.value, hand.sample_count, hand.unknown_count, hand.coverage) == (0, 1, 1, "partial")
+        assert hand.unknown_reasons == ["before_recording"]  # #1565 item 15: each reason once, not one per recorder
+    (outcome,) = snapshot.ci.check_outcomes
+    assert (outcome.reruns.value, outcome.reruns.coverage, outcome.flaky_heads.value) == (0, "partial", 0)
+    rate = snapshot.friction.rate_limited_time
+    assert (rate.value, rate.coverage, rate.unknown_reasons) == (0.0, "partial", ["before_recording"])
 
 
 async def test_ci_groups_a_missing_app_id_only_when_the_slug_is_unambiguous(db, world):
@@ -1269,3 +1454,13 @@ async def test_factory_evidence_changes_miss_the_snapshot_cache(db, world):
     pause.paused_at, pause.status = T0 + timedelta(minutes=5), "paused"
     await db.commit()
     assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is not fourth
+
+
+# v4.4.1: "Waits on a decision" counts decisions, not Mail replies or answers on screen
+@pytest.mark.parametrize("stage, counted", [("decision", True), ("effort", True), ("ceiling", True), ("hold", True),
+                                            ("mail", False), ("input", False), ("dispatch", False), ("pause", False),
+                                            ("pending", False), ("a_new_stage", False)])
+def test_only_a_wait_for_a_decision_counts_as_a_decision_wait(stage, counted):
+    from types import SimpleNamespace
+    assert snapshots._is_decision_wait(SimpleNamespace(group="waiting", stage=stage)) is counted
+    assert snapshots._is_decision_wait(SimpleNamespace(group="process", stage=stage)) is False

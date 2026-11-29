@@ -379,6 +379,12 @@ export type HealthCost = {
   reasons: string[];
   unattributed?: { events: number | null; value_usd: number | null; reasons: string[] };
 };
+// The snapshot's cost section: the headline plus each member's subtotal. #1565: ``current_session_only`` is true when a
+// member's current session was read, whether an amount is known or not.
+export type CampaignCost = HealthCost & {
+  members?: { slot_id: number; member: string; provider: string; value_usd: number | null; reasons: string[] }[];
+  current_session_only?: boolean;
+};
 export type HealthBottleneckStage = {
   key: string;
   group: "waiting" | "process";
@@ -414,6 +420,7 @@ export type CampaignHealthResponse = {
   cost: HealthCost;
   bottleneck: HealthBottleneckWindow | null;
   bottleneck_reason: string | null;
+  actor_labels?: Record<string, string>; // #1565: the snapshot's names of its member actors
 };
 // #1253 piece 1: GET /factory/campaigns/{id}/snapshot. A number that is not recorded is null with reasons, never 0.
 // The page reads only the sections that it shows. ``cost`` is optional: the cost headline (#1488) adds it.
@@ -432,6 +439,8 @@ export type SnapshotFriction = {
   hand_merges: SnapshotMetric;
   decision_waits: SnapshotMetric;
   decision_wait_seconds: SnapshotMetric;
+  decision_wait_median_seconds?: SnapshotMetric | null; // #1565; absent before v4.4.1
+  decision_wait_longest_seconds?: SnapshotMetric | null;
   outside_merges?: { artifact: string; merged_by: string | null; merged_by_type: string | null }[];
   rate_limited_time?: SnapshotMetric;
   agent_errors?: SnapshotMetric;
@@ -443,6 +452,7 @@ export type SnapshotCheckIdentity = {
   check_name: string;
 };
 export type SnapshotCheckMeasure = SnapshotCheckIdentity & {
+  workflow_path?: string | null; // #1565: its runs' workflow file; absent before v4.4.1
   median_seconds: SnapshotMetric;
   p85_seconds: SnapshotMetric;
   queue_seconds: SnapshotMetric;
@@ -482,18 +492,27 @@ export type SnapshotTimeWent = {
   group_coverage?: Partial<Record<TimeWentGroup, HealthCoverage>>;
   unaccounted_seconds: number | null;
   stages: TimeWentStage[];
+  changes_required?: number | null; // #1565: changes-required review verdicts in the attempts; absent before v4.4.1
   coverage: HealthCoverage;
   unknown_reasons: string[];
 };
 export type SnapshotMarkerSide = { items: number; median_seconds: number | null; small_sample: boolean };
+// #1565: a changed field's recorded values. ``recorded`` is false when the ledger did not keep them (free text).
+export type SnapshotFieldValue = boolean | number | string | string[] | null;
+export type SnapshotFieldChange = { field: string; before: SnapshotFieldValue; after: SnapshotFieldValue; recorded: boolean };
+// #1565: an operator pause of the team (autonomy off, or the dispatch limit at 0), from start to end (null: still paused).
+export type SnapshotPausedSpan = { field: string; source: string; start: string; end: string | null };
 export type SnapshotFlow = {
   merges: number;
   unknown_merges: number;
   weeks: { week_start: string; merges: number; partial: boolean }[];
+  days?: { day: string; merges: number; partial: boolean }[]; // #1565: per UTC day; absent before v4.4.1
+  paused?: SnapshotPausedSpan[];
   markers: {
     at: string;
     source: string;
     fields: string[];
+    changes?: SnapshotFieldChange[];
     before: SnapshotMarkerSide;
     after: SnapshotMarkerSide;
     straddling: number;
@@ -574,11 +593,12 @@ export type CampaignSnapshot = {
   time_went?: SnapshotTimeWent | null;
   friction: SnapshotFriction | null;
   ci?: SnapshotCI | null;
-  cost?: HealthCost | null;
+  cost?: CampaignCost | null;
   bottlenecks?: CampaignBottlenecksSection | null;
   flow?: SnapshotFlow | null;
   size?: SnapshotSize | null;
   lessons?: CampaignLessons | null;
+  actor_labels?: Record<string, string>; // #1565: "member:57" -> its slot's display name; absent before v4.4.1
 };
 // #1257: the ranking in two labelled windows. The page of #1493 shows the whole-campaign one.
 export type CampaignBottlenecksSection = {

@@ -1,4 +1,4 @@
-import type { CampaignSnapshot, HealthCost, SnapshotMetric } from "@/types/factory";
+import type { CampaignCost, CampaignSnapshot, SnapshotMetric } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 
 // #1491 (#1253 piece 2): the five headline tiles of the live campaign page (design section 8). The page only shows
@@ -14,7 +14,8 @@ const REASONS: Record<string, string> = {
   recording_not_installed: "recording is not installed",
 };
 const reasonText = (reason: string) => REASONS[reason] ?? reason.replaceAll("_", " ");
-const reasonsText = (reasons: string[]) => (reasons.length ? reasons.map(reasonText).join(", ") : "not recorded");
+// #1565: each reason once; a snapshot from before 4.4.1 can repeat one that two recorders both report
+const reasonsText = (reasons: string[]) => (reasons.length ? [...new Set(reasons.map(reasonText))].join(", ") : "not recorded");
 
 function Unknown({ reasons }: { reasons: string[] }) {
   return (
@@ -129,9 +130,12 @@ const money = (value: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: value >= 100 ? 0 : 2 }).format(value);
 
 /** The cost headline (#1488) adds a ``cost`` section. Without it the tile reads unknown, with the reason. */
-function Cost({ cost, teamWide }: { cost: HealthCost; teamWide: boolean }) {
-  const covers = cost.members_total !== null && cost.members_known !== null
-    ? `covers ${cost.members_known} of ${cost.members_total} members` : null;
+function Cost({ cost, teamWide }: { cost: CampaignCost; teamWide: boolean }) {
+  // #1565: a snapshot that lists its members but not how many are priced: count the priced ones.
+  const known = cost.members_known ?? (cost.members?.length ? cost.members.filter((member) => member.value_usd !== null).length : null);
+  const total = cost.members_total ?? (cost.members?.length || null);
+  const covers = total !== null && known !== null ? `covers ${known} of ${total} members` : null;
+  // The price date only when a price was applied (the backend sets it only then).
   const line = [covers, cost.prices_as_of && `prices as of ${cost.prices_as_of}`].filter(Boolean).join(" · ");
   return (
     <Tile name="Cost so far (API-equivalent)">
@@ -143,6 +147,7 @@ function Cost({ cost, teamWide }: { cost: HealthCost; teamWide: boolean }) {
         </>
       )}
       {line && <Note>{line}</Note>}
+      {cost.current_session_only && <Note>current session only: each member's earlier sessions are not read</Note>}
       {teamWide && <Note>team-wide, not split by repository</Note>}
       {cost.unknown_members.map((member) => (
         <Note key={member.member}>{member.member} unknown: {reasonText(member.reason)}</Note>
@@ -157,6 +162,9 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
   const hand = friction?.hand_merges ?? null;
   const waits = friction?.decision_waits ?? null;
   const seconds = friction?.decision_wait_seconds ?? null;
+  const middle = friction?.decision_wait_median_seconds ?? null;
+  const longest = friction?.decision_wait_longest_seconds ?? null;
+  const spread = (sample: SnapshotMetric | null) => (sample?.value == null ? "unknown" : formatDuration(sample.value));
   return (
     <>
       <Tile name="Hand merges">
@@ -180,6 +188,9 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
             )}
             {waits?.value != null && seconds?.value == null && (
               <Note>time <em>unknown</em> · {reasonsText(seconds?.unknown_reasons ?? [])}</Note>
+            )}
+            {waits?.value != null && (middle !== null || longest !== null) && (
+              <Note>median {spread(middle)} · longest {spread(longest)}</Note>
             )}
             {waits?.value != null && seconds?.value != null && seconds.coverage !== "full" && (
               <Note>time: {reasonsText(seconds.unknown_reasons)}</Note>

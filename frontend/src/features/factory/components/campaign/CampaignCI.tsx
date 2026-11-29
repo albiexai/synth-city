@@ -1,20 +1,90 @@
-import type { SnapshotCheckIdentity, SnapshotCheckMeasure, SnapshotCI } from "@/types/factory";
+import type { HealthCoverage, SnapshotCheckIdentity, SnapshotCheckMeasure, SnapshotCI, SnapshotMetric } from "@/types/factory";
+import { withoutExpressions } from "../../actorNames";
 import { panel } from "../styles";
-import { SnapshotSample } from "./SnapshotSample";
+import { SnapshotSample, SnapshotSampleValues } from "./SnapshotSample";
 
 const columns = "grid grid-cols-1 gap-3 text-sm sm:grid-cols-2";
 const checkKey = ({ repository, app_id, app_slug, check_name }: SnapshotCheckIdentity) =>
   JSON.stringify([repository, app_id ?? app_slug, check_name]);
 
+const appText = (check: SnapshotCheckIdentity) =>
+  `${check.repository} · ${check.app_slug ?? (check.app_id === null ? "Unknown app" : "Check app")}${check.app_id !== null ? ` · App ID ${check.app_id}` : ""}`;
+
 function CheckName({ check }: { check: SnapshotCheckIdentity }) {
-  const app = check.app_slug ?? (check.app_id === null ? "Unknown app" : "Check app");
   return (
     <div className="space-y-1 wrap-anywhere">
-      <h6 className="text-sm font-semibold">{check.check_name}</h6>
-      <p className="text-xs text-muted-foreground">
-        {check.repository} · {app}{check.app_id !== null && ` · App ID ${check.app_id}`}
-      </p>
+      <h6 className="text-sm font-semibold">{withoutExpressions(check.check_name)}</h6>
+      <p className="text-xs text-muted-foreground">{appText(check)}</p>
     </div>
+  );
+}
+
+// #1565 item 15 (audit C4): the non-required checks of one workflow file (its jobs, shards included) are one row. A
+// check whose workflow file is not recorded stays a row of its own.
+type Workflow = { key: string; path: string | null; checks: SnapshotCheckMeasure[] };
+function workflows(checks: SnapshotCheckMeasure[]): Workflow[] {
+  const groups = new Map<string, Workflow>();
+  for (const check of checks) {
+    const path = check.workflow_path ?? null;
+    const key = path === null ? checkKey(check) : JSON.stringify([check.repository, check.app_id ?? check.app_slug, path]);
+    const group = groups.get(key) ?? { key, path, checks: [] };
+    group.checks.push(check);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+}
+
+const RANK: Record<string, number> = { full: 0, partial: 1, unavailable: 2 };
+/** The jobs' runner time added up. One unknown job makes the total unknown, never a smaller sum. */
+function totalRunner(checks: SnapshotCheckMeasure[]): SnapshotMetric {
+  const samples = checks.map((check) => check.runner_seconds);
+  const coverage = samples.reduce<string>((worst, sample) => ((RANK[sample.coverage] ?? 2) > (RANK[worst] ?? 2) ? sample.coverage : worst), "full");
+  return {
+    name: "runner_seconds", counting_unit: "second", source: samples[0]?.source ?? "github_check_run_history",
+    value: samples.some((sample) => sample.value === null) ? null : samples.reduce((sum, sample) => sum + (sample.value ?? 0), 0),
+    sample_count: samples.reduce((sum, sample) => sum + sample.sample_count, 0),
+    unknown_count: samples.reduce((sum, sample) => sum + sample.unknown_count, 0),
+    unknown_reasons: [...new Set(samples.flatMap((sample) => sample.unknown_reasons))].sort(),
+    coverage: coverage as HealthCoverage,
+  };
+}
+
+function WorkflowRow({ workflow }: { workflow: Workflow }) {
+  const [first] = workflow.checks;
+  if (workflow.path === null) {
+    return (
+      <li className="space-y-2 rounded border p-3">
+        <CheckName check={first} />
+        <dl className={columns}>
+          <SnapshotSample label="Total runner time" sample={first.runner_seconds} />
+          <SnapshotSample label="Median queue time" sample={first.queue_seconds} />
+        </dl>
+      </li>
+    );
+  }
+  const jobs = workflow.checks.length;
+  return (
+    <li className="rounded border p-3">
+      <details>
+        <summary className="cursor-pointer space-y-1 wrap-anywhere">
+          <span className="text-sm font-semibold">{workflow.path}</span>
+          <span className="block text-xs text-muted-foreground">{appText(first)} · {jobs} {jobs === 1 ? "job" : "jobs"}</span>
+          <span className="block text-sm">Total runner time</span>
+          <SnapshotSampleValues as="span" sample={totalRunner(workflow.checks)} />
+        </summary>
+        <ul aria-label={`Jobs of ${workflow.path}`} className="mt-2 space-y-2">
+          {workflow.checks.map((check) => (
+            <li key={checkKey(check)} className="space-y-1 rounded border p-2">
+              <h6 className="text-sm font-semibold wrap-anywhere">{withoutExpressions(check.check_name)}</h6>
+              <dl className={columns}>
+                <SnapshotSample label="Total runner time" sample={check.runner_seconds} />
+                <SnapshotSample label="Median queue time" sample={check.queue_seconds} />
+              </dl>
+            </li>
+          ))}
+        </ul>
+      </details>
+    </li>
   );
 }
 
@@ -29,16 +99,13 @@ function CheckTimings({ checks, required, coverage }: { checks: SnapshotCheckMea
         </p>
       ) : (
         <ul className="space-y-2" aria-label={label}>
-          {checks.map((check) => (
+          {!required && workflows(checks).map((workflow) => <WorkflowRow key={workflow.key} workflow={workflow} />)}
+          {required && checks.map((check) => (
             <li key={checkKey(check)} className="space-y-2 rounded border p-3">
               <CheckName check={check} />
               <dl className={columns}>
-                {required ? (
-                  <>
-                    <SnapshotSample label="Median runtime" sample={check.median_seconds} />
-                    <SnapshotSample label="p85 runtime" sample={check.p85_seconds} />
-                  </>
-                ) : <SnapshotSample label="Total runner time" sample={check.runner_seconds} />}
+                <SnapshotSample label="Median runtime" sample={check.median_seconds} />
+                <SnapshotSample label="p85 runtime" sample={check.p85_seconds} />
                 <SnapshotSample label="Median queue time" sample={check.queue_seconds} />
               </dl>
             </li>

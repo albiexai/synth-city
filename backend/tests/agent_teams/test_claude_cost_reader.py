@@ -22,7 +22,7 @@ from app.utils.path_utils import convert_path_to_folder_name
 START = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
 END = START + timedelta(days=1)
 OPUS = "claude-opus-4-8"  # priced in the dated table: 5 / 25 / 6.25 / 0.50 USD per million tokens
-UNPRICED = "claude-opus-5-5"
+UNPRICED = "claude-opus-9-9"  # a model the dated table does not price
 SONNET_4 = "claude-sonnet-4-20250514"  # tiered: 3 / 15 / 3.75 / 0.30, above 200k 6 / 22.50 / 7.50 / 0.60
 SA, SB, SZ, S1, S2 = (f"{n}{n}{n}{n}{n}{n}{n}{n}-{n}{n}{n}{n}-4{n}{n}{n}-8{n}{n}{n}-{n * 12}" for n in "12345")
 
@@ -98,7 +98,7 @@ def test_two_members_are_read_over_the_window_only(team):
     assert b2.cost_usd == pytest.approx(_price((500, 0, 1000, 50)))
     assert (b1.unknown_reasons, b2.unknown_reasons) == ([], [])
     assert (report.members_priced, report.members_total) == (2, 2)
-    assert report.prices_as_of == PricingService.PRICES_AS_OF == date(2026, 7, 2)
+    assert report.prices_as_of == PricingService.PRICES_AS_OF == date(2026, 11, 29)
 
 
 def test_a_session_the_product_did_not_record_is_unattributed_never_dropped(team):
@@ -140,7 +140,9 @@ def test_an_unpriced_model_shows_its_tokens_with_cost_unknown(tmp_path):
 
 
 @pytest.mark.parametrize("damage", ["symlink", "other_writable", "group_writable", "oversized", "unreadable"])
-def test_a_file_that_cannot_be_read_safely_is_unknown(tmp_path, damage):
+def test_a_file_that_cannot_be_read_safely_is_unknown(tmp_path, damage, monkeypatch):
+    # #1565: group write is refused unless the group is the agent's own empty primary group; here it is shared
+    monkeypatch.setattr(reader, "_private_group", lambda gid, uid: False)
     home, workspace = tmp_path / "home", tmp_path / "w"
     workspace.mkdir()
     path = _session(home, workspace, S1, [_row("x", START + timedelta(hours=1), session=S1)])
@@ -161,6 +163,37 @@ def test_a_file_that_cannot_be_read_safely_is_unknown(tmp_path, damage):
             pytest.skip("running with privileges that read any file")
     (member,) = _read(home, [reader.ClaudeMember("B1", str(workspace), S1)], **kwargs).members
     assert member.cost_usd is None and member.unknown_reasons == ["native_log_unreadable"]
+
+
+def test_a_transcript_writable_only_by_the_agents_own_private_group_is_read(tmp_path, monkeypatch):
+    """#1565 (Director decision): group write under the agent's user-private group with no other member grants nobody
+    else anything, so the file is read; the file's own group is the one checked."""
+    home, workspace = tmp_path / "home", tmp_path / "w"
+    workspace.mkdir()
+    path = _session(home, workspace, S1, [_row("x", START + timedelta(hours=1), session=S1)], mode=0o660)
+    asked = []
+    monkeypatch.setattr(reader, "_private_group", lambda gid, uid: asked.append((gid, uid)) or True)
+    (member,) = _read(home, [reader.ClaudeMember("B1", str(workspace), S1)]).members
+    assert member.unknown_reasons == [] and member.messages == 1
+    assert (path.stat().st_gid, os.getuid()) in asked
+
+
+@pytest.mark.parametrize(("members", "others", "primary", "private"), [
+    ([], [], 5000, True),  # the agent's user-private group with no member
+    (["agent"], [], 5000, True),  # listing the agent itself adds no one
+    (["someone"], [], 5000, False),  # a supplementary member
+    ([], ["someone"], 5000, False),  # another user's primary group too
+    ([], [], 5001, False),  # not the agent's primary group
+])
+def test_only_the_agents_own_primary_group_with_no_other_member_is_private(monkeypatch, members, others, primary,
+                                                                           private):
+    from types import SimpleNamespace
+
+    agent = SimpleNamespace(pw_name="agent", pw_uid=5000, pw_gid=primary)
+    users = [agent, *(SimpleNamespace(pw_name=name, pw_uid=2000 + n, pw_gid=5000) for n, name in enumerate(others))]
+    monkeypatch.setattr(reader, "pwd", SimpleNamespace(getpwuid=lambda uid: agent, getpwall=lambda: users))
+    monkeypatch.setattr(reader, "grp", SimpleNamespace(getgrgid=lambda gid: SimpleNamespace(gr_mem=members)))
+    assert reader._private_group(5000, 5000) is private
 
 
 def test_a_file_owned_by_another_user_is_unknown(tmp_path):
@@ -387,9 +420,14 @@ def test_the_dated_price_is_an_exact_lookup():
     pricing = PricingService()
     assert pricing.dated_price(OPUS) == PricingService.MODEL_PRICING[OPUS]
     assert pricing.dated_price(f"anthropic/{OPUS}") == PricingService.MODEL_PRICING[OPUS]
-    assert pricing.dated_price("claude-sonnet-5-5") is None  # get_model_pricing would give claude-sonnet-5's
-    assert pricing.get_model_pricing("claude-sonnet-5-5") == PricingService.MODEL_PRICING["claude-sonnet-5"]
+    assert pricing.dated_price("claude-sonnet-5-9") is None  # get_model_pricing would give claude-sonnet-5's
+    assert pricing.get_model_pricing("claude-sonnet-5-9") == PricingService.MODEL_PRICING["claude-sonnet-5"]
+    assert pricing.dated_price("claude-sonnet-5-5") == PricingService.MODEL_PRICING["claude-sonnet-5-5"]  # its own
     assert pricing.dated_price("claude-fable-5-1") is None
+    # v4.4.1: a provider-prefixed GPT id is priced as its model, and only as its model
+    assert pricing.dated_price("openai.gpt-6.1-terra") == PricingService.MODEL_PRICING["gpt-6.1-terra"]
+    assert pricing.dated_price("openai/gpt-6.2-sol") == PricingService.MODEL_PRICING["gpt-6.2-sol"]
+    assert pricing.dated_price("openai.gpt-6.9-terra") is None
     assert pricing.dated_price("opus-4-8") is None  # the family prefix is part of the id
 
 
@@ -501,3 +539,60 @@ def test_a_folder_that_vanishes_after_a_member_read_is_a_coverage_gap(team, monk
     by_member = {m.member: m for m in report.members}
     assert by_member["B1"].cost_usd == pytest.approx(_price((1000, 200, 50, 10)) + _price((2000, 0, 0, 100)))
     assert [(u.workspaces, u.reason) for u in report.unlisted] == [([members[0].workspace], "native_log_unlisted")]
+
+
+# #1565: each session file version is parsed once; builds only filter the cached facts by their window
+def _counting_loads(monkeypatch):
+    calls = {"n": 0}
+    real = reader.json.loads
+
+    def loads(line, *args, **kwargs):
+        calls["n"] += 1
+        return real(line, *args, **kwargs)
+    monkeypatch.setattr(reader.json, "loads", loads)
+    return calls
+
+
+def test_an_unchanged_session_file_is_parsed_once_across_reads(team, monkeypatch):
+    home, members = team
+    calls = _counting_loads(monkeypatch)
+    first = _read(home, members)
+    parsed = calls["n"]
+    assert parsed > 0
+    second = _read(home, members)
+    assert calls["n"] == parsed  # the second read parsed nothing: every file came from the cache
+    assert [(m.member, m.messages, m.cost_usd) for m in second.members] == \
+        [(m.member, m.messages, m.cost_usd) for m in first.members]
+
+
+def test_a_line_appended_to_a_session_is_counted_on_the_next_read(team):
+    home, members = team
+    before = {m.member: m.messages for m in _read(home, members).members}
+    path = next((home / ".claude" / "projects").rglob(f"{SA}.jsonl"))
+    workspace = members[0].workspace
+    with path.open("a") as stream:
+        stream.write(json.dumps({"sessionId": SA, "cwd": workspace,
+                                 **_row("m3", START + timedelta(hours=5), session=SA)}) + "\n")
+    after = {m.member: m.messages for m in _read(home, members).members}
+    assert after["B1"] == before["B1"] + 1
+    assert after["B2"] == before["B2"]
+
+
+def test_a_final_line_still_being_written_is_not_read_yet(team):
+    home, members = team
+    path = next((home / ".claude" / "projects").rglob(f"{SA}.jsonl"))
+    before = {m.member: m for m in _read(home, members).members}["B1"]
+    with path.open("a") as stream:  # half a JSON row, no newline: Claude Code is writing it now
+        stream.write('{"type": "assistant", "sessionId": "')
+    during = {m.member: m for m in _read(home, members).members}["B1"]
+    assert (during.messages, during.unknown_reasons) == (before.messages, [])  # not format_unknown
+
+
+def test_a_later_window_is_answered_from_the_same_parse(team, monkeypatch):
+    home, members = team
+    calls = _counting_loads(monkeypatch)
+    _read(home, members)
+    parsed = calls["n"]
+    later = reader.read_claude_usage(START + timedelta(hours=1, minutes=30), END, members, home=home, uid=os.getuid())
+    assert calls["n"] == parsed
+    assert {m.member: m.messages for m in later.members}["B1"] == 1  # only m2 is inside the later window

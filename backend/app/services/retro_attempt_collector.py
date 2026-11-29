@@ -6,8 +6,8 @@ is #1419.
 
 The rules are the Supervisor's design answers on #1245 and the approved plan (2026-11-27):
 - An attempt is a ``work_lifecycle`` dispatched event, named by its launch key. Its window runs from the previous
-  attempt's end (the first attempt's from campaign membership, labelled) to its merge fact, its failed event, the next
-  dispatch or ``as_of``.
+  attempt's end (the first attempt's from its dispatch, #1565, labelled) to its merge fact (an untimed one at its
+  record time, #1565), its failed event, the next dispatch or ``as_of``.
 - The ledger never holds a nonce. A nonce maps to a launch only on persisted evidence: the item row's current nonce
   and launch, or an audit event whose revision row holds the nonce and whose attempt key names that revision and
   launch. Missing or conflicting evidence leaves every row of the nonce unattributed; nothing is placed by its time.
@@ -19,7 +19,8 @@ The rules are the Supervisor's design answers on #1245 and the approved plan (20
 - A head is a (PR, SHA) pair; a changes-required verdict, on the PR or on a revision, ends at a different commit.
 - Process (#1418): each required check run on a watched head of the scope's own repository (a reused scope id keeps
   another repository's history), per repository and check name, from its queue start
-  (Actions' job creation, else its start) to its completion. Review per verifier runs from the review notice the
+  (Actions' job creation, else its start; for an Actions job, its workflow run's first job on that head, #1565) to its
+  completion. Review per verifier runs from the review notice the
   watch delivered to that member (its own message, under its delivery key) to their first verdict on the head in the
   watch's review context (its PR and scope revision). The notice is the later of the reviewer's
   binding and the checks' success, not an assignment time, which is not recorded. A missing notice, a verdict before
@@ -51,9 +52,14 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
+from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts
 
-FIRST_LABEL = "from campaign membership; ready time not recorded"
+# #1565 (the Director's decision for 4.4.1): an item's time starts at its first dispatch. Time before it, the backlog
+# queue behind the dispatch limit, is not item time, so the first window has no "waiting for dispatch".
+FIRST_LABEL = "from the first dispatch; time before it is not item time"
+CAMPAIGN_START_LABEL = "from the campaign start; the attempt began before it"
+DISPATCH_BASIS = "from the previous attempt's end to the next dispatch; time before the first dispatch is not item time"
 ITEM_WAITS = ("decision", "effort", "ceiling", "hold", "pause", "provider")
 CORRECTION_KINDS = frozenset({"continuation", "scope_amendment"})  # #1496: requests that can be correction batches
 SMALL_CORRECTION_PATHS = 2  # a configurable default: paths a small batch adds to the preceding approved path set
@@ -85,6 +91,8 @@ class CollectedAttempt:
     # factory-caused spans (source, start, end) within its window, apart from the stage intervals
     limit_reached_at: datetime | None = None
     factory_spans: list[tuple[str, datetime, datetime]] = field(default_factory=list)
+    # #1565 audit A2: the attempt's changes-required verdicts in its shown window, exact-head and revision reviews
+    changes_required: int = 0
 
 
 @dataclass
@@ -325,19 +333,23 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     boundary: dict[str, datetime] = {}
     for event in events:
         launch = (event.context_snapshot or {}).get("launch_attempt")
+        # #1565: an untimed merge (the automatic merge's: GitHub's merge response has no time) ends its attempt at its
+        # record, written in the merge transaction; before, only a timed merge did and the window ran to ``as_of``.
         merged = (event.event_kind == "delivery_evidence" and event.delivery_outcome == "delivered"
-                  and event.fact_source == "github_pull_request_merged" and event.fact_time is not None)
+                  and event.fact_source == "github_pull_request_merged")
         if launch and (merged or lifecycle(event, "failed")):
             boundary[launch] = min(boundary.get(launch, _when(event)), _when(event))
     launches = [e for e in events if lifecycle(e, "dispatched") and _naive(e.occurred_at) <= as_of]
     attempts: list[CollectedAttempt] = []
-    start = min(max(campaign_start, _naive(item.created_at)), _naive(launches[0].occurred_at)) if launches else None
+    # #1565: the first window starts at the first dispatch, never at admission (``item.created_at``)
+    start = _naive(launches[0].occurred_at) if launches else None
     for n, event in enumerate(launches):
         key, dispatched = event.context_snapshot["launch_attempt"], _naive(event.occurred_at)
         following = _naive(launches[n + 1].occurred_at) if n + 1 < len(launches) else as_of
         end = max(dispatched, min(following, as_of, boundary.get(key, as_of)))
         shown = max(start, campaign_start)  # an attempt that ended before the campaign keeps its own window, unshown
-        window = AttemptWindow(shown, end, FIRST_LABEL if n == 0 or start < campaign_start else None) if (
+        label = CAMPAIGN_START_LABEL if start < campaign_start else FIRST_LABEL if n == 0 else None
+        window = AttemptWindow(shown, end, label) if (
             end > campaign_start or dispatched >= campaign_start) else AttemptWindow(start, end)
         attempt = CollectedAttempt(item.id, key, dispatched, window, opened_at=start)
         if shown < dispatched:
@@ -411,6 +423,13 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     # Active: planning and building, from recorded times only
     for attempt in attempts:
         mine = rows[attempt.launch_attempt]
+        # V2 review (PR #1566): a rework is one PR head that a verifier asked to change: a withdrawn verdict is not one,
+        # and two verdicts on the same head (its exact-head and its revision verdict, or a repeat) are one rework.
+        attempt.changes_required = len({
+            (pr, review.head_sha)
+            for pr, review in [(r.pr_number, r) for r in mine["head_review"]] + mine["revision_review"]
+            if review.verdict == "changes_required" and getattr(review, "status", None) != "withdrawn"
+            and attempt.window.start <= _naive(review.created_at) <= attempt.window.end})
         owners = ({r.owner_member_id for r in mine["approval_request"]}
                   | {r.owner_member_id for r in revisions if mapped(r.dispatch_nonce)[0] is attempt})
         attempt.owner_member_id = owners.pop() if len(owners) == 1 else None
@@ -430,10 +449,14 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             if following:
                 _place(out, period, attempt, "active", "building", "owner", begun, min(following))
         # Process: required checks per check, and review per verifier (#1418)
-        for run in await _required_runs(db, item, repository, {(w.pr_number, w.head_sha) for w in mine["check_watch"]}):
+        watched = {(w.pr_number, w.head_sha) for w in mine["check_watch"]}
+        firsts = await _workflow_run_starts(db, item, repository, watched)
+        for run in await _required_runs(db, item, repository, watched):
             queued, ended = _naive(run.job_created_at or run.started_at), _naive(run.completed_at)
             if queued is None or ended is None:
                 continue
+            # #1565 audit W4: a required aggregator job (``needs:`` its shards) waits for its workflow run's first job
+            queued = min(queued, firsts.get(_workflow_run(run), queued))
             # Keep the app separate from the name, which can contain punctuation.
             app = f"[{run.app_slug}]" if run.app_slug else ""
             actor = f"{run.repository}{app}:{run.check_name}"
@@ -569,14 +592,40 @@ async def _repository(db, item: _ItemRow) -> str | None:
 
 async def _required_runs(db, item: _ItemRow, repository: str | None,
                          pairs: set[tuple[int, str]]) -> list:
-    """The required check runs of the watched (PR, SHA) pairs in the scope's own repository."""
+    """The required check runs of the watched (PR, SHA) pairs in the scope's own repository. A skipped run never ran
+    and is no check time (#1565 audit C1), as in the snapshot's CI measures."""
     if not pairs or repository is None:
         return []
     runs = (await db.execute(_columns(GithubCheckRunHistory).where(
         GithubCheckRunHistory.scope_id == item.scope_id, GithubCheckRunHistory.repository == repository,
         GithubCheckRunHistory.required.is_(True),
         GithubCheckRunHistory.head_sha.in_({sha for _, sha in pairs})))).all()
-    return [run for run in runs if (run.pr_number, run.head_sha) in pairs]
+    return [run for run in runs if (run.pr_number, run.head_sha) in pairs and run.conclusion != "skipped"]
+
+
+def _workflow_run(run) -> tuple | None:
+    """An Actions job's workflow run on its head: (PR, SHA, workflow file, run attempt); None for another app's run or
+    a job whose workflow file isn't recorded. A rerun is another run attempt, so it starts again."""
+    if run.app_id != ACTIONS_APP_ID or run.app_slug != "github-actions" or not run.workflow_path:
+        return None
+    return run.pr_number, run.head_sha, run.workflow_path, run.run_attempt
+
+
+async def _workflow_run_starts(db, item: _ItemRow, repository: str | None,
+                               pairs: set[tuple[int, str]]) -> dict[tuple, datetime]:
+    """#1565 audit W4: each watched head's Actions workflow runs, by their first job's queue start (job creation, else
+    start), required or not, in the scope's repository. A required gate that ``needs:`` the shards of its run starts
+    when the run's first job does, so the shards' time is the check's time."""
+    if not pairs or repository is None:
+        return {}
+    firsts: dict[tuple, datetime] = {}
+    for run in (await db.execute(_columns(GithubCheckRunHistory).where(
+            GithubCheckRunHistory.scope_id == item.scope_id, GithubCheckRunHistory.repository == repository,
+            GithubCheckRunHistory.head_sha.in_({sha for _, sha in pairs})))).all():
+        key, at = _workflow_run(run), _naive(run.job_created_at or run.started_at)
+        if key is not None and at is not None and (run.pr_number, run.head_sha) in pairs:
+            firsts[key] = min(firsts.get(key, at), at)
+    return firsts
 
 
 async def _reviews(db, watch, head_reviews, revision_verdicts):

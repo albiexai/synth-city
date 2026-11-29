@@ -3,13 +3,16 @@
 Follows the #1248 spike's reader rules. Each assistant message counts once, at its first row's time, and only inside
 the window. A session counts for a member only when it is the session the product recorded for that member's launch;
 every other session in the team's folders is unattributed usage, shown and never dropped. The read is bounded and
-fails closed: a file that can't be read safely, an unknown format, a missing session or a model without a dated price
+fails closed: a file that can't be read safely (anyone but the agent user can write it; group write is safe only under
+the agent's own private group, #1565), an unknown format, a missing session or a model without a dated price
 reads unknown with a reason, never zero. Codex members are #1250's.
 """
 from __future__ import annotations
 
+import grp
 import json
 import os
+import pwd
 import stat
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -195,14 +198,37 @@ def _member(name: str, models: list[ModelUsage]) -> MemberCost:
     return MemberCost(name, sum(m.messages for m in models), models, cost, unpriced)
 
 
-def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, max_bytes: int, start: datetime,
-          end: datetime, pricing: PricingService) -> tuple[list[ModelUsage], Path | None]:
-    """One session's window usage by model, from a bounded read of its own file, and the workspace it ran in.
+# #1565: a session file is parsed once per version of it (same device, inode, size and modification time) and kept as
+# compact per-message facts; each build only filters them by its window. Before, every snapshot build read every
+# session file whole into memory and parsed it again, which held gigabytes while a campaign page was open.
+_FACTS_CACHE: dict[tuple, tuple] = {}
+_FACTS_CACHE_LIMIT = 512
 
-    Every row must be this session's, with a working directory inside one of ``workspaces``, the same one for every
-    row: a transcript in a folder two workspaces share is never charged to both, nor to whichever came first.
-    """
-    owner: Path | None = None
+
+def clear_cache() -> None:
+    _FACTS_CACHE.clear()
+
+
+def _private_group(gid: int, uid: int) -> bool:
+    """#1565 (the Director's decision): the agent user's own primary group, with no member but the agent and no other
+    user's primary group. Group write there grants nobody else anything. An unknown user or group is not private."""
+    try:
+        user, group = pwd.getpwuid(uid), grp.getgrgid(gid)
+    except KeyError:
+        return False
+    return (user.pw_gid == gid and set(group.gr_mem) <= {user.pw_name}
+            and all(other.pw_gid != gid or other.pw_uid == uid for other in pwd.getpwall()))
+
+
+def writable_by_others(info: os.stat_result, uid: int) -> bool:
+    """Whether anyone but the agent user can write the file: write by others always, group write unless the file's
+    group is the agent's own private group (#1565; live Codex rollouts are 660 or 664 under it)."""
+    return bool(info.st_mode & stat.S_IWOTH or info.st_mode & stat.S_IWGRP and not _private_group(info.st_gid, uid))
+
+
+def _lines(path: Path, uid: int, max_bytes: int):
+    """The file's complete lines, streamed, with the identity they were read at. Only the agents' own regular file that
+    nobody else can write, within the bound. A final line still being written (no newline yet) is not read."""
     try:
         descriptor: int | None = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -211,43 +237,94 @@ def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, m
         raise _Unknown("native_log_unreadable") from None
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or writable_by_others(info, uid):
             raise _Unknown("native_log_unreadable")
+        if info.st_size > max_bytes:
+            raise _Unknown("native_log_unreadable")
+        identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         stream = os.fdopen(descriptor, "rb")
         descriptor = None  # the stream closes it now
-        with stream:
-            data = stream.read(max_bytes + 1)  # one byte past the bound shows the file is over it
     except OSError:
         raise _Unknown("native_log_unreadable") from None
     finally:
         if descriptor is not None:
             os.close(descriptor)
-    if len(data) > max_bytes:
-        raise _Unknown("native_log_unreadable")
+
+    def rows():
+        remaining = identity[2]  # never past the size the identity names, so a growing file reads consistently
+        with stream:
+            for line in stream:
+                if remaining <= 0:
+                    return
+                remaining -= len(line)
+                if remaining < 0 or not line.endswith(b"\n"):
+                    return  # the line being written now: read on a later build
+                yield line
+    return identity, rows
+
+
+def _facts(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, max_bytes: int):
+    """The session's messages as (message_id, model, at, tokens), each message once, and its workspace; or the reason it
+    is unknown. Cached per file version, session and workspaces."""
+    try:
+        identity, rows = _lines(path, uid, max_bytes)
+    except _Unknown as unknown:
+        return None, None, unknown.reason
+    key = (str(path), identity, session_id, workspaces)
+    hit = _FACTS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    owner: Path | None = None
     seen: set[str] = set()
+    messages: list[tuple[str, str, datetime, dict[str, int]]] = []
+    result: tuple
+    try:
+        for line in rows():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                raise _Unknown("format_unknown") from None
+            if not isinstance(row, dict) or not isinstance(row.get("type"), str):
+                raise _Unknown("format_unknown")
+            if row["type"] != "assistant":
+                continue  # a user turn, a system notice or a summary carries no usage
+            message_id, model, at, tokens = _message(row)
+            cwd = row.get("cwd")
+            place = _resolve(cwd) if isinstance(cwd, str) and Path(cwd).is_absolute() else None
+            # Workspaces sharing a folder are never nested (a nested path encodes longer), so at most one contains it.
+            inside = next((w for w in workspaces if place is not None and place.is_relative_to(w)), None)
+            if row.get("sessionId") != session_id or inside is None or owner not in (None, inside):
+                raise _Unknown("session_mismatch")
+            owner = inside
+            if message_id in seen:
+                continue  # one message is written as one row per content block: count it once, at its first row
+            seen.add(message_id)
+            messages.append((message_id, model, at, tokens))
+        result = (tuple(messages), owner, None)
+    except _Unknown as unknown:
+        result = (None, None, unknown.reason)
+    except OSError:
+        result = (None, None, "native_log_unreadable")
+    if len(_FACTS_CACHE) >= _FACTS_CACHE_LIMIT:
+        _FACTS_CACHE.pop(next(iter(_FACTS_CACHE)))
+    _FACTS_CACHE[key] = result
+    return result
+
+
+def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, max_bytes: int, start: datetime,
+          end: datetime, pricing: PricingService) -> tuple[list[ModelUsage], Path | None]:
+    """One session's window usage by model, from a bounded read of its own file, and the workspace it ran in.
+
+    Every row must be this session's, with a working directory inside one of ``workspaces``, the same one for every
+    row: a transcript in a folder two workspaces share is never charged to both, nor to whichever came first.
+    """
+    messages, owner, reason = _facts(path, session_id, workspaces, uid, max_bytes)
+    if reason is not None:
+        raise _Unknown(reason)
     by_model: dict[str, ModelUsage] = {}
-    for line in data.splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            raise _Unknown("format_unknown") from None
-        if not isinstance(row, dict) or not isinstance(row.get("type"), str):
-            raise _Unknown("format_unknown")
-        if row["type"] != "assistant":
-            continue  # a user turn, a system notice or a summary carries no usage
-        message_id, model, at, tokens = _message(row)
-        cwd = row.get("cwd")
-        place = _resolve(cwd) if isinstance(cwd, str) and Path(cwd).is_absolute() else None
-        # Workspaces sharing a folder are never nested (a nested path encodes longer), so at most one contains it.
-        inside = next((w for w in workspaces if place is not None and place.is_relative_to(w)), None)
-        if row.get("sessionId") != session_id or inside is None or owner not in (None, inside):
-            raise _Unknown("session_mismatch")
-        owner = inside
-        if message_id in seen:
-            continue  # one message is written as one row per content block: count it once, at its first row
-        seen.add(message_id)
+    for _message_id, model, at, tokens in messages:
         if not start <= at < end:
             continue
         usage = by_model.setdefault(model, ModelUsage(model))

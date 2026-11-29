@@ -4,13 +4,14 @@ Merges per week count each member once, in the UTC ISO week of its first merge i
 no time is unknown, never placed in a week. Change markers are applied ``policy_change`` events of the campaign's team
 lifetime from an allowlist of configuration sources: the Supervisor's clock and registration transitions and the
 dispatch pause are not settings (the Supervisor's answers on #1246, 2026-11-25 and 2026-11-27). A marker carries the
-changed field names, never their values. Before and after each marker: the median item time and n of the items wholly
+changed field names and, since
+v4.4.1 (#1565), their recorded (allowlisted) before and after values. Before and after each marker: the median item time and n of the items wholly
 on each side (dispatched and merged before; dispatched at or after), with the straddling and unknown items counted,
 a small-sample label under five, and no verdict.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -41,6 +42,7 @@ from tests.agent_teams.test_campaign_snapshot import AS_OF, OPERATOR, T0
 pytestmark = pytest.mark.asyncio
 DAY, MIN = 24 * 60, 60
 SETTINGS = "agent_team_service.update_work_settings"
+PRESET, SCOPE = "agent_team_service.update_preset", "agent_teams.update_github_scope"
 
 
 @pytest.fixture(autouse=True)
@@ -83,7 +85,9 @@ async def _flow(db, world, items, *, cached=False, as_of=AS_OF, marker=True):
         if dispatched is not None:
             await _dispatch(db, item.id, dispatched)
         for n, at in enumerate(() if merged is None else (merged if isinstance(merged, tuple) else (merged,))):
-            await _merge(db, world, item.id, number, at, 40 if n == 0 else None, timed=timed)  # one PR facts record
+            # One PR facts record, for a timed merge only: recorded facts carry GitHub's merged_at, which would date an
+            # untimed merge (#1565)
+            await _merge(db, world, item.id, number, at, 40 if n == 0 and timed else None, timed=timed)
     await db.commit()
     campaign = await campaigns.current(db, world.team) or await campaigns.start(
         db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
@@ -104,6 +108,23 @@ async def test_merges_are_counted_per_utc_iso_week_with_the_edge_weeks_partial(d
                                 (date(2026, 11, 30), 1, True)]
     assert (snapshot.flow.merges, snapshot.flow.unknown_merges, snapshot.flow.coverage) == (4, 0, "full")
     assert (snapshot.flow.marker_coverage, snapshot.flow.unknown_reasons) == ("full", [])
+
+
+async def test_merges_are_also_counted_per_utc_day_with_the_edge_days_partial(db, world):
+    """#1565 audit F1: a four-day campaign is one weekly bar. The flow also counts merges per UTC day, so the page can
+    choose its bucket by the campaign's length: T0 is 2026-11-20 09:00 and the cutoff four days later at 09:00."""
+    snapshot = await _flow(db, world, [(10, 0, 60, True), (11, 0, 14 * 60, True), (12, 0, 2 * DAY, True),
+                                       (13, 0, 4 * DAY - 60, True), (14, 0, 15 * 60, True)],  # 14: at midnight
+                           as_of=T0 + timedelta(days=4))
+    assert [(row.day, row.merges, row.partial) for row in snapshot.flow.days] == [
+        (date(2026, 11, 20), 2, True), (date(2026, 11, 21), 1, False), (date(2026, 11, 22), 1, False),
+        (date(2026, 11, 23), 0, False), (date(2026, 11, 24), 1, True)]
+
+
+async def test_a_stored_snapshot_without_daily_counts_reads_back_with_none(db, world):
+    payload = (await _flow(db, world, [(10, 0, 60, True)])).model_dump(mode="json")
+    payload["flow"].pop("days")
+    assert snapshots.Snapshot.model_validate(payload).flow.days == []
 
 
 async def test_a_member_merged_twice_counts_once_in_its_first_merge_week(db, world):
@@ -192,12 +213,73 @@ async def test_only_an_applied_change_of_this_team_in_the_campaign_is_a_marker(d
     assert (await _flow(db, world, [(10, 0, 60, True)])).flow.markers == []
 
 
-async def test_a_marker_stores_field_names_never_their_values(db, world):
+async def test_a_marker_carries_each_changed_fields_recorded_before_and_after_values(db, world):
+    """#1565 audit F3 (v4.4.1): a marker shows what changed, "autonomy on -> off", not only the field's name. The ledger
+    keeps allowlisted values only (``factory_audit_service.SAFE_VALUE_FIELDS``), so a value the ledger did not keep is
+    marked as not recorded, never guessed; an unchanged field is not listed."""
     await _policy(db, world, 600, before={"github_nudge_grace_seconds": 60, "wake_followup_enabled": True},
                   after={"github_nudge_grace_seconds": 1234, "wake_followup_enabled": True})
+    await _policy(db, world, 700, source=SCOPE, changed=["build_command_hint"])  # free text: never in the ledger
     flow = (await _flow(db, world, [(10, 0, 60, True)])).flow
     assert flow.markers[0].fields == ["github_nudge_grace_seconds"]
-    assert "1234" not in flow.model_dump_json()
+    assert [(c.field, c.before, c.after, c.recorded) for c in flow.markers[0].changes] == [
+        ("github_nudge_grace_seconds", 60, 1234, True)]
+    assert [(c.field, c.before, c.after, c.recorded) for c in flow.markers[1].changes] == [
+        ("build_command_hint", None, None, False)]
+
+
+async def test_changes_saved_less_than_a_second_apart_are_one_marker(db, world):
+    """#1565 audit F2: one operation writes a scope save and a settings save milliseconds apart; they are one change.
+    Saves a second or more apart stay separate. A field changed twice in one entry goes from the first value to the
+    last."""
+    await _policy(db, world, 600, before={"github_nudge_grace_seconds": 60}, after={"github_nudge_grace_seconds": 90})
+    await _policy(db, world, 600 + 0.03 / 60, source=SCOPE, changed=["max_scope_amendments"],
+                  before={"max_scope_amendments": 1}, after={"max_scope_amendments": 2})
+    await _policy(db, world, 600 + 0.5 / 60, before={"github_nudge_grace_seconds": 90},
+                  after={"github_nudge_grace_seconds": 120})
+    await _policy(db, world, 600 + 1 / 60, source=SCOPE, changed=["max_scope_amendments"],  # one second after
+                  before={"max_scope_amendments": 2}, after={"max_scope_amendments": 3})
+    flow = (await _flow(db, world, [(10, 0, 60, True)])).flow
+    assert [(m.at, m.fields) for m in flow.markers] == [
+        (_m(600), ["github_nudge_grace_seconds", "max_scope_amendments"]), (_m(600 + 1 / 60), ["max_scope_amendments"])]
+    assert [(c.field, c.before, c.after) for c in flow.markers[0].changes] == [
+        ("github_nudge_grace_seconds", 60, 120), ("max_scope_amendments", 1, 2)]
+
+
+async def test_pause_and_resume_are_paused_spans_not_configuration_changes(db, world):
+    """#1565 (the Director's decision, audit C-3, F3, F6): turning autonomy off and on, or the dispatch limit to 0 and
+    back, is an operator pause, shown as a span without a before and an after. A real change stays a marker, and so
+    does a save's other field changed with a pause."""
+    await _policy(db, world, 30, source=PRESET, before={"autonomy_enabled": True}, after={"autonomy_enabled": False})
+    await _policy(db, world, 40, source=SCOPE, changed=["max_concurrent_dispatched"],
+                  before={"max_concurrent_dispatched": 4}, after={"max_concurrent_dispatched": 0})
+    await _policy(db, world, 60)  # a real change between them
+    await _policy(db, world, 85, source=SCOPE, changed=["max_concurrent_dispatched", "max_scope_amendments"],
+                  before={"max_concurrent_dispatched": 0, "max_scope_amendments": 1},
+                  after={"max_concurrent_dispatched": 4, "max_scope_amendments": 2})
+    await _policy(db, world, 90, source=PRESET, before={"autonomy_enabled": False}, after={"autonomy_enabled": True})
+    await _policy(db, world, 95, source=SCOPE, changed=["max_concurrent_dispatched"],
+                  before={"max_concurrent_dispatched": 4}, after={"max_concurrent_dispatched": 3})  # a limit change
+    flow = (await _flow(db, world, [(10, 0, 60, True)])).flow
+    assert [(m.at, m.fields) for m in flow.markers] == [
+        (_m(60), ["github_nudge_grace_seconds"]), (_m(85), ["max_scope_amendments"]),
+        (_m(95), ["max_concurrent_dispatched"])]
+    assert [(p.field, p.source, p.start, p.end) for p in flow.paused] == [
+        ("autonomy_enabled", PRESET, _m(30), _m(90)), ("max_concurrent_dispatched", SCOPE, _m(40), _m(85))]
+
+
+async def test_a_pause_open_at_the_cutoff_or_begun_before_the_campaign_is_a_span_to_its_edge(db, world):
+    await _policy(db, world, 30, source=PRESET, before={"autonomy_enabled": False}, after={"autonomy_enabled": True})
+    await _policy(db, world, 600, source=PRESET, before={"autonomy_enabled": True}, after={"autonomy_enabled": False})
+    flow = (await _flow(db, world, [(10, 0, 60, True)])).flow
+    assert flow.markers == []
+    assert [(p.start, p.end) for p in flow.paused] == [(T0, _m(30)), (_m(600), None)]
+
+
+async def test_a_stored_snapshot_without_paused_spans_reads_back_with_none(db, world):
+    payload = (await _flow(db, world, [(10, 0, 60, True)])).model_dump(mode="json")
+    payload["flow"].pop("paused")
+    assert snapshots.Snapshot.model_validate(payload).flow.paused == []
 
 
 # Before and after
@@ -227,7 +309,7 @@ async def test_a_side_under_five_items_is_labelled_a_small_sample_not_hidden(db,
 async def test_a_marker_carries_no_verdict(db, world):
     await _policy(db, world, 1000)
     (marker,) = (await _flow(db, world, [(10, 0, 100, True)])).flow.markers
-    assert set(marker.model_dump()) == {"at", "source", "fields", "before", "after", "straddling", "unknown"}
+    assert set(marker.model_dump()) == {"at", "source", "fields", "changes", "before", "after", "straddling", "unknown"}
     assert set(marker.before.model_dump()) == {"items", "median_seconds", "small_sample"}
 
 

@@ -77,14 +77,15 @@ async def _pr(db, world, item_id, number, minutes, *, pr=None, additions=30, del
 async def _size(db, world, items, *, facts_from=FACTS_FROM, cached=False, as_of=AS_OF):
     """``items``: (issue number, merge minutes or None, keyword arguments for ``_pr``); a repeated number is another
     delivery on the same issue. ``member=False`` tracks the issue outside the campaign; ``legacy=True`` records the
-    merge as the item's ``auto_merged_at`` fallback instead."""
+    merge as the item's ``auto_merged_at`` fallback instead. ``auto=True`` records an automatic merge as production does
+    (#1565 audit §0): both an untimed sourced fact of the PR and the item's ``pr_number`` and ``auto_merged_at``."""
     await _marker(db)
     if facts_from is not None:
         db.add(CampaignUpgradeCoverage(id=1, started_at=facts_from))
     labelled, created = [], {}
     for number, merged, kwargs in items:
         kwargs = dict(kwargs)
-        member, legacy = kwargs.pop("member", True), kwargs.pop("legacy", False)
+        member, legacy, auto = kwargs.pop("member", True), kwargs.pop("legacy", False), kwargs.pop("auto", False)
         item = created.get(number)
         if item is None:
             if member:
@@ -97,6 +98,9 @@ async def _size(db, world, items, *, facts_from=FACTS_FROM, cached=False, as_of=
             await _dispatch(db, item.id, 0)
         if merged is not None and legacy:
             item.auto_merged_at = _m(merged)
+        elif merged is not None and auto:
+            item.pr_number, item.auto_merged_at = kwargs.get("pr", number), _m(merged)
+            await _pr(db, world, item.id, number, merged, timed=False, **kwargs)
         elif merged is not None:
             await _pr(db, world, item.id, number, merged, **kwargs)
     await db.commit()
@@ -149,12 +153,31 @@ async def test_prs_are_counted_once_each_with_lines_and_files_median_and_largest
 
 
 @pytest.mark.parametrize(("kwargs", "reason"), [({"artifact": False}, "artifact_not_recorded"),
-                                                ({"timed": False}, "merge_time_not_recorded"),
+                                                # #1565: no PR facts, else they date it (GitHub's merged_at)
+                                                ({"timed": False, "facts": False}, "merge_time_not_recorded"),
                                                 ({"timed": False, "artifact": False}, "merge_time_not_recorded")])
 async def test_a_merge_without_its_pr_or_time_is_an_unknown_pr(db, world, kwargs, reason):
     size = await _size(db, world, [(10, 60, {}), (11, 70, kwargs)])
     assert (size.prs_merged, size.unknown_prs, size.coverage) == (1, 1, "partial")
     assert reason in size.unknown_reasons
+
+
+async def test_an_untimed_merge_and_its_items_auto_merge_are_one_merged_pr(db, world):
+    """#1565 audit Z1: the untimed sourced fact and the item's auto_merged_at are the two records of one automatic
+    merge. The PR's facts date it, so it is merged and measured, never two unknown PRs."""
+    size = await _size(db, world, [(10, 60, {"pr": 15, "timed": False}), (10, 60, {"legacy": True})])
+    assert (size.prs_merged, size.unknown_prs) == (1, 0)
+    assert (size.lines.items, size.lines.median, size.lines.coverage) == (1, 40, "full")
+
+
+@pytest.mark.parametrize("facts", [True, False])
+async def test_an_automatic_merge_recorded_as_production_does_counts_once_with_its_size(db, world, facts):
+    """#1565: dated by its PR's facts (GitHub's merged_at), else by the same item's auto_merged_at."""
+    size = await _size(db, world, [(10, 60, {"auto": True, "facts": facts}), (11, 70, {"auto": True, "facts": facts})])
+    assert (size.prs_merged, size.unknown_prs) == (2, 0)
+    assert (size.lines.items, size.lines.unknown) == ((2, 0) if facts else (0, 2))
+    if not facts:
+        assert size.lines.unknown_reasons == ["pull_request_facts_missing"]
 
 
 async def test_a_merge_outside_the_campaign_is_not_counted(db, world):

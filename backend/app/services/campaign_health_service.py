@@ -30,6 +30,7 @@ class CampaignHealthResponse(BaseModel):
     cost: HealthCostWithUnattributed | HealthCost
     bottleneck: BottleneckWindow | None  # the last-four-hours window of the ranking
     bottleneck_reason: str | None
+    actor_labels: dict[str, str] = {}  # #1565: the snapshot's names of its member actors, for the window's stages
 
 
 def _cost(payload: dict | None, missing: str) -> HealthCost:
@@ -67,7 +68,11 @@ async def campaign_health(db, campaign: Campaign, client) -> CampaignHealthRespo
     bottlenecks = (payload or {}).get("bottlenecks")
     window, window_reason = _section(BottleneckWindow, bottlenecks or {}, "last_four_hours",
                                      missing or "snapshot_without_bottlenecks")
+    labels = (payload or {}).get("actor_labels")
+    labels = {key: value for key, value in labels.items() if isinstance(key, str) and isinstance(value, str)} \
+        if isinstance(labels, dict) else {}
     as_of = datetime.fromisoformat(payload["as_of"]) if payload and payload.get("as_of") else None
     return CampaignHealthResponse(
         campaign_id=campaign.id, source=source, as_of=as_of, item_time=item_time, item_time_reason=item_reason,
-        cost=_cost(payload, missing or "cost_not_recorded"), bottleneck=window, bottleneck_reason=window_reason)
+        cost=_cost(payload, missing or "cost_not_recorded"), bottleneck=window, bottleneck_reason=window_reason,
+        actor_labels=labels)

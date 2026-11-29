@@ -340,7 +340,9 @@ def test_a_cwd_inside_the_workspace_matches(team):
 
 @pytest.mark.parametrize("case", ["group_writable", "world_writable", "link", "other_owner", "over_bound", "directory",
                                   "fifo"])
-def test_an_unsafe_or_unreadable_file_is_native_log_unreadable(team, case):
+def test_an_unsafe_or_unreadable_file_is_native_log_unreadable(team, case, monkeypatch):
+    # #1565: group write is refused unless the group is the agent's own empty primary group; here it is shared
+    monkeypatch.setattr(claude_cost_reader, "_private_group", lambda gid, uid: False)
     home, a, _ = team
     rows = [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))]
     kwargs, uid = {}, os.getuid()
@@ -361,6 +363,20 @@ def test_an_unsafe_or_unreadable_file_is_native_log_unreadable(team, case):
     report = reader.read_codex_usage(START, END, [reader.CodexMember("B1", str(a), SA)], codex_home=home, uid=uid,
                                      **kwargs)
     assert _reason(report) == ["native_log_unreadable"]
+
+
+@pytest.mark.parametrize("mode", [0o660, 0o664])
+def test_a_rollout_writable_only_by_the_agents_own_private_group_is_read(team, monkeypatch, mode):
+    """#1565 (Director decision): live rollouts are 660 or 664 under the agent's user-private group, which has no other
+    member, so group write grants nobody else anything. The file's own group is the one checked; write by others
+    stays refused (above)."""
+    home, a, _ = team
+    path = _rollout(home, SA, a, [_event(START + timedelta(hours=1), (7, 0, 1, 0, 8))], mode=mode)
+    asked = []
+    monkeypatch.setattr(claude_cost_reader, "_private_group", lambda gid, uid: asked.append((gid, uid)) or True)
+    [usage] = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1").models
+    assert usage.input == 7
+    assert (path.stat().st_gid, os.getuid()) in asked
 
 
 @pytest.mark.parametrize("row", ["not json", '["a list"]', '{"no": "type"}',
@@ -435,7 +451,8 @@ def test_an_unbound_rollout_without_window_usage_is_not_listed(team):
     assert _read(home, [reader.CodexMember("B1", str(a), None)]).unattributed == []
 
 
-def test_an_unbound_rollout_that_cannot_be_read_leaves_the_team_s_unattributed_usage_unknown(team):
+def test_an_unbound_rollout_that_cannot_be_read_leaves_the_team_s_unattributed_usage_unknown(team, monkeypatch):
+    monkeypatch.setattr(claude_cost_reader, "_private_group", lambda gid, uid: False)  # #1565: a shared group
     home, a, _ = team
     _rollout(home, S1, a, [_event(START + timedelta(hours=1), (40, 0, 4, 0, 44))], mode=0o660)
     report = _read(home, [reader.CodexMember("B1", str(a), None)])
@@ -471,3 +488,47 @@ def test_a_window_edge_without_a_time_zone_is_refused(team):
     home, _, _ = team
     with pytest.raises(ValueError):
         reader.read_codex_usage(START.replace(tzinfo=None), END, [], codex_home=home, uid=os.getuid())
+
+
+# #1565: each rollout version is parsed once; builds only filter the cached events by their window
+def test_an_unchanged_rollout_is_parsed_once_and_an_appended_event_is_counted(team, monkeypatch):
+    home, a, _ = team
+    path = _rollout(home, SA, a, [_event(START + timedelta(hours=1), (3000, 2500, 300, 50, 3300))])
+    calls = {"n": 0}
+    real = reader.json.loads
+
+    def loads(line, *args, **kwargs):
+        calls["n"] += 1
+        return real(line, *args, **kwargs)
+    monkeypatch.setattr(reader.json, "loads", loads)
+    members = [reader.CodexMember("B1", str(a), SA)]
+    first = _member(_read(home, members), "B1")
+    parsed = calls["n"]
+    assert parsed > 0 and first.messages == 1
+    assert _member(_read(home, members), "B1").messages == 1
+    assert calls["n"] == parsed  # nothing parsed again
+    with path.open("a") as stream:
+        stream.write(json.dumps(_event(START + timedelta(hours=2), (5000, 4000, 400, 60, 5400))) + "\n")
+    assert _member(_read(home, members), "B1").messages == 2  # the new version is read
+
+
+def test_a_rollout_line_still_being_written_is_not_read_yet(team):
+    home, a, _ = team
+    path = _rollout(home, SA, a, [_event(START + timedelta(hours=1), (3000, 2500, 300, 50, 3300))])
+    with path.open("a") as stream:
+        stream.write('{"type": "event_msg", "payload": {"type": "tok')
+    member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
+    assert (member.messages, [r for r in member.unknown_reasons if r == "format_unknown"]) == (1, [])
+
+
+# v4.4.1: a dated GPT price, with OpenAI's long-context tier above 272K input tokens
+@pytest.mark.parametrize("inp, cached, out, tier", [(100_000, 60_000, 2_000, ""), (300_000, 100_000, 5_000, "_above_272k")])
+def test_a_priced_codex_model_is_charged_at_the_tier_its_prompt_falls_in(team, inp, cached, out, tier):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (inp, cached, out, 0, inp + out))], model="gpt-6.2-sol")
+    member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
+    price = reader.PricingService.MODEL_PRICING["gpt-6.2-sol"]
+    expected = ((inp - cached) * price[f"input{tier}"] + cached * price[f"cache_read{tier}"]
+                + out * price[f"output{tier}"])
+    assert member.unknown_reasons == []
+    assert member.cost_usd == pytest.approx(expected)

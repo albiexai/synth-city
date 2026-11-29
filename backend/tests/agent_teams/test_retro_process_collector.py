@@ -23,6 +23,7 @@ from app.models.database import (
     MailMessage,
     TeamGithubScope,
 )
+from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.retro_stage_engine import breakdown
 from tests.agent_teams.test_retro_attempt_collector import (
     _at,
@@ -60,12 +61,16 @@ async def _watched(db, item, sha, at, *, nonce="nonce-a", reviewer=V1, completio
     return watch
 
 
-async def _run(db, item, sha, name, queued, started, done, *, repo="example/repo", pr=5, required=True):
+async def _run(db, item, sha, name, queued, started, done, *, repo="example/repo", pr=5, required=True,
+               workflow=None, attempt=1, conclusion=None):
+    """A check run; ``workflow`` makes it an Actions job of that workflow file and run attempt."""
+    actions = {"app_id": ACTIONS_APP_ID, "app_slug": "github-actions", "workflow_path": workflow,
+               "run_attempt": attempt} if workflow else {}
     db.add(GithubCheckRunHistory(
         repository=repo, check_run_id=next(RUNS), head_sha=sha, scope_id=item.scope_id, pr_number=pr,
         check_name=name, required=required, job_created_at=None if queued is None else _at(queued),
         started_at=None if started is None else _at(started), completed_at=None if done is None else _at(done),
-        observed_at=_at(0)))
+        observed_at=_at(0), conclusion=conclusion, **actions))
     await db.flush()
 
 
@@ -125,6 +130,33 @@ async def test_required_checks_split_per_check_across_two_repositories(db):
     one, two = (await _collect(db, team)).attempts
     assert _process(one) == [("process", "required_check", "example/repo:e2e", 5, 15)]
     assert _process(two) == [("process", "required_check", "o/b1:ci/build", 10, 20)]
+
+
+async def test_a_required_gate_job_counts_from_the_first_job_of_its_workflow_run(db):
+    """#1565 audit W4: a required check that is an aggregator job (``needs:`` its shards) waits for the shards, so its
+    interval starts at the first job of the same workflow run on that head: same workflow file, same run attempt.
+    Another workflow's job, or the run attempt before a rerun, is not its start."""
+    team, item = await _one(db)
+    await _watched(db, item, "h1", _at(1), completion=None)
+    e2e = ".github/workflows/e2e.yml"
+    await _run(db, item, "h1", "other workflow", 2, 2, 9, required=False, workflow=".github/workflows/ci.yml")
+    await _run(db, item, "h1", "E2E shard 1 of 2", 10, 10, 18, required=False, workflow=e2e)
+    await _run(db, item, "h1", "E2E shard 2 of 2", 11, 11, 17, required=False, workflow=e2e)
+    await _run(db, item, "h1", "e2e", 18, 18, 19, workflow=e2e)
+    await _run(db, item, "h1", "E2E shard 1 of 2", 25, 25, 29, required=False, workflow=e2e, attempt=2)
+    await _run(db, item, "h1", "e2e", 30, 30, 31, workflow=e2e, attempt=2)
+    (attempt,) = (await _collect(db, team, as_of=40)).attempts
+    assert _process(attempt) == [("process", "required_check", "example/repo[github-actions]:e2e", 10, 19),
+                                 ("process", "required_check", "example/repo[github-actions]:e2e", 25, 31)]
+
+
+async def test_a_skipped_required_run_is_no_check_time(db):
+    """#1565 audit C1: a skipped job never ran; the snapshot's CI measures drop it, and so does the stage."""
+    team, item = await _one(db)
+    await _watched(db, item, "h1", _at(1), completion=None)
+    await _run(db, item, "h1", "e2e", 5, 6, 15, conclusion="skipped")
+    (attempt,) = (await _collect(db, team, as_of=30)).attempts
+    assert (_process(attempt), attempt.placed_required_runs) == ([], set())
 
 
 async def test_overlapping_checks_share_their_time_and_keep_their_own_wall_time(db):
@@ -322,6 +354,8 @@ async def test_checks_and_review_are_clipped_to_the_campaign_and_the_attempt(db)
     await _run(db, item, "h1", "e2e", -20, -15, 10)  # queued before the campaign start at -10
     await _notice(db, watch, V1, 20)
     result = await _collect(db, team, as_of=30)
-    assert _process(result.attempts[0]) == [("process", "required_check", "example/repo:e2e", -10, 10),
+    # The attempt starts at its dispatch at 0 (#1565): the run's campaign part before it is outside the attempt
+    assert _process(result.attempts[0]) == [("process", "required_check", "example/repo:e2e", 0, 10),
                                             ("process", "review", "member:57", 20, 30)]
-    assert result.unattributed == []
+    assert [(u.source, u.reason, u.start, u.end) for u in result.unattributed] == [
+        ("required_check", "before_attempt_start", _at(-10), _at(0))]

@@ -148,3 +148,25 @@ async def test_health_passes_verified_unattributed_usage_separately_from_member_
 async def test_an_unknown_campaign_is_404_and_a_bad_id_is_422(client):
     assert (await client.get(f"{PATH}/9999/health")).status_code == 404
     assert (await client.get(f"{PATH}/0/health")).status_code == 422
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+async def test_health_carries_the_snapshots_actor_names(db, world, client, monkeypatch, frozen):
+    """#1565 item 11: the Overview names a member actor as the campaign page does, from the snapshot's labels; an older
+    version without them reads as none."""
+    campaign = await _campaign(db, world)
+    snapshot = _snapshot(campaign, actor_labels={"member:57": "V1 GPT-6.2 Astra reviewer"})
+    if frozen:
+        await _finish(db, campaign, snapshot.model_dump(mode="json"))
+    else:
+        monkeypatch.setattr(snapshots, "_build", AsyncMock(return_value=snapshot))
+    data = (await client.get(f"{PATH}/{campaign.id}/health")).json()
+    assert data["actor_labels"] == {"member:57": "V1 GPT-6.2 Astra reviewer"}
+
+
+async def test_health_of_a_version_without_actor_names_has_none(db, world, client):
+    campaign = await _campaign(db, world)
+    payload = _snapshot(campaign).model_dump(mode="json")
+    payload.pop("actor_labels", None)
+    await _finish(db, campaign, payload)
+    assert (await client.get(f"{PATH}/{campaign.id}/health")).json()["actor_labels"] == {}

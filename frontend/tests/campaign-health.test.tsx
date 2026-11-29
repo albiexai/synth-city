@@ -189,3 +189,15 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(block.getByText(/Frozen version up to/)).toHaveTextContent('the last read failed')
   })
 })
+
+describe('member actor names on the Overview (#1565 item 11)', () => {
+  it('names a member actor by the snapshot label, or by its number without one', () => {
+    const review = stage({ group: 'process', stage: 'review', actor: 'member:57' })
+    const block = within(show(read(health({ bottleneck: window({ stages: [review] }),
+      actor_labels: { 'member:57': 'V1 GPT-6.2 Astra reviewer' } })))!)
+    expect(block.getByText('Review: V1 GPT-6.2 Astra reviewer')).toBeInTheDocument()
+    cleanup()
+    expect(within(show(read(health({ bottleneck: window({ stages: [review] }) })))!).getByText('Review: Member #57'))
+      .toBeInTheDocument()
+  })
+})

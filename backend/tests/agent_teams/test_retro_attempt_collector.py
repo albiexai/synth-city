@@ -41,7 +41,7 @@ from app.services.retro_attempt_collector import CollectedAttempt, _factory_span
 from app.services.retro_stage_engine import AttemptWindow, WaitFacts, breakdown
 
 T0 = datetime(2026, 11, 20, 9, 0)
-LABEL = "from campaign membership; ready time not recorded"
+LABEL = "from the first dispatch; time before it is not item time"
 OWNER, OTHER = 61, 62
 RUNS = count(1)
 
@@ -87,9 +87,9 @@ def _key(item, launch):
 
 
 async def _ev(db, kind, at, *, item=None, team=None, op=None, request_id=None, revision_id=None, after=None,
-              snapshot=None, outcome=None, fact_source=None):
+              snapshot=None, outcome=None, fact_source=None, timed=True):
     await audit.record_event(
-        db, event_kind=kind, source="test", occurred_at=at, fact_time=at, fact_source=fact_source,
+        db, event_kind=kind, source="test", occurred_at=at, fact_time=at if timed else None, fact_source=fact_source,
         actor=audit.derive_actor(actor_kind="system"), item_id=item.id if item else None, team_preset_id=team,
         request_id=request_id, revision_id=revision_id, after_values=after, context_snapshot=snapshot,
         delivery_outcome=outcome, action_outcome="applied", operation_id=op, correlation_id=op)
@@ -114,11 +114,12 @@ async def _revision(db, item, nonce, owner=OWNER, number=0):
     return row
 
 
-async def _bound(db, item, launch, revision, at, *, kind="delivery_evidence", merged=False):
-    """A revision-bound audit event (evidence E2): its revision row holds the nonce, its context the launch."""
+async def _bound(db, item, launch, revision, at, *, kind="delivery_evidence", merged=False, timed=True):
+    """A revision-bound audit event (evidence E2): its revision row holds the nonce, its context the launch. An
+    untimed merge is the automatic merge's fact: GitHub's merge response carries no merge time (#1565 audit §0)."""
     key = _key(item, launch)
     await _ev(db, kind, at, item=item, revision_id=revision.id, outcome="delivered" if merged else None,
-              fact_source="github_pull_request_merged" if merged else "test",
+              fact_source="github_pull_request_merged" if merged else "test", timed=timed,
               snapshot={"attempt": f"{key}:revision:{revision.id}", "launch_attempt": key})
 
 
@@ -161,10 +162,11 @@ async def _watch(db, item, nonce, sha, at, *, pr=5):
     return row
 
 
-async def _revision_verdict(db, item, revision, watch, at, *, nonce="nonce-a", verdict="changes_required"):
+async def _revision_verdict(db, item, revision, watch, at, *, nonce="nonce-a", verdict="changes_required", status=None):
     db.add(GithubRevisionReview(work_item_id=item.id, revision_id=revision.id, watch_id=watch.id, dispatch_nonce=nonce,
                                 head_sha=watch.head_sha, reviewer_member_id=57, expected_lease_token_hash="h",
-                                verdict=verdict, summary="s", evidence_url="u", created_at=at))
+                                verdict=verdict, summary="s", evidence_url="u", created_at=at,
+                                **({"status": status} if status else {})))
     await db.flush()
 
 
@@ -194,22 +196,40 @@ async def test_one_attempt_waits_for_dispatch_plans_waits_on_the_leader_and_buil
     await _bound(db, item, 1, rev, _at(50), merged=True)
     result = await _collect(db, team)
     (attempt,) = result.attempts
-    assert (attempt.window.start, attempt.window.end, attempt.window.start_label) == (_at(-10), _at(50), LABEL)
+    # #1565: the first window starts at the dispatch, never before it
+    assert (attempt.window.start, attempt.window.end, attempt.window.start_label) == (_at(0), _at(50), LABEL)
     assert _spans(attempt) == [
         ("active", "building", "owner", 20, 35), ("active", "planning", "owner", 0, 10),
-        ("waiting", "decision", "leader", 10, 20), ("waiting", "dispatch", "dispatch", -10, 0)]
+        ("waiting", "decision", "leader", 10, 20)]
     stages = breakdown(attempt.window, attempt.intervals)
-    assert stages.groups == {"waiting": 1200, "process": 0, "active": 1500}
-    assert sum(stages.groups.values()) + stages.unaccounted_seconds == stages.total_seconds == 3600
+    assert stages.groups == {"waiting": 600, "process": 0, "active": 1500}
+    assert sum(stages.groups.values()) + stages.unaccounted_seconds == stages.total_seconds == 3000
     assert result.unattributed == []
 
 
-async def test_the_first_window_starts_at_the_items_creation_when_it_joined_later(db):
+async def test_the_first_window_starts_at_the_first_dispatch_whenever_the_item_joined(db):
     team, (item,) = await _team(db)
-    item.created_at = _at(-5)
+    item.created_at = _at(-5)  # #1565: before, the window started at the item's creation
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
     (attempt,) = (await _collect(db, team, as_of=30)).attempts
-    assert (attempt.window.start, attempt.window.end) == (_at(-5), _at(30))
+    assert (attempt.window.start, attempt.window.end) == (_at(0), _at(30))
+
+
+async def test_time_before_the_first_dispatch_is_not_item_time_but_a_redispatch_wait_is(db):
+    """#1565 audit C-2 (A), the Director's decision for 4.4.1: the first window starts at the first dispatch, so the
+    backlog queue behind the dispatch limit is no "waiting for dispatch". A failed attempt's wait to its re-dispatch
+    stays, with a truthful basis."""
+    team, (item,) = await _team(db)
+    item.created_at = _at(-300)  # admitted five hours before its first dispatch
+    await _dispatch(db, item, 1, _at(0))
+    await _ev(db, "work_lifecycle", _at(20), item=item, after={"dispatch_status": "failed"},
+              snapshot={"launch_attempt": _key(item, 1)})
+    await _dispatch(db, item, 2, _at(50), current_nonce="nonce-b")
+    first, second = (await _collect(db, team, as_of=90, start=-400)).attempts
+    assert (first.window.start, first.window.end, first.window.start_label) == (_at(0), _at(20), LABEL)
+    assert all(i.stage != "dispatch" for i in first.intervals)
+    assert (second.window.start, second.window.start_label) == (_at(20), None)
+    assert _spans(second) == [("waiting", "dispatch", "dispatch", 20, 50)]
 
 
 async def test_waits_are_split_by_who_had_to_answer(db):
@@ -258,6 +278,35 @@ async def test_a_review_verdict_to_the_next_head_is_building(db):
     (attempt,) = (await _collect(db, team, as_of=60)).attempts
     assert [s for s in _spans(attempt) if s[1] == "building"] == [
         ("active", "building", "owner", 10, 20), ("active", "building", "owner", 30, 45)]
+
+
+async def test_an_attempt_counts_its_changes_required_verdicts_in_its_window(db):
+    """#1565 audit A2: rework inside one attempt is a changes-required verdict and a new head; exact-head and revision
+    verdicts both count, an accepted one or one outside the window doesn't."""
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _head(db, item, "nonce-a", "h1", _at(5), verdict="changes_required", reviewed=_at(10))
+    await _head(db, item, "nonce-a", "h2", _at(15), verdict="changes_required", reviewed=_at(200))  # after as_of
+    await _head(db, item, "nonce-a", "h3", _at(20), verdict="accepted", reviewed=_at(25))
+    revision = await _revision(db, item, "nonce-a")
+    watch = await _watch(db, item, "nonce-a", "h4", _at(30))
+    await _revision_verdict(db, item, revision, watch, _at(35))
+    (attempt,) = (await _collect(db, team, as_of=60)).attempts
+    assert attempt.changes_required == 2
+
+
+async def test_a_withdrawn_verdict_is_no_rework_and_two_verdicts_on_one_head_are_one(db):
+    """V2 review (PR #1566): rework counts distinct PR heads asked to change; a withdrawn verdict doesn't count."""
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    revision = await _revision(db, item, "nonce-a")
+    watch = await _watch(db, item, "nonce-a", "h1", _at(5))
+    await _head(db, item, "nonce-a", "h1", _at(5), verdict="changes_required", reviewed=_at(10))
+    await _revision_verdict(db, item, revision, watch, _at(11))  # the same head again: still one rework
+    other = await _watch(db, item, "nonce-a", "h2", _at(20))
+    await _revision_verdict(db, item, revision, other, _at(25), status="withdrawn")  # retracted: none
+    (attempt,) = (await _collect(db, team, as_of=60)).attempts
+    assert attempt.changes_required == 1
 
 
 # Several attempts: windows and evidence-only attribution
@@ -435,6 +484,19 @@ async def test_a_failed_event_of_the_launch_ends_its_attempt(db):
     assert attempt.window.end == _at(20)
 
 
+async def test_an_automatic_merge_without_a_merge_time_ends_its_attempt_at_its_record(db):
+    """#1565 audit §0 fix 1: the automatic merge's fact has no merge time and is recorded in the merge transaction, so
+    its record time ends the attempt. Before, only a timed merge did, and every merged item ran to the cutoff."""
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    rev = await _revision(db, item, "nonce-a")
+    await _bound(db, item, 1, rev, _at(60), merged=True, timed=False)
+    (attempt,) = (await _collect(db, team, as_of=600)).attempts
+    assert attempt.window.end == _at(60)
+    result = breakdown(attempt.window, attempt.intervals)
+    assert result.unaccounted_seconds == 60 * 60  # dispatch to merge, never merge to cutoff
+
+
 # V1 review 431: the campaign period, revision verdicts and head pairs
 async def test_the_period_runs_from_the_campaign_start_and_drops_what_lies_wholly_before_it(db):
     """An attempt that ended before the campaign is not shown; its nonce's later wait is not the next attempt's."""
@@ -448,7 +510,8 @@ async def test_the_period_runs_from_the_campaign_start_and_drops_what_lies_wholl
     await _request(db, item, "nonce-b", _at(5))
     result = await _collect(db, team, as_of=60, start=10)
     (attempt,) = result.attempts
-    assert (attempt.window.start, attempt.window.end, attempt.window.start_label) == (_at(10), _at(60), LABEL)
+    assert (attempt.window.start, attempt.window.end, attempt.window.start_label) == (
+        _at(10), _at(60), "from the campaign start; the attempt began before it")
     assert _spans(attempt) == []  # dispatch at 0 and planning to 5 both precede the campaign
     assert [(u.source, u.reason, u.start, u.end) for u in result.unattributed] == [
         ("decision", "after_attempt_end", _at(10), _at(20))]
@@ -610,7 +673,7 @@ async def test_the_real_lifecycle_and_decision_wait_events_are_read(db):
                                          as_of=started + timedelta(minutes=10))
     (attempt,) = result.attempts
     assert {(i.group, i.stage, i.actor) for i in attempt.intervals} == {
-        ("waiting", "dispatch", "dispatch"), ("active", "planning", "owner"), ("waiting", "decision", "leader")}
+        ("active", "planning", "owner"), ("waiting", "decision", "leader")}  # no wait before the dispatch (#1565)
 
 
 async def test_collecting_writes_nothing(db):
