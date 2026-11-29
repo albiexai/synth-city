@@ -25,6 +25,7 @@ import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
 import { useObservation, type ReadState } from "../reads";
 import { useOperatorKeyStored } from "../useOperatorKeyStored";
+import { useVerifiers, type Verifier } from "../useVerifiers";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.
 
@@ -126,7 +127,7 @@ type Around = {
   failed?: string | null; // the read of this repository failed: a retryable state within the chosen scope
   asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views
   // #1535: Ask, only with a Director key, on a live or finishing campaign. ``supervisor``: the team has a binding.
-  ask?: { open: (role: AskRole, question?: string) => void; supervisor: boolean };
+  ask?: { open: (role: AskRole, question?: string, verifier?: Verifier) => void; supervisor: boolean; verifiers: Verifier[] };
 };
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
@@ -189,7 +190,8 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <CampaignCI ci={data.snapshot.ci} />
           <CampaignFriction friction={data.snapshot.friction} />
           <CampaignSize size={data.snapshot.size} />
-          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role) => around.ask?.open(role))} supervisor={around.ask?.supervisor} />}
+          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, "", verifier))} supervisor={around.ask?.supervisor}
+            verifiers={around.ask?.verifiers} />}
         </>
       )}
     </div>
@@ -222,7 +224,7 @@ export function CampaignPage() {
   // Each draft has an identity, so the end of a send clears only the draft that started it (a late answer of an earlier
   // campaign must not close the dialog that is open now).
   const drafts = useRef(0);
-  const [asking, setAsking] = useState<{ id: number; campaignId: number; role: AskRole; question: string } | null>(null);
+  const [asking, setAsking] = useState<{ id: number; campaignId: number; role: AskRole; question: string; verifier?: Verifier } | null>(null);
   // A draft belongs to the campaign where it opened: going to another campaign (Back, a link) drops it. React renders
   // again at once, so the other campaign's page never shows the dialog.
   if (asking && asking.campaignId !== campaignNumber) setAsking(null);
@@ -235,6 +237,9 @@ export function CampaignPage() {
   const summary = useObservation<AgentTeamSummary>(canAsk && teamId !== null ? `agent-teams/presets/${teamId}/summary` : null);
   const supervisorBound = teamId !== null && summary.data?.preset_id === teamId && (summary.data.supervisor_observation?.actor_id ?? null) !== null
     && summary.error === null; // the shared read keeps old data after a failed refresh: only a read that succeeded now counts
+  // #1536: the verifiers that can be asked (none while the roster is unknown). The header Refresh reads the roster again.
+  const [rosterTick, setRosterTick] = useState(0);
+  const verifiers = useVerifiers(teamId, canAsk, rosterTick);
   const resolved = detail.data ? `${detail.data.repository.github.owner}/${detail.data.repository.github.name}` : null;
   useEffect(() => {
     if (!resolved) return;
@@ -273,7 +278,10 @@ export function CampaignPage() {
   const { refresh: refreshWhole, ...wholeState } = whole;
   const { refresh: refreshRepo, ...repoState } = repo;
   const { refresh: refreshAsks, ...asksState } = asks;
-  const onRefresh = () => void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined, refreshAsks()]);
+  const onRefresh = () => {
+    setRosterTick((tick) => tick + 1);
+    void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined, refreshAsks()]);
+  };
   const state = showRepository ? repoState : wholeState;
   const shown = option ?? chosen;
   const scoped = showRepository && !repoState.data;
@@ -284,12 +292,14 @@ export function CampaignPage() {
         waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
         failed: !resolving && scoped && repoState.error ? shown : null,
         ask: canAsk && campaignNumber !== null
-          ? { open: (role, question = "") => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question }), supervisor: supervisorBound } : undefined,
+          ? { open: (role, question = "", verifier) => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question, verifier }),
+              supervisor: supervisorBound, verifiers } : undefined,
       }} />
       {asking && (
-        <AskDialog campaignId={asking.campaignId} role={asking.role} initialQuestion={asking.question} repository={showRepository ? shown : null}
+        <AskDialog campaignId={asking.campaignId} role={asking.role} verifier={asking.verifier} initialQuestion={asking.question} repository={showRepository ? shown : null}
           unavailable={status === "finished" ? "This campaign is frozen. Ask is not available."
-            : asking.role === "supervisor" && canAsk && !supervisorBound ? "The Supervisor binding is not confirmed now. Ask is not available." : null}
+            : asking.role === "supervisor" && canAsk && !supervisorBound ? "The Supervisor binding is not confirmed now. Ask is not available."
+            : asking.role === "verifier" && canAsk && !verifiers.some((v) => v.memberId === asking.verifier?.memberId) ? "This verifier is not confirmed now. Ask is not available." : null}
           onClose={() => setAsking((now) => (now?.id === asking.id ? null : now))}
           onSent={() => setAsking((now) => (now?.id === asking.id ? null : now))} /* a successful write already refreshes the shared reads */
           onUnknown={() => void refreshAsks()} />

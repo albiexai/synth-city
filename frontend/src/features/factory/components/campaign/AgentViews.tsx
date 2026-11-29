@@ -4,6 +4,7 @@ import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignAsk } from "@/types/factory";
 import type { ReadState } from "../../reads";
 import { panel } from "../styles";
+import type { Verifier } from "../../useVerifiers";
 import type { AskRole } from "./AskDialog";
 
 // #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent shows
@@ -14,7 +15,7 @@ import type { AskRole } from "./AskDialog";
 const RANK = { leader: 0, supervisor: 1, verifier: 2 } as const;
 const title = (ask: CampaignAsk) =>
   ask.role === "leader" ? "Leader's view" : ask.role === "supervisor" ? "Supervisor's view" : `${ask.agent_label}'s view`;
-const NAME: Record<AskRole, string> = { leader: "Leader", supervisor: "Supervisor" };
+const NAME = { leader: "Leader", supervisor: "Supervisor" } as const;
 const words = (code: string) => code.replaceAll("_", " ");
 
 /** The latest ask of each agent, ordered Leader, Supervisor, then verifiers by label. */
@@ -75,21 +76,28 @@ function Card({ ask, action }: { ask: CampaignAsk; action?: ReactNode }) {
   );
 }
 
-// #1535: the Ask of a role. One open request per agent, so an open ask waits for its reply.
-function AskButton({ ask, role, onAsk }: { ask?: CampaignAsk; role: AskRole; onAsk: (role: AskRole) => void }) {
+// #1535, #1536: the Ask of one agent. One open request per agent, so an open ask waits for its reply.
+function AskButton({ ask, name, onClick }: { ask?: CampaignAsk; name: string; onClick: () => void }) {
   if (ask?.status === "open") return <Button variant="outline" size="sm" className="min-h-11" disabled>Waiting for the reply</Button>;
-  return <Button variant="outline" size="sm" className="min-h-11" onClick={() => onAsk(role)}>Ask the {NAME[role]}{ask ? " again" : ""}</Button>;
+  return <Button variant="outline" size="sm" className="min-h-11" onClick={onClick}>Ask {name}{ask ? " again" : ""}</Button>;
 }
 
-export function AgentViews({ state, onRetry, wholeCampaign, onAsk, supervisor = false }: { state: ReadState<unknown>; onRetry: () => void; wholeCampaign: boolean; onAsk?: (role: AskRole) => void; supervisor?: boolean }) {
-  // Design section 6: the Supervisor can be asked only when the team has a binding. An unknown binding is not one.
-  const askable = (role: string): role is AskRole => role === "leader" || (role === "supervisor" && supervisor);
+type Row = { rank: number; label: string; ask?: CampaignAsk; role: AskRole; verifier?: Verifier };
+
+export function AgentViews({ state, onRetry, wholeCampaign, onAsk, supervisor = false, verifiers = [] }: {
+  state: ReadState<unknown>; onRetry: () => void; wholeCampaign: boolean; onAsk?: (role: AskRole, verifier?: Verifier) => void;
+  supervisor?: boolean; verifiers?: Verifier[];
+}) {
   const asks = Array.isArray(state.data) ? (state.data as CampaignAsk[]) : null;
-  // With Ask on, a role that was not asked yet has a row too. Without it, an empty list says that nothing is available.
-  const rows = asks === null ? [] : [
-    ...latestAsks(asks).map((ask) => ({ rank: RANK[ask.role], label: ask.agent_label, ask, role: ask.role })),
-    ...(onAsk ? ((["leader", "supervisor"] as const).filter((role) => askable(role) && !asks.some((ask) => ask.role === role))
-      .map((role) => ({ rank: RANK[role], label: "", ask: undefined, role }))) : []),
+  // With Ask on, an agent that was not asked yet has a row too. Without it, an empty list says that nothing is available.
+  // Design section 6: the Supervisor only for a team with a binding. A verifier only while the roster lists it. A card of an asked verifier stays readable either way.
+  const rows: Row[] = asks === null ? [] : [
+    ...latestAsks(asks).map((ask): Row => ({ rank: RANK[ask.role], label: ask.agent_label, ask, role: ask.role,
+      verifier: ask.role === "verifier" ? verifiers?.find((v) => `member:${v.memberId}` === ask.agent_key) : undefined })),
+    ...(onAsk ? (["leader", "supervisor"] as const).filter((role) => (role === "leader" || supervisor) && !asks.some((ask) => ask.role === role))
+      .map((role): Row => ({ rank: RANK[role], label: "", role })) : []),
+    ...(onAsk ? verifiers.filter((v) => !asks.some((ask) => ask.agent_key === `member:${v.memberId}`))
+      .map((v): Row => ({ rank: RANK.verifier, label: v.label, role: "verifier", verifier: v })) : []),
   ].sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label));
   return (
     <section aria-labelledby="agents-views" className={`${panel} min-w-0 space-y-3`}>
@@ -116,11 +124,14 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, supervisor = 
             <p className="text-sm text-muted-foreground">No asks are available to display.</p>
           ) : (
             <div className="grid min-w-0 gap-3 md:grid-cols-2">
-              {rows.map(({ ask, role }) => {
-                const action = onAsk && askable(role) ? <AskButton ask={ask} role={role} onAsk={onAsk} /> : undefined;
+              {rows.map(({ ask, role, verifier }) => {
+                const who = role === "verifier" ? verifier?.label : NAME[role];
+                const name = role === "verifier" ? verifier?.label : `the ${NAME[role]}`;
+                const action = onAsk && name && (role !== "supervisor" || supervisor)
+                  ? <AskButton ask={ask} name={name} onClick={() => onAsk(role, verifier)} /> : undefined;
                 return ask ? <Card key={ask.agent_key} ask={ask} action={action} /> : (
-                  <article key={role} aria-label={`${NAME[role as AskRole]}'s view`} className="min-w-0 space-y-2 rounded border p-3 text-sm">
-                    <h5 className="font-medium">{NAME[role as AskRole]}'s view</h5>
+                  <article key={`${role}:${verifier?.memberId ?? ""}`} aria-label={`${who}'s view`} className="min-w-0 space-y-2 rounded border p-3 text-sm">
+                    <h5 className="font-medium wrap-anywhere">{who}'s view</h5>
                     <p className="text-muted-foreground">Not asked yet</p>
                     {action}
                   </article>

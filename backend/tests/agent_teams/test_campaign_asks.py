@@ -1024,6 +1024,34 @@ async def test_the_frontend_create_route_is_registered_and_takes_the_body_that_t
     assert summary.json()["preset_id"] == preset_id and "supervisor_observation" in summary.json()
 
 
+async def test_the_frontend_verifier_ask_contract(client, team):
+    """#1536: the page lists verifiers from two reads and sends the verifier body. The fixture is the frontend test's too."""
+    from app.main import app
+
+    fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/factory/campaign-ask-create-route.json"
+    route = json.loads(fixture.read_text(encoding="utf-8"))
+    paths = app.openapi()["paths"]
+    for key in ("verifier_roster_read", "verifier_roles_read"):
+        read = route[key]
+        assert read["method"].lower() in paths.get(read["path"], {}), f"{read['method']} {read['path']} is not registered"
+
+    campaign_id, preset_id, v1_id = team.campaign.id, team.campaign.preset_id, team.v1.id  # before any request
+    roster = await client.get(route["verifier_roster_read"]["path"], params={"sync": "false"})
+    assert roster.status_code == 200
+    v1 = {member["id"]: member for member in roster.json()["members"]}[v1_id]
+    # The page filters on these fields. Registration copies the slot's role to the member (this fixture skips it), and the
+    # server stays the authority for the role check when the ask is sent.
+    assert v1["team_preset_id"] == preset_id and v1["display_name"] == "V1" and "role" in v1
+    scopes = await client.get(route["verifier_roles_read"]["path"].format(preset_id=preset_id))
+    assert scopes.status_code == 200 and isinstance(scopes.json()["scopes"], list)
+
+    body, url = {**route["verifier_body"], "member_id": v1_id}, route["path"].format(campaign_id=campaign_id)
+    warned = await client.post(url, json=body)  # the server raises the warning; the page shows its text and waits
+    assert warned.status_code == 409 and warned.json()["detail"]["code"] == "campaign_ask_verifier_warning"
+    sent = await client.post(url, json={**body, "acknowledge_verifier_warning": True})
+    assert sent.status_code == 201 and sent.json()["role"] == "verifier" and sent.json()["agent_label"] == "V1"
+
+
 async def test_the_verifier_warning_is_a_409_with_its_code_and_text(client, team):
     response = await client.post(_url(team.campaign), json={"role": "verifier", "member_id": team.v1.id})
     assert response.status_code == 409 and response.json()["detail"]["code"] == "campaign_ask_verifier_warning"

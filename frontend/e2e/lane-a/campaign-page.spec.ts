@@ -44,6 +44,9 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
   await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
   // #1535: with a Director key the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
   await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
+  // #1536: with a Director key the page reads the Mail roster and the scopes for the verifiers. None here: no verifier Ask.
+  await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members: [] } }))
+  await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
   await page.goto('/insights/retrospectives/41')
   await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
 }
@@ -132,6 +135,9 @@ test('@active with a repository chosen whose snapshot fails, no whole-campaign F
   await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
   // #1535: with a Director key the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
   await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
+  // #1536: with a Director key the page reads the Mail roster and the scopes for the verifiers. None here: no verifier Ask.
+  await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members: [] } }))
+  await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
   await page.goto('/insights/retrospectives/41')
   await enterDirectorKey(page)
   await expect(page.getByRole('button', { name: 'Finish campaign…' })).toBeVisible()
