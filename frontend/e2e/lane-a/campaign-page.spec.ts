@@ -42,6 +42,8 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
   })
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: body }))
   await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
+  // #1535: with a Director key the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
+  await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
   await page.goto('/insights/retrospectives/41')
   await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
 }
@@ -128,6 +130,8 @@ test('@active with a repository chosen whose snapshot fails, no whole-campaign F
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: { ...READY, snapshot: { ...READY.snapshot, repositories } } }))
   await page.route(REPOSITORY, route => route.fulfill({ status: 503, json: { detail: 'unavailable' } }))
   await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
+  // #1535: with a Director key the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
+  await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
   await page.goto('/insights/retrospectives/41')
   await enterDirectorKey(page)
   await expect(page.getByRole('button', { name: 'Finish campaign…' })).toBeVisible()

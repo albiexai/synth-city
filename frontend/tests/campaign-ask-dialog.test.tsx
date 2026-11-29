@@ -15,7 +15,6 @@ import App from "../src/App";
 // key shows the controls; a frozen page shows none. The request is checked against the shared route fixture.
 const route = (fixture: { path: string }) => fixture.path.replace("/api/v1/", "").replace("{campaign_id}", "41");
 const ASKS = route(askListRoute);
-const SNAPSHOT = "factory/campaigns/41/snapshot";
 const campaign = { id: 41, selector: "label:release:v4.4", status: "active", started_at: "2026-11-26T08:00:00", finished_at: null,
   team: { id: 9, name: "synth-city-v4.4" } };
 const metric = (name: string, value: number) => ({ name, counting_unit: "issue", value, sample_count: 63, unknown_count: 0,
@@ -37,19 +36,32 @@ const ask = (id: number, key: string, label: string, role: string, over: Record<
 const LEADER = ask(10, "member:1", "L1", "leader");
 const OPEN_SUPERVISOR = ask(11, "supervisor:6", "Supervisor", "supervisor", { status: "open", reply: null });
 
+const bound = (id: number) => jsonResponse({ preset_id: id, supervisor_observation: { status: "healthy", actor_id: 6 } });
+const unbound = (id: number) => jsonResponse({ preset_id: id, supervisor_observation: { status: "none", actor_id: null } });
+const SNAPSHOT_OF = /^factory\/campaigns\/(\d+)\/snapshot$/;
+const ASKS_OF = /^agent-teams\/campaigns\/(\d+)\/asks$/;
+const SUMMARY_OF = /^agent-teams\/presets\/(\d+)\/summary$/;
 type Posted = { method: string; path: string; body: Record<string, unknown> };
 // ``post`` answers the write; ``asks`` is the list that the page reads (a function, so a send can change it).
-function serve(opts: { asks?: () => unknown; post?: (body: Record<string, unknown>) => Response | Promise<Response>; page?: unknown; url?: string } = {}) {
+function serve(opts: { asks?: () => unknown; post?: (body: Record<string, unknown>) => Response | Promise<Response>; page?: unknown | (() => unknown);
+  pages?: Record<number, unknown>; summary?: (id: number) => Response | Promise<Response>; url?: string } = {}) {
   const posted: Posted[] = [];
   window.history.replaceState({}, "", opts.url ?? "/insights/retrospectives/41");
   const fixture = fixtureFetch((path, _query, options) => {
-    if (path === SNAPSHOT) return jsonResponse(opts.page ?? live);
-    if (path === ASKS && options?.method === "POST") {
+    const snapshotOf = SNAPSHOT_OF.exec(path);
+    if (snapshotOf) {
+      const id = Number(snapshotOf[1]);
+      const page = opts.pages?.[id] ?? (id === 41 ? (typeof opts.page === "function" ? (opts.page as () => unknown)() : opts.page ?? live) : null);
+      return page ? jsonResponse(page) : jsonResponse({ detail: "campaign_not_found" }, 404);
+    }
+    if (ASKS_OF.test(path) && options?.method === "POST") {
       const body = JSON.parse(String(options.body));
       posted.push({ method: "POST", path, body });
       return (opts.post ?? (() => jsonResponse(ask(20, "member:1", "L1", "leader", { status: "open", reply: null }), 201)))(body);
     }
-    if (path === ASKS) return jsonResponse((opts.asks ?? (() => []))());
+    if (ASKS_OF.test(path)) return jsonResponse((opts.asks ?? (() => []))());
+    const summaryOf = SUMMARY_OF.exec(path);
+    if (summaryOf) return (opts.summary ?? bound)(Number(summaryOf[1]));
     return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] });
   });
   return { ...fixture, posted };
@@ -186,6 +198,23 @@ describe("sending", () => {
     expect(dlg).toHaveTextContent("2001 / 2000");
   });
 
+  it("keeps Cancel off while a send runs, so the refusal shows, and sends one request", async () => {
+    let release: (response: Response) => void = () => undefined;
+    const fixture = serve({ post: () => new Promise<Response>((resolve) => { release = resolve; }) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const dlg = await dialog();
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(within(dlg).getByRole("button", { name: "Cancel" })).toBeDisabled());
+    fireEvent.click(within(dlg).getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(dlg, { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await act(async () => { release(jsonResponse({ detail: { code: "campaign_ask_open", message: "This agent has an open request in this campaign." } }, 409)); await Promise.resolve(); });
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("The ask was refused: This agent has an open request in this campaign.");
+    expect(within(dlg).getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(fixture.posted).toHaveLength(1);
+  });
+
   it("sends once when Send is pressed twice while the first request runs", async () => {
     let release: (response: Response) => void = () => undefined;
     const fixture = serve({ post: () => new Promise<Response>((resolve) => { release = resolve; }) });
@@ -197,6 +226,127 @@ describe("sending", () => {
     await waitFor(() => expect(fixture.posted).toHaveLength(1));
     await act(async () => { release(jsonResponse(ask(20, "member:1", "L1", "leader", { status: "open", reply: null }), 201)); await Promise.resolve(); });
     expect(fixture.posted).toHaveLength(1);
+  });
+});
+
+// Review 562, finding 2: design section 6 limits the Supervisor button to a team with a binding. The binding comes from the
+// current team's summary. Anything else (no team, no summary, a failed read, another team's summary) is unknown.
+describe("the Supervisor needs a bound team", () => {
+  const supervisorAsks = () => screen.queryAllByRole("button", { name: /Ask the Supervisor/ });
+  const SUPERVISOR = ask(11, "supervisor:6", "Supervisor", "supervisor");
+
+  it("offers it in the agents' views and on the bottleneck card when the team is bound, reading the route that the fixture names", async () => {
+    const fixture = serve();
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Supervisor" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask the Supervisor about this" })).toBeInTheDocument();
+    const expected = askCreateRoute.supervisor_read.path.replace("/api/v1/", "").replace("{preset_id}", "9");
+    expect(fixture.requests.filter((r) => r.path.endsWith("/summary")).map((r) => [r.method, r.path]))
+      .toContainEqual([askCreateRoute.supervisor_read.method, expected]);
+  });
+
+  it("offers no Supervisor Ask on either host when the team has no binding, and shows no empty row for it", async () => {
+    serve({ summary: unbound });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Ask the Leader about this" })).toBeInTheDocument();
+    expect(supervisorAsks()).toHaveLength(0);
+    expect(screen.queryByRole("article", { name: "Supervisor's view" })).not.toBeInTheDocument();
+  });
+
+  it("keeps a historical Supervisor reply readable, without an Ask, when the team has no binding", async () => {
+    serve({ summary: unbound, asks: () => [SUPERVISOR] });
+    mount();
+    const card = await screen.findByRole("article", { name: "Supervisor's view" });
+    expect(card).toHaveTextContent("Supervisor replied.");
+    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    expect(supervisorAsks()).toHaveLength(0);
+  });
+
+  it.each([
+    ["a failed read", () => jsonResponse({ detail: "boom" }, 500)],
+    ["a summary without an observation", (id: number) => jsonResponse({ preset_id: id })],
+    ["a null observation", (id: number) => jsonResponse({ preset_id: id, supervisor_observation: null })],
+    ["the summary of another team", () => jsonResponse({ preset_id: 99, supervisor_observation: { status: "healthy", actor_id: 6 } })],
+    ["an answer that is not a summary", () => jsonResponse({ rows: [] })],
+  ])("is unknown for %s: no Supervisor Ask, but the Leader Ask stays", async (_name, summary) => {
+    serve({ summary });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    await waitFor(() => expect(supervisorAsks()).toHaveLength(0));
+    expect(screen.queryByRole("button", { name: "Ask the Supervisor about this" })).not.toBeInTheDocument();
+  });
+
+  it("reads no summary, and offers no Supervisor Ask, for a campaign without a team", async () => {
+    const fixture = serve({ page: { ...live, campaign: { ...campaign, team: null } } });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    expect(supervisorAsks()).toHaveLength(0);
+    expect(fixture.requests.some((r) => r.path.endsWith("/summary"))).toBe(false);
+  });
+
+  it("reads no summary while no Director key is stored", async () => {
+    clearOperatorToken();
+    const fixture = serve();
+    mount();
+    expect(await section()).toBeInTheDocument();
+    expect(fixture.requests.some((r) => r.path.endsWith("/summary"))).toBe(false);
+  });
+
+  it("does not carry the binding of one team to the next campaign, not even while the next team's summary is pending", async () => {
+    let release: (response: Response) => void = () => undefined;
+    const other = { ...live, campaign: { ...campaign, id: 42, selector: "label:other", team: { id: 12, name: "other-team" } }, snapshot: { ...snapshot, campaign_id: 42 } };
+    serve({ pages: { 42: other }, summary: (id) => (id === 9 ? bound(id) : new Promise<Response>((resolve) => { release = resolve; })) });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Supervisor" })).toBeInTheDocument();
+    act(() => { window.history.pushState({}, "", "/insights/retrospectives/42"); window.dispatchEvent(new PopStateEvent("popstate")); });
+    expect(await screen.findByRole("heading", { name: /label:other/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    expect(supervisorAsks()).toHaveLength(0);
+    await act(async () => { release(unbound(12)); await Promise.resolve(); });
+    expect(supervisorAsks()).toHaveLength(0);
+  });
+});
+
+// Review 562, finding 1: the draft belongs to the campaign where it opened.
+describe("a draft belongs to the campaign where it opened", () => {
+  it("goes away, and posts nothing, when the person goes to another campaign and back", async () => {
+    const other = { ...live, campaign: { ...campaign, id: 42, selector: "label:other" }, snapshot: { ...snapshot, campaign_id: 42 } };
+    const fixture = serve({ pages: { 42: other } });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    type(await dialog(), "A draft for campaign 41");
+    act(() => { window.history.pushState({}, "", "/insights/retrospectives/42"); window.dispatchEvent(new PopStateEvent("popstate")); });
+    expect(await screen.findByRole("heading", { name: /label:other/ })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    act(() => { window.history.pushState({}, "", "/insights/retrospectives/41"); window.dispatchEvent(new PopStateEvent("popstate")); });
+    expect(await screen.findByRole("heading", { name: /label:release:v4.4/ })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(fixture.posted).toEqual([]);
+  });
+
+  it("turns Send off, with a reason, when a fresh read makes the campaign read-only, and posts nothing", async () => {
+    let current: unknown = live;
+    const fixture = serve({ page: () => current });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const dlg = await dialog();
+    type(dlg, "A draft");
+    expect(within(dlg).getByRole("button", { name: "Send" })).toBeEnabled();
+    current = { ...live, source: "frozen", frozen_at: "2026-11-27T10:00:00", campaign: { ...campaign, status: "finished", finished_at: "2026-11-27T09:00:00" } };
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await waitFor(() => expect(within(dlg).getByRole("button", { name: "Send" })).toBeDisabled());
+    expect(dlg).toHaveTextContent("This campaign is frozen. Ask is not available.");
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    expect(fixture.posted).toEqual([]);
+  });
+
+  it("sends to the campaign where the dialog opened", async () => {
+    const fixture = serve();
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    fireEvent.click(within(await dialog()).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(fixture.posted.map((p) => p.path)).toEqual([ASKS]));
   });
 });
 

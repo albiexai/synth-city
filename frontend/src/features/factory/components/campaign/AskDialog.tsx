@@ -20,12 +20,13 @@ type Props = {
   role: AskRole;
   initialQuestion: string;
   repository: string | null; // the repository on screen: the ask still covers the whole campaign
+  readOnly: boolean; // the campaign this draft belongs to is frozen now: the server would refuse
   onClose: () => void;
   onSent: () => void;
   onUnknown: () => void; // the outcome is not known: the page reads the asks again
 };
 
-export function AskDialog({ campaignId, role, initialQuestion, repository, onClose, onSent, onUnknown }: Props) {
+export function AskDialog({ campaignId, role, initialQuestion, repository, readOnly, onClose, onSent, onUnknown }: Props) {
   const { requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to send this ask");
   const [question, setQuestion] = useState(initialQuestion);
   const [sending, setSending] = useState(false);
@@ -87,10 +88,12 @@ export function AskDialog({ campaignId, role, initialQuestion, repository, onClo
           <Textarea id="ask-question" rows={5} value={question} onChange={(event) => setQuestion(event.target.value)} />
           <p className="text-xs text-muted-foreground">{question.length} / {LIMIT}</p>
         </div>
+        {readOnly && <p role="status" className="rounded border border-amber-500/60 p-3 text-sm">This campaign is frozen. Ask is not available.</p>}
         {result && <p role="alert" className="text-sm wrap-anywhere">{result}</p>}
         <DialogFooter>
-          <Button variant="outline" onClick={onClose}>Cancel</Button>
-          <Button disabled={sending || locked || question.length > LIMIT} onClick={() => void send()}>Send</Button>
+          {/* While a send runs, the dialog stays: its result (a refusal, an unknown outcome) must show. */}
+          <Button variant="outline" disabled={sending} onClick={onClose}>Cancel</Button>
+          <Button disabled={sending || locked || readOnly || question.length > LIMIT} onClick={() => void send()}>Send</Button>
         </DialogFooter>
         {tokenDialog}
       </DialogContent>
