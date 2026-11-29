@@ -11,7 +11,7 @@ a small-sample label under five, and no verdict.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -108,6 +108,23 @@ async def test_merges_are_counted_per_utc_iso_week_with_the_edge_weeks_partial(d
                                 (date(2026, 11, 30), 1, True)]
     assert (snapshot.flow.merges, snapshot.flow.unknown_merges, snapshot.flow.coverage) == (4, 0, "full")
     assert (snapshot.flow.marker_coverage, snapshot.flow.unknown_reasons) == ("full", [])
+
+
+async def test_merges_are_also_counted_per_utc_day_with_the_edge_days_partial(db, world):
+    """#1565 audit F1: a four-day campaign is one weekly bar. The flow also counts merges per UTC day, so the page can
+    choose its bucket by the campaign's length: T0 is 2026-11-20 09:00 and the cutoff four days later at 09:00."""
+    snapshot = await _flow(db, world, [(10, 0, 60, True), (11, 0, 14 * 60, True), (12, 0, 2 * DAY, True),
+                                       (13, 0, 4 * DAY - 60, True), (14, 0, 15 * 60, True)],  # 14: at midnight
+                           as_of=T0 + timedelta(days=4))
+    assert [(row.day, row.merges, row.partial) for row in snapshot.flow.days] == [
+        (date(2026, 11, 20), 2, True), (date(2026, 11, 21), 1, False), (date(2026, 11, 22), 1, False),
+        (date(2026, 11, 23), 0, False), (date(2026, 11, 24), 1, True)]
+
+
+async def test_a_stored_snapshot_without_daily_counts_reads_back_with_none(db, world):
+    payload = (await _flow(db, world, [(10, 0, 60, True)])).model_dump(mode="json")
+    payload["flow"].pop("days")
+    assert snapshots.Snapshot.model_validate(payload).flow.days == []
 
 
 async def test_a_member_merged_twice_counts_once_in_its_first_merge_week(db, world):

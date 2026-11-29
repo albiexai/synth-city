@@ -93,7 +93,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # the time before recording is a partial lower bound; a bottleneck window under partial coverage can be below the
 # thresholds; time went counts the changes-required verdicts; pause and resume are paused spans, not change markers;
 # a change marker carries its fields' recorded before and after values, and saves less than a second apart are one
-# change
+# change; the flow also counts merges per UTC day
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -216,6 +216,13 @@ class WeekRow(BaseModel):
     partial: bool  # the campaign start or the cutoff falls inside the week
 
 
+class DayRow(BaseModel):
+    """#1565 audit F1: merges per UTC day, so a campaign of a few days is not a single weekly bar."""
+    day: date
+    merges: int
+    partial: bool  # the campaign start or the cutoff falls inside the day
+
+
 class MarkerSide(BaseModel):
     items: int  # timed items wholly on this side of the marker
     median_seconds: float | None
@@ -257,6 +264,7 @@ class FlowSection(BaseModel):
     merges: int  # members whose first merge in the campaign has a time
     unknown_merges: int  # PR merges GitHub gave no time: never placed in a week
     weeks: list[WeekRow]
+    days: list[DayRow] = []  # additive (#1565): an older payload reads back with none
     markers: list[ChangeMarker]  # #1565: pause and resume are not markers; they are ``paused`` spans
     paused: list[PausedSpan] = []  # additive (#1565): an older payload reads back with none
     marker_coverage: str  # partial when audit recording began after the campaign start, or isn't marked
@@ -1076,7 +1084,8 @@ _MARKER_SOURCES = ("agent_teams.update_github_scope", "agent_teams.update_github
 
 
 async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list[str], membership: str) -> FlowSection:
-    """Merges per UTC ISO week, each member once in its first merge's week, and before-and-after at each marker."""
+    """Merges per UTC ISO week and per UTC day, each member once in its first merge's, and before-and-after at each
+    marker."""
     began = _naive_utc(campaign.started_at)
     ends = [end for _, end, _ in spans if end is not None]
     unknown_merges = len(spans) - len(ends)
@@ -1086,6 +1095,12 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
         weeks.append(WeekRow(week_start=monday.date(), merges=sum(monday <= end < following for end in ends),
                              partial=began > monday or as_of < following))
         monday = following
+    days, midnight = [], began.replace(hour=0, minute=0, second=0, microsecond=0)
+    while midnight <= as_of:
+        following = midnight + timedelta(days=1)
+        days.append(DayRow(day=midnight.date(), merges=sum(midnight <= end < following for end in ends),
+                           partial=began > midnight or as_of < following))
+        midnight = following
     timed = [(start, end) for start, end, _ in spans if start is not None and end is not None]
     markers = []
     changes, paused = await _markers(db, campaign, began, as_of)
@@ -1106,7 +1121,8 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
                      | {why for start, _, whys in spans if start is None for why in whys}
                      | ({marker_gap} if marker_gap else set()))
     label = "unavailable" if membership == "unavailable" else ("partial" if reasons else "full")
-    return FlowSection(merges=len(ends), unknown_merges=unknown_merges, weeks=weeks, markers=markers, paused=paused,
+    return FlowSection(merges=len(ends), unknown_merges=unknown_merges, weeks=weeks, days=days, markers=markers,
+                       paused=paused,
                        marker_coverage="partial" if marker_gap else "full", coverage=label, unknown_reasons=reasons)
 
 

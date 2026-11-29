@@ -495,6 +495,7 @@ export type SnapshotFlow = {
   merges: number;
   unknown_merges: number;
   weeks: { week_start: string; merges: number; partial: boolean }[];
+  days?: { day: string; merges: number; partial: boolean }[]; // #1565: per UTC day; absent before v4.4.1
   paused?: SnapshotPausedSpan[];
   markers: {
     at: string;

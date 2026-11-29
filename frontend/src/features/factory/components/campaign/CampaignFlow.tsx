@@ -10,27 +10,43 @@ import type {
 import { formatDuration } from "../../auditSummary";
 import { anchor, panel } from "../styles";
 
-const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-const weekLabel = (time: number) => new Intl.DateTimeFormat(undefined, {
+const DAY_MS = 24 * 60 * 60 * 1000;
+const WEEK_MS = 7 * DAY_MS;
+// #1565 audit F1: a campaign shorter than three weeks is counted per day, a longer one per week.
+const DAILY_UNDER_MS = 21 * DAY_MS;
+const dateLabel = (time: number) => new Intl.DateTimeFormat(undefined, {
   day: "numeric", month: "short", timeZone: "UTC",
 }).format(time);
 const chartConfig = { merges: { label: "Merges", color: "hsl(var(--chart-1))" } };
+type Bucket = { key: string; start: number; midpoint: number; merges: number; partial: boolean };
 
-function Throughput({ flow, asOf }: { flow: SnapshotFlow; asOf: string }) {
-  const weeks = flow.weeks.map((week) => ({ ...week, midpoint: Date.parse(week.week_start) + WEEK_MS / 2 }));
-  if (flow.coverage === "unavailable" || weeks.length === 0) {
-    return <p className="text-sm text-muted-foreground">Weekly merges are unknown.</p>;
+/** The buckets the chart draws: per UTC day for a campaign under three weeks when the snapshot counts days (v14 and
+ * later), per UTC ISO week otherwise. */
+function buckets(flow: SnapshotFlow, startedAt: string, asOf: string) {
+  const length = parseServerTime(asOf).getTime() - parseServerTime(startedAt).getTime();
+  const daily = (flow.days?.length ?? 0) > 0 && length < DAILY_UNDER_MS;
+  const width = daily ? DAY_MS : WEEK_MS;
+  const rows: Bucket[] = daily
+    ? (flow.days ?? []).map(({ day, merges, partial }) => ({ key: day, start: Date.parse(day), midpoint: Date.parse(day) + width / 2, merges, partial }))
+    : flow.weeks.map(({ week_start, merges, partial }) => ({ key: week_start, start: Date.parse(week_start), midpoint: Date.parse(week_start) + width / 2, merges, partial }));
+  return { daily, width, rows, name: daily ? "Daily" : "Weekly", unit: daily ? "day" : "week" };
+}
+
+function Throughput({ flow, startedAt, asOf }: { flow: SnapshotFlow; startedAt: string; asOf: string }) {
+  const { width, rows, name, unit } = buckets(flow, startedAt, asOf);
+  if (flow.coverage === "unavailable" || rows.length === 0) {
+    return <p className="text-sm text-muted-foreground">{name} merges are unknown.</p>;
   }
-  const start = weeks[0].midpoint - WEEK_MS / 2;
-  const end = weeks[weeks.length - 1].midpoint + WEEK_MS / 2;
+  const start = rows[0].start;
+  const end = rows[rows.length - 1].start + width;
   return (
     <>
-      <figure aria-label="Weekly merges with configuration change markers">
+      <figure aria-label={`${name} merges with configuration change markers`}>
         <ChartContainer config={chartConfig} className="aspect-auto h-44 w-full">
-          <BarChart data={weeks} accessibilityLayer>
+          <BarChart data={rows} accessibilityLayer>
             <CartesianGrid vertical={false} />
             <XAxis type="number" dataKey="midpoint" domain={[start, end]} allowDataOverflow
-              ticks={weeks.map((week) => week.midpoint)} tickFormatter={(time) => weekLabel(time - WEEK_MS / 2)} />
+              ticks={rows.map((row) => row.midpoint)} tickFormatter={(time) => dateLabel(time - width / 2)} />
             <YAxis allowDecimals={false} width={36} domain={[0, (max: number) => Math.max(1, max)]} />
             <Bar dataKey="merges" fill="var(--color-merges)" isAnimationActive={false} maxBarSize={40} />
             {flow.markers.map(({ at, source, fields }) => (
@@ -51,12 +67,12 @@ function Throughput({ flow, asOf }: { flow: SnapshotFlow; asOf: string }) {
         )}
       </figure>
       <details className="text-sm">
-        <summary className="w-fit cursor-pointer">Weekly merge counts</summary>
+        <summary className="w-fit cursor-pointer">{name} merge counts</summary>
         <ul className="mt-1 grid gap-1 sm:grid-cols-2">
-          {weeks.map((week) => (
-            <li key={week.week_start}>
-              {weekLabel(Date.parse(week.week_start))} · {week.merges} observed {week.merges === 1 ? "merge" : "merges"}
-              {week.partial && " · partial week"}
+          {rows.map((row) => (
+            <li key={row.key}>
+              {dateLabel(row.start)} · {row.merges} observed {row.merges === 1 ? "merge" : "merges"}
+              {row.partial && ` · partial ${unit}`}
             </li>
           ))}
         </ul>
@@ -174,7 +190,7 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
           {flow.unknown_reasons.length > 0 && (
             <p className="text-sm text-muted-foreground wrap-anywhere">{flow.unknown_reasons.join(", ").replaceAll("_", " ")}</p>
           )}
-          <Throughput flow={flow} asOf={snapshot.as_of} />
+          <Throughput flow={flow} startedAt={snapshot.started_at} asOf={snapshot.as_of} />
           <h5 className="text-sm font-semibold">Before and after each change</h5>
           {flow.marker_coverage !== "full" && <p className="text-sm text-muted-foreground">Change marker coverage is {flow.marker_coverage}.</p>}
           {flow.markers.length === 0 && <p className="text-sm text-muted-foreground">No configuration changes recorded.</p>}

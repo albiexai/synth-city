@@ -120,3 +120,38 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(flow.getByRole("button", { name: "Show fewer" })).toBeInTheDocument();
   });
 });
+
+describe("throughput by the campaign's length (#1565 item 9)", () => {
+  const days = [["2026-11-25", 3, true], ["2026-11-26", 40, false], ["2026-11-27", 38, false], ["2026-11-28", 41, false],
+    ["2026-11-29", 22, true]].map(([day, merges, partial]) => ({ day, merges, partial }));
+
+  it("counts a four-day campaign per day", async () => {
+    open(page((snapshot) => { (snapshot.flow as Json).days = days; }));
+    mount();
+    const flow = await region("Flow");
+    expect(flow.getByRole("figure", { name: "Daily merges with configuration change markers" })).toBeInTheDocument();
+    fireEvent.click(flow.getByText("Daily merge counts"));
+    const counts = flow.getAllByText(/observed merges?/).filter((node) => node.tagName === "LI");
+    expect(counts).toHaveLength(5);
+    expect(counts[1]).toHaveTextContent("40 observed merges");
+    expect(counts[0]).toHaveTextContent("partial day");
+    expect(flow.queryByText("Weekly merge counts")).not.toBeInTheDocument();
+  });
+
+  it("counts a campaign of three weeks or more per week", async () => {
+    open(page((snapshot) => {
+      snapshot.started_at = "2026-11-01T09:00:00";
+      (snapshot.flow as Json).days = days;
+    }));
+    mount();
+    const flow = await region("Flow");
+    expect(flow.getByText("Weekly merge counts")).toBeInTheDocument();
+    expect(flow.queryByText("Daily merge counts")).not.toBeInTheDocument();
+  });
+
+  it("reads a snapshot without daily counts per week", async () => {
+    open(page());
+    mount();
+    expect((await region("Flow")).getByText("Weekly merge counts")).toBeInTheDocument();
+  });
+});
