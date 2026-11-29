@@ -1,15 +1,16 @@
 import type { ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignAsk } from "@/types/factory";
 import type { ReadState } from "../../reads";
-import { panel } from "../styles";
+import { anchor, panel } from "../styles";
 import type { Verifier } from "../../useVerifiers";
 import type { AskRole } from "./AskDialog";
 
 // #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent shows
 // its latest ask, its reply marked as judgement, whether a newer snapshot version exists (stale), and its lesson. Unknown is never
-// "current". Asking, the pinned link and lessons are written by the later parts (#1534 to #1537). The list holds only the
+// "current". The list holds only the
 // asks that the read returned: a request that a finished campaign sealed unanswered is not in it (its outcome is in Lessons).
 
 const RANK = { leader: 0, supervisor: 1, verifier: 2 } as const;
@@ -53,7 +54,8 @@ function Card({ ask, action }: { ask: CampaignAsk; action?: ReactNode }) {
         {ask.reply && <span className="rounded border px-2 text-xs">Judgement</span>}
       </div>
       <p className="text-muted-foreground wrap-anywhere">
-        Asked {formatServerTime(ask.created_at)} · pinned to snapshot version {ask.referenced_version}
+        Asked {formatServerTime(ask.created_at)} · pinned to{" "}
+        <Link className={anchor} to={ask.page_link}>snapshot version {ask.referenced_version}</Link>
       </p>
       <div className="text-muted-foreground"><Staleness ask={ask} /></div>
       {ask.director_question && (
