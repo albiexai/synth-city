@@ -599,6 +599,28 @@ export type CampaignPageResponse = {
   snapshot: CampaignSnapshot | null;
   reason: string | null;
 };
+// #1260: one ask of an agent about a campaign, from GET factory/campaigns/{id}/asks. ``stale`` is null when it is unknown.
+export type CampaignAsk = {
+  id: number;
+  campaign_id: number;
+  role: "leader" | "supervisor" | "verifier";
+  agent_key: string;
+  agent_label: string;
+  status: "open" | "answered";
+  director_question: string | null;
+  created_at: string;
+  referenced_version_id: number;
+  referenced_version: number;
+  page_link: string;
+  calculation_version: string;
+  version_changed: boolean | null;
+  stale: boolean | null;
+  metrics_unchanged: boolean | null; // detail only: it never changes ``stale``
+  state: "known" | "unknown";
+  unknown_reason: string | null;
+  reply: { id: number; body: string; created_at: string; snapshot_version_id: number } | null;
+  lesson: { id: number; text: string; created_at: string; snapshot_version_id: number } | null;
+};
 export type CampaignListResponse = {
   schema_version: 1;
   generated_at: string;

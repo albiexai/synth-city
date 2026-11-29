@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { ApiHttpError } from "@/lib/api";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignPageResponse, RepositoryDetailResponse } from "@/types/factory";
+import { AgentViews } from "../components/campaign/AgentViews";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
@@ -116,6 +117,7 @@ type Around = {
   picker?: ReactNode; notes?: string[]; repository?: string | null; header?: CampaignPageResponse | null;
   waiting?: string | null; // a read is pending: no figure of another view is shown meanwhile
   failed?: string | null; // the read of this repository failed: a retryable state within the chosen scope
+  asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views, read only
 };
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
@@ -176,6 +178,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <CampaignCI ci={data.snapshot.ci} />
           <CampaignFriction friction={data.snapshot.friction} />
           <CampaignSize size={data.snapshot.size} />
+          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} />}
         </>
       )}
     </div>
@@ -199,6 +202,9 @@ export function CampaignPage() {
   // Arriving from a repository filter (?scope_id=N): one read resolves the scope to its repository, which is then chosen.
   const arriving = raw === null && scopeId !== null && /^[1-9]\d{0,9}$/.test(scopeId);
   const detail = useObservation<RepositoryDetailResponse>(valid && arriving ? `factory/repositories/${scopeId}` : null);
+  // The asks are read only for a page that shows the section: a campaign without a snapshot has none.
+  const hasSnapshot = Boolean((whole.data ?? repo.data)?.snapshot);
+  const asks = useObservation<unknown>(valid && hasSnapshot ? `factory/campaigns/${campaignId}/asks` : null);
   const resolved = detail.data ? `${detail.data.repository.github.owner}/${detail.data.repository.github.name}` : null;
   useEffect(() => {
     if (!resolved) return;
@@ -236,13 +242,14 @@ export function CampaignPage() {
   const resolving = arriving && !lookupFailed; // the repository of the filter is not known yet
   const { refresh: refreshWhole, ...wholeState } = whole;
   const { refresh: refreshRepo, ...repoState } = repo;
-  const onRefresh = () => void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined]);
+  const { refresh: refreshAsks, ...asksState } = asks;
+  const onRefresh = () => void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined, refreshAsks()]);
   const state = showRepository ? repoState : wholeState;
   const shown = option ?? chosen;
   const scoped = showRepository && !repoState.data;
   return (
     <CampaignView state={state} onRefresh={onRefresh} around={{
-      picker, notes, header: wholeState.data, repository: showRepository && repoState.data ? shown : null,
+      picker, notes, header: wholeState.data, asks: { state: asksState, onRetry: () => void refreshAsks() }, repository: showRepository && repoState.data ? shown : null,
       waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
       failed: !resolving && scoped && repoState.error ? shown : null,
     }} />

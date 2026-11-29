@@ -39,6 +39,7 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text: string) => { copied.push(text) } }, configurable: true })
   })
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: body }))
+  await page.route('**/api/v1/factory/campaigns/41/asks', route => route.fulfill({ json: [] }))
   await page.goto('/insights/retrospectives/41')
   await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
 }
@@ -55,6 +56,7 @@ test('@active the page shows the header, the five tiles and the top three bottle
   await expect(top.getByRole('article').first()).toContainText('Waiting for the Leader')
   await expect(top).toContainText('Also above the thresholds: Review: V1')
   await expect(page.getByRole('button', { name: /ask|finish/i })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: "Agents' views" })).toContainText('No asks are available to display.')
 })
 
 test('@active Copy evidence copies the text that the card shows, and the settings link has no value', async ({ page }) => {
@@ -123,6 +125,7 @@ test('@active with a repository chosen whose snapshot fails, no whole-campaign F
   const repositories = ['o/app', 'o/docs'].map(repo => ({ repo, issues: 1, complete: true, reason: null }))
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: { ...READY, snapshot: { ...READY.snapshot, repositories } } }))
   await page.route(REPOSITORY, route => route.fulfill({ status: 503, json: { detail: 'unavailable' } }))
+  await page.route('**/api/v1/factory/campaigns/41/asks', route => route.fulfill({ json: [] }))
   await page.goto('/insights/retrospectives/41')
   await enterDirectorKey(page)
   await expect(page.getByRole('button', { name: 'Finish campaign…' })).toBeVisible()
