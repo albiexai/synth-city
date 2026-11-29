@@ -8,6 +8,7 @@ import { getOperatorToken } from "@/features/agent-teams/operatorAuth";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
+import { BOTTLENECK_EVIDENCE_LABEL, formatAskQuestion } from "../../campaignAskEvidence";
 import type { Verifier } from "../../useVerifiers";
 
 // #1535 (#1475 part 2), #1536: the Director asks the Leader, the Supervisor or a verifier about the whole campaign. The backend saves the
@@ -23,7 +24,7 @@ type Props = {
   campaignId: number;
   role: AskRole;
   verifier?: Verifier; // the verifier who is asked, for the role "verifier"
-  initialQuestion: string;
+  selectedEvidence?: string;
   repository: string | null; // the repository on screen: the ask still covers the whole campaign
   frozen: boolean;
   unavailable: string | null; // why the recipient cannot be confirmed now
@@ -33,9 +34,9 @@ type Props = {
   onUnknown: () => void; // the outcome is not known: the page reads the asks again
 };
 
-export function AskDialog({ campaignId, role, verifier, initialQuestion, repository, frozen, unavailable, confirmAfterKey, onClose, onSent, onUnknown }: Props) {
+export function AskDialog({ campaignId, role, verifier, selectedEvidence, repository, frozen, unavailable, confirmAfterKey, onClose, onSent, onUnknown }: Props) {
   const { requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to send this ask");
-  const [question, setQuestion] = useState(initialQuestion);
+  const [question, setQuestion] = useState("");
   const [sending, setSending] = useState(false);
   const [locked, setLocked] = useState(false); // after an unknown outcome: a second send could duplicate the Mail
   const [result, setResult] = useState<string | null>(null);
@@ -49,11 +50,13 @@ export function AskDialog({ campaignId, role, verifier, initialQuestion, reposit
     return () => { current.current = null; };
   }, [frozen, blocked]);
   const target = role === "verifier" ? verifier?.label ?? "the verifier" : NAME[role];
+  const text = formatAskQuestion(question, selectedEvidence);
+  const characters = Math.max(text.length, question.length);
 
   // Only a 4xx answer is a definite refusal. A 5xx answer or a lost connection does not establish whether the ask was
   // sent, so the dialog says so, the page reads the asks again, and Send stays off.
   async function send() {
-    if (working.current || locked || blocked) return;
+    if (working.current || locked || blocked || characters > LIMIT) return;
     working.current = true;
     setSending(true);
     setResult(null);
@@ -68,7 +71,6 @@ export function AskDialog({ campaignId, role, verifier, initialQuestion, reposit
         setResult(current.current.frozen ? FROZEN_ASK : reason);
         return;
       }
-      const text = question.trim();
       await apiClient(`agent-teams/campaigns/${campaignId}/asks`, {
         method: "POST",
         headers: operatorHeaders(token),
@@ -113,10 +115,16 @@ export function AskDialog({ campaignId, role, verifier, initialQuestion, reposit
             You are viewing {repository}. This ask covers the whole campaign, not {repository}.
           </p>
         )}
+        {selectedEvidence !== undefined && (
+          <section aria-label={BOTTLENECK_EVIDENCE_LABEL} className="min-w-0 space-y-1 rounded border p-3 text-sm">
+            <p className="font-medium">{BOTTLENECK_EVIDENCE_LABEL}</p>
+            <p tabIndex={0} className="max-h-32 overflow-y-auto whitespace-pre-wrap wrap-anywhere">{selectedEvidence}</p>
+          </section>
+        )}
         <div className="space-y-1">
           <Label htmlFor="ask-question">Your question (optional)</Label>
           <Textarea id="ask-question" rows={5} value={question} onChange={(event) => setQuestion(event.target.value)} />
-          <p className="text-xs text-muted-foreground">{question.length} / {LIMIT}</p>
+          <p className="text-xs text-muted-foreground">{characters} / {LIMIT}</p>
         </div>
         {warning !== null && (
           <div className="space-y-2 rounded border border-amber-500/60 p-3 text-sm">
@@ -132,7 +140,7 @@ export function AskDialog({ campaignId, role, verifier, initialQuestion, reposit
         <DialogFooter>
           {/* While a send runs, the dialog stays: its result (a refusal, an unknown outcome) must show. */}
           <Button variant="outline" disabled={sending} onClick={onClose}>Cancel</Button>
-          <Button disabled={sending || locked || blocked !== null || (warning !== null && !understood) || question.length > LIMIT} onClick={() => void send()}>Send</Button>
+          <Button disabled={sending || locked || blocked !== null || (warning !== null && !understood) || characters > LIMIT} onClick={() => void send()}>Send</Button>
         </DialogFooter>
         {tokenDialog}
       </DialogContent>

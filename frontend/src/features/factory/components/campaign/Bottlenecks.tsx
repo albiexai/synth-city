@@ -5,12 +5,15 @@ import type { CampaignSnapshot, HealthBottleneckStage, HealthBottleneckWindow } 
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
+import type { Verifier } from "../../useVerifiers";
 
 // #1493 (#1253 piece 4): the top bottlenecks of the live campaign page (design sections 5 and 8). The ranking and its
 // thresholds are the snapshot's. This section shows them with their evidence, over the whole campaign so far. It names
 // no kind of fix and never applies anything. A ranking that is unknown never reads as "none".
 
 const SHOWN = 3;
+const ASK_BUTTON = "h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere py-2 text-left";
+type BottleneckAsk = (role: AskRole, evidence: string, verifier?: Verifier) => void;
 const REASONS: Record<string, string> = {
   snapshot_without_bottlenecks: "the snapshot has no ranking",
   actor_unavailable: "the actor is not known",
@@ -77,9 +80,9 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
   ].join("\n");
 }
 
-function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false, pinned }: {
+function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false, verifiers, pinned }: {
   rank: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
-  teamId: number | null; isNew: boolean; onAsk?: (role: AskRole, question: string) => void; supervisor?: boolean; pinned: boolean;
+  teamId: number | null; isNew: boolean; onAsk?: BottleneckAsk; supervisor?: boolean; verifiers: Verifier[]; pinned: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);
@@ -126,9 +129,14 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
         {copied && <span role="status" className="text-xs text-muted-foreground">Copied</span>}
         {!pinned && <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>}
         {onAsk && (["leader", "supervisor"] as const).filter((role) => role === "leader" || supervisor).map((role) => (
-          <Button key={role} variant="outline" size="sm" className="min-h-11"
-            onClick={() => onAsk(role, `About the bottleneck: ${stageLabel(stage)}.`)}>
+          <Button key={role} variant="outline" size="sm" className={ASK_BUTTON} onClick={() => onAsk(role, body)}>
             Ask the {role === "leader" ? "Leader" : "Supervisor"} about this
+          </Button>
+        ))}
+        {onAsk && verifiers.map((verifier) => (
+          <Button key={verifier.memberId} variant="outline" size="sm" className={ASK_BUTTON}
+            onClick={() => onAsk("verifier", body, verifier)}>
+            Ask {verifier.label} about this
           </Button>
         ))}
       </div>
@@ -140,9 +148,9 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
   );
 }
 
-export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, pinned = false }: {
-  snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; onAsk?: (role: AskRole, question: string) => void;
-  supervisor?: boolean; pinned?: boolean;
+export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, verifiers = [], pinned = false }: {
+  snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; onAsk?: BottleneckAsk;
+  supervisor?: boolean; verifiers?: Verifier[]; pinned?: boolean;
 }) {
   const section = snapshot.bottlenecks ?? null;
   const window = section?.whole_campaign ?? null;
@@ -179,7 +187,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, p
                 {window.stages.slice(0, SHOWN).map((stage, index) => (
                   <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
                     minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
-                    supervisor={supervisor} pinned={pinned} />
+                    supervisor={supervisor} verifiers={verifiers} pinned={pinned} />
                 ))}
               </div>
               {window.stages.length > SHOWN && (

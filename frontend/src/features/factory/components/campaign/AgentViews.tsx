@@ -6,6 +6,7 @@ import type { CampaignAsk } from "@/types/factory";
 import type { ReadState } from "../../reads";
 import { anchor, panel } from "../styles";
 import type { Verifier } from "../../useVerifiers";
+import { BOTTLENECK_EVIDENCE_LABEL, readAskQuestion } from "../../campaignAskEvidence";
 import type { AskRole } from "./AskDialog";
 
 // #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent shows
@@ -46,6 +47,7 @@ function Staleness({ ask }: { ask: CampaignAsk }) {
 }
 
 function Card({ ask, action }: { ask: CampaignAsk; action?: ReactNode }) {
+  const { evidence, question } = readAskQuestion(ask.director_question);
   return (
     <article aria-label={title(ask)} className="min-w-0 space-y-2 rounded border p-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
@@ -57,9 +59,15 @@ function Card({ ask, action }: { ask: CampaignAsk; action?: ReactNode }) {
         Asked {formatServerTime(ask.created_at)} · pinned to{" "}
         <Link className={anchor} to={ask.page_link}>snapshot version {ask.referenced_version}</Link>
       </p>
+      {evidence !== null && (
+        <section aria-label={BOTTLENECK_EVIDENCE_LABEL} className="min-w-0 space-y-1 rounded border-l-2 pl-2">
+          <p className="font-medium">{BOTTLENECK_EVIDENCE_LABEL}</p>
+          <p className="whitespace-pre-wrap wrap-anywhere">{evidence}</p>
+        </section>
+      )}
       <div className="text-muted-foreground"><Staleness ask={ask} /></div>
-      {ask.director_question && (
-        <p className="wrap-anywhere"><span className="font-medium">Director's question: </span>{ask.director_question}</p>
+      {question && (
+        <p className="whitespace-pre-wrap wrap-anywhere"><span className="font-medium">Director's question: </span>{question}</p>
       )}
       {ask.reply && (
         <div className="space-y-1">
