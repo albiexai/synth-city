@@ -4,9 +4,10 @@ import { Button } from "@/components/ui/button";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import { formatServerTime } from "@/lib/serverTime";
 import type { AgentTeamSummary } from "@/types/agentTeams";
-import type { CampaignPageResponse, CampaignSnapshot, RepositoryDetailResponse } from "@/types/factory";
+import type { CampaignAsk, CampaignPageResponse, CampaignSnapshot, RepositoryDetailResponse } from "@/types/factory";
 import { AgentViews } from "../components/campaign/AgentViews";
 import { AskDialog, type AskRole } from "../components/campaign/AskDialog";
+import { LessonDialog } from "../components/campaign/LessonDialog";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
@@ -145,6 +146,7 @@ type Around = {
   asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views
   // #1535: Ask, only with a Director key, on a live or finishing campaign. ``supervisor``: the team has a binding.
   ask?: { open: (role: AskRole, question?: string) => void; supervisor: boolean };
+  lesson?: (ask: CampaignAsk) => void; // #1537: Record a lesson, under the same gate as Ask
 };
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
@@ -200,7 +202,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
             diagnosis={data.source === "frozen"
               ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
               : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} onAsk={around.ask?.open} supervisor={around.ask?.supervisor} />} />
-          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role) => around.ask?.open(role))} supervisor={around.ask?.supervisor} />}
+          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role) => around.ask?.open(role))} onLesson={around.lesson} supervisor={around.ask?.supervisor} />}
         </>
       )}
     </div>
@@ -315,6 +317,9 @@ function LiveCampaignPage() {
   // A draft belongs to the campaign where it opened: going to another campaign (Back, a link) drops it. React renders
   // again at once, so the other campaign's page never shows the dialog.
   if (asking && asking.campaignId !== campaignNumber) setAsking(null);
+  // #1537: the lesson draft has an identity and belongs to its campaign too (review 142).
+  const [recording, setRecording] = useState<{ id: number; campaignId: number; ask: CampaignAsk } | null>(null);
+  if (recording && recording.campaignId !== campaignNumber) setRecording(null);
   const read = whole.data ?? repo.data;
   const status = read?.campaign.status;
   const teamId = read?.campaign.team?.id ?? null; // null when the team's lifetime is over: the page service omits it
@@ -374,7 +379,18 @@ function LiveCampaignPage() {
         failed: !resolving && scoped && repoState.error ? shown : null,
         ask: canAsk && campaignNumber !== null
           ? { open: (role, question = "") => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question }), supervisor: supervisorBound } : undefined,
+        // A frozen page stays read-only: a lesson recorded after the freeze would not reach its lessons.
+        lesson: canAsk && campaignNumber !== null ? (ask) => setRecording({ id: ++drafts.current, campaignId: campaignNumber, ask }) : undefined,
       }} />
+      {recording && (
+        // The dialog shows the ask as the latest read has it (stale, or a lesson recorded elsewhere). The ask captured at
+        // open stands in only while no list has been read. The end of a save clears only the draft that started it.
+        <LessonDialog key={recording.id} campaignId={recording.campaignId} frozen={status === "finished"}
+          ask={(Array.isArray(asksState.data) ? (asksState.data as CampaignAsk[]).find((ask) => ask.id === recording.ask.id) : undefined) ?? recording.ask}
+          onClose={() => setRecording((now) => (now?.id === recording.id ? null : now))}
+          onRecorded={() => setRecording((now) => (now?.id === recording.id ? null : now))} /* a successful write already refreshes the shared reads */
+          onReread={() => void refreshAsks()} />
+      )}
       {asking && (
         <AskDialog campaignId={asking.campaignId} role={asking.role} initialQuestion={asking.question} repository={showRepository ? shown : null}
           unavailable={status === "finished" ? "This campaign is frozen. Ask is not available."

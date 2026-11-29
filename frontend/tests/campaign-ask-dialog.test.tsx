@@ -132,7 +132,8 @@ describe("where Ask shows", () => {
     serve({ asks: () => [ask(12, "member:3", "V1", "verifier", { status: "answered" })] });
     mount();
     const card = await screen.findByRole("article", { name: "V1's view" });
-    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: /^Ask|Waiting/ })).not.toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Record a lesson…" })).toBeInTheDocument(); // #1537: any answered ask
     expect(screen.getByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
   });
 
@@ -259,7 +260,8 @@ describe("the Supervisor needs a bound team", () => {
     mount();
     const card = await screen.findByRole("article", { name: "Supervisor's view" });
     expect(card).toHaveTextContent("Supervisor replied.");
-    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: /^Ask|Waiting/ })).not.toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Record a lesson…" })).toBeInTheDocument(); // #1537: any answered ask
     expect(supervisorAsks()).toHaveLength(0);
   });
 

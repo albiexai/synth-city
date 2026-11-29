@@ -1024,6 +1024,23 @@ async def test_the_frontend_create_route_is_registered_and_takes_the_body_that_t
     assert summary.json()["preset_id"] == preset_id and "supervisor_observation" in summary.json()
 
 
+async def test_the_frontend_lesson_route_is_registered_and_takes_the_body_that_the_frontend_sends(client, db, team):
+    """#1537: the same fixture is checked by the frontend test against the request that Record a lesson sends."""
+    from app.main import app
+
+    fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/factory/campaign-ask-lesson-route.json"
+    route = json.loads(fixture.read_text(encoding="utf-8"))
+    assert route["method"].lower() in app.openapi()["paths"].get(route["path"], {}), \
+        f"{route['method']} {route['path']} is not registered"
+
+    campaign_id, leader = team.campaign.id, team.leader  # before any request: a commit expires the objects
+    request_id = (await client.post(_url(team.campaign), json={"role": "leader"})).json()["id"]
+    await _answer(db, request_id, leader)
+    recorded = await client.request(route["method"], route["path"].format(campaign_id=campaign_id, request_id=request_id),
+                                    json=route["body"])
+    assert recorded.status_code == 200 and recorded.json()["lesson"]["text"] == route["body"]["text"]
+
+
 async def test_the_verifier_warning_is_a_409_with_its_code_and_text(client, team):
     response = await client.post(_url(team.campaign), json={"role": "verifier", "member_id": team.v1.id})
     assert response.status_code == 409 and response.json()["detail"]["code"] == "campaign_ask_verifier_warning"
