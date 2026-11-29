@@ -5,6 +5,7 @@ import type {
   HealthCost,
   HealthItemTimeBand,
 } from "@/types/factory";
+import { actorText, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import type { ReadState } from "../../reads";
 import { RelativeTime } from "../RelativeTime";
@@ -143,10 +144,11 @@ function Cost({ cost }: { cost: HealthCost }) {
 }
 
 /** "Waiting for the leader" or "Required check: e2e": the stage with the actor that had to act. */
-function stageLabel(stage: HealthBottleneckStage) {
-  if (stage.group === "waiting") return `Waiting for ${stage.actor}`;
+function stageLabel(stage: HealthBottleneckStage, labels?: ActorLabels) {
+  const actor = actorText(stage.actor, labels);
+  if (stage.group === "waiting") return `Waiting for ${actor}`;
   const name = stage.stage.replaceAll("_", " ");
-  return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${stage.actor}`;
+  return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${actor}`;
 }
 
 function Bottleneck({ data }: { data: CampaignHealthResponse }) {
@@ -158,17 +160,17 @@ function Bottleneck({ data }: { data: CampaignHealthResponse }) {
   return (
     <>
       {top ? (
-        <strong className="text-base wrap-anywhere">{stageLabel(top)}</strong>
+        <strong className="text-base wrap-anywhere">{stageLabel(top, data.actor_labels)}</strong>
       ) : window.state === "unknown" ? (
         // An unknown ranking is not a negative result: it never says that no stage qualified (V1 review 489).
         <span className="wrap-anywhere">
           <strong className="text-base">Ranking unknown</strong>
-          {shown && <span className="block text-xs text-muted-foreground">Largest observed so far: {stageLabel(shown)}</span>}
+          {shown && <span className="block text-xs text-muted-foreground">Largest observed so far: {stageLabel(shown, data.actor_labels)}</span>}
         </span>
       ) : (
         <span className="wrap-anywhere">
           <strong className="text-base">None above the thresholds</strong>
-          {shown && <span className="block text-xs text-muted-foreground">Largest: {stageLabel(shown)}</span>}
+          {shown && <span className="block text-xs text-muted-foreground">Largest: {stageLabel(shown, data.actor_labels)}</span>}
         </span>
       )}
       {shown && (

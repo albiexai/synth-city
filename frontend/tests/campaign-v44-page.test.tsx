@@ -155,3 +155,34 @@ describe("throughput by the campaign's length (#1565 item 9)", () => {
     expect((await region("Flow")).getByText("Weekly merge counts")).toBeInTheDocument();
   });
 });
+
+describe("reviewer and actor names (#1565 item 11)", () => {
+  const labels = { "member:57": "V1 GPT-6.2 Astra reviewer", "member:58": "V2 Claude Opus 5.5 reviewer",
+    "member:60": "B4 Claude Sonnet 5.5 builder (UI)" };
+
+  it("names member actors by their slot in the stages, the bottlenecks and the copied evidence", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    open(page((snapshot) => { snapshot.actor_labels = labels; }));
+    mount();
+    const went = await region("Where the time went");
+    expect(went.getByRole("row", { name: /^Review.*V1 GPT-6\.2 Astra reviewer/ })).toBeInTheDocument();
+    expect(went.getByRole("row", { name: /^Review.*V2 Claude Opus 5\.5 reviewer/ })).toBeInTheDocument();
+    const top = await region("Top bottlenecks");
+    expect(top.getByRole("heading", { name: /^3\.\s?Review: V2 Claude Opus 5\.5 reviewer$/ })).toBeInTheDocument();
+    fireEvent.click(top.getAllByRole("button", { name: "Copy evidence" })[2]);
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalled());
+    expect(writeText.mock.calls[0][0]).toContain("Actor: V2 Claude Opus 5.5 reviewer");
+    expect(document.body.textContent).not.toMatch(/member:\d|Member #\d/);
+    expect(writeText.mock.calls[0][0]).not.toMatch(/member:\d/);
+  });
+
+  it("falls back to the member number, never the raw actor key, for a snapshot without names", async () => {
+    open(page());
+    mount();
+    const went = await region("Where the time went");
+    expect(went.getAllByText("Member #58").length).toBeGreaterThan(0);
+    expect((await region("Top bottlenecks")).getByRole("heading", { name: /^3\.\s?Review: Member #58$/ })).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/member:\d/);
+  });
+});

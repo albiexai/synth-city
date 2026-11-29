@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import type { CampaignSnapshot, HealthBottleneckStage, HealthBottleneckWindow } from "@/types/factory";
+import { actorText, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
@@ -23,13 +24,14 @@ const reasonsText = (reasons: string[]) =>
 
 const stageName = (stage: HealthBottleneckStage) => stage.stage.replaceAll("_", " ");
 // Two waits of one actor (a decision and an effort wait, say) are different stages: the label names both.
-const stageLabel = (stage: HealthBottleneckStage) => {
-  if (stage.group === "waiting") return `Waiting for ${stage.actor} (${stageName(stage)})`;
+const stageLabel = (stage: HealthBottleneckStage, labels?: ActorLabels) => {
+  const actor = actorText(stage.actor, labels);
+  if (stage.group === "waiting") return `Waiting for ${actor} (${stageName(stage)})`;
   const name = stageName(stage);
-  return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${stage.actor}`;
+  return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${actor}`;
 };
-export function BottleneckStageLabel({ stage }: { stage: HealthBottleneckStage }) {
-  return <>{stageLabel(stage)}</>;
+export function BottleneckStageLabel({ stage, labels }: { stage: HealthBottleneckStage; labels?: ActorLabels }) {
+  return <>{stageLabel(stage, labels)}</>;
 }
 
 const groupLabel = (stage: HealthBottleneckStage) => (stage.group === "waiting" ? "Waiting on someone" : "Process");
@@ -65,12 +67,13 @@ function remember(campaignId: number, key: string) {
 }
 
 /** The plain text of one card: exactly the figures that the card shows, and the rule that counted them. */
-function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBottleneckWindow, minShare: number, minItems: number) {
+function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBottleneckWindow, minShare: number, minItems: number,
+  labels?: ActorLabels) {
   return [
     `Top bottleneck ${rank} of the live campaign page`,
     `Window: ${window.label}`,
     `Stage: ${stageName(stage)} (${stage.group === "waiting" ? "waiting on someone" : "process"})`,
-    `Actor: ${stage.actor}`,
+    `Actor: ${actorText(stage.actor, labels)}`,
     `Time: ${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, minShare, true)} of waiting and process time (${denominator(window)})`,
     `Items: ${stage.items}`,
     `Median per item: ${formatDuration(stage.median_seconds)}`,
@@ -80,14 +83,15 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
   ].join("\n");
 }
 
-function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false, verifiers, pinned }: {
+function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false, verifiers, pinned, labels }: {
   rank: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
   teamId: number | null; isNew: boolean; onAsk?: BottleneckAsk; supervisor?: boolean; verifiers: Verifier[]; pinned: boolean;
+  labels?: ActorLabels;
 }) {
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);
   // The text is made from the card as it is now, so a refresh cannot leave stale evidence in the box.
-  const body = evidence(rank, stage, window, minShare, minItems);
+  const body = evidence(rank, stage, window, minShare, minItems, labels);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(body);
@@ -108,7 +112,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
         <div className="min-w-0 space-y-1">
           <h4 className="text-base font-semibold wrap-anywhere">
             <span className="sr-only">{rank}. </span>
-            <BottleneckStageLabel stage={stage} />
+            <BottleneckStageLabel stage={stage} labels={labels} />
           </h4>
           <p className="text-xs text-muted-foreground">
             {groupLabel(stage)}
@@ -153,6 +157,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
   supervisor?: boolean; verifiers?: Verifier[]; pinned?: boolean;
 }) {
   const section = snapshot.bottlenecks ?? null;
+  const labels = snapshot.actor_labels;
   const window = section?.whole_campaign ?? null;
   // The stage that the Director saw last time, read once for this view. A change shows only on a complete read.
   const [previous] = useState(() => pinned ? null : lastSeen(campaignId));
@@ -187,13 +192,13 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
                 {window.stages.slice(0, SHOWN).map((stage, index) => (
                   <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
                     minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
-                    supervisor={supervisor} verifiers={verifiers} pinned={pinned} />
+                    supervisor={supervisor} verifiers={verifiers} pinned={pinned} labels={labels} />
                 ))}
               </div>
               {window.stages.length > SHOWN && (
                 <p className="text-xs text-muted-foreground wrap-anywhere">
                   Also above the thresholds:{" "}
-                  {window.stages.slice(SHOWN).map((stage) => `${stageLabel(stage)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share, true)} · ${items(stage.items)})`).join(" · ")}
+                  {window.stages.slice(SHOWN).map((stage) => `${stageLabel(stage, labels)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share, true)} · ${items(stage.items)})`).join(" · ")}
                 </p>
               )}
             </>
@@ -203,7 +208,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
               <strong className="block text-base">{window.state === "unknown" ? "Ranking unknown" : "None above the thresholds"}</strong>
               {largest && (
                 <span className="block text-xs text-muted-foreground">
-                  {window.state === "unknown" ? "Largest observed so far" : "Largest so far"}: {stageLabel(largest)} ·{" "}
+                  {window.state === "unknown" ? "Largest observed so far" : "Largest so far"}: {stageLabel(largest, labels)} ·{" "}
                   {formatDuration(largest.credited_seconds)} · {shareText(largest.share, section.minimum_share, false)} of waiting and process time · {items(largest.items)}
                   {largest.small_sample && " · small sample"}
                 </span>

@@ -93,7 +93,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # the time before recording is a partial lower bound; a bottleneck window under partial coverage can be below the
 # thresholds; time went counts the changes-required verdicts; pause and resume are paused spans, not change markers;
 # a change marker carries its fields' recorded before and after values, and saves less than a second apart are one
-# change; the flow also counts merges per UTC day
+# change; the flow also counts merges per UTC day; the snapshot names its member actors (outside the digest)
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -411,6 +411,9 @@ class Snapshot(BaseModel):
     cost: CampaignCost | None = None
     early_open_issues: list[campaigns.CampaignMember] | None = None
     lessons: CampaignLessons | None = None  # captured on publication of the first final version
+    # #1565 item 11: the name of each ``member:N`` actor in time went and the bottlenecks, its team slot's display name
+    # (the member's own without a slot). Names, not measurements: outside the version digest. Additive.
+    actor_labels: dict[str, str] = {}
     _ready_to_finish: bool | None = PrivateAttr(default=None)
 
     @property
@@ -785,8 +788,39 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
                                                 reason=c.reason) for c in coverage], item_time=measured.item_time,
         time_went=time_went, bottlenecks=bottlenecks, flow=flow, size=size, ci=ci, friction=friction, cost=cost,
         repositories=repositories, repository_team_wide=["cost", "size.mail_messages", "size.mail_by_role"])
+    snapshot.actor_labels = await _actor_labels(db, snapshot)
     snapshot._ready_to_finish = measured.ready_to_finish
     return snapshot
+
+
+_MEMBER_ACTOR = re.compile(r"member:([1-9]\d{0,18})")
+
+
+def _member_actors(snapshot: Snapshot) -> set[str]:
+    actors = [row.actor for row in (snapshot.time_went.stages if snapshot.time_went else [])]
+    sections = [snapshot.bottlenecks] if snapshot.bottlenecks else []
+    for section in sections:
+        for window in (section.whole_campaign, section.last_four_hours):
+            stages = [*window.stages, *([window.largest_observed] if window.largest_observed else [])]
+            actors += [stage.actor for stage in stages]  # a diagnosis investigates its own stage's actor
+    for row in snapshot.repositories:
+        if row.top_bottleneck is not None and row.top_bottleneck.stage is not None:
+            actors.append(row.top_bottleneck.stage.actor)
+    return {actor for actor in actors if _MEMBER_ACTOR.fullmatch(actor)}
+
+
+async def _actor_labels(db, snapshot: Snapshot) -> dict[str, str]:
+    """#1565 item 11: each member actor's slot display name, or the member's own name when it has no slot."""
+    actors = _member_actors(snapshot)
+    if not actors:
+        return {}
+    ids = [int(actor.split(":", 1)[1]) for actor in actors]
+    rows = (await db.execute(
+        select(MailTeamMember.id, MailTeamMember.display_name, AgentTeamSlot.display_name)
+        .outerjoin(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
+        .where(MailTeamMember.id.in_(ids)))).all()
+    return {f"member:{member}": slot_name or member_name for member, member_name, slot_name in rows
+            if slot_name or member_name}
 
 
 _CUTOFF_GAPS = ("membership_read_after_cutoff", "departure_after_cutoff", "delivery_after_cutoff")
@@ -2245,4 +2279,5 @@ def metrics_digest(payload: dict) -> str:
     body = _comparable(payload, as_of, later_marker)
     body.pop("campaign_id", None)
     body.pop("lessons", None)  # The comparisons in Flow are measurements. The finish record also holds judgement.
+    body.pop("actor_labels", None)  # #1565: names, not measurements; a renamed slot changes nothing measured
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()

@@ -1,6 +1,7 @@
 import { Fragment, useId } from "react";
 import { Link } from "react-router-dom";
 import type { HealthCoverage, SnapshotTimeWent, TimeWentStage } from "@/types/factory";
+import { actorText, isMemberActor, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 
@@ -28,14 +29,14 @@ function sentence(value: string) {
   return value.charAt(0).toUpperCase() + words(value.slice(1));
 }
 
-function actorLabel(actor: string) {
-  if (actor.startsWith("member:")) return `Member #${actor.slice("member:".length)}`;
+function actorLabel(actor: string, labels?: ActorLabels) {
+  if (isMemberActor(actor)) return actorText(actor, labels);
   return ACTORS[actor] ?? (/^[a-z_]+$/.test(actor) ? sentence(actor) : actor);
 }
 
-function stageLabel(row: TimeWentStage) {
+function stageLabel(row: TimeWentStage, labels?: ActorLabels) {
   if (row.stage === "decision") {
-    return row.actor === "unknown" ? "Decision wait" : `${actorLabel(row.actor)} decisions`;
+    return row.actor === "unknown" ? "Decision wait" : `${actorLabel(row.actor, labels)} decisions`;
   }
   return STAGES[row.stage] ?? sentence(row.stage);
 }
@@ -60,7 +61,7 @@ function Swatch({ color }: { color: string }) {
   return <span aria-hidden="true" className={`mr-1.5 inline-block size-2.5 shrink-0 rounded-sm ${color}`} />;
 }
 
-function TimeBreakdown({ time }: { time: SnapshotTimeWent }) {
+function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: ActorLabels }) {
   const groups = GROUPS.map((group) => {
     const coverage = time.coverage === "unavailable" ? time.coverage : time.group_coverage?.[group.key] ?? time.coverage;
     const seconds = coverage === "unavailable" ? null : time.groups[group.key] ?? null;
@@ -123,8 +124,8 @@ function TimeBreakdown({ time }: { time: SnapshotTimeWent }) {
             {stages.map((row) => (
               <Fragment key={JSON.stringify([row.stage, row.actor])}>
                 <tr className="wrap-anywhere sm:border-b">
-                  <th scope="row" className="py-1.5 pr-2 text-left font-medium">{stageLabel(row)}</th>
-                  <td className="hidden py-1.5 pr-2 text-muted-foreground sm:table-cell">{actorLabel(row.actor)}</td>
+                  <th scope="row" className="py-1.5 pr-2 text-left font-medium">{stageLabel(row, labels)}</th>
+                  <td className="hidden py-1.5 pr-2 text-muted-foreground sm:table-cell">{actorLabel(row.actor, labels)}</td>
                   <td aria-hidden="true" className="py-3 pr-2">
                     {row.seconds !== null && row.seconds > 0 && (
                       <span className={`block h-2 rounded-sm ${color}`} style={{ width: `${100 * row.seconds / maxStage}%` }} />
@@ -135,7 +136,7 @@ function TimeBreakdown({ time }: { time: SnapshotTimeWent }) {
                   <td className="py-1.5 text-right tabular-nums">{row.attempts}</td>
                 </tr>
                 <tr className="border-b sm:hidden">
-                  <td colSpan={6} className="pb-1.5 text-xs text-muted-foreground wrap-anywhere">{actorLabel(row.actor)}</td>
+                  <td colSpan={6} className="pb-1.5 text-xs text-muted-foreground wrap-anywhere">{actorLabel(row.actor, labels)}</td>
                 </tr>
               </Fragment>
             ))}
@@ -156,7 +157,7 @@ function TimeBreakdown({ time }: { time: SnapshotTimeWent }) {
   );
 }
 
-export function CampaignTimeWent({ time }: { time?: SnapshotTimeWent | null }) {
+export function CampaignTimeWent({ time, labels }: { time?: SnapshotTimeWent | null; labels?: ActorLabels }) {
   const heading = useId();
   const total = time?.total_seconds;
   const known = total != null && time?.coverage !== "unavailable";
@@ -180,7 +181,7 @@ export function CampaignTimeWent({ time }: { time?: SnapshotTimeWent | null }) {
           {time.unknown_reasons.length > 0 && ` ${time.unknown_reasons.map(sentence).join(" · ")}.`}
         </p>
       )}
-      {time && <TimeBreakdown time={time} />}
+      {time && <TimeBreakdown time={time} labels={labels} />}
     </section>
   );
 }

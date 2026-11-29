@@ -127,9 +127,9 @@ function SnapshotSections({ snapshot, diagnosis, repositoryView = false, teamId 
     <>
       <Recording snapshot={snapshot} />
       <CampaignTiles snapshot={snapshot} teamWide={repositoryView} />
-      <CampaignTimeWent time={snapshot.time_went} />
+      <CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} />
       {diagnosis}
-      {!repositoryView && <CampaignRepositories rows={snapshot.repositories} />}
+      {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
       <CampaignFlow snapshot={snapshot} teamId={teamId} />
       <CampaignCI ci={snapshot.ci} />
       <CampaignFriction friction={snapshot.friction} />

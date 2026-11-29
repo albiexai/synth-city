@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models.database import (
     AgentTeamLaunch,
+    AgentTeamSlot,
     CampaignSnapshot,
     CampaignUpgradeCoverage,
     GithubApprovalRequest,
@@ -784,3 +785,30 @@ async def test_a_new_freeze_stores_the_current_version_with_both_sections(db, wo
     assert (stored.calculation_version, frozen.calculation_version) == (snapshots.CALCULATION_VERSION,) * 2
     assert stored.payload["time_went"]["total_seconds"] == 265 * MIN
     assert stored.payload["bottlenecks"]["whole_campaign"]["credited_seconds"] == 30 * MIN
+
+
+async def test_the_snapshot_names_each_member_actor_by_its_slot(db, world):
+    """#1565 item 11: a stage's actor ``member:N`` is a Mail member id, which the page showed as "Member #57". The
+    snapshot carries each member actor's name: its team slot's display name, or the member's own name without a slot.
+    A name is not a measurement, so renaming a slot does not change the version digest."""
+    await _two_items(db, world)
+    snapshot = await _build(db, world, [10, 11, 12])
+    assert ("process", "review", "member:57") in {(row.group, row.stage, row.actor) for row in snapshot.time_went.stages}
+    assert snapshot.actor_labels == {"member:57": "V1"}
+    slot = AgentTeamSlot(preset_id=world.team, display_name="V1 GPT-6.2 Astra reviewer", provider="codex-cli",
+                         repo_id="r", repo_path="/r", repo_name="r", role="verifier")
+    db.add(slot)
+    await db.flush()
+    (await db.get(MailTeamMember, 57)).team_slot_id = slot.id
+    await db.commit()
+    snapshot = await _build(db, world, [10, 11, 12])
+    assert snapshot.actor_labels == {"member:57": "V1 GPT-6.2 Astra reviewer"}
+    payload = snapshot.model_dump(mode="json")
+    assert snapshots.metrics_digest(payload) == snapshots.metrics_digest({**payload, "actor_labels": {"member:57": "V2"}})
+
+
+async def test_a_stored_snapshot_without_actor_labels_reads_back_with_none(db, world):
+    await _two_items(db, world)
+    payload = (await _build(db, world, [10, 11, 12])).model_dump(mode="json")
+    payload.pop("actor_labels")
+    assert snapshots.Snapshot.model_validate(payload).actor_labels == {}

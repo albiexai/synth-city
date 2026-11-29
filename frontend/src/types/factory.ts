@@ -414,6 +414,7 @@ export type CampaignHealthResponse = {
   cost: HealthCost;
   bottleneck: HealthBottleneckWindow | null;
   bottleneck_reason: string | null;
+  actor_labels?: Record<string, string>; // #1565: the snapshot's names of its member actors
 };
 // #1253 piece 1: GET /factory/campaigns/{id}/snapshot. A number that is not recorded is null with reasons, never 0.
 // The page reads only the sections that it shows. ``cost`` is optional: the cost headline (#1488) adds it.
@@ -587,6 +588,7 @@ export type CampaignSnapshot = {
   flow?: SnapshotFlow | null;
   size?: SnapshotSize | null;
   lessons?: CampaignLessons | null;
+  actor_labels?: Record<string, string>; // #1565: "member:57" -> its slot's display name; absent before v4.4.1
 };
 // #1257: the ranking in two labelled windows. The page of #1493 shows the whole-campaign one.
 export type CampaignBottlenecksSection = {
