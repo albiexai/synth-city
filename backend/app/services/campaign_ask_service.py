@@ -290,6 +290,24 @@ async def finish_replies(db, request_ids: list[int], *, seal: bool = False) -> l
     return replies
 
 
+async def finish_views(db, request_ids: list[int]) -> list[dict]:
+    """#1530: who was asked at the finish and whether each answered, for the page. Read only: unlike finish_replies,
+    it never seals a request or changes its status."""
+    views = []
+    for request_id in request_ids:
+        root = await db.get(MailMessage, request_id)
+        if root is None:
+            continue
+        payload = root.payload
+        if payload["role"] == "supervisor":
+            agent = await db.get(MailExternalActor, payload["supervisor_actor_id"])
+        else:
+            agent = await db.get(MailTeamMember, root.recipient_member_id)
+        views.append({"role": payload["role"], "name": agent.display_name if agent is not None else payload["agent_key"],
+                      "answered": _valid_reply(root, await _thread(db, root)) is not None})
+    return views
+
+
 async def frozen_lesson_mail(db, version: CampaignSnapshot, request_ids: list[int],
                              reply_ids: list[int | None], *, cutoff: datetime
                              ) -> tuple[list[snapshots.FrozenLessonSuggestion], list[snapshots.FrozenFinishView]]:

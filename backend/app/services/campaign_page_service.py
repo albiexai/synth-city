@@ -17,6 +17,7 @@ from sqlalchemy import select
 
 from app.models.database import AgentTeamPreset, Campaign, FactoryContextKey
 from app.services import campaign_snapshot_service as snapshots
+from app.services.campaign_finish_service import finishing_status
 from app.services.factory_metrics_service import _naive_utc
 
 
@@ -57,6 +58,19 @@ class CampaignPageScope(BaseModel):
     team_wide: list[str] = []  # the field paths that stay team-wide in a repository read
 
 
+class CampaignFinishingView(BaseModel):
+    role: Literal["leader", "supervisor", "verifier"]
+    name: str
+    answered: bool  # a valid reply to the finish question, by the rule that the freeze uses
+
+
+class CampaignFinishingStatus(BaseModel):
+    """#1530: what the page shows between Finish and the freeze (design section 7)."""
+    snapshot_taken_at: datetime
+    deadline_at: datetime  # the Director's time limit: the page freezes then at the latest
+    views: list[CampaignFinishingView]
+
+
 class CampaignPageResponse(BaseModel):
     schema_version: Literal[1] = 1
     campaign: CampaignPageHeader
@@ -67,6 +81,7 @@ class CampaignPageResponse(BaseModel):
     snapshot: snapshots.Snapshot | None
     reason: str | None  # why there is no snapshot: no_snapshot, snapshot_invalid or repository_view_not_stored
     ready_to_finish: bool | None = None  # None when campaign-wide live readiness is unavailable
+    finishing: CampaignFinishingStatus | None = None  # only for a finishing campaign's campaign-wide read
 
 
 async def _team(db, campaign: Campaign) -> CampaignPageTeam | None:
@@ -102,9 +117,11 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
                           else snapshots.build_snapshot(db, campaign, client, repository=repository))
         if repository is not None and snapshot.repositories:
             scope = scope.model_copy(update={"repository": snapshot.repositories[0].repo})
+        status = await finishing_status(db, campaign.id) if campaign.status == "finishing" and repository is None else None
         return CampaignPageResponse(
             campaign=header, scope=scope, source="live", frozen_at=None, snapshot=snapshot, reason=None,
-            ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" else None)
+            ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" else None,
+            finishing=CampaignFinishingStatus.model_validate(status) if status is not None else None)
     if repository is not None:  # a finished campaign has only its campaign-wide frozen version: never rebuilt or guessed
         try:
             stored = await snapshots.latest(db, campaign.id)
