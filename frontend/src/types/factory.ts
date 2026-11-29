@@ -616,7 +616,7 @@ export type CampaignPageResponse = {
   snapshot: CampaignSnapshot | null;
   reason: string | null;
 };
-// #1260: one ask of an agent about a campaign, from GET factory/campaigns/{id}/asks. ``stale`` is null when it is unknown.
+// #1260: one ask of an agent about a campaign, from GET agent-teams/campaigns/{id}/asks. ``stale`` is null when it is unknown.
 export type CampaignAsk = {
   id: number;
   campaign_id: number;

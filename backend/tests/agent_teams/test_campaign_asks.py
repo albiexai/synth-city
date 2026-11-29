@@ -6,7 +6,9 @@ the same version. State lives in Mail: no ask table. The ask is stale when the c
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -865,6 +867,13 @@ def _url(campaign, tail=""):
 
 
 async def test_the_routes_ask_list_and_record_a_lesson(client, db, team):
+    from app.main import app
+
+    fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/factory/campaign-asks-route.json"
+    route = json.loads(fixture.read_text(encoding="utf-8"))
+    methods = app.openapi()["paths"].get(route["path"], {})
+    assert route["method"].lower() in methods, f"{route['method']} {route['path']} is not registered"
+
     created = await client.post(_url(team.campaign), json={"role": "leader", "director_question": "Why?"})
     assert created.status_code == 201 and created.json()["status"] == "open"
     request_id = created.json()["id"]
@@ -875,8 +884,11 @@ async def test_the_routes_ask_list_and_record_a_lesson(client, db, team):
     await _answer(db, request_id, team.leader)
     lesson = await client.post(_url(team.campaign, f"/{request_id}/lesson"), json={"text": "Batch the approvals."})
     assert lesson.status_code == 200 and lesson.json()["lesson"]["text"] == "Batch the approvals."
-    listed = (await client.get(_url(team.campaign))).json()
+    response = await client.request(route["method"], route["path"].format(campaign_id=team.campaign.id))
+    assert response.status_code == 200
+    listed = response.json()
     assert [(a["id"], a["status"], a["stale"]) for a in listed] == [(request_id, "answered", False)]
+    assert listed[0]["lesson"]["text"] == "Batch the approvals."
 
 
 async def test_the_verifier_warning_is_a_409_with_its_code_and_text(client, team):
