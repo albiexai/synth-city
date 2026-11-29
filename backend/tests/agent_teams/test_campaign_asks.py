@@ -1025,23 +1025,26 @@ async def test_the_frontend_create_route_is_registered_and_takes_the_body_that_t
 
 
 async def test_the_frontend_verifier_ask_contract(client, team):
-    """#1536: the page lists verifiers from two reads and sends the verifier body. The fixture is the frontend test's too."""
+    """#1536: the page lists verifiers from three reads and sends the verifier body. The fixture is the frontend test's too."""
     from app.main import app
 
     fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/factory/campaign-ask-create-route.json"
     route = json.loads(fixture.read_text(encoding="utf-8"))
     paths = app.openapi()["paths"]
-    for key in ("verifier_roster_read", "verifier_roles_read"):
+    for key in ("verifier_roster_read", "verifier_roles_read", "verifier_slots_read"):
         read = route[key]
         assert read["method"].lower() in paths.get(read["path"], {}), f"{read['method']} {read['path']} is not registered"
 
-    campaign_id, preset_id, v1_id = team.campaign.id, team.campaign.preset_id, team.v1.id  # before any request
+    campaign_id, preset_id, v1_id, v1_slot_id = team.campaign.id, team.campaign.preset_id, team.v1.id, team.v1.team_slot_id  # before any request
     roster = await client.get(route["verifier_roster_read"]["path"], params={"sync": "false"})
     assert roster.status_code == 200
     v1 = {member["id"]: member for member in roster.json()["members"]}[v1_id]
-    # The page filters on these fields. Registration copies the slot's role to the member (this fixture skips it), and the
-    # server stays the authority for the role check when the ask is sent.
-    assert v1["team_preset_id"] == preset_id and v1["display_name"] == "V1" and "role" in v1
+    # The page joins the member to its slot by these fields, as the endpoint does: the slot's role and enabled flag decide.
+    assert v1["team_preset_id"] == preset_id and v1["display_name"] == "V1" and v1["team_slot_id"] == v1_slot_id
+    slots = await client.get(route["verifier_slots_read"]["path"].format(preset_id=preset_id))
+    assert slots.status_code == 200
+    slot = {item["id"]: item for item in slots.json()["slots"]}[v1_slot_id]
+    assert slot["role"] == " Verifier " and slot["enabled"] is True
     scopes = await client.get(route["verifier_roles_read"]["path"].format(preset_id=preset_id))
     assert scopes.status_code == 200 and isinstance(scopes.json()["scopes"], list)
 

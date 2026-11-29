@@ -21,5 +21,9 @@
   "verifier_roles_read": {
     "method": "GET",
     "path": "/api/v1/agent-teams/presets/{preset_id}/github-scopes"
+  },
+  "verifier_slots_read": {
+    "method": "GET",
+    "path": "/api/v1/agent-teams/presets/{preset_id}"
   }
 }

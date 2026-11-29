@@ -78,8 +78,10 @@ function Card({ ask, action }: { ask: CampaignAsk; action?: ReactNode }) {
 
 // #1535, #1536: the Ask of one agent. One open request per agent, so an open ask waits for its reply.
 function AskButton({ ask, name, onClick }: { ask?: CampaignAsk; name: string; onClick: () => void }) {
-  if (ask?.status === "open") return <Button variant="outline" size="sm" className="min-h-11" disabled>Waiting for the reply</Button>;
-  return <Button variant="outline" size="sm" className="min-h-11" onClick={onClick}>Ask {name}{ask ? " again" : ""}</Button>;
+  // A long display name wraps inside the button, and the button stays inside its card.
+  const fit = "h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere text-left";
+  if (ask?.status === "open") return <Button variant="outline" size="sm" className={fit} disabled>Waiting for the reply</Button>;
+  return <Button variant="outline" size="sm" className={fit} onClick={onClick}>Ask {name}{ask ? " again" : ""}</Button>;
 }
 
 type Row = { rank: number; label: string; ask?: CampaignAsk; role: AskRole; verifier?: Verifier };

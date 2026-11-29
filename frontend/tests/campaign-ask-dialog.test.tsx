@@ -41,16 +41,20 @@ const unbound = (id: number) => jsonResponse({ preset_id: id, supervisor_observa
 const SNAPSHOT_OF = /^factory\/campaigns\/(\d+)\/snapshot$/;
 const ASKS_OF = /^agent-teams\/campaigns\/(\d+)\/asks$/;
 const SUMMARY_OF = /^agent-teams\/presets\/(\d+)\/summary$/;
+const PRESET_OF = /^agent-teams\/presets\/(\d+)$/;
 const member = (id: number, name: string, role: string, team = 9) => ({ id, display_name: name, role, team_preset_id: team, team_slot_id: id });
 const ROSTER = [member(1, "L1", "leader"), member(3, "V1", "verifier"), member(4, "V2", "Verifier"), member(5, "B1", "builder"), member(6, "V9", "verifier", 12)];
 const rosterOf = (members: unknown[] = ROSTER) => jsonResponse({ members });
+// The slots of the preset (the endpoint decides from the slot, not from the member): by default one enabled slot per member of team 9.
+const slotOf = (id: number, role: string, enabled?: boolean) => ({ id, role, ...(enabled === undefined ? {} : { enabled }) });
+const presetOf = (slots: unknown[] = ROSTER.filter((m) => m.team_preset_id === 9).map((m) => slotOf(m.team_slot_id, m.role))) => jsonResponse({ id: 9, slots });
 const scopesOf = (roles: string[] = []) => jsonResponse({ scopes: [{ id: 1, verifier_roles: roles }] });
 const WARNING = "This request takes the verifier from review. Review is often the busiest lane.";
 type Posted = { method: string; path: string; body: Record<string, unknown> };
 // ``post`` answers the write; ``asks`` is the list that the page reads (a function, so a send can change it).
 function serve(opts: { asks?: () => unknown; post?: (body: Record<string, unknown>) => Response | Promise<Response>; page?: unknown | (() => unknown);
   pages?: Record<number, unknown>; summary?: (id: number) => Response | Promise<Response>; url?: string;
-  roster?: () => Response | Promise<Response>; scopes?: () => Response | Promise<Response> } = {}) {
+  roster?: () => Response | Promise<Response>; scopes?: () => Response | Promise<Response>; preset?: () => Response | Promise<Response> } = {}) {
   const posted: Posted[] = [];
   window.history.replaceState({}, "", opts.url ?? "/insights/retrospectives/41");
   const fixture = fixtureFetch((path, _query, options) => {
@@ -68,6 +72,7 @@ function serve(opts: { asks?: () => unknown; post?: (body: Record<string, unknow
     if (ASKS_OF.test(path)) return jsonResponse((opts.asks ?? (() => []))());
     if (path === "agent-mail/team") return (opts.roster ?? rosterOf)();
     if (/^agent-teams\/presets\/\d+\/github-scopes$/.test(path)) return (opts.scopes ?? scopesOf)();
+    if (PRESET_OF.test(path)) return (opts.preset ?? presetOf)();
     const summaryOf = SUMMARY_OF.exec(path);
     if (summaryOf) return (opts.summary ?? bound)(Number(summaryOf[1]));
     return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] });
@@ -432,7 +437,8 @@ describe("the verifier Ask", () => {
   const V1 = ask(12, "member:3", "V1", "verifier");
 
   it("lists the team's verifiers by the default role and by a role that a scope configures, and no other member", async () => {
-    const fixture = serve({ scopes: () => scopesOf(["Reviewer"]), roster: () => rosterOf([...ROSTER, member(7, "R1", "reviewer")]) });
+    const fixture = serve({ scopes: () => scopesOf(["Reviewer"]), roster: () => rosterOf([...ROSTER, member(7, "R1", "reviewer")]),
+      preset: () => presetOf([...ROSTER.filter((m) => m.team_preset_id === 9).map((m) => slotOf(m.team_slot_id, m.role)), slotOf(7, "reviewer")]) });
     mount();
     expect(await screen.findByRole("button", { name: "Ask V1" })).toBeInTheDocument();
     for (const name of ["Ask V2", "Ask R1"]) expect(screen.getByRole("button", { name: name })).toBeInTheDocument();
@@ -443,6 +449,87 @@ describe("the verifier Ask", () => {
     // The helper files the scope reads of a team apart from the page reads.
     expect([...fixture.requests, ...fixture.optionRequests].map((r) => `${r.method} ${r.path}`))
       .toContain(`${askCreateRoute.verifier_roles_read.method} ${askCreateRoute.verifier_roles_read.path.replace("/api/v1/", "").replace("{preset_id}", "9")}`);
+    expect([...fixture.requests, ...fixture.optionRequests].map((r) => `${r.method} ${r.path}`))
+      .toContain(`${askCreateRoute.verifier_slots_read.method} ${askCreateRoute.verifier_slots_read.path.replace("/api/v1/", "").replace("{preset_id}", "9")}`);
+  });
+
+  // V1 of #1553: the endpoint decides from the member's team slot (enabled, and its role), not from the member's own role.
+  it("decides from the slot of the member, as the endpoint does: a role edited on the member alone changes nothing", async () => {
+    const edited = [member(1, "L1", "leader"), member(3, "V1", "builder"), member(4, "V2", "verifier"), member(7, "R1", "reviewer")];
+    serve({ roster: () => rosterOf(edited), scopes: () => scopesOf(["Reviewer"]),
+      preset: () => presetOf([slotOf(1, "leader"), slotOf(3, "verifier"), slotOf(4, " Builder "), slotOf(7, "REVIEWER")]) });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask V1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask R1" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Ask V2" })).not.toBeInTheDocument();
+  });
+
+  it("lists no verifier whose slot is disabled, one without a slot, or one whose slot is not in the preset, and counts a slot without the flag as enabled", async () => {
+    const roster = [member(3, "V1", "verifier"), member(4, "V2", "verifier"), member(5, "V3", "verifier"), member(6, "V4", "verifier"), { ...member(7, "V5", "verifier"), team_slot_id: null }];
+    serve({ roster: () => rosterOf(roster), preset: () => presetOf([slotOf(3, "verifier", false), slotOf(4, "verifier", true), slotOf(5, "verifier")]) });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask V2" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask V3" })).toBeInTheDocument();
+    for (const name of ["Ask V1", "Ask V4", "Ask V5"]) expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+  });
+
+  it("keeps the card of an asked verifier readable, without an Ask, when its slot is disabled", async () => {
+    serve({ asks: () => [V1], preset: () => presetOf([slotOf(3, "verifier", false), slotOf(4, "verifier")]) });
+    mount();
+    const card = await screen.findByRole("article", { name: "V1's view" });
+    expect(card).toHaveTextContent("V1 replied.");
+    expect(await screen.findByRole("button", { name: "Ask V2" })).toBeInTheDocument();
+    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  // V1 of #1553: the header Refresh reads every input of the roster again, not only the Mail members.
+  it("reads the scopes and the slots again on Refresh: a removed role takes the Ask away, and it comes back", async () => {
+    let roles: string[] = ["Reviewer"];
+    let slots = [slotOf(3, "verifier"), slotOf(7, "reviewer")];
+    const fixture = serve({ roster: () => rosterOf([member(3, "V1", "verifier"), member(7, "R1", "reviewer")]), scopes: () => scopesOf(roles), preset: () => presetOf(slots) });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask R1" })).toBeInTheDocument();
+    const reads = (suffix: RegExp) => [...fixture.requests, ...fixture.optionRequests].filter((r) => suffix.test(r.path)).length;
+    const [scopeReads, presetReads] = [reads(/github-scopes$/), reads(/^agent-teams\/presets\/9$/)];
+    roles = [];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Ask R1" })).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Ask V1" })).toBeInTheDocument();
+    expect(reads(/github-scopes$/)).toBeGreaterThan(scopeReads);
+    expect(reads(/^agent-teams\/presets\/9$/)).toBeGreaterThan(presetReads);
+    roles = ["Reviewer"];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Ask R1" })).toBeInTheDocument());
+    slots = [slotOf(3, "verifier", false), slotOf(7, "reviewer")];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Ask V1" })).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Ask R1" })).toBeInTheDocument();
+  });
+
+  it("takes the verifier Ask away when a later read of the slots fails, and brings it back when it succeeds", async () => {
+    let answer: () => Response = presetOf;
+    serve({ preset: () => answer() });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask V1" })).toBeInTheDocument();
+    answer = () => jsonResponse({ detail: "unavailable" }, 503);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(verifierAsks()).toHaveLength(0));
+    answer = presetOf;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(verifierAsks()).toHaveLength(2));
+  });
+
+  // V1 of #1553: a long name stays inside its button and card. jsdom has no layout: the e2e journey measures the bounds.
+  it("lets the label of the Ask button wrap inside the card, also for Ask again", async () => {
+    const LONG = "V2 Release Candidate Integration and Deployment Verification Reviewer";
+    serve({ roster: () => rosterOf([member(3, "V1", "verifier"), member(4, LONG, "verifier")]), asks: () => [V1] });
+    mount();
+    for (const name of [`Ask ${LONG}`, "Ask V1 again"]) {
+      const button = await screen.findByRole("button", { name });
+      expect(button.className).toMatch(/\bwhitespace-normal\b/);
+      expect(button.className).toMatch(/\bmax-w-full\b/);
+      expect(button.className).toMatch(/\bh-auto\b/);
+    }
   });
 
   it("shows an Ask again for an answered verifier and a disabled Waiting for the reply for an open one", async () => {
@@ -457,6 +544,8 @@ describe("the verifier Ask", () => {
     ["a roster that is not a list of members", { roster: () => jsonResponse({ rows: [] }) }],
     ["a failed read of the scopes", { scopes: () => jsonResponse({ detail: "boom" }, 500) }],
     ["scopes that are not a list", { scopes: () => jsonResponse({ rows: [] }) }],
+    ["a failed read of the slots", { preset: () => jsonResponse({ detail: "boom" }, 500) }],
+    ["slots that are not a list", { preset: () => jsonResponse({ id: 9, slots: null }) }],
     ["a roster of another team only", { roster: () => rosterOf([member(9, "V9", "verifier", 12)]) }],
   ])("is unknown for %s: no verifier Ask, the Leader Ask stays and a historical card stays readable", async (_name, over) => {
     serve({ ...over, asks: () => [V1] });
