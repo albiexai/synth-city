@@ -83,7 +83,9 @@ async def _flow(db, world, items, *, cached=False, as_of=AS_OF, marker=True):
         if dispatched is not None:
             await _dispatch(db, item.id, dispatched)
         for n, at in enumerate(() if merged is None else (merged if isinstance(merged, tuple) else (merged,))):
-            await _merge(db, world, item.id, number, at, 40 if n == 0 else None, timed=timed)  # one PR facts record
+            # One PR facts record, for a timed merge only: recorded facts carry GitHub's merged_at, which would date an
+            # untimed merge (#1565)
+            await _merge(db, world, item.id, number, at, 40 if n == 0 and timed else None, timed=timed)
     await db.commit()
     campaign = await campaigns.current(db, world.team) or await campaigns.start(
         db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)

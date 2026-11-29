@@ -87,7 +87,9 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v5 (#1257): bottleneck windows; v6 (#1453): flow; v7 (#1454): size; v8 (#1483): CI and friction
 # v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5; v11 (#1496): diagnosis rule 1
 # v12 (#1488, #1512): campaign cost; v13 (#1497): diagnosis rule 2
-CALCULATION_VERSION = "campaign-snapshot-v13"
+# v14 (#1565, 4.4.1 retrospective audit): an automatic merge's untimed fact is dated by its PR's facts or the item's
+# auto_merged_at and joined to its PR, and ends its attempt
+CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -1315,7 +1317,8 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None) -> _Deliv
     lifetime, so another team's fact never counts here, whatever its item is now (V1 review 6086115646). Only a row
     without that key is placed by its surviving references: its live item, its live scope, or its team (the foreign
     keys are ``SET NULL``, so a value names the live resource). A legacy item's ``auto_merged_at`` is a merge. The time
-    is the fact's own, or its record time when GitHub gave none.
+    is the fact's own; when GitHub gave none, its PR's recorded ``merged_at`` or its item lifetime's ``auto_merged_at``
+    (which is then the same merge, not a second one), else its record time, untimed (#1565).
     """
     key = campaign.team_context_key
     lifetime = (select(GithubWorkItem.id).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
@@ -1339,6 +1342,8 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None) -> _Deliv
                    FactoryAuditEvent.team_context_key.is_(None) & or_(*references))))).all()
     facts = _Deliveries()
     scope_repos = (await _scope_repositories(db))[1] if only is not None else {}
+    sourced: set[tuple[str, str | None]] = set()  # each sourced merge's (PR artifact, item lifetime)
+    pending: list[tuple[tuple[str, int], datetime, str | None, str | None]] = []  # untimed sourced merges
     for row in rows:
         recorded = row.context_snapshot or {}
         if only is not None:  # a repository view: another repository's delivery is not this repository's evidence (#1254)
@@ -1364,26 +1369,49 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None) -> _Deliv
             artifact = recorded.get("artifact") or None
             evidence = _MergeEvidence(observed_at, fact_time, artifact, row.item_context_key)
             facts.merge_evidence.setdefault(member, []).append(evidence)
+            if artifact:
+                sourced.add((artifact.lower(), row.item_context_key))
             if fact_time is not None:
                 facts.merges.setdefault(member, []).append((at, artifact, row.item_context_key))
             else:
-                facts.untimed.setdefault(member, []).append(at)
-                facts.untimed_prs.setdefault(member, []).append((at, artifact))
+                pending.append((member, at, artifact, row.item_context_key))
+    # #1565: GitHub's merge time of each PR, from the facts the watcher records after the merge
+    merged_at: dict[str, datetime] = {}
+    for row in (await db.execute(select(FactoryAuditEvent.context_snapshot, FactoryAuditEvent.fact_time).where(
+            FactoryAuditEvent.event_kind == audit.PULL_FACTS_KIND, FactoryAuditEvent.team_context_key == key,
+            FactoryAuditEvent.fact_time.is_not(None)))).all():
+        if name := str((row.context_snapshot or {}).get("artifact") or "").lower():
+            merged_at[name] = min(merged_at.get(name, _naive_utc(row.fact_time)), _naive_utc(row.fact_time))
     legacy = (await db.execute(
         select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, GithubWorkItem.issue_number,
                GithubWorkItem.auto_merged_at, GithubWorkItem.id, GithubWorkItem.pr_number)
         .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
         .join(FactoryContextKey, _lifetime(key))
         .where(GithubWorkItem.auto_merged_at.is_not(None)))).all()
+    fallback_times: dict[tuple[str, str | None], datetime] = {}
     for row in legacy:
         member = _identity(f"{row.repo_owner}/{row.repo_name}", row.issue_number)
         at = _naive_utc(row.auto_merged_at)
         item_key = await audit.current_context_key(db, "item", row.id)
         artifact = f"{member[0]}/pull/{row.pr_number}" if row.pr_number is not None else None
         facts.delivered.setdefault(member, []).append(at)
+        facts.merge_evidence.setdefault(member, []).append(_MergeEvidence(at, at, artifact, item_key, fallback=True))
+        if artifact is not None and (artifact, item_key) in sourced:
+            # #1565: the automatic merge records both its sourced fact and ``auto_merged_at``: one merge, counted once
+            fallback_times[artifact, item_key] = min(fallback_times.get((artifact, item_key), at), at)
+            continue
         facts.merges.setdefault(member, []).append((at, None, item_key))
         facts.fallback.add((member, at))
-        facts.merge_evidence.setdefault(member, []).append(_MergeEvidence(at, at, artifact, item_key, fallback=True))
+    # #1565: an untimed sourced merge (the automatic merge's) is dated by its PR's facts (GitHub's ``merged_at``), else
+    # by the same item lifetime's ``auto_merged_at``, as hand merges are (``_friction_prs``); otherwise it stays untimed.
+    for member, at, artifact, item_key in pending:
+        name = artifact.lower() if artifact else None
+        dated = name and (merged_at.get(name) or fallback_times.get((name, item_key)))
+        if dated:
+            facts.merges.setdefault(member, []).append((dated, artifact, item_key))
+        else:
+            facts.untimed.setdefault(member, []).append(at)
+            facts.untimed_prs.setdefault(member, []).append((at, artifact))
     return facts
 
 
