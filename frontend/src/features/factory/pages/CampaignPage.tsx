@@ -30,10 +30,12 @@ const NO_SNAPSHOT: Record<string, string> = {
   snapshot_invalid: "the stored snapshot cannot be read",
 };
 
-function Header({ data, onRefresh, picker }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode }) {
+function Header({ data, onRefresh, picker, finish }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode; finish: boolean }) {
   const { campaign, snapshot } = data;
   const frozenSnapshot = data.source === "frozen" && data.scope?.kind !== "repository" ? snapshot : null;
-  const finishable = campaign.status === "active" && data.scope?.kind !== "repository";  // #1502: campaign-wide only
+  // #1502: Finish addresses the whole campaign, so it follows the view on screen: never while a repository is chosen,
+  // resolving or failing, even though the header then describes the campaign-wide read.
+  const finishable = finish && campaign.status === "active" && data.scope?.kind !== "repository";
   return (
     <header className="space-y-2">
       <nav aria-label="Breadcrumb" className="min-w-0 text-sm text-muted-foreground wrap-anywhere">
@@ -68,7 +70,7 @@ function Header({ data, onRefresh, picker }: { data: CampaignPageResponse; onRef
           {frozenSnapshot && campaign.status === "finished" && (
             <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
           )}
-          {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} />}
+          {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} />}
         </div>
       </div>
     </header>
@@ -130,7 +132,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
   if (around.waiting || around.failed) {
     return (
       <div className="space-y-4">
-        <Header data={{ ...head, snapshot: null }} onRefresh={onRefresh} picker={around.picker} />
+        <Header data={{ ...head, snapshot: null }} onRefresh={onRefresh} picker={around.picker} finish={false} />
         {notes}
         {around.failed ? (
           <p role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
@@ -146,7 +148,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
   if (!data) return <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>;
   return (
     <div className="space-y-4">
-      <Header data={head} onRefresh={onRefresh} picker={around.picker} />
+      <Header data={head} onRefresh={onRefresh} picker={around.picker} finish />
       {around.repository && <RepositoryNote repository={around.repository} />}
       {data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository" && <FinishPrompt />}
       {notes}

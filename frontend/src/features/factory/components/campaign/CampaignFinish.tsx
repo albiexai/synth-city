@@ -28,22 +28,28 @@ export function FinishPrompt() {
 }
 
 // Finish is Director-only: without a stored Director key it is not shown, only the key entry.
-export function CampaignFinish({ campaignId }: { campaignId: number }) {
+export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; onRefresh: () => void }) {
   const { operatorTokenStored, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to finish this campaign");
   const working = useRef(false);
   const [preview, setPreview] = useState<CampaignFinishState | null>(null);
   const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
   const endpoint = `agent-teams/campaigns/${campaignId}/finish`;
 
-  function refusal(error: unknown) {
+  // Only a 4xx answer is a definite refusal. A 5xx answer or a lost connection after confirming does not establish
+  // whether the server finished, so the page says the outcome is unknown and reads the campaign state again.
+  function failure(error: unknown, write: boolean) {
+    const reason = error instanceof Error ? error.message : String(error);
     if (error instanceof ApiHttpError && error.status === 401) {
       clearStoredToken();
       return "The Director key was rejected.";
     }
-    return `Finish was refused: ${error instanceof Error ? error.message : String(error)}`;
+    if (error instanceof ApiHttpError && error.status >= 400 && error.status < 500) return `Finish was refused: ${reason}`;
+    if (!write) return `The finish preview could not be read: ${reason}`;
+    onRefresh();
+    return "The outcome of Finish is unknown. The campaign state is refreshed; check it before finishing again.";
   }
 
-  async function run(action: (token: string) => Promise<void>) {
+  async function run(action: (token: string) => Promise<void>, write: boolean) {
     if (working.current) return;
     working.current = true;
     setResult(null);
@@ -51,15 +57,25 @@ export function CampaignFinish({ campaignId }: { campaignId: number }) {
       const token = await requestToken();
       if (token) await action(token);
     } catch (error) {
-      setResult({ kind: "error", message: refusal(error) });
+      setResult({ kind: "error", message: failure(error, write) });
     } finally {
       working.current = false;
     }
   }
 
-  // The preview is a Director-only read: reads never carry the key, so it is sent here.
-  const open = () => run(async (token) => setPreview(await apiClient<CampaignFinishState>(endpoint, { headers: operatorHeaders(token) })));
+  // The preview is a Director-only read: reads never carry the key, so it is sent here. Only an active campaign can be
+  // confirmed; a later state (another Director finished meanwhile) is reported and the page reads it.
+  const open = () => run(async (token) => {
+    const state = await apiClient<CampaignFinishState>(endpoint, { headers: operatorHeaders(token) });
+    if (state.status === "active") {
+      setPreview(state);
+      return;
+    }
+    setResult({ kind: "success", message: `The campaign is already ${state.status}.` });
+    onRefresh();
+  }, false);
 
+  // The result states only what the response establishes.
   const confirm = (issues: CampaignFinishState["open_issues"]) => run(async (token) => {
     setPreview(null);
     // apiClient refreshes the campaign observation after a successful write.
@@ -69,9 +85,9 @@ export function CampaignFinish({ campaignId }: { campaignId: number }) {
       body: JSON.stringify({ confirm: "FINISH", expected_open_issues: issues.map((issue) => [issue.repo, issue.issue_number]) }),
     });
     setResult({ kind: "success", message: state.status === "finished"
-      ? "Finished: no member session was live, so the snapshot froze at once."
-      : "Finishing: Synth City took the final snapshot and asked the team for its views." });
-  });
+      ? "Finished: the snapshot is frozen."
+      : "Finishing: the final snapshot is taken and the team is asked for its views." });
+  }, true);
 
   const issues = preview?.open_issues ?? [];
   return (

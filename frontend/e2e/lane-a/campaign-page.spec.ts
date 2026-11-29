@@ -114,6 +114,25 @@ test('@active a refused Finish shows the server\'s reason', async ({ page, guard
     .toContainText('Finish was refused: Director actions are not available through Mail.')
 })
 
+// V1 review 550: Finish addresses the whole campaign, so a failed repository view does not offer it.
+test('@active with a repository chosen whose snapshot fails, no whole-campaign Finish is offered at 390 px', async ({ page, guard }) => {
+  const REPOSITORY = /\/api\/v1\/factory\/campaigns\/41\/snapshot\?.*repository=/
+  guard.expectStatus('GET', REPOSITORY, 503)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await useTheme(page, 'light')
+  const repositories = ['o/app', 'o/docs'].map(repo => ({ repo, issues: 1, complete: true, reason: null }))
+  await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: { ...READY, snapshot: { ...READY.snapshot, repositories } } }))
+  await page.route(REPOSITORY, route => route.fulfill({ status: 503, json: { detail: 'unavailable' } }))
+  await page.goto('/insights/retrospectives/41')
+  await enterDirectorKey(page)
+  await expect(page.getByRole('button', { name: 'Finish campaign…' })).toBeVisible()
+  // The key stays stored in this tab; the repository view still offers no Finish.
+  await page.goto('/insights/retrospectives/41?repository=o/app')
+  await expect(page.getByRole('alert').filter({ hasText: 'The snapshot of o/app could not be read' })).toBeVisible()
+  await expect(page.getByRole('button', { name: /^Finish campaign/ })).toHaveCount(0)
+  await expect(page.getByRole('status', { name: 'Ready to finish' })).toHaveCount(0)
+})
+
 const fits = async (page: import('@playwright/test').Page, root: import('@playwright/test').Locator) => {
   const document_ = await page.evaluate(() => ({ s: document.documentElement.scrollWidth, c: document.documentElement.clientWidth }))
   expect(document_.s, 'the document does not scroll sideways').toBeLessThanOrEqual(document_.c)
