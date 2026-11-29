@@ -16,7 +16,7 @@ const POLL_MS = 5000;
 const SUMMARY_POLL_MS = 15000;
 const SUMMARY_ENDPOINT = /^agent-teams\/presets\/\d+\/summary(\?|$)/;
 // #1256: a campaign's health builds on a snapshot with a short cache, so it is read as slowly as a summary.
-const HEALTH_ENDPOINT = /^factory\/campaigns\/\d+\/(health|snapshot)$/; // #1253: the campaign page reads the same snapshot
+const HEALTH_ENDPOINT = /^factory\/campaigns\/\d+\/(health|snapshot(\?repository=[^&]*)?)$/; // #1253: the campaign page reads the same snapshot
 function isSummaryEndpoint(endpoint: string) {
   return SUMMARY_ENDPOINT.test(endpoint) || HEALTH_ENDPOINT.test(endpoint);
 }
