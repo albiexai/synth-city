@@ -26,7 +26,7 @@ export function SnapshotSampleValues({ sample, as: Value = "dd" }: { sample?: Sn
           <>
             n = {sample.sample_count} · {sample.coverage} coverage
             {sample.unknown_count > 0 && ` · ${sample.unknown_count} unknown`}
-            {sample.unknown_reasons.length > 0 && ` · ${sample.unknown_reasons.join(", ").replaceAll("_", " ")}`}
+            {sample.unknown_reasons.length > 0 && ` · ${[...new Set(sample.unknown_reasons)].join(", ").replaceAll("_", " ")}`}
           </>
         )}
       </Value>

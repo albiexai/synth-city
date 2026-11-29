@@ -93,7 +93,8 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # the time before recording is a partial lower bound; a bottleneck window under partial coverage can be below the
 # thresholds; time went counts the changes-required verdicts; pause and resume are paused spans, not change markers;
 # a change marker carries its fields' recorded before and after values, and saves less than a second apart are one
-# change; the flow also counts merges per UTC day; the snapshot names its member actors (outside the digest); a check row names its workflow file
+# change; the flow also counts merges per UTC day; the snapshot names its member actors (outside the digest); a check
+# row names its workflow file; a sample lists each unknown reason once
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -461,7 +462,7 @@ def cached_snapshot(campaign_id: int) -> Snapshot | None:
 
 def _sample(name: str, unit: str, value: float | None, sample_count: int, *, source: str,
             reasons: list[str] | None = None, coverage: str = "full", unknown: int | None = None) -> FactoryMetricSample:
-    reasons = sorted(reasons or [])
+    reasons = sorted(set(reasons or []))  # #1565: a reason once, also when two recorders give the same one
     unknown = unknown if unknown is not None else (1 if value is None else 0)
     return FactoryMetricSample(name=name, counting_unit=unit, value=value, sample_count=sample_count,
                                unknown_count=unknown, unknown_reasons=reasons, source=source,

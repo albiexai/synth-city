@@ -98,26 +98,41 @@ const WHY: Record<string, string> = {
   before_recording: "ran before recording began",
   recording_not_installed: "recording is not installed",
 };
+const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
+const measureName = (measure: string) => MEASURES[measure] ?? measure.replaceAll("_", " ");
 
-/** One note, naming only the measures that were not recorded for all of this campaign, with their reasons. */
+/** "Merge path is not recorded (recording is not installed)"; with different reasons, each one after its measure. */
+function notRecorded(missing: { name: string; why: string | null }[]) {
+  const verb = missing.length === 1 ? "is" : "are";
+  const whys = [...new Set(missing.map((entry) => entry.why))];
+  if (whys.length === 1) return `${and(missing.map((entry) => entry.name))} ${verb} not recorded${whys[0] ? ` (${whys[0]})` : ""}`;
+  return `${and(missing.map(({ name, why }) => (why ? `${name} (${why})` : name)))} ${verb} not recorded`;
+}
+
+/** #1565 item 15: one plain sentence that says, for the measures not recorded for all of this campaign, when their
+ * recording began (grouped by that time) or why they are not recorded, and what that does to the figures. */
 function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
   const gaps = snapshot.recorded_coverage.filter((entry) => !entry.covered);
   if (gaps.length === 0) return null;
-  // The pull request facts and the decision waits start with the upgrade to 4.4. When they began after the campaign,
-  // it ran before 4.4. One recorder that began late (rate limits, say) does not date the whole campaign.
-  const before = gaps.some((entry) => (entry.measure === "pull_request_facts" || entry.measure === "decision_waits")
-    && entry.reason === "before_recording");
-  const named = gaps.map((entry) => {
-    const why = entry.reason ? WHY[entry.reason] ?? entry.reason.replaceAll("_", " ") : null;
-    return `${MEASURES[entry.measure] ?? entry.measure.replaceAll("_", " ")}${why ? ` (${why})` : ""}`;
-  });
-  return (
-    <p role="note" className="rounded border p-3 text-sm wrap-anywhere">
-      <strong>{before ? "Recorded before 4.4." : "Recording is incomplete."}</strong>{" "}
-      Not recorded for all of this campaign: {named.join(", ")}. The tiles that need them show unknown.
-      Counts and item time are shown.
-    </p>
-  );
+  const began = new Map<string, string[]>();
+  const missing: { name: string; why: string | null }[] = [];
+  for (const entry of gaps) {
+    if (entry.started_at) {
+      const at = formatServerTime(entry.started_at, { dateStyle: "medium", timeStyle: "short" });
+      began.set(at, [...(began.get(at) ?? []), measureName(entry.measure)]);
+    } else {
+      const why = entry.reason ? WHY[entry.reason] ?? entry.reason.replaceAll("_", " ") : null;
+      missing.push({ name: measureName(entry.measure), why });
+    }
+  }
+  const parts = [
+    began.size > 0 && `Recording began during this campaign: ${[...began].map(([at, names]) => `${and(names)} on ${at}`).join(", and ")}`,
+    missing.length > 0 && notRecorded(missing),
+  ].filter(Boolean).join("; ");
+  const effect = began.size === 0 ? "show unknown" : missing.length === 0 ? "cover only the time since"
+    : "cover only the time since or show unknown";
+  const sentence = `${parts}, so the figures that use them ${effect}.`;
+  return <p role="note" className="rounded border p-3 text-sm wrap-anywhere">{sentence.charAt(0).toUpperCase()}{sentence.slice(1)}</p>;
 }
 
 function SnapshotSections({ snapshot, diagnosis, repositoryView = false, teamId }: {

@@ -14,7 +14,8 @@ const REASONS: Record<string, string> = {
   recording_not_installed: "recording is not installed",
 };
 const reasonText = (reason: string) => REASONS[reason] ?? reason.replaceAll("_", " ");
-const reasonsText = (reasons: string[]) => (reasons.length ? reasons.map(reasonText).join(", ") : "not recorded");
+// #1565: each reason once; a snapshot from before 4.4.1 can repeat one that two recorders both report
+const reasonsText = (reasons: string[]) => (reasons.length ? [...new Set(reasons.map(reasonText))].join(", ") : "not recorded");
 
 function Unknown({ reasons }: { reasons: string[] }) {
   return (

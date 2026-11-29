@@ -439,30 +439,32 @@ describe("the page states", () => {
     await screen.findByRole("group", { name: "Headline" })
     const note = screen.getByRole("note")
     expect(screen.getAllByRole("note")).toHaveLength(1)
-    expect(note).toHaveTextContent(/rate limits \(ran before recording began\)/)
+    // #1565: one plain sentence that says when recording began and for which measures
+    expect(note).toHaveTextContent(new RegExp(`^Recording began during this campaign: rate limits on ${formatServerTime(
+      "2026-11-20T00:00:00", { dateStyle: "medium", timeStyle: "short" })}, so the figures that use them cover only the time since\\.$`))
     expect(note).not.toHaveTextContent(/check runs|waits on decisions/)
-    // One recorder that began late does not date the whole campaign before 4.4: the upgrade markers cover it.
-    expect(note).toHaveTextContent(/Recording is incomplete\./)
-    expect(screen.queryByText(/Recorded before 4\.4/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/before 4\.4/)).not.toBeInTheDocument()
   })
 
-  it("says before 4.4 when the upgrade markers themselves began after the campaign", async () => {
+  it("names the measures whose recording began after the campaign, not a version", async () => {
     const entry = (measure: string, covered: boolean) => ({ measure, started_at: "2026-11-27T00:00:00", covered, reason: covered ? null : "before_recording" })
     open(page({ snapshot: snapshot({ recorded_coverage: [entry("check_runs", true), entry("pull_request_facts", false),
       entry("decision_waits", false), entry("rate_limit_windows", false)] }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(screen.getByRole("note")).toHaveTextContent(/Recorded before 4\.4\./)
+    expect(screen.getByRole("note")).toHaveTextContent(
+      /^Recording began during this campaign: pull request facts, waits on decisions and rate limits on .+, so the figures that use them cover only the time since\.$/)
+    expect(screen.getByRole("note")).not.toHaveTextContent(/4\.4/)
   })
 
-  it("says recording is incomplete, not before 4.4, when a recorder is not installed", async () => {
+  it("says that a recorder that is not installed is not recorded, with no start time", async () => {
     open(page({ snapshot: snapshot({ recorded_coverage: [
       { measure: "merge_path", started_at: null, covered: false, reason: "recording_not_installed" }] }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(screen.getByRole("note")).toHaveTextContent(/Recording is incomplete\./)
-    expect(screen.getByRole("note")).toHaveTextContent(/merge path \(recording is not installed\)/)
-    expect(screen.queryByText(/Recorded before 4\.4/)).not.toBeInTheDocument()
+    expect(screen.getByRole("note")).toHaveTextContent(
+      "Merge path is not recorded (recording is not installed), so the figures that use them show unknown.")
+    expect(screen.queryByText(/began during/)).not.toBeInTheDocument()
   })
 
   it("wraps a long unbroken selector in the breadcrumb and the title", async () => {
@@ -474,7 +476,7 @@ describe("the page states", () => {
     expect(screen.getByRole("navigation", { name: "Breadcrumb" }).className).toMatch(/wrap-anywhere/)
   })
 
-  it("gives one note for a campaign recorded before 4.4 and keeps the counts", async () => {
+  it("gives one note for a campaign whose recording began during it and keeps the counts", async () => {
     open(page({ snapshot: snapshot({ recorded_coverage: [
       { measure: "decision_waits", started_at: "2026-11-27T00:00:00", covered: false, reason: "before_recording" }],
       friction: friction({ hand_merges: metric("hand_merges", null, { unknown_reasons: ["before_recording"] }),
@@ -482,7 +484,7 @@ describe("the page states", () => {
         decision_wait_seconds: metric("decision_wait_seconds", null, { unknown_reasons: ["before_recording"] }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
-    expect(screen.getAllByText(/Recorded before 4\.4/)).toHaveLength(1)
+    expect(screen.getAllByText(/Recording began during this campaign/)).toHaveLength(1)
     expect(tile("Merged against scope")).toHaveTextContent("41")
     expect(tile("Waits on a decision")).toHaveTextContent(/unknown · ran before recording began/)
   })

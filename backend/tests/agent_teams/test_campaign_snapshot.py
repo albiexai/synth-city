@@ -1160,7 +1160,7 @@ async def test_hand_merges_reruns_and_rate_limit_measured_since_recording_began_
         assert "merge_path_unknown" in hand.unknown_reasons
     else:
         assert (hand.value, hand.sample_count, hand.unknown_count, hand.coverage) == (0, 1, 1, "partial")
-        assert set(hand.unknown_reasons) == {"before_recording"}
+        assert hand.unknown_reasons == ["before_recording"]  # #1565 item 15: each reason once, not one per recorder
     (outcome,) = snapshot.ci.check_outcomes
     assert (outcome.reruns.value, outcome.reruns.coverage, outcome.flaky_heads.value) == (0, "partial", 0)
     rate = snapshot.friction.rate_limited_time

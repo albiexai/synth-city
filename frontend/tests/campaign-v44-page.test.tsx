@@ -4,6 +4,7 @@ import { ThemeProvider } from "../src/contexts/ThemeContext";
 import { clearOperatorToken } from "../src/features/agent-teams/operatorAuth";
 import { resetFactoryReads } from "../src/features/factory/reads";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
+import { formatServerTime } from "../src/lib/serverTime";
 import v44 from "./fixtures/campaign/v44-campaign-page.json";
 
 vi.mock("../src/features/factory/AuditMetricsPanel", () => ({ AuditMetricsPage: () => <h2>Audit page stub</h2> }));
@@ -285,5 +286,32 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
     const ci = await region("CI");
     expect(ci.getAllByText("E2E shard … of …").length).toBeGreaterThan(0);
     expect(document.body.textContent).not.toContain("${{");
+  });
+});
+
+describe("plain notes and friction (#1565 item 15)", () => {
+  it("names each unknown reason once, also from a snapshot that repeats one", async () => {
+    open(page()); // hand merges: before_recording twice (two recorders), delivery_history_missing
+    mount();
+    const tiles = within(await screen.findByRole("group", { name: "Headline" }));
+    const hand = tiles.getByText("Hand merges").closest("div")!;
+    expect(hand.textContent!.match(/ran before recording began/g)).toHaveLength(1);
+    const friction = (await region("Friction")).getByText("Hand merges").closest("div")!;
+    expect(friction).toHaveTextContent("before recording, delivery history missing");
+    expect(friction.textContent!.match(/before recording/g)).toHaveLength(1);
+  });
+});
+
+describe("the recording notice (#1565 item 15)", () => {
+  it("says in one sentence when each recorder began and which measures it affects", async () => {
+    open(page());
+    mount();
+    await screen.findByRole("group", { name: "Headline" });
+    const at = (time: string) => formatServerTime(time, { dateStyle: "medium", timeStyle: "short" });
+    expect(screen.getByRole("note")).toHaveTextContent(
+      `Recording began during this campaign: check runs and rate limits on ${at("2026-11-26T05:48:18.382506")}, and `
+      + `merge path, pull request facts and waits on decisions on ${at("2026-11-26T22:44:35.913256")}, `
+      + "so the figures that use them cover only the time since.");
+    expect(screen.queryByText(/before 4\.4|Recording is incomplete/)).not.toBeInTheDocument();
   });
 });
