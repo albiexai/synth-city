@@ -287,6 +287,72 @@ describe("review 543: what the page shows while the repository is not yet known"
   });
 });
 
+// Review 544 on c73f083b: the snapshot time follows the figures on screen, and Refresh also reads the filter lookup.
+describe("review 544: the snapshot time and the refresh of the filter lookup", () => {
+  const AT_REPO = "2026-11-28T14:21:00";
+  const shownAt = () => document.querySelector("header time")?.getAttribute("datetime") ?? null;
+  const later = (repo: string) => {
+    const body = VIEWS[repo] as { snapshot: { as_of: string } };
+    return { ...body, snapshot: { ...body.snapshot, as_of: AT_REPO } };
+  };
+  const serveLater = (url: string) => serve((path, query) => {
+    const repo = query.get("repository");
+    return path === SNAPSHOT && repo ? jsonResponse(later(repo)) : undefined;
+  }, whole, url);
+
+  it("shows the time of the snapshot that supplied the figures, when selecting and when clearing", async () => {
+    serveLater("/insights/retrospectives/41");
+    mount();
+    const select = await picker();
+    await waitFor(() => expect(shownAt()).toBe(AS_OF));
+    fireEvent.change(select, { target: { value: "o/a1" } });
+    await waitFor(() => expect(merged()).toHaveTextContent("30"));
+    expect(shownAt()).toBe(AT_REPO);
+    fireEvent.change(select, { target: { value: "" } });
+    await waitFor(() => expect(merged()).toHaveTextContent("41"));
+    expect(shownAt()).toBe(AS_OF);
+  });
+
+  it("shows the repository snapshot's time on arrival, although the campaign-wide read is older", async () => {
+    serveLater("/insights/retrospectives/41?repository=o/a1");
+    mount();
+    await waitFor(() => expect(merged()).toHaveTextContent("30"));
+    expect(shownAt()).toBe(AT_REPO);
+  });
+
+  it("shows no snapshot time while the repository read is pending", async () => {
+    serve((path, query) => (path === SNAPSHOT && query.get("repository") === "o/a1" ? new Promise<Response>(() => undefined) : undefined),
+      whole, "/insights/retrospectives/41?repository=o/a1");
+    mount();
+    expect(await screen.findByText(/Recalculating for o\/a1/)).toBeInTheDocument();
+    expect(shownAt()).toBeNull();
+  });
+
+  it("a filter that resolves to a repository the campaign does not include says so and shows the whole campaign, with its own time", async () => {
+    serve((path) => (path === "factory/repositories/9" ? jsonResponse(detail("o", "zzz", 9)) : undefined), whole,
+      "/insights/retrospectives/41?scope_id=9");
+    mount();
+    expect(await screen.findByText(/This campaign does not include o\/zzz\. Showing the whole campaign\./)).toBeInTheDocument();
+    await waitFor(() => expect(merged()).toHaveTextContent("41"));
+    expect(shownAt()).toBe(AS_OF);
+    expect(screen.getByRole("combobox", { name: "Repository" })).toHaveValue("");
+  });
+
+  it("Refresh reads the filter lookup again, and shows the scoped figures before the automatic retry", async () => {
+    let failing = true;
+    const fixture = serve((path) => (path === "factory/repositories/7" && failing ? jsonResponse({ detail: "unavailable" }, 503) : undefined),
+      whole, "/insights/retrospectives/41?scope_id=7");
+    mount();
+    expect(await screen.findByText(/Resolving the repository of this filter/)).toBeInTheDocument();
+    await waitFor(() => expect(fixture.requests.filter((r) => r.path === "factory/repositories/7")).toHaveLength(1));
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(merged()).toHaveTextContent("30"), { timeout: 3000 });
+    expect(fixture.requests.filter((r) => r.path === "factory/repositories/7")).toHaveLength(2);
+    expect(search()).toBe("?repository=o%2Fa1");
+  });
+});
+
 describe("team-wide fields", () => {
   it("marks cost as team-wide for a repository, and says why", async () => {
     serve(() => undefined, whole, "/insights/retrospectives/41?repository=o/a1");

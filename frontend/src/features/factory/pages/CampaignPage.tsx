@@ -104,7 +104,9 @@ type Around = {
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
   const data = state.data;
-  const head = around.header ?? data;
+  // The header describes the response that supplied the figures on screen, so its snapshot time is theirs. Only while no
+  // such response exists does it use the campaign-wide read, and then without a snapshot time.
+  const head = data ?? around.header;
   if (!head) {
     return state.refreshing && !state.error
       ? <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>
@@ -114,7 +116,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
   if (around.waiting || around.failed) {
     return (
       <div className="space-y-4">
-        <Header data={head} onRefresh={onRefresh} picker={around.picker} />
+        <Header data={{ ...head, snapshot: null }} onRefresh={onRefresh} picker={around.picker} />
         {notes}
         {around.failed ? (
           <p role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
@@ -215,7 +217,7 @@ export function CampaignPage() {
   const resolving = arriving && !lookupFailed; // the repository of the filter is not known yet
   const { refresh: refreshWhole, ...wholeState } = whole;
   const { refresh: refreshRepo, ...repoState } = repo;
-  const onRefresh = () => void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined]);
+  const onRefresh = () => void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined]);
   const state = showRepository ? repoState : wholeState;
   const shown = option ?? chosen;
   const scoped = showRepository && !repoState.data;
