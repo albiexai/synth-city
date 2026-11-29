@@ -642,6 +642,31 @@ describe("the frozen campaign page", () => {
     expect(await screen.findByRole("region", { name: "Lessons" })).toHaveTextContent("Unknown · lessons were not stored");
   });
 
+  it("shows frozen lessons and recompute only in the campaign-wide view", async () => {
+    const repositories = ["o/app", "o/docs"].map((repo) => ({ repo, issues: 1, complete: true, reason: null }));
+    const whole = frozen(3, { repositories });
+    const selected = page({ source: "unavailable", snapshot: null, reason: "repository_view_not_stored",
+      campaign: whole.campaign, scope: { kind: "repository", repository: "o/app", team_wide: [] } });
+    window.history.replaceState({}, "", "/insights/retrospectives/41");
+    fixtureFetch((path, query) => {
+      if (path === "factory/campaigns/41/snapshot") return jsonResponse(query.get("repository") ? selected : whole);
+      return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] });
+    });
+    mount();
+    const picker = await screen.findByRole("combobox", { name: "Repository" });
+    expect(screen.getByRole("region", { name: "Lessons" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Recompute…" })).toBeInTheDocument();
+    fireEvent.change(picker, { target: { value: "o/app" } });
+    expect(await screen.findByText(/The repository view is not stored for a finished campaign/)).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Lessons" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Recompute…" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Snapshot version 3/)).not.toBeInTheDocument();
+    fireEvent.change(picker, { target: { value: "" } });
+    expect(await screen.findByText(/Snapshot version 3/)).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Lessons" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Recompute…" })).toBeInTheDocument();
+  });
+
   it("confirms recompute, requires the Director key and refreshes to the new version", async () => {
     let version = 1;
     let sentKey: string | null = null;

@@ -543,7 +543,10 @@ export type SnapshotSize = {
   coverage: string;
   unknown_reasons: string[];
 };
+// #1252: one repository of the campaign with its issue count. The picker takes its options from these rows.
+export type SnapshotRepositoryRow = { repo: string; issues: number | null; complete: boolean; reason: string | null };
 export type CampaignSnapshot = {
+  repositories?: SnapshotRepositoryRow[];
   campaign_id: number;
   started_at: string;
   as_of: string;
@@ -578,6 +581,8 @@ export type CampaignPageResponse = {
     finished_at: string | null;
     team: TeamReference | null;
   };
+  // #1254: what the read covers. ``team_wide`` lists the field paths that a repository read does not split.
+  scope?: { kind: "campaign" | "repository"; repository: string | null; team_wide: string[] };
   source: "live" | "frozen" | "unavailable";
   frozen_at: string | null;
   snapshot_version?: number | null;

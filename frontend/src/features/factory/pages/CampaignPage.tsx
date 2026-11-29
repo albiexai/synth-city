@@ -1,7 +1,9 @@
-import { Link, useParams } from "react-router-dom";
+import { useEffect, type ReactNode } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import { ApiHttpError } from "@/lib/api";
 import { formatServerTime } from "@/lib/serverTime";
-import type { CampaignPageResponse } from "@/types/factory";
+import type { CampaignPageResponse, RepositoryDetailResponse } from "@/types/factory";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
@@ -10,6 +12,7 @@ import { CampaignLessons } from "../components/campaign/CampaignLessons";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignSize } from "../components/campaign/CampaignSize";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
+import { RepositoryNote, RepositoryPicker } from "../components/campaign/RepositoryPicker";
 import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
@@ -26,8 +29,9 @@ const NO_SNAPSHOT: Record<string, string> = {
   snapshot_invalid: "the stored snapshot cannot be read",
 };
 
-function Header({ data, onRefresh }: { data: CampaignPageResponse; onRefresh: () => void }) {
+function Header({ data, onRefresh, picker }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode }) {
   const { campaign, snapshot } = data;
+  const frozenSnapshot = data.source === "frozen" && data.scope?.kind !== "repository" ? snapshot : null;
   return (
     <header className="space-y-2">
       <nav aria-label="Breadcrumb" className="min-w-0 text-sm text-muted-foreground wrap-anywhere">
@@ -50,15 +54,16 @@ function Header({ data, onRefresh }: { data: CampaignPageResponse; onRefresh: ()
                 : <>Snapshot <RelativeTime value={snapshot.as_of} /></>}
             </p>
           )}
-          {data.source === "frozen" && snapshot && (
+          {frozenSnapshot && (
             <p className="text-sm text-muted-foreground wrap-anywhere">
-              Snapshot version {data.snapshot_version ?? "unknown"} · Calculation version {snapshot.calculation_version ?? "unknown"}
+              Snapshot version {data.snapshot_version ?? "unknown"} · Calculation version {frozenSnapshot.calculation_version ?? "unknown"}
             </p>
           )}
         </div>
-        <div className="flex min-w-0 flex-wrap items-start gap-2">
+        <div className="flex w-full min-w-0 flex-wrap items-end gap-2 sm:w-auto">
+          {picker}
           <Button variant="outline" size="sm" className="min-h-11" onClick={onRefresh}>Refresh</Button>
-          {data.source === "frozen" && campaign.status === "finished" && snapshot && (
+          {frozenSnapshot && campaign.status === "finished" && (
             <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
           )}
         </div>
@@ -100,16 +105,47 @@ function Recording({ data }: { data: CampaignPageResponse }) {
   );
 }
 
-export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void }) {
+/** What the page adds around one read: the picker, the notes, the repository that it is recalculating for, and the
+ * header's own read (the campaign-wide one, which the picker's options also come from). */
+type Around = {
+  picker?: ReactNode; notes?: string[]; repository?: string | null; header?: CampaignPageResponse | null;
+  waiting?: string | null; // a read is pending: no figure of another view is shown meanwhile
+  failed?: string | null; // the read of this repository failed: a retryable state within the chosen scope
+};
+
+export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
   const data = state.data;
-  if (!data) {
+  // The header describes the response that supplied the figures on screen, so its snapshot time is theirs. Only while no
+  // such response exists does it use the campaign-wide read, and then without a snapshot time.
+  const head = data ?? around.header;
+  if (!head) {
     return state.refreshing && !state.error
       ? <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>
       : <ReadStatus state={state} missing="campaign" back={{ to: "/insights/retrospectives", label: "Back to Retrospectives" }} />;
   }
+  const notes = (around.notes ?? []).map((note) => <p key={note} role="note" className="rounded border p-3 text-sm wrap-anywhere">{note}</p>);
+  if (around.waiting || around.failed) {
+    return (
+      <div className="space-y-4">
+        <Header data={{ ...head, snapshot: null }} onRefresh={onRefresh} picker={around.picker} />
+        {notes}
+        {around.failed ? (
+          <p role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
+            <span className="min-w-0 wrap-anywhere">
+              The snapshot of {around.failed} could not be read{state.error ? `: ${state.error.message}` : ""}.{state.retrying ? " The page tries again." : ""}
+            </span>
+            <Button variant="outline" size="sm" onClick={onRefresh}>Retry</Button>
+          </p>
+        ) : <p role="status" className="rounded border p-3 text-sm wrap-anywhere">{around.waiting}</p>}
+      </div>
+    );
+  }
+  if (!data) return <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>;
   return (
     <div className="space-y-4">
-      <Header data={data} onRefresh={onRefresh} />
+      <Header data={head} onRefresh={onRefresh} picker={around.picker} />
+      {around.repository && <RepositoryNote repository={around.repository} />}
+      {notes}
       {state.error && (
         <p role="status" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
           <span><strong>Showing the snapshot of {data.snapshot ? formatServerTime(data.snapshot.as_of, { timeStyle: "short" }) : "an earlier read"}.</strong> The latest read failed.</span>
@@ -118,15 +154,17 @@ export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPa
       )}
       {data.snapshot === null ? (
         <p className="rounded border p-3 text-sm">
-          No snapshot is available for this campaign: {NO_SNAPSHOT[data.reason ?? "no_snapshot"] ?? (data.reason ?? "no snapshot recorded").replaceAll("_", " ")}.
+          {data.reason === "repository_view_not_stored"
+            ? "The repository view is not stored for a finished campaign. Choose All repositories to read the campaign's frozen snapshot."
+            : <>No snapshot is available for this campaign: {NO_SNAPSHOT[data.reason ?? "no_snapshot"] ?? (data.reason ?? "no snapshot recorded").replaceAll("_", " ")}.</>}
         </p>
       ) : (
         <>
           <Recording data={data} />
-          <CampaignTiles snapshot={data.snapshot} />
+          <CampaignTiles snapshot={data.snapshot} teamWide={data.scope?.kind === "repository"} />
           <CampaignTimeWent time={data.snapshot.time_went} />
           {data.source === "frozen"
-            ? <CampaignLessons lessons={data.snapshot.lessons} />
+            ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
             : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />}
           <CampaignFlow snapshot={data.snapshot} teamId={data.campaign.team?.id} />
           <CampaignCI ci={data.snapshot.ci} />
@@ -138,11 +176,69 @@ export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPa
   );
 }
 
+// The route's own owner/name rule (backend campaign_page_service.REPOSITORY_PATTERN): only a value that fits it is sent.
+const usableRepository = (name: string) => name.length <= 200 && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name);
+
 export function CampaignPage() {
   const { campaignId } = useParams();
   // A campaign id is a positive whole number. Anything else cannot exist, so it sends no request.
   const valid = /^[1-9]\d{0,18}$/.test(campaignId ?? "");
-  const { refresh, ...state } = useObservation<CampaignPageResponse>(valid ? `factory/campaigns/${campaignId}/snapshot` : null);
+  const [params, setParams] = useSearchParams();
+  const raw = params.get("repository");
+  const scopeId = params.get("scope_id");
+  const chosen = raw !== null && usableRepository(raw) ? raw : null;
+  const base = valid ? `factory/campaigns/${campaignId}/snapshot` : null;
+  const whole = useObservation<CampaignPageResponse>(base);
+  const repo = useObservation<CampaignPageResponse>(base && chosen ? `${base}?repository=${encodeURIComponent(chosen)}` : null);
+  // Arriving from a repository filter (?scope_id=N): one read resolves the scope to its repository, which is then chosen.
+  const arriving = raw === null && scopeId !== null && /^[1-9]\d{0,9}$/.test(scopeId);
+  const detail = useObservation<RepositoryDetailResponse>(valid && arriving ? `factory/repositories/${scopeId}` : null);
+  const resolved = detail.data ? `${detail.data.repository.github.owner}/${detail.data.repository.github.name}` : null;
+  useEffect(() => {
+    if (!resolved) return;
+    setParams((current) => {
+      const next = new URLSearchParams(current);
+      next.delete("scope_id");
+      next.set("repository", resolved);
+      return next;
+    }, { replace: true });
+  }, [resolved, setParams]);
+
   if (!valid) return <p role="alert" className="rounded border border-destructive p-3 text-sm">{BAD}</p>;
-  return <CampaignView state={state} onRefresh={() => void refresh()} />;
+  const listed = whole.data?.snapshot?.repositories ?? null;
+  const names = [...new Set((listed ?? []).map((row) => row.repo))];
+  const option = chosen ? names.find((name) => name.toLowerCase() === chosen.toLowerCase()) ?? null : null;
+  // Only the route's own membership answer (404 repository_not_in_campaign) means that the campaign lacks the repository,
+  // also when an earlier read succeeded. Any other failure is an outage, not a refusal.
+  const notIncluded = chosen !== null && repo.error instanceof ApiHttpError && repo.error.status === 404 && repo.error.message === "repository_not_in_campaign";
+  const lookupFailed = arriving && detail.error !== null && detail.stopped; // a stopped error: the scope is unknown
+  const notes: string[] = [];
+  if (raw !== null && chosen === null) notes.push("The repository in the address is not valid. Showing the whole campaign.");
+  if (notIncluded) notes.push(`This campaign does not include ${chosen}. Showing the whole campaign.`);
+  if (lookupFailed) notes.push("The repository of this filter could not be found. Showing the whole campaign.");
+  const select = (value: string) => setParams((current) => {
+    const next = new URLSearchParams(current);
+    next.delete("scope_id");
+    if (value) next.set("repository", value);
+    else next.delete("repository");
+    return next;
+  });
+  const picker = names.length >= 2 || chosen !== null
+    ? <RepositoryPicker names={names} total={listed === null ? null : names.length} value={chosen !== null && !notIncluded ? option ?? chosen : ""} onChange={select} />
+    : undefined;
+  const showRepository = chosen !== null && !notIncluded;
+  const resolving = arriving && !lookupFailed; // the repository of the filter is not known yet
+  const { refresh: refreshWhole, ...wholeState } = whole;
+  const { refresh: refreshRepo, ...repoState } = repo;
+  const onRefresh = () => void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined]);
+  const state = showRepository ? repoState : wholeState;
+  const shown = option ?? chosen;
+  const scoped = showRepository && !repoState.data;
+  return (
+    <CampaignView state={state} onRefresh={onRefresh} around={{
+      picker, notes, header: wholeState.data, repository: showRepository && repoState.data ? shown : null,
+      waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
+      failed: !resolving && scoped && repoState.error ? shown : null,
+    }} />
+  );
 }
