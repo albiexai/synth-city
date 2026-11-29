@@ -1814,6 +1814,7 @@ async def recompute(db, campaign: Campaign, client, *, actor: dict, as_of: datet
                     observed_at: datetime | None = None) -> Snapshot:
     """Only the Director recomputes a frozen snapshot (design §9); it adds the next version beside the old ones.
 
+    By default, reuse version 1's cutoff so the Finish window never extends the measured period.
     Two concurrent recomputes each keep their version: a collision on the version takes the next one, reading
     nothing from the campaign after the rollback.
     """
@@ -1823,8 +1824,16 @@ async def recompute(db, campaign: Campaign, client, *, actor: dict, as_of: datet
     previous = await latest(db, campaign_id)
     if previous is None:
         raise campaigns.CampaignError("campaign_snapshot_not_frozen")
+    end = as_of
+    if end is None:
+        original = previous if previous.version == 1 else await _first(db, campaign_id)
+        if original is None:
+            raise campaigns.CampaignError("campaign_snapshot_cutoff_unavailable")
+        try:
+            end = datetime.fromisoformat(original.payload["as_of"])
+        except (KeyError, TypeError, ValueError):
+            raise campaigns.CampaignError("campaign_snapshot_cutoff_unavailable") from None
     now = datetime.now(UTC).replace(tzinfo=None)
-    end = as_of or campaign.finished_at or now
     # GitHub is read now (V1 review 6080664549): today's membership is never attributed to an earlier cutoff.
     snapshot = await build_snapshot(db, campaign, client, as_of=end, observed_at=observed_at or now, cached=False)
     if previous.payload.get("early_open_issues") is not None or previous.payload.get("lessons") is not None:
