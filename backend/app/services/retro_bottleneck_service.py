@@ -170,7 +170,9 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
     # #1565 audit B3 (design §5): under partial coverage the recorded stages are lower bounds; when none of them, nor
     # time whose actor is unknown, reaches the thresholds, the window says so and names its largest stage, with its
     # coverage. Nothing recorded, or unnamed time that would qualify, stays unknown.
-    below = coverage == "full" or bool(rows) and not any(
+    # V2 review (PR #1566): a ranked group whose recorder is not installed is never ranked, so "none above the
+    # thresholds" would be "none" where the truth is unknown; every ranked group must be in the ranking.
+    below = coverage == "full" or bool(rows) and included_groups == set(RANKED_GROUPS) and not any(
         qualifies(len(samples[key]), totals[key] / denominator) for key in totals if key[2] == "unknown")
     return BottleneckWindow(
         window=window, label=label, started_at=_utc(start), as_of=_utc(as_of), coverage=coverage,

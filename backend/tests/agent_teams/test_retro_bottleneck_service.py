@@ -100,6 +100,16 @@ def test_incomplete_evidence_has_unknown_or_lower_bound_results():
         "unavailable", None, ["no_attempts_in_window"])
 
 
+def test_a_ranked_group_that_is_not_recorded_keeps_the_window_unknown():
+    # V2 review (PR #1566): long decision waits with the waiting recorder not installed, beside five short reviews;
+    # the waits are never ranked, so the window cannot say that nothing is above the thresholds
+    source = [attempt(issue, ("waiting", "decision", "leader", 0, 500), ("process", "review", "V1", 500, 510))
+              for issue in range(4)]  # four reviews: below the five-item minimum, so no recorded stage qualifies
+    result = rankings(source, {"waiting": "unavailable", "process": "full"}, ["missing_wait_recording"]).whole_campaign
+    assert result.state == "unknown"
+    assert result.largest_observed.actor == "V1"
+
+
 def test_unidentified_actor_contributes_to_total_without_becoming_a_ranked_actor():
     source = [attempt(issue, ("waiting", "decision", "unknown", 500, 595),
                       ("process", "review", "V1", 595, 600)) for issue in range(5)]
