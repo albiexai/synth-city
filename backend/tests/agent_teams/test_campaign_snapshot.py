@@ -1009,13 +1009,16 @@ async def test_friction_uses_scoped_merge_path_waits_and_errors_through_the_cuto
 
     before = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     assert before.friction.hand_merges.value is None
-    assert before.friction.decision_waits.value == 2 and before.friction.decision_wait_seconds.value == 30
+    # v4.4.1: the Leader's decision (20 s) is a decision wait; the Mail wait (10 s) is waiting on someone in where the
+    # time went, not a decision (it used to make this 2 waits and 30 s)
+    assert before.friction.decision_waits.value == 1 and before.friction.decision_wait_seconds.value == 20
+    assert any(stage.stage == "mail" for stage in before.time_went.stages)
     # #1565 item 15 (audit T4): the median and the longest wait, with the same n and coverage as the total
     friction = before.friction
-    assert (friction.decision_wait_median_seconds.value, friction.decision_wait_longest_seconds.value) == (15, 20)
+    assert (friction.decision_wait_median_seconds.value, friction.decision_wait_longest_seconds.value) == (20, 20)
     for sample in (friction.decision_wait_median_seconds, friction.decision_wait_longest_seconds):
         assert (sample.sample_count, sample.coverage, sample.unknown_reasons) == (
-            2, friction.decision_wait_seconds.coverage, friction.decision_wait_seconds.unknown_reasons)
+            1, friction.decision_wait_seconds.coverage, friction.decision_wait_seconds.unknown_reasons)
     payload = before.model_dump(mode="json")
     payload["friction"].pop("decision_wait_median_seconds")
     payload["friction"].pop("decision_wait_longest_seconds")
