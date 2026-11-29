@@ -2,8 +2,8 @@
 layout: home
 hero:
   name: Albiex Synth City
-  text: Observe work. Review interventions.
-  tagline: A self-hosted workspace for bounded coding-agent attempts on GitHub issues
+  text: Self-directing AI product teams
+  tagline: Choose what to build. Your AI teams organise the work among themselves, and you, the Director, stay in charge.
   actions:
     - theme: brand
       text: Start with work
