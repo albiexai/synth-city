@@ -1,14 +1,13 @@
 """Preserve approved work during a bounded observation gap. Never infer progress."""
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, exists, or_, select, update
 
 from app.models.database import (
     AgentPaneBinding, AgentTeamSlot, GithubApprovalRequest, GithubAttemptScopeRevision,
@@ -16,6 +15,8 @@ from app.models.database import (
     MailPaneLifecycle, MailTeamMember, TeamGithubScope,
 )
 from app.services import agent_activity_service as activity
+from app.services import decision_wait_service as decision_waits
+from app.services import factory_audit_service as audit
 from app.services.factory_delivery_policy import effective_policy
 from app.services.github_approval_service import github_approval_service
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
@@ -29,6 +30,63 @@ _GAPS = {"observation_unavailable", "observation_incomplete", "native_log_unavai
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def observation_wait_key(item):
+    nudge = item.continuation_nudged_at if item.active_scope_revision else item.last_nudge_at
+    return _digest([item.id, item.dispatch_nonce, item.active_scope_revision, nudge]) if nudge else None
+
+
+def blocking_observation_wait(item, now):
+    record = GithubOwnerObservationPause
+    return exists(select(record.id).where(
+        record.work_item_id == item.id,
+        or_(record.status == "paused", and_(record.status == "waiting",
+            record.wait_key == observation_wait_key(item), record.deadline > now)),
+    ))
+
+
+async def _end_waiting(db, *conditions, now, outcome):
+    record = GithubOwnerObservationPause
+    ended = (await db.execute(update(record).where(
+        record.status == "waiting", *conditions,
+    ).values(status="ended").returning(record.id, record.work_item_id))).all()
+    for pause_id, item_id in ended:
+        await audit.record_event(
+            db, event_kind="observation_wait_ended", source="owner_observation_pause._end_waiting",
+            occurred_at=now, actor=audit.derive_actor(actor_kind="system"), item_id=item_id,
+            operation_id=f"observation_wait_ended:{pause_id}", action_outcome=outcome,
+            before_values={"status": "waiting"}, after_values={"status": "ended", "wait_pause_id": pause_id},
+        )
+
+
+async def end_waiting_after_contact(db, item_id, now):
+    """Use only after a fenced owner-contact update in the same transaction."""
+    await _end_waiting(db, GithubOwnerObservationPause.work_item_id == item_id,
+                       now=now, outcome="contact_renewed")
+
+
+async def expire_waiting_observations(db, scope_id, *item_filters, now):
+    """Retire superseded waits while the current wait can still become an operator pause."""
+    record = GithubOwnerObservationPause
+    work = GithubWorkItem
+    expired = and_(record.status == "waiting", record.deadline <= now)
+    items = (await db.execute(select(
+        work.id, work.dispatch_status, work.dispatch_nonce, work.active_scope_revision,
+        work.last_nudge_at, work.continuation_nudged_at,
+    ).where(work.scope_id == scope_id, *item_filters, exists(select(record.id).where(
+        record.work_item_id == work.id, expired,
+    ))))).all()
+    for item in items:
+        key = observation_wait_key(item) if item.dispatch_status == "dispatched" else None
+        same_context = exists(select(work.id).where(
+            work.id == item.id, work.scope_id == scope_id, *item_filters,
+            work.dispatch_status == item.dispatch_status, work.dispatch_nonce == item.dispatch_nonce,
+            work.active_scope_revision == item.active_scope_revision, work.last_nudge_at == item.last_nudge_at,
+            work.continuation_nudged_at == item.continuation_nudged_at,
+        ))
+        await _end_waiting(db, record.work_item_id == item.id, record.deadline <= now,
+                           record.wait_key != key, same_context, now=datetime.utcnow(), outcome="expired")
 
 
 def _values(row, omitted=()):
@@ -239,22 +297,19 @@ async def handle_observation_gap(db, scope, item):
     try:
         expected, _workspace, _session = await bound_authority(db, scope, item)
         inspected = True
-        try:
-            values = await asyncio.wait_for(activity.observe_private_team(db, scope.preset_id, 256), timeout=2)
-            observed = values.get(item.owner_slot_id)
-            gap = observed is not None and observed.state == "unknown" and observed.reason in _GAPS
-        except (TimeoutError, OSError, ValueError):
-            gap = True  # Identity must still pass the independent bound checks below.
+        values = await activity.observe_poll_team(db, scope.preset_id, timeout=2, source="owner_observation_gap")
+        observed = values.get(item.owner_slot_id) if values is not None else None
+        # An unavailable read still needs the independent bound checks below.
+        gap = values is None or (observed is not None and observed.state == "unknown" and observed.reason in _GAPS)
         await _lock_item(db, item)
-        current, _workspace, _session = await bound_authority(db, scope, item)
+        current, _workspace, session = await bound_authority(db, scope, item)
         if current != expected or item.dispatch_status != "dispatched":
             raise ValueError("observation_pause_context_changed")
         if not gap:
             return False
-        nudge = item.continuation_nudged_at if item.active_scope_revision else item.last_nudge_at
-        if nudge is None:
+        key = observation_wait_key(item)
+        if key is None:
             raise ValueError("observation_pause_nudge_missing")
-        key = _digest([item.id, item.dispatch_nonce, item.active_scope_revision, nudge])
         record = await db.scalar(select(GithubOwnerObservationPause).where(GithubOwnerObservationPause.wait_key == key))
         now = datetime.utcnow()
         if record is None:
@@ -271,6 +326,10 @@ async def handle_observation_gap(db, scope, item):
             item.escalation_reason = REASON
             item.status_note = "Native observation is unavailable. The approved owner is preserved. Inspect the recorded observation pause before resuming."
             item.updated_at = now
+            # #1338: the owner now waits for the operator to resume this pause.
+            await decision_waits.record_pause_wait_started(
+                db, record, item_id=item.id, owner_member_id=session.member_id,
+                source="owner_observation_pause.handle_observation_gap")
         await db.commit()
         if record.status == "paused" and record.notice_status == "pending":
             from app.services.github_dispatch_service import github_dispatch_service
@@ -300,8 +359,11 @@ async def handle_observation_gap(db, scope, item):
         return inspected
 
 
-async def resume_observation_pause(db, item, scope, pause_id, reason):
-    """An operator resumes only the unchanged recorded pause. No new approval is created."""
+async def resume_observation_pause(db, item, scope, pause_id, reason, actor=None):
+    """An operator resumes only the unchanged recorded pause. No new approval is created.
+
+    #1338: ``actor`` is the authenticated caller's, recorded on the wait's end; none stays unknown.
+    """
     record = await db.get(GithubOwnerObservationPause, pause_id, populate_existing=True)
     if record is None or record.work_item_id != item.id:
         raise ValueError("observation_pause_not_found")
@@ -335,6 +397,9 @@ async def resume_observation_pause(db, item, scope, pause_id, reason):
     item.updated_at = now
     record.resume_context_key = _digest([item.id, item.dispatch_nonce, item.owner_slot_id,
                                         item.active_scope_revision, item.last_nudge_at])
+    await decision_waits.record_pause_wait_ended(
+        db, pause_id=record.id, item_id=item.id, outcome="resumed", ended_at=now, actor=actor,
+        source="owner_observation_pause.resume_observation_pause")
     await db.commit()
     return {"pause_id": record.id, "status": "resumed", "resumed_at": now.isoformat()}
 

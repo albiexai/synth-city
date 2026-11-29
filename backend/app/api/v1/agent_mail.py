@@ -41,6 +41,8 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.models.schemas import (
+    IssueDifficultyProvenance,
+    IssueDifficultyWrite,
     AgentMailInstallStatus,
     AgentMailSnippets,
     GithubApprovalRequestResponse,
@@ -72,10 +74,14 @@ from app.services.github_effort_limit_service import effort_limit_service
 from app.services.mail_redaction import redact_lease_message, redact_lease_thread
 from app.services.github_approval_service import (
     GithubApprovalError,
+    GithubPlanRefusalRecorded,
     github_approval_service,
 )
 
 logger = logging.getLogger(__name__)
+
+from app.services.github_coordination_service import CoordinationError
+from app.services.github_issue_difficulty_service import set_issue_difficulty
 
 router = APIRouter()
 
@@ -95,7 +101,8 @@ async def watch_required_checks(request: MailRequiredCheckWatchCreate,
         await db.rollback()
         raise HTTPException(status_code=409, detail=str(exc) if str(exc) in {
             "full_head_required", "stale_check_watch_context", "named_required_checks_required",
-            "current_pr_head_required", "check_watch_policy_changed", "reviewer_not_current_team_member"
+            "current_pr_head_required", "check_watch_policy_changed", "reviewer_not_current_team_member",
+            "settled_head_amendment_required",
         } else "check_watch_unavailable") from None
 
 async def require_mail_director(
@@ -450,6 +457,9 @@ async def _persist_initial_approval(
         response = _approval_response(approval)
         await db.commit()
         return response
+    except GithubPlanRefusalRecorded as exc:
+        await db.commit()
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except GithubApprovalError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except MailAuthorityError as exc:
@@ -540,6 +550,20 @@ async def preflight_request(
     return {**result.as_dict(), "effort": effort_limit_service.effort_view(item, scope)}
 
 
+@router.put("/work-items/{work_item_id}/difficulty", response_model=IssueDifficultyProvenance)
+async def set_leader_issue_difficulty(
+    work_item_id: int,
+    request: IssueDifficultyWrite,
+    session: MailAgentSession = Depends(require_mail_session),
+    db: AsyncSession = Depends(get_db),
+):
+    require_current_mail_session(session)
+    try:
+        return await set_issue_difficulty(db, work_item_id, request.difficulty, source="leader", session=session)
+    except CoordinationError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc
+
+
 @router.post(
     "/approval-requests",
     response_model=GithubApprovalRequestResponse,
@@ -624,6 +648,7 @@ async def decide_work_item(
     decision_scope_id = item.scope_id
     decided = False
     escalated_rejection = item.dispatch_status == "escalated" and request.decision == "rejected"
+    reroute = request.reassign_to_slot_id is not None
     try:
         approval, _decided = await github_approval_service.decide(
             db,
@@ -633,10 +658,11 @@ async def decide_work_item(
             reason=request.reason,
             request_id=request.approval_request_id,
             actor=actor,
+            reassign_to_slot_id=request.reassign_to_slot_id,
         )
         decided = True
         decision_delivery_key = f"github-approval:{approval.id}:decision"
-        decision_message = github_approval_service.initial_decision_message(approval)
+        decision_message = github_approval_service.initial_decision_message(approval, request.reassign_to_slot_id)
         linked_message = None
         if approval.decision_message_id is not None:
             linked_message = await db.get(MailMessage, approval.decision_message_id)
@@ -645,7 +671,7 @@ async def decide_work_item(
                 or linked_message.delivery_key != decision_delivery_key
             ):
                 raise GithubApprovalError("approval_decision_link_mismatch")
-        if escalated_rejection and linked_message is not None:
+        if (reroute or escalated_rejection) and linked_message is not None:
             if not await agent_mail_service._same_delivery(
                 db, linked_message, decision_message, sender_actor_id=None, sender_type="member",
                 operator_authorized=False,
@@ -669,7 +695,7 @@ async def decide_work_item(
             db, actor=actor, scope_id=decision_scope_id, item_id=decision_item_id,
             request_id=request.approval_request_id, outcome="applied",
             reason="decision notice delivered")
-        if not escalated_rejection:
+        if not (reroute or escalated_rejection):
             await github_dispatch_service.apply_approval_decision(
                 db,
                 item,
@@ -685,6 +711,8 @@ async def decide_work_item(
         )
     except Exception as exc:
         if not decided:
+            if reroute:
+                await db.rollback()
             if isinstance(exc, GithubApprovalError) and exc.status_code != 404:
                 # C09: an authenticated decision refusal is recorded.
                 await factory_audit_service.record_observation(

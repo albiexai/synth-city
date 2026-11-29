@@ -11,6 +11,10 @@ import {
   ContinuationPolicyDialog, ScopeDialog,
   type PolicyDialogState, type ScopeDialogState,
 } from './ScopeSettingsDialogs'
+import { DeliveryPolicyDialog } from './DeliveryPolicyDialog'
+import { RequiredChecksDialog } from './RequiredChecksDialog'
+import { useDeliveryRevisions } from './useDeliveryPolicy'
+import { ScopeLimitsDialog } from './ScopeLimitsDialog'
 import { authStatus } from './scopeAuthStatus'
 import { useScopeSettings } from './useScopeSettings'
 
@@ -47,15 +51,26 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
  * confirmation moved here from the Autonomy tab (#536), with the same
  * requests, Director key prompts and confirmations.
  */
-export function RepositorySettings({ scope, autonomyEnabled, refresh, onRemoved }: {
+export function RepositorySettings(props: SettingsProps) {
+  // Another repository starts with no drafts, no pending save and no revision state of the one before (V1 review 437).
+  return <RepositorySettingsBody key={props.scope.id} {...props} />
+}
+
+type SettingsProps = {
   scope: TeamGithubScope
   autonomyEnabled: boolean
   refresh: () => Promise<void>
   onRemoved: () => void
-}) {
+}
+
+function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: SettingsProps) {
   const { saveScope, savePolicy, removeScope, tokenDialog } = useScopeSettings({ refresh })
   const [scopeDialog, setScopeDialog] = useState<ScopeDialogState>(null)
   const [policyDialog, setPolicyDialog] = useState<PolicyDialogState>(null)
+  const [limitsOpen, setLimitsOpen] = useState(false)
+  const [checksOpen, setChecksOpen] = useState(false)
+  const [deliveryOpen, setDeliveryOpen] = useState(false)
+  const revisions = useDeliveryRevisions() // one view of the policy revision for both delivery policy dialogs
   const [scopeToRemove, setScopeToRemove] = useState<TeamGithubScope | null>(null)
   const [removalPending, setRemovalPending] = useState(false)
   const trigger = useRef<HTMLButtonElement | null>(null)
@@ -103,6 +118,49 @@ export function RepositorySettings({ scope, autonomyEnabled, refresh, onRemoved 
         )}
       </Section>
       <Section
+        title="Review hold and effort limit"
+        editLabel={`Edit review hold and effort limit for ${scope.repo_owner}/${scope.repo_name}`}
+        onEdit={(element) => { trigger.current = element; setLimitsOpen(true) }}
+      >
+        <Row label="Review hold label">{scope.review_hold_label ? <code>{scope.review_hold_label}</code> : 'No hold label'}</Row>
+        <Row label="Effort ceiling per item">{scope.max_item_effort_minutes ?? 120} minutes</Row>
+      </Section>
+      <Section
+        title="Required checks"
+        editLabel={`Edit required checks for ${scope.repo_owner}/${scope.repo_name}`}
+        onEdit={(element) => { trigger.current = element; setChecksOpen(true) }}
+      >
+        <Row label="Must succeed to merge">
+          {!scope.delivery_policy
+            ? 'Not available from this server'
+            : scope.delivery_policy.required_checks.length === 0
+              ? 'None named. A head with no check runs is not green.'
+              : (
+                <ul className="space-y-1">
+                  {scope.delivery_policy.required_checks.map((check) => (
+                    <li key={`${check.name}\u0000${check.app_slug}`}><code>{check.name}</code> · {check.app_slug}</li>
+                  ))}
+                </ul>
+              )}
+        </Row>
+        {scope.delivery_policy_revision !== undefined && <Row label="Policy revision">{scope.delivery_policy_revision}</Row>}
+      </Section>
+      <Section
+        title="Delivery policy"
+        editLabel={`Edit delivery policy for ${scope.repo_owner}/${scope.repo_name}`}
+        onEdit={(element) => { trigger.current = element; setDeliveryOpen(true) }}
+      >
+        {!scope.delivery_policy ? <Row label="Choices">Not available from this server</Row> : (
+          <>
+            <Row label="Broad checks">{scope.delivery_policy.broad_checks}</Row>
+            <Row label="Accepted base update">{scope.delivery_policy.accepted_base_update.replace('_', ' ')}</Row>
+            <Row label="Owner contact">{scope.delivery_policy.owner_contact}</Row>
+            <Row label="Caller inventory">{scope.delivery_policy.caller_inventory_required ? 'required' : 'not required'}</Row>
+            <Row label="Regression proof">{scope.delivery_policy.regression_proof_required ? 'required' : 'not required'}</Row>
+          </>
+        )}
+      </Section>
+      <Section
         title="Recovery"
         editLabel={`Edit recovery policy for ${scope.repo_owner}/${scope.repo_name}`}
         onEdit={(element) => { trigger.current = element; setPolicyDialog({ scope }) }}
@@ -139,6 +197,29 @@ export function RepositorySettings({ scope, autonomyEnabled, refresh, onRemoved 
         state={scopeDialog}
         onOpenChange={setScopeDialog}
         onSave={(input) => saveScope(scope.id, input as TeamGithubScopeUpdate)}
+        onReturnFocus={() => trigger.current?.focus()}
+      />
+      <ScopeLimitsDialog
+        scope={scope}
+        open={limitsOpen}
+        onOpenChange={setLimitsOpen}
+        refresh={refresh}
+        onReturnFocus={() => trigger.current?.focus()}
+      />
+      <RequiredChecksDialog
+        scope={scope}
+        revisions={revisions}
+        open={checksOpen}
+        onOpenChange={setChecksOpen}
+        refresh={refresh}
+        onReturnFocus={() => trigger.current?.focus()}
+      />
+      <DeliveryPolicyDialog
+        scope={scope}
+        revisions={revisions}
+        open={deliveryOpen}
+        onOpenChange={setDeliveryOpen}
+        refresh={refresh}
         onReturnFocus={() => trigger.current?.focus()}
       />
       <ContinuationPolicyDialog

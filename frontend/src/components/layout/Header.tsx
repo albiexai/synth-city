@@ -20,25 +20,18 @@ export function Header() {
   const status = useSystemStatus();
   const instance = status?.instance ?? null;
   const accentClasses = getInstanceAccentClasses(instance?.accent);
-  const { providers, selectedProviderId, selectedProvider } = useProviderContext();
-  const providerStatuses = providers
-    // /status carries the controller's Claude Code version; the registry is the one source of it (see withRegistryVersion).
-    .map((provider) => withRegistryVersion(status?.providers?.[provider.id] ?? provider, provider))
-    .filter((provider) => provider.installed || provider.id === selectedProviderId);
-  const summary = harnessSummary(providerStatuses);
+  const { providers, selectedProvider } = useProviderContext();
+  const summary = harnessSummary(providers.map(provider => withRegistryVersion({
+    ...provider,
+    version: status?.providers?.[provider.id]?.version ?? provider.version,
+  }, provider)), selectedProvider);
   useInstanceDocumentTitle(instance);
 
+  const instanceName = instance?.name_configured ? instance.name : instance?.short_hostname;
   const instanceTitle = instance
-    ? [
-        `Albiex Synth City instance: ${instance.name}`,
-        `Hostname: ${instance.hostname}`,
-        `Opened from: ${typeof window === "undefined" ? "unknown" : window.location.host}`,
-      ].join("\n")
+    ? `Albiex Synth City instance: ${instanceName} (host ${instance.hostname})`
+      + (instance.name_configured ? "" : " (name not configured; set SYNTH_CITY_INSTANCE_NAME)")
     : undefined;
-
-  if (providerStatuses.length === 0 && selectedProvider) {
-    providerStatuses.push(withRegistryVersion(status?.providers?.[selectedProviderId] ?? selectedProvider, selectedProvider));
-  }
 
   return (
     <header className={cn("border-b border-t-4 bg-background", instance ? accentClasses.headerBorder : "border-t-transparent")}>
@@ -49,7 +42,7 @@ export function Header() {
             alt="Albiex Synth City"
             className="h-10 w-auto shrink-0"
           />
-          <p className="hidden text-xs text-muted-foreground sm:block">Your local agent command centre</p>
+          <p className="hidden text-xs text-muted-foreground sm:block">Self-directing AI product teams</p>
         </div>
         <div className="flex min-w-0 items-center gap-1 sm:gap-2">
           {!status && (
@@ -62,14 +55,16 @@ export function Header() {
                 <Badge
                   variant="outline"
                   className={cn("min-w-0 gap-1 text-xs max-w-48 truncate", accentClasses.badge)}
+                  role="group"
+                  aria-label={instanceTitle}
                   title={instanceTitle}
                 >
-                  <Server className="h-3 w-3 shrink-0" />
+                  <Server className="h-3 w-3 shrink-0" aria-hidden="true" />
                   <span className={cn("h-2 w-2 rounded-full shrink-0", accentClasses.dot)} />
-                  <span className="truncate">{instance.name}</span>
+                  <span className="truncate">{instanceName}</span>
                 </Badge>
               )}
-              {providerStatuses.length > 0 && (
+              {providers.length > 0 && (
                 <Link
                   to="/harnesses"
                   title={summary.title}

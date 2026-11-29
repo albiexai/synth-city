@@ -140,6 +140,22 @@ async def test_threshold_follows_the_setting(db, monkeypatch, seconds, age, repo
 
 
 @pytest.mark.asyncio
+async def test_unanswered_request_uses_only_its_teams_override(db):
+    now = datetime.now(timezone.utc)
+    team, people = await make_team(db)
+    other, other_people = await make_team(db, name="Other")
+    request = await add_request(db, people[0], people[1], age=120, base=now.replace(tzinfo=None))
+    await add_request(db, other_people[0], other_people[1], age=120, base=now.replace(tzinfo=None))
+    team.mail_request_unanswered_seconds = 60
+    await db.commit()
+    assert ids(await observe(db, team, states(people), now=now)) == [request.id]
+    assert ids(await observe(db, other, states(other_people), now=now)) == []
+    team.mail_request_unanswered_seconds = None
+    await db.commit()
+    assert ids(await observe(db, team, states(people), now=now)) == []
+
+
+@pytest.mark.asyncio
 async def test_the_setting_defaults_to_twenty_minutes_and_is_bounded():
     from app.config import Settings
 
@@ -937,7 +953,8 @@ async def test_three_incoherent_attempts_fail_closed(db, monkeypatch):
 async def test_a_failed_early_projection_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
     team, people = await bound_fixture(db, monkeypatch, pid=19506)
     service = MailRequestStallService()
-    service.deadline_seconds = 0.5
+    if failure == "timeout":
+        service.deadline_seconds = 0.5
     original, calls = service._coherent_snapshot, []
 
     async def failing(*args):
@@ -1738,14 +1755,51 @@ async def test_the_summary_native_await_itself_stops_at_the_stall_budget(db, mon
 
 @pytest.mark.asyncio
 async def test_an_earlier_summary_deadline_caps_the_stall_observation(db, monkeypatch):
+    from app.services import agent_team_summary_service as summary_module
+    from app.services import mail_request_stall_service as stall_module
+
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
     fake_native(monkeypatch, people)
-    stall = slow_stall_mail_phase(monkeypatch, 2.0)
+
+    clock = SimpleNamespace(now=100.0)
+    loop = SimpleNamespace(time=lambda: clock.now)
+
+    async def wait_without_wall_timer(awaitable, *, timeout):
+        return await awaitable
+
+    # Keep pytest and SQLite on the real loop while both services use the same clock.
+    virtual_asyncio = SimpleNamespace(get_running_loop=lambda: loop, wait_for=wait_without_wall_timer)
+    monkeypatch.setattr(summary_module, "asyncio", virtual_asyncio)
+    monkeypatch.setattr(stall_module, "asyncio", virtual_asyncio)
+    stall = stall_module.mail_request_stall_service
     monkeypatch.setattr(stall, "deadline_seconds", 5.0)
-    summary, elapsed = await summary_for(db, monkeypatch, people, team, observation_seconds=0.5)
-    assert elapsed < 1.5
+    observation_seconds = 0.5
+    summary_deadline = clock.now + observation_seconds
+    capture_baseline, observe_stalls = stall.capture_baseline, stall.observe
+
+    async def capture_capped_baseline(db, preset_id, deadline):
+        assert deadline == summary_deadline
+        return await capture_baseline(db, preset_id, deadline)
+
+    class SlowAttention(_Attention):
+        async def summary(self, *args, **kwargs):
+            # Time spent outside the stall observation must still count against the summary deadline.
+            await asyncio.sleep(0.02)
+            clock.now += 0.125
+            return await super().summary(*args, **kwargs)
+
+    async def observe_after_delay(*args, deadline, **kwargs):
+        assert deadline == summary_deadline
+        await asyncio.sleep(0.02)
+        clock.now += 2.0
+        return await observe_stalls(*args, deadline=deadline, **kwargs)
+
+    monkeypatch.setattr(stall, "capture_baseline", capture_capped_baseline)
+    monkeypatch.setattr(stall, "observe", observe_after_delay)
+    summary, _ = await summary_for(db, monkeypatch, people, team, attention=SlowAttention(),
+                                   observation_seconds=observation_seconds)
     view = summary.supervisor_observation.unanswered_requests
     assert view.items == [] and view.complete is False and view.reason == "stall_timeout"
 

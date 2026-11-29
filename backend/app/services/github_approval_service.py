@@ -4,13 +4,14 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 from weakref import WeakValueDictionary
 
 import httpx
-from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -30,8 +31,9 @@ from app.models.database import (
     MailTeamMember,
     TeamGithubScope,
 )
-from app.models.schemas import MailMessageCreate
+from app.models.schemas import CONTINUABLE_ESCALATIONS, ROLE_TRIM, MailMessageCreate, TeamGithubScopeSafetyBounds
 from app.services import companion_paths, request_preflight
+from app.services import decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
 from app.services.continuation_phase_guidance import PHASE_GUIDANCE
@@ -41,21 +43,34 @@ from app.services.github_app_auth_service import (
     github_app_auth_service,
 )
 from app.services.github_client import GithubClientResponseError, github_client
+from app.services.github_plan_refusal_service import (
+    PLAN_LIMIT_REFUSAL, clear_plan_refusal, record_plan_refusal,
+)
 from app.services.github_recovery_gate import configured_recovery_only_attempt
 from app.services.sqlite_busy_retry import SqliteBusyExhausted, retry_when_busy
 
 
-CONTINUABLE_ESCALATIONS = frozenset(
-    {
-        "retry_count_exhausted",
-        "plan_blocked",
-        "owner_idle_timeout",
-        "owner_offline",
-        "leader_offline",
-        "leader_ack_timeout",
-        "continuation_revision_exhausted",
-    }
-)
+logger = logging.getLogger(__name__)
+
+
+def continuation_reasons(scope):
+    configured = getattr(scope, "continuation_allowed_reasons", None)
+    return CONTINUABLE_ESCALATIONS if configured is None else CONTINUABLE_ESCALATIONS.intersection(configured)
+
+
+def continuation_policy_matches(scope):
+    return exists(select(TeamGithubScope.id).where(
+        TeamGithubScope.id == scope.id, TeamGithubScope.continuation_enabled == scope.continuation_enabled,
+        TeamGithubScope.continuation_allowed_reasons == scope.continuation_allowed_reasons,
+    ))
+
+
+def reviewer_role_matches(roles):
+    if roles is None:
+        return true()
+    return func.lower(func.trim(AgentTeamSlot.role, ROLE_TRIM)).in_(roles)
+
+
 _CONTINUATION_ACTIONS = frozenset(
     {
         "edit_production",
@@ -90,18 +105,17 @@ _HOSTED_ONLY_LOCAL_BUILD = re.compile(
 _TOOL_FALLBACK_KEYS = frozenset(
     {"target", "if_missing", "package", "revert_required"}
 )
-# Only amendments the Leader approved count toward the first limit; a rejected request does not spend the owner's
-# correction budget. The second limit caps requests of any outcome so a flood still stops.
-MAX_SCOPE_AMENDMENTS = 3
-MAX_SCOPE_AMENDMENT_REQUESTS = 8
-MAX_AMENDMENT_ADDED_PATHS = 16
 
 
 class GithubApprovalError(ValueError):
-    def __init__(self, detail: str, *, status_code: int = 409):
+    def __init__(self, detail: str | dict[str, str], *, status_code: int = 409):
         self.detail = detail
         self.status_code = status_code
         super().__init__(detail)
+
+
+class GithubPlanRefusalRecorded(GithubApprovalError):
+    """The submitting API can commit this refusal without admitting a plan."""
 
 
 async def _record_decision_fact(
@@ -510,7 +524,7 @@ class GithubApprovalService:
         context["scope"] = {key: getattr(scope, key) for key in (
             "id", "preset_id", "repo_owner", "repo_name", "github_auth_mode", "continuation_enabled",
             "max_scope_paths", "max_scope_commands", "max_continuation_revisions",
-            "max_continuation_failed_heads", "max_failed_heads_per_revision")}
+            "max_continuation_failed_heads", "max_failed_heads_per_revision", "verifier_roles")}
         if escalated_review:
             context["escalation_reason"] = item.escalation_reason
         if not await db.scalar(select(exists(select(GithubWorkItem.id).where(
@@ -618,22 +632,38 @@ class GithubApprovalService:
                     approved, root, delivery_key=f"github-approval:{approved.id}:request")
                     or item.ack_received_at is None and not history):
                 raise GithubApprovalError("amendment_baseline_unverifiable")
-            metadata = (root.payload or {}).get("plan_metadata") or {}
-            paths = self.initial_plan_paths(metadata)
-            # Only companions the server presented to the Leader are approved. The fingerprint, checked above,
-            # covers the metadata, and the server-rendered Mail body must show the same list. Old opaque
-            # metadata under the same key keeps the authority it always had.
+            try:
+                paths = self.linked_initial_plan_paths(root)
+            except GithubApprovalError as exc:
+                raise GithubApprovalError("amendment_baseline_unverifiable") from exc
             if paths is None:
                 raise GithubApprovalError("amendment_baseline_unverifiable")
-            companions = companion_paths.verified_companions(
-                metadata, (root.payload or {}).get("summary"), root.body_markdown)
-            paths = [*paths, *(companions or [])]
         if not isinstance(paths, list) or not paths or any(not isinstance(path, str) for path in paths):
             raise GithubApprovalError("amendment_baseline_unverifiable")
         paths = self._canonical_paths(paths)
         if any(path.endswith("/") for path in paths):
             raise GithubApprovalError("amendment_closed_file_paths_required")
         return paths
+
+    @classmethod
+    def linked_initial_plan_paths(cls, root: MailMessage) -> list[str] | None:
+        """Read the path authority of a request whose linked Mail fingerprint already matched."""
+        groups = cls.linked_initial_plan_path_groups(root)
+        return [*groups[0], *groups[1]] if groups is not None else None
+
+    @classmethod
+    def linked_initial_plan_path_groups(cls, root: MailMessage) -> tuple[list[str], list[str]] | None:
+        """Keep the named plan files separate from verified companions."""
+        payload = root.payload or {}
+        metadata = payload.get("plan_metadata")
+        if not isinstance(metadata, dict) or not {"allowed_paths", "paths"}.intersection(metadata):
+            return None
+        paths = cls.initial_plan_paths(metadata)
+        if paths is None:
+            raise GithubApprovalError("allowed_paths_invalid", status_code=400)
+        # Only the server-rendered companions presented to the Leader grant authority.
+        companions = companion_paths.verified_companions(metadata, payload.get("summary"), root.body_markdown)
+        return paths, companions or []
 
     @staticmethod
     def base_ref_matches(github_ref, dispatch_base_ref):
@@ -746,13 +776,14 @@ class GithubApprovalService:
         # older plain summary that mentions it still recovers its own revision above.
         if companion_paths.TRAILER_HEADER in owner_summary:
             raise GithubApprovalError("continuation_summary_reserved", status_code=400)
+        await db.refresh(scope, attribute_names=tuple(TeamGithubScopeSafetyBounds.model_fields), with_for_update=True)
         # The proposal shows the companions of every path it names, so the Leader approves them with it. The
         # expansion is recorded in the stored summary, bound by a digest.
         extras = [path for path in companion_paths.companions_for(named) if path not in named]
         if extras:
             paths = self._canonical_paths([*named, *extras])
             # #1039: the named paths keep the scope's limit (checked above); their companions have a bound of their own.
-            if len(extras) > companion_paths.MAX_COMPANION_PATHS:
+            if len(extras) > scope.max_companion_paths:
                 raise GithubApprovalError("continuation_path_limit_exceeded")
         # #1154: against the named paths with their companions, the set this revision will allow.
         self.check_withdrawals(base_paths, paths, proposal.get("withdrawn_paths") or [])
@@ -773,11 +804,11 @@ class GithubApprovalService:
         ))).all())
         amendments = [row for row in prior if row.origin_kind == "scope_amendment"]
         previous_added = {path for row in amendments for path in self._named_added(item, row)}
-        if sum(1 for row in amendments if row.approved_at is not None) >= MAX_SCOPE_AMENDMENTS:
+        if sum(1 for row in amendments if row.approved_at is not None) >= scope.max_scope_amendments:
             raise GithubApprovalError("amendment_count_limit")
-        if len(amendments) >= MAX_SCOPE_AMENDMENT_REQUESTS:
+        if len(amendments) >= scope.max_scope_amendment_requests:
             raise GithubApprovalError("amendment_request_limit")
-        if len(previous_added | (set(added) - set(extras))) > MAX_AMENDMENT_ADDED_PATHS:
+        if len(previous_added | (set(added) - set(extras))) > scope.max_amendment_added_paths:
             raise GithubApprovalError("amendment_added_path_limit")
         if len(prior) >= scope.max_continuation_revisions or (
                 sum(row.failed_head_count for row in prior) + max_failures > scope.max_continuation_failed_heads):
@@ -810,6 +841,8 @@ class GithubApprovalService:
             actor=proposal.get("actor") or audit.derive_actor(actor_kind="member", member_id=owner.id),
             scope_id=scope.id, item_id=item.id, request_id=request.id, revision_id=revision.id,
             request_kind="scope_amendment", decision="requested")
+        await decision_waits.record_wait_started(
+            db, request, request_kind="scope_amendment", source="github_approval_service.create_scope_amendment_request")
         final_context = dict(context)
         final_context.update(approval_round_count=request.approval_round, ack_received_at=None)
         await self.claim_healthy_scope_context(db, final_context)
@@ -852,6 +885,7 @@ class GithubApprovalService:
             raise GithubApprovalError("amendment_origin_unverifiable")
 
     async def validate_amendment_budget(self, db, item, scope, revision):
+        await db.refresh(scope, attribute_names=tuple(TeamGithubScopeSafetyBounds.model_fields), with_for_update=True)
         rows = list((await db.scalars(select(GithubAttemptScopeRevision).where(
             GithubAttemptScopeRevision.work_item_id == item.id,
             GithubAttemptScopeRevision.dispatch_nonce == item.dispatch_nonce))).all())
@@ -859,18 +893,18 @@ class GithubApprovalService:
         # Every amendment ever approved counts once, and the revision being decided or activated counts once even
         # though its own approved_at is already set when it is activated.
         counted = {row.id for row in amendments if row.approved_at is not None} | {revision.id}
-        if len(counted) > MAX_SCOPE_AMENDMENTS:
+        if len(counted) > scope.max_scope_amendments:
             raise GithubApprovalError("amendment_count_limit")
-        if len(amendments) > MAX_SCOPE_AMENDMENT_REQUESTS:
+        if len(amendments) > scope.max_scope_amendment_requests:
             raise GithubApprovalError("amendment_request_limit")
-        if len({path for row in amendments for path in self._named_added(item, row)}) > MAX_AMENDMENT_ADDED_PATHS:
+        if len({path for row in amendments for path in self._named_added(item, row)}) > scope.max_amendment_added_paths:
             raise GithubApprovalError("amendment_added_path_limit")
         named, companions = self._counted_paths(item, revision)
         if (len(rows) > scope.max_continuation_revisions
                 or sum(row.failed_head_count for row in rows) + revision.max_failed_heads > scope.max_continuation_failed_heads
                 or revision.max_failed_heads > scope.max_failed_heads_per_revision
                 or len(named) > scope.max_scope_paths
-                or len(companions) > companion_paths.MAX_COMPANION_PATHS
+                or len(companions) > scope.max_companion_paths
                 or len(revision.allowed_commands) > scope.max_scope_commands):
             raise GithubApprovalError("continuation_budget_exhausted")
 
@@ -953,6 +987,9 @@ class GithubApprovalService:
             actor=actor or audit.derive_actor(actor_kind="member", member_id=leader_id),
             scope_id=scope.id, item_id=item.id, request_id=request.id, revision_id=revision.id,
             request_kind="scope_amendment", decision=decision)
+        await decision_waits.record_wait_ended(
+            db, [request.id], outcome=decision, answered_by_member_id=leader_id, ended_at=now,
+            source="github_approval_service.decide_scope_amendment")
         await self.claim_healthy_scope_context(db, context)
         if revision.expires_at is not None and revision.expires_at <= datetime.utcnow():
             await db.rollback()
@@ -988,6 +1025,7 @@ class GithubApprovalService:
         ``actor`` is the trusted actor of the authenticated caller. Without
         it, the hold fact names the authenticated owner member only.
         """
+        await db.refresh(scope, attribute_names=["continuation_enabled", "continuation_allowed_reasons"])
         if not scope.continuation_enabled:
             raise GithubApprovalError("continuation_disabled")
         if item.scope_id != scope.id:
@@ -1002,8 +1040,9 @@ class GithubApprovalService:
             checkpoint_stage = "decision_hold"
         if item.dispatch_status != "escalated":
             raise GithubApprovalError("continuation_not_escalated")
-        if item.escalation_reason not in CONTINUABLE_ESCALATIONS:
+        if item.escalation_reason not in continuation_reasons(scope):
             raise GithubApprovalError("continuation_reason_not_allowed")
+        policy_matches = continuation_policy_matches(scope)
         if item.pr_number is None:
             raise GithubApprovalError("continuation_pr_required")
         if item.dispatch_nonce != dispatch_nonce:
@@ -1201,6 +1240,7 @@ class GithubApprovalService:
                 GithubWorkItem.owner_slot_id == authenticated_owner_slot_id,
                 GithubWorkItem.pr_number == item.pr_number,
                 GithubWorkItem.escalation_reason == item.escalation_reason,
+                policy_matches,
                 lease_exists,
             )
             .values(updated_at=GithubWorkItem.updated_at)
@@ -1263,6 +1303,8 @@ class GithubApprovalService:
                 request_kind="continuation",
                 decision="requested",
             )
+            await decision_waits.record_wait_started(
+                db, approval, source="github_approval_service.create_continuation_request")
             if checkpoint_stage is not None:
                 # C09: the decision hold is a persisted transition by the
                 # requesting owner, not an operator action.
@@ -1281,6 +1323,10 @@ class GithubApprovalService:
                     before_stage=None,
                     after_stage=checkpoint_stage,
                 )
+                # #1338: the owner now waits for the operator.
+                await decision_waits.record_hold_wait_started(
+                    db, request_id=approval.id, item_id=item.id, stage=checkpoint_stage,
+                    source="github_approval_service.create_continuation_request")
             await db.commit()
             await db.refresh(revision)
             await db.refresh(approval)
@@ -1629,6 +1675,9 @@ class GithubApprovalService:
         if request.status == "pending" and revision.status == "proposed":
             request.status = "expired"
             revision.status = "expired"
+            await decision_waits.record_wait_ended(
+                db, [request.id], outcome="expired", ended_at=revision.expires_at,
+                source="github_approval_service.expire_continuation_if_needed")
             root = None
             if request.request_message_id is not None:
                 root = await db.get(MailMessage, request.request_message_id)
@@ -1851,6 +1900,10 @@ class GithubApprovalService:
         revision: GithubAttemptScopeRevision,
     ) -> None:
         now = datetime.utcnow()
+        if request.status == "pending":
+            await decision_waits.record_wait_ended(
+                db, [request.id], outcome="superseded", ended_at=now,
+                source="github_approval_service.supersede_stale_continuation")
         if request.status in {"pending", "approved", "rejected"}:
             request.status = "superseded"
             request.superseded_at = now
@@ -2149,6 +2202,9 @@ class GithubApprovalService:
             return False
         await db.refresh(item)
         await db.refresh(request)
+        await decision_waits.record_wait_ended(
+            db, [request.id], outcome="superseded", ended_at=request.superseded_at,
+            source="github_approval_service.supersede_initial_for_timeout")
         if request.request_message_id is not None:
             await db.execute(update(MailMessage).where(
                 MailMessage.id == request.request_message_id,
@@ -2229,6 +2285,23 @@ class GithubApprovalService:
             raise GithubApprovalError("owner_cannot_approve_own_work", status_code=409)
         return owner, leader
 
+    async def _claim_initial_plan_item(self, db, item, owner) -> None:
+        claim = await db.execute(
+            update(GithubWorkItem)
+            .where(
+                GithubWorkItem.id == item.id,
+                GithubWorkItem.dispatch_nonce == item.dispatch_nonce,
+                GithubWorkItem.approval_round_count == item.approval_round_count,
+                GithubWorkItem.owner_slot_id == owner.team_slot_id,
+                GithubWorkItem.dispatch_status != "escalated",
+                _settled_handoff_condition(),
+            )
+            .values(updated_at=GithubWorkItem.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if claim.rowcount != 1:
+            raise GithubApprovalError("stale_approval_context")
+
     async def create_initial_request(
         self,
         db: AsyncSession,
@@ -2248,35 +2321,16 @@ class GithubApprovalService:
             raise GithubApprovalError("approval_round_not_open", status_code=409)
         if item.dispatch_status == "escalated":
             raise GithubApprovalError("item_escalated", status_code=409)
+        if item.handoff_state not in _SETTLED_HANDOFF_STATES:
+            raise GithubApprovalError("approval_handoff_pending")
         owner, leader = await self._current_participants(db, item)
         if owner.id != authenticated_owner_member_id:
             raise GithubApprovalError("not_item_owner", status_code=403)
-        # #938: the estimate becomes the item's effort limit; an estimate over the scope ceiling is refused here,
-        # before anything is written or any request is created.
-        effort_scope = await db.get(TeamGithubScope, item.scope_id)
-        try:
-            effort_limit = effort_limit_service.limit_for_plan(plan_metadata, effort_scope)
-        except EffortLimitError as exc:
-            raise GithubApprovalError(exc.code, status_code=exc.status_code) from exc
-
         if not commit:
             # Serialize the composing API before looking up pending/terminal
             # authority, including an already-linked replay. This also starts
             # SQLite's outer write transaction before any Mail savepoint.
-            claim = await db.execute(
-                update(GithubWorkItem)
-                .where(
-                    GithubWorkItem.id == item.id,
-                    GithubWorkItem.dispatch_nonce == item.dispatch_nonce,
-                    GithubWorkItem.approval_round_count == item.approval_round_count,
-                    GithubWorkItem.owner_slot_id == owner.team_slot_id,
-                    GithubWorkItem.dispatch_status != "escalated",
-                )
-                .values(updated_at=GithubWorkItem.updated_at)
-                .execution_options(synchronize_session=False)
-            )
-            if claim.rowcount != 1:
-                raise GithubApprovalError("stale_approval_context")
+            await self._claim_initial_plan_item(db, item, owner)
 
         request_fingerprint = self.initial_request_fingerprint(
             summary=summary,
@@ -2291,17 +2345,8 @@ class GithubApprovalService:
             "request_fingerprint": request_fingerprint,
         }
         pending = await self.current_pending(db, item.id)
-        if pending is not None:
-            if self._same_request(pending, **identity):
-                return pending, False
-            if not self._attempt_identity_changed(
-                pending,
-                dispatch_nonce=item.dispatch_nonce,
-                approval_round=item.approval_round_count,
-                owner_member_id=owner.id,
-                leader_member_id=leader.id,
-            ):
-                raise GithubApprovalError("approval_request_already_pending")
+        if pending is not None and self._same_request(pending, **identity):
+            return pending, False
 
         terminal = await self.current_terminal_for_attempt(
             db,
@@ -2311,14 +2356,48 @@ class GithubApprovalService:
             owner_member_id=owner.id,
             leader_member_id=leader.id,
         )
+        if terminal is not None and self._same_request(terminal, **identity):
+            return terminal, False
+        pending_for_attempt = pending is not None and not self._attempt_identity_changed(
+            pending,
+            dispatch_nonce=item.dispatch_nonce,
+            approval_round=item.approval_round_count,
+            owner_member_id=owner.id,
+            leader_member_id=leader.id,
+        )
+
+        # Exact replays return above. Apply the current settings before any new
+        # request can change approval, Mail, or effort state.
+        effort_scope = await db.get(TeamGithubScope, item.scope_id, populate_existing=True)
+        try:
+            effort_limit = effort_limit_service.initial_plan_limit(plan_metadata, effort_scope)
+        except EffortLimitError as exc:
+            if exc.code != PLAN_LIMIT_REFUSAL:
+                raise GithubApprovalError(exc.code, status_code=exc.status_code) from exc
+            if commit:
+                await self._claim_initial_plan_item(db, item, owner)
+            await record_plan_refusal(
+                db, item, request_preflight.estimate_upper_bound(plan_metadata["estimate_active_minutes"]),
+                effort_limit_service.plan_estimate_limit(effort_scope),
+                already_admitted=pending_for_attempt or terminal is not None,
+            )
+            if commit:
+                await db.commit()
+            raise GithubPlanRefusalRecorded(
+                {"code": exc.code, "message": str(exc)}, status_code=exc.status_code,
+            ) from exc
+
+        if pending_for_attempt:
+            raise GithubApprovalError("approval_request_already_pending")
         if terminal is not None:
-            if self._same_request(terminal, **identity):
-                return terminal, False
             raise GithubApprovalError("approval_request_already_decided")
 
         if pending is not None:
             pending.status = "superseded"
             pending.superseded_at = datetime.utcnow()
+            await decision_waits.record_wait_ended(
+                db, [pending.id], outcome="superseded", ended_at=pending.superseded_at,
+                source="github_approval_service.create_initial_request")
             if pending.request_message_id is not None:
                 root = await db.get(MailMessage, pending.request_message_id)
                 if root is not None and root.request_status == "pending":
@@ -2347,6 +2426,7 @@ class GithubApprovalService:
                 GithubWorkItem.dispatch_nonce == item.dispatch_nonce,
                 GithubWorkItem.approval_round_count == item.approval_round_count,
                 GithubWorkItem.owner_slot_id == owner.team_slot_id,
+                _settled_handoff_condition(),
                 ~terminal_exists,
             )
             .values(updated_at=GithubWorkItem.updated_at, effort_estimate_minutes=effort_limit,
@@ -2378,6 +2458,9 @@ class GithubApprovalService:
         request = GithubApprovalRequest(work_item_id=work_item_id, **identity)
         db.add(request)
         try:
+            await clear_plan_refusal(db, work_item_id, identity["dispatch_nonce"])
+            await decision_waits.record_wait_started(
+                db, request, source="github_approval_service.create_initial_request")
             if commit:
                 await db.commit()
                 await db.refresh(request)
@@ -2407,13 +2490,14 @@ class GithubApprovalService:
         return request
 
     @staticmethod
-    def initial_decision_message(request):
+    def initial_decision_message(request, reassign_to_slot_id=None):
         return MailMessageCreate(kind="answer", sender_member_id=request.leader_member_id,
             thread_root_id=request.request_message_id, body_markdown=request.reason, decision=request.status,
             payload={"approval_request_id": request.id, "request_kind": request.request_kind,
-                "work_item_id": request.work_item_id})
+                "work_item_id": request.work_item_id,
+                **({"reassign_to_slot_id": reassign_to_slot_id} if reassign_to_slot_id is not None else {})})
 
-    async def _escalated_initial_rejection_conditions(self, db, item, request, owner, leader, actor):
+    async def _fenced_initial_decision_conditions(self, db, item, request, owner, leader, actor):
         scope = await db.get(TeamGithubScope, item.scope_id, populate_existing=True)
         if scope is None:
             raise GithubApprovalError("scope_not_found", status_code=404)
@@ -2427,7 +2511,7 @@ class GithubApprovalService:
                 request, root, delivery_key=f"github-approval:{request.id}:request"):
             raise GithubApprovalError("approval_request_link_mismatch")
         return (
-            GithubWorkItem.dispatch_status == "escalated",
+            GithubWorkItem.dispatch_status == item.dispatch_status,
             GithubWorkItem.scope_id == scope.id,
             GithubWorkItem.escalation_reason == item.escalation_reason,
             GithubWorkItem.launch_id == item.launch_id,
@@ -2449,6 +2533,9 @@ class GithubApprovalService:
             *self._attempt_actor_conditions(context),
         )
 
+    async def _escalated_initial_rejection_conditions(self, db, item, request, owner, leader, actor):
+        return await self._fenced_initial_decision_conditions(db, item, request, owner, leader, actor)
+
     async def decide(
         self,
         db: AsyncSession,
@@ -2459,6 +2546,7 @@ class GithubApprovalService:
         reason: str,
         request_id: int,
         actor: dict | None = None,
+        reassign_to_slot_id: int | None = None,
     ) -> tuple[GithubApprovalRequest, bool]:
         """Decide one initial-plan request as its designated Leader.
 
@@ -2469,6 +2557,21 @@ class GithubApprovalService:
 
         decision_item_id = item.id
         decision_scope_id = item.scope_id
+        reroute = reassign_to_slot_id is not None
+        if reroute:
+            from app.services.github_dispatch_service import _lock_dispatch_team, github_dispatch_service
+
+            if decision != "rejected":
+                raise GithubApprovalError("reroute_requires_rejection", status_code=400)
+            scope = await db.get(TeamGithubScope, decision_scope_id)
+            if scope is None:
+                raise GithubApprovalError("scope_not_found", status_code=404)
+            nonce, preset_id = item.dispatch_nonce, scope.preset_id
+            await _lock_dispatch_team(db, preset_id)
+            await db.refresh(scope)
+            await db.refresh(item, with_for_update=True)
+            if item.scope_id != decision_scope_id or scope.preset_id != preset_id or item.dispatch_nonce != nonce:
+                raise GithubApprovalError("stale_approval_context")
         request = await self.resolve_for_decision(
             db,
             item,
@@ -2487,9 +2590,11 @@ class GithubApprovalService:
         if request.request_message_id is None:
             raise GithubApprovalError("approval_request_delivery_pending")
         escalated_rejection = item.dispatch_status == "escalated" and decision == "rejected"
-        if escalated_rejection and (stop := hold_code()):
+        if (escalated_rejection or reroute) and (stop := hold_code()):
             raise GithubApprovalError(stop)
         if request.status != "pending":
+            if reroute:
+                raise GithubApprovalError("request_not_pending")
             if request.status not in {"approved", "rejected"}:
                 raise GithubApprovalError("request_not_pending")
             if request.status == decision and request.reason == reason:
@@ -2522,9 +2627,9 @@ class GithubApprovalService:
             GithubApprovalRequest.owner_member_id == owner.id,
             GithubApprovalRequest.leader_member_id == leader.id,
         )
-        if escalated_rejection:
-            item_conditions += await self._escalated_initial_rejection_conditions(
-                db, item, request, owner, leader, actor)
+        if escalated_rejection or reroute:
+            fence = self._fenced_initial_decision_conditions if reroute else self._escalated_initial_rejection_conditions
+            item_conditions += await fence(db, item, request, owner, leader, actor)
             request_conditions += (
                 GithubApprovalRequest.scope_revision_id.is_(None),
                 GithubApprovalRequest.request_message_id == request.request_message_id,
@@ -2534,6 +2639,14 @@ class GithubApprovalService:
             )
         else:
             item_conditions += (GithubWorkItem.dispatch_status != "escalated",)
+        if reroute:
+            item_conditions += (
+                GithubWorkItem.dispatch_status == "dispatched",
+                GithubWorkItem.active_scope_revision == 0,
+                GithubWorkItem.pr_number.is_(None),
+                GithubWorkItem.retry_requested_at.is_(None),
+                GithubWorkItem.ack_received_at.is_(None),
+            )
         item_guard = await db.execute(
             update(GithubWorkItem)
             .where(*item_conditions)
@@ -2542,7 +2655,7 @@ class GithubApprovalService:
         )
         if item_guard.rowcount != 1:
             await db.rollback()
-            if escalated_rejection:
+            if escalated_rejection or reroute:
                 raise GithubApprovalError("stale_approval_context")
             await db.refresh(item)
             if item.dispatch_status == "escalated":
@@ -2565,7 +2678,32 @@ class GithubApprovalService:
             )
             .execution_options(synchronize_session=False)
         )
+        handoff_notice = None
         try:
+            if result.rowcount == 1 and decision == "approved":
+                paths_required = await db.scalar(select(TeamGithubScope.initial_paths_required)
+                                                 .where(TeamGithubScope.id == decision_scope_id))
+                if paths_required:
+                    root = await db.get(MailMessage, request.request_message_id, populate_existing=True)
+                    if root is None or not self.matches_linked_request_message(
+                        request, root, delivery_key=f"github-approval:{request.id}:request"
+                    ):
+                        raise GithubApprovalError("initial_plan_unverifiable")
+                    paths = self.linked_initial_plan_paths(root)
+                    if paths is None:
+                        raise GithubApprovalError("plan_allowed_paths_missing")
+                    self._canonical_paths(paths)
+                # Read the ceiling in the decision transaction and keep the missing estimate as NULL.
+                defaulted = await db.execute(
+                    update(GithubWorkItem)
+                    .where(*item_conditions, GithubWorkItem.effort_estimate_minutes.is_(None),
+                           GithubWorkItem.effort_limit_minutes.is_(None))
+                    .values(effort_limit_minutes=select(TeamGithubScope.max_item_effort_minutes)
+                            .where(TeamGithubScope.id == GithubWorkItem.scope_id).scalar_subquery())
+                    .execution_options(synchronize_session=False)
+                )
+                if defaulted.rowcount == 1:
+                    await db.refresh(item, attribute_names=["effort_limit_minutes"])
             if result.rowcount == 1 and actor is not None:
                 await _record_decision_fact(
                     db,
@@ -2579,27 +2717,46 @@ class GithubApprovalService:
                     request_kind="initial_plan",
                     decision=decision,
                 )
-            if escalated_rejection and result.rowcount == 1:
+            if result.rowcount == 1:
+                await db.refresh(request)
+                await decision_waits.record_wait_ended(
+                    db, [request_id], outcome=decision, answered_by_member_id=authenticated_leader_member_id,
+                    ended_at=request.decided_at, source="github_approval_service.decide")
+            if (escalated_rejection or reroute) and result.rowcount == 1:
                 # Keep retry blocked until the decision and its linked Mail answer are both durable.
                 await db.refresh(request)
-                message = await agent_mail_service._send_message(db, self.initial_decision_message(request),
+                message = await agent_mail_service._send_message(
+                    db, self.initial_decision_message(request, reassign_to_slot_id),
                     auto_nudge=False, authenticated_sender_member_id=leader.id,
                     authoritative_approval_round=request.approval_round,
                     delivery_key=f"github-approval:{request.id}:decision", commit=False)
                 request.decision_message_id = message.id
-            if escalated_rejection and (stop := hold_code()):
+                if reroute:
+                    handoff_notice = await github_dispatch_service.stage_plan_reroute(
+                        db, item, scope, reassign_to_slot_id, actor=actor, request_id=request_id,
+                    )
+            if (escalated_rejection or reroute) and (stop := hold_code()):
                 raise GithubApprovalError(stop)
             await db.commit()
         except Exception:
-            if escalated_rejection:
+            if reroute or escalated_rejection or (result.rowcount == 1 and decision == "approved"):
                 await db.rollback()
             raise
+        if handoff_notice is not None:
+            target, notice = handoff_notice
+            try:
+                await github_dispatch_service._notify_handoff(db, decision_item_id, target, notice)
+            except Exception:
+                await db.rollback()
+                # The audit records an unsettled notice separately from the committed reroute.
+                logger.warning("plan_reroute_notice_unsettled work_item_id=%s request_id=%s",
+                               decision_item_id, request_id)
         await db.refresh(request)
         if result.rowcount == 1:
             return request, True
         if request.status == decision and request.reason == reason:
             return request, False
-        if escalated_rejection:
+        if escalated_rejection or reroute:
             raise GithubApprovalError("stale_approval_context")
         await db.refresh(item)
         if item.dispatch_status == "escalated":
@@ -2692,6 +2849,12 @@ class GithubApprovalService:
         now = datetime.utcnow()
         if revision.expires_at is not None and revision.expires_at <= now:
             raise GithubApprovalError("continuation_request_expired")
+        policy_conditions = []
+        if decision == "approved":
+            scope = await db.get(TeamGithubScope, item.scope_id, populate_existing=True)
+            if item.escalation_reason not in continuation_reasons(scope):
+                raise GithubApprovalError("continuation_reason_not_allowed")
+            policy_conditions.append(continuation_policy_matches(scope))
         # Scalars for the hold fact are captured before the guarded updates.
         entering_ack_hold = (
             decision == "approved"
@@ -2752,6 +2915,7 @@ class GithubApprovalService:
                 GithubWorkItem.pr_number.is_not(None),
                 GithubWorkItem.escalation_reason
                 == revision.originating_escalation_reason,
+                *policy_conditions,
             )
             .values(updated_at=GithubWorkItem.updated_at)
             .execution_options(synchronize_session=False)
@@ -2835,6 +2999,9 @@ class GithubApprovalService:
             request_kind="continuation",
             decision=decision,
         )
+        await decision_waits.record_wait_ended(
+            db, [hold_request_id], outcome=decision, answered_by_member_id=authenticated_leader_member_id,
+            ended_at=now, source="github_approval_service.decide_continuation")
         if entering_ack_hold:
             # C09: the ack hold is a persisted transition by the deciding
             # Leader, not an operator action.
@@ -2853,6 +3020,10 @@ class GithubApprovalService:
                 before_stage="decision_open",
                 after_stage="ack_hold",
             )
+            # #1338: the owner now waits for the operator again.
+            await decision_waits.record_hold_wait_started(
+                db, request_id=hold_request_id, item_id=work_item_id, stage="ack_hold",
+                source="github_approval_service.decide_continuation")
         await db.commit()
         await db.refresh(request)
         await db.refresh(revision)
@@ -3018,6 +3189,11 @@ class GithubApprovalService:
         if result.rowcount != 1:
             await db.rollback()
             raise GithubApprovalError("recovery_checkpoint_context_changed")
+        # #1338: the release ends the owner's wait; ``actor`` is exactly the caller's, none stays unknown.
+        await decision_waits.record_hold_wait_ended(
+            db, request_id=approval.id, item_id=item.id, stage=expected_hold, outcome="released",
+            ended_at=datetime.now(UTC), actor=actor,
+            source="github_approval_service.release_recovery_checkpoint")
         if actor is not None:
             await _record_checkpoint_fact(
                 db,
@@ -3709,6 +3885,8 @@ class GithubApprovalService:
             if request.status == "superseded":
                 return request, False
             raise GithubApprovalError("request_not_pending")
+        await decision_waits.record_wait_ended(
+            db, [request.id], outcome="cancelled", ended_at=now, source="github_approval_service.cancel")
         if revision is not None:
             revision.status = "superseded"
         if request.request_message_id is not None:

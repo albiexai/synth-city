@@ -6,7 +6,7 @@ fail-safe. These tests use a file-backed SQLite database so two connections can 
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -14,17 +14,22 @@ import pytest_asyncio
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.api.v1.agent_mail import _persist_initial_approval
+from app.api.v1.agent_teams import report_dispatch_status
 from app.config import settings
 from app.database import Base
 from app.models.database import (
-    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace,
-    MailMessage, TeamGithubScope,
+    AgentTeamLaunch, AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubOwnerObservationPause,
+    GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, TeamGithubScope,
 )
+from app.models.schemas import DispatchStatusReport, MailApprovalRequestCreate
+from app.services import agent_activity_service as activity
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_effort_limit_service import (
     EffortLimitError, effort_limit_service as service,
 )
+from app.services.owner_observation_pause import observation_wait_key
 from tests.agent_mail.test_api import _dispatch_approval_fixture
 
 T0 = datetime(2026, 11, 16, 5, 0, 0)
@@ -53,7 +58,8 @@ async def fx(tmp_path, monkeypatch):
                                lease_last_owner_contact_at=T0 - timedelta(minutes=1)))
         await db.commit()
         data = SimpleNamespace(maker=maker, item_id=item.id, nonce=item.dispatch_nonce, scope_id=item.scope_id,
-                               leader=members[0].id, owner=members[1].id)
+                               leader=members[0].id, leader_slot=members[0].team_slot_id,
+                               owner=members[1].id, owner_slot=item.owner_slot_id)
     yield data
     await engine.dispose()
 
@@ -82,13 +88,33 @@ async def _notices(fx, kind="github_effort_limit_reached"):
         return [row for row in rows if (row.payload or {}).get("kind") == kind]
 
 
-async def _tick(fx, at):
+async def _tick(fx, at, *, observed=None):
     async with fx.maker() as db:
-        return await service.tick_item(db, fx.item_id, now=at)
+        observations = {fx.owner_slot: observed} if observed is not None else None
+        return await service.tick_item(db, fx.item_id, now=at, provider_observations=observations)
 
 
 async def _limited(fx, limit=60, **extra):
     await _set(fx, effort_estimate_minutes=limit, effort_limit_minutes=limit, **extra)
+
+
+async def _bind_codex_lease(fx, leased_at):
+    async with fx.maker() as db:
+        workspace = await db.scalar(select(GithubWorkspace).where(GithubWorkspace.leased_item_id == fx.item_id))
+        workspace.leased_at = leased_at
+        workspace.leased_owner_pid, workspace.leased_owner_proc_start = 1001, "start-1"
+        await db.commit()
+
+
+def _codex_evidence(at, state="unknown", reason=activity.PROVIDER_USAGE_LIMIT, *, pid=1001):
+    return activity.PrivateActivity(state, reason, at.replace(tzinfo=UTC), "native", None,
+                                    binding_identity="bound", pane_lifetime=(pid, "start-1"))
+
+
+async def _provider_events(db):
+    return (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.event_kind.in_(("provider_wait_started", "provider_wait_ended")),
+    ).order_by(FactoryAuditEvent.id))).all()
 
 
 # --- estimate and ceiling -----------------------------------------------------------------------------------------
@@ -132,14 +158,23 @@ def test_a_missing_estimate_records_no_limit(metadata):
 
 
 @pytest.mark.asyncio
-async def test_an_estimate_above_the_ceiling_stores_nothing_and_creates_no_request(fx):
+@pytest.mark.parametrize(
+    ("estimate", "code"),
+    [(500, "effort_estimate_exceeds_ceiling"), (60.5, "plan_estimate_exceeds_limit")],
+)
+async def test_an_estimate_above_the_limit_stores_nothing_and_creates_no_request(fx, estimate, code):
     async with fx.maker() as db:
         item = await _item(fx, db)
         with pytest.raises(GithubApprovalError) as caught:
             await github_approval_service.create_initial_request(
                 db, item, authenticated_owner_member_id=fx.owner, summary="plan",
-                plan_metadata={"estimate_active_minutes": 500})
-        assert caught.value.detail == "effort_estimate_exceeds_ceiling" and caught.value.status_code == 400
+                plan_metadata={"estimate_active_minutes": estimate})
+        assert caught.value.status_code == 400
+        if code == "plan_estimate_exceeds_limit":
+            assert caught.value.detail["code"] == code
+            assert "Split the issue" in caught.value.detail["message"]
+        else:
+            assert caught.value.detail == code
     async with fx.maker() as db:
         item = await _item(fx, db)
         assert item.effort_limit_minutes is None and item.effort_estimate_minutes is None
@@ -150,6 +185,9 @@ async def test_an_estimate_above_the_ceiling_stores_nothing_and_creates_no_reque
 async def test_a_valid_estimate_is_stored_with_the_request_and_a_later_plan_replaces_it(fx):
     async with fx.maker() as db:
         item = await _item(fx, db)
+        scope = await db.get(TeamGithubScope, item.scope_id)
+        scope.max_plan_estimate_minutes = 90
+        await db.commit()
         await github_approval_service.create_initial_request(
             db, item, authenticated_owner_member_id=fx.owner, summary="plan",
             plan_metadata={"estimate_active_minutes": {"low": 30, "high": 90}})
@@ -159,7 +197,27 @@ async def test_a_valid_estimate_is_stored_with_the_request_and_a_later_plan_repl
 
 
 @pytest.mark.asyncio
-async def test_a_missing_estimate_stores_no_limit(fx):
+@pytest.mark.parametrize("status", ["pending", "approved"])
+async def test_a_recorded_plan_replays_after_the_scope_lowers_its_limit(fx, status):
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        request = dict(authenticated_owner_member_id=fx.owner, summary="plan",
+                       plan_metadata={"estimate_active_minutes": {"low": 30, "high": 60}})
+        approval, created = await github_approval_service.create_initial_request(db, item, **request)
+        assert created
+        approval.status = status
+        scope = await db.get(TeamGithubScope, item.scope_id)
+        scope.max_plan_estimate_minutes = 45
+        await db.commit()
+
+        replay, created = await github_approval_service.create_initial_request(db, item, **request)
+        assert (replay.id, replay.status, created) == (approval.id, status, False)
+        await db.refresh(item)
+        assert item.effort_limit_minutes == 60
+
+
+@pytest.mark.asyncio
+async def test_a_pending_plan_without_an_estimate_stores_no_limit(fx):
     async with fx.maker() as db:
         item = await _item(fx, db)
         await github_approval_service.create_initial_request(
@@ -167,6 +225,167 @@ async def test_a_missing_estimate_stores_no_limit(fx):
     async with fx.maker() as db:
         item = await _item(fx, db)
         assert item.effort_limit_minutes is None
+
+
+async def _linked_initial_plan(fx, db, metadata):
+    session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == fx.owner))
+    return await _persist_initial_approval(
+        MailApprovalRequestCreate(work_item_id=fx.item_id, dispatch_nonce=fx.nonce,
+                                  summary="plan", plan_metadata=metadata),
+        session, db,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [False, True])
+async def test_initial_paths_policy_is_checked_at_approval(fx, listed):
+    async with fx.maker() as db:
+        metadata = {"allowed_paths": ["test.py"]} if listed else {}
+        approval = await _linked_initial_plan(fx, db, metadata)
+        item = await _item(fx, db)
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        assert scope.initial_paths_required is False
+        scope.initial_paths_required = True
+        await db.commit()
+        decision = dict(authenticated_leader_member_id=fx.leader, request_id=approval.id,
+                        decision="approved", reason="proceed")
+        if listed:
+            assert (await github_approval_service.decide(db, item, **decision))[1]
+        else:
+            with pytest.raises(GithubApprovalError) as error:
+                await github_approval_service.decide(db, item, **decision)
+            assert error.value.detail == "plan_allowed_paths_missing"
+            assert (await db.get(GithubApprovalRequest, approval.id)).status == "pending"
+            item = await _item(fx, db)
+            assert item.effort_limit_minutes is None
+            scope = await db.get(TeamGithubScope, fx.scope_id)
+            scope.initial_paths_required = False
+            await db.commit()
+            assert (await github_approval_service.decide(db, item, **decision))[1]
+            scope.initial_paths_required = True
+            await db.commit()
+            assert not (await github_approval_service.decide(db, item, **decision))[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("invalid_path", "expected"), [
+    (False, "initial_plan_unverifiable"),
+    (True, "allowed_paths_invalid"),
+])
+async def test_initial_paths_policy_refuses_unverified_link_or_invalid_paths(fx, invalid_path, expected):
+    async with fx.maker() as db:
+        path = "../outside.py" if invalid_path else "approved.py"
+        approval = await _linked_initial_plan(fx, db, {"allowed_paths": [path]})
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        scope.initial_paths_required = True
+        if not invalid_path:
+            root = await db.get(MailMessage, approval.request_message_id)
+            root.payload = {**root.payload, "plan_metadata": {"allowed_paths": ["different.py"]}}
+        await db.commit()
+
+        item = await _item(fx, db)
+        with pytest.raises(GithubApprovalError) as error:
+            await github_approval_service.decide(
+                db, item, authenticated_leader_member_id=fx.leader, request_id=approval.id,
+                decision="approved", reason="proceed",
+            )
+        assert error.value.detail == expected
+    async with fx.maker() as db:
+        assert (await db.get(GithubApprovalRequest, approval.id)).status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_an_approved_plan_without_an_estimate_uses_the_ceiling_at_decision_time(fx):
+    async with fx.maker() as db:
+        approval = await _linked_initial_plan(fx, db, {})
+        item = await _item(fx, db)
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        assert scope.max_item_effort_minutes == 120
+        await db.commit()
+        await _scope_ceiling(fx, 15)
+
+        decision_args = dict(authenticated_leader_member_id=fx.leader, request_id=approval.id,
+                             decision="approved", reason="proceed")
+        decided, applied = await github_approval_service.decide(db, item, **decision_args)
+        assert applied
+        root = await db.get(MailMessage, decided.request_message_id)
+        assert root.payload["plan_metadata"].get("estimate_active_minutes") is None
+        assert item.effort_limit_minutes == 15
+
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        assert item.effort_estimate_minutes is None
+        assert service.effort_view(item, await db.get(TeamGithubScope, fx.scope_id, populate_existing=True)) == {
+            "estimate_minutes": None, "limit_minutes": 15, "extension_minutes": 0,
+            "effective_limit_minutes": 15, "ceiling_minutes": 15, "extension_cap_minutes": 0,
+        }
+
+    assert await _code(_extend(fx, 1)) == "extension_exceeds_ceiling"
+    await _set(fx, effort_elapsed_seconds=899, effort_last_tick_at=T0)
+    await _tick(fx, T0 + timedelta(seconds=2))
+    assert len(await _notices(fx)) == 2
+
+    await _scope_ceiling(fx, 20)
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        _, applied = await github_approval_service.decide(db, item, **decision_args)
+        assert not applied and item.effort_limit_minutes == 15
+    assert (await _extend(fx, 1))["effective_limit_minutes"] == 16
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("decision", "metadata", "legacy", "expected"), [
+    ("approved", {"estimate_active_minutes": 60}, False, (60, 60)),
+    ("rejected", {}, False, (None, None)),
+    ("approved", {}, True, (None, None)),
+])
+async def test_initial_decision_preserves_explicit_estimates_rejections_and_legacy_replays(
+    fx, decision, metadata, legacy, expected,
+):
+    async with fx.maker() as db:
+        approval = await _linked_initial_plan(fx, db, metadata)
+        if legacy:
+            stored = await db.get(GithubApprovalRequest, approval.id)
+            stored.status = "approved"
+            stored.reason = "decision"
+            await db.commit()
+        item = await _item(fx, db)
+        _, applied = await github_approval_service.decide(
+            db, item, authenticated_leader_member_id=fx.leader, request_id=approval.id,
+            decision=decision, reason="decision",
+        )
+        assert applied is not legacy
+        assert (item.effort_estimate_minutes, item.effort_limit_minutes) == expected
+    if legacy:
+        assert await _code(_extend(fx, 1)) == "effort_limit_not_set"
+
+
+@pytest.mark.asyncio
+async def test_a_lost_approval_update_does_not_default_a_legacy_limit(fx, monkeypatch):
+    resolve = github_approval_service.resolve_for_decision
+
+    async def resolve_before_legacy_approval(db, item, **kwargs):
+        pending = await resolve(db, item, **kwargs)
+        assert pending.status == "pending"
+        # A concurrent decision from the old path commits after the replay reads the request.
+        async with fx.maker() as other:
+            await other.execute(update(GithubApprovalRequest).where(GithubApprovalRequest.id == pending.id)
+                                .values(status="approved", reason="decision", decided_at=T0))
+            await other.commit()
+        return pending
+
+    monkeypatch.setattr(github_approval_service, "resolve_for_decision", resolve_before_legacy_approval)
+    async with fx.maker() as db:
+        approval = await _linked_initial_plan(fx, db, {})
+        item = await _item(fx, db)
+        decided, applied = await github_approval_service.decide(
+            db, item, authenticated_leader_member_id=fx.leader, request_id=approval.id,
+            decision="approved", reason="decision",
+        )
+        assert not applied and decided.status == "approved"
+
+    async with fx.maker() as db:
+        assert (await _item(fx, db)).effort_limit_minutes is None
 
 
 @pytest.mark.asyncio
@@ -240,15 +459,115 @@ async def test_an_unacknowledged_attempt_is_not_working(fx):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["waiting", "paused"])
 async def test_an_observation_pause_stops_counting(fx, status):
-    await _limited(fx)
+    await _limited(fx, last_nudge_at=T0)
     await _tick(fx, T0)
     async with fx.maker() as db:
-        db.add(GithubOwnerObservationPause(work_item_id=fx.item_id, wait_key="w", authority_sha256="x",
+        item = await _item(fx, db)
+        db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item), authority_sha256="x",
                                            status=status, deadline=T0 + timedelta(hours=1)))
         await db.commit()
     assert await _tick(fx, T0 + timedelta(seconds=60)) == "reset"
     async with fx.maker() as db:
         assert (await _item(fx, db)).effort_elapsed_seconds == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("recovery_state", "recovery_reason"), [
+    ("working", "native_turn_started"), ("idle", "native_turn_completed"),
+])
+async def test_codex_usage_limit_suspends_effort_until_the_bound_owner_recovers(
+    fx, monkeypatch, recovery_state, recovery_reason,
+):
+    await _limited(fx, dispatched_at=T0 - timedelta(minutes=10))
+    await _bind_codex_lease(fx, T0 - timedelta(minutes=30))
+
+    seen = None
+    async def observe(*_args, **_kwargs):
+        return {fx.owner_slot: seen} if seen is not None else None
+
+    monkeypatch.setattr(activity, "observe_poll_team", observe)
+
+    async def poll(at):
+        async with fx.maker() as db:
+            await service.tick_scope(db, await db.get(TeamGithubScope, fx.scope_id), now=at)
+
+    await poll(T0)
+    await poll(T0 + timedelta(seconds=60))
+    stalled = T0 + timedelta(seconds=70)
+    seen = _codex_evidence(stalled)
+    await poll(stalled + timedelta(seconds=20))
+    await poll(stalled + timedelta(hours=1))
+    seen = _codex_evidence(stalled - timedelta(seconds=1), recovery_state, recovery_reason)
+    await poll(stalled + timedelta(hours=1, seconds=10))
+    seen = None
+    await poll(stalled + timedelta(hours=2))
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        assert (item.effort_elapsed_seconds, item.effort_last_tick_at) == (60, None)
+
+    recovered = stalled + timedelta(hours=3)
+    seen = _codex_evidence(recovered, recovery_state, recovery_reason)
+    await poll(recovered + timedelta(seconds=10))
+    await poll(recovered + timedelta(seconds=40))
+    async with fx.maker() as db:
+        assert (await _item(fx, db)).effort_elapsed_seconds == 90
+        assert [(row.action_outcome, row.fact_time) for row in await _provider_events(db)] == [
+            ("provider_usage_limit", stalled), ("provider_recovered", recovered),
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["before_lease", "before_dispatch", "other_binding", "unacknowledged"])
+async def test_provider_usage_limit_requires_evidence_from_the_acked_attempt(fx, invalid):
+    lease_at = T0 - timedelta(minutes=3)
+    dispatched_at = T0 - timedelta(minutes=2)
+    evidence_at = T0 + timedelta(seconds=10)
+    if invalid == "before_lease":
+        dispatched_at = lease_at - timedelta(seconds=2)
+        evidence_at = lease_at - timedelta(seconds=1)
+    elif invalid == "before_dispatch":
+        evidence_at = dispatched_at - timedelta(seconds=1)
+    ack_at = None if invalid == "unacknowledged" else T0 - timedelta(minutes=1)
+    await _limited(fx, dispatched_at=dispatched_at, ack_received_at=ack_at)
+    await _bind_codex_lease(fx, lease_at)
+
+    await _tick(fx, T0)
+    observed = _codex_evidence(evidence_at, pid=9000 if invalid == "other_binding" else 1001)
+    result = await _tick(fx, T0 + timedelta(seconds=30), observed=observed)
+    assert result == ("reset" if invalid == "unacknowledged" else "counted")
+    async with fx.maker() as db:
+        assert not await _provider_events(db)
+        assert (await _item(fx, db)).effort_elapsed_seconds == (0 if invalid == "unacknowledged" else 30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["launch", "owner", "lease"])
+async def test_provider_interval_ends_when_the_owner_attempt_changes(fx, change):
+    await _limited(fx, dispatched_at=T0 - timedelta(minutes=3))
+    await _bind_codex_lease(fx, T0 - timedelta(minutes=3))
+    assert await _tick(fx, T0, observed=_codex_evidence(T0)) == "reset"
+    ended_at = T0 + timedelta(minutes=2)
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        if change == "launch":
+            scope = await db.get(TeamGithubScope, item.scope_id)
+            launch = AgentTeamLaunch(preset_id=scope.preset_id, plan_hash="fixture-plan")
+            db.add(launch)
+            await db.flush()
+            item.launch_id = launch.id
+        elif change == "owner":
+            item.owner_slot_id = fx.leader_slot
+        else:
+            workspace = await db.scalar(select(GithubWorkspace).where(GithubWorkspace.leased_item_id == item.id))
+            workspace.leased_at = ended_at - timedelta(seconds=1)
+            workspace.lease_token = "replacement-lease"
+        await db.commit()
+
+    assert await _tick(fx, ended_at) == "started"
+    async with fx.maker() as db:
+        started, ended = await _provider_events(db)
+        assert (ended.action_outcome, ended.fact_time) == ("owner_attempt_ended", ended_at)
+        assert ended.context_snapshot["launch_attempt"] == started.context_snapshot["launch_attempt"]
 
 
 @pytest.mark.asyncio
@@ -280,6 +599,35 @@ async def test_a_stale_tick_loses_the_compare_and_swap(fx):
         assert await service.tick_item(first, fx.item_id, now=T0 + timedelta(seconds=60), seen_last_tick=seen) == "lost"
     async with fx.maker() as db:
         assert (await _item(fx, db)).effort_elapsed_seconds == 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["last_nudge_at", "owner_slot_id", "ack_received_at"])
+async def test_effort_tick_rejects_owner_context_changes_before_the_write(fx, monkeypatch, field):
+    await _limited(fx)
+    await _tick(fx, T0)
+    tick_at = T0 + timedelta(seconds=60)
+    changed = fx.leader_slot if field == "owner_slot_id" else tick_at
+    async with fx.maker() as db:
+        execute = db.execute
+        interleaved = False
+
+        async def change_before_compare(statement, *args, **kwargs):
+            nonlocal interleaved
+            if statement.is_update and not interleaved:
+                interleaved = True
+                # Inject the new database state immediately before the compare-and-swap,
+                # while the tick still holds its original ORM snapshot.
+                await execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id)
+                              .values({getattr(GithubWorkItem, field): changed})
+                              .execution_options(synchronize_session=False))
+            return await execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(db, "execute", change_before_compare)
+        assert await service.tick_item(db, fx.item_id, now=tick_at) == "lost"
+        item = await _item(fx, db)
+        assert interleaved and getattr(item, field) == changed
+        assert (item.effort_elapsed_seconds, item.effort_last_tick_at) == (0, T0)
 
 
 # --- notices ------------------------------------------------------------------------------------------------------
@@ -350,17 +698,35 @@ def test_the_extension_cap_is_the_smaller_of_30_minutes_and_25_percent(limit, ca
 
 
 async def _extend(fx, minutes=15, *, leader=None, nonce=None, reason="healthy", expected=0,
-                  evidence="tests pass; two files left"):
+                  evidence="tests pass; two files left", now=T0):
     async with fx.maker() as db:
         return await service.extend(db, work_item_id=fx.item_id, dispatch_nonce=nonce or fx.nonce,
                                     leader_member_id=leader or fx.leader, minutes=minutes, reason=reason,
-                                    expected_extension_minutes=expected, evidence=evidence, now=T0)
+                                    expected_extension_minutes=expected, evidence=evidence, now=now)
 
 
 async def _code(coro):
     with pytest.raises(EffortLimitError) as caught:
         await coro
     return caught.value.code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value", "cap"), [
+    ("effort_extension_cap_minutes", 7, 7),
+    ("effort_extension_cap_percent", 10, 6),
+    ("effort_extension_cap_percent", 0, 0),
+])
+async def test_configured_extension_bound_applies_to_view_and_decision(fx, field, value, cap):
+    await _limited(fx, limit=60)
+    async with fx.maker() as db:
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        setattr(scope, field, value)
+        await db.commit()
+        assert service.effort_view(await _item(fx, db), scope)["extension_cap_minutes"] == cap
+    assert await _code(_extend(fx, cap + 1)) == "extension_exceeds_cap"
+    if cap:
+        assert (await _extend(fx, cap))["extension_minutes"] == cap
 
 
 @pytest.mark.asyncio
@@ -578,7 +944,7 @@ def test_the_idle_monitor_and_the_proposal_expiry_are_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_an_old_database_without_the_columns_is_migrated(tmp_path):
+async def test_an_old_database_without_the_effort_and_plan_columns_is_migrated(tmp_path):
     from sqlalchemy import text
 
     from app.database import _run_sqlite_compat_migrations, _sqlite_columns
@@ -587,6 +953,7 @@ async def test_an_old_database_without_the_columns_is_migrated(tmp_path):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.execute(text("ALTER TABLE team_github_scopes DROP COLUMN max_item_effort_minutes"))
+        await conn.execute(text("ALTER TABLE team_github_scopes DROP COLUMN max_plan_estimate_minutes"))
         for column in ("effort_estimate_minutes", "effort_limit_minutes", "effort_elapsed_seconds",
                        "effort_last_tick_at", "effort_extension_minutes", "effort_extension_decided_at",
                        "effort_extension_reason"):
@@ -597,7 +964,7 @@ async def test_an_old_database_without_the_columns_is_migrated(tmp_path):
         scope_columns = await _sqlite_columns(conn, "team_github_scopes")
         item_columns = await _sqlite_columns(conn, "github_work_items")
     await engine.dispose()
-    assert "max_item_effort_minutes" in scope_columns
+    assert {"max_item_effort_minutes", "max_plan_estimate_minutes"} <= scope_columns
     assert {"effort_estimate_minutes", "effort_limit_minutes", "effort_elapsed_seconds", "effort_last_tick_at",
             "effort_extension_minutes", "effort_extension_decided_at", "effort_extension_reason"} <= set(item_columns)
 
@@ -767,12 +1134,59 @@ async def test_an_extension_is_refused_without_an_acknowledged_attempt(fx):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["waiting", "paused"])
 async def test_an_extension_is_refused_during_an_observation_pause(fx, status):
-    await _limited(fx)
+    await _limited(fx, last_nudge_at=T0)
     async with fx.maker() as db:
-        db.add(GithubOwnerObservationPause(work_item_id=fx.item_id, wait_key="w", authority_sha256="x", status=status,
+        item = await _item(fx, db)
+        db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item),
+                                           authority_sha256="x", status=status,
                                            deadline=T0 + timedelta(hours=1)))
         await db.commit()
     await _refused_with(fx, "effort_extension_paused")
+
+
+@pytest.mark.asyncio
+async def test_progress_after_a_new_nudge_ends_prior_waits_and_allows_extension(fx):
+    now = datetime.utcnow()
+    await _limited(fx, last_nudge_at=now - timedelta(seconds=10))
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        old = GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item),
+                                          authority_sha256="old", deadline=now + timedelta(seconds=50))
+        db.add(old)
+        item.last_nudge_at = now
+        current = GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item),
+                                              authority_sha256="current", deadline=now + timedelta(seconds=60))
+        db.add(current)
+        await db.commit()
+        session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == fx.owner))
+        await report_dispatch_status(DispatchStatusReport(work_item_id=item.id, status="in_progress",
+                                                           lease_token="fixture-lease"), session=session, db=db)
+        for row in (old, current):
+            await db.refresh(row)
+            assert row.status == "ended"
+        events = (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "observation_wait_ended",
+        ).order_by(FactoryAuditEvent.id))).all()
+        assert {row.after_values["wait_pause_id"]: row.action_outcome for row in events} == {
+            old.id: "contact_renewed", current.id: "contact_renewed",
+        }
+    assert (await _extend(fx, now=datetime.utcnow()))["extension_minutes"] == 15
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiration", ["superseded_nudge", "deadline"])
+async def test_stale_wait_does_not_block_an_extension(fx, expiration):
+    await _limited(fx, last_nudge_at=T0)
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        changed_nudge = expiration == "superseded_nudge"
+        db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item),
+                                           authority_sha256="fixture", deadline=(
+                                               T0 + timedelta(minutes=1) if changed_nudge else T0)))
+        if changed_nudge:
+            item.last_nudge_at = T0 + timedelta(seconds=1)
+        await db.commit()
+    assert (await _extend(fx, now=T0 + timedelta(seconds=2)))["extension_minutes"] == 15
 
 
 @pytest.mark.asyncio

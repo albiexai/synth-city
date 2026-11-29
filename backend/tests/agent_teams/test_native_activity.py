@@ -1,12 +1,14 @@
 """Native observation fixtures. No harness, credentials or live database."""
 import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from app.services import agent_activity_service as activity
 from app.services import pi_activity_service as pi
+from app.services.wake_followup_service import wake_followup_service
 from app.models.database import (
     AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, MailAgentSession,
     MailPaneLifecycle, MailTeamMember,
@@ -320,6 +322,37 @@ def test_codex_native_parser_is_preserved(native, event, expected):
     assert result[0] == expected
 
 
+@pytest.mark.parametrize("event", ["error", "task_complete"])
+def test_codex_usage_limit_survives_turn_cleanup_until_a_new_turn(native, event):
+    now = native["now"]
+    session_id = str(uuid4())
+    error = {"codex_error_info": "usage_limit_exceeded"}
+    payload = {"type": event, **(error if event == "error" else {"error": error})}
+    rows = [
+        {"type": "session_meta", "payload": {"id": session_id, "cwd": str(native["cwd"])}},
+        {"type": "event_msg", "payload": payload, "timestamp": (now - timedelta(seconds=5)).isoformat()},
+        {"type": "event_msg", "payload": {"type": "task_complete"},
+         "timestamp": (now - timedelta(seconds=4)).isoformat()},
+    ]
+    path = native["log"]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    args = (path, session_id, str(native["cwd"]), now, now - timedelta(seconds=10))
+    state, reason, at = activity._native_state(*args)
+    assert (state, reason, at) == ("unknown", activity.PROVIDER_USAGE_LIMIT, now - timedelta(seconds=5))
+    wake_at = now.replace(tzinfo=None)
+    assert not wake_followup_service._known_idle_before(SimpleNamespace(activity_state=state, idle_since=at), wake_at)
+    with path.open("a") as stream:
+        stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"},
+                                 "timestamp": (now - timedelta(seconds=3)).isoformat()}) + "\n")
+    assert activity._native_state(*args)[:2] == ("working", "native_turn_started")
+    with path.open("a") as stream:
+        stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete"},
+                                 "timestamp": (now - timedelta(seconds=2)).isoformat()}) + "\n")
+    state, reason, at = activity._native_state(*args)
+    assert reason == "native_turn_completed"
+    assert wake_followup_service._known_idle_before(SimpleNamespace(activity_state=state, idle_since=at), wake_at)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [None, "closed", "no_capability", "observed", "retired", "provider", "old_member"])
 async def test_pi_inputs_require_current_authenticated_live_mail_binding(db, native, invalid):
@@ -521,7 +554,9 @@ def codex_first_launch(tmp_path, monkeypatch):
     path = home / "sessions" / f"rollout-fixture-{session_id}.jsonl"
     header = {"type": "session_meta", "timestamp": (now - timedelta(seconds=4)).isoformat(),
               "payload": {"id": session_id, "cwd": str(cwd)}}
-    path.write_text(json.dumps(header) + "\n")
+    turn = {"type": "event_msg", "timestamp": (now - timedelta(seconds=2)).isoformat(),
+            "payload": {"type": "task_started"}}
+    path.write_text("".join(json.dumps(row) + "\n" for row in (header, turn)))
     (process / "fd" / "3").symlink_to(path)
     monkeypatch.setattr(activity, "_PROC", proc, raising=False)
     monkeypatch.setattr(activity, "_codex_home", lambda pid: home)
@@ -531,14 +566,31 @@ def codex_first_launch(tmp_path, monkeypatch):
     return locals()
 
 
-def test_codex_first_launch_records_rollout_and_requires_restart(codex_first_launch):
+def test_codex_first_launch_captures_identity_before_attributing_activity(codex_first_launch):
     f = codex_first_launch
     provenance = {}
     observed = activity._observe(2, "codex-cli", None, [f["binding"]], False, f["now"], provenance=provenance)
-    assert (observed.state, observed.reason) == ("unknown", "restart_needed_for_observation")
+    assert (observed.state, observed.reason) == ("unknown", "session_identity_unavailable")
     assert provenance["discovered_session_id"] == f["session_id"]
     assert "event_id" not in provenance
     assert f["session_id"] not in observed.model_dump_json()
+
+
+def test_codex_first_launch_rejects_process_replaced_during_discovery(codex_first_launch, monkeypatch):
+    f = codex_first_launch
+    find_rollout = activity._new_codex_rollout
+
+    def replace_process_after_discovery(*args, **kwargs):
+        rollout = find_rollout(*args, **kwargs)
+        assert rollout is not None and rollout.session_id == f["session_id"]
+        monkeypatch.setattr(activity, "_process", lambda pid: ("S", "2000"))
+        return rollout
+
+    monkeypatch.setattr(activity, "_new_codex_rollout", replace_process_after_discovery)
+    provenance = {}
+    observed = activity._observe(2, "codex-cli", None, [f["binding"]], False, f["now"], provenance=provenance)
+    assert (observed.state, observed.reason) == ("unknown", "binding_changed")
+    assert "discovered_session_id" not in provenance
 
 
 @pytest.mark.parametrize("invalid", ["cwd", "old", "future", "uuid", "world_write", "ambiguous"])
@@ -569,8 +621,7 @@ def test_codex_rollout_capture_refuses_invalid_evidence(codex_first_launch, inva
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("launch_options", [None, {}])
-async def test_codex_rollout_identity_is_saved_for_later_resume(db, codex_first_launch, monkeypatch, launch_options):
-    from unittest.mock import AsyncMock
+async def test_codex_first_launch_is_observed_after_saving_its_resume_id(db, codex_first_launch, launch_options):
     f = codex_first_launch
     preset = AgentTeamPreset(name="Codex fixture")
     db.add(preset)
@@ -579,20 +630,76 @@ async def test_codex_rollout_identity_is_saved_for_later_resume(db, codex_first_
                          repo_id="fixture", repo_name="fixture", repo_path=str(f["cwd"]),
                          launch_mode="plain", launch_options=launch_options)
     db.add(slot)
+    await db.flush()
+    member = MailTeamMember(identity_key="codex-first-launch-fixture", repo_id="fixture",
+        repo_path=str(f["cwd"]), repo_name="fixture", display_name="Worker",
+        team_preset_id=preset.id, team_slot_id=slot.id)
+    db.add(member)
+    await db.flush()
+    db.add(MailAgentSession(member_id=member.id, provider="codex-cli", source="mcp",
+        session_key="codex-first-launch", cwd=str(f["cwd"]), team_preset_id=preset.id,
+        team_slot_id=slot.id, capability_token_hash="fixture-only", mailbox_status="connected",
+        bound_pane_pid=f["binding"].pane_pid, bound_pane_proc_start=f["binding"].pane_start))
+    db.add(AgentPaneBinding(pane_pid=f["binding"].pane_pid, pane_proc_start=f["binding"].pane_start,
+        slot_id=slot.id, preset_id=preset.id))
     await db.commit()
-    entry = (slot.id, "codex-cli", None, [f["binding"]], False)
-    monkeypatch.setattr(activity, "_team_inputs", AsyncMock(return_value=[entry]))
     result = await activity.observe_team(db, preset.id)
     await db.refresh(slot)
-    assert result.slots[0].reason == "restart_needed_for_observation"
+    assert result.slots[0].state == "unknown"
     assert slot.launch_options["session_id"] == f["session_id"]
     assert slot.launch_mode == "resume"
 
+    next_result = await activity.observe_team(db, preset.id)
+    assert (next_result.slots[0].state, next_result.slots[0].reason) == ("working", "native_turn_started")
+    assert f["session_id"] not in next_result.model_dump_json()
+    assert (f["process"] / "cmdline").read_bytes() == b"codex\0--no-alt-screen\0"
+    private = (await activity.observe_private_team(db, preset.id))[slot.id]
+    assert private.state == "working"
+    assert private.identity and private.binding_identity and private.cursor
+    assert private.settlement_id is None
 
-def test_codex_saved_first_launch_identity_still_requires_restart(codex_first_launch):
+
+def test_codex_refuses_to_observe_an_incorrect_resume_selector(codex_first_launch):
     f = codex_first_launch
-    observed = activity._observe(2, "codex-cli", f["session_id"], [f["binding"]], False, f["now"])
-    assert (observed.state, observed.reason) == ("unknown", "restart_needed_for_observation")
+    (f["process"] / "cmdline").write_bytes(b"codex\0resume\0" + str(uuid4()).encode() + b"\0")
+    provenance = {}
+    observed = activity._observe(2, "codex-cli", f["session_id"], [f["binding"]], False,
+                                 f["now"], provenance=provenance)
+    assert observed.state == "unknown"
+    assert "pane_pid" not in provenance and "event_id" not in provenance
+
+
+@pytest.mark.parametrize("replace_when", ["after_capture", "after_read", "argv"])
+def test_codex_first_launch_refuses_changed_rollout_evidence(codex_first_launch, monkeypatch, replace_when):
+    f = codex_first_launch
+    target = f["process"] / "fd" / "3"
+    original = activity._native_state
+
+    def replace_rollout(path, *args, **kwargs):
+        if replace_when == "argv":
+            result = original(path, *args, **kwargs)
+            (f["process"] / "cmdline").write_bytes(b"other\0")
+            return result
+        content = path.read_bytes()
+        other = path.with_name("other-rollout")
+        target.unlink()
+        if replace_when == "after_capture":
+            path.rename(other)
+            target.symlink_to(other)
+            path.write_bytes(content)
+            return original(path, *args, **kwargs)
+        result = original(path, *args, **kwargs)
+        other.write_bytes(content)
+        target.symlink_to(other)
+        return result
+
+    monkeypatch.setattr(activity, "_native_state", replace_rollout)
+    provenance = {}
+    observed = activity._observe(2, "codex-cli", f["session_id"], [f["binding"]], False,
+                                 f["now"], provenance=provenance)
+    reason = "binding_changed" if replace_when == "argv" else "native_log_unavailable"
+    assert (observed.state, observed.reason) == ("unknown", reason)
+    assert "pane_pid" not in provenance and "event_id" not in provenance
 
 
 def test_codex_capture_refuses_replaced_descriptor_file(codex_first_launch, monkeypatch):
@@ -641,7 +748,8 @@ async def test_codex_capture_does_not_replace_changed_or_duplicate_slot(db, code
     assert result.slots[0].state == "unknown"
 
 
-def _codex_long_turn(native, session_id, *, start_age, filler_bytes, progress_age=1, completed=False):
+def _codex_long_turn(native, session_id, *, start_age, filler_bytes, progress_age=1,
+                     progress_event="token_count", completed=False):
     """A Codex turn whose task_started is followed by filler_bytes of tool records (#1201)."""
     now = native["now"]
     at = lambda age: (now - timedelta(seconds=age)).isoformat()
@@ -651,7 +759,8 @@ def _codex_long_turn(native, session_id, *, start_age, filler_bytes, progress_ag
     for _ in range(filler_bytes // 1000 + 1):
         rows.append({"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": chunk},
                      "timestamp": at(start_age)})
-    rows.append({"type": "event_msg", "payload": {"type": "token_count"}, "timestamp": at(progress_age)})
+    if progress_event:
+        rows.append({"type": "event_msg", "payload": {"type": progress_event}, "timestamp": at(progress_age)})
     if completed:
         rows.append({"type": "event_msg", "payload": {"type": "task_complete"}, "timestamp": at(progress_age)})
     native["log"].write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -677,21 +786,61 @@ def test_codex_lookback_never_uses_a_start_from_before_the_process(native, monke
     assert result[0] == "unknown"
 
 
-def test_codex_lookback_is_bounded(native, monkeypatch):
+@pytest.mark.parametrize("progress_event", ["token_count", "item_completed"])
+def test_codex_lookback_recovers_fresh_progress_beyond_its_boundary(native, monkeypatch, progress_event):
     monkeypatch.setattr(activity, "_TAIL_BYTES", 4096)
-    monkeypatch.setattr(activity, "_MAX_HISTORY_BYTES", 8192, raising=False)
+    monkeypatch.setattr(activity, "_MAX_HISTORY_BYTES", 8192)
     session_id = str(uuid4())
-    _codex_long_turn(native, session_id, start_age=60, filler_bytes=4 * 4096)
+    _codex_long_turn(native, session_id, start_age=3600, filler_bytes=4 * 4096, progress_event=progress_event)
+    assert native["log"].stat().st_size > activity._MAX_HISTORY_BYTES
+    metadata = {}
     result = activity._native_state(native["log"], session_id, str(native["cwd"]),
-                                    native["now"], native["now"] - timedelta(seconds=120))
-    assert result[0] == "unknown"
+                                    native["now"], native["now"] - timedelta(hours=2), provenance=metadata)
+    assert result == ("working", "native_turn_in_progress_long", native["now"] - timedelta(seconds=1))
+    assert metadata["event_id"] and "event_source" not in metadata
+
+
+@pytest.mark.parametrize("progress_event,progress_age,process_age,reason", [
+    ("token_count", 181, 7200, "native_event_stale"),
+    ("item_completed", 12, 5, "native_event_before_process"),
+    ("token_count", -6, 7200, "observation_invalid"),
+    (None, 1, 7200, "no_native_event"),
+])
+def test_codex_clipped_turn_without_current_progress_is_unknown(
+    native, monkeypatch, progress_event, progress_age, process_age, reason,
+):
+    monkeypatch.setattr(activity, "_TAIL_BYTES", 4096)
+    monkeypatch.setattr(activity, "_MAX_HISTORY_BYTES", 8192)
+    session_id = str(uuid4())
+    _codex_long_turn(native, session_id, start_age=3600, filler_bytes=4 * 4096,
+                     progress_age=progress_age, progress_event=progress_event)
+    state, actual_reason, _ = activity._native_state(native["log"], session_id, str(native["cwd"]),
+        native["now"], native["now"] - timedelta(seconds=process_age))
+    assert (state, actual_reason) == ("unknown", reason)
+
+
+def test_codex_clipped_turn_rejects_an_incomplete_tail(native, monkeypatch):
+    monkeypatch.setattr(activity, "_TAIL_BYTES", 4096)
+    monkeypatch.setattr(activity, "_MAX_HISTORY_BYTES", 8192)
+    session_id = str(uuid4())
+    _codex_long_turn(native, session_id, start_age=3600, filler_bytes=4 * 4096)
+    with native["log"].open("a") as stream:
+        stream.write('{"type":')
+
+    result = activity._native_state(native["log"], session_id, str(native["cwd"]),
+                                    native["now"], native["now"] - timedelta(hours=2))
+    assert result == ("unknown", "observation_incomplete", None)
 
 
 def test_codex_long_turn_completion_beyond_the_tail_reads_idle(native, monkeypatch):
     # #1201 review: the same long turn, then a task_complete, settles as idle.
     monkeypatch.setattr(activity, "_TAIL_BYTES", 4096)
+    monkeypatch.setattr(activity, "_MAX_HISTORY_BYTES", 8192)
     session_id = str(uuid4())
     _codex_long_turn(native, session_id, start_age=60, filler_bytes=3 * 4096, completed=True)
+    with native["log"].open("a") as stream:
+        stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count"},
+                                 "timestamp": native["now"].isoformat()}) + "\n")
     metadata = {}
     result = activity._native_state(native["log"], session_id, str(native["cwd"]),
                                     native["now"], native["now"] - timedelta(seconds=120), provenance=metadata)

@@ -3,11 +3,12 @@ from datetime import datetime
 import hashlib
 import json
 
-from sqlalchemy import String, cast, exists, inspect, select, update
+from sqlalchemy import String, cast, exists, func, inspect, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.api_model import format_utc_time
 from app.models.database import (
-    FactoryAuditEvent, GithubAttemptScopeRevision, GithubMaintenanceEvent, GithubWorkItem, TeamGithubScope,
+    AgentTeamSlot, FactoryAuditEvent, GithubAttemptScopeRevision, GithubMaintenanceEvent, GithubWorkItem, TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
 
@@ -103,6 +104,32 @@ async def complete_current_revision(db, item, *, source, terminal_status):
     await db.refresh(revision)
 
 
+async def supersede_stale_revisions_at_upgrade(db: AsyncSession) -> None:
+    """Repair legacy revisions and record outcomes in the same startup transaction."""
+    reason = "item_terminal_at_upgrade"
+    # The automatic repair covers the item outcomes specified for this upgrade.
+    terminal_item_ids = select(GithubWorkItem.id).where(
+        GithubWorkItem.dispatch_status.in_(("merged", "completed", "cancelled")),
+    )
+    # Claim only still-eligible rows in the write itself. A second startup
+    # sees the committed terminal revisions and writes no duplicate outcomes.
+    repaired = await db.execute(
+        update(GithubAttemptScopeRevision)
+        .where(
+            GithubAttemptScopeRevision.work_item_id.in_(terminal_item_ids),
+            GithubAttemptScopeRevision.status.in_(("active", "submitted", "escalated")),
+        )
+        .values(status="superseded", cancelled_at=datetime.utcnow(), cancellation_reason=reason)
+        .returning(GithubAttemptScopeRevision.id, GithubAttemptScopeRevision.work_item_id)
+    )
+    actor = audit.derive_actor(actor_kind="system")
+    for revision_id, item_id in repaired.tuples():
+        await audit.record_revision_outcome(
+            db, item_id=item_id, revision_id=revision_id, status="superseded",
+            source="database.init_db", actor=actor, sanitized_reason=reason,
+        )
+
+
 async def terminal_revision_report(db, preset_id):
     """Read bounded inconsistent rows. Return no nonce, lease or private configuration."""
     rows = (await db.execute(select(GithubWorkItem, GithubAttemptScopeRevision, TeamGithubScope)
@@ -122,7 +149,7 @@ async def terminal_revision_report(db, preset_id):
         "limits": "Read-only report. Reconcile one inspected row explicitly. No retry, lease, approval, merge or delivery authority."}
 
 
-async def reconcile_terminal_revision(db, item, revision_id, expected_context, operation_id, reason):
+async def reconcile_terminal_revision(db, item, revision_id, expected_context, operation_id, reason, *, actor=None):
     """Apply one operator decision after a full context check under the item writer."""
     item_id = item.id
     operation = f"terminal_revision_reconcile:{operation_id}"
@@ -153,7 +180,7 @@ async def reconcile_terminal_revision(db, item, revision_id, expected_context, o
     db.add(GithubMaintenanceEvent(operation_id=operation, work_item_id=item_id,
         outcome="terminal_revision_reconciled", request_sha256=request_digest))
     await audit.record_revision_outcome(db, item_id=item_id, revision_id=revision.id, status=outcome,
-        source="factory_maintenance.reconcile_terminal_revision", actor=audit.derive_actor(actor_kind="operator"),
+        source="factory_maintenance.reconcile_terminal_revision", actor=actor or audit.derive_actor(actor_kind="operator"),
         operation_id=operation, correlation_id=request_digest, before_values={"status": before},
         sanitized_reason=audit.sanitize_reason(reason))
     await db.commit()
@@ -190,11 +217,11 @@ async def _bind_submitted_review_approval(db, context, revision):
 
 
 async def _review_context(db, item, *, revision_number, dispatch_nonce, head_sha, reviewer_member_id,
-                          actor=None, recording=False):
+                          actor=None, recording=False, require_current_role=False):
     """Bind a disposition to current independent assignment and source."""
     import re
     from app.models.database import GithubRequiredCheckWatch
-    from app.services.github_approval_service import github_approval_service as approval, GithubApprovalError
+    from app.services.github_approval_service import github_approval_service as approval, GithubApprovalError, reviewer_role_matches
     from app.services.github_ci_watch_service import github_ci_watch_service as watches, _digest as policy_digest
     from app.services.factory_delivery_policy import effective_policy
     scope = await db.get(TeamGithubScope, item.scope_id)
@@ -222,6 +249,10 @@ async def _review_context(db, item, *, revision_number, dispatch_nonce, head_sha
         raise GithubApprovalError('current_independent_reviewer_required', status_code=403) from exc
     from app.models.database import MailTeamMember
     reviewer = await db.get(MailTeamMember, reviewer_member_id)
+    context['check_reviewer_role'] = recording or require_current_role
+    if context['check_reviewer_role'] and not await db.scalar(select(AgentTeamSlot.id).where(
+            AgentTeamSlot.id == reviewer.team_slot_id, reviewer_role_matches(scope.verifier_roles))):
+        raise GithubApprovalError('current_independent_reviewer_required', status_code=403)
     context['reviewer_binding'] = (reviewer.id, reviewer.team_slot_id)
     context['review_watch'] = _values(watch)
     await _read_review_head(scope, context, head_sha)
@@ -251,15 +282,16 @@ def _review_approval_exists(context):
 def _review_conditions(context):
     from sqlalchemy import and_, or_
     from sqlalchemy.orm import aliased
-    from app.models.database import AgentTeamSlot, MailTeamMember, GithubRequiredCheckWatch
-    from app.services.github_approval_service import github_approval_service as approval
+    from app.models.database import MailTeamMember, GithubRequiredCheckWatch
+    from app.services.github_approval_service import github_approval_service as approval, reviewer_role_matches
     member, newer = aliased(MailTeamMember), aliased(MailTeamMember)
     reviewer, slot = context['reviewer_binding']
+    roles = context['scope']['verifier_roles'] if context.get('check_reviewer_role') else None
     conditions = [*approval.healthy_scope_conditions(context),
         exists(select(member.id).join(AgentTeamSlot, AgentTeamSlot.id == member.team_slot_id).where(
             member.id == reviewer, member.team_slot_id == slot, member.team_preset_id == context['team_id'],
             member.participant_kind == 'team_slot', AgentTeamSlot.preset_id == context['team_id'],
-            AgentTeamSlot.enabled.is_(True),
+            AgentTeamSlot.enabled.is_(True), reviewer_role_matches(roles),
             ~exists(select(newer.id).where(newer.team_slot_id == slot,
                 or_(newer.updated_at > member.updated_at,
                     and_(newer.updated_at == member.updated_at, newer.id > member.id)))))),
@@ -283,6 +315,7 @@ async def read_current_named_review_attempt(db, context, watch, reviewer_slot_id
     if context['dispatch_status'] == 'escalated':
         revision = await _submitted_review_revision(db, context, watch.head_sha)
         await _bind_submitted_review_approval(db, context, revision)
+    context['check_reviewer_role'] = True
     context['reviewer_binding'] = (watch.reviewer_member_id, reviewer_slot_id)
     context['review_watch'] = {key: getattr(watch, key) for key in (
         'id', 'work_item_id', 'dispatch_nonce', 'scope_revision', 'pr_number', 'head_sha',
@@ -367,14 +400,18 @@ async def withdraw_revision_review(db, item, *, review_id, reviewer_member_id, d
 
 async def end_submitted_revision(db, item, *, review_id, leader_member_id, dispatch_nonce, reason, actor=None):
     from app.models.database import GithubRevisionReview
-    from app.services.github_approval_service import GithubApprovalError, github_approval_service as approval
+    from app.services.github_approval_service import (
+        GithubApprovalError,
+        github_approval_service as approval,
+    )
     fact = await db.get(GithubRevisionReview, review_id, populate_existing=True)
     if (not fact or fact.work_item_id != item.id or fact.dispatch_nonce != dispatch_nonce
             or fact.verdict != 'changes_required' or not reason.strip()):
         raise GithubApprovalError('current_negative_review_required')
     if fact.status == 'consumed':
         scope = await db.get(TeamGithubScope, item.scope_id)
-        context, _, leader, _ = await approval.healthy_scope_context(db, item, scope)
+        capped = item.dispatch_status == 'escalated' and item.escalation_reason == 'amendment_budget_exhausted'
+        context, _, leader, _ = await approval.healthy_scope_context(db, item, scope, allow_recovery=capped)
         await approval.bind_actor_session(db, context, actor)
         revision = await db.get(GithubAttemptScopeRevision, fact.revision_id, populate_existing=True)
         if (leader.id != leader_member_id or fact.settled_by_member_id != leader.id
@@ -382,6 +419,11 @@ async def end_submitted_revision(db, item, *, review_id, leader_member_id, dispa
                 or fact.expected_lease_token_hash != approval.lease_token_hash(context['lease_token'])
                 or not revision or revision.status != 'superseded' or not revision.completed_at):
             raise GithubApprovalError('current_leader_and_review_required', status_code=403)
+        if context['dispatch_status'] == 'escalated':
+            if (item.escalation_reason != 'amendment_budget_exhausted'
+                    or revision.revision != context['active_scope_revision']):
+                raise GithubApprovalError('current_leader_and_review_required', status_code=403)
+            context['escalation_reason'] = 'amendment_budget_exhausted'
         await approval.claim_healthy_scope_context(db, context)
         return revision
     if fact.status != 'active':
@@ -396,6 +438,18 @@ async def end_submitted_revision(db, item, *, review_id, leader_member_id, dispa
     scope = await db.get(TeamGithubScope, item.scope_id)
     await _read_review_head(scope, context, fact.head_sha)
     await _claim_review_context(db, context)
+    # Both revision origins need another bounded route after a negative disposition.
+    # Read the amendment limits under the existing attempt writer.
+    await db.refresh(scope, attribute_names=("max_scope_amendments", "max_scope_amendment_requests"),
+                     with_for_update=True)
+    approved_count, request_count = (await db.execute(select(
+        func.count(GithubAttemptScopeRevision.approved_at), func.count(),
+    ).select_from(GithubAttemptScopeRevision).where(
+        GithubAttemptScopeRevision.work_item_id == item.id,
+        GithubAttemptScopeRevision.dispatch_nonce == context['dispatch_nonce'],
+        GithubAttemptScopeRevision.origin_kind == 'scope_amendment',
+    ))).one()
+    capped = approved_count >= scope.max_scope_amendments or request_count >= scope.max_scope_amendment_requests
     consumed = await db.execute(update(GithubRevisionReview).where(*(
         _same(getattr(GithubRevisionReview, key), value) for key, value in fact_values.items()))
         .values(status='consumed', ended_at=datetime.utcnow(), settled_by_member_id=leader_member_id,
@@ -405,12 +459,20 @@ async def end_submitted_revision(db, item, *, review_id, leader_member_id, dispa
         raise GithubApprovalError('stale_revision_review')
     await db.execute(update(GithubAttemptScopeRevision).where(GithubAttemptScopeRevision.id == revision.id)
         .values(status='superseded', completed_at=datetime.utcnow()).execution_options(synchronize_session=False))
-    await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item.id).values(
-        dispatch_status='dispatched', escalation_reason=None, ack_received_at=None,
-        status_note='Submitted revision ended after current independent CHANGES REQUIRED and Leader settlement. '
-                    'Source work is stopped. A fresh bounded amendment, approval and owner acknowledgement are required.')
-        .execution_options(synchronize_session=False))
-    context['dispatch_status'], context['ack_received_at'] = 'dispatched', None
+    stopped = update(GithubWorkItem).where(GithubWorkItem.id == item.id).values(ack_received_at=None)
+    if capped:
+        stopped = stopped.values(dispatch_status='escalated', escalation_reason='amendment_budget_exhausted',
+            updated_at=datetime.utcnow(),
+            status_note='The Leader settled changes required after the attempt reached an amendment limit. '
+                        'The owner can request a bounded continuation within the remaining budgets.')
+        context.update(dispatch_status='escalated', escalation_reason='amendment_budget_exhausted')
+    else:
+        stopped = stopped.values(dispatch_status='dispatched', escalation_reason=None,
+            status_note='Submitted revision ended after current independent CHANGES REQUIRED and Leader settlement. '
+                        'Source work is stopped. A fresh bounded amendment, approval and owner acknowledgement are required.')
+        context['dispatch_status'] = 'dispatched'
+    await db.execute(stopped.execution_options(synchronize_session=False))
+    context['ack_received_at'] = None
     context['review_revision']['status'] = 'superseded'
     # The completion timestamp is part of the exact revision fence.
     await db.refresh(revision)
@@ -450,7 +512,8 @@ async def settle_accepted_revision(db, item, *, review_id, leader_member_id, dis
         raise GithubApprovalError('current_accepted_review_required')
     fact_values = _values(fact)
     context, revision, watch, leader = await _review_context(db, item, revision_number=item.active_scope_revision,
-        dispatch_nonce=dispatch_nonce, head_sha=fact.head_sha, reviewer_member_id=fact.reviewer_member_id, actor=actor)
+        dispatch_nonce=dispatch_nonce, head_sha=fact.head_sha, reviewer_member_id=fact.reviewer_member_id,
+        actor=actor, require_current_role=True)
     if (leader.id != leader_member_id or leader.id == revision.owner_member_id or fact.revision_id != revision.id
             or fact.watch_id != watch.id
             or fact.expected_lease_token_hash != approval.lease_token_hash(context['lease_token'])):

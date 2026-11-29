@@ -53,6 +53,7 @@ EXPECTED_ESCALATION_REASONS = frozenset(
         "integration_update_conflict",
         "retry_count_exhausted",
         "continuation_revision_exhausted",
+        "amendment_budget_exhausted",
         "continuation_budget_exhausted",
         "continuation_invalid_state",
         "continuation_pr_identity_invalid",
@@ -528,9 +529,10 @@ def test_whole_tree_writers_stay_inside_declared_namespaces():
     assert forbidden == []
 
     dynamic_setattr = [write for write in writes if write.form == "setattr_unknown"]
-    assert len(dynamic_setattr) == 2
-    assert all(write.path.as_posix() == "services/github_dispatch_service.py"
-               for write in dynamic_setattr)
+    # Retry clears the attempt markers. Preparation uses the guarded SQL writer.
+    assert [write.path.as_posix() for write in dynamic_setattr] == [
+        "services/github_dispatch_service.py",
+    ]
 
     unrelated_dynamic_setattr = [
         write for write in writes if write.form == "setattr_other_unknown"
@@ -576,10 +578,14 @@ def test_whole_tree_writers_stay_inside_declared_namespaces():
         and write.form == "values"
         and write.value is not None
     ]
-    assert [
+    assert sorted(
         (write.path.as_posix(), write.value)
         for write in conditional_escalation_writes
-    ] == [
+    ) == [
+        (
+            "api/v1/factory_maintenance.py",
+            "integration_update_conflict",
+        ),
         (
             "services/github_dispatch_service.py",
             "approval_rounds_exhausted",
@@ -589,13 +595,13 @@ def test_whole_tree_writers_stay_inside_declared_namespaces():
             "continuation_revision_exhausted",
         ),
         (
-            "api/v1/factory_maintenance.py",
-            "integration_update_conflict",
+            "services/github_terminal_revision_service.py",
+            "amendment_budget_exhausted",
         ),
     ]
     direct_literals = [write for write in writes if write.field == "escalation_reason"
                        and write.form == "assignment" and write.value is not None]
-    assert [(write.path.as_posix(),write.value) for write in direct_literals] == [
+    assert sorted((write.path.as_posix(), write.value) for write in direct_literals) == [
         ("services/github_dispatch_service.py","continuation_revision_exhausted"),
         ("services/owner_observation_pause.py","owner_observation_unavailable")
     ]

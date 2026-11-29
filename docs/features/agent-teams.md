@@ -12,17 +12,37 @@ Teams retains saved rosters and manual launch planning alongside factory work. O
 
 Autonomy configures watched repositories, existing primary checkout, labels, merge policy and finite dispatch/recovery limits. GitHub polling uses host access separately from operator authorization; GitHub App dispatch settings alone do not authenticate polling. Repository setup checks access and labels without creating records or labels. New teams start with automation off; new repository scopes start disabled. Explicit Leader changes require operator authority, a disabled team, and a quiescent team.
 
-Team/scope enablement controls intake. Pausing retains configuration; inspect current attempts/processes separately. Code follows configured merge policy with the rolling automatic-merge cap; design-labelled work always requires human PR review. Leader plan approval, operator intervention and human PR review are separate.
+Team and repository scope enablement control intake. Pausing retains configuration; inspect current attempts/processes separately. Code follows configured merge policy with the rolling automatic-merge cap; design-labelled work always requires human PR review. Leader plan approval, operator intervention and human PR review are separate.
 
 Build directory, command and parallelism fields are hints in the owner's brief; Albiex Synth City does not run those build commands. Editable numeric drafts validate on save; clearing a field does not silently increase a budget or authorize recovery.
 
-### Continuation path scope
+### Capability tiers and issue difficulty
 
-A continuation request must list its allowed paths explicitly. `README.md` permits changes to that exact file. `docs/` permits changes below that directory, including nested files. It does not permit changes below `docs-old/`. It does not permit replacement of the directory itself with a file.
+The Director can set a slot's capability tier to low, medium or high in the roster. An unset tier is treated as high.
+Autonomous dispatch reads the exact GitHub labels `difficulty:low`, `difficulty:medium` and `difficulty:high`.
+When several are present, the highest one applies. An issue without a difficulty label follows the usual routing.
 
-Directory permission requires the trailing slash in the approved request. Existing entries such as `docs` keep their exact-file meaning. Use a new approved revision to change the scope. Globs, absolute paths, parent paths and the repository root are not valid scopes.
+Area-label matches and classifier candidates must meet the issue difficulty. When the tier blocks dispatch,
+the work item records `difficulty_above_tier`. The scheduler rechecks eligibility when it claims the item and
+before launching the owner.
 
-The path limit counts entries in the approved request. Each directory entry grants the stated subtree. Tree observations, commands, actions, ownership, workspace leases and failed-head budgets retain their own limits. Completion checks each changed file against the approved scope. An accepted-source import records only exact accepted files outside that scope. It does not grant edit permission.
+During triage, the current Leader can set difficulty with `synth_city_set_issue_difficulty`.
+The Director and the team's bound Supervisor can replace that choice, including with a lower tier.
+The Leader receives `difficulty_override_protected` for an existing Director, Supervisor, or
+external GitHub selection. Factory work detail shows the authenticated source and actor reference.
+A direct GitHub selection uses the label for routing and displays GitHub as the source with no
+recorded author. Provenance reflects the last confirmed Factory choice while its difficulty labels
+still match the latest observation. The audit trail retains the original event.
+
+Plan-time rerouting is tracked in [#1405](https://github.com/albiexai/synth-city/issues/1405).
+
+### Work item scope of a continuation
+
+The **work item scope** is the files, commands and actions that the approved plan lets one work item use. It is not a repository scope. A continuation request must list its allowed paths explicitly. `README.md` permits changes to that exact file. `docs/` permits changes below that directory, including nested files. It does not permit changes below `docs-old/`. It does not permit replacement of the directory itself with a file.
+
+Directory permission requires the trailing slash in the approved request. Existing entries such as `docs` keep their exact-file meaning. Use a new approved revision to change the work item scope. Globs, absolute paths, parent paths and the repository root are not valid entries.
+
+The path limit counts entries in the approved request. Each directory entry grants the stated subtree. Tree observations, commands, actions, ownership, workspace leases and failed-head budgets retain their own limits. Completion checks each changed file against the approved work item scope. An accepted-source import records only exact accepted files outside that work item scope. It does not grant edit permission.
 
 ## Authorization, reuse and deletion
 
@@ -104,7 +124,7 @@ These instructions do not prove summary quality or replace independent review an
 The progress view shows three short lines:
 
 - **Remaining:** The tasks and decisions that still need work.
-- **Estimate:** A range of active effort, with confidence and scope, or **Unknown**.
+- **Estimate:** A range of active effort, with confidence and what it covers, or **Unknown**.
 - **Next:** The next actor and action.
 
 The owner supplies the estimate. The Leader calls `synth_city_prepare_work_remaining_summary` after a safe published checkpoint or review handoff.
@@ -112,11 +132,11 @@ The Leader places the returned block near the start of the main issue and PR. Ke
 The tool formats the block. It does not write to GitHub. Use existing authorized GitHub access.
 
 An estimate excludes waiting for another actor. It is not a promised finish time.
-Do not infer completion from commits, elapsed time, or passing tests. State the unit and scope of any count.
+Do not infer completion from commits, elapsed time, or passing tests. State the unit and the coverage of any count.
 Put completed work and estimate assumptions in the optional detail fields. The UI keeps them in a closed disclosure.
 
 The report names its author, update time, and source checkpoint. It expires after two hours.
-A changed item, dispatch, owner, scope revision, published source, or phase makes it historical.
+A changed item, dispatch, owner, work item scope revision, published source, or phase makes it historical.
 When Synth City cannot confirm the source or find a current report, it shows **Unknown** and the current next action.
 Refresh the block after changes or review corrections. A team report does not clear approval, review, CI, merge, or milestone gates.
 
@@ -147,7 +167,7 @@ It names delegated maintenance explicitly. A delegated repair must not look like
 The team Leader prepares and publishes these instructions through the team's existing authorized GitHub access.
 This task covers automatic dispatch escalations and review requests as well as milestone and pilot decisions.
 The Leader updates the record when the request changes and clears or supersedes it when the request ends.
-Other issue facts and records from other scopes remain intact.
+Other issue facts and records from other repository scopes remain intact.
 
 Synth City checks the current record before showing an action as ready. A PR record identifies its target and reviewed head.
 A new assessment with missing or stale instructions is refused. Older or automatic requests remain visible as **Action details pending**.
@@ -255,6 +275,14 @@ Responses expire after fifteen seconds; request failure, hidden pages and team
 switches clear the pulse. A working native event older than three minutes becomes
 unknown, including long work that produces no native progress events. A completed
 turn can remain Idle while the same process and identity are still current.
+
+If Codex reaches the bounded history limit without a turn boundary, a recent
+`token_count` or `item_completed` event from the verified current process can
+report Working with reason `native_turn_in_progress_long`. The same three-minute
+activity window applies. Visible completion or interruption records and current
+input waits still govern the observation. Missing or expired evidence remains
+unknown. Final delivery keeps the existing team-wide native coverage rules.
+Unknown activity for a member handling work leaves that coverage incomplete.
 
 ### Deployment with separate controller and agent users
 
@@ -419,6 +447,35 @@ world-writable.
 - **Separate controller and agent users.** The controller must be able to read the
   agent user's `antigravity-cli` files. Otherwise the status is `native_log_unreadable`.
   The passive launch used one host user. Access across two users remains unverified.
+
+## Supervisor Binding
+
+The Supervisor line of a team page has an **Edit** button. It opens the supervisor binding editor. The editor needs the Director key.
+
+- **Bind:** Enter the id of an external actor. Select **Save**. The server checks the id. An unknown id gives "No external actor has this id." The actor list is not in the UI yet (#1291), so you type the id.
+- **Change the grace:** Enter whole seconds, 1 or more. Select **Use the default grace** to remove the override. The default grace is at least 30 minutes.
+- **Remove:** Select **Remove the supervisor** and confirm. This also clears the grace setting.
+- **History:** Each change is recorded in the audit history. The editor lists these changes, newest first, with the actor and the reason.
+- **Other clients:** Each save carries the binding version and the team key that you reviewed. The team key names the life of the team: if another client changed the binding first, or deleted the team and made a new team with the same id, the server refuses the save and the editor shows the current binding. Review it, then save again. A removal confirmation is valid only for the binding that you confirmed.
+- **Older server:** If the server does not report a binding version and a team key, or the team has no key yet, the editor is read-only. Update the server to edit the supervisor.
+- **API:** `PUT /api/v1/agent-teams/presets/{preset_id}/supervisor` accepts the optional `expected_binding_version` and `expected_team_context_key`. They come together (one alone gives `422`). Without them, the write is not checked. With them, a different stored version, or a key that is not the active context key of the team, gives `409 supervisor_binding_changed` and changes nothing. Every binding write adds 1 to `binding_version`; check-ins do not. Every team created through the API gets its context key at once, and a deleted team's key is retired, so a number is never reused for another team.
+
+## Milestone Moves
+
+A team admits the issues that have its backlog milestone. When an issue gets a different milestone, two states can follow. The Teams page (Autonomy tab) and the Work page show both. Each row links to the GitHub issue, except a waiting row whose repository is not recorded (see below).
+
+- **Deferred by a milestone move:** the team ended its work item because the issue now has another milestone. The row shows the new milestone, the team, and when it happened. If the milestone was not recorded, the row says so.
+- **Waiting for a team:** the issue has the ready label, and no team has its milestone. The row shows the milestone. A wait stores no issue title, so the row shows the issue number only.
+
+A deferral shows only while it is the newest item of its issue in the repository. An issue that another team admits, or that was merged, does not show as deferred. A cleared wait does not show.
+
+A row keeps the repository it was recorded for. A deferral takes it from the GitHub issue URL that its work item stored, and a deferral whose URL does not name its issue is not shown. A wait stores no repository, so changing the repository of a scope deletes the waits of that scope. The next poll records the waits of the new repository. A poll that began before such a change writes nothing for that scope.
+
+A wait stores no repository, and the GitHub update time of a wait does not say where the watcher saw the issue. So the waits of a scope that has any applied repository change have no provable repository. This includes waits that an earlier version left in the database. Every wait stays in the list. A waiting row whose repository cannot be proven shows the issue number as plain text with the words "repository not recorded". It has no link and names no repository. The same holds when the identity of the scope is not valid. The scope-change audit event tells which scopes changed repository: its receipt names `repo_owner` or `repo_name`, or the stored values differ. A change of case only is not a change of repository, but only two complete names can show it. The audit ledger redacts credential-like parts of a value. When the stored values cannot show a change of case, the repository counts as changed. Rows without a proven repository stay separate rows and are never merged with another scope's row. Rows of a scope with no repository change keep their link. The repository stamp (#1372) will let the waits of a changed scope show a link again.
+
+The Teams page shows the rows of the selected team. The Work page follows the team and repository filters of its URL. The view is read-only. It shows at most 100 rows of each kind and says when a list is cut. It shows nothing when both lists are empty.
+
+API: `GET /api/v1/factory/milestone-states` with the optional filters `team_id` and `scope_id`. It needs no operator key. Waits and deferrals come from the watcher; this view only reads them.
 
 ## External Local Agents
 

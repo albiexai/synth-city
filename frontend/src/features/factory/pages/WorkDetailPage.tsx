@@ -6,6 +6,7 @@ import { GithubLink } from "../components/GithubLink";
 import { ProtectedRemedies } from "../components/ProtectedRemedies";
 import { RequiredCiNotice } from "../components/RequiredCiNotice";
 import { ReadStatus } from "../components/ReadStatus";
+import { PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "../components/ScopeEffortLimit";
 import { anchor, panel } from "../components/styles";
 import { Time } from "../components/Time";
 import { stateLabel } from "../filterHelpers";
@@ -19,6 +20,7 @@ export function WorkDetailPage() {
     `factory/work-items/${encodeURIComponent(workItemId ?? "")}`,
   );
   const w = state.data?.work_item;
+  const comparison = state.data?.initial_path_comparison;
   const now = useNow();
   const title = w ? `#${w.item.issue_number} ${w.item.issue_title}` : null;
   return (
@@ -51,6 +53,9 @@ export function WorkDetailPage() {
                 ? `${w.owner.name} (${w.owner.provider_label ?? "harness unknown"})`
                 : "Unassigned"}
             </p>
+            <ScopeEffortLimit minutes={w.item.scope_default_effort_limit_minutes} />
+            <PlanEstimate estimate={w.item.plan_estimate_minutes} limit={w.item.plan_limit_minutes} />
+            <PlanRefusalNotice refusal={w.item.plan_refusal} />
             {w.waiting && (
               <p>
                 Waiting for {waitingActorLabel(w.waiting.actor)}
@@ -100,6 +105,48 @@ export function WorkDetailPage() {
               signal={w.item.required_ci_unreadable}
               pullRequest={w.item.pr_number}
             />
+          )}
+          {comparison && (
+            <section aria-label="First-plan path comparison" className={panel}>
+              <h3 className="font-semibold">First-plan path comparison</h3>
+              <p className="text-sm text-muted-foreground">
+                Compared head <code title={comparison.head_sha}>{comparison.head_sha.slice(0, 12)}</code>
+              </p>
+              <div className="grid gap-3 lg:grid-cols-3">
+                {([
+                  ["In scope", comparison.in_scope],
+                  ["Approved companions", comparison.approved_companions],
+                  ["Outside scope", comparison.outside_scope],
+                ] as const).map(([label, paths]) => (
+                  <div key={label} className="min-w-0 space-y-1">
+                    <h4 className="text-sm font-medium">{label}</h4>
+                    {paths.length ? (
+                      <ul className="space-y-1 break-all font-mono text-sm">
+                        {paths.map(path => <li key={path}>{path}</li>)}
+                      </ul>
+                    ) : <p className="text-sm text-muted-foreground">None</p>}
+                  </div>
+                ))}
+              </div>
+              {comparison.note && <p className="break-all font-mono text-sm">{comparison.note}</p>}
+            </section>
+          )}
+          {w.item.difficulty_provenance && (
+            <p>
+              Difficulty {w.item.difficulty_provenance.difficulty} ·{" "}
+              {w.item.difficulty_provenance.source === "github" ? (
+                "GitHub · author not recorded"
+              ) : (
+                <span className="capitalize">
+                  {w.item.difficulty_provenance.source}
+                  {w.item.difficulty_provenance.actor_reference && (
+                    <span className="normal-case">
+                      {" "}({w.item.difficulty_provenance.actor_reference})
+                    </span>
+                  )}
+                </span>
+              )}
+            </p>
           )}
           <ContextLinks work={w} />
           {w.item.dispatch_status === "merged" ? (

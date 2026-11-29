@@ -532,6 +532,19 @@ def synth_city_reply(thread_root_id: int, body: str) -> dict:
 
 
 @mcp.tool()
+def synth_city_set_issue_difficulty(work_item_id: int, difficulty: Literal["low", "medium", "high"]) -> dict:
+    """Set the GitHub issue difficulty during triage as the current Leader.
+
+    A Director, bound Supervisor, or direct GitHub selection is protected.
+    Successful writes return the difficulty and its Factory actor provenance.
+    """
+    err = _guard()
+    if err:
+        return err
+    return _request("PUT", f"/work-items/{work_item_id}/difficulty", json={"difficulty": difficulty})
+
+
+@mcp.tool()
 def synth_city_watch_required_checks(work_item_id: int, dispatch_nonce: str, scope_revision: int,
                                     head_sha: str, reviewer_member_id: Optional[int]) -> dict:
     """Register or clear the current head's independent reviewer for scheduled CI notices.
@@ -639,11 +652,14 @@ def synth_city_approve_work_item(
     decision: str,
     reason: str,
     approval_request_id: int,
+    reassign_to_slot_id: Optional[int] = None,
 ) -> dict:
     """Approve or reject a normalized initial-plan request as its designated Leader.
 
     Pass approval_request_id from synth_city_request_work_item_approval. A rejection opens
-    the next round automatically when one remains.
+    the next round automatically when one remains. To reroute a pending plan, reject it
+    with reassign_to_slot_id set to an eligible slot. The target accepts the handoff
+    before submitting its own plan.
     """
     if decision not in {"approved", "rejected"}:
         return {
@@ -665,6 +681,7 @@ def synth_city_approve_work_item(
             "approval_request_id": approval_request_id,
             "decision": decision,
             "reason": reason,
+            **({"reassign_to_slot_id": reassign_to_slot_id} if reassign_to_slot_id is not None else {}),
         },
     )
     if not result["ok"]:
@@ -776,8 +793,9 @@ def synth_city_extend_effort_limit(
 ) -> dict:
     """Leader only: extend a work item's effort limit, and extend again up to the scope ceiling.
 
-    Each step adds at most 30 minutes or 25 percent of the original limit, whichever is smaller. The limit plus all
-    extensions may not pass the scope ceiling (max_item_effort_minutes); a step beyond it is refused with
+    The scope sets the minutes and percentage bounds for one step. The default is the smaller of 30 minutes and
+    25 percent of the original limit. The limit plus all extensions must stay within the scope ceiling
+    (max_item_effort_minutes). An extension beyond the ceiling is refused with
     extension_exceeds_ceiling and notifies the Supervisor once per attempt, because beyond the ceiling the Supervisor
     decides. The item's effort shows the room left as extension_cap_minutes.
 
@@ -1082,7 +1100,7 @@ def synth_city_create_team(
     slots: Optional[list[dict[str, Any]]] = None,
     parent_issue_url: Optional[str] = None,
 ) -> dict:
-    """Create an Agent Team preset.
+    """Team creation is a Director action. Create teams from the UI or operator API.
 
     parent_issue_url is an HTTPS GitHub issue URL.
 
@@ -1110,7 +1128,7 @@ def synth_city_create_team(
       aws_profile, prompt. A first launch saves an exact ses… session id;
       --continue (use_last) and reasoning_effort are not supported. On
       Bedrock the model must be amazon-bedrock/….
-    Use synth_city_plan_team_launch before launch.
+    Eligible Mail sessions can use synth_city_plan_team_launch to prepare a plan.
     """
     payload = {
         "name": name,
@@ -1144,33 +1162,18 @@ def synth_city_update_team_campaign(
     planned_decisions: Optional[list[dict[str, Any]]],
     director_key: Optional[str] = None,
 ) -> dict:
-    """Replace campaign metadata. Use null to clear either field.
+    """Campaign metadata must be updated from the UI.
 
-    backlog_milestone is an exact GitHub milestone title.
-    Each planned decision has text and state: later, now, or done.
-    The caller supplies the Director key for this call.
-    The tool never loads, stores, logs, returns, or publishes the key.
-    A session key grants no authority for this write.
+    This tool sends the request as Agent Mail for an audited refusal. The legacy
+    Director key argument is ignored.
     """
-    if not director_key:
-        return {"ok": False, "error": {"code": "operator_token_required"}}
     result = _team_request("PATCH", f"/presets/{preset_id}",
-        headers={"X-Synth-City-Operator-Token": director_key},
-        json={"backlog_milestone": backlog_milestone, "planned_decisions": planned_decisions})
-    if not result["ok"]:
-        # Keep credential-bearing request details out of the returned error.
-        error = result.get("error")
-        allowed = {"operator_token_required", "operator_token_invalid", "operator_token_unconfigured",
-                   "synth_city_http_error", "synth_city_unreachable", "mail_generation_closing", "mail_startup_expired"}
-        code = error.get("code") if isinstance(error, dict) else None
-        failure = {"ok": False, "error": {"code": code if code in allowed else "campaign_update_failed"}}
-        if result.get("outcome") == "unknown":
-            failure.update(outcome="unknown",
-                suggestion="Do not repeat this mutation blindly; reconcile its outcome first.")
-        return failure
-    value = result["data"]
-    return {"ok": True, "preset": {field: value.get(field) for field in
-        ("id", "backlog_milestone", "planned_decisions")}}
+                           json={"backlog_milestone": backlog_milestone, "planned_decisions": planned_decisions})
+    error = result.get("error")
+    message = "Use the UI to update campaign metadata."
+    if isinstance(error, dict) and error.get("code") == "director_action_not_via_mail":
+        return {"ok": False, "error": {"code": "director_action_not_via_mail", "status_code": 403, "message": message}}
+    return {"ok": False, "error": {"code": "campaign_update_failed", "message": message}}
 
 
 @mcp.tool()
@@ -1195,9 +1198,11 @@ def synth_city_plan_team_launch(
     slot_ids: Optional[list[int]] = None,
     include_disabled: bool = False,
 ) -> dict:
-    """Plan an Agent Team launch and return the plan_hash required by
-    synth_city_launch_team. Agent sessions cannot include disabled slots or force
-    replacement of a running session; those options require an operator."""
+    """Prepare an Agent Team launch plan and return its plan_hash.
+
+    An eligible Mail session can plan. A Director reviews the plan and launches
+    from the UI or operator API. Disabled slots and forced respawn require an operator.
+    """
     if not reuse_existing or include_disabled:
         return {
             "ok": False,
@@ -1225,14 +1230,10 @@ def synth_city_launch_team(
     slot_ids: Optional[list[int]] = None,
     force_without_plan: bool = False,
 ) -> dict:
-    """Launch an Agent Team preset.
+    """Team launch is a Director action. Launch from the UI or operator API.
 
-    Call synth_city_plan_team_launch first and pass its plan_hash as
-    confirm_plan_hash. Forced respawn and force_without_plan require an
-    operator and are not available through this agent tool. Launch behavior
-    uses the per-provider launch_options accepted by synth_city_create_team;
-    validation errors include machine-readable
-    block_code values when available.
+    Eligible Mail sessions can call synth_city_plan_team_launch to prepare a
+    plan for the Director to review. The server refuses an Agent Mail launch.
     """
     if not reuse_existing or force_without_plan:
         return {
@@ -1410,15 +1411,16 @@ def synth_city_report_dispatch_status(
 
     status is one of: triaging, ack_received, in_progress, pr_ready (with
     head_ref), pr_opened (with pr_number), handoff_initiated (with
-    reassign_to_slot_id), handoff_accepted, blocked, continuation_completed,
+    reassign_to_slot_id), handoff_accepted, handoff_withdrawn, blocked, continuation_completed,
     diagnostic_completed, workspace_released. Both completion statuses require
     revision, dispatch_nonce, current_head_sha, summary, evidence, and lease_token.
     diagnostic_completed is accepted only after the PR tree is restored exactly to
     the approved diagnostic baseline. Never send both head_ref and pr_number. Report
     ack_received only after the designated
     leader records an explicit approved decision with synth_city_approve_work_item;
-    prose replies are not approval. Called by the owner slot the brain dispatched
-    the issue to. Include work_item_id and lease_token from your bootstrap prompt.
+    prose replies are not approval. The current Leader uses handoff_withdrawn
+    with the work item id to withdraw a queued handoff. Other reports use the
+    authorized owner or target and the lease token when required.
     """
     identity = _ensure_registered()
     if not identity.get("ok"):
@@ -1796,7 +1798,8 @@ def synth_city_get_review_binding(work_item_id: int) -> dict:
     """Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).
 
     Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the
-    PR's exact current head. Returns only work_item_id, pr_number, dispatch_nonce and active_scope_revision.
+    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and
+    the optional current first-plan path comparison for the observed PR head and base.
     The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,
     and never publish it.
     """

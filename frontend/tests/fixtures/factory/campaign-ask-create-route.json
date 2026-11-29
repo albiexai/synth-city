@@ -1,0 +1,32 @@
+{
+  "method": "POST",
+  "path": "/api/v1/agent-teams/campaigns/{campaign_id}/asks",
+  "body": {
+    "role": "leader",
+    "director_question": "Why?"
+  },
+  "supervisor_read": {
+    "method": "GET",
+    "path": "/api/v1/agent-teams/presets/{preset_id}/summary"
+  },
+  "verifier_body": {
+    "role": "verifier",
+    "member_id": 3,
+    "director_question": "Why?"
+  },
+  "bottleneck_question": "Top bottleneck 1 of the live campaign page\nWindow: Whole campaign\nStage: decision (waiting on someone)\nActor: the Leader\nTime: 1 h · 50% of waiting and process time (2 h across 6 items)\nItems: 6\nMedian per item: 10 min\nCounted at 10% or more and 5 or more items\nCoverage: full",
+  "bottleneck_marker": "<!-- synth-city:ask-evidence:v1 -->",
+  "plain_question_marker": "<!-- synth-city:ask-question:v1 -->",
+  "verifier_roster_read": {
+    "method": "GET",
+    "path": "/api/v1/agent-mail/team"
+  },
+  "verifier_roles_read": {
+    "method": "GET",
+    "path": "/api/v1/agent-teams/presets/{preset_id}/github-scopes"
+  },
+  "verifier_slots_read": {
+    "method": "GET",
+    "path": "/api/v1/agent-teams/presets/{preset_id}"
+  }
+}

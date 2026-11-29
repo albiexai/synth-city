@@ -28,10 +28,12 @@ from app.models.database import (
     MailTeamMember,
     TeamGithubScope,
 )
-from app.services.github_app_auth_service import github_app_auth_service
+from app.models.schemas import InitialPathComparison
+from app.services.github_app_auth_service import GithubAppAuthError, github_app_auth_service
 from app.services.agent_mail_service import agent_mail_service
 from app.services.accepted_source_imports import matching_imported_paths, source_import_claim_conditions
 from app.services.github_approval_service import (
+    GithubApprovalError,
     IMPLEMENTATION_COMPLETION_ACTIONS,
     github_approval_service,
 )
@@ -41,13 +43,17 @@ from app.services.github_client import (
     GithubTreeEntry,
     github_client,
 )
+from app.services.github_check_history_service import observe_tracked_checks
 from app.services.github_check_observation import GithubCheckObservationError
+from app.services import github_merge_attempt_service as merge_attempts
 from app.services import required_ci_attention
 from app.services.github_ci_watch_service import github_ci_watch_service
 from app.services.github_terminal_revision_service import (
     TerminalRevisionContextChanged, complete_current_revision, lock_terminal_transition,
 )
-from app.services.github_dispatch_service import github_dispatch_service, restored_escalation_reason
+from app.services.github_dispatch_service import (
+    dispatch_ref_contains_private_binding, github_dispatch_service, restored_escalation_reason,
+)
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_recovery_gate import (
     GithubRecoveryOnlyAttempt,
@@ -67,7 +73,6 @@ _INCONCLUSIVE_CONCLUSIONS = {"cancelled", "timed_out"}
 _STATUS_SUCCESS_STATES = {"success"}
 _STATUS_FAILURE_STATES = {"failure", "error"}
 _TRANSIENT_MERGE_STATES = {"unstable", "blocked"}
-_MERGE_CHECK_WAIT_LIMIT = timedelta(minutes=60)
 _HUMAN_MERGE_NOTE_PREFIXES = (
     "Auto-merge blocked",
     "Auto-merge budget exhausted",
@@ -78,6 +83,7 @@ _HUMAN_MERGE_NOTE_PREFIXES = (
 _CAP_FALLBACK_PREFIX = "Auto-merge budget exhausted"
 _STALL_FALLBACK_PREFIX = "Auto-merge blocked: GitHub checks stalled"
 _MERGE_TRANSIENT_STATUS_CODES = {405, 409, 422}
+_INITIAL_PLAN_UNVERIFIABLE = "initial_paths_inconclusive: the approved first plan could not be verified."
 # Escalations a late PR legitimately resolves: the agent said it was stuck, or Albiex Synth City
 # inferred it from a timer. Anything not listed stays rejected by default.
 _PR_OPENED_RECOVERABLE_ESCALATIONS = frozenset(
@@ -215,6 +221,130 @@ class GithubVerificationService:
             for path in baseline_paths.keys() | current_paths.keys()
             if baseline_paths.get(path) != current_paths.get(path)
         }
+
+    @staticmethod
+    async def _initial_plan_path_groups(db: AsyncSession, item: GithubWorkItem) -> tuple[list[str], list[str]] | None:
+        """Read the current acknowledged first plan. Older attempts may have no normalized plan or file list."""
+        row = (await db.execute(select(GithubApprovalRequest, _latest_member(item.owner_slot_id)).where(
+            GithubApprovalRequest.work_item_id == item.id,
+            GithubApprovalRequest.dispatch_nonce == item.dispatch_nonce,
+            GithubApprovalRequest.request_kind == "initial_plan",
+        ).order_by(GithubApprovalRequest.approval_round.desc(), GithubApprovalRequest.id.desc()).limit(1)
+            .execution_options(populate_existing=True))).first()
+        if row is None:
+            return None
+        request, owner_member_id = row
+        if (request.status != "approved" or request.approval_round != item.ack_approval_round
+                or request.owner_member_id != owner_member_id
+                or request.leader_member_id != item.ack_approver_member_id or item.ack_received_at is None
+                or request.request_message_id is None):
+            raise GithubApprovalError("initial_plan_unverifiable")
+        root = await db.get(MailMessage, request.request_message_id, populate_existing=True)
+        if root is None or not github_approval_service.matches_linked_request_message(
+                request, root, delivery_key=f"github-approval:{request.id}:request"):
+            raise GithubApprovalError("initial_plan_unverifiable")
+        groups = github_approval_service.linked_initial_plan_path_groups(root)
+        if groups is None:
+            return None
+        paths, companions = groups
+        normalize = github_approval_service._canonical_paths
+        return normalize(paths), normalize(companions) if companions else []
+
+    async def _initial_merge_paths(self, db: AsyncSession, item: GithubWorkItem) -> list[str] | None:
+        groups = await self._initial_plan_path_groups(db, item)
+        return sorted(set(groups[0]) | set(groups[1])) if groups is not None else None
+
+    async def _compare_initial_paths(
+        self, scope: TeamGithubScope, client: GithubClient, base_sha: str | None,
+        head_sha: str, allowed_paths: list[str], companions: list[str],
+    ) -> InitialPathComparison | str:
+        if not base_sha:
+            return "initial_paths_inconclusive: the PR base SHA could not be read."
+        try:
+            token = await github_approval_service.github_read_token(scope)
+            owner, repo = scope.repo_owner, scope.repo_name
+            common_sha = await client.get_merge_base(owner, repo, base_sha, head_sha, token=token)
+            common = await client.get_commit_snapshot(owner, repo, common_sha, token=token)
+            head = await client.get_commit_snapshot(owner, repo, head_sha, token=token)
+            common_tree = await client.get_recursive_tree(owner, repo, common.tree_sha, token=token)
+            head_tree = await client.get_recursive_tree(owner, repo, head.tree_sha, token=token)
+        except GithubRateLimited:
+            raise
+        except (GithubApprovalError, GithubAppAuthError, GithubClientResponseError, httpx.HTTPError):
+            return "initial_paths_inconclusive: complete GitHub tree evidence could not be verified."
+        # The head's merge base excludes changes only inherited from the PR's base branch.
+        in_scope, companion_files, outside = [], [], []
+        for path in sorted(self._changed_tree_paths(common_tree, head_tree)):
+            if github_approval_service.path_is_allowed(path, allowed_paths):
+                in_scope.append(path)
+            elif github_approval_service.path_is_allowed(path, companions):
+                companion_files.append(path)
+            else:
+                outside.append(path)
+        note = "initial_paths_out_of_scope: " + ", ".join(repr(path) for path in outside) if outside else None
+        return InitialPathComparison(
+            head_sha=head_sha, base_sha=base_sha, in_scope=in_scope,
+            approved_companions=companion_files, outside_scope=outside, note=note,
+        )
+
+    async def _initial_path_hold(
+        self, scope: TeamGithubScope, client: GithubClient, base_sha: str | None,
+        head_sha: str, allowed_paths: list[str],
+    ) -> str | None:
+        outcome = await self._compare_initial_paths(scope, client, base_sha, head_sha, allowed_paths, [])
+        return outcome if isinstance(outcome, str) else outcome.note
+
+    async def _refresh_initial_path_readiness(
+        self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, pull: dict, client: GithubClient,
+    ) -> bool:
+        head = self._head_sha(pull)
+        if item.issue_type != "code" or item.active_scope_revision or not head:
+            return True
+        base = (pull.get("base") or {}).get("sha")
+        prior = item.initial_paths_readiness or {}
+        if prior.get("head") == head and prior.get("base") == base and "comparison" in prior:
+            return True
+        context = {key: getattr(item, key) for key in (
+            *_MERGE_FENCE_ITEM, "ack_received_at", "handoff_state", "verification_head_sha",
+        )}
+        comparison = None
+        try:
+            groups = await self._initial_plan_path_groups(db, item)
+        except GithubApprovalError:
+            note = _INITIAL_PLAN_UNVERIFIABLE
+        else:
+            if groups is None:
+                return True
+            try:
+                outcome = await self._compare_initial_paths(scope, client, base, head, *groups)
+                if isinstance(outcome, str):
+                    note = outcome
+                else:
+                    read_auth = ({"token": await github_approval_service.github_read_token(scope)}
+                                 if scope.github_auth_mode == "app" else {})
+                    fresh = await client.get_pull(scope.repo_owner, scope.repo_name, item.pr_number, **read_auth)
+                    if not isinstance(fresh.get("head"), dict) or not isinstance(fresh.get("base"), dict):
+                        raise ValueError("PR head and base evidence are missing")
+                    self._verify_pull_identity(fresh, scope, item, expected_base=pull["base"]["ref"])
+                    if (self._classify_pull(fresh) != "open" or fresh.get("number") != item.pr_number
+                            or self._head_sha(fresh) != head or fresh["base"].get("sha") != base):
+                        note = "initial_paths_inconclusive: the PR changed during the comparison."
+                    else:
+                        note = outcome.note
+                        comparison = outcome.model_dump()
+            except (ValueError, GithubApprovalError, GithubAppAuthError, GithubClientResponseError, httpx.HTTPError):
+                note = "initial_paths_inconclusive: the PR could not be rechecked."
+        claim = await db.execute(update(GithubWorkItem).where(*(
+            _same_value(getattr(GithubWorkItem, key), value) for key, value in context.items()
+        )).values(initial_paths_readiness={"head": head, "base": base, "note": note, "comparison": comparison})
+            .execution_options(synchronize_session=False))
+        if claim.rowcount != 1:
+            await db.rollback()
+            await db.refresh(item)
+            return False
+        await db.commit()
+        await db.refresh(item, attribute_names=["initial_paths_readiness"])
+        return True
 
     async def submit_continuation_completion(
         self,
@@ -671,16 +801,17 @@ class GithubVerificationService:
 
     @staticmethod
     def pull_body(item: GithubWorkItem, *, head_ref: str) -> str:
-        return (
+        body = (
             f"Closes #{item.issue_number}\n\n"
             f"{item.issue_title}\n\n"
             "---\n"
             "Albiex Synth City provenance\n"
             f"- Work item: {item.id}\n"
-            f"- Owner slot: {item.owner_slot_id}\n"
-            f"- Dispatch nonce: {item.dispatch_nonce}\n"
-            f"- Head ref: {head_ref}"
+            f"- Owner slot: {item.owner_slot_id}"
         )
+        if not dispatch_ref_contains_private_binding(head_ref, item.dispatch_nonce):
+            body += f"\n- Head ref: {head_ref}"
+        return body
 
     @staticmethod
     def pull_is_draft(item: GithubWorkItem) -> bool:
@@ -775,7 +906,7 @@ class GithubVerificationService:
         if recoverable:
             item.escalation_reason = None
             item.retry_requested_at = None
-        await self._record_selected_pull(db, scope, item, pull, verdict)
+        await self._record_selected_pull(db, scope, item, pull, verdict, client=client)
 
     async def report_pr_ready(
         self,
@@ -866,6 +997,7 @@ class GithubVerificationService:
                 pulls,
                 expected_base=base,
                 verify_author=True,
+                client=client,
             )
             if selected is not None:
                 return selected
@@ -906,6 +1038,7 @@ class GithubVerificationService:
                     pulls,
                     expected_base=base,
                     verify_author=True,
+                    client=client,
                 )
                 if selected is None:
                     raise ValueError("pull_creation_outcome_unresolved")
@@ -918,6 +1051,7 @@ class GithubVerificationService:
                 [created],
                 expected_base=base,
                 verify_author=False,
+                client=client,
             )
             if selected is None:
                 raise ValueError("pull_creation_returned_no_pull")
@@ -957,6 +1091,7 @@ class GithubVerificationService:
         *,
         expected_base: str,
         verify_author: bool,
+        client: GithubClient | None = None,
     ) -> int | None:
         unique_pulls: dict[int, dict] = {}
         for pull in pulls:
@@ -1011,6 +1146,7 @@ class GithubVerificationService:
                     item,
                     selected[0],
                     "open",
+                    client=client,
                 )
                 return numbers[0]
             if verdict == "merged":
@@ -1043,6 +1179,8 @@ class GithubVerificationService:
         item: GithubWorkItem,
         pull: dict,
         verdict: str,
+        *,
+        client: GithubClient | None = None,
     ) -> None:
         pr_number = self._pull_number(pull)
         head_sha = self._head_sha(pull)
@@ -1084,6 +1222,8 @@ class GithubVerificationService:
             item.status_note = None
         item.updated_at = datetime.utcnow()
         await db.commit()
+        if client is not None:
+            await self._refresh_initial_path_readiness(db, scope, item, pull, client)
 
     async def process_scope(
         self,
@@ -1093,6 +1233,8 @@ class GithubVerificationService:
         recovery_only_attempt: GithubRecoveryOnlyAttempt | None = None,
     ) -> None:
         client = client or github_client
+        scope_id = scope.id
+        closure_cutoff = datetime.utcnow()
         self.skipped_item_ids = set()
         await self._repair_exhausted_diagnostic_notifications(
             db, scope, recovery_only_attempt=recovery_only_attempt
@@ -1122,22 +1264,21 @@ class GithubVerificationService:
             if item is None or item.dispatch_status not in (
                     "dispatched", "verifying", "ready_for_review", "awaiting_human_review"):
                 continue
-            if item.ack_received_at is None and await db.scalar(select(exists(
-                    select(GithubAttemptScopeRevision.id).where(
-                        GithubAttemptScopeRevision.work_item_id == item.id,
-                        GithubAttemptScopeRevision.dispatch_nonce == item.dispatch_nonce,
-                        GithubAttemptScopeRevision.origin_kind == "scope_amendment")))):
-                # A proposed, rejected or approved-but-unacknowledged amendment
-                # stops the whole round. It cannot advance old source through CI,
-                # but a merged PR is an external fact that the stopped round must not hide.
-                await self._settle_merged_revision(
-                    db, scope, item, client, statuses=("submitted",),
-                    source="github_verification_service._settle_merged_while_round_stopped")
-                if inspect(item).unloaded:  # the merge check rolled back and expired the item
-                    await db.refresh(item)
-                await self._observe_superseded_revision(db, scope, item, client)
-                continue
             try:
+                if item.ack_received_at is None and await db.scalar(select(exists(
+                        select(GithubAttemptScopeRevision.id).where(
+                            GithubAttemptScopeRevision.work_item_id == item.id,
+                            GithubAttemptScopeRevision.dispatch_nonce == item.dispatch_nonce,
+                            GithubAttemptScopeRevision.origin_kind == "scope_amendment")))):
+                    # A stopped amendment cannot advance old source through CI.
+                    # Only an external merge or eligible superseded path is observed.
+                    await self._settle_merged_revision(
+                        db, scope, item, client, statuses=("submitted",),
+                        source="github_verification_service._settle_merged_while_round_stopped")
+                    if inspect(item).unloaded:
+                        await db.refresh(item)
+                    await self._observe_superseded_revision(db, scope, item, client)
+                    continue
                 if item.dispatch_status in ("dispatched", "verifying"):
                     revision = await self._active_scope_revision(db, item)
                     if item.active_scope_revision > 0:
@@ -1193,7 +1334,7 @@ class GithubVerificationService:
                 # Repeated failed-head reads can return without another state write.
                 # Persist the successful read even when that path uses no retry.
                 if any(inspect(item).attrs[name].history.has_changes() for name in (
-                    "checks_unavailable_since", "checks_unavailable_reason"
+                    "checks_unavailable_since", "checks_unavailable_reason", "checks_unavailable_head_sha"
                 )):
                     await db.commit()
             except TerminalRevisionContextChanged:
@@ -1206,7 +1347,18 @@ class GithubVerificationService:
             except GithubCheckObservationError as exc:
                 # Missing or ambiguous CI evidence must not consume a retry or
                 # diagnostic budget. Continue polling the other work items.
-                required_ci_attention.note_unreadable(item, required_ci_attention.error_reason(exc))
+                head = getattr(exc, "head_sha", None)
+                watched_head = item.verification_head_sha
+                if not await claim_policy_context(db, item, policy_context(item)):
+                    await db.refresh(scope)
+                    continue
+                await db.refresh(item, ["checks_unavailable_since", "checks_unavailable_reason",
+                                        "checks_unavailable_head_sha", "verification_head_sha"])
+                if item.verification_head_sha not in (watched_head, head):
+                    await db.commit()
+                    continue
+                required_ci_attention.note_unreadable(
+                    item, required_ci_attention.error_reason(exc), head_sha=head)
                 self._set_failure_note(
                     item, f"GitHub checks are unavailable; will poll again: {exc}"
                 )
@@ -1226,11 +1378,23 @@ class GithubVerificationService:
         await self._reconcile_escalated_merges(
             db, scope, client, recovery_only_attempt=recovery_only_attempt
         )
+        if recovery_only_attempt is None:
+            from app.services.github_issue_closure_service import process_issue_closures
+
+            try:
+                await process_issue_closures(db, scope_id, client, due_before=closure_cutoff)
+            except GithubRateLimited:
+                raise
+            except Exception as exc:
+                await recover_session(db, exc, discard=True)
+                logger.warning("issue_closure_failed error_type=%s", type(exc).__name__)
         # #940: the generated summary comment, only after every decision above has been committed. It reads no gate,
         # changes no status and never raises into the poll.
         try:
             from app.services.github_summary_publication_service import github_summary_publication_service
 
+            if inspect(scope).expired:
+                await db.refresh(scope)
             await github_summary_publication_service.publish_scope(db, scope, client)
         except Exception as exc:
             await recover_session(db, exc, discard=True)
@@ -1663,9 +1827,9 @@ class GithubVerificationService:
         """Record a merge on an item whose round does not otherwise read its PR: an unacknowledged amendment stopped
         it, or its active revision is not submitted yet (#1078).
 
-        Only a merged PR changes anything here; an open or closed pull leaves the item as it is. ``statuses`` are the
-        revision states this caller may settle. A failure for this item is logged and isolated, and never stops the
-        other items.
+        Only a merged PR changes dispatch state. A validated different head can
+        discard a stale CI warning. ``statuses`` limits which revisions this caller
+        may settle. A failed read is isolated to the item.
         """
         item_id = item.id
         try:
@@ -1682,6 +1846,10 @@ class GithubVerificationService:
                 return
             pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
             if self._classify_pull(pull) != "merged" or pull.get("merged") is not True:
+                head = self._head_sha(pull)
+                if required_ci_attention.stale_for_head(item, head):
+                    await self._verify_settled_pull(scope, item, client, pull)
+                    await self._clear_stale_ci_signal(db, scope, item, head)
                 return
             expected_base = await self.normalize_base_ref(
                 scope, client, token=None, base_ref=item.dispatch_base_ref)
@@ -1700,12 +1868,13 @@ class GithubVerificationService:
     async def _settled_revision(
         self, db: AsyncSession, item: GithubWorkItem,
     ) -> GithubAttemptScopeRevision | None:
-        """The positively settled implementation revision a verifying item is still on, if it is one.
+        """The positively settled implementation revision an item is still on, if it is one.
 
         Positive settlement completes the revision and leaves the item on it. Such an item waits for its PR to
         merge, so it is not inconsistent. Any other state is.
         """
-        if item.dispatch_status != "verifying" or item.active_scope_revision <= 0 or item.pr_number is None:
+        if (item.dispatch_status not in ("verifying", "ready_for_review", "awaiting_human_review")
+                or item.active_scope_revision <= 0 or item.pr_number is None):
             return None
         revision = (
             await db.execute(
@@ -1758,11 +1927,9 @@ class GithubVerificationService:
     ) -> None:
         """A positively settled revision waits for its PR: record a merge, escalate a closed PR, promote an open one.
 
-        Everything here is contained to this item. A GitHub read that fails changes nothing and logs nothing: the
-        item simply waits for the next poll. A first response that fails the identity check changes nothing and
-        logs one warning per state. Both outcomes then take the same fences: the PR is read again, must pass the
-        identity check again, and the terminal writer is taken before the captured item, scope and revision are
-        compared again.
+        Failed PR reads wait for the next poll. Failed check reads are reported
+        for the observed head. A valid PR identity and current attempt, scope,
+        and revision are required before writing a promotion.
         """
         snapshot = self._state_snapshot(item)  # a rollback expires the item
         try:
@@ -1780,6 +1947,8 @@ class GithubVerificationService:
         except TerminalRevisionContextChanged:
             raise  # the caller rolls back and records that the attempt changed
         except GithubRateLimited:
+            raise
+        except GithubCheckObservationError:
             raise
         except (httpx.HTTPError, GithubClientResponseError):
             # An unreadable or uninterpretable GitHub response is a failed read: nothing changes, nothing is logged.
@@ -1848,6 +2017,8 @@ class GithubVerificationService:
             logger.info("Terminal attempt changed; no promotion recorded")
         except GithubRateLimited:
             raise
+        except GithubCheckObservationError:
+            raise
         except (httpx.HTTPError, GithubClientResponseError):
             await db.rollback()
             await db.refresh(scope)
@@ -1895,28 +2066,36 @@ class GithubVerificationService:
         scope_before = {name: getattr(scope, name) for name in _SETTLEMENT_SCOPE_IDENTITY}
         revision_before = {column.name: getattr(revision, column.name) for column in revision.__table__.columns}
         reason = None
-        if not superseded and head != revision.submitted_head_sha:
+        changed_settled_head = not superseded and head != revision.submitted_head_sha
+        checks_readable = False
+        if changed_settled_head:
             reason = (f"Settled revision not promoted: the PR head {head[:7]} is not the settled head "
-                      f"{str(revision.submitted_head_sha)[:7]}.")
+                      f"{str(revision.submitted_head_sha)[:7]}. "
+                      "A fresh approved scope amendment and owner acknowledgement are required.")
         else:
             from app.services import github_head_acceptance_service as acceptance
 
             acceptance_note = await acceptance.gate_note(db, scope, item, head)
             if acceptance_note is not None:
                 reason = f"{label} revision not promoted: {acceptance_note}"
-            elif not await self._head_is_green(scope, client, head, item=item):
-                failed_statuses = await self._failed_commit_statuses(scope, client, head)
-                reason = (
-                    f"{label} revision not promoted: commit status failed at {head[:7]}: "
-                    f"{', '.join(failed_statuses)}." if failed_statuses else
-                    f"{label} revision not promoted: the required checks are not all green at {head[:7]}.")
-            elif superseded:
-                refusal = await self._capture_superseded_fence(db, scope, item, head)
-                if isinstance(refusal, str):
-                    reason = f"Superseded revision not promoted: {refusal}"
+            else:
+                green = await self._head_is_green(scope, client, head, item=item)
+                checks_readable = True
+                if not green:
+                    failed_statuses = await self._failed_commit_statuses(scope, client, head)
+                    reason = (
+                        f"{label} revision not promoted: commit status failed at {head[:7]}: "
+                        f"{', '.join(failed_statuses)}." if failed_statuses else
+                        f"{label} revision not promoted: the required checks are not all green at {head[:7]}.")
+                elif superseded:
+                    refusal = await self._capture_superseded_fence(db, scope, item, head)
+                    if isinstance(refusal, str):
+                        reason = f"Superseded revision not promoted: {refusal}"
         context = (item_before, scope_before, revision_before)
         if reason is not None:
-            await self._record_settled_note(db, scope, item, revision, context, reason)
+            await self._record_settled_note(
+                db, scope, item, revision, context, reason, head=head, checks_readable=checks_readable,
+                reverify=changed_settled_head)
             return
         policy_guard = policy_context(item)
         if not await claim_policy_context(db, item, policy_guard):
@@ -1926,21 +2105,29 @@ class GithubVerificationService:
             db, scope, item, client, fresh, retry_status=item.dispatch_status,
         ):
             return
-        if self._head_sha(fresh) != head:
+        fresh_head = self._head_sha(fresh)
+        if fresh_head != head:
             await self._record_settled_note(
-                db, scope, item, revision, context, "Head changed before readiness; verifying the current head.")
+                db, scope, item, revision, context, "Head changed before readiness; verifying the current head.",
+                head=fresh_head)
             return
         readiness_note = self._draft_readiness_note(item, fresh)
         if readiness_note is not None:
-            await self._record_settled_note(db, scope, item, revision, context, readiness_note, last_verified=head)
+            await self._record_settled_note(
+                db, scope, item, revision, context, readiness_note, head=head, checks_readable=True,
+                last_verified=head)
             return
         # No network call from here to the commit: the writer is held only for the compare and the write.
+        watched_head = item.verification_head_sha
         await self._fence_settled_context(db, scope, item, revision, context)
+        if item.verification_head_sha not in (watched_head, head):
+            raise TerminalRevisionContextChanged("terminal_revision_context_changed")
         if superseded:
             if revision.status != "superseded" or item.handoff_state is not None:
                 raise TerminalRevisionContextChanged("terminal_revision_context_changed")
         elif revision.status != "completed" or revision.completed_at is None or revision.submitted_head_sha != head:
             raise TerminalRevisionContextChanged("terminal_revision_context_changed")
+        required_ci_attention.note_readable(item)
         item.last_verified_sha = head
         item.dispatch_status = "ready_for_review"
         item.status_note = f"PR #{item.pr_number} is ready for review."
@@ -1972,15 +2159,29 @@ class GithubVerificationService:
     async def _record_settled_note(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem,
         revision: GithubAttemptScopeRevision, context: tuple, note: str, *, last_verified: str | None = None,
+        head: str | None = None, checks_readable: bool = False, reverify: bool = False,
     ) -> None:
         """Record why a settled revision was not promoted, only under the fence and only when it changes.
 
         A note written after an awaited read would otherwise overwrite the note of a new attempt that replaced
         the item meanwhile.
         """
-        if item.status_note == note and (last_verified is None or item.last_verified_sha == last_verified):
+        clear_signal = (
+            (checks_readable and item.checks_unavailable_since is not None)
+            or required_ci_attention.stale_for_head(item, head)
+        )
+        status_changed = reverify and item.dispatch_status != "verifying"
+        if (item.status_note == note and (last_verified is None or item.last_verified_sha == last_verified)
+                and not clear_signal and not status_changed):
             return
+        watched_head = item.verification_head_sha
         await self._fence_settled_context(db, scope, item, revision, context)
+        if item.verification_head_sha not in (watched_head, head):
+            raise TerminalRevisionContextChanged("terminal_revision_context_changed")
+        if checks_readable or required_ci_attention.stale_for_head(item, head):
+            required_ci_attention.note_readable(item)
+        if reverify:
+            item.dispatch_status = "verifying"
         if last_verified is not None:
             item.last_verified_sha = last_verified
         item.status_note = note
@@ -2387,11 +2588,9 @@ class GithubVerificationService:
             )
             await db.commit()
             return
-        checks = await client.list_check_runs_for_ref(
-            scope.repo_owner,
-            scope.repo_name,
-            head_sha,
-        )
+        if not await self._clear_stale_ci_signal(db, scope, item, head_sha):
+            return
+        checks = await observe_tracked_checks(db, scope, item, client, head_sha, policy)
         signal = "check_runs"
         evidence_rows = self._diagnostic_check_evidence(checks)
         if checks:
@@ -2673,7 +2872,16 @@ class GithubVerificationService:
     async def _completion_head_is_current(self, db, scope, item, client, head_sha, *, revision=None):
         """Check remote identity again after fetching checks, before publishing a handoff."""
         current = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
-        if self._classify_pull(current) != "open" or self._head_sha(current) != head_sha:
+        if self._classify_pull(current) != "open":
+            return False
+        current_head = self._head_sha(current)
+        if current_head != head_sha:
+            if required_ci_attention.stale_for_head(item, current_head):
+                try:
+                    await self._verify_settled_pull(scope, item, client, current)
+                except ValueError:
+                    return False
+                await self._clear_stale_ci_signal(db, scope, item, current_head)
             return False  # The next normal poll handles a changed or closed pull.
         return await self._validate_polled_pull_identity(db, scope, item, client, current,
             retry_status=item.dispatch_status, revision=revision)
@@ -2752,15 +2960,17 @@ class GithubVerificationService:
             )
             return
 
+        head_sha = self._head_sha(pull)
+        if not await self._clear_stale_ci_signal(db, scope, item, head_sha):
+            return
         if revision is not None and not await self._submitted_head_is_current(
             db,
             item,
             revision,
-            self._head_sha(pull),
+            head_sha,
         ):
             return
 
-        head_sha = self._head_sha(pull)
         if (
             item.verification_head_sha != head_sha
             or item.verification_started_at is None
@@ -2774,11 +2984,9 @@ class GithubVerificationService:
             item.verification_head_sha = head_sha
             item.verification_started_at = started_at
             await db.commit()
-        checks = await client.list_check_runs_for_ref(
-            scope.repo_owner,
-            scope.repo_name,
-            head_sha or "",
-        )
+        if not await self._refresh_initial_path_readiness(db, scope, item, pull, client):
+            return
+        checks = await observe_tracked_checks(db, scope, item, client, head_sha or "", policy)
         if ci_context is not None and policy.required_checks and not await self._completion_head_is_current(
                 db, scope, item, client, head_sha, revision=revision):
             return
@@ -2944,8 +3152,17 @@ class GithubVerificationService:
                 f"PR #{item.pr_number} was closed without being merged.",
             )
             return
+        current_head = self._head_sha(pull)
+        settled_snapshot = settled_began["row"] if settled_began is not None else None
+        if (current_head and settled_snapshot and settled_snapshot["status"] == "completed"
+                and settled_snapshot["submitted_head_sha"] != current_head):
+            settled = await self._settled_revision(db, item)
+            if settled is not None:
+                await self._promote_settled_revision(db, scope, item, client, settled, pull)
+                return
+        if not await self._clear_stale_ci_signal(db, scope, item, current_head):
+            return
         if item.issue_type == "code" and scope.merge_policy == "human":
-            current_head = self._head_sha(pull)
             if not current_head or current_head != item.last_verified_sha:
                 scoped_completion = item.active_scope_revision > 0
                 note = (
@@ -3009,15 +3226,17 @@ class GithubVerificationService:
                         },
                     )
                     await db.commit()
-            elif effective_policy(item, scope).required_checks:
+            elif (policy := effective_policy(item, scope)).required_checks:
                 # Human review can remain open across reruns. Keep its check view
                 # current in the normal monitor, without polling from UI reads.
-                checks = await client.list_check_runs_for_ref(scope.repo_owner, scope.repo_name, current_head)
+                checks = await observe_tracked_checks(db, scope, item, client, current_head, policy)
                 if ci_context is not None and not await self._completion_head_is_current(
                         db, scope, item, client, current_head):
                     return
-                await github_ci_watch_service.observe(db, scope, item, current_head, checks,
+                observed = await github_ci_watch_service.observe(db, scope, item, current_head, checks,
                     effective_policy(item, scope), context=ci_context)
+                if observed is not None:
+                    required_ci_attention.note_readable(item)
             return
         if item.issue_type == "design" or scope.merge_policy != "auto":
             return
@@ -3065,7 +3284,6 @@ class GithubVerificationService:
                 scope=scope,
             )
             return
-        current_head = self._head_sha(pull)
         if not current_head or current_head != item.last_verified_sha:
             item.dispatch_status = "verifying"
             item.status_note = "Head changed since promotion; re-verifying before auto-merge."
@@ -3099,7 +3317,37 @@ class GithubVerificationService:
             item.updated_at = datetime.utcnow()
             await db.commit()
             return
-        # Owner readiness and labels can change while checks are read.
+        initial_context = None
+        initial_fence = None
+        initial_paths = None
+        initial_base = None
+        if item.active_scope_revision == 0:
+            initial_context = {name: getattr(item, name) for name in (
+                *_MERGE_FENCE_ITEM, "ack_received_at", "handoff_state",
+            )}
+            item_current = exists(select(GithubWorkItem.id).where(*(
+                _same_value(getattr(GithubWorkItem, name), value) for name, value in initial_context.items()
+            )))
+            scope_current = exists(select(TeamGithubScope.id).where(
+                TeamGithubScope.id == scope.id,
+                TeamGithubScope.enabled.is_(True),
+                TeamGithubScope.merge_policy == "auto",
+                TeamGithubScope.repo_owner == scope.repo_owner,
+                TeamGithubScope.repo_name == scope.repo_name,
+            ))
+            initial_fence = select(and_(item_current, scope_current))
+            try:
+                initial_paths = await self._initial_merge_paths(db, item)
+            except GithubApprovalError:
+                await self._record_fenced_note(db, item, initial_context, _INITIAL_PLAN_UNVERIFIABLE)
+                return
+            if initial_paths is not None:
+                initial_base = (pull.get("base") or {}).get("sha")
+                path_note = await self._initial_path_hold(scope, client, initial_base, current_head, initial_paths)
+                if path_note is not None:
+                    await self._record_fenced_note(db, item, initial_context, path_note)
+                    return
+        # Owner readiness, labels and the base used for the comparison can change during GitHub reads.
         try:
             fresh_pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
         except GithubRateLimited:
@@ -3107,6 +3355,8 @@ class GithubVerificationService:
         except (httpx.HTTPError, GithubClientResponseError):
             await self._record_readiness_hold(
                 db, item, "PR readiness could not be read; automatic merge is blocked.")
+            return
+        if initial_paths is not None and not await db.scalar(initial_fence):
             return
         if not await self._validate_polled_pull_identity(
             db, scope, item, client, fresh_pull, retry_status=item.dispatch_status,
@@ -3119,6 +3369,10 @@ class GithubVerificationService:
             item.dispatch_status = "verifying"
             await self._record_readiness_hold(
                 db, item, "Head changed before auto-merge; verifying the current head.")
+            return
+        if initial_paths is not None and (fresh_pull.get("base") or {}).get("sha") != initial_base:
+            await self._record_fenced_note(db, item, initial_context,
+                "initial_paths_inconclusive: the PR base changed during the comparison.")
             return
         readiness_note = self._draft_readiness_note(item, fresh_pull)
         if readiness_note is not None:
@@ -3134,6 +3388,8 @@ class GithubVerificationService:
             return
         approval_reason = await self._approval_gate_reason(db, scope, item, acceptance_identity)
         if approval_reason is not None:
+            if initial_paths is not None and not await db.scalar(initial_fence):
+                return
             await self._fallback_to_human_merge(
                 db, item, "Auto-merge blocked: distinct current-round leader approval is "
                 f"required ({approval_reason}).")
@@ -3143,16 +3399,47 @@ class GithubVerificationService:
         if withdrawn is not None:
             await self._record_readiness_hold(db, item, withdrawn)
             return
+        # #1310: the attempt is durable before each path's final checks, which stay the last before the call.
+        attempt_id = await merge_attempts.begin(
+            db, scope_id=scope.id, item_id=item.id, pr_number=int(item.pr_number), head_sha=current_head,
+            repository=f"{scope.repo_owner}/{scope.repo_name}")
+        await db.commit()
+        if fence is None:
+            if await self._ordinary_final_checks_stop(
+                    db, scope, item, fresh_pull, acceptance_identity, current_head, settled_began,
+                    superseded_ok=superseded_ok, attempt_id=attempt_id):
+                return
+        if initial_fence is not None:
+            try:
+                current_paths = await self._initial_merge_paths(db, item)
+            except GithubApprovalError:
+                await self._record_fenced_note(db, item, initial_context, _INITIAL_PLAN_UNVERIFIABLE)
+                await self._refuse_attempt(db, attempt_id, "initial_plan_unverifiable")
+                return
+            if current_paths != initial_paths:
+                await self._record_fenced_note(db, item, initial_context,
+                    "initial_paths_inconclusive: the approved file list changed during the comparison.")
+                await self._refuse_attempt(db, attempt_id, "initial_paths_changed")
+                return
+            if not await db.scalar(initial_fence):
+                await self._refuse_attempt(db, attempt_id, "authority_changed")
+                return
+            from app.services.github_coordination_service import hold_code
+            if hold_code():
+                await self._refuse_attempt(db, attempt_id, "hold")
+                return
         if fence is not None:
             # The last await before the merge call is this one statement; the HOLD read and the call follow with none.
             if not await db.scalar(select(self._superseded_fence_holds(scope, item, fence))):
                 await db.rollback()
                 await db.refresh(scope)
+                await self._refuse_attempt(db, attempt_id, "authority_changed")
                 logger.info("Authority changed before the superseded-revision merge; nothing was merged")
                 return
             from app.services.github_coordination_service import hold_code
             if hold_code():
                 await db.rollback()
+                await self._refuse_attempt(db, attempt_id, "hold")
                 return
         try:
             await client.merge_pull(
@@ -3161,9 +3448,11 @@ class GithubVerificationService:
                 int(item.pr_number),
                 expected_head_sha=current_head,
             )
-        except GithubRateLimited:
+        except GithubRateLimited as exc:
+            await self._record_attempt_failure(db, attempt_id, exc)
             raise
         except httpx.HTTPStatusError as exc:
+            await self._record_attempt_failure(db, attempt_id, exc)
             status_code = exc.response.status_code
             if status_code in _MERGE_TRANSIENT_STATUS_CODES or status_code >= 500:
                 # Checks can start after the green read and before the merge.
@@ -3182,6 +3471,10 @@ class GithubVerificationService:
                     f"Auto-merge failed with GitHub status {status_code}; requires human merge.",
                 )
             return
+        except BaseException as exc:
+            # Transport, malformed answers or a stop during the call: recorded, then handled as before.
+            await self._record_attempt_failure(db, attempt_id, exc)
+            raise
 
         # The merge response carries no merge time, so the sourced fact time
         # stays unknown (null); the record time is the observation time.
@@ -3189,8 +3482,48 @@ class GithubVerificationService:
             db, item, {"number": item.pr_number},
             source="github_verification_service._process_review_item.auto_merge")
         item.auto_merged_at = datetime.utcnow()
+        await merge_attempts.finish(db, attempt_id, merge_attempts.MERGED, None)
         await db.commit()
         await self._notify_blocker_merged(db, scope, item)
+
+    async def _ordinary_final_checks_stop(
+        self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, pull: dict, acceptance_identity,
+        head: str, settled_began, *, superseded_ok: bool, attempt_id: int,
+    ) -> bool:
+        """#1310: the ordinary path's final authority checks, run again once the attempt is durable (V1 review
+        6074761059). Each keeps its handling; a stop refuses the attempt. Whether the merge must stop."""
+        note = await self._acceptance_note(db, scope, item, pull, acceptance_identity)
+        if note is not None:
+            await self._record_readiness_hold(db, item, note)
+            await self._refuse_attempt(db, attempt_id, "acceptance_changed")
+            return True
+        reason = await self._approval_gate_reason(db, scope, item, acceptance_identity)
+        if reason is not None:
+            await self._fallback_to_human_merge(
+                db, item, "Auto-merge blocked: distinct current-round leader approval is "
+                f"required ({reason}).")
+            await self._refuse_attempt(db, attempt_id, "approval_changed")
+            return True
+        withdrawn = await self._settled_context_note(db, scope, item, head, settled_began, superseded_ok=superseded_ok)
+        if withdrawn is not None:
+            await self._record_readiness_hold(db, item, withdrawn)
+            await self._refuse_attempt(db, attempt_id, "settlement_changed")
+            return True
+        return False
+
+    async def _refuse_attempt(self, db: AsyncSession, attempt_id: int, reason: str) -> None:
+        """#1310: a fence stopped the recorded attempt before the call."""
+        await merge_attempts.finish(db, attempt_id, merge_attempts.REFUSED, reason)
+        await db.commit()
+
+    async def _record_attempt_failure(self, db: AsyncSession, attempt_id: int, error: BaseException) -> None:
+        """#1310: what a failed merge call proves, committed at once: an error that propagates may meet a rollback,
+        and nothing else is pending since the attempt's own commit."""
+        if isinstance(error, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+            return  # a stop during the call: the attempt stays unfinished, which reads as uncertain
+        status, reason = merge_attempts.outcome(error)
+        await merge_attempts.finish(db, attempt_id, status, reason)
+        await db.commit()
 
     async def _capture_superseded_fence(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, head: str | None = None,
@@ -3381,6 +3714,23 @@ class GithubVerificationService:
             return f"PR #{item.pr_number} is held for independent review. Hold label: {label}."
         return None
 
+    @staticmethod
+    async def _clear_stale_ci_signal(db, scope, item, head_sha):
+        """Discard an old head's check failure without treating the current checks as successful."""
+        if not required_ci_attention.stale_for_head(item, head_sha):
+            return True
+        watched_head = item.verification_head_sha
+        if not await claim_policy_context(db, item, policy_context(item)):
+            await db.refresh(scope)
+            return False
+        await db.refresh(item, ["checks_unavailable_since", "checks_unavailable_reason",
+                                "checks_unavailable_head_sha", "verification_head_sha"])
+        still_current = item.verification_head_sha in (watched_head, head_sha)
+        if still_current and required_ci_attention.stale_for_head(item, head_sha):
+            required_ci_attention.note_readable(item)
+        await db.commit()
+        return still_current
+
     async def _validate_polled_pull_identity(
         self,
         db: AsyncSession,
@@ -3493,9 +3843,7 @@ class GithubVerificationService:
         """Wait for head checks without charging implementation retries."""
         ci_context = await github_ci_watch_service.capture(db, scope, item)
         policy = effective_policy(item, scope)
-        checks = await client.list_check_runs_for_ref(
-            scope.repo_owner, scope.repo_name, head_sha,
-        )
+        checks = await observe_tracked_checks(db, scope, item, client, head_sha, policy)
         if ci_context is not None and policy.required_checks and not await self._completion_head_is_current(
                 db, scope, item, client, head_sha):
             return True
@@ -3518,11 +3866,12 @@ class GithubVerificationService:
             item.merge_wait_head_sha = head_sha
             item.merge_wait_started_at = now
         names = ", ".join(pending)
-        if now - item.merge_wait_started_at >= _MERGE_CHECK_WAIT_LIMIT:
+        wait_minutes = scope.merge_check_wait_minutes
+        if now - item.merge_wait_started_at >= timedelta(minutes=wait_minutes):
             await self._fallback_to_human_merge(
                 db,
                 item,
-                f"Auto-merge blocked: GitHub checks stalled for 60 minutes on head {head_sha}. "
+                f"Auto-merge blocked: GitHub checks stalled for {wait_minutes} minutes on head {head_sha}. "
                 f"Pending checks: {names}.",
             )
         else:
@@ -3576,8 +3925,9 @@ class GithubVerificationService:
             head = self._head_sha(pull)
             if not head or head != item.merge_wait_head_sha:
                 return None
-            checks = await client.list_check_runs_for_ref(scope.repo_owner, scope.repo_name, head)
+            checks = await observe_tracked_checks(db, scope, item, client, head, effective_policy(item, scope))
             status = await client.get_combined_status_for_ref(scope.repo_owner, scope.repo_name, head)
+            required_ci_attention.note_readable(item)
             if self._pending_merge_checks(checks, status, head):
                 return None
             # A finished red status is neither pending nor a check run; any status present must have succeeded.
@@ -3915,10 +4265,13 @@ class GithubVerificationService:
         # R02: the sourced merge outcome is recorded in the merge transaction,
         # bound to the attempt, revision and PR artifact.
         from app.services import factory_audit_service as _audit
+        from app.services.github_issue_closure_service import queue_issue_closure
+
         await lock_terminal_transition(db, item)
         await _audit.record_merged_delivery(db, item, pull, source=source)
         self._mark_merged(item)
         await complete_current_revision(db, item, source=source, terminal_status="merged")
+        await queue_issue_closure(db, item)
 
     async def _record_revision_outcome(
         self,
@@ -4262,9 +4615,11 @@ class GithubVerificationService:
     ) -> bool:
         if not head_sha:
             return False
-        checks = await client.list_check_runs_for_ref(
-            scope.repo_owner, scope.repo_name, head_sha
-        )
+        try:
+            checks = await client.list_check_runs_for_ref(scope.repo_owner, scope.repo_name, head_sha)
+        except GithubCheckObservationError as exc:
+            exc.head_sha = head_sha
+            raise
         policy = effective_policy(item, scope) if item is not None else scope_policy(scope)
         if not checks or required_check_blockers(policy, checks, head_sha):
             return False

@@ -2,24 +2,26 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
-from typing import get_args
+from typing import TYPE_CHECKING, get_args
 
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.exc import OperationalError
 from mcp_shim.work_remaining_protocol import MAX_AGE
 
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubOwnerObservationPause,
-    GithubWorkItem, GithubWorkspace, MailExternalActor, TeamGithubScope,
+    GithubWorkItem, GithubWorkspace, MailExternalActor, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.models.factory_schemas import (
     AgentTeamSummaryResponse, TeamRemainingWork, TeamSummaryAttention, TeamSummaryHumanAction,
     TeamRequiredCIUnreadable, TeamSummaryActivityReason, TeamSummaryCoverageReason, TeamWaitingInput,
 )
-from app.models.schemas import UnansweredRequestView
+from app.models.schemas import MAIL_REQUEST_KINDS, AgentActivityObservation, UnansweredRequestView
 from app.services.github_coordination_service import hold_code
 from app.services.github_dispatch_service import ESCALATION_REASONS
 from app.services.github_operator_attention_service import github_operator_attention_service
@@ -27,8 +29,13 @@ from app.services.github_operator_context_service import bind_attempt
 from app.services.github_work_progress_service import github_work_progress_service
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services import required_ci_attention
-from app.services.agent_team_supervisor_service import observe_supervisor, supervisor_observation, team_needs_no_supervision
+from app.services.agent_team_supervisor_service import (
+    active_team_key_subquery, clean_note, observe_supervisor, supervisor_observation, team_needs_no_supervision,
+)
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
+
+if TYPE_CHECKING:
+    from app.services.agent_activity_service import ActivityBinding
 
 _ACTORS = ("owner", "leader", "operator", "controller", "reviewer")
 _KINDS = {"review_pr", "merge_pr", "inspect_attempt", "inspect_checkpoint", "milestone_acceptance",
@@ -39,10 +46,40 @@ _LEGACY_OBSERVATION_PAUSE_REASON = "owner_observation_pause"
 _INSPECTION_REASONS = ESCALATION_REASONS | {_LEGACY_OBSERVATION_PAUSE_REASON}
 _ACTIVITY_REASONS = frozenset(get_args(TeamSummaryActivityReason))
 _SUMMARY_VALIDITY_SECONDS = 30
+logger = logging.getLogger(__name__)
 
 
 def _utc(value):
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _quiet_live_member(entry: AgentActivityObservation, bindings: Sequence[ActivityBinding], now: datetime) -> bool:
+    # These reasons come from an observer that checked the live process on the authenticated binding.
+    if not bindings or entry.waiting_input is not None:
+        return False
+    if entry.reason == "native_event_stale":
+        return True
+    if entry.reason != "no_native_event":
+        return False
+
+    from app.services.agent_activity_service import _WORK_FRESHNESS_SECONDS, _process_started_at
+
+    cutoff = now - timedelta(seconds=_WORK_FRESHNESS_SECONDS)
+    observed_at = entry.observed_at
+    return (observed_at is None or _utc(observed_at) < cutoff) and all(
+        _process_started_at(binding.pane_start) < cutoff
+        and (binding.registered_at is None or _utc(binding.registered_at) < cutoff)
+        for binding in bindings
+    )
+
+
+def _log_observation_error(preset_id: int, source: str, error: Exception) -> None:
+    # SQLAlchemy's full exception contains statements and parameters.
+    detail = error.orig if isinstance(error, OperationalError) else error
+    message = clean_note(str(detail))
+    if not message:
+        message = "observation deadline exceeded" if isinstance(error, TimeoutError) else "no diagnostic message"
+    logger.warning("Team %s summary observation at %s: %s: %s", preset_id, source, type(error).__name__, message)
 
 
 class _FilterMatch:
@@ -105,6 +142,7 @@ class AgentTeamSummaryService:
             AgentTeamPreset.supervisor_actor_id, AgentTeamPreset.supervisor_checked_at,
             AgentTeamPreset.supervisor_next_check_at, AgentTeamPreset.supervisor_grace_seconds,
             AgentTeamPreset.supervisor_note, AgentTeamPreset.supervisor_observed_status,
+            AgentTeamPreset.supervisor_binding_version, active_team_key_subquery().label("team_context_key"),
             MailExternalActor.display_name.label("supervisor_display_name"))
             .outerjoin(MailExternalActor, MailExternalActor.id == AgentTeamPreset.supervisor_actor_id)
             .where(AgentTeamPreset.id == preset_id))).one_or_none()
@@ -142,7 +180,18 @@ class AgentTeamSummaryService:
             .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
             .where(TeamGithubScope.preset_id == preset_id, GithubApprovalRequest.status == "pending")
             .order_by(GithubApprovalRequest.id).limit(65))).all())
-        return team, scopes, items, count, approvals
+        # A repository or harness filter cannot prove that an excluded slot has no work.
+        owners_with_work = select(GithubWorkItem.owner_slot_id).join(TeamGithubScope,
+            TeamGithubScope.id == GithubWorkItem.scope_id).outerjoin(
+            GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id).where(
+            TeamGithubScope.preset_id == preset_id, GithubWorkItem.owner_slot_id.is_not(None),
+            or_(GithubWorkItem.dispatch_status.not_in(FINISHED_STATUSES), GithubWorkspace.id.is_not(None)))
+        pending_recipients = select(MailTeamMember.team_slot_id).join(
+            MailMessage, MailMessage.recipient_member_id == MailTeamMember.id).where(
+            MailTeamMember.team_preset_id == preset_id, MailTeamMember.team_slot_id.is_not(None),
+            MailMessage.kind.in_(MAIL_REQUEST_KINDS), MailMessage.request_status == "pending")
+        occupied_slots = frozenset((await db.execute(owners_with_work.union(pending_recipients))).scalars())
+        return team, scopes, items, count, approvals, occupied_slots
 
     async def _pauses(self, db, preset_id):
         return tuple((await db.execute(select(GithubOwnerObservationPause.id,
@@ -194,9 +243,18 @@ class AgentTeamSummaryService:
         initial = await self._snapshot(db, preset_id, scope_id, provider)
         if initial is None:
             return None
-        team, scope_rows, items, total, approvals = initial
+        team, scope_rows, items, total, approvals, occupied_slots = initial
         scopes = [SimpleNamespace(**row._mapping) for row in scope_rows[:32]]
         attention, visible_actions, actors, observations = [], [], set(), []
+        if team.backlog_milestone:
+            from app.services.github_watcher_service import milestone_routes
+
+            for scope in scopes:
+                if scope_id is not None and scope.id != scope_id:
+                    continue
+                routes = await milestone_routes(db, scope)
+                if list(routes.values()).count(team.backlog_milestone) > 1:
+                    attention.append(TeamSummaryAttention(code="milestone_routing_conflict", scope_id=scope.id))
         coverage = []
         dispatch_nonces = {}
         waiting_input, native_fence, native_known = None, {}, False
@@ -248,8 +306,13 @@ class AgentTeamSummaryService:
                 # An unlaunched slot with no leased work has no active owner to observe.
                 if entry.state != "unknown" or (reason == "no_current_binding" and entry.slot_id not in leased_owner_slots):
                     continue
+                native_input = native_fence.get(entry.slot_id)
+                if entry.slot_id not in occupied_slots and native_input is not None and _quiet_live_member(
+                    entry, native_input[3], started,
+                ):
+                    continue
                 coverage.append(TeamSummaryCoverageReason(code="native_unknown", slot_id=entry.slot_id,
-                    activity_reason=reason if reason in _ACTIVITY_REASONS else None))
+                    activity_reason=reason if reason in _ACTIVITY_REASONS else "observation_unavailable"))
             native_states = {entry.slot_id: entry.state for entry in native.slots}
             waiting_input = [TeamWaitingInput(slot_id=entry.slot_id, reason=entry.waiting_input.reason)
                 for entry in native.slots if entry.waiting_input is not None]
@@ -322,6 +385,7 @@ class AgentTeamSummaryService:
                 waiting_input = None
                 coverage.append(TeamSummaryCoverageReason(code="fence_changed", source="native"))
         except (TimeoutError, OSError, ValueError, OperationalError) as error:
+            _log_observation_error(preset_id, source, error)
             waiting_input = None
             coverage.append(TeamSummaryCoverageReason(
                 code="observation_timeout" if isinstance(error, TimeoutError) else "observation_failed",
@@ -391,7 +455,8 @@ class AgentTeamSummaryService:
         supervisor = supervisor_observation(final_team, now=now, actor=SimpleNamespace(
             id=final_team.supervisor_actor_id, display_name=final_team.supervisor_display_name)
             if final_team.supervisor_actor_id is not None else None,
-            quiet=await team_needs_no_supervision(db, final_team))  # unfiltered, whatever the summary's filter
+            quiet=await team_needs_no_supervision(db, final_team),  # unfiltered, whatever the summary's filter
+            team_context_key=final_team.team_context_key)
         if supervisor["next_check_at"] is not None:
             boundary = supervisor["next_check_at"]
             if supervisor["status"] == "late":
@@ -445,6 +510,7 @@ class AgentTeamSummaryService:
                 published_native = {entry[0]: entry for entry in await bounded(lambda: _team_inputs(db, preset_id, 256))}
                 native_changed = published_native != native_fence
         except (TimeoutError, OSError, ValueError, OperationalError) as error:
+            _log_observation_error(preset_id, "publication/native" if rechecking_native else "publication", error)
             publication_error = error
             if db.in_transaction():
                 await db.rollback()
@@ -502,7 +568,7 @@ class AgentTeamSummaryService:
             next_actor_coverage_complete=complete and len(observations) == total, campaign=campaign)
 
     async def for_work_item(self, db, preset_id, work_item_id):
-        """Keep the item's and unbound blockers over the same team observation."""
+        """Keep this item's CI warnings and relevant blockers over the same team observation."""
         tracked_items = select(GithubWorkItem.id, GithubWorkItem.scope_id, GithubWorkItem.issue_number).join(
             TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id).where(
                 TeamGithubScope.preset_id == preset_id)
@@ -516,15 +582,22 @@ class AgentTeamSummaryService:
                    if row.work_item_id is None and row.scope_id is not None and row.issue_number is not None}
         bindings = {}
         if unbound:
-            rows = await db.execute(tracked_items.where(tuple_(GithubWorkItem.scope_id, GithubWorkItem.issue_number)
-                                                       .in_(unbound)))
+            rows = await db.execute(tracked_items.where(
+                GithubWorkItem.milestone_replaced_at.is_(None),
+                tuple_(GithubWorkItem.scope_id, GithubWorkItem.issue_number).in_(unbound),
+            ))
             bindings = {(row.scope_id, row.issue_number): row.id for row in rows}
 
         def relevant(row):
             return (row.work_item_id or bindings.get((row.scope_id, row.issue_number))) in (None, work_item_id)
 
-        updates = {"attention": [row for row in result.attention if relevant(row)],
-                   "human_actions": [row for row in result.human_actions if relevant(row)]}
+        updates = {
+            "attention": [row for row in result.attention if relevant(row)],
+            "human_actions": [row for row in result.human_actions if relevant(row)],
+            "required_ci_unreadable": [
+                row for row in result.required_ci_unreadable if row.work_item_id == work_item_id
+            ],
+        }
         # Binding an issue to a work item may await after the team observation. Preserve its timestamp
         # and fail closed if the coverage expired or the hold changed while the bindings were read.
         current_hold = hold_code()
@@ -561,7 +634,9 @@ class AgentTeamSummaryService:
         # team-wide completeness, so retain its fixed reason without any slot details.
         coverage = [row for row in result.coverage_reason if row.slot_id is None or visible(None, slot_id=row.slot_id)]
         if not coverage and result.coverage_reason:
-            coverage = [TeamSummaryCoverageReason(code=result.coverage_reason[0].code)]
+            code = result.coverage_reason[0].code
+            coverage = [TeamSummaryCoverageReason(code=code,
+                activity_reason="observation_unavailable" if code == "native_unknown" else None)]
         update = {
             "human_actions": [row for row in result.human_actions if visible(row.scope_id, row.work_item_id)],
             "attention": [row for row in result.attention if visible(row.scope_id, row.work_item_id)],

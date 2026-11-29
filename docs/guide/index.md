@@ -1,5 +1,7 @@
 # Introduction
 
+New to Synth City? Read [Start here: how Synth City works](/guide/how-it-works) first.
+
 A self-hosted workspace to observe and intervene in bounded coding-agent attempts on GitHub issues, with mixed harnesses, visible policies and recovery controls.
 
 ## Find work needing attention
@@ -16,7 +18,7 @@ Agents propose plans for designated Leader decisions. Operators configure polici
 
 [Harnesses](/features/harnesses) lists implemented native pages and manual entry points. [Teams](/features/agent-teams), [Live sessions](/features/agent-bridge) and [Agent Mail](/features/agent-mail) can be used without watching a repository or enabling autonomy. Native/project preferences do not select factory work. Coverage differs; see [Multi-Provider and Codex CLI](/guide/multi-provider-codex-v2).
 
-## Current scope
+## What this release covers
 
 This reference describes the integrated product source candidate. Earlier packaged releases and separately pinned runtime or pilot environments can retain previous navigation and capabilities; integrating source does not upgrade those environments.
 
@@ -41,6 +43,7 @@ Repository setup uses a guided, observation-only access and label check. Leader 
 ## Next steps
 
 - [Supervised factory playbook](./supervised-factory-playbook.md) — delegate a backlog, provision a team, supervise delivery, review fixes and maintain the factory.
+- [Supervisor guide](./supervisor-guide.md) — run a check-in and a merge audit, split an issue, upgrade the factory and recover an item, with the supported scripts.
 - [Installation](/guide/installation)
 - [Quick Start](/guide/quick-start)
 - [Factory API](/api/factory)

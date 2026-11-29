@@ -5,15 +5,17 @@ import enum
 import asyncio
 import hmac
 import logging
+import re
 import secrets
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
-from sqlalchemy import String, and_, cast, exists, func, or_, select, update
+from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.services.factory_delivery_policy import owner_contact_windows
 from app.models.database import (
     AgentPaneBinding,
     AgentTeamPreset,
@@ -42,12 +44,18 @@ from app.services.github_app_auth_service import (
     GithubAppAuthError,
     github_app_auth_service,
 )
+from app.services import decision_wait_service as decision_waits
+from app.services import required_ci_attention
 from app.services.github_approval_service import (
-    CONTINUABLE_ESCALATIONS,
     GithubApprovalError,
+    continuation_policy_matches,
+    continuation_reasons,
     github_approval_service,
 )
 from app.services.github_client import github_client
+from app.services.github_dispatch_difficulty import (
+    difficulty_from_labels, observe_issue_difficulty, tier_allows_difficulty, tier_allows_difficulty_sql,
+)
 from app.services.github_dispatch_priority import dispatch_order_key, priority_from_labels
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
 from app.services.session_recovery import recover_session
@@ -60,6 +68,7 @@ from app.services.github_workspace_service import (
 )
 
 LEASE_RELEASE_REMINDER_CAP = 4
+HANDOFF_QUEUE_TTL = timedelta(minutes=30)
 _DATETIME_TYPE = datetime
 
 _BUSY_STATUSES = ("dispatched", "verifying")
@@ -72,15 +81,21 @@ _LAUNCH_FAILED_STATUSES = {
     "skipped_disabled",
 }
 _ATTEMPT_MARKERS = ("dispatch_nonce", "dispatch_head_ref", "dispatch_base_ref")
+_LEGACY_HEAD_REF = re.compile(r"deck/slot-[0-9]+/issue-[0-9]+-[0-9a-f]{16}")
 _START_IDENTITY_FIELDS = (
     "id", "scope_id", "dispatch_status", "owner_slot_id", "routing_method",
-    "dispatch_nonce", "dispatch_head_ref", "dispatch_base_ref", "dispatched_at",
+    "dispatch_nonce", "dispatch_attempt", "dispatch_head_ref", "dispatch_base_ref", "dispatched_at",
     "created_at", "handoff_state", "handoff_target_slot_id",
 )
 
 
 def _item_identity(item: GithubWorkItem) -> tuple:
     return tuple(getattr(item, field) for field in _START_IDENTITY_FIELDS)
+
+
+def dispatch_ref_contains_private_binding(ref: str | None, nonce: str | None) -> bool:
+    """Recognize legacy public refs even after the private binding changes."""
+    return bool(ref and ((nonce and nonce in ref) or _LEGACY_HEAD_REF.fullmatch(ref)))
 
 
 def _identity_value_clause(column, value):
@@ -116,6 +131,46 @@ def reserved_work_condition():
     """Capacity includes both sides of a pending handoff."""
     return occupied_work_condition() | (GithubWorkItem.handoff_state == "pending")
 
+
+def _live_queued_handoffs(now: datetime):
+    return (
+        select(GithubWorkItem.id)
+        .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+        .where(
+            GithubWorkItem.handoff_state == "queued",
+            GithubWorkItem.handoff_expires_at > now,
+            GithubWorkItem.owner_slot_id.is_not(None),
+            GithubWorkItem.retry_requested_at.is_(None),
+            occupied_work_condition(),
+            TeamGithubScope.enabled.is_(True),
+        )
+    )
+
+
+def _eligible_handoff_target(target_id: int, preset_id: int):
+    return exists(select(AgentTeamSlot.id).where(
+        AgentTeamSlot.id == target_id,
+        AgentTeamSlot.preset_id == preset_id,
+        AgentTeamSlot.enabled.is_(True),
+        _eligible_owner_condition(preset_id),
+        tier_allows_difficulty_sql(AgentTeamSlot.capability_tier, GithubWorkItem.issue_difficulty),
+    ).correlate(GithubWorkItem))
+
+
+def _require_handoff_tier(tier: str | None, difficulty: str | None) -> None:
+    if not tier_allows_difficulty(tier, difficulty):
+        code = "handoff_target_below_difficulty"
+        raise ResumeAttemptError(code, code)
+
+
+async def _lock_dispatch_team(db: AsyncSession, preset_id: int) -> None:
+    # Close the read transaction before taking the SQLite writer / PostgreSQL row lock.
+    await db.commit()
+    await db.execute(update(AgentTeamPreset).where(
+        AgentTeamPreset.id == preset_id,
+    ).values(updated_at=AgentTeamPreset.updated_at))
+
+
 DISPATCH_STATUSES = frozenset(
     {
         "pending",
@@ -145,6 +200,7 @@ ESCALATION_REASONS = frozenset(
         "integration_update_conflict",
         "retry_count_exhausted",
         "continuation_revision_exhausted",
+        "amendment_budget_exhausted",
         "continuation_budget_exhausted",
         "continuation_invalid_state",
         "continuation_pr_identity_invalid",
@@ -166,6 +222,7 @@ def restored_escalation_reason(revision) -> str:
 
 PENDING_REASONS = frozenset(
     {
+        "dispatch_paused",
         "queued_repo_cap",
         "queued_low_memory",
         "queued_slot_busy",
@@ -173,6 +230,7 @@ PENDING_REASONS = frozenset(
         "queued_no_workspace",
         "queued_auth_mode_unresolved",
         "no_eligible_owner",
+        "difficulty_above_tier",
     }
 )
 
@@ -180,6 +238,7 @@ NO_ELIGIBLE_OWNER_NOTE = (
     "No eligible owner: no enabled implementer slot matches this issue. "
     "The Leader and coordinator slots never own an item."
 )
+DIFFICULTY_ABOVE_TIER_NOTE = "Issue difficulty exceeds the capability tier of the available routing candidates."
 
 
 _ROLE_TRIM = " \t\r\n"
@@ -311,16 +370,6 @@ def attempt_state(item: GithubWorkItem) -> AttemptState:
         f"base={markers[2] is not None} "
         f"round={item.approval_round_count} owner={item.owner_slot_id} "
         f"routing={item.routing_method!r}",
-    )
-
-
-def attempt_head_ref(item: GithubWorkItem, owner_slot_id: int, *, nonce: str | None = None) -> str:
-    nonce = nonce if nonce is not None else item.dispatch_nonce
-    if nonce is None:
-        raise PartiallyPreparedAttempt(item.id, "head requested before nonce mint")
-    return (
-        f"deck/slot-{owner_slot_id}/issue-{item.issue_number}-"
-        f"{nonce}"
     )
 
 
@@ -474,7 +523,8 @@ class GithubDispatchService:
                 ack_approval_round=values["ack_approval_round"], ack_enforcement_epoch=values["ack_enforcement_epoch"],
                 ack_evidence_message_id=values["ack_evidence_message_id"],
                 continuation_activated_at=values["continuation_activated_at"],
-                continuation_nudged_at=None, last_nudge_at=None, status_note=values["status_note"], updated_at=now)
+                continuation_nudged_at=None, last_nudge_at=None, status_note=values["status_note"],
+                initial_paths_readiness=None, updated_at=now)
             .execution_options(synchronize_session=False))
         workspace_result = await db.execute(update(GithubWorkspace).where(
             GithubWorkspace.id == context["workspace_id"],
@@ -588,6 +638,11 @@ class GithubDispatchService:
         if item.pr_number is None:
             raise ValueError("continuation_pr_required")
 
+        await db.refresh(scope, attribute_names=["continuation_enabled", "continuation_allowed_reasons"])
+        if item.escalation_reason not in continuation_reasons(scope):
+            raise ValueError("continuation_reason_not_allowed")
+        policy_matches = continuation_policy_matches(scope)
+
         token = await github_approval_service.github_read_token(scope)
         pull = await github_client.get_pull(
             scope.repo_owner,
@@ -630,6 +685,7 @@ class GithubDispatchService:
                 GithubWorkItem.pr_number.is_not(None),
                 GithubWorkItem.escalation_reason
                 == revision.originating_escalation_reason,
+                policy_matches,
                 GithubWorkItem.active_scope_revision < revision.revision,
             )
             .values(
@@ -846,6 +902,7 @@ class GithubDispatchService:
         item.pending_reason = None
         item.handoff_state = None
         item.handoff_target_slot_id = None
+        item.handoff_expires_at = None
         item.pr_number = None
         for column in _ATTEMPT_MARKERS:
             setattr(item, column, None)
@@ -856,7 +913,9 @@ class GithubDispatchService:
         item.ack_approval_round = None
         item.last_verified_sha = None
         item.verification_head_sha = None
+        item.initial_paths_readiness = None
         item.verification_started_at = None
+        required_ci_attention.note_readable(item)
         item.merge_wait_head_sha = None
         item.merge_wait_started_at = None
         item.retry_count = 0
@@ -905,20 +964,30 @@ class GithubDispatchService:
         scope = await db.get(TeamGithubScope, item.scope_id)
         if scope is None:
             raise ValueError("Dispatch scope is missing")
+        # Allocate in the guarded writer statement so retries and replacement
+        # rows for this repository issue cannot reuse a published generation.
+        next_attempt = (
+            select(func.coalesce(func.max(GithubWorkItem.dispatch_attempt), 0) + 1)
+            .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+            .where(
+                func.lower(TeamGithubScope.repo_owner) == scope.repo_owner.lower(),
+                func.lower(TeamGithubScope.repo_name) == scope.repo_name.lower(),
+                GithubWorkItem.issue_number == item.issue_number,
+            )
+            .correlate(None)
+            .scalar_subquery()
+        )
         values = dict(
             owner_slot_id=owner_slot_id, routing_method=routing_method, dispatch_nonce=nonce,
             delivery_policy=scope_policy(scope).model_dump(mode="json"),
             delivery_policy_revision=scope.delivery_policy_revision,
-            dispatch_head_ref=attempt_head_ref(item, owner_slot_id, nonce=nonce),
+            dispatch_attempt=next_attempt,
+            dispatch_head_ref=literal(f"deck/slot-{owner_slot_id}/issue-{item.issue_number}-g") + cast(next_attempt, String),
             dispatch_base_ref=base_ref, approval_round_count=1,
         )
-        if expected_identity is not None:
-            if not await self._update_current_item(db, item, expected_identity, **values):
-                return None
-        else:
-            for field, value in values.items():
-                setattr(item, field, value)
-            item.updated_at = datetime.utcnow()
+        identity = _item_identity(item) if expected_identity is None else expected_identity
+        if not await self._update_current_item(db, item, identity, **values):
+            return None
         await db.commit()
         return prepared_attempt_from_row(item)
 
@@ -974,21 +1043,33 @@ class GithubDispatchService:
             return None, "no_eligible_owner"
 
         issue_label_set = set(issue_labels)
-        for slot in enabled:
+        difficulty = difficulty_from_labels(issue_labels) if issue_labels else item.issue_difficulty
+        eligible = [slot for slot in enabled if tier_allows_difficulty(slot.capability_tier, difficulty)]
+        for slot in eligible:
             slot_areas = set(slot.area_labels or [])
             if slot_areas & issue_label_set:
                 return slot.id, "label"
 
-        classifiable = [slot for slot in enabled if slot.expertise]
+        classifiable = [slot for slot in eligible if slot.expertise]
         if classifiable and classify is not None:
             chosen = await classify(item, classifiable)
             if chosen is not None:
-                return chosen, "classified"
+                if difficulty is None or any(slot.id == chosen for slot in eligible):
+                    return chosen, "classified"
+                if any(slot.id == chosen for slot in enabled):
+                    return None, "difficulty_above_tier"
 
+        if not eligible or any(
+            slot not in eligible and (set(slot.area_labels or []) & issue_label_set
+                                      or (classify is not None and slot.expertise))
+            for slot in enabled
+        ):
+            return None, "difficulty_above_tier"
         return None, "no_eligible_owner"
 
     async def slot_is_busy(
         self, db: AsyncSession, slot_id: int, *, exclude_item_id: int | None = None,
+        include_queued_handoffs: bool = True,
     ) -> bool:
         active = (
             await db.execute(
@@ -1011,7 +1092,15 @@ class GithubDispatchService:
                 )
             )
         ).first()
-        return pending_handoff is not None
+        if pending_handoff is not None:
+            return True
+        if not include_queued_handoffs:
+            return False
+        queued = _live_queued_handoffs(datetime.utcnow()).where(
+            GithubWorkItem.handoff_target_slot_id == slot_id,
+            GithubWorkItem.id != exclude_item_id if exclude_item_id is not None else True,
+        )
+        return await db.scalar(queued.limit(1)) is not None
 
     async def _dispatch_authorized(
         self, db: AsyncSession, scope: TeamGithubScope, *, require_autonomy: bool,
@@ -1055,6 +1144,10 @@ class GithubDispatchService:
         await db.execute(update(AgentTeamPreset).where(
             AgentTeamPreset.id == scope.preset_id,
         ).values(updated_at=AgentTeamPreset.updated_at))
+        difficulty_refusal = exists(select(AgentTeamSlot.id).where(
+            AgentTeamSlot.id == identity[3], AgentTeamSlot.preset_id == scope.preset_id,
+            ~tier_allows_difficulty_sql(AgentTeamSlot.capability_tier, GithubWorkItem.issue_difficulty),
+        ).correlate(GithubWorkItem))
         authority = exists(select(TeamGithubScope.id).join(
             AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id,
         ).join(AgentTeamSlot, AgentTeamSlot.id == AgentTeamPreset.leader_slot_id).where(
@@ -1072,8 +1165,15 @@ class GithubDispatchService:
             GithubWorkspace.lease_token == acquisition[3],
         ))
         result = await db.execute(update(GithubWorkItem).where(
-            _item_identity_clause(identity), authority,
+            _item_identity_clause(identity), authority, ~difficulty_refusal,
         ).values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
+        if result.rowcount != 1:
+            refused = await db.execute(update(GithubWorkItem).where(
+                _item_identity_clause(identity), difficulty_refusal,
+            ).values(pending_reason="difficulty_above_tier", status_note=DIFFICULTY_ABOVE_TIER_NOTE)
+                .execution_options(synchronize_session=False))
+            if refused.rowcount == 1:
+                await db.refresh(item)
         await db.commit()
         if require_autonomy:
             from app.services.github_coordination_service import hold_code
@@ -1093,10 +1193,7 @@ class GithubDispatchService:
         """
         item_id, scope_id, preset_id = item.id, scope.id, scope.preset_id
         expected_identity = _item_identity(item)
-        await db.commit()
-        await db.execute(update(AgentTeamPreset).where(
-            AgentTeamPreset.id == preset_id,
-        ).values(updated_at=AgentTeamPreset.updated_at))
+        await _lock_dispatch_team(db, preset_id)
         await db.refresh(item, with_for_update=True)
         await db.refresh(scope)
         owner = await db.get(AgentTeamSlot, owner_slot_id, populate_existing=True)
@@ -1105,16 +1202,25 @@ class GithubDispatchService:
         if item.dispatch_status != "pending" or expected_identity != _item_identity(item):
             await db.commit()
             return False
+        preset = await db.get(AgentTeamPreset, preset_id, populate_existing=True)
+        if scope.preset_id == preset_id and preset is not None and preset.dispatch_paused:
+            item.pending_reason = "dispatch_paused"
+            await db.commit()
+            return False
         if (not await self._dispatch_authorized(db, scope, require_autonomy=require_autonomy)
             or scope.preset_id != preset_id or owner is None or not owner.enabled
             or owner.preset_id != preset_id):
             item.pending_reason = "leader_unavailable"
             await db.commit()
             return False
-        preset = await db.get(AgentTeamPreset, preset_id, populate_existing=True)
         if _ineligible_owner(owner, preset.leader_slot_id if preset else None):
             item.pending_reason = "no_eligible_owner"
             item.status_note = NO_ELIGIBLE_OWNER_NOTE
+            await db.commit()
+            return False
+        if not tier_allows_difficulty(owner.capability_tier, item.issue_difficulty):
+            item.pending_reason = "difficulty_above_tier"
+            item.status_note = DIFFICULTY_ABOVE_TIER_NOTE
             await db.commit()
             return False
         if await self.slot_is_busy(db, owner_slot_id, exclude_item_id=item_id):
@@ -1222,6 +1328,19 @@ class GithubDispatchService:
         slots_by_id = {slot.id: slot for slot in preset_slots}
         preset = await db.get(AgentTeamPreset, scope.preset_id)
         leader = next((slot for slot in preset_slots if preset and slot.id == preset.leader_slot_id and slot.enabled), None)
+        if leader is not None:
+            await github_workspace_service.reclaim_stale(db, scope)
+            await self._advance_queued_handoffs(db, scope, require_autonomy=require_autonomy)
+        pause = select(AgentTeamPreset.id).where(
+            AgentTeamPreset.id == scope.preset_id, AgentTeamPreset.dispatch_paused.is_(True),
+        )
+        if await db.scalar(pause):
+            await db.execute(update(GithubWorkItem).where(
+                GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status == "pending",
+                GithubWorkItem.pending_reason.is_distinct_from("dispatch_paused"), pause.exists(),
+            ).values(pending_reason="dispatch_paused", updated_at=datetime.utcnow()))
+            await db.commit()
+            return
         if leader is None:
             for item in (await db.execute(select(GithubWorkItem).where(
                 GithubWorkItem.scope_id == scope.id,
@@ -1230,14 +1349,19 @@ class GithubDispatchService:
                 await self._update_current_item(db, item, _item_identity(item), pending_reason="leader_unavailable")
             await db.commit()
             return
-        await github_workspace_service.reclaim_stale(db, scope)
+        # Serialize this cache refresh with Factory difficulty writes using the repository lock.
+        from app.services.github_watcher_service import _lock_repository
 
+        if not await _lock_repository(db, scope):
+            await db.rollback()
+            return
         pending = (
             await db.execute(
                 select(GithubWorkItem).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == "pending",
                 ).order_by(GithubWorkItem.issue_number, GithubWorkItem.id)
+                .execution_options(populate_existing=True)
             )
         ).scalars().all()
 
@@ -1246,15 +1370,36 @@ class GithubDispatchService:
         for item in pending:
             if item.issue_number in issue_labels_by_number:
                 item.dispatch_priority = priority_from_labels(issue_labels_by_number[item.issue_number])
+                observe_issue_difficulty(
+                    item, issue_labels_by_number[item.issue_number], read_started_at=scope.last_polled_at,
+                )
         pending.sort(key=dispatch_order_key)
         await db.commit()
 
         # #1081: owner slots a higher-ranked item found busy in this poll. A slot that frees during the walk goes to
         # the top-ranked waiting item on the next poll, not to whichever item is checked next.
+        from app.services.github_watcher_service import (
+            defer_milestone_exit, milestone_predecessor, milestone_routes, milestone_title,
+        )
+
+        milestone = preset.backlog_milestone if preset else None
+        milestone_conflict = milestone and list((await milestone_routes(db, scope)).values()).count(milestone) > 1
         busy_slots: set[int] = set()
         for item in pending:
             pending_identity = _item_identity(item)
             issue_labels = issue_labels_by_number.get(item.issue_number, [])
+            if milestone_conflict or (milestone and not issue_details_are_authoritative):
+                continue
+            details = issue_details_by_number.get(item.issue_number)
+            if milestone and details is not None and milestone_title(details) != milestone:
+                try:
+                    await defer_milestone_exit(db, scope, item, milestone_title(details), details.get("updated_at"))
+                except ValueError as exc:
+                    if str(exc) != "item_not_stopped":
+                        await db.rollback()
+                        for loaded in (scope, preset, *preset_slots, *pending):
+                            await db.refresh(loaded)
+                continue
             if issue_details_are_authoritative and (
                 item.issue_number not in issue_details_by_number
                 or scope.dispatch_label not in issue_labels
@@ -1310,10 +1455,16 @@ class GithubDispatchService:
                     leader_slot_id=preset.leader_slot_id if preset else None,
                 )
             if owner_slot_id is None:
-                await self._update_current_item(
-                    db, item, pending_identity, pending_reason="no_eligible_owner",
-                    status_note=NO_ELIGIBLE_OWNER_NOTE,
-                )
+                if method == "difficulty_above_tier":
+                    await self._update_current_item(
+                        db, item, pending_identity, pending_reason="difficulty_above_tier",
+                        status_note=DIFFICULTY_ABOVE_TIER_NOTE,
+                    )
+                else:
+                    await self._update_current_item(
+                        db, item, pending_identity, pending_reason="no_eligible_owner",
+                        status_note=NO_ELIGIBLE_OWNER_NOTE,
+                    )
                 await db.commit()
                 continue
             # A prepared attempt may itself be what holds the slot, so it is never locked out of it.
@@ -1345,6 +1496,8 @@ class GithubDispatchService:
             start_identity = _item_identity(item)
             workspace = await github_workspace_service.acquire(db, scope, item)
             if workspace is None:
+                from app.services.github_workspace_readiness import explain_workspace_wait
+
                 skipped_primary = await github_workspace_service.skipped_primary_count(
                     db, scope.id
                 )
@@ -1356,7 +1509,7 @@ class GithubDispatchService:
                 )
                 await self._update_current_item(
                     db, item, start_identity, dispatch_status="pending", pending_reason="queued_no_workspace",
-                    status_note=status_note,
+                    status_note=status_note, workspace_wait_reason=await explain_workspace_wait(db, scope),
                 )
                 await db.commit()
                 continue
@@ -1421,9 +1574,12 @@ class GithubDispatchService:
                 db, scope, item, prepared_identity, workspace, acquisition,
                 require_autonomy=require_autonomy,
             ):
-                await self._update_current_item(
-                    db, item, prepared_identity, dispatch_status="pending", pending_reason="leader_unavailable",
-                )
+                if item.pending_reason == "difficulty_above_tier":
+                    await self._update_current_item(db, item, prepared_identity, dispatch_status="pending")
+                else:
+                    await self._update_current_item(
+                        db, item, prepared_identity, dispatch_status="pending", pending_reason="leader_unavailable",
+                    )
                 await db.commit()
                 continue
             try:
@@ -1445,6 +1601,7 @@ class GithubDispatchService:
                     leader_member=leader_member,
                     supervisor=supervisor_address(supervisor),
                     issue_details=issue_details_by_number.get(item.issue_number),
+                    previous_milestone_item=await milestone_predecessor(db, scope, item),
                 )
                 await self._send_dispatch_brief_to_slot(
                     db,
@@ -1557,6 +1714,7 @@ class GithubDispatchService:
         leader_member: MailTeamMember | None = None,
         supervisor: dict | None = None,
         issue_details: dict | None = None,
+        previous_milestone_item: tuple[int, str | None] | None = None,
     ) -> str:
         leader = self._leader_slot(preset_slots, leader_slot_id)
         owner = next((slot for slot in preset_slots if slot.id == owner_slot_id), None)
@@ -1583,6 +1741,10 @@ class GithubDispatchService:
             f"- Pipeline: {item.issue_type}",
             f"- Owner slot: {owner.display_name if owner else owner_slot_id}",
         ]
+        if previous_milestone_item is not None:
+            prior_id, prior_branch = previous_milestone_item
+            branch = f"`{prior_branch}`" if prior_branch else "no recorded branch"
+            lines.append(f"- Previous milestone work item {prior_id}, branch {branch}.")
         if workspace.kind == "worktree":
             lines.extend(
                 [
@@ -1712,6 +1874,8 @@ class GithubDispatchService:
                         "number and wait for CI verification.",
                     ]
                 )
+                if scope.merge_policy == "auto":
+                    lines.append(f"- Include `Closes #{item.issue_number}` in the pull request description.")
             lines.extend(self._build_instructions(item, scope))
         from app.services.factory_delivery_policy import effective_policy, policy_guidance
         lines.extend(["", policy_guidance(effective_policy(item, scope), item.delivery_policy_revision)])
@@ -1754,6 +1918,7 @@ class GithubDispatchService:
         preset_slots: list[AgentTeamSlot],
         *,
         reassign_to_slot_id: int | None,
+        actor: dict | None = None,
     ) -> None:
         if (
             item.dispatch_status != "escalated"
@@ -1848,7 +2013,7 @@ class GithubDispatchService:
             event_kind="prepared_attempt_resume",
             source="github_dispatch_service.resume_prepared_attempt",
             occurred_at=datetime.utcnow(),
-            actor=_audit.derive_actor(actor_kind="operator"),
+            actor=actor or _audit.derive_actor(actor_kind="operator"),
             item_id=item.id,
             after_values={"dispatch_status": item.dispatch_status,
                           "owner_slot_id": item.owner_slot_id},
@@ -1934,8 +2099,10 @@ class GithubDispatchService:
             return (
                 "This attempt uses a scoped or diagnostic continuation. Follow its "
                 "current approved revision, paths, commands and finite budgets. A "
-                "completed revision does not authorize another head; use supported "
-                "continuation recovery if additional work is needed. A revision's "
+                "completed revision does not authorize another head. For a healthy "
+                "attempt, request a fresh scope amendment and acknowledge its "
+                "approval before editing, even within the prior paths. Escalated "
+                "attempts follow supported recovery. A revision's "
                 "prohibited actions apply only while it is active or submitted. This "
                 "guidance does not grant approval. Respect operator pauses and safety holds."
             )
@@ -2032,6 +2199,11 @@ class GithubDispatchService:
             "- Route independent review findings back to the current owner and "
             "reconcile whether they fit the approved plan before requesting "
             "recovery authority.\n- " + self.review_rework_guidance() + "\n"
+            "- After a scoped implementation revision is settled, route further "
+            "source corrections through a fresh healthy scope amendment and owner "
+            "acknowledgement, even within the previous paths. A changed head on the "
+            "settled revision returns settled_head_amendment_required from the "
+            "reviewer assignment tool.\n"
             "- Track review disposition by full PR head SHA. A changed head needs "
             "fresh independent review and CI; an older acceptance or ready state "
             "does not accept it."
@@ -2351,6 +2523,118 @@ class GithubDispatchService:
         await db.commit()
         return evidence
 
+    async def _advance_queued_handoffs(
+        self, db: AsyncSession, scope: TeamGithubScope, *, require_autonomy: bool,
+    ) -> None:
+        item_ids = (await db.scalars(
+            select(GithubWorkItem.id)
+            .where(GithubWorkItem.scope_id == scope.id, GithubWorkItem.handoff_state == "queued")
+            .order_by(GithubWorkItem.handoff_expires_at, GithubWorkItem.id)
+        )).all()
+        preset_id = scope.preset_id
+        for item_id in item_ids:
+            await _lock_dispatch_team(db, preset_id)
+            if (not await self._dispatch_authorized(db, scope, require_autonomy=require_autonomy)
+                    or scope.preset_id != preset_id):
+                await db.commit()
+                return
+            item = await db.get(GithubWorkItem, item_id, populate_existing=True, with_for_update=True)
+            if item is None or item.scope_id != scope.id or item.handoff_state != "queued":
+                await db.commit()
+                continue
+            now = datetime.utcnow()
+            target_id = item.handoff_target_slot_id
+            if item.handoff_expires_at is None or item.handoff_expires_at <= now or target_id is None:
+                item.handoff_state = None
+                item.handoff_target_slot_id = None
+                item.handoff_expires_at = None
+                item.updated_at = now
+                await db.commit()
+                continue
+            target = await db.get(AgentTeamSlot, target_id, populate_existing=True)
+            oldest = await db.scalar(
+                _live_queued_handoffs(now)
+                .where(TeamGithubScope.preset_id == preset_id, GithubWorkItem.handoff_target_slot_id == target_id)
+                .order_by(GithubWorkItem.handoff_expires_at, GithubWorkItem.id)
+                .limit(1)
+            )
+            if (oldest != item.id or target is None or not target.enabled or target.preset_id != preset_id
+                    or await self.slot_is_busy(db, target_id, exclude_item_id=item.id,
+                                               include_queued_handoffs=False)):
+                await db.commit()
+                continue
+            promoted = await db.execute(
+                update(GithubWorkItem)
+                .where(
+                    GithubWorkItem.id == item_id,
+                    GithubWorkItem.scope_id == scope.id,
+                    GithubWorkItem.handoff_state == "queued",
+                    GithubWorkItem.handoff_target_slot_id == target_id,
+                    GithubWorkItem.handoff_expires_at > now,
+                    _eligible_handoff_target(target_id, preset_id),
+                )
+                .values(handoff_state="pending", handoff_expires_at=None, updated_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            if promoted.rowcount != 1:
+                await db.commit()
+                continue
+            await db.refresh(item)
+            from app.services import factory_audit_service as audit
+
+            notice_fields = await self._record_handoff_reassignment(
+                db, item, actor=audit.derive_actor(actor_kind="scheduler", scheduler="github_dispatch_scheduler"),
+                source="github_dispatch_service._advance_queued_handoffs",
+            )
+            await db.commit()
+            await self._notify_handoff(db, item_id, target, notice_fields)
+
+    async def withdraw_queued_handoff(
+        self, db: AsyncSession, item: GithubWorkItem, scope: TeamGithubScope, *,
+        leader_session: MailAgentSession, dispatch_nonce: str | None = None,
+    ) -> None:
+        from app.services import factory_audit_service as audit
+        from app.services.github_coordination_service import CoordinationError, github_coordination_service, hold_code
+
+        # Share the writer with dispatch and promotion. A queue observed before it
+        # moved to another attempt, target, or state has no withdrawal authority.
+        identity = ("scope_id", "owner_slot_id", "dispatch_nonce", "handoff_state",
+                    "handoff_target_slot_id", "handoff_expires_at")
+        observed = tuple(getattr(item, field) for field in identity)
+        preset_id = scope.preset_id
+        await _lock_dispatch_team(db, preset_id)
+        await db.refresh(scope)
+        await db.refresh(item, with_for_update=True)
+        if scope.preset_id != preset_id or tuple(getattr(item, field) for field in identity) != observed:
+            raise CoordinationError("handoff_context_changed")
+        await db.get(AgentTeamPreset, preset_id, populate_existing=True)
+        leader = await github_coordination_service.require_leader(db, scope.id, leader_session)
+        if dispatch_nonce is not None and dispatch_nonce != item.dispatch_nonce:
+            raise CoordinationError("handoff_context_changed")
+        if code := hold_code():
+            raise CoordinationError(code)
+
+        now = datetime.utcnow()
+        expires_at, target_id = item.handoff_expires_at, item.handoff_target_slot_id
+        if (expires_at is None or target_id is None
+                or await db.scalar(_live_queued_handoffs(now).where(GithubWorkItem.id == item.id)) is None):
+            raise CoordinationError("handoff_not_queued")
+        operation_id = f"handoff:item:{item.id}:to:{target_id}:expires:{expires_at.isoformat()}:withdrawn"
+        item.handoff_state = item.handoff_target_slot_id = item.handoff_expires_at = None
+        item.updated_at = now
+        await audit.record_event(
+            db, event_kind="handoff_reassignment", source="github_dispatch_service.withdraw_queued_handoff",
+            occurred_at=now, actor=audit.derive_actor(actor_kind="member", member_id=leader.member_id,
+                                                      session_id=leader.id),
+            scope_id=scope.id, item_id=item.id,
+            before_values={"status": "queued"}, after_values={"status": "withdrawn"},
+            action_outcome="applied", sanitized_reason="queued handoff withdrawn",
+            operation_id=operation_id, correlation_id=operation_id,
+        )
+        if code := hold_code():
+            raise CoordinationError(code)
+        await db.commit()
+
     async def initiate_handoff(
         self,
         db: AsyncSession,
@@ -2361,72 +2645,119 @@ class GithubDispatchService:
         target_slot_id: int,
         actor: dict | None = None,
     ) -> None:
-        """Mark a pending handoff and notify its target.
+        """Record a handoff, notifying the target once it is pending.
 
         A caller that supplies its trusted ``actor`` gets one applied action
         fact in the handoff commit and a separate notice fact: applied, or
         uncertain when the send fails after the commit.
         """
         expected_nonce = item.dispatch_nonce
-        await db.commit()
-        await db.execute(update(AgentTeamPreset).where(
-            AgentTeamPreset.id == scope.preset_id,
-        ).values(updated_at=AgentTeamPreset.updated_at))
+        await _lock_dispatch_team(db, scope.preset_id)
         await db.refresh(item, with_for_update=True)
         if item.dispatch_nonce != expected_nonce or item.scope_id != scope.id:
             raise ResumeAttemptError("attempt_changed", "The handoff attempt changed")
         if item.owner_slot_id != initiating_slot_id:
             raise ResumeAttemptError("not_item_owner", "Only the current owner may initiate a handoff")
         target = await db.get(AgentTeamSlot, target_slot_id, populate_existing=True)
+        leader_slot_id = await db.scalar(select(AgentTeamPreset.leader_slot_id).where(
+            AgentTeamPreset.id == scope.preset_id))
         if (
             target is None
             or target.preset_id != scope.preset_id
             or not target.enabled
+            or _ineligible_owner(target, leader_slot_id)
         ):
             raise ResumeAttemptError(
                 "invalid_handoff_target",
-                "Handoff target must be an enabled slot in the same preset",
+                "Handoff target must be an eligible build slot in the same team",
             )
-        if await self.slot_is_busy(db, target_slot_id, exclude_item_id=item.id):
-            raise ResumeAttemptError("handoff_target_busy", "The handoff target has other work")
-        item.handoff_state = "pending"
-        item.handoff_target_slot_id = target_slot_id
-        item.updated_at = datetime.utcnow()
+        _require_handoff_tier(target.capability_tier, item.issue_difficulty)
+        busy = await self.slot_is_busy(db, target_slot_id, exclude_item_id=item.id)
+        now = datetime.utcnow()
+        if (busy and item.handoff_state == "queued" and item.handoff_target_slot_id == target_slot_id
+                and item.handoff_expires_at is not None and item.handoff_expires_at > now):
+            await db.commit()
+            return
         item_id = item.id
-        handoff = (
-            f"handoff:item:{item_id}:launch:{item.launch_id}:"
-            f"from:{initiating_slot_id}:to:{target_slot_id}:at:{item.updated_at.isoformat()}"
+        notice_fields = await self._stage_handoff(
+            db, item, target_slot_id, busy, now, actor=actor, source="github_dispatch_service.initiate_handoff",
         )
+        await db.commit()
+        if not busy:
+            await self._notify_handoff(db, item_id, target, notice_fields)
+
+    async def stage_plan_reroute(self, db, item, scope, target_slot_id, *, actor, request_id):
+        """Stage a Leader's handoff in the locked initial-decision transaction."""
+        preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
+        if preset is None or not scope.enabled or preset.dispatch_paused:
+            raise GithubApprovalError("dispatch_paused")
+        if item.approval_round_count >= scope.max_approval_rounds:
+            raise GithubApprovalError("approval_rounds_exhausted")
+        target = await db.get(AgentTeamSlot, target_slot_id, populate_existing=True, with_for_update=True)
+        if (target is None or target.id == item.owner_slot_id or target.preset_id != preset.id
+                or not target.enabled or _ineligible_owner(target, preset.leader_slot_id)):
+            raise GithubApprovalError("invalid_handoff_target")
+        if not tier_allows_difficulty(target.capability_tier, item.issue_difficulty):
+            raise GithubApprovalError("handoff_target_below_difficulty")
+        workspace = await github_workspace_service.get_leased_workspace(db, item.id)
+        if workspace is None or workspace.scope_id != scope.id or workspace.lease_token is None:
+            raise GithubApprovalError("lease_not_current")
+        busy = await self.slot_is_busy(db, target_slot_id, exclude_item_id=item.id)
+        item.approval_round_count += 1
+        item.last_nudge_at = None
+        notice = await self._stage_handoff(
+            db, item, target_slot_id, busy, datetime.utcnow(), actor=actor,
+            source="github_dispatch_service.stage_plan_reroute", request_id=request_id,
+        )
+        return (target, notice) if not busy else None
+
+    async def _stage_handoff(self, db, item, target_slot_id, busy, now, *, actor, source, request_id=None):
+        item.handoff_state = "queued" if busy else "pending"
+        item.handoff_target_slot_id = target_slot_id
+        item.handoff_expires_at = now + HANDOFF_QUEUE_TTL if busy else None
+        item.updated_at = now
+        if actor is not None:
+            return await self._record_handoff_reassignment(db, item, actor=actor, source=source, request_id=request_id)
+
+    @staticmethod
+    async def _record_handoff_reassignment(
+        db: AsyncSession, item: GithubWorkItem, *, actor: dict, source: str, request_id: int | None = None,
+    ) -> dict:
+        from app.services import factory_audit_service as audit
+
+        handoff = (
+            f"handoff:item:{item.id}:launch:{item.launch_id}:from:{item.owner_slot_id}:"
+            f"to:{item.handoff_target_slot_id}:at:{item.updated_at.isoformat()}:{item.handoff_state}"
+        )
+        await audit.record_event(
+            db,
+            event_kind="handoff_reassignment",
+            source=source,
+            occurred_at=item.updated_at,
+            actor=actor,
+            scope_id=item.scope_id,
+            item_id=item.id,
+            request_id=request_id,
+            before_values={"owner_slot_id": item.owner_slot_id},
+            after_values={"owner_slot_id": item.owner_slot_id},
+            action_outcome="applied",
+            sanitized_reason=f"handoff {item.handoff_state} to slot {item.handoff_target_slot_id}",
+            operation_id=handoff,
+            correlation_id=handoff,
+        )
+        return {
+            "event_kind": "handoff_notification",
+            "source": source,
+            "actor": actor,
+            "scope_id": item.scope_id,
+            "item_id": item.id,
+            "correlation_id": f"{handoff}:notice",
+        }
+
+    @staticmethod
+    async def _notify_handoff(db: AsyncSession, item_id: int, target: AgentTeamSlot, notice_fields: dict | None) -> None:
         from app.services import factory_audit_service as _audit
 
-        notice_fields = None
-        if actor is not None:
-            # C09/A12: the pending handoff records its applied fact in the
-            # handoff commit.
-            await _audit.record_event(
-                db,
-                event_kind="handoff_reassignment",
-                source="github_dispatch_service.initiate_handoff",
-                occurred_at=item.updated_at,
-                actor=actor,
-                scope_id=scope.id,
-                item_id=item_id,
-                before_values={"owner_slot_id": initiating_slot_id},
-                after_values={"owner_slot_id": initiating_slot_id},
-                action_outcome="applied",
-                sanitized_reason=f"handoff pending to slot {target_slot_id}",
-                operation_id=handoff,
-                correlation_id=handoff,
-            )
-            notice_fields = {
-                "event_kind": "handoff_notification",
-                "source": "github_dispatch_service.initiate_handoff",
-                "actor": actor,
-                "scope_id": scope.id,
-                "item_id": item_id,
-                "correlation_id": f"{handoff}:notice",
-            }
-        await db.commit()
         try:
             target_member = await agent_mail_service.get_or_create_slot_member(db, target)
             await agent_mail_service.send_direct_message(
@@ -2444,7 +2775,7 @@ class GithubDispatchService:
                 payload={
                     "kind": "github_dispatch_handoff",
                     "work_item_id": item_id,
-                    "target_slot_id": target_slot_id,
+                    "target_slot_id": target.id,
                 },
                 bypass_nudge_cooldown=True,
             )
@@ -2456,7 +2787,7 @@ class GithubDispatchService:
                     occurred_at=datetime.utcnow(),
                     action_outcome="uncertain",
                     sanitized_reason="handoff notice unsettled after commit",
-                    operation_id=f"{handoff}:notice:uncertain",
+                    operation_id=f"{notice_fields['correlation_id']}:uncertain",
                     **notice_fields,
                 )
             raise
@@ -2467,7 +2798,7 @@ class GithubDispatchService:
                     occurred_at=datetime.utcnow(),
                     action_outcome="applied",
                     sanitized_reason="handoff notice sent",
-                    operation_id=f"{handoff}:notice:applied",
+                    operation_id=f"{notice_fields['correlation_id']}:applied",
                     **notice_fields,
                 )
                 await db.commit()
@@ -2491,6 +2822,8 @@ class GithubDispatchService:
                 f"slot {accepting_slot_id} cannot accept a handoff targeted at "
                 f"{item.handoff_target_slot_id}"
             )
+        if item.handoff_state != "pending":
+            raise ValueError("handoff state changed before acceptance")
         workspace = await github_workspace_service.get_leased_workspace(db, item.id)
         target = await db.get(AgentTeamSlot, accepting_slot_id)
         if workspace is None or target is None:
@@ -2516,6 +2849,8 @@ class GithubDispatchService:
             ).scalar_one_or_none()
             if workspace is None or item is None:
                 raise ValueError("handoff workspace or work item is unavailable")
+            if item.handoff_state != "pending" or item.handoff_target_slot_id != accepting_slot_id:
+                raise ValueError("handoff state changed before acceptance")
             scope = (
                 await db.execute(
                     select(TeamGithubScope)
@@ -2525,9 +2860,11 @@ class GithubDispatchService:
             ).scalar_one_or_none()
             if scope is None:
                 raise ValueError("handoff scope is unavailable")
-            if not target.enabled or target.preset_id != scope.preset_id:
+            target = await db.get(AgentTeamSlot, accepting_slot_id, populate_existing=True)
+            if target is None or not target.enabled or target.preset_id != scope.preset_id:
                 raise ValueError("handoff target is unavailable")
-            if await self.slot_is_busy(db, accepting_slot_id, exclude_item_id=item.id):
+            _require_handoff_tier(target.capability_tier, item.issue_difficulty)
+            if await self.slot_is_busy(db, accepting_slot_id, exclude_item_id=item.id, include_queued_handoffs=False):
                 raise ResumeAttemptError("handoff_target_busy", "The handoff target has other work")
             active_revision = None
             if item.active_scope_revision > 0:
@@ -2563,13 +2900,18 @@ class GithubDispatchService:
                 )
             )
             now = datetime.utcnow()
+            pending_handoff = (
+                GithubWorkItem.id == item.id,
+                GithubWorkItem.scope_id == scope.id,
+                GithubWorkItem.owner_slot_id == old_owner_slot_id,
+                GithubWorkItem.handoff_state == "pending",
+                GithubWorkItem.handoff_target_slot_id == accepting_slot_id,
+            )
             item_update = (
                 update(GithubWorkItem)
                 .where(
-                    GithubWorkItem.id == item.id,
-                    GithubWorkItem.owner_slot_id == old_owner_slot_id,
-                    GithubWorkItem.handoff_state == "pending",
-                    GithubWorkItem.handoff_target_slot_id == accepting_slot_id,
+                    *pending_handoff,
+                    _eligible_handoff_target(accepting_slot_id, scope.preset_id),
                 )
                 .values(
                     owner_slot_id=accepting_slot_id,
@@ -2598,6 +2940,21 @@ class GithubDispatchService:
                     ),
                 )
             item_result = await db.execute(item_update)
+            if item_result.rowcount != 1:
+                current_tier = (await db.execute(
+                    select(AgentTeamSlot.capability_tier, GithubWorkItem.issue_difficulty)
+                    .select_from(GithubWorkItem)
+                    .join(AgentTeamSlot, AgentTeamSlot.id == accepting_slot_id)
+                    .where(
+                        *pending_handoff,
+                        AgentTeamSlot.preset_id == scope.preset_id,
+                        AgentTeamSlot.enabled.is_(True),
+                    )
+                )).one_or_none()
+                await db.rollback()
+                if current_tier is not None:
+                    _require_handoff_tier(*current_tier)
+                raise ValueError("handoff state changed before acceptance")
             workspace_result = await db.execute(
                 update(GithubWorkspace)
                 .where(
@@ -2668,6 +3025,10 @@ class GithubDispatchService:
                         .values(status="superseded", superseded_at=now)
                         .execution_options(synchronize_session=False)
                     )
+                    # #1239: their decision waits end with them, unattributed.
+                    await decision_waits.record_wait_ended(
+                        db, request_ids, outcome="superseded", ended_at=now,
+                        source="github_dispatch_service.accept_handoff")
                     if request_message_ids:
                         await db.execute(
                             update(MailMessage)
@@ -2691,10 +3052,7 @@ class GithubDispatchService:
                 if remaining_authority:
                     await db.rollback()
                     raise ValueError("handoff continuation authority changed")
-            if (
-                item_result.rowcount != 1
-                or workspace_result.rowcount != 1
-            ):
+            if workspace_result.rowcount != 1:
                 await db.rollback()
                 raise ValueError("handoff state changed before acceptance")
             if actor is not None:
@@ -2788,13 +3146,28 @@ class GithubDispatchService:
     ) -> None:
         # #938: advance the advisory effort ledger of this scope's limited items; it never ends or expires work.
         from app.services.github_effort_limit_service import effort_limit_service
+        from app.services.owner_observation_pause import expire_waiting_observations
 
+        scope_id = scope.id
+        observed_before = datetime.utcnow()
         await effort_limit_service.tick_scope(db, scope)
+        # #1338: close the operator waits (holds, pauses) that ended without a release, for every item of the scope.
+        from app.services import decision_wait_service as decision_waits
+
+        try:
+            if await decision_waits.reconcile_operator_waits(db, scope_id=scope.id, now=datetime.now(UTC)):
+                await db.commit()
+        except Exception as exc:  # noqa: BLE001  (advisory accounting must never break the monitor)
+            # Drop the pass's writes and reload what the monitor still holds; a bare rollback would expire them.
+            await recover_session(db, exc, discard=True)
+            logger.warning("operator_wait_reconcile_failed scope_id=%s error_type=%s", scope.id, type(exc).__name__)
         enabled = sorted(
             [slot for slot in preset_slots if slot.enabled],
             key=lambda slot: slot.position,
         )
         if not enabled:
+            await expire_waiting_observations(db, scope_id, GithubWorkItem.active_scope_revision == 0,
+                                              now=observed_before)
             return
         preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
         leader = next((slot for slot in enabled if preset is not None
@@ -2818,6 +3191,7 @@ class GithubDispatchService:
                     GithubWorkItem.dispatch_status == "dispatched",
                     GithubWorkItem.pr_number.is_(None),
                     GithubWorkItem.active_scope_revision == 0,
+                    or_(GithubWorkItem.handoff_state.is_(None), GithubWorkItem.handoff_state == "accepted"),
                 )
             )
         ).scalars().all()
@@ -2841,8 +3215,10 @@ class GithubDispatchService:
                 if anchor is None:
                     await self._nudge_owner_for_brief(db, item)
                     continue
+                preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
+                _, brief_grace = owner_contact_windows(preset)
                 if datetime.utcnow() - anchor <= timedelta(
-                    seconds=settings.github_nudge_grace_seconds
+                    seconds=brief_grace
                 ):
                     continue
                 if (
@@ -2859,19 +3235,19 @@ class GithubDispatchService:
                     continue
             from app.services.factory_delivery_policy import effective_policy
             from app.services.native_owner_contact import contact_context, refresh_contact_context, renew_native_owner_contact
-            policy = effective_policy(item, scope)
             workspace = await github_workspace_service.get_leased_workspace(db, item.id)
             expected_contact = contact_context(item, workspace)
             await renew_native_owner_contact(db, scope, item, workspace)
             if not await refresh_contact_context(db, item, workspace, None, expected_contact):
                 continue
-            policy = effective_policy(item, scope)
+            preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
+            idle_seconds, grace_seconds = owner_contact_windows(preset, effective_policy(item, scope))
             idle_anchor = max(value for value in (
                 item.updated_at or item.created_at,
                 workspace.lease_last_owner_contact_at if workspace is not None else None,
             ) if value is not None)
             idle_overdue = datetime.utcnow() - idle_anchor > timedelta(
-                seconds=policy.owner_idle_seconds or settings.github_owner_idle_timeout_seconds
+                seconds=idle_seconds
             )
             from app.services.owner_observation_pause import initial_recovery_grace
             idle_overdue = idle_overdue or await initial_recovery_grace(db, item, idle_anchor)
@@ -2880,12 +3256,14 @@ class GithubDispatchService:
             if item.last_nudge_at is None or item.last_nudge_at < idle_anchor:
                 await self._nudge_owner_for_progress(db, item)
             elif datetime.utcnow() - item.last_nudge_at > timedelta(
-                seconds=policy.owner_nudge_grace_seconds or settings.github_nudge_grace_seconds
+                seconds=grace_seconds
             ):
                 from app.services.owner_observation_pause import handle_observation_gap
                 if await handle_observation_gap(db, scope, item):
                     continue
                 await self.escalate(db, item, "owner_idle_timeout")
+        await expire_waiting_observations(db, scope_id, GithubWorkItem.active_scope_revision == 0,
+                                          now=observed_before)
         await db.commit()
 
     @staticmethod
@@ -2951,24 +3329,25 @@ class GithubDispatchService:
         preset_slots: list[AgentTeamSlot],
         recovery_only_attempt: GithubRecoveryOnlyAttempt | None = None,
     ) -> None:
+        from app.services.owner_observation_pause import expire_waiting_observations
+
+        scope_id = scope.id
+        observed_before = datetime.utcnow()
         enabled_slot_ids = {slot.id for slot in preset_slots if slot.enabled}
+        item_filters = (
+            GithubWorkItem.active_scope_revision > 0,
+            *(recovery_only_attempt.item_filters() if recovery_only_attempt else ()),
+        )
         items = (
             await db.execute(
                 select(GithubWorkItem).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == "dispatched",
                     GithubWorkItem.pr_number.is_not(None),
-                    GithubWorkItem.active_scope_revision > 0,
-                    *(recovery_only_attempt.item_filters() if recovery_only_attempt else ()),
+                    *item_filters,
                 )
             )
         ).scalars().all()
-        now = datetime.utcnow()
-        idle_timeout = timedelta(
-            seconds=settings.github_owner_idle_timeout_seconds
-        )
-        nudge_grace = timedelta(seconds=settings.github_nudge_grace_seconds)
-
         for item in items:
             revision = (
                 await db.execute(
@@ -3013,16 +3392,12 @@ class GithubDispatchService:
             workspace = await github_workspace_service.get_leased_workspace(db, item.id)
             from app.services.factory_delivery_policy import effective_policy
             from app.services.native_owner_contact import contact_context, refresh_contact_context, renew_native_owner_contact
-            policy = effective_policy(item, scope)
-            idle_timeout = timedelta(seconds=policy.owner_idle_seconds or settings.github_owner_idle_timeout_seconds)
-            nudge_grace = timedelta(seconds=policy.owner_nudge_grace_seconds or settings.github_nudge_grace_seconds)
             expected_contact = contact_context(item, workspace, revision)
             await renew_native_owner_contact(db, scope, item, workspace, revision)
             if not await refresh_contact_context(db, item, workspace, revision, expected_contact):
                 continue
-            policy = effective_policy(item, scope)
-            idle_timeout = timedelta(seconds=policy.owner_idle_seconds or settings.github_owner_idle_timeout_seconds)
-            nudge_grace = timedelta(seconds=policy.owner_nudge_grace_seconds or settings.github_nudge_grace_seconds)
+            preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
+            idle_seconds, grace_seconds = owner_contact_windows(preset, effective_policy(item, scope))
             now = datetime.utcnow()
             anchors = [
                 value
@@ -3045,7 +3420,7 @@ class GithubDispatchService:
                 continue
             anchor = max(anchors)
             elapsed = now - anchor
-            if elapsed <= idle_timeout:
+            if elapsed <= timedelta(seconds=idle_seconds):
                 continue
             if (
                 item.continuation_nudged_at is None
@@ -3081,7 +3456,7 @@ class GithubDispatchService:
                     action="nudge_owner",
                 )
                 continue
-            if now - item.continuation_nudged_at <= nudge_grace:
+            if now - item.continuation_nudged_at <= timedelta(seconds=grace_seconds):
                 continue
             from app.services.owner_observation_pause import handle_observation_gap
             if await handle_observation_gap(db, scope, item):
@@ -3104,6 +3479,7 @@ class GithubDispatchService:
                 elapsed_seconds=elapsed.total_seconds(),
                 action="escalate_idle",
             )
+        await expire_waiting_observations(db, scope_id, *item_filters, now=observed_before)
 
     async def monitor_recovery(
         self,
@@ -3148,7 +3524,7 @@ class GithubDispatchService:
                 item,
                 now=now,
             )
-            if item.escalation_reason not in CONTINUABLE_ESCALATIONS:
+            if item.escalation_reason not in continuation_reasons(scope):
                 self._log_recovery_monitor(
                     item,
                     revision=None,
@@ -3599,7 +3975,7 @@ class GithubDispatchService:
         return item.dispatch_status in _RELEASABLE_STATUSES and not (
             scope.continuation_enabled
             and item.dispatch_status == "escalated"
-            and item.escalation_reason in CONTINUABLE_ESCALATIONS
+            and item.escalation_reason in continuation_reasons(scope)
             and item.pr_number is not None
             and item.owner_slot_id is not None
             and item.dispatch_nonce is not None
@@ -3642,7 +4018,11 @@ class GithubDispatchService:
             count = workspace.lease_release_reminder_count
             if count < 0 or count >= LEASE_RELEASE_REMINDER_CAP or not self.release_reminder_needed(scope, item):
                 continue
-            delay = max(settings.github_nudge_grace_seconds * (1, 1, 4, 15)[count],
+            preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
+            if preset is None:
+                continue
+            _, grace = owner_contact_windows(preset)
+            delay = max(grace * (1, 1, 4, 15)[count],
                         (0, 240, 900, 3600)[count])
             if (workspace.lease_release_reminded_at is not None
                 and now - workspace.lease_release_reminded_at < timedelta(seconds=delay)):
@@ -3684,7 +4064,9 @@ class GithubDispatchService:
                     TeamGithubScope.continuation_enabled == scope.continuation_enabled,
                     exists(select(AgentTeamPreset.id).where(
                         AgentTeamPreset.id == TeamGithubScope.preset_id,
+                        AgentTeamPreset.id == preset.id,
                         AgentTeamPreset.autonomy_enabled == autonomy,
+                        AgentTeamPreset.github_nudge_grace_seconds == preset.github_nudge_grace_seconds,
                     )),
                 )),
             ]
@@ -3864,7 +4246,7 @@ class GithubDispatchService:
         if elapsed < initial:
             return
         preset_fields = ("leader_slot_id", "supervisor_actor_id", "autonomy_enabled",
-                         "leader_ack_timeout_seconds", "leader_ack_max_wait_seconds")
+                         "leader_ack_timeout_seconds", "leader_ack_max_wait_seconds", "github_nudge_grace_seconds")
         expected_preset = tuple(getattr(preset, field) for field in preset_fields)
         expected_scope = (scope.enabled, scope.preset_id)
         expected_leader = (leader.enabled, leader.provider, dict(leader.launch_options or {}))
@@ -3926,9 +4308,10 @@ class GithubDispatchService:
         reminded = request.leader_ack_reminded_at
         if reminded is None and item.last_nudge_at is not None and item.last_nudge_at >= request.created_at:
             reminded = item.last_nudge_at  # A pre-upgrade reminder already spent its grace.
+        _, grace = owner_contact_windows(preset)
         if elapsed >= maximum or (reminded is not None and not active
                 and request.leader_activity_extended_at is None
-                and now - reminded > timedelta(seconds=settings.github_nudge_grace_seconds)):
+                and now - reminded > timedelta(seconds=grace)):
             await self.escalate(db, item, "leader_ack_timeout", initial_request=request)
             return
         conditions = (

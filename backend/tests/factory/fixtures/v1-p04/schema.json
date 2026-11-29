@@ -378,6 +378,12 @@
               ],
               "title": "Attention"
             },
+            "binding_version": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Binding Version",
+              "type": "integer"
+            },
             "checked_at": {
               "anyOf": [
                 {
@@ -428,6 +434,18 @@
               "title": "Status",
               "type": "string"
             },
+            "team_context_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Team Context Key"
+            },
             "team_idle": {
               "items": {
                 "$ref": "#/$defs/TeamIdleItem"
@@ -469,6 +487,24 @@
               "title": "Attention Count",
               "type": "integer"
             },
+            "backlog_observed_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Backlog Observed At"
+            },
+            "backlog_stale": {
+              "default": false,
+              "title": "Backlog Stale",
+              "type": "boolean"
+            },
             "backlog_state": {
               "enum": [
                 "available",
@@ -476,6 +512,23 @@
               ],
               "title": "Backlog State",
               "type": "string"
+            },
+            "campaign_status": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "active",
+                    "finishing",
+                    "finished"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Campaign Status"
             },
             "decisions_ahead": {
               "items": {
@@ -500,6 +553,12 @@
               "default": 0,
               "minimum": 0,
               "title": "Done On Other Branch Count",
+              "type": "integer"
+            },
+            "finished_campaign_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Finished Campaign Count",
               "type": "integer"
             },
             "latest_done": {
@@ -762,7 +821,8 @@
                 "hold_unavailable",
                 "team_idle",
                 "unanswered_request",
-                "unanswered_request_incomplete"
+                "unanswered_request_incomplete",
+                "milestone_routing_conflict"
               ],
               "title": "Code",
               "type": "string"
@@ -985,7 +1045,18 @@
                     "history_window_exceeded",
                     "no_current_binding",
                     "ambiguous_binding",
-                    "duplicate_native_identity"
+                    "duplicate_native_identity",
+                    "native_event_before_process",
+                    "native_event_stale",
+                    "native_event_unsupported",
+                    "native_history_limit",
+                    "native_identity_mismatch",
+                    "native_progress_without_start",
+                    "native_session_ended",
+                    "native_wait_unconfirmed",
+                    "observation_incomplete",
+                    "observation_invalid",
+                    "provider_unsupported"
                   ],
                   "type": "string"
                 },
@@ -2659,6 +2730,105 @@
           "title": "GithubIdentity",
           "type": "object"
         },
+        "InitialPathComparison": {
+          "additionalProperties": false,
+          "description": "Changed repository paths compared at one PR head and base.",
+          "properties": {
+            "approved_companions": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Approved Companions",
+              "type": "array"
+            },
+            "base_sha": {
+              "pattern": "^[0-9a-f]{40}$",
+              "title": "Base Sha",
+              "type": "string"
+            },
+            "head_sha": {
+              "pattern": "^[0-9a-f]{40}$",
+              "title": "Head Sha",
+              "type": "string"
+            },
+            "in_scope": {
+              "items": {
+                "type": "string"
+              },
+              "title": "In Scope",
+              "type": "array"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Note"
+            },
+            "outside_scope": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Outside Scope",
+              "type": "array"
+            }
+          },
+          "required": [
+            "head_sha",
+            "base_sha",
+            "in_scope",
+            "approved_companions",
+            "outside_scope",
+            "note"
+          ],
+          "title": "InitialPathComparison",
+          "type": "object"
+        },
+        "IssueDifficultyProvenance": {
+          "properties": {
+            "actor_reference": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Actor Reference"
+            },
+            "difficulty": {
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "title": "Difficulty",
+              "type": "string"
+            },
+            "source": {
+              "enum": [
+                "leader",
+                "director",
+                "supervisor",
+                "github"
+              ],
+              "title": "Source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "difficulty",
+            "source",
+            "actor_reference"
+          ],
+          "title": "IssueDifficultyProvenance",
+          "type": "object"
+        },
         "LaunchPlanHint": {
           "additionalProperties": false,
           "properties": {
@@ -2839,6 +3009,36 @@
           "title": "OwnerReference",
           "type": "object"
         },
+        "PlanRefusal": {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "const": "plan_estimate_exceeds_limit",
+              "title": "Code",
+              "type": "string"
+            },
+            "estimate_minutes": {
+              "title": "Estimate Minutes",
+              "type": "number"
+            },
+            "limit_minutes": {
+              "title": "Limit Minutes",
+              "type": "integer"
+            },
+            "split_suggestion": {
+              "title": "Split Suggestion",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "estimate_minutes",
+            "limit_minutes",
+            "split_suggestion"
+          ],
+          "title": "PlanRefusal",
+          "type": "object"
+        },
         "RequiredCIUnreadableSignal": {
           "properties": {
             "code": {
@@ -2949,6 +3149,17 @@
               "title": "Diagnostic Retry Count",
               "type": "integer"
             },
+            "difficulty_provenance": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueDifficultyProvenance"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "dispatch_status": {
               "title": "Dispatch Status",
               "type": "string"
@@ -3009,6 +3220,41 @@
               ],
               "title": "Pending Approval Status"
             },
+            "plan_estimate_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plan Estimate Minutes"
+            },
+            "plan_limit_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plan Limit Minutes"
+            },
+            "plan_refusal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PlanRefusal"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "pr_number": {
               "anyOf": [
                 {
@@ -3035,6 +3281,18 @@
             "retry_count": {
               "title": "Retry Count",
               "type": "integer"
+            },
+            "scope_default_effort_limit_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scope Default Effort Limit Minutes"
             },
             "scope_id": {
               "exclusiveMinimum": 0,
@@ -3256,6 +3514,19 @@
                 }
               ]
             },
+            "owner_queue_position": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Owner Queue Position"
+            },
             "policy": {
               "$ref": "#/$defs/WorkPolicy"
             },
@@ -3363,6 +3634,17 @@
           "format": "date-time",
           "title": "Generated At",
           "type": "string"
+        },
+        "initial_path_comparison": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InitialPathComparison"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "schema_version": {
           "const": 1,
@@ -3675,6 +3957,47 @@
           "title": "GithubIdentity",
           "type": "object"
         },
+        "IssueDifficultyProvenance": {
+          "properties": {
+            "actor_reference": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Actor Reference"
+            },
+            "difficulty": {
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "title": "Difficulty",
+              "type": "string"
+            },
+            "source": {
+              "enum": [
+                "leader",
+                "director",
+                "supervisor",
+                "github"
+              ],
+              "title": "Source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "difficulty",
+            "source",
+            "actor_reference"
+          ],
+          "title": "IssueDifficultyProvenance",
+          "type": "object"
+        },
         "LaunchPlanHint": {
           "additionalProperties": false,
           "properties": {
@@ -3855,6 +4178,36 @@
           "title": "OwnerReference",
           "type": "object"
         },
+        "PlanRefusal": {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "const": "plan_estimate_exceeds_limit",
+              "title": "Code",
+              "type": "string"
+            },
+            "estimate_minutes": {
+              "title": "Estimate Minutes",
+              "type": "number"
+            },
+            "limit_minutes": {
+              "title": "Limit Minutes",
+              "type": "integer"
+            },
+            "split_suggestion": {
+              "title": "Split Suggestion",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "estimate_minutes",
+            "limit_minutes",
+            "split_suggestion"
+          ],
+          "title": "PlanRefusal",
+          "type": "object"
+        },
         "RequiredCIUnreadableSignal": {
           "properties": {
             "code": {
@@ -3965,6 +4318,17 @@
               "title": "Diagnostic Retry Count",
               "type": "integer"
             },
+            "difficulty_provenance": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueDifficultyProvenance"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "dispatch_status": {
               "title": "Dispatch Status",
               "type": "string"
@@ -4025,6 +4389,41 @@
               ],
               "title": "Pending Approval Status"
             },
+            "plan_estimate_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plan Estimate Minutes"
+            },
+            "plan_limit_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Plan Limit Minutes"
+            },
+            "plan_refusal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PlanRefusal"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "pr_number": {
               "anyOf": [
                 {
@@ -4051,6 +4450,18 @@
             "retry_count": {
               "title": "Retry Count",
               "type": "integer"
+            },
+            "scope_default_effort_limit_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scope Default Effort Limit Minutes"
             },
             "scope_id": {
               "exclusiveMinimum": 0,
@@ -4210,6 +4621,19 @@
               "title": "Category",
               "type": "string"
             },
+            "owner_slot_id": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Owner Slot Id"
+            },
             "provider": {
               "anyOf": [
                 {
@@ -4331,6 +4755,19 @@
                   "type": "null"
                 }
               ]
+            },
+            "owner_queue_position": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Owner Queue Position"
             },
             "policy": {
               "$ref": "#/$defs/WorkPolicy"

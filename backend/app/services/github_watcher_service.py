@@ -4,20 +4,30 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
+from hashlib import sha256
 
-from sqlalchemy import select
+import httpx
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import (
+    AgentTeamPreset,
     AgentTeamSlot,
+    FactoryAuditEvent,
     GithubAttemptScopeRevision,
+    GithubMilestoneWait,
     GithubWorkItem,
+    GithubWorkspace,
+    MailMessage,
     TeamGithubScope,
 )
-from app.services.github_client import GithubClient, github_client
-from app.services.github_dispatch_service import github_dispatch_service
+from app.services.github_client import GithubClient, GithubClientResponseError, github_client
+from app.services.github_dispatch_difficulty import difficulty_from_labels, observe_issue_difficulty
 from app.services.github_dispatch_priority import priority_from_labels
+from app.services.github_dispatch_service import github_dispatch_service
 from app.services.agent_team_campaign_service import agent_team_campaign_service
+from app.services.github_rate_limit_service import GithubRateLimited
+from app.services.github_terminal_revision_service import TERMINAL_ITEMS
 from app.services.operations_health_service import operations_health_service
 from app.services.session_recovery import recover_session
 
@@ -43,6 +53,8 @@ _TERMINAL_REVISION_STATUSES = (
 
 # A34: at most this many unresolved attempts are read per poll.
 _PROVISIONAL_BATCH = 20
+# #1238: at most this many merged pull requests are read for their facts per poll.
+_PULL_FACTS_BATCH = 20
 _ARTIFACT_PR = re.compile(r"^(.+)/pull/(\d+)$")
 _ATTEMPT_KEY = re.compile(r"^item:(\d+):launch:(\d+|None):revision:(\d+|None)$")
 
@@ -167,29 +179,304 @@ async def observe_notification_uncertainty(
             pass
 
 
+def _repository_scope(scope):
+    return (func.lower(TeamGithubScope.repo_owner) == scope.repo_owner.lower(),
+            func.lower(TeamGithubScope.repo_name) == scope.repo_name.lower())
+
+
+async def _lock_repository(db, scope):
+    # Lock the same scope row for every poll of this repository before checking ownership.
+    first_scope = select(func.min(TeamGithubScope.id)).where(*_repository_scope(scope)).scalar_subquery()
+    result = await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == first_scope)
+                              .values(updated_at=TeamGithubScope.updated_at).execution_options(synchronize_session=False))
+    return result.rowcount == 1
+
+
+async def milestone_routes(db, scope):
+    return dict((await db.execute(select(AgentTeamPreset.id, AgentTeamPreset.backlog_milestone)
+                                 .join(TeamGithubScope, TeamGithubScope.preset_id == AgentTeamPreset.id)
+                                 .where(*_repository_scope(scope)))).all())
+
+
+def milestone_title(issue):
+    milestone = issue.get("milestone")
+    title = milestone.get("title") if isinstance(milestone, dict) else None
+    return title if isinstance(title, str) else None
+
+
+async def _wait_issue_observations(db, scope, client, labeled):
+    tracked = (await db.execute(select(
+        GithubMilestoneWait.issue_number,
+        GithubMilestoneWait.milestone_title,
+        GithubMilestoneWait.github_updated_at,
+    ).where(
+        GithubMilestoneWait.scope_id == scope.id,
+        GithubMilestoneWait.milestone_title.is_not(None) | GithubMilestoneWait.issue_number.in_(labeled),
+    ))).all()
+    # The label feed is bounded. Confirm absent waits and conflicting snapshots
+    # from the same GitHub second before changing the durable observation.
+    recheck = []
+    for wait in tracked:
+        issue = labeled.get(wait.issue_number)
+        if issue is None or (
+            milestone_title(issue) != wait.milestone_title
+            and _parse_gh_ts(issue["updated_at"]) == wait.github_updated_at
+        ):
+            recheck.append(wait.issue_number)
+    if not recheck:
+        return labeled, {}
+    await db.commit()
+    try:
+        confirmed = await client.get_issues_by_number(scope.repo_owner, scope.repo_name, sorted(recheck))
+    except GithubRateLimited:
+        raise
+    except (httpx.HTTPError, GithubClientResponseError):
+        logger.info("Milestone wait confirmation unavailable for scope %s", scope.id)
+        confirmed = {}
+    observations = {number: issue for number, issue in labeled.items() if number not in recheck}
+    return observations | confirmed, confirmed
+
+
+async def _reconcile_milestone_waits(db, scope, routes, observed, confirmed, admitted, repository):
+    if not observed:
+        return
+    repository_scopes = {row.id: row for row in (await db.execute(
+        select(TeamGithubScope.id, TeamGithubScope.preset_id, TeamGithubScope.dispatch_label)
+        .where(*_repository_scope(scope))
+    )).all()}
+    ready_labels = {row.dispatch_label for row in repository_scopes.values()}
+    routed_titles = {title for title in routes.values() if title}
+    repository_key = repository.lower()
+
+    waits = {}
+    for record in (await db.scalars(select(GithubMilestoneWait).where(
+        GithubMilestoneWait.scope_id.in_(repository_scopes),
+        GithubMilestoneWait.issue_number.in_(observed),
+    ).execution_options(populate_existing=True))).all():
+        waits.setdefault(record.issue_number, {})[record.scope_id] = record
+
+    prior_admissions = {}
+    for row in (await db.execute(
+        select(GithubWorkItem.issue_number, GithubWorkItem.scope_id, GithubWorkItem.dispatch_status,
+               GithubWorkItem.github_updated_at)
+        .where(GithubWorkItem.scope_id.in_(repository_scopes), GithubWorkItem.issue_number.in_(observed))
+        .order_by(GithubWorkItem.created_at.desc(), GithubWorkItem.id.desc())
+    )).all():
+        prior_admissions.setdefault(row.issue_number, row)
+
+    for number, issue in observed.items():
+        updated_at = _parse_gh_ts(issue["updated_at"])
+        records = waits.get(number, {})
+        # An unstamped legacy row can come from a previous repository. Its clock
+        # cannot make an observation of this repository stale.
+        current_records = {scope_id: record for scope_id, record in records.items()
+                           if record.repository and record.repository.lower() == repository_key}
+        previous = prior_admissions.get(number)
+        if (any(record.github_updated_at > updated_at for record in current_records.values())
+                or previous is not None and previous.github_updated_at > updated_at):
+            continue
+        labels = {label["name"] for label in issue.get("labels", [])}
+        title = milestone_title(issue)
+        waiting_scopes = set()
+        source = repository_scopes[previous.scope_id] if previous is not None else None
+        fallback_admitted = (source is not None and not routes.get(source.preset_id)
+                             and source.dispatch_label in labels and previous.dispatch_status not in TERMINAL_ITEMS)
+        if (number not in admitted and not fallback_admitted
+                and issue.get("state") == "open" and title and labels & ready_labels
+                and (previous is None or previous.dispatch_status != "merged")):
+            if title not in routed_titles:
+                waiting_scopes = {previous.scope_id} if previous is not None else set(repository_scopes)
+            else:
+                # A newly configured route does not clear a wait until actual admission.
+                waiting_scopes = {scope_id for scope_id, record in records.items()
+                                  if record.milestone_title == title
+                                  and (record.repository is None or scope_id in current_records)}
+        for scope_id in records.keys() | waiting_scopes:
+            record = records.get(scope_id)
+            waiting_title = title if scope_id in waiting_scopes else None
+            if (scope_id in current_records and record.github_updated_at == updated_at
+                    and number not in confirmed and number not in admitted):
+                continue
+            if record is None:
+                db.add(GithubMilestoneWait(scope_id=scope_id, issue_number=number,
+                                          milestone_title=waiting_title, github_updated_at=updated_at,
+                                          repository=repository))
+            else:
+                record.milestone_title = waiting_title
+                record.github_updated_at = updated_at
+                record.repository = repository
+
+
+async def _admission_blocked(db, scope, number):
+    return await db.scalar(select(GithubWorkItem.id).join(TeamGithubScope).where(
+        *_repository_scope(scope), GithubWorkItem.issue_number == number,
+        (GithubWorkItem.dispatch_status == "merged") | (
+            (GithubWorkItem.scope_id != scope.id)
+            & (GithubWorkItem.dispatch_status.not_in(TERMINAL_ITEMS)
+               | select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == GithubWorkItem.id).exists())
+        ),
+    ).limit(1)) is not None
+
+
+def _milestone_deferral_facts():
+    return (
+        FactoryAuditEvent.event_kind == "stopped_work_item_ended",
+        FactoryAuditEvent.source == "github_end_stopped_item_service.end_stopped_item",
+        FactoryAuditEvent.action_outcome == "applied",
+        FactoryAuditEvent.after_values["outcome"].as_string() == "deferred",
+    )
+
+
+def _milestone_deferrals(scope, number):
+    return (
+        select(GithubWorkItem)
+        .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+        .join(FactoryAuditEvent, FactoryAuditEvent.item_id == GithubWorkItem.id)
+        .where(
+            *_repository_scope(scope), GithubWorkItem.issue_number == number,
+            GithubWorkItem.dispatch_status == "cancelled",
+            *_milestone_deferral_facts(),
+        )
+        .order_by(FactoryAuditEvent.id.desc())
+        .limit(1)
+    )
+
+
+async def milestone_predecessor(db, scope, item):
+    previous = await db.scalar(_milestone_deferrals(scope, item.issue_number).where(GithubWorkItem.id != item.id))
+    return (previous.id, previous.dispatch_head_ref) if previous is not None else None
+
+
+async def defer_milestone_exit(db, scope, item, title, updated_at=None):
+    from mcp_shim.work_remaining_protocol import public_generation
+
+    from app.services import factory_audit_service as audit
+    from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
+
+    key = sha256(f"{item.id}:{item.created_at.isoformat()}:{title!r}".encode()).hexdigest()
+    generation = public_generation(item.id, item.dispatch_nonce) if item.dispatch_nonce else None
+    request = EndStoppedItemRequest(operation_id=f"milestone-{key}", expected_dispatch_generation=generation,
+        expected_scope_revision=item.active_scope_revision, outcome="deferred",
+        reason="The issue left this team's backlog milestone.", target_milestone=(title or "no milestone")[:120])
+    try:
+        await end_stopped_item(db, item, scope, request, allow_unstarted=True,
+            actor=audit.derive_actor(actor_kind="scheduler", scheduler=_WATCHER_SCHEDULER),
+            observed_github_updated_at=_parse_gh_ts(updated_at) if updated_at else None)
+    except ValueError as exc:
+        if item.dispatch_status != "pending" or str(exc) != "item_not_stopped":
+            raise
+        await _notify_milestone_exit(db, scope, item, title)
+
+
+async def _notify_milestone_exit(db, scope, item, title):
+    from app.models.schemas import MailMessageCreate
+    from app.services.agent_mail_service import agent_mail_service
+    from app.services.factory_audit_service import sanitize_text
+    from app.services.github_workspace_service import github_workspace_service
+
+    item_id = item.id
+    await _lock_repository(db, scope)
+    item = await db.get(GithubWorkItem, item_id, populate_existing=True)
+    leased_pending = (item is not None and item.dispatch_status == "pending"
+                      and await github_workspace_service.get_leased_workspace(db, item_id) is not None)
+    if item is None or (item.dispatch_status not in _ACTIVE_STATUSES and not leased_pending):
+        await db.commit()
+        return
+    subject = "Issue milestone changed"
+    target = sanitize_text(title or "no milestone")
+    body = f"Issue #{item.issue_number} moved to {target}. Finish or end the current attempt."
+    key = sha256(f"{item.id}:{item.created_at.isoformat()}:{title!r}".encode()).hexdigest()
+    members = {member.id for member in await agent_mail_service._dispatch_participants(db, item) if member}
+    for member_id in members:
+        await agent_mail_service.send_message(db, MailMessageCreate(kind="message", recipient_member_id=member_id,
+            subject=subject, body_markdown=body), commit=False, auto_nudge=False,
+            delivery_key=f"milestone:{key}:member:{member_id}")
+    preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
+    if preset is not None and preset.supervisor_actor_id is not None:
+        delivery = f"milestone:{key}:supervisor:{preset.supervisor_actor_id}"
+        if await db.scalar(select(MailMessage.id).where(MailMessage.delivery_key == delivery)) is None:
+            db.add(MailMessage(kind="message", audience_type="team_preset", audience_id=str(preset.id),
+                subject=subject, body_markdown=body, delivery_key=delivery,
+                payload={"notice": "issue_milestone_changed", "supervisor_actor_id": preset.supervisor_actor_id}))
+    await db.commit()
+
+
 class GithubWatcherService:
+    def __init__(self) -> None:
+        # #1238: per scope, the delivery event after which the next batch of due pull request facts starts.
+        self._pull_facts_after: dict[int, int] = {}
+
     async def poll_scope(
         self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient | None = None
     ) -> None:
         client = client or github_client
+        # #1337: the repository this poll reads. A scope PATCH can change it while the remote read waits.
+        scope_id, polled_owner, polled_name = scope.id, scope.repo_owner, scope.repo_name
+        label_read_started = datetime.utcnow()
         labeled = await client.list_issues_with_label(
-            scope.repo_owner, scope.repo_name, scope.dispatch_label
+            polled_owner, polled_name, scope.dispatch_label
         )
-        scope_id = scope.id
-        for issue in labeled:
-            await self._upsert_item(db, scope, issue)
+        open_labeled = {issue["number"]: issue for issue in labeled}
+        wait_observations, confirmed_wait_issues = await _wait_issue_observations(db, scope, client, open_labeled)
+        if not await _lock_repository(db, scope):
+            await db.rollback()
+            return
+        # Under the writer lock, read the scope again. A poll of a moved or removed scope writes nothing.
+        current = (await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
+                                    .where(TeamGithubScope.id == scope_id))).one_or_none()
+        if current is None or (current.repo_owner.lower(), current.repo_name.lower()) != (
+                polled_owner.lower(), polled_name.lower()):
+            await db.rollback()
+            return
+        routes = await milestone_routes(db, scope)
+        milestone = routes.get(scope.preset_id)
+        admission_candidates = set()
+        admitted = set()
+        departures = dict((await db.execute(select(
+            GithubWorkItem.issue_number, GithubWorkItem.github_updated_at,
+        ).join(FactoryAuditEvent, FactoryAuditEvent.item_id == GithubWorkItem.id).where(
+            GithubWorkItem.scope_id == scope_id,
+            GithubWorkItem.dispatch_status == "cancelled",
+            GithubWorkItem.milestone_replaced_at.is_(None),
+            GithubWorkItem.issue_number.in_(open_labeled),
+            *_milestone_deferral_facts(),
+        ).distinct())).all())
+        for number, issue in open_labeled.items():
+            title = milestone_title(issue)
+            matches = {team_id for team_id, configured in routes.items() if configured and configured == title}
+            if (matches != {scope.preset_id} if milestone else bool(matches)):
+                continue
+            if await _admission_blocked(db, scope, number):
+                continue
+            departure = departures.get(number)
+            if departure is not None and _parse_gh_ts(issue["updated_at"]) == departure:
+                # GitHub timestamps have one-second resolution. Confirm an ambiguous return.
+                current = (await client.get_open_issues_by_number(
+                    scope.repo_owner, scope.repo_name, [number]
+                )).get(number)
+                if (current is None or milestone_title(current) != title
+                        or _parse_gh_ts(current["updated_at"]) < departure
+                        or scope.dispatch_label not in {label["name"] for label in current.get("labels", [])}):
+                    continue
+            admission_candidates.add(number)
+            if await self._upsert_item(db, scope, issue, read_started_at=label_read_started):
+                admitted.add(number)
+        await _reconcile_milestone_waits(db, scope, routes, wait_observations, confirmed_wait_issues, admitted,
+                                         repository=f"{polled_owner}/{polled_name}")
         # The admitted items are durable before any per-item completion runs: a later
         # rollback can then only discard that completion's own work, and the poll time
         # below is never written over upserts that were thrown away.
         await db.commit()
         # #941: a labeled issue still without a work item after its commit, poll after poll, is a finding.
-        await operations_health_service.record_admissions(scope_id, {issue["number"] for issue in labeled})
-        await self._recheck_active_items(db, scope, client)
+        await operations_health_service.record_admissions(scope_id, admission_candidates)
+        await self._recheck_active_items(db, scope, client, milestone=milestone)
         await self._reconcile_closed_issues(
             db,
             scope,
             client,
-            open_labeled_numbers=frozenset(issue["number"] for issue in labeled),
+            open_labeled_numbers=frozenset(open_labeled),
+            milestone=milestone,
+            open_labeled=open_labeled,
         )
         await github_dispatch_service.promote_deferred_retries(db, scope)
         scope.last_polled_at = datetime.utcnow()
@@ -205,6 +492,14 @@ class GithubWatcherService:
                         exc_info=True)
             await db.refresh(scope)
 
+        try:
+            await self._record_due_pull_facts(db, scope, client)
+        except Exception as caught_error:
+            # #1238: the facts stay due; the poll never waits for them.
+            await recover_session(db, caught_error, discard=True)
+            logger.info("Pull request facts unavailable for scope %s", scope_id, exc_info=True)
+            await db.refresh(scope)
+
         # This cached read changes no dispatch, retry, eligibility or merge decision.
         scope_id = scope.id
         try:
@@ -214,18 +509,35 @@ class GithubWatcherService:
             logger.info("Campaign backlog unavailable for scope %s", scope_id)
             await db.refresh(scope)
 
-    async def _upsert_item(self, db: AsyncSession, scope: TeamGithubScope, issue: dict) -> None:
+    async def _upsert_item(
+        self, db: AsyncSession, scope: TeamGithubScope, issue: dict, *, read_started_at: datetime | None = None,
+    ) -> bool:
         label_names = {label["name"] for label in issue.get("labels", [])}
         issue_type = "design" if scope.design_label in label_names else "code"
         github_updated_at = _parse_gh_ts(issue["updated_at"])
+        deferrals = _milestone_deferrals(scope, issue["number"])
+        predecessor = await db.scalar(deferrals)
+        if predecessor is not None and github_updated_at < predecessor.github_updated_at:
+            return False
         existing = (
             await db.execute(
                 select(GithubWorkItem).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.issue_number == issue["number"],
-                )
+                    GithubWorkItem.milestone_replaced_at.is_(None),
+                ).execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
+
+        if existing is not None and existing.dispatch_status == "cancelled":
+            if (github_updated_at < existing.github_updated_at
+                    or await db.scalar(deferrals.where(GithubWorkItem.id == existing.id)) is None
+                    or await db.scalar(select(GithubWorkspace.id).where(
+                        GithubWorkspace.leased_item_id == existing.id)) is not None):
+                return False
+            existing.milestone_replaced_at = datetime.utcnow()
+            await db.flush()
+            existing = None
 
         if existing is None:
             db.add(
@@ -238,9 +550,10 @@ class GithubWatcherService:
                     issue_type=issue_type,
                     dispatch_status="pending",
                     dispatch_priority=priority_from_labels(label_names),
+                    issue_difficulty=difficulty_from_labels(label_names),
                 )
             )
-            return
+            return True
 
         if (
             existing.dispatch_status in _RECOVERABLE_STATUSES
@@ -254,12 +567,14 @@ class GithubWatcherService:
         if existing.dispatch_status == "pending":
             existing.issue_type = issue_type
         existing.dispatch_priority = priority_from_labels(label_names)
+        observe_issue_difficulty(existing, label_names, read_started_at=read_started_at)
         existing.github_updated_at = github_updated_at
         existing.issue_title = issue["title"]
         existing.updated_at = datetime.utcnow()
+        return True
 
     async def _recheck_active_items(
-        self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient
+        self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient, *, milestone=None
     ) -> None:
         active = (
             await db.execute(
@@ -282,7 +597,7 @@ class GithubWatcherService:
         for item_id, issue_number in pending:
             await self._isolated(db, scope, item_id,
                                  lambda item_id=item_id, issue_number=issue_number:
-                                 self._recheck_one(db, scope, current, item_id, issue_number))
+                                 self._recheck_one(db, scope, current, item_id, issue_number, milestone))
 
     async def _isolated(self, db: AsyncSession, scope: TeamGithubScope, item_id: int, work) -> None:
         """Run one item's work so its failure never aborts the poll or discards another item's work."""
@@ -295,7 +610,7 @@ class GithubWatcherService:
             await db.refresh(scope)
 
     async def _recheck_one(self, db: AsyncSession, scope: TeamGithubScope, current: dict,
-                           item_id: int, issue_number: int) -> None:
+                           item_id: int, issue_number: int, milestone=None) -> None:
         item = await db.get(GithubWorkItem, item_id, populate_existing=True)
         if item is None or item.dispatch_status not in _ACTIVE_STATUSES:
             return
@@ -308,6 +623,9 @@ class GithubWatcherService:
                 fact_source="github_watcher_service._recheck_active_items", issue=issue,
                 guard_continuation=True)
             return
+        if issue is not None and milestone and milestone_title(issue) != milestone:
+            await _notify_milestone_exit(db, scope, item, milestone_title(issue))
+            return
         still_labeled = issue is not None and any(
             label["name"] == scope.dispatch_label for label in issue.get("labels", [])
         )
@@ -319,6 +637,13 @@ class GithubWatcherService:
                 "The dispatch label was removed from the issue.",
             )
 
+    async def _defer_current(self, db, scope, item_id, issue):
+        item = await db.get(GithubWorkItem, item_id, populate_existing=True)
+        observed = issue.get("updated_at")
+        if item is not None and item.dispatch_status in ("pending", *_RECOVERABLE_STATUSES) and (
+                observed is None or _parse_gh_ts(observed) >= item.github_updated_at):
+            await defer_milestone_exit(db, scope, item, milestone_title(issue), observed)
+
     async def _reconcile_closed_issues(
         self,
         db: AsyncSession,
@@ -326,13 +651,16 @@ class GithubWatcherService:
         client: GithubClient,
         *,
         open_labeled_numbers: frozenset[int] = frozenset(),
+        milestone=None,
+        open_labeled=None,
     ) -> None:
         stalled = (
             await db.execute(
                 select(GithubWorkItem).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status.in_(
-                        _CLOSED_ISSUE_RECONCILABLE_STATUSES
+                        (*_CLOSED_ISSUE_RECONCILABLE_STATUSES, "pending")
+                        if milestone else _CLOSED_ISSUE_RECONCILABLE_STATUSES
                     ),
                 )
             )
@@ -342,22 +670,24 @@ class GithubWatcherService:
         stalled = [
             item
             for item in stalled
-            if item.issue_number not in open_labeled_numbers
+            if milestone or item.issue_number not in open_labeled_numbers
         ]
         if not stalled:
             return
         # Scalars are captured before any await. A failed notification below
         # rolls the session back and expires every loaded row, so later loop
         # entries must never read attributes from the original objects.
-        pending = [(item.id, item.issue_number, item.pr_number, item.escalation_reason)
-                   for item in stalled]
-        current = await client.get_issues_by_number(
-            scope.repo_owner,
-            scope.repo_name,
-            [issue_number for _item_id, issue_number, _pr_number, _reason in pending],
-        )
-        for item_id, issue_number, pr_number, _escalation_reason in pending:
+        pending = [(item.id, item.issue_number, item.pr_number) for item in stalled]
+        missing = [number for _, number, _ in pending if number not in open_labeled_numbers]
+        current = dict(open_labeled or {})
+        if missing:
+            current.update(await client.get_issues_by_number(scope.repo_owner, scope.repo_name, missing))
+        for item_id, issue_number, pr_number in pending:
             issue = current.get(issue_number)
+            if issue is not None and issue.get("state") != "closed" and milestone and milestone_title(issue) != milestone:
+                await self._isolated(db, scope, item_id,
+                    lambda: self._defer_current(db, scope, item_id, issue))
+                continue
             if issue is None or issue.get("state") != "closed":
                 continue
             proof = None
@@ -593,6 +923,67 @@ class GithubWatcherService:
                     await recover_session(db, caught_error)
                     pass
         return len(batch)
+
+    async def _record_due_pull_facts(
+        self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient
+    ) -> None:
+        """#1238: read and record the facts of merged pull requests that are due, a bounded batch in rotation.
+
+        The merge itself is already recorded. A failed or mismatched read writes nothing: the pull request stays due
+        and a later poll reads it again. The rotation is per process; the due list is durable.
+        """
+        from app.services import factory_audit_service as _audit
+
+        scope_id, owner, name = scope.id, scope.repo_owner, scope.repo_name
+        repository = f"{owner}/{name}"
+        # Only the repository the scope watches now can be read for a pull request.
+        batch = await _audit.due_pull_facts(
+            db, scope_id, repository=repository, after=self._pull_facts_after.get(scope_id, 0),
+            limit=_PULL_FACTS_BATCH)
+        for due in batch:
+            match = _ARTIFACT_PR.match(due.artifact)
+            if match is None:
+                self._pull_facts_after[scope_id] = due.event_id
+                continue
+            number = int(match.group(2))
+            await db.commit()  # no transaction stays open during the external read
+            try:
+                pull = await client.get_pull(owner, name, number)
+                if await self._pull_is_merged_here(db, pull, number, scope_id, due.scope_context_key, repository):
+                    await _audit.record_pull_request_facts(db, scope_id=scope_id, due=due, pull=pull)
+                    await db.commit()
+            except GithubRateLimited:
+                logger.info("Pull request facts wait for the GitHub quota of scope %s", scope_id)
+                break
+            except Exception as caught_error:
+                await recover_session(db, caught_error, discard=True)
+                logger.info("Pull request facts unavailable for %s", due.artifact, exc_info=True)
+            self._pull_facts_after[scope_id] = due.event_id
+
+    @staticmethod
+    async def _pull_is_merged_here(
+        db: AsyncSession, pull: object, number: int, scope_id: int, scope_context_key: str, repository: str
+    ) -> bool:
+        """#1238: the answer is this merged pull request, and the scope still watches its repository."""
+        from app.services import factory_audit_service as _audit
+        from app.services.github_verification_service import GithubVerificationService
+
+        if not isinstance(pull, dict) or pull.get("number") != number:
+            return False
+        base = pull.get("base")
+        base_repo = base.get("repo") if isinstance(base, dict) else None
+        full_name = base_repo.get("full_name") if isinstance(base_repo, dict) else None
+        # GitHub names are case-insensitive; the answer carries GitHub's own spelling.
+        if not isinstance(full_name, str) or full_name.lower() != repository.lower():
+            return False
+        # The single-pull endpoint states the merge itself. A contradictory answer is not evidence.
+        if (GithubVerificationService._classify_pull(pull) != "merged" or pull.get("merged") is not True
+                or _audit._parse_time(pull.get("merged_at")) is None):
+            return False
+        row = (await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name).where(
+            TeamGithubScope.id == scope_id))).first()
+        return (row is not None and f"{row.repo_owner}/{row.repo_name}".lower() == repository.lower()
+                and await _audit.current_context_key(db, "scope", scope_id) == scope_context_key)
 
     async def _original_context_holds(
         self, db: AsyncSession, item: GithubWorkItem, state: dict, captured_scope: tuple

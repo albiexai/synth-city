@@ -2,10 +2,13 @@
 
 import hashlib
 import json
+import re
+from datetime import datetime
 
 import pytest
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import event, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 import app.models.database  # noqa: F401
 from app.database import (
@@ -13,18 +16,209 @@ from app.database import (
     _run_sqlite_compat_migrations,
     _sqlite_agent_team_slots_has_unique_preset_repo_index,
     _sqlite_columns,
+    _sqlite_migrate_wait_repositories,
     _sqlite_rebuild_agent_team_slots,
 )
+from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubMilestoneWait, GithubWorkItem, TeamGithubScope
 
 
 @pytest.mark.asyncio
-async def test_leader_ack_wait_columns_are_additive_and_repeat_safely():
+async def test_milestone_wait_upgrade_stamps_only_provable_repositories():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    observed = datetime(2026, 11, 26, 9)
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.commit()
+            async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+                team = AgentTeamPreset(name="Existing waits")
+                session.add(team)
+                await session.flush()
+                scopes = [
+                    TeamGithubScope(preset_id=team.id, repo_owner=owner, repo_name=name, repo_path=f"/tmp/{index}")
+                    for index, (owner, name) in enumerate([
+                        ("first", "Repo"), ("second", "repo"), ("first", "moved"),
+                        ("first", "secure"), ("first", "Secure-Other"), ("first", "bad name"),
+                    ])
+                ]
+                session.add_all(scopes)
+                await session.flush()
+                for scope, before, after in [
+                    (scopes[0], "repo", "Repo"),
+                    (scopes[2], "original", "moved"),
+                    (scopes[3], "[redacted]", "[redacted]"),
+                    (scopes[4], "secure-[redacted]", "Secure-[redacted]"),
+                ]:
+                    session.add(FactoryAuditEvent(
+                        scope_id=scope.id, event_kind="policy_change", source="agent_teams.update_github_scope",
+                        actor_kind="operator", occurred_at=observed, action_outcome="applied",
+                        context_snapshot={"scope_changed_fields": ["repo_name"]},
+                        before_values={"repo_name": before}, after_values={"repo_name": after},
+                    ))
+                session.add_all(GithubMilestoneWait(
+                    scope_id=scope.id, issue_number=7, milestone_title="v4.5", github_updated_at=observed,
+                ) for scope in scopes)
+                session.add(GithubMilestoneWait(scope_id=scopes[1].id, issue_number=8, github_updated_at=observed))
+                await session.commit()
+            if "repository" in await _sqlite_columns(conn, "github_milestone_waits"):
+                await conn.execute(text("ALTER TABLE github_milestone_waits DROP COLUMN repository"))
+            await conn.commit()
+
+            def interrupt_backfill(_conn, _cursor, statement, _params, _context, _many):
+                if statement.startswith("UPDATE github_milestone_waits SET repository"):
+                    raise RuntimeError("wait backfill interrupted")
+
+            event.listen(conn.sync_connection, "before_cursor_execute", interrupt_backfill)
+            try:
+                with pytest.raises(RuntimeError, match="wait backfill interrupted"):
+                    await _sqlite_migrate_wait_repositories(conn)
+            finally:
+                event.remove(conn.sync_connection, "before_cursor_execute", interrupt_backfill)
+            await conn.rollback()
+            assert "repository" not in await _sqlite_columns(conn, "github_milestone_waits")
+
+            await _run_sqlite_compat_migrations(conn)
+            read = text("SELECT scope_id, issue_number, milestone_title, github_updated_at, repository "
+                        "FROM github_milestone_waits ORDER BY scope_id, issue_number")
+            after = (await conn.execute(read)).all()
+            assert [(row.scope_id, row.issue_number, row.milestone_title, row.repository) for row in after] == [
+                (scopes[0].id, 7, "v4.5", "first/Repo"),
+                (scopes[1].id, 7, "v4.5", "second/repo"),
+                (scopes[1].id, 8, None, "second/repo"),
+                *((scope.id, 7, "v4.5", None) for scope in scopes[2:]),
+            ]
+            assert {datetime.fromisoformat(row.github_updated_at) for row in after} == {observed}
+            # A later scope change cannot make an unresolved legacy wait provable.
+            await conn.execute(text("UPDATE team_github_scopes SET repo_name = 'valid' WHERE id=:scope_id"),
+                               {"scope_id": scopes[-1].id})
+            await conn.commit()
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(read)).all() == after
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_handoff_deadline_migration_preserves_existing_pending_handoff():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.commit()
+            async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+                preset = AgentTeamPreset(name="Existing team")
+                session.add(preset)
+                await session.flush()
+                scope = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="r", repo_path="/tmp/r")
+                session.add(scope)
+                await session.flush()
+                session.add(GithubWorkItem(scope_id=scope.id, issue_number=7, issue_title="Existing handoff",
+                    issue_url="url", github_updated_at=datetime.utcnow(), handoff_state="pending"))
+                await session.commit()
+            await conn.execute(text("ALTER TABLE github_work_items DROP COLUMN handoff_expires_at"))
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text(
+                "SELECT handoff_state, handoff_expires_at FROM github_work_items WHERE issue_number=7"
+            ))).one() == ("pending", None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_attempt_migration_preserves_legacy_ref_and_binding():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    legacy_nonce = "0123456789abcdef"
+    legacy_ref = f"deck/slot-1/issue-7-{legacy_nonce}"
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.commit()
+            async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+                preset = AgentTeamPreset(name="Existing team")
+                session.add(preset)
+                await session.flush()
+                scope = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="r", repo_path="/tmp/r")
+                session.add(scope)
+                await session.flush()
+                session.add(GithubWorkItem(scope_id=scope.id, issue_number=7, issue_title="Existing attempt",
+                    issue_url="url", github_updated_at=datetime.utcnow(),
+                    dispatch_nonce=legacy_nonce, dispatch_head_ref=legacy_ref))
+                await session.commit()
+            await conn.execute(text("ALTER TABLE github_work_items DROP COLUMN dispatch_attempt"))
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text(
+                "SELECT dispatch_attempt, dispatch_nonce, dispatch_head_ref FROM github_work_items"
+            ))).one() == (0, legacy_nonce, legacy_ref)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_work_item_admission_migration_preserves_history_and_current_uniqueness():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("PRAGMA foreign_keys=ON"))
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.commit()
+            async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+                preset = AgentTeamPreset(name="Existing route")
+                session.add(preset)
+                await session.flush()
+                scope = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="r", repo_path="/tmp/r")
+                session.add(scope)
+                await session.commit()
+            ddl = await conn.scalar(text("SELECT sql FROM sqlite_master WHERE name='github_work_items'"))
+            if "milestone_replaced_at" in ddl:
+                ddl = re.sub(r"\n\s*milestone_replaced_at [^\n]*,", "", ddl)
+                ddl = ddl[:ddl.rfind(")")] + ", CONSTRAINT uix_scope_issue UNIQUE (scope_id, issue_number))"
+            await conn.execute(text("DROP TABLE github_work_items"))
+            await conn.execute(text(ddl))
+            await conn.execute(text("CREATE INDEX historical_branch_lookup ON github_work_items (dispatch_head_ref)"))
+            insert = text(
+                "INSERT INTO github_work_items (id, scope_id, issue_number, issue_title, issue_url, github_updated_at, "
+                "dispatch_status, dispatch_head_ref, issue_type, retry_count, approval_round_count, active_scope_revision, "
+                "attempt_phase, diagnostic_retry_count, created_at, updated_at) VALUES "
+                "(:id, :scope, 5, 'Existing', 'url', CURRENT_TIMESTAMP, :status, 'old/issue-5', 'code', "
+                "0, 0, 0, 'implementation', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+            await conn.execute(insert, {"id": 1, "scope": scope.id, "status": "cancelled"})
+            await conn.execute(text("INSERT INTO github_maintenance_events "
+                "(operation_id, work_item_id, outcome, request_sha256, created_at) "
+                "VALUES ('old-deferral', 1, 'deferred', 'test', CURRENT_TIMESTAMP)"))
+            await conn.commit()
+            await _run_sqlite_compat_migrations(conn)
+            assert await conn.scalar(text("SELECT milestone_replaced_at FROM github_work_items WHERE id=1")) is None
+            await conn.execute(text("UPDATE github_work_items SET milestone_replaced_at=CURRENT_TIMESTAMP WHERE id=1"))
+            await conn.execute(insert, {"id": 2, "scope": scope.id, "status": "pending"})
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT id, dispatch_status, milestone_replaced_at IS NOT NULL "
+                "FROM github_work_items ORDER BY id"))).all() == [(1, "cancelled", 1), (2, "pending", 0)]
+            assert await conn.scalar(text("SELECT work_item_id FROM github_maintenance_events")) == 1
+            assert await conn.scalar(text("SELECT name FROM sqlite_master WHERE name='historical_branch_lookup'"))
+            assert await conn.scalar(text("PRAGMA foreign_keys")) == 1
+            assert (await conn.execute(text("PRAGMA foreign_key_check"))).all() == []
+            with pytest.raises(IntegrityError):
+                await conn.execute(insert, {"id": 3, "scope": scope.id, "status": "pending"})
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_team_timer_columns_are_additive_and_repeat_safely():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.connect() as conn:
             await conn.run_sync(Base.metadata.create_all)
             expected = {
-                "agent_team_presets": ("leader_ack_timeout_seconds", "leader_ack_max_wait_seconds"),
+                "agent_team_presets": ("leader_ack_timeout_seconds", "leader_ack_max_wait_seconds",
+                    "mail_request_unanswered_seconds", "github_team_idle_timeout_seconds",
+                    "github_publish_summaries_enabled", "github_owner_idle_timeout_seconds", "github_nudge_grace_seconds",
+                    "wake_followup_enabled", "wake_followup_delay_seconds",
+                    "dispatch_paused", "dispatch_pause_reason", "dispatch_paused_by"),
                 "github_approval_requests": ("leader_ack_reminded_at", "leader_activity_extended_at"),
             }
             for table, names in expected.items():
@@ -41,13 +235,22 @@ async def test_leader_ack_wait_columns_are_additive_and_repeat_safely():
             for table, names in expected.items():
                 assert set(names) <= await _sqlite_columns(conn, table)
             row = (await conn.execute(text("SELECT description, leader_ack_timeout_seconds, "
-                "leader_ack_max_wait_seconds FROM agent_team_presets"))).one()
-            assert tuple(row) == ("Keep this row.", None, None)
+                "leader_ack_max_wait_seconds, mail_request_unanswered_seconds, github_team_idle_timeout_seconds, "
+                "github_publish_summaries_enabled, github_owner_idle_timeout_seconds, "
+                "github_nudge_grace_seconds, wake_followup_enabled, wake_followup_delay_seconds, "
+                "dispatch_paused, dispatch_pause_reason, dispatch_paused_by FROM agent_team_presets"))).one()
+            assert tuple(row) == ("Keep this row.", None, None, None, None, None, None, None, None, None, 0, None, None)
             await conn.execute(text("UPDATE agent_team_presets SET leader_ack_timeout_seconds=600, "
-                "leader_ack_max_wait_seconds=3600"))
+                "leader_ack_max_wait_seconds=3600, mail_request_unanswered_seconds=60, "
+                "github_team_idle_timeout_seconds=30, github_publish_summaries_enabled=0, "
+                "github_owner_idle_timeout_seconds=600, github_nudge_grace_seconds=120, "
+                "wake_followup_enabled=0, wake_followup_delay_seconds=60"))
             await _run_sqlite_compat_migrations(conn)
             assert (await conn.execute(text("SELECT leader_ack_timeout_seconds, "
-                "leader_ack_max_wait_seconds FROM agent_team_presets"))).one() == (600, 3600)
+                "leader_ack_max_wait_seconds, mail_request_unanswered_seconds, github_team_idle_timeout_seconds, "
+                "github_publish_summaries_enabled, github_owner_idle_timeout_seconds, "
+                "github_nudge_grace_seconds, wake_followup_enabled, wake_followup_delay_seconds FROM agent_team_presets"))).one() == (
+                    600, 3600, 60, 30, 0, 600, 120, 0, 60)
     finally:
         await engine.dispose()
 
@@ -152,7 +355,7 @@ async def test_unreadable_ci_columns_preserve_existing_attempts_and_repeat_safel
     try:
         async with engine.connect() as conn:
             await conn.run_sync(Base.metadata.create_all)
-            for name in ("checks_unavailable_since", "checks_unavailable_reason"):
+            for name in ("checks_unavailable_since", "checks_unavailable_reason", "checks_unavailable_head_sha"):
                 await conn.execute(text(f"ALTER TABLE github_work_items DROP COLUMN {name}"))
             await conn.execute(text(
                 "INSERT INTO github_work_items (id, scope_id, issue_number, issue_title, issue_url, github_updated_at, "
@@ -165,12 +368,13 @@ async def test_unreadable_ci_columns_preserve_existing_attempts_and_repeat_safel
             after = (await conn.execute(text("SELECT * FROM github_work_items"))).mappings().one()
             assert all(after[key] == value for key, value in before.items())
             assert after["checks_unavailable_since"] is None and after["checks_unavailable_reason"] is None
+            assert after["checks_unavailable_head_sha"] is None
             await conn.execute(text("UPDATE github_work_items SET checks_unavailable_since='2026-10-13 00:00:00', "
-                                    "checks_unavailable_reason='api_error' WHERE id=1"))
+                                    "checks_unavailable_reason='api_error', checks_unavailable_head_sha='head' WHERE id=1"))
             await _run_sqlite_compat_migrations(conn)
-            row = (await conn.execute(text("SELECT checks_unavailable_since, checks_unavailable_reason "
+            row = (await conn.execute(text("SELECT checks_unavailable_since, checks_unavailable_reason, checks_unavailable_head_sha "
                                            "FROM github_work_items WHERE id=1"))).one()
-            assert tuple(row) == ("2026-10-13 00:00:00", "api_error")
+            assert tuple(row) == ("2026-10-13 00:00:00", "api_error", "head")
     finally:
         await engine.dispose()
 
@@ -578,7 +782,7 @@ async def test_compat_migrations_add_pr2_continuation_columns_idempotently():
                     text(
                         "SELECT continuation_enabled, max_continuation_revisions, "
                         "max_continuation_failed_heads, max_failed_heads_per_revision, "
-                        "max_scope_paths, max_scope_commands "
+                        "max_scope_paths, max_scope_commands, initial_paths_required "
                         "FROM team_github_scopes WHERE id = 1"
                     )
                 )
@@ -589,13 +793,13 @@ async def test_compat_migrations_add_pr2_continuation_columns_idempotently():
                         "SELECT active_scope_revision, attempt_phase, "
                         "diagnostic_retry_count, diagnostic_last_verified_sha, "
                         "continuation_nudged_at, continuation_activated_at, "
-                        "pr_number, retry_count, dispatch_nonce, status_note "
+                        "pr_number, retry_count, dispatch_nonce, status_note, initial_paths_readiness "
                         "FROM github_work_items WHERE id = 1"
                     )
                 )
             ).one()
 
-            assert tuple(scope) == (0, 6, 8, 2, 32, 16)
+            assert tuple(scope) == (0, 6, 8, 2, 32, 16, 0)
             assert tuple(item) == (
                 0,
                 "implementation",
@@ -607,6 +811,7 @@ async def test_compat_migrations_add_pr2_continuation_columns_idempotently():
                 7,
                 "0123456789abcdef",
                 "preserve me",
+                None,
             )
             assert "submitted_head_sha" in await _sqlite_columns(
                 conn, "github_attempt_scope_revisions"
@@ -917,6 +1122,48 @@ async def test_compat_migrations_add_pr2_github_auth_columns_idempotently():
 
 
 @pytest.mark.asyncio
+async def test_legacy_external_actor_credentials_are_preserved_on_migration():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("CREATE TABLE mail_external_actors (id INTEGER PRIMARY KEY, token_hash TEXT)"))
+            await conn.execute(text("INSERT INTO mail_external_actors VALUES (1, 'fixture-digest')"))
+            row = text("SELECT token_hash, revoked_at, revoked_by FROM mail_external_actors")
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(row)).one() == ("fixture-digest", None, None)
+            await conn.execute(text(
+                "UPDATE mail_external_actors SET revoked_at='2026-11-27 12:00:00', revoked_by='fixture-operator'"))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(row)).one() == ("fixture-digest", "2026-11-27 12:00:00", "fixture-operator")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_scope_defaults_preserve_custom_settings_on_repeat_migration():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("CREATE TABLE team_github_scopes (id INTEGER PRIMARY KEY)"))
+            await conn.execute(text("INSERT INTO team_github_scopes VALUES (1)"))
+            values = text("SELECT id, merge_check_wait_minutes, effort_extension_cap_minutes, "
+                          "effort_extension_cap_percent, max_scope_amendments, max_scope_amendment_requests, "
+                          "max_amendment_added_paths, max_companion_paths, "
+                          "continuation_allowed_reasons, verifier_roles FROM team_github_scopes")
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(values)).one() == (1, 60, 30, 25, 3, 8, 16, 32, None, None)
+            await conn.execute(text("UPDATE team_github_scopes SET merge_check_wait_minutes=12, "
+                                    "effort_extension_cap_minutes=7, effort_extension_cap_percent=10, "
+                                    "max_scope_amendments=2, max_scope_amendment_requests=5, "
+                                    "max_amendment_added_paths=0, max_companion_paths=12, "
+                                    "continuation_allowed_reasons='[]', verifier_roles='[\"verifier\"]'"))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(values)).one() == (1, 12, 7, 10, 2, 5, 0, 12, "[]", '["verifier"]')
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_pr2_base_migration_does_not_invent_historical_attempt_identity():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
@@ -972,6 +1219,32 @@ async def test_pr2_base_migration_does_not_invent_historical_attempt_identity():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        ("agent_team_slots", "capability_tier"),
+        ("github_work_items", "issue_difficulty"),
+        ("github_work_items", "issue_difficulty_provenance"),
+    ],
+)
+async def test_difficulty_fields_are_added_to_legacy_tables(table, column):
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, legacy_value VARCHAR)"))
+            await conn.execute(text(f"INSERT INTO {table} VALUES (1, 'preserved')"))
+
+            assert column not in await _sqlite_columns(conn, table)
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            assert column in await _sqlite_columns(conn, table)
+            rows = await conn.execute(text(f"SELECT id, legacy_value, {column} FROM {table}"))
+            assert rows.all() == [(1, "preserved", None)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_pr2_workspace_migration_adds_push_token_expiry_idempotently():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
@@ -998,7 +1271,8 @@ async def test_pr2_workspace_migration_adds_push_token_expiry_idempotently():
 
 
 @pytest.mark.asyncio
-async def test_rebuild_agent_team_slots_removes_legacy_same_repo_unique_constraint():
+@pytest.mark.parametrize("stored_tier", [None, "medium"])
+async def test_rebuild_agent_team_slots_removes_legacy_same_repo_unique_constraint(stored_tier):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.connect() as conn:
@@ -1070,6 +1344,9 @@ async def test_rebuild_agent_team_slots_removes_legacy_same_repo_unique_constrai
                     """
                 )
             )
+            if stored_tier is not None:
+                await conn.execute(text("ALTER TABLE agent_team_slots ADD COLUMN capability_tier VARCHAR"))
+                await conn.execute(text("UPDATE agent_team_slots SET capability_tier = :tier"), {"tier": stored_tier})
             await conn.commit()
 
             assert await _sqlite_agent_team_slots_has_unique_preset_repo_index(conn)
@@ -1078,6 +1355,7 @@ async def test_rebuild_agent_team_slots_removes_legacy_same_repo_unique_constrai
             await _sqlite_rebuild_agent_team_slots(conn, columns)
 
             assert not await _sqlite_agent_team_slots_has_unique_preset_repo_index(conn)
+            assert await conn.scalar(text("SELECT capability_tier FROM agent_team_slots")) == stored_tier
             await conn.execute(
                 text(
                     """
@@ -1791,5 +2069,115 @@ async def test_dispatch_priority_migration_is_additive_and_repeats_safely():
             await conn.execute(text("UPDATE github_work_items SET dispatch_priority=3 WHERE id=1"))
             await _run_sqlite_compat_migrations(conn)
             assert await conn.scalar(text("SELECT dispatch_priority FROM github_work_items WHERE id=1")) == 3
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_binding_version_column_migrates_existing_teams_and_repeats_safely():
+    """#1298: an older table gets the version column, existing teams start at 0, and a repeat changes nothing."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("ALTER TABLE agent_team_presets DROP COLUMN supervisor_binding_version"))
+            await conn.execute(text("INSERT INTO agent_team_presets (name, description, created_at, updated_at, autonomy_enabled) "
+                                    "VALUES ('Existing', 'Keep this team.', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)"))
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+                columns = {row[1] for row in (await conn.execute(text("PRAGMA table_info(agent_team_presets)"))).all()}
+                assert "supervisor_binding_version" in columns
+                row = (await conn.execute(text("SELECT description, supervisor_binding_version FROM agent_team_presets"))).one()
+                assert tuple(row) == ("Keep this team.", 0)
+            info = {row[1]: row for row in (await conn.execute(text("PRAGMA table_info(agent_team_presets)"))).all()}
+            assert info["supervisor_binding_version"][3] == 1 and info["supervisor_binding_version"][4] == "0"  # NOT NULL, DEFAULT 0
+            await conn.execute(text("UPDATE agent_team_presets SET supervisor_binding_version = 4"))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT supervisor_binding_version FROM agent_team_presets"))).scalar_one() == 4
+    finally:
+        await engine.dispose()
+
+
+# #1298: every team has an active context key, which names its lifetime. The startup step is one statement.
+async def _team_keys(conn):
+    return [tuple(row) for row in (await conn.execute(text(
+        "SELECT numeric_id, context_key, retired_at IS NULL FROM factory_context_keys WHERE key_kind = 'team' ORDER BY id"))).all()]
+
+
+async def _insert_teams(conn, *names):
+    for name in names:
+        await conn.execute(text("INSERT INTO agent_team_presets (name, created_at, updated_at, autonomy_enabled) "
+                                f"VALUES ('{name}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)"))
+    await conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_existing_teams_get_one_active_key_each_and_the_step_repeats_safely():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await _insert_teams(conn, "One", "Two", "Three")
+            await conn.execute(text("INSERT INTO factory_context_keys (key_kind, numeric_id, context_key, created_at) "
+                                    "VALUES ('team', 2, 'team:2:kept', CURRENT_TIMESTAMP)"))  # team 2 already has an active key
+            await conn.execute(text("INSERT INTO factory_context_keys (key_kind, numeric_id, context_key, created_at, retired_at) "
+                                    "VALUES ('team', 3, 'team:3:old', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"))  # a retired key of team 3
+            await conn.commit()
+            await _run_sqlite_compat_migrations(conn)
+            keys = await _team_keys(conn)
+            active = {team_id: key for team_id, key, is_active in keys if is_active}
+            assert sorted(active) == [1, 2, 3] and len(set(active.values())) == 3
+            assert active[2] == "team:2:kept"
+            assert ("team:3:old" in [key for _, key, _ in keys]) and (3, "team:3:old", 0) in keys
+            assert active[1].startswith("team:1:") and active[3].startswith("team:3:") and active[3] != "team:3:old"
+            await _run_sqlite_compat_migrations(conn)
+            assert await _team_keys(conn) == keys
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_fault_after_the_key_step_leaves_no_key_rows_and_a_rerun_succeeds(monkeypatch):
+    import app.services.factory_audit_service as audit
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await _insert_teams(conn, "One", "Two")
+            real = audit.install_forward_coverage
+
+            async def broken(connection):
+                raise RuntimeError("fault after the key step")
+
+            monkeypatch.setattr(audit, "install_forward_coverage", broken)
+            with pytest.raises(RuntimeError):
+                await _run_sqlite_compat_migrations(conn)
+            await conn.rollback()
+            assert await _team_keys(conn) == []
+            monkeypatch.setattr(audit, "install_forward_coverage", real)
+            await _run_sqlite_compat_migrations(conn)
+            assert sorted(team_id for team_id, _, is_active in await _team_keys(conn) if is_active) == [1, 2]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_normal_startup_order_keeps_every_team_and_gives_each_a_key(tmp_path):
+    """The order init_db uses: create_all in one transaction, then the compat step on its own connection."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            for name in ("Old one", "Old two"):
+                await conn.execute(text("INSERT INTO agent_team_presets (name, created_at, updated_at, autonomy_enabled) "
+                                        f"VALUES ('{name}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)"))
+        async with engine.begin() as conn:  # a second startup of the same file
+            await conn.run_sync(Base.metadata.create_all)
+        async with engine.connect() as conn:
+            await _run_sqlite_compat_migrations(conn)
+        async with engine.connect() as conn:
+            names = [row[0] for row in (await conn.execute(text("SELECT name FROM agent_team_presets ORDER BY id"))).all()]
+            assert names == ["Old one", "Old two"]
+            assert sorted(team_id for team_id, _, is_active in await _team_keys(conn) if is_active) == [1, 2]
     finally:
         await engine.dispose()

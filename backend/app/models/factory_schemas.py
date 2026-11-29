@@ -5,7 +5,8 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 from app.models.api_model import ApiModel as BaseModel
 from app.models.schemas import (
-    AgentStatus, RequiredCIUnreadableSignal, SupervisorObservation, UnansweredRequestReason, wait_label_from_reason,
+    AgentStatus, InitialPathComparison, IssueDifficultyProvenance, RequiredCIUnreadableSignal,
+    SupervisorObservation, UnansweredRequestReason, wait_label_from_reason,
 )
 
 
@@ -30,6 +31,7 @@ class FactoryFilters(FactoryModel):
 
 
 class WorkFilters(FactoryFilters):
+    owner_slot_id: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
     category: Literal["all", "open", "queued", "active", "review", "attention", "finished", "unknown"] = "all"
 
 
@@ -150,7 +152,15 @@ class WorkspaceAssociation(FactoryModel):
     state: Literal["leased", "released", "unknown"]
 
 
+class PlanRefusal(FactoryModel):
+    code: Literal["plan_estimate_exceeds_limit"]
+    estimate_minutes: float
+    limit_minutes: int
+    split_suggestion: str
+
+
 class SafeWorkItem(FactoryModel):
+    difficulty_provenance: IssueDifficultyProvenance | None = Field(default=None, exclude_if=lambda value: value is None)
     id: PositiveId
     scope_id: PositiveId
     issue_number: PositiveId
@@ -173,9 +183,15 @@ class SafeWorkItem(FactoryModel):
     checks_unavailable_since: Timestamp | None = None
     checks_unavailable_reason: Literal["permission_missing", "workflow_missing", "api_error", "unknown"] | None = None
     required_ci_unreadable: RequiredCIUnreadableSignal | None = None
+    scope_default_effort_limit_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The accepted plan estimate and the scope's plan limit. Both are left out when the item has no estimate.
+    plan_estimate_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    plan_limit_minutes: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    plan_refusal: PlanRefusal | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkProjection(FactoryModel):
+    owner_queue_position: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
     item: SafeWorkItem
     team: TeamReference
     repository: WorkRepository
@@ -259,6 +275,40 @@ class WorkListResponse(FactoryEnvelope):
 
 class WorkDetailResponse(FactoryEnvelope):
     work_item: WorkProjection
+    initial_path_comparison: InitialPathComparison | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class WaitingIssue(FactoryModel):
+    """A ready issue whose milestone has no team. The wait stores no issue title.
+
+    `repository` is None when the wait has no proven repository stamp.
+    """
+
+    repository: WorkRepository | None
+    issue_number: PositiveId
+    milestone: str
+    observed_at: Timestamp
+
+
+class DeferredIssue(FactoryModel):
+    """An issue whose work item ended because its milestone moved to another team."""
+
+    repository: WorkRepository
+    team: TeamReference
+    work_item_id: PositiveId
+    issue_number: PositiveId
+    issue_title: str
+    target_milestone: str | None
+    deferred_at: Timestamp
+    previous_branch: str | None
+
+
+class MilestoneStatesResponse(FactoryEnvelope):
+    filters: FactoryFilters
+    waiting: list[WaitingIssue]
+    waiting_truncated: bool
+    deferred: list[DeferredIssue]
+    deferred_truncated: bool
 
 
 class RepositoryListResponse(FactoryEnvelope):
@@ -285,7 +335,7 @@ class FactoryErrorResponse(FactoryModel):
 class TeamSummaryAttention(FactoryModel):
     code: Literal["attempt_stopped", "recovery_decision", "human_review", "owner_stalled",
                   "observation_pause", "hold", "recovery_only", "hold_unavailable", "team_idle",
-                  "unanswered_request", "unanswered_request_incomplete"]
+                  "unanswered_request", "unanswered_request_incomplete", "milestone_routing_conflict"]
     work_item_id: PositiveId | None = None
     scope_id: PositiveId | None = None
     issue_number: PositiveId | None = None
@@ -362,6 +412,8 @@ class CampaignDecision(FactoryModel):
 
 class TeamCampaignSummary(FactoryModel):
     backlog_state: Literal["available", "backlog unavailable"]
+    backlog_observed_at: Timestamp | None = None
+    backlog_stale: bool = False
     done_count: int = Field(ge=0)
     # The part of done_count merged into a branch other than the scope's current base (#1106).
     done_on_other_branch_count: int = Field(default=0, ge=0)
@@ -376,6 +428,12 @@ class TeamCampaignSummary(FactoryModel):
     not_started_count: int | None = Field(ge=0)
     not_started_groups: list[CampaignAreaGroup]
     decisions_ahead: list[CampaignDecision]
+    # The team's recorded campaign in its current lifetime: the open one, else the latest finished one, else None when
+    # there is no record (#1415). Overview reads it instead of inferring "finished" from the counts.
+    campaign_status: Literal["active", "finishing", "finished"] | None = None
+    # Every recorded finish in the current lifetime, for the "N finished campaigns" line: a new campaign never hides an
+    # earlier finish, and a team with two finishes counts two (V1 review 6089398890).
+    finished_campaign_count: int = Field(default=0, ge=0)
 
 
 class TeamRequiredCIUnreadable(RequiredCIUnreadableSignal):
@@ -397,6 +455,9 @@ TeamSummaryActivityReason = Literal[
     "session_identity_unavailable", "native_identity_unavailable", "native_log_unavailable", "native_log_unreadable",
     "binding_changed", "session_mismatch", "observation_unavailable", "history_window_exceeded",
     "no_current_binding", "ambiguous_binding", "duplicate_native_identity",
+    "native_event_before_process", "native_event_stale", "native_event_unsupported", "native_history_limit",
+    "native_identity_mismatch", "native_progress_without_start", "native_session_ended", "native_wait_unconfirmed",
+    "observation_incomplete", "observation_invalid", "provider_unsupported",
 ]
 
 

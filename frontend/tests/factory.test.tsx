@@ -49,6 +49,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 const first = work.first_page.response;
+// The Work page also reads the milestone list (#1337). These tests are about the work list.
+const noMilestoneStates = {
+  deferred: [],
+  deferred_truncated: false,
+  waiting: [],
+  waiting_truncated: false,
+};
 const last = work.next_page.response;
 function standard(path: string) {
   if (path === "factory/overview")
@@ -143,8 +150,10 @@ describe("delivery read authority and filters", () => {
   it("preserves last good observations after failure instead of showing an empty factory", async () => {
     vi.useFakeTimers();
     let fail = false;
-    fixtureFetch(() =>
-      fail
+    fixtureFetch((path) =>
+      path === "factory/milestone-states"
+        ? jsonResponse(noMilestoneStates)
+        : fail
         ? jsonResponse(
             {
               detail: {
@@ -355,6 +364,9 @@ describe("cursor browsing V26/V27", () => {
     const { requests } = fixtureFetch((path, query) => {
       if (path === "factory/repositories")
         return jsonResponse(repositories.normal.response);
+      if (path === "factory/milestone-states")
+        return jsonResponse(noMilestoneStates);
+      if (path === "agent-teams/presets") return jsonResponse({ presets: [] });
       const cursor = query.get("cursor");
       if (!cursor && ++firstReads === 2)
         return new Promise((resolve) => {
@@ -406,6 +418,53 @@ describe("cursor browsing V26/V27", () => {
 });
 
 describe("work details and protected controls", () => {
+  it.each([
+    ["supervisor", "external_actor:6", "external_actor:6"],
+    ["github", null, "GitHub · author not recorded"],
+  ])("shows difficulty and the %s source", async (source, actor_reference, attribution) => {
+    const response = detail.completed.response;
+    fixtureFetch(path => path === "factory/work-items/9" ? jsonResponse({
+      ...response,
+      work_item: {
+        ...response.work_item,
+        item: {
+          ...response.work_item.item,
+          difficulty_provenance: { difficulty: "high", source, actor_reference },
+        },
+      },
+    }) : standard(path));
+    renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
+    expect(await screen.findByText(/Difficulty high/)).toBeInTheDocument();
+    expect(screen.getByText(attribution, { exact: false })).toBeInTheDocument();
+  });
+
+  it("shows the compared files and outside-scope note only when the comparison is present", async () => {
+    const comparison = {
+      head_sha: "a".repeat(40),
+      base_sha: "b".repeat(40),
+      in_scope: ["src/in.py"],
+      approved_companions: ["tests/test_in.py"],
+      outside_scope: ["src/out.py"],
+      note: "initial_paths_out_of_scope: 'src/out.py'",
+    };
+    fixtureFetch(path => jsonResponse(path.endsWith("/9")
+      ? { ...detail.completed.response, initial_path_comparison: comparison }
+      : detail.completed.response));
+    const view = renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
+    const region = within(await screen.findByRole("region", { name: "First-plan path comparison" }));
+    for (const [heading, path] of [
+      ["In scope", "src/in.py"], ["Approved companions", "tests/test_in.py"], ["Outside scope", "src/out.py"],
+    ]) {
+      expect(region.getByRole("heading", { name: heading })).toBeInTheDocument();
+      expect(region.getByText(path)).toBeInTheDocument();
+    }
+    expect(region.getByText(comparison.note)).toBeInTheDocument();
+    view.unmount();
+    renderRoute(<WorkDetailPage />, "/work/4", "/work/:workItemId");
+    await settle();
+    expect(screen.queryByRole("region", { name: "First-plan path comparison" })).not.toBeInTheDocument();
+  });
+
   it("does not prompt for safe detail, distinguishes completed and preserves offline actor slot links", async () => {
     const record = detail.completed.response.work_item.item;
     const { requests } = fixtureFetch((path) =>
@@ -874,6 +933,88 @@ describe("name filters", () => {
 describe("work item page", () => {
   const itemFor = (response: unknown) => fixtureFetch(() => jsonResponse(response));
 
+  it("shows the default effort limit on Work", async () => {
+    const response = structuredClone(first);
+    Object.assign(response.items[0].item, { scope_default_effort_limit_minutes: 75 });
+    fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
+    renderRoute(<WorkPage />);
+    await settle();
+    expect(screen.getAllByText("Limit: scope ceiling (no estimate) · 75 min")).toHaveLength(1);
+  });
+
+  it("shows the default effort limit on the work detail", async () => {
+    const response = structuredClone(detail.completed.response);
+    Object.assign(response.work_item.item, { scope_default_effort_limit_minutes: 75 });
+    itemFor(response);
+    renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
+    await settle();
+    expect(screen.getByText("Limit: scope ceiling (no estimate) · 75 min")).toBeInTheDocument();
+  });
+
+  it("shows the accepted estimate and the plan limit on Work", async () => {
+    const response = structuredClone(first);
+    Object.assign(response.items[0].item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
+    fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
+    renderRoute(<WorkPage />);
+    await settle();
+    expect(screen.getAllByText("Plan estimate: 40 min · plan limit: 45 min")).toHaveLength(1);
+  });
+
+  it("shows the accepted estimate and the plan limit on the work detail", async () => {
+    const response = structuredClone(detail.completed.response);
+    Object.assign(response.work_item.item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
+    itemFor(response);
+    renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
+    await settle();
+    expect(screen.getByText("Plan estimate: 40 min · plan limit: 45 min")).toBeInTheDocument();
+  });
+
+  it("shows no plan line without an accepted estimate", async () => {
+    itemFor(detail.completed.response);
+    renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
+    await settle();
+    expect(screen.queryByText(/Plan estimate/)).not.toBeInTheDocument();
+  });
+
+  it.each(["list", "detail"])("shows the plan-limit refusal on Work %s", async (view) => {
+    const refusal = {
+      code: "plan_estimate_exceeds_limit",
+      estimate_minutes: 60.5,
+      limit_minutes: 45,
+      split_suggestion: "Split the issue into parts estimated at 45 active minutes or less.",
+    };
+    if (view === "list") {
+      const response = structuredClone(first);
+      Object.assign(response.items[0].item, { plan_refusal: refusal });
+      fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
+      renderRoute(<WorkPage />);
+    } else {
+      const response = structuredClone(detail.completed.response);
+      Object.assign(response.work_item.item, { plan_refusal: refusal });
+      itemFor(response);
+      renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
+    }
+    await settle();
+    expect(screen.getByText(refusal.code)).toBeInTheDocument();
+    expect(screen.getByText("Estimate up to 60.5 min · plan limit 45 min")).toBeInTheDocument();
+    expect(screen.getByText(refusal.split_suggestion)).toBeInTheDocument();
+  });
+
+  it("shows a plan at or under its limit, and an older plan over it, with no warning", async () => {
+    for (const [estimate, limit] of [[45, 45], [30, 45], [80, 60]]) {
+      const response = structuredClone(detail.completed.response);
+      Object.assign(response.work_item.item, { plan_estimate_minutes: estimate, plan_limit_minutes: limit });
+      itemFor(response);
+      const { unmount } = renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
+      await settle();
+      const line = screen.getByText(`Plan estimate: ${estimate} min · plan limit: ${limit} min`);
+      expect(line).not.toHaveAttribute("role");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.queryByText(/exceed|warning|near/i)).not.toBeInTheDocument();
+      unmount();
+    }
+  });
+
   it("links back to Work from a breadcrumb and titles the page with the issue", async () => {
     itemFor(detail.completed.response);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
@@ -883,6 +1024,7 @@ describe("work item page", () => {
     const title = `#${detail.completed.response.work_item.item.issue_number} ${detail.completed.response.work_item.item.issue_title}`;
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(title);
     expect(within(crumbs).getByText(title)).toBeInTheDocument();
+    expect(screen.queryByText(/scope ceiling \(no estimate\)/)).not.toBeInTheDocument();
   });
 
   it("shows a merged item with an outcome, no recovery, and unknowns only in Technical details", async () => {

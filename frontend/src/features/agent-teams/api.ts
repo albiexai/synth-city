@@ -12,17 +12,24 @@ import type {
   AgentTeamPresetUpdate,
   AgentTeamSlotInput,
   AgentTeamSlotUpdate,
+  DeliveryPolicy,
+  DeliveryPolicyHistoryResponse,
+  DeliveryPolicyUpdate,
   GithubWorkItem,
   GithubWorkItemListResponse,
   GithubApprovalRequest,
   GithubScopeRevision,
   GithubRecoveryGate,
   GithubWorkspace,
+  ScopeSettingsResponse,
+  SupervisorBindingUpdate,
+  SupervisorObservation,
   TeamGithubContinuationPolicyUpdate,
   TeamGithubScope,
   TeamGithubScopeInput,
   TeamGithubScopeListResponse,
   TeamGithubScopeUpdate,
+  TeamWorkSettingsResponse,
 } from '@/types/agentTeams'
 
 export function fetchAgentTeamActivity(presetId: number, signal: AbortSignal): Promise<AgentTeamActivityResponse> {
@@ -60,6 +67,18 @@ export function createAgentTeamFromBridge(input: AgentTeamCreateFromBridgeReques
   })
 }
 
+export function updateTeamSupervisor(
+  presetId: number,
+  input: SupervisorBindingUpdate,
+  operatorToken: string
+): Promise<SupervisorObservation> {
+  return apiClient<SupervisorObservation>(`agent-teams/presets/${presetId}/supervisor`, {
+    method: 'PUT',
+    headers: operatorHeaders(operatorToken),
+    body: JSON.stringify(input),
+  })
+}
+
 export function updateAgentTeamLeader(
   presetId: number,
   input: { leader_slot_id: number; expected_leader_slot_id: number | null; expected_updated_at: string; reason: string },
@@ -81,6 +100,22 @@ export function updateAgentTeamPreset(
     method: 'PATCH',
     headers: operatorHeaders(operatorToken),
     body: JSON.stringify(input),
+  })
+}
+
+export function setTeamDispatchPause(presetId: number, paused: boolean, reason: string, operatorToken: string) {
+  return apiClient<AgentTeamPreset>(`agent-teams/presets/${presetId}/dispatch-pause`, {
+    method: 'PUT',
+    headers: operatorHeaders(operatorToken),
+    body: JSON.stringify({ paused, reason }),
+  })
+}
+
+export function fetchTeamWorkSettings(presetId: number, operatorToken: string, beforeId?: number): Promise<TeamWorkSettingsResponse> {
+  const query = beforeId == null ? '' : `?before_id=${beforeId}`
+  return apiClient<TeamWorkSettingsResponse>(`agent-teams/presets/${presetId}/work-settings${query}`, {
+    headers: operatorHeaders(operatorToken),
+    cache: 'no-store',
   })
 }
 
@@ -206,6 +241,34 @@ export function updateTeamGithubScope(
     method: 'PATCH',
     headers: operatorHeaders(operatorToken),
     body: JSON.stringify(input),
+  })
+}
+
+/** The setting ranges and the change history of one repository. Operator-protected (#1297). */
+export function fetchScopeSettings(scopeId: number, operatorToken: string, beforeId?: number): Promise<ScopeSettingsResponse> {
+  return apiClient<ScopeSettingsResponse>(
+    `agent-teams/github-scopes/${scopeId}/settings${beforeId === undefined ? '' : `?before_id=${beforeId}`}`,
+    { headers: operatorHeaders(operatorToken) },
+  )
+}
+
+/** Replace the whole delivery policy of one repository. The server refuses a stale `expected_revision` with 409 (#1345). */
+export function updateTeamGithubDeliveryPolicy(
+  scopeId: number,
+  input: DeliveryPolicyUpdate,
+  operatorToken: string
+): Promise<{ scope_id: number; revision: number; policy: DeliveryPolicy }> {
+  return apiClient(`agent-teams/github-scopes/${scopeId}/delivery-policy`, {
+    method: 'PATCH',
+    headers: operatorHeaders(operatorToken),
+    body: JSON.stringify(input),
+  })
+}
+
+/** The latest 100 policy changes of one repository, newest first. Operator-protected. */
+export function fetchDeliveryPolicyHistory(scopeId: number, operatorToken: string): Promise<DeliveryPolicyHistoryResponse> {
+  return apiClient<DeliveryPolicyHistoryResponse>(`agent-teams/github-scopes/${scopeId}/delivery-policy/history`, {
+    headers: operatorHeaders(operatorToken),
   })
 }
 

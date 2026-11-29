@@ -50,7 +50,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_approve_work_item",
-    "description": "Approve or reject a normalized initial-plan request as its designated Leader.\n\n    Pass approval_request_id from synth_city_request_work_item_approval. A rejection opens\n    the next round automatically when one remains.\n    ",
+    "description": "Approve or reject a normalized initial-plan request as its designated Leader.\n\n    Pass approval_request_id from synth_city_request_work_item_approval. A rejection opens\n    the next round automatically when one remains. To reroute a pending plan, reject it\n    with reassign_to_slot_id set to an eligible slot. The target accepts the handoff\n    before submitting its own plan.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -72,6 +72,18 @@ export const manifest = [
         "approval_request_id": {
           "title": "Approval Request Id",
           "type": "integer"
+        },
+        "reassign_to_slot_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reassign To Slot Id"
         }
       },
       "required": [
@@ -191,7 +203,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_create_team",
-    "description": "Create an Agent Team preset.\n\n    parent_issue_url is an HTTPS GitHub issue URL.\n\n    Valid providers: claude-code, codex-cli, copilot-cli, opencode-cli.\n    Common slot fields: display_name, provider, repo_path, role, charter,\n    ui_color, launch_mode, launch_options. ui_color values: blue, purple,\n    green, amber, red, cyan, slate. Provider launch modes/options:\n    - claude-code: modes plain/worktree/resume; launch_options\n      skip_permissions, platform, aws_region, aws_profile, bedrock_model,\n      prompt, session_id, project_folder, worktree_name.\n    - codex-cli: modes plain/resume/fork; launch_options model, profile,\n      profile_v2, sandbox, approval_policy, search, no_alt_screen,\n      dangerously_bypass_approvals_and_sandbox, use_last, session_id,\n      platform, aws_region, aws_profile, bedrock_model, reasoning_effort,\n      prompt. reasoning_effort: low/medium/high/xhigh.\n    - copilot-cli: modes plain/resume; launch_options model, agent,\n      context_tier, reasoning_effort, plan, remote, allow_all, no_ask_user,\n      skip_permissions, dangerously_bypass_approvals_and_sandbox, use_last,\n      session_id, prompt. reasoning_effort: none/low/medium/high/xhigh/max;\n      context_tier: default/long_context. Bedrock launch options are not\n      supported for copilot-cli.\n    - opencode-cli (OpenCode 2): modes plain/resume; launch_options model\n      (provider/model with an optional #variant), agent (default agent),\n      skip_permissions (--auto), session_id (ses\u2026), platform, aws_region,\n      aws_profile, prompt. A first launch saves an exact ses\u2026 session id;\n      --continue (use_last) and reasoning_effort are not supported. On\n      Bedrock the model must be amazon-bedrock/\u2026.\n    Use synth_city_plan_team_launch before launch.\n    ",
+    "description": "Team creation is a Director action. Create teams from the UI or operator API.\n\n    parent_issue_url is an HTTPS GitHub issue URL.\n\n    Valid providers: claude-code, codex-cli, copilot-cli, opencode-cli.\n    Common slot fields: display_name, provider, repo_path, role, charter,\n    ui_color, launch_mode, launch_options. ui_color values: blue, purple,\n    green, amber, red, cyan, slate. Provider launch modes/options:\n    - claude-code: modes plain/worktree/resume; launch_options\n      skip_permissions, platform, aws_region, aws_profile, bedrock_model,\n      prompt, session_id, project_folder, worktree_name.\n    - codex-cli: modes plain/resume/fork; launch_options model, profile,\n      profile_v2, sandbox, approval_policy, search, no_alt_screen,\n      dangerously_bypass_approvals_and_sandbox, use_last, session_id,\n      platform, aws_region, aws_profile, bedrock_model, reasoning_effort,\n      prompt. reasoning_effort: low/medium/high/xhigh.\n    - copilot-cli: modes plain/resume; launch_options model, agent,\n      context_tier, reasoning_effort, plan, remote, allow_all, no_ask_user,\n      skip_permissions, dangerously_bypass_approvals_and_sandbox, use_last,\n      session_id, prompt. reasoning_effort: none/low/medium/high/xhigh/max;\n      context_tier: default/long_context. Bedrock launch options are not\n      supported for copilot-cli.\n    - opencode-cli (OpenCode 2): modes plain/resume; launch_options model\n      (provider/model with an optional #variant), agent (default agent),\n      skip_permissions (--auto), session_id (ses\u2026), platform, aws_region,\n      aws_profile, prompt. A first launch saves an exact ses\u2026 session id;\n      --continue (use_last) and reasoning_effort are not supported. On\n      Bedrock the model must be amazon-bedrock/\u2026.\n    Eligible Mail sessions can use synth_city_plan_team_launch to prepare a plan.\n    ",
     "inputSchema": {
       "properties": {
         "name": {
@@ -310,7 +322,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_extend_effort_limit",
-    "description": "Leader only: extend a work item's effort limit, and extend again up to the scope ceiling.\n\n    Each step adds at most 30 minutes or 25 percent of the original limit, whichever is smaller. The limit plus all\n    extensions may not pass the scope ceiling (max_item_effort_minutes); a step beyond it is refused with\n    extension_exceeds_ceiling and notifies the Supervisor once per attempt, because beyond the ceiling the Supervisor\n    decides. The item's effort shows the room left as extension_cap_minutes.\n\n    The limit and its ledger are advisory elapsed working time from the system, not the owner's reported active\n    effort. The extension changes no expiry, nonce, lease or status. The owner asks for it by Mail.\n\n    expected_extension_minutes is the extension total you saw in the item's effort (0 before any extension). A call\n    whose total is no longer the recorded one is refused with effort_extension_total_changed and grants nothing, so a\n    repeated call never extends twice. evidence is the work so far that supports the extension; it is recorded with\n    the reason.\n    ",
+    "description": "Leader only: extend a work item's effort limit, and extend again up to the scope ceiling.\n\n    The scope sets the minutes and percentage bounds for one step. The default is the smaller of 30 minutes and\n    25 percent of the original limit. The limit plus all extensions must stay within the scope ceiling\n    (max_item_effort_minutes). An extension beyond the ceiling is refused with\n    extension_exceeds_ceiling and notifies the Supervisor once per attempt, because beyond the ceiling the Supervisor\n    decides. The item's effort shows the room left as extension_cap_minutes.\n\n    The limit and its ledger are advisory elapsed working time from the system, not the owner's reported active\n    effort. The extension changes no expiry, nonce, lease or status. The owner asks for it by Mail.\n\n    expected_extension_minutes is the extension total you saw in the item's effort (0 before any extension). A call\n    whose total is no longer the recorded one is refused with effort_extension_total_changed and grants nothing, so a\n    repeated call never extends twice. evidence is the work so far that supports the extension; it is recorded with\n    the reason.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -386,7 +398,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_review_binding",
-    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns only work_item_id, pr_number, dispatch_nonce and active_scope_revision.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
+    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and\n    the optional current first-plan path comparison for the observed PR head and base.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -454,7 +466,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_launch_team",
-    "description": "Launch an Agent Team preset.\n\n    Call synth_city_plan_team_launch first and pass its plan_hash as\n    confirm_plan_hash. Forced respawn and force_without_plan require an\n    operator and are not available through this agent tool. Launch behavior\n    uses the per-provider launch_options accepted by synth_city_create_team;\n    validation errors include machine-readable\n    block_code values when available.\n    ",
+    "description": "Team launch is a Director action. Launch from the UI or operator API.\n\n    Eligible Mail sessions can call synth_city_plan_team_launch to prepare a\n    plan for the Director to review. The server refuses an Agent Mail launch.\n    ",
     "inputSchema": {
       "properties": {
         "preset_id": {
@@ -788,7 +800,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_plan_team_launch",
-    "description": "Plan an Agent Team launch and return the plan_hash required by\n    synth_city_launch_team. Agent sessions cannot include disabled slots or force\n    replacement of a running session; those options require an operator.",
+    "description": "Prepare an Agent Team launch plan and return its plan_hash.\n\n    An eligible Mail session can plan. A Director reviews the plan and launches\n    from the UI or operator API. Disabled slots and forced respawn require an operator.\n    ",
     "inputSchema": {
       "properties": {
         "preset_id": {
@@ -1341,7 +1353,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_report_dispatch_status",
-    "description": "Report progress on a GitHub issue dispatched by Albiex Synth City.\n\n    status is one of: triaging, ack_received, in_progress, pr_ready (with\n    head_ref), pr_opened (with pr_number), handoff_initiated (with\n    reassign_to_slot_id), handoff_accepted, blocked, continuation_completed,\n    diagnostic_completed, workspace_released. Both completion statuses require\n    revision, dispatch_nonce, current_head_sha, summary, evidence, and lease_token.\n    diagnostic_completed is accepted only after the PR tree is restored exactly to\n    the approved diagnostic baseline. Never send both head_ref and pr_number. Report\n    ack_received only after the designated\n    leader records an explicit approved decision with synth_city_approve_work_item;\n    prose replies are not approval. Called by the owner slot the brain dispatched\n    the issue to. Include work_item_id and lease_token from your bootstrap prompt.\n    ",
+    "description": "Report progress on a GitHub issue dispatched by Albiex Synth City.\n\n    status is one of: triaging, ack_received, in_progress, pr_ready (with\n    head_ref), pr_opened (with pr_number), handoff_initiated (with\n    reassign_to_slot_id), handoff_accepted, handoff_withdrawn, blocked, continuation_completed,\n    diagnostic_completed, workspace_released. Both completion statuses require\n    revision, dispatch_nonce, current_head_sha, summary, evidence, and lease_token.\n    diagnostic_completed is accepted only after the PR tree is restored exactly to\n    the approved diagnostic baseline. Never send both head_ref and pr_number. Report\n    ack_received only after the designated\n    leader records an explicit approved decision with synth_city_approve_work_item;\n    prose replies are not approval. The current Leader uses handoff_withdrawn\n    with the work item id to withdraw a queued handoff. Other reports use the\n    authorized owner or target and the lease token when required.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1877,6 +1889,33 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_set_issue_difficulty",
+    "description": "Set the GitHub issue difficulty during triage as the current Leader.\n\n    A Director, bound Supervisor, or direct GitHub selection is protected.\n    Successful writes return the difficulty and its Factory actor provenance.\n    ",
+    "inputSchema": {
+      "properties": {
+        "work_item_id": {
+          "title": "Work Item Id",
+          "type": "integer"
+        },
+        "difficulty": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "title": "Difficulty",
+          "type": "string"
+        }
+      },
+      "required": [
+        "work_item_id",
+        "difficulty"
+      ],
+      "title": "synth_city_set_issue_difficultyArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_settle_accepted_revision",
     "description": "Current Leader completes a submitted revision from a current independent ACCEPTED review.\n\n    Every required job must be successful at the exact head with GitHub Actions provenance.\n    This does not mark the PR ready, merge, lift a pause or HOLD, waive a prohibition,\n    change policy or budgets, release a lease or approve source.\n    ",
     "inputSchema": {
@@ -1944,7 +1983,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_update_team_campaign",
-    "description": "Replace campaign metadata. Use null to clear either field.\n\n    backlog_milestone is an exact GitHub milestone title.\n    Each planned decision has text and state: later, now, or done.\n    The caller supplies the Director key for this call.\n    The tool never loads, stores, logs, returns, or publishes the key.\n    A session key grants no authority for this write.\n    ",
+    "description": "Campaign metadata must be updated from the UI.\n\n    This tool sends the request as Agent Mail for an audited refusal. The legacy\n    Director key argument is ignored.\n    ",
     "inputSchema": {
       "properties": {
         "preset_id": {

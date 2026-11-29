@@ -14,16 +14,24 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.api.v1.deps import require_operator
+from app.api.v1.deps import operator_audit_actor, operator_write_context, require_operator
 from app.config import settings
 from app.models import factory_schemas as wire
+from app.models.database import Campaign
 from app.models.schemas import (
     FactoryReviewAcceptanceDeclaration, SetupPreflightRequest, SetupPreflightResponse,
     SetupPreflightCheck,
 )
 from app.services.github_client import github_client, GithubClientResponseError
 from app.services.github_app_auth_service import GithubAppAuthError, github_app_auth_service
+from app.services import campaign_ask_service as campaign_asks
+from app.services import campaign_health_service
+from app.services import campaign_page_service
+from app.services import campaign_snapshot_service as campaign_snapshots
+from app.services import factory_campaign_list_service as campaign_list_service
 from app.services import factory_projection_service as projections
+from app.services import milestone_state_service
+from app.services.retro_bottleneck_service import CampaignBottleneckResponse
 from app.utils.repo_utils import is_primary_github_checkout
 
 
@@ -321,8 +329,9 @@ def filters(
 def work_filters(
     selected: wire.FactoryFilters = Depends(filters),
     category: str = Query("all", pattern="^(all|open|queued|active|review|attention|finished|unknown)$"),
+    owner_slot_id: int | None = Query(None, ge=1, le=2**63 - 1),
 ):
-    return wire.WorkFilters(**selected.model_dump(), category=category)
+    return wire.WorkFilters(**selected.model_dump(), category=category, owner_slot_id=owner_slot_id)
 
 
 @router.get("/overview", response_model=wire.OverviewResponse)
@@ -346,6 +355,17 @@ async def work_item(item_id: int, db=Depends(read_snapshot)):
     return await projections.work_detail(db, item_id)
 
 
+@router.get("/milestone-states", response_model=wire.MilestoneStatesResponse)
+async def milestone_states(
+    team_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    scope_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    db=Depends(read_snapshot),
+):
+    selected = wire.FactoryFilters(team_id=team_id, scope_id=scope_id)
+    await projections.validate_filters(db, selected)
+    return await milestone_state_service.milestone_states(db, selected)
+
+
 @router.get("/repositories", response_model=wire.RepositoryListResponse)
 async def repositories(
     selected: wire.FactoryFilters = Depends(filters),
@@ -353,6 +373,79 @@ async def repositories(
     db=Depends(read_snapshot),
 ):
     return await projections.repositories(db, selected, limit, cursor)
+
+
+@router.get("/campaigns", response_model=campaign_list_service.CampaignListResponse)
+async def campaigns(
+    selected: wire.FactoryFilters = Depends(filters),
+    status: str = Query("all"),
+    limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None),
+    db=Depends(read_snapshot),
+):
+    """#1252: the campaigns list. It reads the database and the snapshot cache only, never GitHub."""
+    await projections.validate_filters(db, selected)
+    return await campaign_list_service.campaign_list(
+        db, team_id=selected.team_id, scope_id=selected.scope_id, status=status, limit=limit, cursor=cursor)
+
+
+@router.get("/campaigns/{campaign_id}/bottlenecks", response_model=CampaignBottleneckResponse)
+async def campaign_bottlenecks(
+    campaign_id: int,
+    previous_top: str | None = Query(None, pattern=r"^(?:[a-f0-9]{64})?$"),
+    db=Depends(read_snapshot),
+):
+    if not 0 < campaign_id < 2**63:
+        raise projections.FactoryReadError("invalid_filter", 422)
+    campaign = await db.get(Campaign, campaign_id)
+    if campaign is None:
+        raise projections.FactoryReadError("resource_not_found", 404)
+    return await campaign_snapshots.read_bottlenecks(db, campaign, github_client, previous_top=previous_top)
+
+
+@router.get("/campaigns/{campaign_id}/health", response_model=campaign_health_service.CampaignHealthResponse)
+async def campaign_health(campaign_id: int, db=Depends(read_snapshot)):
+    """#1256: item time, cost and the last-four-hours bottleneck for the Overview health block. Read only."""
+    if not 0 < campaign_id < 2**63:
+        raise projections.FactoryReadError("invalid_filter", 422)
+    campaign = await db.get(Campaign, campaign_id)
+    if campaign is None:
+        raise projections.FactoryReadError("resource_not_found", 404)
+    return await campaign_health_service.campaign_health(db, campaign, github_client)
+
+
+@router.get("/campaigns/{campaign_id}/snapshot", response_model=campaign_page_service.CampaignPageResponse)
+async def campaign_snapshot(
+    campaign_id: int,
+    repository: str | None = Query(None, min_length=3, max_length=campaign_page_service.REPOSITORY_MAX,
+                                   pattern=campaign_page_service.REPOSITORY_PATTERN),
+    db=Depends(read_snapshot),
+):
+    """#1253: the campaign header and its full snapshot for the live campaign page. Read only.
+
+    #1254: ``repository`` (owner/name) restricts every member-based section to that repository of the campaign."""
+    if not 0 < campaign_id < 2**63:
+        raise projections.FactoryReadError("invalid_filter", 422)
+    campaign = await db.get(Campaign, campaign_id)
+    if campaign is None:
+        raise projections.FactoryReadError("resource_not_found", 404)
+    try:
+        return await campaign_page_service.campaign_page(db, campaign, github_client, repository)
+    except campaign_snapshots.RepositoryNotInCampaign:
+        raise HTTPException(status_code=404, detail="repository_not_in_campaign") from None
+
+
+@router.get("/campaigns/{campaign_id}/snapshot/versions/{version_id}", response_model=campaign_asks.PinnedCampaignSnapshot)
+async def campaign_pinned_snapshot(campaign_id: int, version_id: int, db: AsyncSession = Depends(read_snapshot)):
+    """Return the stored snapshot identified by an ask's referenced_version_id."""
+    if not (0 < campaign_id < 2**63 and 0 < version_id < 2**63):
+        raise projections.FactoryReadError("invalid_filter", 422)
+    if await db.get(Campaign, campaign_id) is None:
+        raise projections.FactoryReadError("resource_not_found", 404)
+    try:
+        return await campaign_asks.read_pinned_snapshot(db, campaign_id, version_id)
+    except campaign_asks.AskError as error:
+        status = 404 if error.code == "campaign_ask_pin_not_found" else 409
+        raise HTTPException(status_code=status, detail={"code": error.code, "message": error.detail}) from None
 
 
 @router.get("/repositories/{scope_id}", response_model=wire.RepositoryDetailResponse)
@@ -580,6 +673,7 @@ async def declare_review_acceptance(
     declaration: FactoryReviewAcceptanceDeclaration,
     _operator: None = Depends(require_operator),
     db=Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     """A32: record one trusted review acceptance declaration.
 
@@ -593,7 +687,7 @@ async def declare_review_acceptance(
     from app.services import factory_audit_service as audit
 
     operation_id = f"review_acceptance:{declaration.declaration_id}"
-    recording_actor = audit.derive_actor(actor_kind="operator")
+    recording_actor = operator_audit_actor(write_context)
     replay = (await db.execute(text(
         "SELECT id FROM factory_audit_events WHERE operation_id = :op"
         " AND event_kind = 'review_acceptance_declared' LIMIT 1"),

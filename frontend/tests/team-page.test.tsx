@@ -3,6 +3,8 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
+import { OperatorTokenDialog } from '../src/features/agent-teams/OperatorTokenDialog'
+import { ProviderProvider } from '../src/contexts/ProviderContext'
 import {
   deleteAgentTeamPreset, deleteAgentTeamSlot, duplicateAgentTeamPreset, fetchAgentTeamPresets,
   planAgentTeamLaunch, reorderAgentTeamSlots, updateAgentTeamLeader, updateAgentTeamPreset,
@@ -96,6 +98,42 @@ function open(path = '/teams/1?tab=roster') {
     </MemoryRouter>,
   )
 }
+
+describe('shared OS user warning', () => {
+  it.each(['shared', 'separate', 'unknown'] as const)('uses existing evidence on Teams and in the key prompt (%s)', async (mode) => {
+    const installationSearch = mode === 'unknown' ? undefined : {
+      controller_user: 'controller', agent_user: mode === 'shared' ? null : 'agent', path: '',
+    }
+    const { requests } = fixtureFetch((path) => path === 'providers'
+      ? jsonResponse({ providers: [], count: 0, installation_search: installationSearch })
+      : jsonResponse({ detail: 'not needed by this test' }, 404))
+    const warning = /agents running as the controller can read the Director key/i
+    const unknown = /could not verify whether the controller and agents share an OS user/i
+    const view = (dialogOpen: boolean) => (
+      <MemoryRouter initialEntries={['/teams/1?tab=roster']}>
+        <ProviderProvider>
+          <Routes><Route path="/teams/:teamId" element={<AgentTeamsPage />} /></Routes>
+          <OperatorTokenDialog open={dialogOpen} value="" error={null} onValueChange={vi.fn()} onSubmit={vi.fn()} onCancel={vi.fn()} />
+        </ProviderProvider>
+      </MemoryRouter>
+    )
+    const { rerender } = render(view(false))
+    await waitFor(() => expect(requests.filter(({ path }) => path === 'providers')).toHaveLength(1))
+    if (mode === 'shared') expect(await screen.findByText(warning)).toBeVisible()
+    else expect(screen.queryByText(warning)).not.toBeInTheDocument()
+    if (mode === 'unknown') expect(await screen.findByText(unknown)).toBeVisible()
+    else expect(screen.queryByText(unknown)).not.toBeInTheDocument()
+
+    rerender(view(true))
+    const dialog = screen.getByRole('dialog', { name: 'Director key' })
+    if (mode === 'shared') expect(await within(dialog).findByText(warning)).toBeVisible()
+    else expect(within(dialog).queryByText(warning)).not.toBeInTheDocument()
+    if (mode === 'unknown') expect(within(dialog).getByText(unknown)).toBeVisible()
+    else expect(within(dialog).queryByText(unknown)).not.toBeInTheDocument()
+    expect(requests.filter(({ path }) => path === 'providers')).toHaveLength(1)
+    expect(requests.some(({ path }) => path === 'harness-scope')).toBe(false)
+  })
+})
 
 describe('header', () => {
   it('shows the name, state, description, Leader, supervisor, repositories and work first', async () => {
@@ -294,6 +332,19 @@ describe('members', () => {
     open()
     await user.click(await screen.findByRole('button', { name: 'Add member' }))
     expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Capability tier' })).toHaveTextContent('Default (high)')
+  })
+
+  it('opens the role edit form with the saved capability tier', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchAgentTeamPresets).mockResolvedValue({
+      presets: [{ ...team, slots: team.slots.map((member) => member.id === 12
+        ? { ...member, capability_tier: 'medium' } : member) }],
+    })
+    open()
+    await user.click(await screen.findByRole('button', { name: 'Actions for R2 implementer' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Edit' }))
+    expect(await screen.findByRole('combobox', { name: 'Capability tier' })).toHaveTextContent('Medium')
   })
 })
 

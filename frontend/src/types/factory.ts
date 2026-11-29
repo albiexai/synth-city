@@ -165,6 +165,11 @@ export type OwnerReference = {
 };
 
 export type SafeWorkItem = {
+  difficulty_provenance?: {
+    difficulty: "low" | "medium" | "high";
+    source: "leader" | "director" | "supervisor" | "github";
+    actor_reference: string | null;
+  };
   active_scope_revision: number;
   active_scope_status: string | null;
   approval_round_count: number;
@@ -186,7 +191,18 @@ export type SafeWorkItem = {
   pr_number: number | null;
   retry_count: number;
   scope_id: number;
+  scope_default_effort_limit_minutes?: number | null;
+  plan_estimate_minutes?: number | null;
+  plan_limit_minutes?: number | null;
+  plan_refusal?: PlanRefusal | null;
   updated_at: string;
+};
+
+export type PlanRefusal = {
+  code: "plan_estimate_exceeds_limit";
+  estimate_minutes: number;
+  limit_minutes: number;
+  split_suggestion: string;
 };
 
 export type SessionAssociation = {
@@ -219,6 +235,7 @@ export type WorkProjection = {
   item: SafeWorkItem;
   links: LinkHints;
   owner: OwnerReference | null;
+  owner_queue_position?: number;
   policy: WorkPolicy;
   repository: WorkRepository;
   session: SessionAssociation;
@@ -242,9 +259,18 @@ export type WorkDetailResponse = {
   generated_at: string;
   schema_version: 1;
   work_item: WorkProjection;
+  initial_path_comparison?: {
+    head_sha: string;
+    base_sha: string;
+    in_scope: string[];
+    approved_companions: string[];
+    outside_scope: string[];
+    note: string | null;
+  };
 };
 
 export type WorkFilters = {
+  owner_slot_id?: number;
   category:
     | "all"
     | "open"
@@ -259,6 +285,35 @@ export type WorkFilters = {
   team_id: number | null;
 };
 
+export type WaitingIssue = {
+  issue_number: number;
+  milestone: string;
+  observed_at: string;
+  // A wait without a repository stamp has no issue link.
+  repository: WorkRepository | null;
+};
+
+export type DeferredIssue = {
+  deferred_at: string;
+  issue_number: number;
+  issue_title: string;
+  previous_branch: string | null;
+  repository: WorkRepository;
+  target_milestone: string | null;
+  team: TeamReference;
+  work_item_id: number;
+};
+
+export type MilestoneStatesResponse = {
+  deferred: DeferredIssue[];
+  deferred_truncated: boolean;
+  filters: WorkFilters;
+  generated_at: string;
+  schema_version: 1;
+  waiting: WaitingIssue[];
+  waiting_truncated: boolean;
+};
+
 export type WorkListResponse = {
   counts: FactoryCounts;
   filters: WorkFilters;
@@ -268,4 +323,333 @@ export type WorkListResponse = {
   next_cursor: string | null;
   schema_version: 1;
   total: number;
+};
+
+// #1252: the campaigns list (GET /factory/campaigns). A count that is not recorded is null with a reason, never 0.
+export type CampaignStatus = "active" | "finishing" | "finished";
+// ``coverage``, ``unknown_count`` and ``reasons`` are the snapshot's own: a known value can still be partial.
+export type CampaignMeasure = {
+  value: number | null;
+  reason: string | null;
+  coverage?: string | null;
+  unknown_count?: number | null;
+  reasons?: string[];
+};
+export type CampaignRepositoryCount = { repo: string; issues: number | null; reason: string | null };
+export type CampaignRow = {
+  id: number;
+  team: TeamReference | null;
+  selector: string;
+  status: CampaignStatus;
+  started_at: string;
+  finished_at: string | null;
+  merged: CampaignMeasure;
+  in_scope: CampaignMeasure;
+  repositories: CampaignRepositoryCount[];
+  repositories_unknown_reason: string | null;
+  // ``as_of`` is the cutoff that the counts describe. ``frozen_at`` is when a frozen version was stored.
+  source: { kind: "frozen" | "live"; as_of: string; frozen_at?: string | null } | null;
+};
+// #1256: GET /factory/campaigns/{id}/health. A number that is not recorded is null with a reason, never 0.
+export type HealthCoverage = "full" | "partial" | "unavailable";
+export type HealthItemTimeBand = {
+  band: string;
+  items: number;
+  timed: number;
+  median_seconds: number | null;
+  p85_seconds: number | null;
+  small_sample: boolean;
+  coverage: string;
+  unknown_reasons: string[];
+};
+export type HealthItemTime = {
+  items: number;
+  timed: number;
+  coverage: string;
+  unknown_reasons: string[];
+  bands: HealthItemTimeBand[];
+};
+export type HealthCost = {
+  value_usd: number | null;
+  coverage: HealthCoverage;
+  members_total: number | null;
+  members_known: number | null;
+  unknown_members: { member: string; reason: string }[];
+  prices_as_of: string | null;
+  reasons: string[];
+  unattributed?: { events: number | null; value_usd: number | null; reasons: string[] };
+};
+export type HealthBottleneckStage = {
+  key: string;
+  group: "waiting" | "process";
+  stage: string;
+  actor: string;
+  credited_seconds: number;
+  share: number;
+  items: number;
+  median_seconds: number;
+  small_sample: boolean;
+  coverage: HealthCoverage;
+};
+export type HealthBottleneckWindow = {
+  window: "whole_campaign" | "last_four_hours";
+  label: string;
+  started_at: string;
+  as_of: string;
+  coverage: HealthCoverage;
+  unknown_reasons: string[];
+  items: number | null;
+  credited_seconds: number | null;
+  state: "ranked" | "below_thresholds" | "unknown";
+  stages: HealthBottleneckStage[];
+  largest_observed: HealthBottleneckStage | null;
+};
+export type CampaignHealthResponse = {
+  schema_version: 1;
+  campaign_id: number;
+  source: "live" | "frozen" | "unavailable";
+  as_of: string | null;
+  item_time: HealthItemTime | null;
+  item_time_reason: string | null;
+  cost: HealthCost;
+  bottleneck: HealthBottleneckWindow | null;
+  bottleneck_reason: string | null;
+};
+// #1253 piece 1: GET /factory/campaigns/{id}/snapshot. A number that is not recorded is null with reasons, never 0.
+// The page reads only the sections that it shows. ``cost`` is optional: the cost headline (#1488) adds it.
+export type SnapshotMetric = {
+  name: string;
+  counting_unit: string;
+  value: number | null;
+  sample_count: number;
+  unknown_count: number;
+  unknown_reasons: string[];
+  source: string;
+  coverage: string;
+};
+export type SnapshotRecordedCoverage = { measure: string; started_at: string | null; covered: boolean; reason: string | null };
+export type SnapshotFriction = {
+  hand_merges: SnapshotMetric;
+  decision_waits: SnapshotMetric;
+  decision_wait_seconds: SnapshotMetric;
+  outside_merges?: { artifact: string; merged_by: string | null; merged_by_type: string | null }[];
+  rate_limited_time?: SnapshotMetric;
+  agent_errors?: SnapshotMetric;
+};
+export type SnapshotCheckIdentity = {
+  repository: string;
+  app_id: number | null;
+  app_slug: string | null;
+  check_name: string;
+};
+export type SnapshotCheckMeasure = SnapshotCheckIdentity & {
+  median_seconds: SnapshotMetric;
+  p85_seconds: SnapshotMetric;
+  queue_seconds: SnapshotMetric;
+  runner_seconds: SnapshotMetric;
+};
+export type SnapshotCheckOutcome = SnapshotCheckIdentity & {
+  reruns: SnapshotMetric;
+  flaky_heads: SnapshotMetric;
+};
+export type SnapshotCI = {
+  observed_checks: SnapshotMetric;
+  required_checks: SnapshotCheckMeasure[];
+  non_required_checks: SnapshotCheckMeasure[];
+  check_outcomes: SnapshotCheckOutcome[];
+  slowest_required_check: SnapshotCheckMeasure | null;
+  item_time_share: SnapshotMetric;
+  queue_under_load: {
+    quiet_queue_seconds: SnapshotMetric;
+    loaded_queue_seconds: SnapshotMetric;
+  };
+};
+export type TimeWentGroup = "waiting" | "process" | "active";
+export type TimeWentStage = {
+  group: TimeWentGroup;
+  stage: string;
+  actor: string;
+  share_seconds: number;
+  attempts: number;
+  coverage: HealthCoverage;
+};
+export type SnapshotTimeWent = {
+  items: number;
+  attempts: number;
+  unknown_items: number;
+  total_seconds: number | null;
+  groups: Partial<Record<TimeWentGroup, number | null>>;
+  group_coverage?: Partial<Record<TimeWentGroup, HealthCoverage>>;
+  unaccounted_seconds: number | null;
+  stages: TimeWentStage[];
+  coverage: HealthCoverage;
+  unknown_reasons: string[];
+};
+export type SnapshotMarkerSide = { items: number; median_seconds: number | null; small_sample: boolean };
+export type SnapshotFlow = {
+  merges: number;
+  unknown_merges: number;
+  weeks: { week_start: string; merges: number; partial: boolean }[];
+  markers: {
+    at: string;
+    source: string;
+    fields: string[];
+    before: SnapshotMarkerSide;
+    after: SnapshotMarkerSide;
+    straddling: number;
+    unknown: number;
+  }[];
+  marker_coverage: string;
+  coverage: string;
+  unknown_reasons: string[];
+};
+export type CampaignLessons = {
+  changes: SnapshotFlow["markers"] | null;
+  change_coverage: string;
+  timing_coverage: string;
+  timing_unknown_reasons: string[];
+  unacted_suggestions: { id: number; text: string }[];
+  views: {
+    request_id: number;
+    role: "leader" | "supervisor" | "verifier";
+    agent_label: string;
+    status: "received" | "not_received";
+    body: string | null;
+  }[];
+};
+export type SnapshotSizeMeasure = {
+  items: number;
+  median: number | null;
+  largest: number | null;
+  unknown: number;
+  coverage: string;
+  unknown_reasons: string[];
+};
+export type SnapshotSize = {
+  prs_merged: number | null;
+  prs_coverage: string;
+  unknown_prs: number;
+  lines: SnapshotSizeMeasure;
+  files: SnapshotSizeMeasure;
+  team_size: number | null;
+  team_size_basis: string;
+  model_changes: number | null;
+  member_changes: number | null;
+  changes_reason: string;
+  mail_messages: number | null;
+  mail_by_role: { role: string; messages: number }[];
+  mail_scope: string;
+  mail_excludes: string;
+  coverage: string;
+  unknown_reasons: string[];
+};
+export type SnapshotRepositoryBottleneck = {
+  state: HealthBottleneckWindow["state"];
+  coverage: HealthCoverage;
+  sample_count: number | null;
+  stage: HealthBottleneckStage | null;
+  unknown_reasons: string[];
+};
+// Older snapshots have the picker count without the measurements added in #1519.
+export type SnapshotRepositoryRow = {
+  repo: string;
+  issues: number | null;
+  complete: boolean;
+  reason: string | null;
+  issue_count?: SnapshotMetric | null;
+  merged?: SnapshotMetric | null;
+  item_time?: SnapshotMetric | null;
+  ci_share?: SnapshotMetric | null;
+  top_bottleneck?: SnapshotRepositoryBottleneck | null;
+};
+export type CampaignSnapshot = {
+  repositories?: SnapshotRepositoryRow[];
+  campaign_id: number;
+  started_at: string;
+  as_of: string;
+  calculation_version?: string;
+  metrics: SnapshotMetric[];
+  recorded_coverage: SnapshotRecordedCoverage[];
+  item_time: HealthItemTime | null;
+  time_went?: SnapshotTimeWent | null;
+  friction: SnapshotFriction | null;
+  ci?: SnapshotCI | null;
+  cost?: HealthCost | null;
+  bottlenecks?: CampaignBottlenecksSection | null;
+  flow?: SnapshotFlow | null;
+  size?: SnapshotSize | null;
+  lessons?: CampaignLessons | null;
+};
+// #1257: the ranking in two labelled windows. The page of #1493 shows the whole-campaign one.
+export type CampaignBottlenecksSection = {
+  whole_campaign: HealthBottleneckWindow;
+  last_four_hours: HealthBottleneckWindow;
+  minimum_share: number;
+  minimum_items: number;
+  new_since_last_visit: boolean | null;
+};
+// #1502: the Director-only finish preview and its result. Open issues are frozen as open when the campaign finishes.
+// #1541: #1530's read-only finishing status, set only for a finishing campaign's campaign-wide read.
+export type CampaignFinishingView = { role: "leader" | "supervisor" | "verifier"; name: string; answered: boolean };
+export type CampaignFinishingStatus = { snapshot_taken_at: string; deadline_at: string; views: CampaignFinishingView[] };
+export type CampaignOpenIssue = { repo: string; issue_number: number; title: string; state: string };
+export type CampaignFinishState = {
+  campaign_id: number;
+  status: CampaignStatus;
+  open_issues: CampaignOpenIssue[];
+  staged_snapshot_id: number | null;
+};
+export type CampaignPageResponse = {
+  schema_version: 1;
+  // #1501: true only while the campaign is active and every member issue is merged, closed, deferred or superseded.
+  ready_to_finish?: boolean | null;
+  finishing?: CampaignFinishingStatus | null;
+  campaign: {
+    id: number;
+    selector: string;
+    status: CampaignStatus;
+    started_at: string;
+    finished_at: string | null;
+    team: TeamReference | null;
+  };
+  // #1254: what the read covers. ``team_wide`` lists the field paths that a repository read does not split.
+  scope?: { kind: "campaign" | "repository"; repository: string | null; team_wide: string[] };
+  source: "live" | "frozen" | "unavailable";
+  frozen_at: string | null;
+  snapshot_version?: number | null;
+  snapshot: CampaignSnapshot | null;
+  reason: string | null;
+};
+// #1260: one ask of an agent about a campaign, from GET agent-teams/campaigns/{id}/asks. ``stale`` is null when it is unknown.
+export type CampaignAsk = {
+  id: number;
+  campaign_id: number;
+  role: "leader" | "supervisor" | "verifier";
+  agent_key: string;
+  agent_label: string;
+  status: "open" | "answered";
+  director_question: string | null;
+  created_at: string;
+  referenced_version_id: number;
+  referenced_version: number;
+  page_link: string;
+  calculation_version: string;
+  version_changed: boolean | null;
+  stale: boolean | null;
+  metrics_unchanged: boolean | null; // detail only: it never changes ``stale``
+  state: "known" | "unknown";
+  unknown_reason: string | null;
+  reply: { id: number; body: string; created_at: string; snapshot_version_id: number } | null;
+  lesson: { id: number; text: string; created_at: string; snapshot_version_id: number } | null;
+};
+export type CampaignListResponse = {
+  schema_version: 1;
+  generated_at: string;
+  campaigns: CampaignRow[];
+  total: number;
+  counts: { live: number; finished: number };
+  hidden_unknown_repositories: number;
+  finished_before_recording: number;
+  has_more: boolean;
+  next_cursor: string | null;
 };

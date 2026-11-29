@@ -20,6 +20,8 @@ from app.models.database import (
     AgentTeamSlot,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
+    GithubIssueClosure,
+    GithubRequiredCheckWatch,
     GithubWorkItem,
     GithubWorkspace,
     MailMessage,
@@ -27,6 +29,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services.agent_mail_service import agent_mail_service
+from app.services.github_ci_watch_service import github_ci_watch_service
 from app.services.github_verification_service import github_verification_service
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_work_item_projection import _work_item_response
@@ -1481,7 +1484,8 @@ async def test_base_ref_normalization_refuses_unsupported_values(db, base_ref):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("issue_type", "draft"), [("code", True), ("design", False)])
-async def test_pull_presentation_is_deterministic(db, issue_type, draft):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_pull_presentation_is_deterministic_and_omits_private_binding(db, issue_type, draft, legacy):
     scope = await _scope(db)
     owner, _ = await _owner(db, scope)
     item = await _item(
@@ -1493,21 +1497,21 @@ async def test_pull_presentation_is_deterministic(db, issue_type, draft):
         issue_type=issue_type,
         dispatch_nonce="0123456789abcdef",
     )
-    head = "deck/slot-1/issue-42/0123456789abcdef"
+    head = f"deck/slot-1/issue-42-{'0123456789abcdef' if legacy else 'g1'}"
 
     assert github_verification_service.pull_title(item, owner) == (
         "[Owner] Make identity explicit (#42)"
     )
-    assert github_verification_service.pull_body(item, head_ref=head) == (
+    body = github_verification_service.pull_body(item, head_ref=head)
+    assert body == (
         "Closes #42\n\n"
         "Make identity explicit\n\n"
         "---\n"
         "Albiex Synth City provenance\n"
         f"- Work item: {item.id}\n"
-        f"- Owner slot: {owner.id}\n"
-        "- Dispatch nonce: 0123456789abcdef\n"
-        f"- Head ref: {head}"
-    )
+        f"- Owner slot: {owner.id}"
+    ) + ("" if legacy else f"\n- Head ref: {head}")
+    assert item.dispatch_nonce not in body
     assert github_verification_service.pull_is_draft(item) is draft
 
 
@@ -1652,6 +1656,58 @@ async def test_verifying_merged_pull_fires_blocker_merged_notification(db):
     await db.refresh(item)
     assert item.dispatch_status == "merged"
     assert len(await _blocker_merged_messages(db)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "auth_mode,policy,issue_type,pull_merged,issue_state,expects_closure",
+    [
+        ("ambient", "auto", "code", True, "open", True),
+        ("app", "auto", "code", True, "open", True),
+        ("ambient", "auto", "code", True, "closed", False),
+        ("ambient", "human", "code", True, "open", False),
+        ("ambient", "auto", "design", True, "open", False),
+        ("ambient", "auto", "code", False, "open", False),
+    ],
+)
+async def test_verification_poll_closes_only_a_committed_auto_code_delivery(
+    db, monkeypatch, auth_mode, policy, issue_type, pull_merged, issue_state, expects_closure,
+):
+    monkeypatch.setattr(settings, "github_app_bot_login", "fixture-factory[bot]")
+    scope = await _scope(db, merge_policy=policy, github_auth_mode=auth_mode)
+    preset = await db.get(AgentTeamPreset, scope.preset_id)
+    preset.autonomy_enabled = True
+    item = await _item(db, scope, issue_type=issue_type, dispatch_status="verifying", pr_number=5)
+    item_id = item.id
+    merge_sha = "a" * 40
+    pull = _attempt_pull(scope, item, 5, state="closed" if pull_merged else "open",
+        merged_at="2026-11-26T07:00:00Z" if pull_merged else None, author="fixture-factory[bot]")
+    pull.update(merged=pull_merged, merge_commit_sha=merge_sha, draft=False)
+    client = _Client(pull=pull)
+    client.get_issue = AsyncMock(return_value={"number": 1, "state": issue_state, "labels": []})
+    client.list_issue_comments = AsyncMock(return_value=[])
+
+    async def assert_committed(*args):
+        async with async_sessionmaker(db.bind)() as reader:
+            assert (await reader.get(GithubWorkItem, item_id)).dispatch_status == "merged"
+
+    client.create_issue_comment = AsyncMock(side_effect=assert_committed)
+    client.close_issue = AsyncMock(side_effect=assert_committed)
+
+    await github_verification_service.process_scope(db, scope, client=client)
+    client.create_issue_comment.assert_not_awaited()
+    client.close_issue.assert_not_awaited()
+    job = await db.get(GithubIssueClosure, item_id)
+    assert (job is not None) is (pull_merged and policy == "auto" and issue_type == "code")
+    await github_verification_service.process_scope(db, scope, client=client)
+
+    assert client.create_issue_comment.await_count == int(expects_closure)
+    assert client.close_issue.await_count == int(expects_closure)
+    if expects_closure:
+        body = client.create_issue_comment.await_args.args[3]
+        assert "#5" in body and merge_sha in body
+        assert client.close_issue.await_args.args[:3] == ("o", "r", 1)
+    assert ((await db.get(GithubWorkItem, item_id, populate_existing=True)).dispatch_status == "merged") is pull_merged
 
 
 @pytest.mark.asyncio
@@ -3166,8 +3222,12 @@ async def test_failed_check_dispatched_item_with_pr_is_reverified(db):
 
 
 @pytest.mark.asyncio
-async def test_auto_merge_success_sets_merged_and_budget_timestamp(db):
-    scope = await _scope(db, merge_policy="auto")
+@pytest.mark.parametrize("dispatch_paused", [False, True])
+async def test_auto_merge_success_sets_merged_and_budget_timestamp(db, dispatch_paused):
+    scope = await _scope(db, merge_policy="auto", github_auth_mode="ambient")
+    preset = await db.get(AgentTeamPreset, scope.preset_id)
+    preset.autonomy_enabled = True
+    preset.dispatch_paused = dispatch_paused
     item = await _item(
         db,
         scope,
@@ -3175,9 +3235,30 @@ async def test_auto_merge_success_sets_merged_and_budget_timestamp(db):
         pr_number=5,
         last_verified_sha="sha",
     )
+    if dispatch_paused:
+        pending = await _item(db, scope, dispatch_status="pending", issue_number=2,
+            dispatch_head_ref=None, dispatch_base_ref=None, ack_approver_member_id=None)
+        slots = (await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset.id))).all()
+        for _ in range(2):
+            await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=AsyncMock())
+            await db.refresh(pending)
+            assert (pending.dispatch_status, pending.pending_reason) == ("pending", "dispatch_paused")
     client = _Client(
         check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}]
     )
+    client.get_issue = AsyncMock(return_value={"number": 1, "state": "open", "labels": []})
+    client.list_issue_comments = AsyncMock(return_value=[])
+    client.create_issue_comment = AsyncMock()
+    client.close_issue = AsyncMock()
+    merge = client.merge_pull
+
+    async def merge_and_publish_pull(*args, **kwargs):
+        result = await merge(*args, **kwargs)
+        client.pull.update(state="closed", merged=True, merged_at="2026-11-26T07:00:00Z",
+            merge_commit_sha="a" * 40)
+        return result
+
+    client.merge_pull = merge_and_publish_pull
 
     await github_verification_service.process_scope(db, scope, client=client)
 
@@ -3185,6 +3266,17 @@ async def test_auto_merge_success_sets_merged_and_budget_timestamp(db):
     assert item.dispatch_status == "merged"
     assert item.auto_merged_at is not None
     assert client.merge_calls == 1
+    client.create_issue_comment.assert_not_awaited()
+    client.close_issue.assert_not_awaited()
+    if dispatch_paused:
+        await github_dispatch_service.dispatch_pending(db, scope, slots, launcher=AsyncMock())
+        await db.refresh(pending)
+        assert (pending.dispatch_status, pending.pending_reason) == ("pending", "dispatch_paused")
+
+    await github_verification_service.process_scope(db, scope, client=client)
+
+    client.create_issue_comment.assert_awaited_once()
+    client.close_issue.assert_awaited_once_with("o", "r", 1)
 
 
 @pytest.mark.asyncio
@@ -3591,6 +3683,149 @@ class _UnavailableChecksClient(_Client):
         raise GithubCheckObservationError("observation_changed")
 
 
+def _unreadable_ci_fields(head="sha"):
+    return {
+        "checks_unavailable_since": datetime.utcnow() - timedelta(minutes=20),
+        "checks_unavailable_reason": "api_error",
+        "checks_unavailable_head_sha": head,
+    }
+
+
+def _assert_unreadable_ci_cleared(item):
+    assert item.checks_unavailable_since is None
+    assert item.checks_unavailable_reason is None
+    assert item.checks_unavailable_head_sha is None
+
+
+@pytest.mark.asyncio
+async def test_new_draft_head_clears_stale_ci_without_reading_checks(db):
+    scope = await _scope(db, merge_policy="auto")
+    item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5,
+                       last_verified_sha="sha", **_unreadable_ci_fields())
+    client = _Client()
+    client.pull["head"]["sha"] = "new-head"
+    client.pull["draft"] = True
+    client.list_check_runs_for_ref = AsyncMock()
+
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+
+    client.list_check_runs_for_ref.assert_not_awaited()
+    assert "draft" in item.status_note
+    assert item.last_verified_sha == "sha"
+    _assert_unreadable_ci_cleared(item)
+
+
+@pytest.mark.asyncio
+async def test_active_unsubmitted_revision_clears_stale_ci_on_open_head(db):
+    scope = await _scope(db)
+    slot, member = await _owner(db, scope)
+    item = await _item(db, scope, dispatch_status="dispatched", pr_number=5,
+                       dispatch_nonce="fixture-active", owner_slot_id=slot.id, active_scope_revision=1,
+                       attempt_phase="implementation", ack_received_at=datetime.utcnow(),
+                       **_unreadable_ci_fields())
+    revision, _ = await _implementation_revision(db, scope, item, slot, member, status="active")
+    client = _Client()
+    client.pull["head"]["sha"] = "new-head"
+    client.list_check_runs_for_ref = AsyncMock()
+
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    await db.refresh(revision)
+
+    client.list_check_runs_for_ref.assert_not_awaited()
+    assert revision.status == "active" and item.dispatch_status == "dispatched"
+    _assert_unreadable_ci_cleared(item)
+
+
+@pytest.mark.asyncio
+async def test_old_check_error_cannot_replace_a_new_head_warning(db):
+    scope = await _scope(db)
+    item = await _item(db, scope, dispatch_status="verifying", pr_number=5)
+    item_id = item.id
+    newer = datetime.utcnow()
+
+    class HeadChangesDuringCheck(_Client):
+        async def list_check_runs_for_ref(self, owner, repo, ref):
+            assert ref == "sha"
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
+                .values(verification_head_sha="new-head", checks_unavailable_head_sha="new-head",
+                        checks_unavailable_since=newer, checks_unavailable_reason="permission_missing")
+                .execution_options(synchronize_session=False))
+            await db.commit()
+            raise GithubCheckObservationError("observation_changed")
+
+    await github_verification_service.process_scope(db, scope, client=HeadChangesDuringCheck())
+    await db.refresh(item)
+
+    assert item.checks_unavailable_head_sha == "new-head"
+    assert item.checks_unavailable_since == newer
+    assert item.checks_unavailable_reason == "permission_missing"
+    assert "will poll again" not in (item.status_note or "")
+
+
+@pytest.mark.asyncio
+async def test_retry_reset_clears_previous_attempt_ci_warning(db):
+    scope = await _scope(db)
+    item = await _item(db, scope, dispatch_status="escalated", pr_number=5,
+                       **_unreadable_ci_fields())
+
+    await github_dispatch_service.reset_for_retry(db, item)
+    await db.commit()
+    await db.refresh(item)
+
+    assert item.dispatch_status == "pending"
+    _assert_unreadable_ci_cleared(item)
+
+
+@pytest.mark.asyncio
+async def test_readable_pending_checks_clear_warning_during_merge_fallback(db):
+    scope = await _scope(db, merge_policy="auto")
+    note = "Auto-merge blocked: GitHub checks stalled on this head."
+    item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5,
+                       last_verified_sha="sha", merge_wait_head_sha="sha", status_note=note,
+                       **_unreadable_ci_fields())
+    client = _Client(check_runs=[{"name": "ci", "status": "in_progress", "conclusion": None}])
+
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+
+    assert item.status_note == note
+    assert client.merge_calls == 0
+    _assert_unreadable_ci_cleared(item)
+
+
+@pytest.mark.asyncio
+async def test_successful_human_review_watch_clears_warning(db, monkeypatch):
+    scope = await _scope(db, merge_policy="human")
+    preset = await db.get(AgentTeamPreset, scope.preset_id)
+    preset.autonomy_enabled = True
+    slot, _ = await _owner(db, scope)
+    head = "a" * 40
+    item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5,
+                       dispatch_nonce="fixture-watch", owner_slot_id=slot.id,
+                       last_verified_sha=head, verification_head_sha=head,
+                       delivery_policy={"required_checks": [{"name": "ci", "app_slug": "github-actions"}]},
+                       **_unreadable_ci_fields(head))
+    db.add(GithubWorkspace(scope_id=scope.id, path="/fixture/watch", leased_item_id=item.id,
+                           lease_token="fixture-lease", leased_at=datetime.utcnow()))
+    await db.commit()
+    wake = AsyncMock(return_value=True)
+    monkeypatch.setattr(github_ci_watch_service, "_wake", wake)
+    client = _Client(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success",
+                                 "head_sha": head, "app": {"slug": "github-actions"}}])
+    client.pull["head"]["sha"] = head
+
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+
+    watch = await db.scalar(select(GithubRequiredCheckWatch).where(GithubRequiredCheckWatch.work_item_id == item.id))
+    wake.assert_awaited_once()
+    assert watch.head_sha == head and watch.completion_kind == "success"
+    assert item.dispatch_status == "ready_for_review" and client.merge_calls == 0
+    _assert_unreadable_ci_cleared(item)
+
+
 @pytest.mark.asyncio
 async def test_unreadable_ci_tracks_first_observation_and_clears_on_pending_read(db):
     scope = await _scope(db, merge_policy="auto", max_verification_retries=2)
@@ -3606,6 +3841,7 @@ async def test_unreadable_ci_tracks_first_observation_and_clears_on_pending_read
     assert getattr(item, "checks_unavailable_since", None) is not None
     assert started <= item.checks_unavailable_since <= datetime.utcnow()
     assert item.checks_unavailable_reason == "unknown"
+    assert item.checks_unavailable_head_sha == "sha"
     first_observation = item.checks_unavailable_since
     await github_verification_service.process_scope(db, scope, client=client)
     await db.refresh(item)
@@ -3622,11 +3858,20 @@ async def test_unreadable_ci_tracks_first_observation_and_clears_on_pending_read
     assert signal.reason == "unknown"
     assert item.retry_count == 2 and item.diagnostic_retry_count == 0
 
-    pending = _Client(check_runs=[{"name": "ci", "status": "in_progress", "conclusion": None}])
+    new_head_started = datetime.utcnow()
+    client.pull["head"]["sha"] = "next-sha"
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    assert item.checks_unavailable_head_sha == "next-sha"
+    assert item.checks_unavailable_since >= new_head_started
+    assert _work_item_response(item, scope).required_ci_unreadable is None
+
+    pending = _Client(pull=client.pull, check_runs=[{"name": "ci", "status": "in_progress", "conclusion": None}])
     await github_verification_service.process_scope(db, scope, client=pending)
     await db.refresh(item)
     assert item.checks_unavailable_since is None
     assert item.checks_unavailable_reason is None
+    assert item.checks_unavailable_head_sha is None
     assert _work_item_response(item, scope).required_ci_unreadable is None
     assert item.dispatch_status == "verifying" and item.retry_count == 2
     assert pending.merge_calls == pending.ready_calls == 0
@@ -3800,8 +4045,9 @@ async def test_completed_merge_checks_charge_only_after_waiting(db, merge_state)
 
 
 @pytest.mark.parametrize("signal", ["check", "status"])
+@pytest.mark.parametrize("configured_wait", [None, 12])
 @pytest.mark.asyncio
-async def test_pending_merge_checks_timeout_survives_polling_and_reload(db, monkeypatch, signal):
+async def test_pending_merge_checks_timeout_survives_polling_and_reload(db, monkeypatch, signal, configured_wait):
     import app.services.github_verification_service as verification_module
 
     class Clock(datetime):
@@ -3813,6 +4059,10 @@ async def test_pending_merge_checks_timeout_survives_polling_and_reload(db, monk
 
     monkeypatch.setattr(verification_module, "datetime", Clock)
     scope = await _scope(db, merge_policy="auto")
+    if configured_wait is not None:
+        scope.merge_check_wait_minutes = configured_wait
+        await db.commit()
+    wait = configured_wait or 60
     item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
     item_id = item.id
     client = _Client(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}])
@@ -3822,7 +4072,7 @@ async def test_pending_merge_checks_timeout_survives_polling_and_reload(db, monk
     else:
         client.check_runs.append({"name": "optional", "status": "in_progress", "conclusion": None})
     started = Clock.now
-    for elapsed in (0, 30, 59):
+    for elapsed in (0, wait // 2, wait - 1):
         Clock.now = started + timedelta(minutes=elapsed)
         await github_verification_service.process_scope(db, scope, client=client)
         assert item.retry_count == 0
@@ -3831,11 +4081,11 @@ async def test_pending_merge_checks_timeout_survives_polling_and_reload(db, monk
         assert item.merge_wait_started_at == started
     db.expunge_all()
     item = await db.get(GithubWorkItem, item_id)
-    Clock.now = started + timedelta(minutes=60)
+    Clock.now = started + timedelta(minutes=wait)
     await github_verification_service.process_scope(db, scope, client=client)
     assert item.retry_count == 0
     assert item.dispatch_status == "ready_for_review"
-    assert "stalled" in item.status_note
+    assert f"stalled for {wait} minutes" in item.status_note
     assert "optional" in item.status_note
     assert item.merge_wait_started_at == started
     note = item.status_note

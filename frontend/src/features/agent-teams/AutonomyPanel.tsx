@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { fetchAgentMailTeam } from '@/features/agent-mail/api'
@@ -28,6 +29,7 @@ import type {
   TeamGithubScope,
 } from '@/types/agentTeams'
 import { BacklogCoordination } from './BacklogCoordination'
+import { hasLiveQueuedHandoff, QueuedHandoffDetails } from './QueuedHandoffDetails'
 import { workItemAttention } from './workItemAttention'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
 import { fetchGithubRecoveryGate, fetchGithubRecoveryGateActive } from './api'
@@ -50,6 +52,7 @@ export function AutonomyPanel({
   loadError,
   onRefresh,
   onToggleAutonomy,
+  onSetDispatchPause,
 }: {
   preset: AgentTeamPreset
   scopes: TeamGithubScope[]
@@ -61,9 +64,13 @@ export function AutonomyPanel({
   loadError: string | null
   onRefresh: () => Promise<void>
   onToggleAutonomy: (enabled: boolean, operatorToken: string) => Promise<void>
+  onSetDispatchPause: (paused: boolean, reason: string, operatorToken: string) => Promise<void>
 }) {
   const enableTriggerRef = useRef<HTMLButtonElement | null>(null)
   const [toggleSaving, setToggleSaving] = useState(false)
+  const [pauseEditor, setPauseEditor] = useState(false)
+  const [pauseReason, setPauseReason] = useState('')
+  const [pauseSaving, setPauseSaving] = useState(false)
   const [enableConfirmOpen, setEnableConfirmOpen] = useState(false)
   const [enableWarnings, setEnableWarnings] = useState<string[]>([])
   const [gateOpen, setGateOpen] = useState(false)
@@ -101,6 +108,7 @@ export function AutonomyPanel({
     [workItems]
   )
   const countsLimited = workItemTotal != null && workItemTotal > workItems.length
+  const queuedHandoffs = workItems.filter(hasLiveQueuedHandoff)
   const inspectGate = async () => {
     setGateOpen(false)
     setGateLoading(true)
@@ -137,6 +145,21 @@ export function AutonomyPanel({
       // Parent handlers surface the error toast; keep the controlled switch stable.
     } finally {
       setToggleSaving(false)
+    }
+  }
+
+  const applyDispatchPause = async () => {
+    const reason = pauseReason.trim()
+    if (!reason || pauseSaving) return
+    setPauseSaving(true)
+    try {
+      await withOperatorToken((token) => onSetDispatchPause(!preset.dispatch_paused, reason, token))
+      setPauseEditor(false)
+      setPauseReason('')
+    } catch {
+      // Keep the reason available when the Director key dialog or save fails.
+    } finally {
+      setPauseSaving(false)
     }
   }
 
@@ -201,6 +224,30 @@ export function AutonomyPanel({
         </CardContent>
       </Card>
       {enableError && <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{enableError}</p>}
+      <Card>
+        <CardContent className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-muted-foreground">Pause new assignments while reviews, checks and merges continue.</p>
+            {!pauseEditor && <Button variant="outline" onClick={() => setPauseEditor(true)}>
+              {preset.dispatch_paused ? 'Resume new dispatch' : 'Pause new dispatch'}
+            </Button>}
+          </div>
+          {pauseEditor && (
+            <form className="space-y-2" onSubmit={(event) => { event.preventDefault(); void applyDispatchPause() }}>
+              <Label htmlFor="dispatch-pause-reason">Reason</Label>
+              <Input id="dispatch-pause-reason" maxLength={500} required disabled={pauseSaving}
+                value={pauseReason} onChange={(event) => setPauseReason(event.target.value)} />
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" disabled={pauseSaving || !pauseReason.trim()}>
+                  {preset.dispatch_paused ? 'Resume dispatch' : 'Pause dispatch'}
+                </Button>
+                <Button type="button" variant="outline" disabled={pauseSaving}
+                  onClick={() => { setPauseEditor(false); setPauseReason('') }}>Cancel</Button>
+              </div>
+            </form>
+          )}
+        </CardContent>
+      </Card>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -259,13 +306,34 @@ export function AutonomyPanel({
                     {!scope.enabled ? 'Off' : preset.autonomy_enabled ? 'On' : 'Off · team autonomy off'}
                   </Badge>
                 </div>
-                <Link className="font-medium underline underline-offset-4" to={`/repositories/${scope.id}`} aria-label={`Manage ${scope.repo_owner}/${scope.repo_name}`}>Manage ›</Link>
+                <div className="flex flex-wrap gap-x-3 gap-y-1">
+                  <Link className="font-medium underline underline-offset-4" to={`/repositories/${scope.id}`} aria-label={`Manage ${scope.repo_owner}/${scope.repo_name}`}>Manage ›</Link>
+                  <Link className="font-medium underline underline-offset-4" to={`/repositories/${scope.id}#workspaces`} aria-label={`Workspaces for ${scope.repo_owner}/${scope.repo_name}`}>Workspaces ›</Link>
+                </div>
               </div>
               <BacklogCoordination scopeId={scope.id} withOperatorToken={withOperatorToken} />
             </CardContent>
           </Card>
         ))}
       </div>
+
+      {queuedHandoffs.length > 0 && (
+        <section aria-label="Queued handoffs" className="min-w-0 space-y-3 rounded-lg border p-4">
+          <h3 className="font-semibold">Queued handoffs</h3>
+          <ul className="space-y-3">
+            {queuedHandoffs.map((item) => (
+              <li key={item.id} className="min-w-0 space-y-1">
+                <p className="wrap-anywhere text-sm font-medium">
+                  <Link className="underline underline-offset-4" to={`/work/${item.id}`}>#{item.issue_number}</Link>{' '}
+                  {item.issue_title}
+                </p>
+                <QueuedHandoffDetails item={item}
+                  targetName={preset.slots.find((slot) => slot.id === item.handoff_target_slot_id)?.display_name} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <Card className="min-w-0">
         <CardContent className="flex flex-wrap items-center justify-between gap-3 p-4 text-sm">

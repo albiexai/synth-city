@@ -43,7 +43,7 @@ import { fetchCCSessions } from '@/features/cc-bridge/api'
 import type { AgentSession } from '@/features/cc-bridge/types'
 import { TeamMemberPicker } from './TeamMemberPicker'
 import { TeamHeader } from './TeamHeader'
-import { EditTeamPanel } from './EditTeamPanel'
+import { EditTeamPanel, TeamWorkSettingsEditor } from './EditTeamPanel'
 import { TeamMemberRow } from './TeamMemberRow'
 import { TeamProgress } from './TeamProgress'
 import { PROVIDER_IDS, isHiddenByDefault, memberItems, sessionItems, sessionKey, sessionsToSlots, usableSessions } from './teamSources'
@@ -70,9 +70,11 @@ import {
   fetchAgentTeamPresets,
   fetchGithubWorkItems,
   fetchTeamGithubScopes,
+  fetchTeamWorkSettings,
   launchAgentTeam,
   planAgentTeamLaunch,
   reorderAgentTeamSlots,
+  setTeamDispatchPause,
   updateAgentTeamPreset,
   updateAgentTeamLeader,
   updateAgentTeamSlot,
@@ -83,6 +85,8 @@ import type { MailMemberResponse } from '@/types/agentMail'
 import { AgentTeamsHelpDialog } from './AgentTeamsHelpDialog'
 import { ProviderLaunchOptionsFields } from '@/features/providers/ProviderLaunchOptionsFields'
 import { AutonomyPanel, OperatorTokenDialog } from './AutonomyPanel'
+import { SharedOperatorUserWarning } from './SharedOperatorUserWarning'
+import { MilestoneStates } from '@/features/factory/components/MilestoneStates'
 import { HumanActionSummary } from './HumanActionSummary'
 import { TeamSummaryCard } from './TeamSummaryCard'
 import { useAgentActivity } from './useAgentActivity'
@@ -181,6 +185,7 @@ function slotToInput(slot: AgentTeamSlot): AgentTeamSlotInput {
     launch_options: slot.launch_options ?? {},
     area_labels: slot.area_labels ?? [],
     expertise: slot.expertise ?? '',
+    capability_tier: slot.capability_tier ?? null,
     enabled: slot.enabled,
     position: slot.position,
   }
@@ -592,6 +597,23 @@ function SlotDialog({
               <p className="text-xs text-muted-foreground">
                 Mechanical match checked first against incoming GitHub issue labels.
               </p>
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="slot-capability-tier">Capability tier</Label>
+              <Select
+                value={form.capability_tier ?? 'default'}
+                onValueChange={(tier) => update({
+                  capability_tier: tier === 'default' ? null : tier as AgentTeamSlotInput['capability_tier'],
+                })}
+              >
+                <SelectTrigger id="slot-capability-tier"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="default">Default (high)</SelectItem>
+                  <SelectItem value="low">Low</SelectItem>
+                  <SelectItem value="medium">Medium</SelectItem>
+                  <SelectItem value="high">High</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
             <div className="grid gap-2">
               <Label htmlFor="slot-expertise">Expertise</Label>
@@ -1203,6 +1225,18 @@ export function AgentTeamsPage() {
     }
   }
 
+  const setDispatchPause = async (paused: boolean, reason: string, operatorToken: string) => {
+    if (!selectedPreset) return
+    try {
+      const updated = await setTeamDispatchPause(selectedPreset.id, paused, reason, operatorToken)
+      replacePreset(updated)
+      toast.success(paused ? 'Dispatch paused' : 'Dispatch resumed')
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to change dispatch pause')
+      throw error
+    }
+  }
+
   const removeSlot = async (slot: AgentTeamSlot) => {
     try {
       const updated = await withOperatorToken((token) => deleteAgentTeamSlot(slot.id, token))
@@ -1361,6 +1395,7 @@ export function AgentTeamsPage() {
         </div>
       </div>
 
+      <SharedOperatorUserWarning />
       <div className="space-y-4">
         <nav aria-label="Saved teams" className="flex flex-wrap items-center gap-2">
           {presets.length === 0 && <span className="text-sm text-muted-foreground">No teams saved.</span>}
@@ -1411,6 +1446,14 @@ export function AgentTeamsPage() {
                 onSave={savePreset}
                 onDuplicate={duplicatePreset}
                 onDelete={removePreset}
+                workSettings={<TeamWorkSettingsEditor
+                  key={selectedPreset.id}
+                  load={(beforeId) => withOperatorToken((token) => fetchTeamWorkSettings(selectedPreset.id, token, beforeId))}
+                  save={(input) => withOperatorToken(async (token) => {
+                    await updateAgentTeamPreset(selectedPreset.id, input, token)
+                    return fetchTeamWorkSettings(selectedPreset.id, token)
+                  })}
+                />}
               />
 
               <HumanActionSummary key={selectedPreset.id} presetId={selectedPreset.id} onInspectAutonomy={() => setAutonomyTab('autonomy')} />
@@ -1469,7 +1512,8 @@ export function AgentTeamsPage() {
                       </div>
                     </details>
                 </TabsContent>
-                <TabsContent value="autonomy" className="mt-5">
+                <TabsContent value="autonomy" className="mt-5 space-y-5">
+                  <MilestoneStates key={`milestones-${selectedPreset.id}`} teamId={selectedPreset.id} />
                   <AutonomyPanel
                     key={selectedPreset.id}
                     preset={selectedPreset}
@@ -1482,6 +1526,7 @@ export function AgentTeamsPage() {
                     loadError={autonomyDataPresetId === selectedPreset.id ? autonomyLoadError : null}
                     onRefresh={refreshAutonomy}
                     onToggleAutonomy={toggleAutonomy}
+                    onSetDispatchPause={setDispatchPause}
                   />
                 </TabsContent>
               </Tabs>

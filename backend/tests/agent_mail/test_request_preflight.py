@@ -29,7 +29,7 @@ from tests.agent_teams.test_scope_amendments import amendment, healthy_attempt  
 
 URL = "/api/v1/agent-mail/preflight-request"
 SCOPE = SimpleNamespace(max_scope_paths=32, max_scope_commands=16, max_failed_heads_per_revision=2,
-                        max_item_effort_minutes=60)
+                        max_item_effort_minutes=60, max_companion_paths=32)
 IMPLEMENTATION = ["edit_production", "push_pr_head", "request_verification"]
 FALLBACK = {"target": "hosted_ci", "if_missing": "install_temporarily", "package": "ruff", "revert_required": True}
 
@@ -162,9 +162,9 @@ def test_companions_the_server_adds_are_warned_and_counted_on_their_own_bound(mo
     assert [w.code for w in result.warnings] == ["companion_paths_added"]
     assert "docs/guide.md" in result.warnings[0].message
     # #1039: companions do not use up the scope's path limit; room for the one named path is enough.
-    tight = SimpleNamespace(max_scope_paths=1, max_scope_commands=16, max_failed_heads_per_revision=2)
+    tight = SimpleNamespace(**(vars(SCOPE) | {"max_scope_paths": 1, "max_companion_paths": 2}))
     assert request_preflight.preflight("continuation", **continuation(scope=tight)).ok
-    monkeypatch.setattr(request_preflight.companion_paths, "MAX_COMPANION_PATHS", 1)  # their own bound still holds
+    tight.max_companion_paths = 1
     over = request_preflight.preflight("continuation", **continuation(scope=tight))
     assert "continuation_path_limit_exceeded" in codes(over)
 
@@ -610,13 +610,55 @@ async def test_an_initial_plan_summary_over_the_submit_limit_is_a_problem(client
     assert (await client.post(URL, headers=headers, json={**request, "summary": "x" * 12000})).json()["passed"] is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("upper", "code"), [
+    (45, None), (45.5, "plan_estimate_exceeds_limit"), (121, "effort_estimate_exceeds_ceiling"),
+])
+async def test_initial_plan_estimate_limit_matches_submission(client, db, upper, code):
+    item, _members, tokens = await _dispatch_approval_fixture(db)
+    scope = await db.get(TeamGithubScope, item.scope_id)
+    scope.max_plan_estimate_minutes = 45
+    await db.commit()
+    headers = {"X-Synth-City-Session-Token": tokens[1]}
+    payload = {
+        "work_item_id": item.id, "dispatch_nonce": item.dispatch_nonce, "summary": "Plan",
+        "plan_metadata": {"allowed_paths": ["src/a.py"], "estimate_active_minutes": {"low": 15, "high": upper}},
+    }
+    approvals = select(func.count()).select_from(GithubApprovalRequest)
+    messages = select(func.count()).select_from(MailMessage)
+    before = (await db.scalar(approvals), await db.scalar(messages))
+    check = (await client.post(URL, headers=headers, json={
+        **payload, "kind": "initial_plan", "estimate_active_minutes": 20,
+    })).json()
+    assert check["passed"] == (code is None)
+    assert (await db.scalar(approvals), await db.scalar(messages)) == before
+
+    result = await client.post("/api/v1/agent-mail/approval-requests", headers=headers, json=payload)
+    if code is None:
+        assert result.status_code == 200
+        await db.refresh(item)
+        assert item.effort_limit_minutes == 45
+    else:
+        problem, = check["problems"]
+        assert (problem["code"], problem["field"]) == (code, "plan_metadata.estimate_active_minutes")
+        assert result.status_code == 400
+        detail = result.json()["detail"]
+        if code == "plan_estimate_exceeds_limit":
+            assert detail == {"code": code, "message": problem["message"]}
+            assert "Split the issue" in detail["message"] and "45" in detail["message"]
+        else:
+            assert detail == code
+        assert (await db.scalar(approvals), await db.scalar(messages)) == before
+        await db.refresh(item)
+        assert item.effort_limit_minutes is None
+
+
 COMPANION = lambda paths, mapping=None: ["docs/guide.md"]  # noqa: E731
 
 
 def test_a_bad_action_list_does_not_hide_the_companion_path_limit(monkeypatch):
     monkeypatch.setattr(request_preflight.companion_paths, "companions_for", COMPANION)
-    monkeypatch.setattr(request_preflight.companion_paths, "MAX_COMPANION_PATHS", 0)  # #1039: the companion bound
-    tight = SimpleNamespace(max_scope_paths=1, max_scope_commands=16, max_failed_heads_per_revision=2)
+    tight = SimpleNamespace(**(vars(SCOPE) | {"max_scope_paths": 1, "max_companion_paths": 0}))
     for kind, values in (("continuation", continuation(allowed_actions=["edit_production"], scope=tight)),
                          ("scope_amendment", amendment_values(allowed_actions=["edit_tests"], scope=tight))):
         found = codes(request_preflight.preflight(kind, **values))

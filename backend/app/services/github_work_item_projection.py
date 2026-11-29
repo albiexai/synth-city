@@ -6,16 +6,47 @@ apply their separately reviewed field allowlist in factory_projection_service.
 from __future__ import annotations
 from typing import NamedTuple
 from fastapi import HTTPException
+from pydantic import ValidationError
 from app.services.factory_delivery_policy import effective_policy
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import GithubApprovalRequest, GithubAttemptScopeRevision, GithubWorkItem, GithubWorkspace, TeamGithubScope
-from app.models.schemas import GithubWorkItemResponse
-from app.services.github_approval_service import CONTINUABLE_ESCALATIONS
-from app.services.github_dispatch_service import github_dispatch_service
+from app.models.schemas import GithubWorkItemResponse, InitialPathComparison
+from app.services.github_approval_service import continuation_reasons
+from app.services.github_dispatch_difficulty import project_issue_difficulty
+from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL, github_dispatch_service
+from app.services.github_effort_limit_service import effort_limit_service
 from app.services.github_rate_limit_service import github_rate_limit_service
+from app.services.github_workspace_readiness import work_item_workspace_wait_reason
 from app.services import required_ci_attention
+
+
+def work_item_path_comparison(item: GithubWorkItem) -> InitialPathComparison | None:
+    """Read the last complete comparison if its observed head still applies."""
+    readiness = item.initial_paths_readiness or {}
+    if (item.active_scope_revision or item.pr_number is None or not isinstance(readiness, dict)
+            or readiness.get("head") != item.verification_head_sha):
+        return None
+    data = readiness.get("comparison")
+    if not isinstance(data, dict) or data.get("head_sha") != readiness.get("head") or data.get("base_sha") != readiness.get("base"):
+        return None
+    try:
+        return InitialPathComparison.model_validate(data)
+    except ValidationError:
+        return None
+
+
+def _work_item_status_note(item: GithubWorkItem) -> str | None:
+    status = github_rate_limit_service.work_item_note(item.dispatch_status, item.status_note)
+    readiness = item.initial_paths_readiness or {}
+    if (item.active_scope_revision or item.dispatch_status not in {"verifying", "ready_for_review"}
+            or readiness.get("head") != item.verification_head_sha):
+        return status
+    note = readiness.get("note")
+    if note and note != status:
+        return f"{note}\n{status}" if status else note
+    return status
 
 
 def _work_item_response(
@@ -47,7 +78,7 @@ def _work_item_response(
         continuation_block_code = None
     elif item.dispatch_status != "escalated":
         continuation_block_code = "continuation_not_escalated"
-    elif item.escalation_reason not in CONTINUABLE_ESCALATIONS:
+    elif item.escalation_reason not in continuation_reasons(scope):
         continuation_block_code = "continuation_reason_not_allowed"
     elif item.pr_number is None:
         continuation_block_code = "continuation_pr_required"
@@ -60,6 +91,7 @@ def _work_item_response(
         continuation_block_code = "continuation_budget_exhausted"
     else:
         continuation_block_code = None
+    handoff_expiry = item.handoff_expires_at if item.handoff_state == "queued" else None
     return GithubWorkItemResponse(
         id=item.id,
         scope_id=item.scope_id,
@@ -72,13 +104,17 @@ def _work_item_response(
         issue_url=item.issue_url,
         github_updated_at=item.github_updated_at,
         issue_type=item.issue_type,
+        difficulty_provenance=project_issue_difficulty(item),
         dispatch_status=item.dispatch_status,
         pending_reason=item.pending_reason,
+        workspace_wait_reason=work_item_workspace_wait_reason(item),
         launch_id=item.launch_id,
         owner_slot_id=item.owner_slot_id,
         routing_method=item.routing_method,
         handoff_state=item.handoff_state,
         handoff_target_slot_id=item.handoff_target_slot_id,
+        handoff_queued_at=handoff_expiry - HANDOFF_QUEUE_TTL if handoff_expiry else None,
+        handoff_expires_at=handoff_expiry,
         approval_round_count=item.approval_round_count,
         ack_approver_member_id=item.ack_approver_member_id,
         ack_evidence_message_id=item.ack_evidence_message_id,
@@ -91,11 +127,18 @@ def _work_item_response(
         last_verified_sha=item.last_verified_sha,
         retry_requested_at=item.retry_requested_at,
         escalation_reason=item.escalation_reason,
-        status_note=github_rate_limit_service.work_item_note(item.dispatch_status, item.status_note),
+        status_note=_work_item_status_note(item),
         checks_unavailable_since=item.checks_unavailable_since,
         checks_unavailable_reason=(required_ci_attention.safe_reason(item.checks_unavailable_reason)
                                    if item.checks_unavailable_since is not None else None),
         required_ci_unreadable=required_ci_attention.signal(item),
+        scope_default_effort_limit_minutes=(
+            item.effort_limit_minutes if item.effort_estimate_minutes is None else None
+        ),
+        plan_estimate_minutes=item.effort_estimate_minutes,
+        plan_limit_minutes=(
+            effort_limit_service.plan_estimate_limit(scope) if item.effort_estimate_minutes is not None else None
+        ),
         auto_merged_at=item.auto_merged_at,
         active_scope_revision=item.active_scope_revision,
         active_scope_summary=(

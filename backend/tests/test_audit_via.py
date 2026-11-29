@@ -1,4 +1,4 @@
-"""#945 slice 1: an audited settings change records how it was made, not only that the operator made it.
+"""Operator write attribution and the Director-action boundary.
 
 The operator key stays the authority for the write. ``via`` is attribution: ``mail_tool`` is a fact the server derives from a
 validated Mail session; ``ui`` and ``api`` are labels from the browser's Origin header and are not proof of who called. A bad
@@ -9,17 +9,23 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import Depends, FastAPI
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.api.v1 import factory_maintenance
 from app.config import settings
 from app.database import Base, get_db
 from app.main import app
-from app.models.database import AgentTeamPreset, FactoryAuditEvent, MailAgentSession
+from app.models.database import (
+    AgentTeamPreset, FactoryAuditEvent, GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession,
+    TeamGithubScope,
+)
 from app.models.schemas import MailAgentRegisterRequest
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
@@ -28,6 +34,7 @@ OPERATOR_KEY = "audit-via-test-operator-key"
 SESSION_TOKEN = "audit-via-test-session-token"
 UI_ORIGIN = "http://localhost:5173"
 PATH = "/api/v1/agent-teams/presets"
+MAIL_REFUSAL = "director_action_not_via_mail"
 
 
 @pytest_asyncio.fixture
@@ -83,6 +90,128 @@ async def _events(db, preset, kind="policy_change"):
 
 async def _campaign(client, preset, milestone="v4.2", **headers):
     return await client.patch(f"{PATH}/{preset.id}", json={"backlog_milestone": milestone}, headers=headers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method,path,body,event_kind",
+    [
+        ("PUT", "agent-teams/presets/{preset}/supervisor", {"actor_id": None}, "policy_change"),
+        ("PUT", "agent-teams/presets/{preset}/dispatch-pause", {"paused": True, "reason": "test"}, "policy_change"),
+        ("PUT", "agent-teams/presets/{preset}/leader", {
+            "leader_slot_id": 99, "expected_updated_at": "2026-01-01T00:00:00Z", "reason": "test",
+        }, "leader_assignment"),
+        ("PATCH", "agent-teams/github-scopes/{scope}", {"base_ref": "origin/new-base"}, "policy_change"),
+        ("PATCH", "agent-teams/github-scopes/{scope}/continuation-policy", {
+            "continuation_enabled": True, "max_continuation_revisions": 2, "max_continuation_failed_heads": 3,
+            "max_failed_heads_per_revision": 1, "max_scope_paths": 8, "max_scope_commands": 4,
+        }, "policy_change"),
+        ("POST", "agent-teams/github-scopes/{scope}/workspaces/{workspace}/force-release", {
+            "force": True, "expected_leased_at": "2026-01-01T00:00:00Z", "reason": "test",
+        }, "workspace_release"),
+        ("POST", "agent-teams/github-work-items/{item}/abandon", {"reason": "test"}, "operator_escalation"),
+        ("POST", "agent-teams/presets/{preset}/work-items/{item}/resume-attempt",
+         {"resume": True}, "prepared_attempt_resume"),
+        ("POST", "agent-teams/github-work-items/{item}/approval-requests/{request}/cancel",
+         {"cancel": True, "dispatch_nonce": "test-nonce", "reason": "test"}, "recovery_cancellation"),
+        ("POST", "agent-teams/github-work-items/{item}/continuation-requests/{request}/cancel",
+         {}, "request_cancellation"),
+        ("POST", "agent-teams/github-work-items/{item}/scope-revisions/1/checkpoint-release",
+         {"release": True, "dispatch_nonce": "test-nonce", "approval_request_id": 1, "stage": "ack"},
+         "recovery_checkpoint_release"),
+        ("POST", "agent-teams/github-work-items/{item}/scope-revisions/1/cancel",
+         {"cancel": True, "dispatch_nonce": "test-nonce", "reason": "test"}, "recovery_cancellation"),
+        ("POST", "factory/review-acceptances", {
+            "declaration_id": "via-test-review", "work_item_id": 999,
+            "attempt": "item:999:launch:None:revision:None", "artifact": "example/audit/pull/1",
+            "version": "a" * 40, "reviewer": "Independent reviewer", "reviewer_kind": "human",
+            "independent": True, "decision": "accepted", "occurred_at": "2026-01-01T00:00:00Z",
+            "source_kind": "operator_attested", "source_ref": "test",
+        }, "review_acceptance_declared"),
+    ],
+)
+async def test_operator_route_audit_event_has_the_request_access_path(
+    client, db, preset, tmp_path, method, path, body, event_kind,
+):
+    scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name="audit", repo_path="/tmp/audit")
+    db.add(scope)
+    await db.flush()
+    item = GithubWorkItem(scope_id=scope.id, issue_number=1, issue_title="Audit", issue_url="https://example.invalid/1",
+                          github_updated_at=datetime(2026, 1, 1), dispatch_status="pending")
+    workspace = GithubWorkspace(scope_id=scope.id, path="/tmp/audit-ws", kind="primary")
+    db.add_all((item, workspace))
+    await db.commit()
+    request_id = None
+    if "{request}" in path:
+        member = (await _session(db, tmp_path)).member_id
+        request = GithubApprovalRequest(
+            work_item_id=item.id, dispatch_nonce="test-nonce", approval_round=1, request_fingerprint="test",
+            owner_member_id=member, leader_member_id=member,
+            request_kind="initial_plan" if "/approval-requests/" in path else "continuation",
+        )
+        db.add(request)
+        await db.commit()
+        request_id = request.id
+    url = path.format(preset=preset.id, scope=scope.id, item=item.id, workspace=workspace.id, request=request_id)
+    response = await client.request(method, f"/api/v1/{url}", json=body, headers={"Origin": UI_ORIGIN})
+    assert response.status_code in (200, 201, 409), response.text
+    events = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == event_kind))).all()
+    assert events
+    if url.endswith("/dispatch-pause"):
+        assert response.status_code == 200
+        assert [event.action_outcome for event in events] == ["applied"]
+    assert {(event.actor_kind, event.via, event.actor_session_id) for event in events} == {("operator", "ui", None)}
+
+
+@pytest.mark.asyncio
+async def test_force_release_records_the_validated_mail_path_on_success(client, db, preset, tmp_path):
+    session = await _session(db, tmp_path)
+    scope = TeamGithubScope(preset_id=preset.id, repo_owner="example", repo_name="audit", repo_path=str(tmp_path))
+    db.add(scope)
+    await db.flush()
+    leased_at = datetime(2026, 1, 1)
+    item = GithubWorkItem(scope_id=scope.id, issue_number=1, issue_title="Audit", issue_url="https://example.invalid/1",
+                          github_updated_at=leased_at, dispatch_status="merged")
+    db.add(item)
+    await db.flush()
+    workspace = GithubWorkspace(scope_id=scope.id, path=str(tmp_path), kind="primary",
+                                leased_item_id=item.id, leased_at=leased_at, lease_token="synthetic-lease")
+    db.add(workspace)
+    await db.commit()
+    response = await client.post(
+        f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces/{workspace.id}/force-release",
+        json={"force": True, "expected_leased_at": "2026-01-01T00:00:00Z", "reason": "test"},
+        headers={"Origin": UI_ORIGIN, "X-Synth-City-Session-Token": SESSION_TOKEN},
+    )
+    assert response.status_code == 200, response.text
+    (event,) = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "workspace_release"))).all()
+    assert (event.action_outcome, event.actor_kind, event.via, event.actor_session_id) == (
+        "applied", "operator", "mail_tool", session.id,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint,service,body",
+    [
+        ("end-stopped", "end_stopped_item", {
+            "operation_id": "test", "expected_dispatch_generation": None, "expected_scope_revision": 0,
+            "outcome": "deferred", "target_milestone": "v4.5", "reason": "test",
+        }),
+        ("terminal-revisions/1/reconcile", "reconcile_terminal_revision", {
+            "operation_id": "test", "expected_context_sha256": "a" * 64, "reason": "test",
+        }),
+        ("resume-observation", "resume_observation_pause", {"pause_id": 1, "reason": "test"}),
+    ],
+)
+async def test_maintenance_operator_routes_forward_the_audit_actor(client, preset, monkeypatch, endpoint, service, body):
+    monkeypatch.setattr(factory_maintenance, "context", AsyncMock(return_value=(None, None)))
+    handler = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(factory_maintenance, service, handler)
+    response = await client.post(f"{PATH}/{preset.id}/work-items/1/{endpoint}", json=body)
+    assert response.status_code == 200, response.text
+    handler.assert_awaited_once()
+    assert handler.await_args.kwargs["actor"] == audit.derive_actor(actor_kind="operator", via="api")
 
 
 # --- derive_actor ---------------------------------------------------------------------------------------------------------
@@ -148,13 +277,23 @@ async def test_a_campaign_change_records_the_label_from_the_origin(client, db, p
 
 
 @pytest.mark.asyncio
-async def test_the_same_change_through_a_ui_and_through_a_mail_session_records_different_paths(client, db, preset, tmp_path):
+@pytest.mark.parametrize("operator_key", ["", "wrong-key", OPERATOR_KEY])
+async def test_campaign_update_through_mail_is_refused_and_audited(client, db, preset, tmp_path, operator_key):
     session = await _session(db, tmp_path)
     await _campaign(client, preset, "v4.2", Origin=UI_ORIGIN)
-    await _campaign(client, preset, "v4.3", **{"X-Synth-City-Session-Token": SESSION_TOKEN})
+    response = await _campaign(client, preset, "v4.3", **{
+        "X-Synth-City-Session-Token": SESSION_TOKEN, "X-Synth-City-Operator-Token": operator_key,
+    })
+    assert response.status_code == 403 and response.json()["detail"]["code"] == MAIL_REFUSAL
+    assert "UI" in response.json()["detail"]["message"]
+    await db.refresh(preset)
+    assert preset.backlog_milestone == "v4.2"
     ui, tool = await _events(db, preset)
     assert (ui.via, ui.actor_session_id) == ("ui", None)
-    assert (tool.via, tool.actor_session_id, tool.actor_member_id, tool.actor_kind) == ("mail_tool", session.id, None, "operator")
+    assert (tool.via, tool.actor_session_id) == ("mail_tool", session.id)
+    expected_actor = ("operator", None) if operator_key == OPERATOR_KEY else ("member", session.member_id)
+    assert (tool.actor_kind, tool.actor_member_id) == expected_actor
+    assert tool.action_outcome == "rejected" and tool.sanitized_reason == MAIL_REFUSAL
 
 
 @pytest.mark.asyncio
@@ -163,7 +302,8 @@ async def test_a_valid_session_wins_over_the_origin_and_caller_claims_are_never_
     response = await client.patch(
         f"{PATH}/{preset.id}", json={"backlog_milestone": "v4.2", "actor_session_id": 999, "via": "ui"},
         headers={"X-Synth-City-Session-Token": SESSION_TOKEN, "Origin": UI_ORIGIN, "X-Synth-City-Session-Id": "999"})
-    assert response.status_code == 200
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == MAIL_REFUSAL
     (event,) = await _events(db, preset)
     assert (event.via, event.actor_session_id) == ("mail_tool", session.id)
 
@@ -196,7 +336,7 @@ async def test_a_role_bearing_session_is_attributed_only_while_its_pane_is_alive
     monkeypatch.setattr(deps.peer_process, "pane_is_alive", lambda pid, start: pane_alive)
     session = await _session(db, tmp_path, team_slot_id=999, bound_pane_pid=424242, bound_pane_proc_start="fake-start")
     response = await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
-    assert response.status_code == 200
+    assert response.status_code == (403 if expected == "mail_tool" else 200)
     (event,) = await _events(db, preset)
     assert event.via == expected
     assert event.actor_session_id == (session.id if expected == "mail_tool" else None)
@@ -216,7 +356,8 @@ async def test_a_role_bearing_session_without_a_recorded_pane_is_unattributed(cl
 async def test_a_valid_session_is_attributed_under_either_setting(client, db, preset, tmp_path, monkeypatch, strict):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", strict)
     session = await _session(db, tmp_path)
-    await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
+    response = await _campaign(client, preset, **{"X-Synth-City-Session-Token": SESSION_TOKEN})
+    assert response.status_code == 403
     (event,) = await _events(db, preset)
     assert (event.via, event.actor_session_id) == ("mail_tool", session.id)
 
@@ -240,11 +381,13 @@ async def _refusals(db, preset):
 @pytest.mark.parametrize("token,flagged", [("bad-token", True), (SESSION_TOKEN, False)])
 async def test_the_refusal_observation_keeps_the_bounded_invalid_session_flag(
         client, db, preset, tmp_path, token, flagged):
-    """Review 5930749403, P3: the refused autonomy change records how it arrived; the policy refusal is unchanged."""
+    """A valid Mail session is stopped before business rules; invalid attribution stays advisory."""
     session = await _session(db, tmp_path)
     response = await client.patch(f"{PATH}/{preset.id}", json={"autonomy_enabled": True},
                                   headers={"X-Synth-City-Session-Token": token, "Origin": UI_ORIGIN})
-    assert response.status_code == 400 and "leader_assignment_required" in response.text
+    assert response.status_code == (400 if flagged else 403)
+    reason = "leader_assignment_required" if flagged else MAIL_REFUSAL
+    assert reason in response.text
     await db.refresh(preset)
     assert preset.autonomy_enabled is not True
     (event,) = await _refusals(db, preset)
@@ -266,8 +409,7 @@ async def test_the_route_function_still_works_when_called_directly_without_a_con
 
 
 @pytest.mark.asyncio
-async def test_the_operator_key_is_still_required_whatever_the_session_says(client, db, preset, tmp_path):
-    await _session(db, tmp_path)
+async def test_an_invalid_session_does_not_remove_the_operator_requirement(client, db, preset):
     response = await client.patch(f"{PATH}/{preset.id}", json={"backlog_milestone": "v4.2"},
                                   headers={"X-Synth-City-Operator-Token": "wrong", "X-Synth-City-Session-Token": SESSION_TOKEN})
     assert response.status_code == 401 and response.json()["detail"] == "operator_token_invalid"
@@ -286,11 +428,123 @@ async def test_a_campaign_change_records_one_event_only_when_a_field_changes(cli
 
 
 @pytest.mark.asyncio
-async def test_the_autonomy_event_also_records_the_path(client, db, preset):
-    response = await client.patch(f"{PATH}/{preset.id}", json={"autonomy_enabled": False}, headers={"Origin": UI_ORIGIN})
+async def test_turning_off_autonomy_and_updating_parent_link_stay_available(client, db, preset, tmp_path):
+    await _session(db, tmp_path)
+    link = "https://github.com/fixture/repo/issues/42"
+    response = await client.patch(f"{PATH}/{preset.id}", json={"autonomy_enabled": False, "parent_issue_url": link},
+                                  headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
     assert response.status_code == 200
+    assert response.json()["parent_issue_url"] == link
     (event,) = await _events(db, preset)
-    assert event.after_values == {"autonomy_enabled": False} and event.via == "ui"
+    assert event.after_values == {"autonomy_enabled": False} and event.via == "mail_tool"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{"backlog_milestone": None}, {"planned_decisions": None},
+                                      {"autonomy_enabled": True, "name": "Must not be saved"}])
+async def test_mixed_preset_patch_refuses_director_fields_before_any_change(client, db, preset, tmp_path, payload):
+    await _session(db, tmp_path)
+    response = await client.patch(f"{PATH}/{preset.id}", json=payload,
+                                  headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    assert response.status_code == 403 and response.json()["detail"]["code"] == MAIL_REFUSAL
+    await db.refresh(preset)
+    assert preset.name == "Audit via" and not preset.autonomy_enabled
+
+
+@pytest.mark.asyncio
+async def test_preset_patch_requires_operator_when_attribution_is_unavailable(client, db, preset, monkeypatch):
+    from app.api.v1.deps import operator_write_context
+
+    async def unavailable_context():
+        return None
+
+    monkeypatch.setitem(app.dependency_overrides, operator_write_context, unavailable_context)
+    response = await _campaign(client, preset, **{"X-Synth-City-Operator-Token": ""})
+    assert response.status_code == 401
+    assert response.json()["detail"] == "operator_token_required"
+    await db.refresh(preset)
+    assert preset.backlog_milestone is None
+
+
+@pytest.mark.asyncio
+async def test_oversized_preset_id_still_gets_an_audited_mail_refusal(client, db, tmp_path):
+    session = await _session(db, tmp_path)
+    response = await client.patch(
+        f"{PATH}/{2**63}", json={"backlog_milestone": "v4.4"},
+        headers={"X-Synth-City-Session-Token": SESSION_TOKEN, "X-Synth-City-Operator-Token": ""},
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == MAIL_REFUSAL
+    event = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.sanitized_reason == MAIL_REFUSAL,
+    ))).one()
+    assert event.team_preset_id is None
+    assert (event.via, event.actor_kind, event.actor_session_id) == ("mail_tool", "member", session.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operator_key", ["", OPERATOR_KEY])
+@pytest.mark.parametrize("method,path,body", [
+    ("POST", "/presets", {"name": "Director fixture"}),
+    ("POST", "/presets/from-agent-mail", {"name": "Mail import fixture", "member_ids": [999]}),
+    ("POST", "/presets/from-agent-bridge", {"name": "Bridge import fixture"}),
+    ("POST", "/presets/999/duplicate", {"name": "Copy fixture"}),
+    ("DELETE", "/presets/999", None),
+    ("PUT", "/presets/999/leader", {"leader_slot_id": 1, "reason": "Fixture",
+                                    "expected_updated_at": "2026-01-01T00:00:00Z"}),
+    ("POST", "/presets/999/slots", {"display_name": "Fixture", "provider": "codex-cli", "repo_path": "/fixture"}),
+    ("PATCH", "/slots/999", {"launch_options": {"model": "fixture-model"}}),
+    ("DELETE", "/slots/999", None),
+    ("POST", "/presets/999/slots/reorder", {"slot_ids": [1]}),
+    ("POST", "/presets/999/github-scopes", {"repo_owner": "fixture", "repo_name": "repo", "repo_path": "/fixture"}),
+    ("PATCH", "/github-scopes/999", {"max_auto_merges_per_day": 2, "merge_policy": "auto"}),
+    ("PATCH", "/github-scopes/999/continuation-policy", {"continuation_enabled": True,
+        "max_continuation_revisions": 1, "max_continuation_failed_heads": 1, "max_failed_heads_per_revision": 1,
+        "max_scope_paths": 1, "max_scope_commands": 1}),
+    ("PATCH", "/github-scopes/999/delivery-policy", {"expected_revision": 1, "policy": {}, "reason": "Fixture"}),
+    ("PATCH", "/github-work-items/999/delivery-policy", {"expected_dispatch_nonce": "fixture",
+        "expected_scope_revision": 0, "target_policy_revision": 1, "reason": "Fixture"}),
+    ("PUT", "/presets/999/supervisor", {"actor_id": None}),
+])
+async def test_director_routes_reject_a_current_mail_session(client, db, tmp_path, method, path, body, operator_key):
+    session = await _session(db, tmp_path)
+    path = "/api/v1/agent-teams" + path
+    refused = await client.request(method, path, json=body,
+                                   headers={"X-Synth-City-Session-Token": SESSION_TOKEN,
+                                            "X-Synth-City-Operator-Token": operator_key})
+    assert refused.status_code == 403 and refused.json()["detail"]["code"] == MAIL_REFUSAL
+    audit_event = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.sanitized_reason == MAIL_REFUSAL))).one()
+    assert (audit_event.via, audit_event.actor_session_id, audit_event.action_outcome) == ("mail_tool", session.id, "rejected")
+    assert audit_event.actor_kind == ("operator" if operator_key else "member")
+    # The synthetic target can be absent. A request without Mail reaches the route's normal result.
+    direct = await client.request(method, path, json=body)
+    assert direct.status_code in {200, 204, 400, 404}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,expected", [({}, 400), ({"confirm": "wrong"}, 400),
+                                           ({"confirm": 42}, 400), ({"confirm": "fixture-setting"}, 200)])
+async def test_typed_director_confirmation_uses_the_top_level_action_name(db, monkeypatch, body, expected):
+    from app.api.v1.deps import require_director_action
+
+    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+    fixture = FastAPI()
+
+    async def fixture_db():
+        yield db
+
+    fixture.dependency_overrides[get_db] = fixture_db
+
+    @fixture.post("/confirmation", dependencies=[Depends(require_director_action(confirm="fixture-setting"))])
+    async def confirmation(payload: dict):
+        return {"confirmed": payload["confirm"]}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=fixture), base_url="http://fixture") as client:
+        response = await client.post("/confirmation", json=body, headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    assert response.status_code == expected
+    assert response.json() == ({"confirmed": "fixture-setting"} if expected == 200 else
+                               {"detail": {"code": "director_confirmation_required", "confirm": "fixture-setting"}})
 
 
 @pytest.mark.asyncio

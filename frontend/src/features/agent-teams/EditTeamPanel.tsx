@@ -1,10 +1,12 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Copy, Save, Trash2 } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import { formatServerTime } from '@/lib/serverTime'
+import type { TeamWorkSettings, TeamWorkSettingsResponse } from '@/types/agentTeams'
 
 /**
  * The only place on the team page with editable team fields. It opens in the
@@ -22,6 +24,7 @@ export function EditTeamPanel({
   onSave,
   onDuplicate,
   onDelete,
+  workSettings,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -33,6 +36,7 @@ export function EditTeamPanel({
   onSave: () => Promise<boolean>
   onDuplicate: () => Promise<boolean>
   onDelete: () => Promise<boolean>
+  workSettings?: ReactNode
 }) {
   const [busy, setBusy] = useState(false)
   if (!open) return null
@@ -66,6 +70,7 @@ export function EditTeamPanel({
           />
         </div>
       </div>
+      {workSettings}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex gap-2">
           <Button variant="outline" disabled={busy} onClick={() => void run(onDuplicate)}>
@@ -90,6 +95,113 @@ export function EditTeamPanel({
           </Button>
         </div>
       </div>
+    </section>
+  )
+}
+
+const timers = [
+  ['mail_request_unanswered_seconds', 'Unanswered Mail timeout', 60, 86400],
+  ['github_team_idle_timeout_seconds', 'Team idle timeout', 30, 86400],
+  ['github_owner_idle_timeout_seconds', 'Owner idle timeout', 60, 86400],
+  ['github_nudge_grace_seconds', 'Nudge grace', 30, 3600],
+  ['wake_followup_delay_seconds', 'Wake follow-up delay', 30, 3600],
+] as const
+const toggles = [
+  ['github_publish_summaries_enabled', 'Publish GitHub summaries'],
+  ['wake_followup_enabled', 'Wake follow-up'],
+] as const
+const labels = Object.fromEntries([...timers, ...toggles].map(([field, label]) => [field, label]))
+
+function settingText(value: unknown) {
+  if (typeof value === 'boolean') return value ? 'On' : 'Off'
+  return typeof value === 'number' ? `${value} s` : 'Installation default'
+}
+
+export function TeamWorkSettingsEditor({ load, save }: {
+  load: (beforeId?: number) => Promise<TeamWorkSettingsResponse>
+  save: (input: Partial<TeamWorkSettings>) => Promise<TeamWorkSettingsResponse>
+}) {
+  const [data, setData] = useState<TeamWorkSettingsResponse>()
+  const [draft, setDraft] = useState<Partial<TeamWorkSettings>>({})
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const run = async (action: () => Promise<TeamWorkSettingsResponse>, append = false) => {
+    setBusy(true)
+    setError('')
+    try {
+      const next = await action()
+      setData(append && data ? { ...data, history: [...data.history, ...next.history], next_before_id: next.next_before_id } : next)
+      if (!append) setDraft({})
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not load or save work settings.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  const effective = (key: keyof TeamWorkSettings) => data && (
+    <span className="text-xs text-muted-foreground">
+      In effect {settingText(data.overrides[key] ?? data.defaults[key])} · {data.overrides[key] == null ? 'Installation default' : 'Team override'}
+    </span>
+  )
+  return (
+    <section aria-label="Team work settings" className="space-y-3 border-t pt-4">
+      <h4 className="text-sm font-semibold">Work settings</h4>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {!data ? (
+        <Button type="button" variant="outline" disabled={busy} onClick={() => void run(load)}>Load work settings</Button>
+      ) : (
+        <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void run(() => save(draft)) }}>
+          <fieldset disabled={busy} className="grid gap-3 sm:grid-cols-2">
+            {timers.map(([key, label, minimum, maximum]) => (
+              <div key={key} className="grid gap-1">
+                <Label htmlFor={key}>{label} (seconds)</Label>
+                <Input id={key} type="number" min={minimum} max={maximum}
+                  placeholder={String(data.defaults[key])}
+                  value={(draft[key] === undefined ? data.overrides[key] : draft[key]) ?? ''}
+                  onChange={(event) => setDraft({ ...draft, [key]: event.target.value === '' ? null : event.target.valueAsNumber })} />
+                {effective(key)}
+              </div>
+            ))}
+            {toggles.map(([key, label]) => {
+              const value = draft[key] === undefined ? data.overrides[key] : draft[key]
+              return (
+                <div key={key} className="grid gap-1">
+                  <Label htmlFor={key}>{label}</Label>
+                  <select id={key} className="h-9 rounded-md border bg-background px-2 text-sm"
+                    value={value == null ? '' : String(value)}
+                    onChange={(event) => setDraft({ ...draft, [key]: event.target.value === '' ? null : event.target.value === 'true' })}>
+                    <option value="">Installation default</option>
+                    <option value="true">On</option>
+                    <option value="false">Off</option>
+                  </select>
+                  {effective(key)}
+                </div>
+              )
+            })}
+          </fieldset>
+          <p className="text-xs text-muted-foreground">Clear a delay or timeout to use the installation default.</p>
+          <Button type="submit" disabled={busy || !Object.keys(draft).length}>Save work settings</Button>
+          <details className="space-y-2 text-sm">
+            <summary className="cursor-pointer font-medium">Work settings history</summary>
+            {data.history.length ? (
+              <ul className="space-y-2">
+                {data.history.map((entry) => (
+                  <li key={entry.event_id} className="break-words">
+                    {formatServerTime(entry.occurred_at)} · {entry.actor_reference ?? entry.actor_kind}
+                    {Object.entries(entry.changes).map(([name, change]) => (
+                      <div key={name}>{labels[name]} · {settingText(change.before)} → {settingText(change.after)}</div>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+            ) : <p>No work settings changes yet.</p>}
+            {data.next_before_id != null && (
+              <Button type="button" variant="outline" disabled={busy}
+                onClick={() => void run(() => load(data.next_before_id ?? undefined), true)}>Older changes</Button>
+            )}
+          </details>
+        </form>
+      )}
     </section>
   )
 }

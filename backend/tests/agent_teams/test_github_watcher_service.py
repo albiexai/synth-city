@@ -1,11 +1,14 @@
 """GitHub client + watcher service tests."""
+import asyncio
 import json
 from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import ANY, AsyncMock
 
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
@@ -13,15 +16,18 @@ from app.database import Base
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
+    FactoryAuditEvent,
     GithubApprovalRequest,
+    GithubMilestoneWait,
     GithubWorkItem,
     GithubWorkspace,
+    MailExternalActor,
     MailMessage,
     MailTeamMember,
     TeamGithubScope,
 )
 from app.services.github_client import GithubClient, GithubClientResponseError
-from app.services.github_watcher_service import github_watcher_service
+from app.services.github_watcher_service import GithubWatcherService, defer_milestone_exit, github_watcher_service
 
 
 class _RecordingTransport(httpx.AsyncBaseTransport):
@@ -64,11 +70,75 @@ async def test_campaign_client_reads_all_milestone_pages_and_closed_issues():
 
 
 @pytest.mark.asyncio
+async def test_campaign_client_reads_numeric_links_with_opaque_cursors():
+    requests = []
+
+    def handler(request):
+        path, params = request.url.path, request.url.params
+        requests.append(path)
+        if path == "/repos/o/r":
+            assert not params
+            return httpx.Response(200, json={"id": 12345, "full_name": "o/r"})
+
+        assert params["state"] == "all" and params["per_page"] == "100"
+        second = params.get("page") == "2"
+        assert path.startswith("/repositories/12345/" if second else "/repos/o/r/")
+        if second:
+            assert params["after"] == "opaque+cursor"
+        number = 2 if second else 1
+        tail = path.rsplit("/", 1)[1]
+        if tail == "issues":
+            assert params["milestone"] == "7"
+            data = [{"number": number, "title": "Issue", "state": "open", "labels": [],
+                     "html_url": f"https://github.com/o/r/issues/{number}", "milestone": {"number": 7}}]
+        else:
+            data = [{"number": number, "title": "Campaign"}]
+        query = "state=all&per_page=100" + ("&milestone=7" if tail == "issues" else "")
+        link = f"https://api.github.com/repositories/12345/{tail}?{query}&after=opaque%2Bcursor&page=2"
+        headers = {} if second else {"Link": f'<{link}>; rel="next"'}
+        return httpx.Response(200, json=data, headers=headers)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="synthetic-test-key")
+        issues = await client.list_milestone_issues("o", "r", 7)
+        milestones = await client.list_milestones("o", "r")
+    assert [item["number"] for item in issues] == [1, 2]
+    assert [item["number"] for item in milestones] == [1, 2]
+    assert requests == ["/repos/o/r/issues", "/repos/o/r", "/repositories/12345/issues",
+                        "/repos/o/r/milestones", "/repositories/12345/milestones"]
+
+
+@pytest.mark.asyncio
+async def test_campaign_client_refuses_a_different_numeric_repository():
+    requests = []
+
+    def handler(request):
+        path = request.url.path
+        requests.append(path)
+        if path == "/repos/o/r":
+            return httpx.Response(200, json={"id": 12345, "full_name": "o/r"})
+        link = "https://api.github.com/repositories/54321/milestones?state=all&per_page=100&after=opaque&page=2"
+        return httpx.Response(200, json=[], headers={"Link": f'<{link}>; rel="next"'})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 base_url="https://api.github.com") as http:
+        with pytest.raises(GithubClientResponseError, match="repository mismatch"):
+            await GithubClient(http=http).list_milestones("o", "r")
+    assert requests == ["/repos/o/r/milestones", "/repos/o/r"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("link", [
     "https://elsewhere.example/repos/o/r/milestones?state=all&per_page=100&page=2",
     "https://api.github.com/repos/other/r/milestones?state=all&per_page=100&page=2",
     "https://api.github.com/repos/o/r/milestones?state=open&per_page=100&page=2",
     "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=0",
+    "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2&unexpected=yes",
+    "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2&after=",
+    "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2&after=a&after=b",
+    "https://api.github.com:443/repos/o/r/milestones?state=all&per_page=100&page=2",
+    "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2#fragment",
 ])
 async def test_campaign_client_rejects_unsafe_pagination_before_request(link):
     requests = []
@@ -92,18 +162,23 @@ async def test_campaign_client_rejects_wrong_milestone_issue():
 
 
 @pytest.mark.asyncio
-async def test_campaign_client_pagination_bound_never_returns_partial_backlog():
+@pytest.mark.parametrize(("repeat_page", "reason", "request_count"), [
+    (False, "bound exceeded", 10),
+    (True, "cycle detected", 2),
+])
+async def test_campaign_client_refuses_incomplete_traversal(repeat_page, reason, request_count):
     requests = []
     def handler(request):
         requests.append(request)
         page = int(request.url.params.get("page", "1"))
-        link = f'https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page={page + 1}'
+        next_page = "02" if repeat_page and page == 2 else str(page + 1)
+        link = f"https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page={next_page}"
         return httpx.Response(200, json=[{"number": page, "title": f"Campaign {page}"}],
                               headers={"Link": f'<{link}>; rel="next"'})
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
-        with pytest.raises(GithubClientResponseError, match="bound exceeded"):
+        with pytest.raises(GithubClientResponseError, match=reason):
             await GithubClient(http=http).list_milestones("o", "r")
-    assert len(requests) == 10
+    assert len(requests) == request_count
 
 
 @pytest.mark.asyncio
@@ -186,8 +261,8 @@ async def test_github_client_pr_check_and_merge_requests():
 
 
 @pytest_asyncio.fixture
-async def db():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+async def db(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'watcher.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -221,7 +296,8 @@ class _FakeClient:
 
 
 async def _make_scope(db, **kw):
-    preset = AgentTeamPreset(name=kw.pop("preset_name", "T"), description="", created_by="t")
+    preset = AgentTeamPreset(name=kw.pop("preset_name", "T"), description="", created_by="t",
+                             backlog_milestone=kw.pop("milestone", None))
     db.add(preset)
     await db.flush()
     leader_slot = AgentTeamSlot(
@@ -256,6 +332,512 @@ def _issue(number, labels, updated="2026-07-04T00:00:00Z"):
         "state": "open",
         "labels": [{"name": name} for name in labels],
     }
+
+
+def _milestone_issue(scope, title, updated="2026-07-04T00:00:00Z"):
+    return dict(_issue(1, [scope.dispatch_label], updated=updated), milestone={"title": title} if title else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+async def test_milestone_move_waits_for_original_owner_in_either_poll_order(db, reverse, prepared):
+    old = await _make_scope(db, preset_name="Old", milestone="V1")
+    new = await _make_scope(db, preset_name="New", milestone="V2")
+    fallback = await _make_scope(db, preset_name="Fallback")
+    issue = _milestone_issue(old, "V1")
+    await github_watcher_service.poll_scope(db, fallback, _FakeClient(labeled=[issue]))
+    assert await db.scalar(select(GithubWorkItem)) is None
+    await github_watcher_service.poll_scope(db, old, _FakeClient(labeled=[issue]))
+    original = await db.scalar(select(GithubWorkItem))
+    assert original.scope_id == old.id
+    if prepared:
+        original.dispatch_nonce = "prepared"
+        original.dispatch_base_ref = "release/v1"
+        original.dispatch_head_ref = "work/issue-1"
+        original.dispatched_at = original.github_updated_at
+        original.pending_reason = "queued_no_workspace"
+        await db.commit()
+
+    moved = dict(_milestone_issue(old, "V2"), updated_at="2026-07-05T00:00:00Z")
+    for scope in ([new, old] if reverse else [old, new]):
+        await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[moved]))
+    assert original.dispatch_status == "cancelled"
+    event = await db.scalar(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.event_kind == "stopped_work_item_ended"))
+    assert event.after_values["outcome"] == "deferred"
+    await github_watcher_service.poll_scope(db, new, _FakeClient(labeled=[moved]))
+    assert (await db.scalars(select(GithubWorkItem.scope_id).order_by(GithubWorkItem.id))).all() == [
+        old.id, new.id]
+
+    await github_watcher_service.poll_scope(db, old, _FakeClient(labeled=[issue]))
+    assert original.dispatch_status == "cancelled"
+    returned = dict(_milestone_issue(old, "V1"), updated_at="2026-07-06T00:00:00Z")
+    for scope in ([new, old] if reverse else [old, new]):
+        await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[returned]))
+    await github_watcher_service.poll_scope(db, old, _FakeClient(labeled=[returned]))
+    await github_watcher_service.poll_scope(db, old, _FakeClient(labeled=[returned]))
+    history, departure, current = (await db.scalars(
+        select(GithubWorkItem).order_by(GithubWorkItem.id))).all()
+    assert history.id == original.id
+    assert history.dispatch_status == departure.dispatch_status == "cancelled"
+    assert history.dispatch_head_ref == ("work/issue-1" if prepared else None)
+    assert history.dispatch_nonce == ("prepared" if prepared else None)
+    assert (current.scope_id, current.dispatch_status, current.active_scope_revision) == (old.id, "pending", 0)
+    assert current.dispatch_nonce is None and current.pr_number is None
+    assert (await db.get(FactoryAuditEvent, event.id)).item_id == history.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_admission", [False, True])
+async def test_repository_milestone_never_readmits_a_merged_issue(db, previous_admission):
+    old = await _make_scope(db, preset_name="Old", milestone="V1")
+    new = await _make_scope(db, preset_name="New", milestone="V2")
+    await github_watcher_service.poll_scope(db, old, _FakeClient(labeled=[_milestone_issue(old, "V1")]))
+    original = await db.scalar(select(GithubWorkItem))
+    original.dispatch_status = "merged"
+    original.milestone_replaced_at = datetime.utcnow() if previous_admission else None
+    await db.commit()
+    await github_watcher_service.poll_scope(db, new, _FakeClient(labeled=[_milestone_issue(new, "V2")]))
+    await github_watcher_service.poll_scope(db, old, _FakeClient(labeled=[_milestone_issue(old, "V1")]))
+    unmatched = _milestone_issue(new, "V9", "2026-07-05T00:00:00Z")
+    await github_watcher_service.poll_scope(db, new, _FakeClient(labeled=[unmatched]))
+    assert (await db.scalars(select(GithubWorkItem.id))).all() == [original.id]
+    assert await _milestone_wait_titles(db) == {}
+
+
+@pytest.mark.asyncio
+async def test_same_second_milestone_return_uses_current_issue(db):
+    scope = await _make_scope(db, milestone="V1")
+    home = _milestone_issue(scope, "V1")
+    away = _milestone_issue(scope, "V2")
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[home]))
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[away]))
+    original = await db.scalar(select(GithubWorkItem))
+    assert original.dispatch_status == "cancelled"
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[home], by_number={1: away}))
+    assert (await db.scalars(select(GithubWorkItem.id))).all() == [original.id]
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[home], by_number={1: home}))
+    assert (await db.scalars(select(GithubWorkItem.dispatch_status).order_by(GithubWorkItem.id))).all() == [
+        "cancelled", "pending",
+    ]
+
+
+async def _prior_route(db, scope, *, status="pending"):
+    item = GithubWorkItem(
+        scope_id=scope.id, issue_number=1, issue_title="Previous route", issue_url="u",
+        github_updated_at=datetime(2026, 7, 4), dispatch_status=status,
+    )
+    db.add(item)
+    await db.commit()
+    return item
+
+
+@pytest.mark.asyncio
+async def test_terminal_source_with_lease_blocks_destination_admission(db):
+    source = await _make_scope(db, preset_name="Source", milestone="V1")
+    destination = await _make_scope(db, preset_name="Destination", milestone="V2")
+    prior = await _prior_route(db, source, status="cancelled")
+    lease = GithubWorkspace(scope_id=source.id, path="/tmp/leased-source", leased_item_id=prior.id)
+    db.add(lease)
+    await db.commit()
+    await github_watcher_service.poll_scope(db, destination, _FakeClient(
+        labeled=[_milestone_issue(destination, "V2", "2026-07-06T00:00:00Z")],
+    ))
+    assert (await db.scalars(select(GithubWorkItem.id))).all() == [prior.id]
+    assert lease.leased_item_id == prior.id
+
+
+@pytest.mark.asyncio
+async def test_stale_foreign_poll_cannot_admit_after_deferral(db):
+    source = await _make_scope(db, preset_name="Source", milestone="V1")
+    destination = await _make_scope(db, preset_name="Destination", milestone="V2")
+    prior = await _prior_route(db, source)
+    await defer_milestone_exit(db, source, prior, "V2", "2026-07-06T00:00:00Z")
+    await github_watcher_service.poll_scope(db, destination, _FakeClient(
+        labeled=[_milestone_issue(destination, "V2", "2026-07-05T00:00:00Z")],
+    ))
+    assert (await db.scalars(select(GithubWorkItem.id))).all() == [prior.id]
+
+
+@pytest.mark.asyncio
+async def test_older_same_scope_return_cannot_replace_newer_departure(db):
+    home = await _make_scope(db, preset_name="Home", milestone="V1")
+    other = await _make_scope(db, preset_name="Other", milestone="V2")
+    previous_home = await _prior_route(db, home)
+    await defer_milestone_exit(db, home, previous_home, "V2", "2026-07-07T00:00:00Z")
+    previous_other = await _prior_route(db, other)
+    # The last deferral fact was recorded later, from an older issue observation.
+    await defer_milestone_exit(db, other, previous_other, "V1", "2026-07-05T00:00:00Z")
+    await github_watcher_service.poll_scope(db, home, _FakeClient(
+        labeled=[_milestone_issue(home, "V1", "2026-07-06T00:00:00Z")],
+    ))
+    assert previous_home.milestone_replaced_at is None
+    assert (await db.scalars(select(GithubWorkItem.id).order_by(GithubWorkItem.id))).all() == [
+        previous_home.id, previous_other.id,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_item_without_milestone_deferral_stays_closed(db):
+    scope = await _make_scope(db, milestone="V1")
+    prior = await _prior_route(db, scope, status="cancelled")
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(
+        labeled=[_milestone_issue(scope, "V1", "2026-07-06T00:00:00Z")],
+    ))
+    assert (await db.scalars(select(GithubWorkItem.id))).all() == [prior.id]
+    assert prior.milestone_replaced_at is None
+
+
+@pytest.mark.asyncio
+async def test_leased_cancelled_deferral_cannot_be_replaced_in_its_scope(db):
+    scope = await _make_scope(db, milestone="V1")
+    prior = await _prior_route(db, scope)
+    await defer_milestone_exit(db, scope, prior, "V2", "2026-07-05T00:00:00Z")
+    lease = GithubWorkspace(scope_id=scope.id, path="/tmp/leased-return", leased_item_id=prior.id)
+    db.add(lease)
+    await db.commit()
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(
+        labeled=[_milestone_issue(scope, "V1", "2026-07-06T00:00:00Z")],
+    ))
+    assert (await db.scalars(select(GithubWorkItem.id))).all() == [prior.id]
+    assert prior.milestone_replaced_at is None and lease.leased_item_id == prior.id
+
+
+@pytest.mark.asyncio
+async def test_same_second_return_requires_ready_label_on_confirmation(db):
+    scope = await _make_scope(db, milestone="V1")
+    prior = await _prior_route(db, scope)
+    await defer_milestone_exit(db, scope, prior, "V2", "2026-07-04T00:00:00Z")
+    returned = _milestone_issue(scope, "V1")
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(
+        labeled=[returned], by_number={1: dict(returned, labels=[])},
+    ))
+    assert (await db.scalars(select(GithubWorkItem.id))).all() == [prior.id]
+    assert prior.milestone_replaced_at is None
+
+
+@pytest.mark.asyncio
+async def test_milestone_deferral_records_observed_departure_time(db):
+    scope = await _make_scope(db, milestone="V1")
+    prior = await _prior_route(db, scope)
+    await defer_milestone_exit(db, scope, prior, "V2", "2026-07-06T00:00:00Z")
+    await db.refresh(prior)
+    assert (prior.dispatch_status, prior.github_updated_at) == ("cancelled", datetime(2026, 7, 6))
+
+
+@pytest.mark.asyncio
+async def test_milestone_deferral_rejects_older_terminal_observation(db):
+    scope = await _make_scope(db, milestone="V1")
+    prior = await _prior_route(db, scope)
+    with pytest.raises(ValueError, match="end_stopped_item_context_changed"):
+        await defer_milestone_exit(db, scope, prior, "V2", "2026-07-03T00:00:00Z")
+    assert (prior.dispatch_status, prior.github_updated_at) == ("pending", datetime(2026, 7, 4))
+    assert await db.scalar(select(FactoryAuditEvent.id).where(
+        FactoryAuditEvent.event_kind == "stopped_work_item_ended",
+    )) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", [None, "v1", "V1"])
+async def test_no_exact_milestone_or_conflicting_teams(db, title):
+    scopes = [await _make_scope(db, milestone="V1")]
+    if title == "V1":
+        scopes.append(await _make_scope(db, preset_name="Other", milestone="V1"))
+    for scope in scopes:
+        await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[_milestone_issue(scope, title)]))
+    assert await db.scalar(select(GithubWorkItem)) is None
+    expected = {scopes[0].id: "v1"} if title == "v1" else {}
+    assert await _milestone_wait_titles(db) == expected
+
+
+async def _milestone_wait_titles(db):
+    return dict((await db.execute(
+        select(GithubMilestoneWait.scope_id, GithubMilestoneWait.milestone_title)
+        .where(GithubMilestoneWait.milestone_title.is_not(None))
+    )).all())
+
+
+@pytest.mark.asyncio
+async def test_new_issue_milestone_wait_survives_restart_without_duplicates(db):
+    home = await _make_scope(db, milestone="V1")
+    sibling = await _make_scope(db, preset_name="Sibling", milestone="V2", dispatch_label="sibling-ready")
+    other_repo = await _make_scope(db, preset_name="Other repo", milestone="V9")
+    other_repo.repo_name = "another"
+    await db.commit()
+    issue = _milestone_issue(home, "V9")
+    maker = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    async def poll():
+        async with maker() as session:
+            scope = await session.get(TeamGithubScope, home.id)
+            await github_watcher_service.poll_scope(session, scope, _FakeClient(labeled=[issue]))
+
+    await asyncio.gather(poll(), poll())
+    expected = {home.id: "V9", sibling.id: "V9"}
+    assert await _milestone_wait_titles(db) == expected
+    assert await db.scalar(select(GithubWorkItem)) is None
+    await db.commit()
+
+    restarted_engine = create_async_engine(db.bind.url)
+    maker = async_sessionmaker(restarted_engine, expire_on_commit=False)
+    try:
+        async with maker() as restarted:
+            watcher = GithubWatcherService()
+            assert await _milestone_wait_titles(restarted) == expected
+            sibling_scope = await restarted.get(TeamGithubScope, sibling.id)
+            sibling_client = _FakeClient(by_number={issue["number"]: issue})
+            await watcher.poll_scope(restarted, sibling_scope, sibling_client)
+            assert sibling_client.by_number_calls == [[issue["number"]]]
+            home_scope = await restarted.get(TeamGithubScope, home.id)
+            await watcher.poll_scope(restarted, home_scope, _FakeClient(labeled=[issue]))
+            assert await _milestone_wait_titles(restarted) == expected
+            assert len((await restarted.scalars(select(GithubMilestoneWait))).all()) == 2
+    finally:
+        await restarted_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_new_wait_records_the_polled_repository(db):
+    scope = await _make_scope(db, milestone="V1")
+    issue = _milestone_issue(scope, "V9")
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[issue]))
+    assert await db.scalar(select(GithubMilestoneWait.repository)) == f"{scope.repo_owner}/{scope.repo_name}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_day", [4, 10], ids=["same-second", "older-fresh-observation"])
+@pytest.mark.parametrize("open_issue", [True, False], ids=["waiting", "cleared"])
+async def test_fresh_poll_stamps_unproven_wait_using_current_repository(db, legacy_day, open_issue):
+    scope = await _make_scope(db, milestone="V1")
+    issue = _milestone_issue(scope, "V9")
+    db.add(GithubMilestoneWait(scope_id=scope.id, issue_number=issue["number"],
+                               milestone_title="V9", github_updated_at=datetime(2026, 7, legacy_day)))
+    await db.commit()
+    if open_issue:
+        client = _FakeClient(labeled=[issue])
+    else:
+        issue["state"] = "closed"
+        client = _FakeClient(by_number={issue["number"]: issue})
+    await github_watcher_service.poll_scope(db, scope, client)
+    record = await db.scalar(select(GithubMilestoneWait))
+    assert (record.repository, record.milestone_title, record.github_updated_at) == (
+        f"{scope.repo_owner}/{scope.repo_name}", "V9" if open_issue else None, datetime(2026, 7, 4))
+
+
+@pytest.mark.asyncio
+async def test_a_new_route_does_not_keep_a_wait_from_another_repository(db):
+    scope = await _make_scope(db, milestone="V1")
+    issue = _milestone_issue(scope, "V9")
+    db.add(GithubMilestoneWait(scope_id=scope.id, issue_number=issue["number"], milestone_title="V9",
+                               github_updated_at=datetime(2026, 7, 3), repository="other/repo"))
+    await db.commit()
+    await _make_scope(db, preset_name="Destination", milestone="V9")
+
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[issue]))
+
+    assert await db.scalar(select(GithubWorkItem)) is None
+    record = await db.scalar(select(GithubMilestoneWait))
+    assert (record.repository, record.milestone_title) == (f"{scope.repo_owner}/{scope.repo_name}", None)
+
+
+@pytest.mark.asyncio
+async def test_milestone_wait_for_moved_issue_belongs_only_to_departed_scope(db):
+    home = await _make_scope(db, milestone="V1")
+    sibling = await _make_scope(db, preset_name="Sibling", milestone="V2")
+    assigned = _milestone_issue(home, "V1", "2026-07-05T00:00:00Z")
+    await github_watcher_service.poll_scope(db, home, _FakeClient(labeled=[assigned]))
+    await github_watcher_service.poll_scope(db, sibling, _FakeClient(labeled=[_milestone_issue(home, "V9")]))
+    assert await _milestone_wait_titles(db) == {}
+    moved = _milestone_issue(home, "V9", "2026-07-06T00:00:00Z")
+    for scope in (sibling, home, sibling):
+        await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[moved]))
+        assert await _milestone_wait_titles(db) == {home.id: "V9"}
+    items = (await db.scalars(select(GithubWorkItem))).all()
+    assert len(items) == 1 and items[0].scope_id == home.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("destination_milestone", ["V9", None], ids=["milestone-route", "label-only"])
+async def test_milestone_wait_clears_when_team_admits_issue(db, monkeypatch, destination_milestone):
+    home = await _make_scope(db, milestone="V1")
+    destination = await _make_scope(db, preset_name="Destination", milestone="V2")
+    issue = _milestone_issue(home, "V9")
+    client = _FakeClient(labeled=[issue], by_number={issue["number"]: issue})
+    await github_watcher_service.poll_scope(db, home, client)
+    assert await _milestone_wait_titles(db) == {home.id: "V9", destination.id: "V9"}
+
+    preset = await db.get(AgentTeamPreset, destination.preset_id)
+    preset.backlog_milestone = destination_milestone
+    await db.commit()
+    issue = dict(issue, updated_at="2026-07-05T00:00:00Z")
+    client = _FakeClient(labeled=[issue], by_number={issue["number"]: issue})
+    await github_watcher_service.poll_scope(db, home, client)
+    assert await _milestone_wait_titles(db) == {home.id: "V9", destination.id: "V9"}
+    skipped = GithubWatcherService()
+    refused_upsert = AsyncMock(return_value=False)
+    monkeypatch.setattr(skipped, "_upsert_item", refused_upsert)
+    await skipped.poll_scope(db, destination, client)
+    refused_upsert.assert_awaited_once_with(db, destination, issue, read_started_at=ANY)
+    assert await db.scalar(select(GithubWorkItem)) is None
+    assert await _milestone_wait_titles(db) == {home.id: "V9", destination.id: "V9"}
+
+    await github_watcher_service.poll_scope(db, destination, client)
+    assert (await db.scalar(select(GithubWorkItem))).scope_id == destination.id
+    assert await _milestone_wait_titles(db) == {}
+    refreshed = dict(issue, updated_at="2026-07-06T00:00:00Z")
+    await github_watcher_service.poll_scope(db, home, _FakeClient(labeled=[refreshed]))
+    assert await _milestone_wait_titles(db) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_title", ["V2", "V10", None], ids=["routed", "unmatched", "removed"])
+async def test_milestone_wait_clears_for_old_title_when_milestone_changes(db, new_title):
+    home = await _make_scope(db, milestone="V1")
+    sibling = await _make_scope(db, preset_name="Sibling", milestone="V2")
+    waiting = _milestone_issue(home, "V9")
+    await github_watcher_service.poll_scope(db, home, _FakeClient(labeled=[waiting]))
+    changed = _milestone_issue(home, new_title, "2026-07-05T00:00:00Z")
+    await github_watcher_service.poll_scope(db, home, _FakeClient(labeled=[changed]))
+    expected = {home.id: "V10", sibling.id: "V10"} if new_title == "V10" else {}
+    assert await _milestone_wait_titles(db) == expected
+    assert await db.scalar(select(GithubWorkItem)) is None
+
+
+@pytest.mark.asyncio
+async def test_milestone_wait_rechecks_conflicting_milestone_at_same_second(db):
+    home = await _make_scope(db, milestone="V1")
+    sibling = await _make_scope(db, preset_name="Sibling", milestone="V2")
+    waiting = _milestone_issue(home, "V9")
+    await github_watcher_service.poll_scope(db, home, _FakeClient(labeled=[waiting]))
+
+    listed = _milestone_issue(home, "V10", waiting["updated_at"])
+    current = _milestone_issue(home, "V11", waiting["updated_at"])
+    client = _FakeClient(labeled=[listed], by_number={waiting["number"]: current})
+    await github_watcher_service.poll_scope(db, home, client)
+
+    assert client.by_number_calls == [[waiting["number"]]]
+    assert await _milestone_wait_titles(db) == {home.id: "V11", sibling.id: "V11"}
+
+
+@pytest.mark.asyncio
+async def test_milestone_wait_clears_when_issue_is_confirmed_closed(db):
+    home = await _make_scope(db, milestone="V1")
+    sibling = await _make_scope(db, preset_name="Sibling", milestone="V2")
+    waiting = _milestone_issue(home, "V9")
+    await github_watcher_service.poll_scope(db, home, _FakeClient(labeled=[waiting]))
+    assert await _milestone_wait_titles(db) == {home.id: "V9", sibling.id: "V9"}
+
+    closed = dict(waiting, state="closed", updated_at="2026-07-05T00:00:00Z")
+    client = _FakeClient(by_number={closed["number"]: closed})
+    await github_watcher_service.poll_scope(db, home, client)
+
+    assert client.by_number_calls == [[closed["number"]]]
+    assert await _milestone_wait_titles(db) == {}
+    assert await db.scalar(select(GithubWorkItem)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_second", [False, True], ids=["older-snapshot", "same-second"])
+async def test_milestone_wait_clears_on_confirmed_ready_label_removal(db, same_second):
+    home = await _make_scope(db, milestone="V1")
+    sibling = await _make_scope(db, preset_name="Sibling", milestone="V2")
+    issue = _milestone_issue(home, "V9")
+    number = issue["number"]
+    await github_watcher_service.poll_scope(db, home, _FakeClient(labeled=[issue]))
+    await github_watcher_service.poll_scope(db, home, _FakeClient())
+    assert await _milestone_wait_titles(db) == {home.id: "V9", sibling.id: "V9"}
+
+    updated_at = issue["updated_at"] if same_second else "2026-07-05T00:00:00Z"
+    unlabeled = dict(issue, labels=[], updated_at=updated_at)
+    removal = _FakeClient(by_number={number: unlabeled})
+    await github_watcher_service.poll_scope(db, home, removal)
+    assert removal.by_number_calls == [[number]]
+    assert await _milestone_wait_titles(db) == {}
+
+    stale = _FakeClient(labeled=[issue], by_number={number: unlabeled})
+    await github_watcher_service.poll_scope(db, sibling, stale)
+    assert await _milestone_wait_titles(db) == {}
+
+
+@pytest.mark.asyncio
+async def test_milestone_wait_confirmation_failure_preserves_wait_and_admissions(db):
+    class FailingConfirmation(_FakeClient):
+        async def get_issues_by_number(self, owner, repo, numbers):
+            raise httpx.ReadTimeout("confirmation failed")
+
+    scope = await _make_scope(db, milestone="V1")
+    waiting = _milestone_issue(scope, "V9")
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[waiting]))
+    ready = dict(_milestone_issue(scope, "V1"), number=2)
+
+    await github_watcher_service.poll_scope(db, scope, FailingConfirmation(labeled=[ready]))
+
+    assert await _milestone_wait_titles(db) == {scope.id: "V9"}
+    assert (await db.scalar(select(GithubWorkItem))).issue_number == ready["number"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_label_only_polls_admit_at_most_one_owner(db):
+    scopes = [await _make_scope(db, preset_name=name) for name in ("One", "Two")]
+    maker = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    async def poll(scope_id):
+        async with maker() as session:
+            scope = await session.get(TeamGithubScope, scope_id)
+            await github_watcher_service.poll_scope(session, scope, _FakeClient(labeled=[_milestone_issue(scope, None)]))
+
+    await asyncio.gather(*(poll(scope.id) for scope in scopes))
+    assert len((await db.scalars(select(GithubWorkItem))).all()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["escalated", "failed", "pending", "dispatched", "verifying", "awaiting_human_review"])
+async def test_milestone_exit_defers_or_notifies_once(db, status, caplog):
+    from app.services.agent_team_supervisor_service import supervisor_inbox
+
+    scope = await _make_scope(db, milestone="V1")
+    preset = await db.get(AgentTeamPreset, scope.preset_id)
+    actor = MailExternalActor(actor_key="supervisor", display_name="Supervisor", token_hash="test")
+    owner = AgentTeamSlot(preset_id=preset.id, position=1, display_name="Owner", role="Builder",
+                          provider="codex-cli", repo_id="r", repo_path="/tmp/r", repo_name="r")
+    db.add_all([actor, owner])
+    await db.flush()
+    preset.supervisor_actor_id = actor.id
+    db.add(MailTeamMember(identity_key=f"slot:{owner.id}", repo_id="r", repo_path="/tmp/r", repo_name="r",
+                          display_name="Owner", participant_kind="team_slot", team_preset_id=preset.id,
+                          team_slot_id=owner.id))
+    item = GithubWorkItem(scope_id=scope.id, issue_number=1, issue_title="Issue", issue_url="u",
+                          github_updated_at=datetime(2026, 7, 1), dispatch_status=status, owner_slot_id=owner.id)
+    db.add(item)
+    if status == "pending":
+        item.dispatch_nonce = "prepared"
+        await db.flush()
+        workspace = GithubWorkspace(scope_id=scope.id, path="/tmp/r-held", leased_item_id=item.id)
+        db.add(workspace)
+    await db.commit()
+    destination = await _make_scope(db, preset_name="Destination", milestone="V2")
+    moved = dict(_milestone_issue(scope, "V2"), labels=[])
+    client = _FakeClient(by_number={1: moved})
+    for _ in range(2):
+        await github_watcher_service.poll_scope(db, scope, client)
+    assert "Completion failed" not in caplog.text
+    if status == "pending":
+        await db.refresh(workspace)
+        assert workspace.leased_item_id == item.id
+    if status in {"escalated", "failed"}:
+        assert item.dispatch_status == "cancelled"
+        assert await db.scalar(select(FactoryAuditEvent.id).where(
+            FactoryAuditEvent.event_kind == "stopped_work_item_ended"))
+    else:
+        await github_watcher_service.poll_scope(db, destination, _FakeClient(labeled=[_milestone_issue(destination, "V2")]))
+        assert (await db.scalars(select(GithubWorkItem.id))).all() == [item.id]
+        assert item.dispatch_status == status
+        recipients = (await db.scalars(select(MailMessage.recipient_member_id).where(
+            MailMessage.subject == "Issue milestone changed",
+            MailMessage.recipient_member_id.is_not(None)))).all()
+        assert len(recipients) == len(set(recipients)) == 2
+        assert len(await supervisor_inbox(db, actor)) == 1
 
 
 @pytest.mark.asyncio
@@ -1012,3 +1594,120 @@ async def test_priority_watcher_observes_labels_and_clears_removed_values(db, la
     await db.refresh(item)
     assert item.dispatch_priority is None and item.dispatch_status == "pending"
     assert item.dispatch_nonce is None and item.retry_count == 0
+
+
+@pytest.mark.asyncio
+async def test_watcher_records_the_highest_difficulty_and_clears_it_when_removed(db):
+    scope = await _make_scope(db)
+    await github_watcher_service._upsert_item(db, scope,
+        _issue(795, [scope.dispatch_label, "difficulty:low", "Difficulty:high", "difficulty:medium"]))
+    await db.commit()
+    item = await db.scalar(select(GithubWorkItem).where(GithubWorkItem.issue_number == 795))
+    assert item.issue_difficulty == "medium"
+    await github_watcher_service._upsert_item(db, scope,
+        _issue(795, [scope.dispatch_label], updated="2026-07-06T00:00:00Z"))
+    await db.commit()
+    await db.refresh(item)
+    assert item.issue_difficulty is None and item.dispatch_status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_stale_difficulty_poll_preserves_factory_provenance(db):
+    scope = await _make_scope(db)
+    issue = _issue(795, [scope.dispatch_label, "difficulty:low"])
+    await github_watcher_service._upsert_item(db, scope, issue)
+    await db.commit()
+    item = await db.scalar(select(GithubWorkItem).where(GithubWorkItem.issue_number == 795))
+    item.issue_difficulty = "high"
+    item.issue_difficulty_provenance = {
+        "difficulty": "high", "source": "director", "actor_reference": "shared-operator-credential",
+        "confirmed_at": "2026-11-27T14:00:00",
+    }
+    await db.commit()
+
+    await github_watcher_service._upsert_item(db, scope, issue, read_started_at=datetime(2026, 11, 27, 13))
+    assert item.issue_difficulty == "high"
+    assert item.issue_difficulty_provenance["source"] == "director"
+    await github_watcher_service._upsert_item(db, scope, issue, read_started_at=datetime(2026, 11, 27, 15))
+    assert item.issue_difficulty == "low"
+    assert item.issue_difficulty_provenance is None
+
+
+# #1337, review 6074331482: a poll that began before its scope changed repository must not write for the scope.
+@pytest_asyncio.fixture
+async def maker(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'paused.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield async_sessionmaker(engine, expire_on_commit=False)
+    await engine.dispose()
+
+
+class _PausedClient(_FakeClient):
+    """Holds the remote read until the test releases it, as a slow GitHub answer does."""
+
+    def __init__(self, labeled):
+        super().__init__(labeled=labeled)
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+
+    async def list_issues_with_label(self, owner, repo, label):
+        self.entered.set()
+        await self.release.wait()
+        return list(self._labeled)
+
+
+async def _poll_while(maker, change, *, milestone="V1"):
+    """Poll a scope; run `change` on the scope row while the remote read waits. Return the stored state."""
+    async with maker() as db, maker() as other:
+        old = await _make_scope(db, preset_name="Old", milestone=milestone)
+        twin = await _make_scope(db, preset_name="Twin", milestone="V9")  # another scope of the old repository
+        old_id, twin_id = old.id, twin.id
+        client = _PausedClient([_milestone_issue(old, "V1")])
+        task = asyncio.create_task(github_watcher_service.poll_scope(db, old, client))
+        await client.entered.wait()
+        await change(other, old_id)
+        client.release.set()
+        await task
+    async with maker() as check:
+        stored = await check.get(TeamGithubScope, old_id)
+        return SimpleNamespace(
+            items=(await check.scalars(select(GithubWorkItem))).all(),
+            waits=await _milestone_wait_titles(check),
+            polled=stored.last_polled_at if stored else None,
+            twin_polled=(await check.get(TeamGithubScope, twin_id)).last_polled_at,
+        )
+
+
+async def _move(other, scope_id):
+    await other.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(repo_name="moved"))
+    await other.commit()
+
+
+async def _remove(other, scope_id):
+    await other.execute(delete(TeamGithubScope).where(TeamGithubScope.id == scope_id))
+    await other.commit()
+
+
+async def _same_repository_other_case(other, scope_id):
+    await other.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(repo_owner="O"))
+    await other.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_poll_that_began_before_the_scope_moved_writes_nothing(maker):
+    state = await _poll_while(maker, _move)
+    assert state.items == [] and state.waits == {}
+    assert state.polled is None and state.twin_polled is None
+
+
+@pytest.mark.asyncio
+async def test_a_poll_that_began_before_the_scope_was_removed_writes_nothing(maker):
+    state = await _poll_while(maker, _remove)
+    assert state.items == [] and state.waits == {}
+
+
+@pytest.mark.asyncio
+async def test_a_poll_goes_on_when_only_the_case_of_the_repository_changed(maker):
+    state = await _poll_while(maker, _same_repository_other_case)
+    assert [item.issue_number for item in state.items] == [1]
+    assert state.polled is not None

@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.sql.dml import Update
 
 from app.config import settings
 from app.database import Base
@@ -85,6 +86,44 @@ async def make_case(db, monkeypatch, *, labels=None, **item_values):
         client.pull["labels"] = labels
     _, verifier = await slot_member(db, scope, role="verifier", name="V1")
     return Case(db, scope, item, client, verifier, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_scope_verifier_roles_change_head_eligibility_without_allowing_the_owner(db, monkeypatch):
+    case = await make_case(db, monkeypatch)
+    case.scope.verifier_roles = ["reviewer"]
+    _, reviewer = await slot_member(db, case.scope, role="Reviewer", name="R1")
+    with pytest.raises(GithubApprovalError, match="current_independent_reviewer_required"):
+        await case.record(HEAD_A)
+    assert (await case.record(HEAD_A, member=reviewer)).reviewer_member_id == reviewer.id
+    case.item.owner_slot_id = reviewer.team_slot_id
+    await db.commit()
+    with pytest.raises(GithubApprovalError, match="current_independent_reviewer_required"):
+        await case.record(HEAD_A, member=reviewer)
+
+
+@pytest.mark.asyncio
+async def test_head_review_rechecks_role_after_taking_the_write_lock(db, monkeypatch):
+    case = await make_case(db, monkeypatch)
+    db.add(GithubRequiredCheckWatch(work_item_id=case.item.id, dispatch_nonce=case.item.dispatch_nonce,
+        scope_revision=0, pr_number=5, head_sha=HEAD_A, owner_slot_id=case.item.owner_slot_id,
+        policy_digest="d", reviewer_member_id=case.verifier.id, checks=[],
+        observed_at=case.item.created_at, changed_at=case.item.created_at))
+    await db.commit()
+
+    execute = db.execute
+    slot_id = case.verifier.team_slot_id
+
+    async def execute_with_role_change(statement, *args, **kwargs):
+        if isinstance(statement, Update) and statement.table.name == GithubHeadReview.__tablename__:
+            await execute(update(AgentTeamSlot).where(AgentTeamSlot.id == slot_id)
+                .values(role="implementer").execution_options(synchronize_session=False))
+        return await execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db, "execute", execute_with_role_change)
+    with pytest.raises(GithubApprovalError, match="current_independent_reviewer_required"):
+        await case.record(HEAD_A)
+    assert await db.scalar(select(GithubHeadReview.id)) is None
 
 
 @pytest.mark.asyncio
@@ -547,6 +586,26 @@ async def test_the_current_verifier_reads_exactly_the_review_binding(db, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_the_verifier_gets_the_current_first_plan_comparison(db, monkeypatch):
+    case = await make_case(db, monkeypatch)
+    item = case.item
+    base = "b" * 40
+    comparison = {"head_sha": HEAD_A, "base_sha": base, "in_scope": ["src/in.py"],
+                  "approved_companions": ["tests/test_in.py"], "outside_scope": [],
+                  "note": None}
+    item.initial_paths_readiness = {"head": HEAD_A, "base": base, "comparison": comparison}
+    item.verification_head_sha = HEAD_A
+    await db.commit()
+    session = FakeSession(case.verifier)
+    binding = await _binding(item.id, session, db)
+    assert set(binding) == BINDING_KEYS | {"initial_path_comparison"}
+    assert binding["initial_path_comparison"] == comparison
+    item.verification_head_sha = "c" * 40
+    await db.commit()
+    assert set(await _binding(item.id, session, db)) == BINDING_KEYS
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("who,status,detail", [
     ("owner", 403, "current_independent_reviewer_required"),
     ("leader", 403, "current_independent_reviewer_required"),
@@ -611,6 +670,42 @@ async def test_the_reviewer_named_on_the_current_watch_reads_exactly_the_binding
     assert binding == {"work_item_id": a.item.id, "pr_number": 5, "dispatch_nonce": a.item.dispatch_nonce,
                        "active_scope_revision": a.revision.revision}
     assert "lease" not in str(binding) and a.workspace.lease_token not in str(binding)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [None, "head", "base"], ids=["matching", "stale-head", "stale-base"])
+async def test_the_named_reviewer_gets_the_first_plan_comparison_only_for_the_observed_pull(
+    db, healthy_attempt, stale
+):
+    from app.services.factory_delivery_policy import effective_policy
+    from app.services.github_ci_watch_service import _digest
+
+    a = healthy_attempt
+    item = a.item
+    _, a.reviewer = await slot_member(db, a.scope, role="builder", name="Named reviewer")
+    a.pull["base"]["sha"] = HEAD_B
+    compared_head = HEAD_A if stale == "head" else a.head
+    compared_base = "c" * 40 if stale == "base" else HEAD_B
+    comparison = {"head_sha": compared_head, "base_sha": compared_base, "in_scope": ["src/base.py"],
+                  "approved_companions": [], "outside_scope": [], "note": None}
+    item.pr_number = 5
+    item.dispatch_status = "verifying"
+    item.verification_head_sha = compared_head
+    item.initial_paths_readiness = {"head": compared_head, "base": compared_base, "comparison": comparison}
+    db.add(GithubRequiredCheckWatch(
+        work_item_id=item.id, dispatch_nonce=item.dispatch_nonce, scope_revision=0, pr_number=5,
+        head_sha=a.head, owner_slot_id=item.owner_slot_id, reviewer_member_id=a.reviewer.id,
+        policy_digest=_digest(effective_policy(item, a.scope)), checks=[],
+        observed_at=item.created_at, changed_at=item.created_at,
+    ))
+    await db.commit()
+
+    binding = await _binding(item.id, _reviewer_session(a), db)
+    expected = {"work_item_id": item.id, "pr_number": 5, "dispatch_nonce": item.dispatch_nonce,
+                "active_scope_revision": 0}
+    if stale is None:
+        expected["initial_path_comparison"] = comparison
+    assert binding == expected
 
 
 @pytest.mark.asyncio

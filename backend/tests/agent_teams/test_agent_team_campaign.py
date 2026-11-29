@@ -1,10 +1,14 @@
 """Campaign data counts stored work and a fixed GitHub backlog."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 from sqlalchemy import select
 
 from app.models.database import AgentTeamSlot, GithubWorkItem
+from app.services.agent_team_campaign_service import AgentTeamCampaignService
+from app.services.github_client import GithubClient
 from tests.agent_teams.test_agent_team_summary import Attention, seed, service
 
 
@@ -129,9 +133,8 @@ async def test_explicit_milestone_uses_exact_title(db, monkeypatch, title, avail
 
 
 @pytest.mark.asyncio
-async def test_poll_interval_cache_expires_and_configuration_invalidates(db, monkeypatch):
+async def test_backlog_configuration_change_invalidates_retained_counts(db, monkeypatch):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch)
-    from app.services.agent_team_campaign_service import AgentTeamCampaignService
     clock = [0.0]
     summary.campaign = AgentTeamCampaignService(interval_seconds=60, clock=lambda: clock[0])
     client = Backlog([issue(4, "Not started")])
@@ -141,7 +144,7 @@ async def test_poll_interval_cache_expires_and_configuration_invalidates(db, mon
     clock[0] = 61
     team_id, scope_id = team.id, scope.id
     result = await summary.summary(db, team_id)
-    assert result.campaign.not_started_count is None
+    assert result.campaign.not_started_count == 1
     team = await db.get(type(team), team_id)
     team.backlog_milestone = "No match"
     await db.commit()
@@ -149,6 +152,121 @@ async def test_poll_interval_cache_expires_and_configuration_invalidates(db, mon
     await summary.campaign.refresh_scope(db, scope, client)
     result = await summary.summary(db, team_id)
     assert result.campaign.backlog_state == "backlog unavailable"
+
+
+def controlled_campaign(summary):
+    clock = [0.0]
+    start = START.replace(tzinfo=timezone.utc)
+    summary.campaign = AgentTeamCampaignService(interval_seconds=120, clock=lambda: clock[0],
+        wall_clock=lambda: start + timedelta(seconds=clock[0]))
+    return clock, start
+
+
+@pytest.mark.asyncio
+async def test_campaign_backlog_stays_available_between_late_polls(db, monkeypatch):
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    clock, start = controlled_campaign(summary)
+    client = Backlog([issue(3, "Queued"), issue(4, "Not started"), issue(5, "More work")])
+    await summary.campaign.refresh_scope(db, scope, client)
+
+    for delay in (25, 45, 60):
+        read_at = clock[0]
+        for age in (119, 120, 120 + delay):
+            clock[0] = read_at + age
+            campaign = (await summary.summary(db, team.id)).campaign
+            assert campaign.backlog_state == "available"
+            assert (campaign.queued_count, campaign.not_started_count) == (1, 2)
+            assert campaign.backlog_observed_at == start + timedelta(seconds=read_at)
+            assert campaign.backlog_stale is (age > 120)
+        await summary.campaign.refresh_scope(db, scope, client)
+        refreshed = (await summary.summary(db, team.id)).campaign
+        assert refreshed.backlog_observed_at == start + timedelta(seconds=clock[0])
+        assert not refreshed.backlog_stale
+    assert len(client.calls) == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["network", "incomplete"])
+async def test_failed_refresh_keeps_success_until_the_hard_limit(db, monkeypatch, failure):
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    clock, start = controlled_campaign(summary)
+    await summary.campaign.refresh_scope(db, scope, Backlog([issue(4, "Not started")]))
+    client = Backlog([{"number": 4}]) if failure == "incomplete" else Backlog([], unavailable=True)
+    for elapsed in (150, 270, 359):
+        clock[0] = elapsed
+        await summary.campaign.refresh_scope(db, scope, client)
+        retained = (await summary.summary(db, team.id)).campaign
+        assert retained.backlog_state == "available" and retained.not_started_count == 1
+        assert retained.backlog_observed_at == start and retained.backlog_stale
+    assert len(client.calls) == (6 if failure == "incomplete" else 3)
+
+    clock[0] = 360
+    expired = (await summary.summary(db, team.id)).campaign
+    assert expired.backlog_state == "backlog unavailable"
+    assert expired.not_started_count is None and expired.backlog_observed_at is None
+    assert not expired.backlog_stale
+
+    clock[0] = 390
+    await summary.campaign.refresh_scope(db, scope, Backlog([]))
+    recovered = (await summary.summary(db, team.id)).campaign
+    assert recovered.backlog_state == "available" and recovered.not_started_count == 0
+    assert recovered.backlog_observed_at == start + timedelta(seconds=390)
+
+
+@pytest.mark.asyncio
+async def test_pagination_refusal_logs_one_sanitized_reason_per_scope(db, monkeypatch, caplog):
+    _, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    clock, _ = controlled_campaign(summary)
+    pagination_reads = []
+
+    def handler(request):
+        if request.url.path == "/repos/example/repo/issues/506":
+            return httpx.Response(200, json={
+                "number": 506, "html_url": "https://github.com/example/repo/issues/506",
+                "milestone": {"number": 7},
+            })
+        assert request.url.path == "/repos/example/repo/issues"
+        pagination_reads.append(request.url.path)
+        link = ("https://api.github.com/repos/example/repo/issues?milestone=7&state=all"
+                "&per_page=100&page=2&unexpected=private-cursor")
+        return httpx.Response(200, json=[], headers={"Link": f'<{link}>; rel="next"'})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="private-test-token")
+        for elapsed in (0, 120, 240):
+            clock[0] = elapsed
+            await summary.campaign.refresh_scope(db, scope, client)
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "app.services.agent_team_campaign_service"]
+    assert len(pagination_reads) == 3
+    assert messages == [f"GitHub campaign pagination refused for scope {scope.id}: query changed"]
+
+
+@pytest.mark.asyncio
+async def test_late_backlog_response_does_not_replace_newer_success(db, monkeypatch):
+    team, scope, _, summary = await fixed_campaign(db, monkeypatch)
+    clock, start = controlled_campaign(summary)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    class SlowBacklog(Backlog):
+        async def list_milestone_issues(self, owner, repo, milestone):
+            entered.set()
+            await resume.wait()
+            return self.issues
+
+    older = asyncio.create_task(summary.campaign.refresh_scope(db, scope, SlowBacklog([])))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        clock[0] = 1
+        await summary.campaign.refresh_scope(db, scope, Backlog([issue(4, "Newer result")]))
+    finally:
+        resume.set()
+        await older
+
+    current = (await summary.summary(db, team.id)).campaign
+    assert current.not_started_count == 1
+    assert current.backlog_observed_at == start + timedelta(seconds=1)
 
 
 @pytest.mark.asyncio
@@ -305,3 +423,70 @@ async def test_priority_ranks_are_per_scope_with_oldest_issue_ties(db, monkeypat
     result = await summary.summary(db, team.id)
     assert [(item.repository, item.issue_number, item.dispatch_position) for item in result.campaign.dispatch_order] == [
         ("example/repo", 7, 1), ("example/repo", 8, 2), ("other/repo", 1, 1)]
+
+
+# #1415: the summary carries the team's recorded campaign status, so Overview never infers "finished" from counts
+async def _record_campaigns(db, team_id, statuses, *, key=None):
+    from app.models.database import Campaign
+    from app.services import factory_audit_service as audit
+
+    key = key or await audit.context_key_for(db, "team", team_id)
+    for index, status in enumerate(statuses):
+        db.add(Campaign(team_context_key=key, preset_id=team_id, selector="milestone:Campaign", status=status,
+                        started_at=START + timedelta(days=index), created_at=START + timedelta(days=index)))
+    await db.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("statuses", "expected"), [
+    ((), None), (("active",), "active"), (("finishing",), "finishing"), (("finished",), "finished"),
+    (("finished", "active"), "active"), (("finished", "finished"), "finished"),
+], ids=["no_record", "active", "finishing", "finished", "open_wins_over_finished", "two_finished"])
+async def test_the_summary_reports_the_recorded_campaign_status(db, monkeypatch, statuses, expected):
+    team, _scope, _items, summary = await fixed_campaign(db, monkeypatch)
+    await _record_campaigns(db, team.id, statuses)
+    assert (await summary.summary(db, team.id)).campaign.campaign_status == expected
+
+
+@pytest.mark.asyncio
+async def test_another_team_lifetimes_campaign_is_not_this_teams_status(db, monkeypatch):
+    from app.services import factory_audit_service as audit
+
+    team, _scope, _items, summary = await fixed_campaign(db, monkeypatch)
+    await audit.context_key_for(db, "team", team.id)  # the team's current lifetime exists, with no campaign of its own
+    await _record_campaigns(db, team.id, ("active",), key="team:an-earlier-lifetime")
+    assert (await summary.summary(db, team.id)).campaign.campaign_status is None
+
+
+@pytest.mark.asyncio
+async def test_a_team_outside_the_filter_reports_no_campaign_status(db, monkeypatch):
+    """A team the filter excludes has no campaign to show, so its open campaign mustn't bring its card back."""
+    team, _scope, _items, summary = await fixed_campaign(db, monkeypatch)
+    await _record_campaigns(db, team.id, ("active",))
+    assert (await summary.summary(db, team.id, provider="no-such-harness")).campaign.campaign_status is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("statuses", "status", "finished"), [
+    ((), None, 0), (("finished", "finished"), "finished", 2), (("finished", "active"), "active", 1),
+    (("finished", "finished", "finishing"), "finishing", 2),
+], ids=["none", "two_finishes", "finish_then_new_active", "two_finishes_then_finishing"])
+async def test_the_summary_counts_every_recorded_finish(db, monkeypatch, statuses, status, finished):
+    """The history line counts finished campaigns, not teams: a new campaign never hides an earlier finish (V1)."""
+    team, _scope, _items, summary = await fixed_campaign(db, monkeypatch)
+    await _record_campaigns(db, team.id, statuses)
+    campaign = (await summary.summary(db, team.id)).campaign
+    assert (campaign.campaign_status, campaign.finished_campaign_count) == (status, finished)
+
+
+@pytest.mark.asyncio
+async def test_finishes_of_another_lifetime_or_outside_the_filter_are_not_counted(db, monkeypatch):
+    from app.services import factory_audit_service as audit
+
+    team, _scope, _items, summary = await fixed_campaign(db, monkeypatch)
+    await audit.context_key_for(db, "team", team.id)
+    await _record_campaigns(db, team.id, ("finished",), key="team:an-earlier-lifetime")
+    assert (await summary.summary(db, team.id)).campaign.finished_campaign_count == 0
+    await _record_campaigns(db, team.id, ("finished",))
+    assert (await summary.summary(db, team.id)).campaign.finished_campaign_count == 1
+    assert (await summary.summary(db, team.id, provider="no-such-harness")).campaign.finished_campaign_count == 0

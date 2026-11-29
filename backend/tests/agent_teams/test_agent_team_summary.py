@@ -1,17 +1,28 @@
 """Team summaries collect existing observations without adding authority."""
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
-from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, TeamGithubScope
+from app.models.database import (
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace,
+    MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
+)
 from app.models.github_work_progress_schemas import GithubPublicationObservation, GithubWorkProgressResponse, GithubWorkRemainingView
+from app.models.schemas import AgentActivityObservation, NativeInputWait
+from app.services import agent_activity_service as activity
+from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services.agent_team_summary_service import AgentTeamSummaryService
 from app.services.github_operator_attention_service import github_operator_attention_service
 from app.services.github_operator_context_service import bind_attempt
+from tests.agent_teams.test_native_activity import _codex_long_turn
 
 
 @pytest_asyncio.fixture
@@ -96,6 +107,49 @@ def service(monkeypatch, values=None, attention=None, hold=None, **kwargs):
     return AgentTeamSummaryService(progress=reads, attention=attention or Attention(), **kwargs), reads
 
 
+class ObservationClock:
+    """Advance the summary deadline only when a test read spends time."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.deadline = 0.0
+
+    def time(self):
+        return self.now
+
+    async def wait_for(self, read, timeout):
+        self.deadline = self.now + timeout
+        task = asyncio.create_task(read)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if task.cancelled() and self.now == self.deadline:
+                raise TimeoutError from None
+            raise
+
+    async def spend(self, seconds):
+        self.now = min(self.now + seconds, self.deadline)
+        if self.now == self.deadline:
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)  # Deliver cancellation without waiting on wall time.
+
+
+@pytest.fixture
+def observation_clock(monkeypatch):
+    from app.models.schemas import UnansweredRequestView
+    from app.services import agent_team_summary_service as summary_module
+    from app.services.mail_request_stall_service import mail_request_stall_service
+
+    clock = ObservationClock()
+    monkeypatch.setattr(summary_module, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: clock, wait_for=clock.wait_for,
+    ))
+    # Mail has its own real monotonic deadline. These cases exercise progress reads only.
+    monkeypatch.setattr(mail_request_stall_service, "capture_baseline", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(mail_request_stall_service, "observe", AsyncMock(return_value=UnansweredRequestView()))
+    return clock
+
+
 @pytest.mark.asyncio
 async def test_empty_team_has_zero_effort_and_no_actor(db, monkeypatch):
     team, _, _ = await seed(db, ())
@@ -118,11 +172,15 @@ async def test_empty_team_has_zero_effort_and_no_actor(db, monkeypatch):
     ("restart_needed_for_observation", "restart_needed_for_observation"),
     ("no_native_event", "no_native_event"),
     ("completion_unconfirmed", "completion_unconfirmed"),
-    ("private-native-debug-value", None),
+    ("native_event_unsupported", "native_event_unsupported"),
+    ("native_progress_without_start", "native_progress_without_start"),
+    ("native_history_limit", "native_history_limit"),
+    ("observation_invalid", "observation_invalid"),
+    ("observation_incomplete", "observation_incomplete"),
+    (None, "observation_unavailable"),
+    ("private-native-debug-value", "observation_unavailable"),
 ])
 async def test_summary_reports_public_native_reason_without_private_identity(db, monkeypatch, reason, expected):
-    from types import SimpleNamespace
-
     team, _, items = await seed(db)
     slot_id = items[0].owner_slot_id
 
@@ -142,6 +200,196 @@ async def test_summary_reports_public_native_reason_without_private_identity(db,
     assert result.remaining_work.state == "known"
     assert "private-launch-option" not in result.model_dump_json()
     assert "private-native-debug-value" not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event,age,complete", [
+    ("token_count", 1, True),
+    ("item_completed", 181, False),
+    (None, 1, False),
+])
+async def test_work_item_gate_observes_long_codex_activity(db, monkeypatch, tmp_path, event, age, complete):
+    team, _, (candidate, active_work) = await seed(db, ("verifying", "dispatched"))
+    worker = AgentTeamSlot(preset_id=team.id, position=1, display_name="Other owner", provider="codex-cli",
+        repo_path="/synthetic/project", repo_id="fixture", repo_name="fixture")
+    db.add(worker)
+    await db.flush()
+    active_work.owner_slot_id = worker.id
+    await db.commit()
+
+    observed = datetime.now(timezone.utc)
+    rollout = {"log": tmp_path / "long.jsonl", "cwd": tmp_path, "now": observed}
+    monkeypatch.setattr(activity, "_TAIL_BYTES", 4096)
+    monkeypatch.setattr(activity, "_MAX_HISTORY_BYTES", 8192)
+    session_id = "isolated-long-turn"
+    _codex_long_turn(rollout, session_id, start_age=3600, filler_bytes=4 * 4096,
+                     progress_event=event, progress_age=age)
+    state, reason, timestamp = activity._native_state(rollout["log"], session_id, str(tmp_path),
+        observed, observed - timedelta(hours=2))
+
+    async def native(db, preset_id, **kwargs):
+        inputs = await activity._team_inputs(db, preset_id, 256)
+        kwargs["input_fence"].update({entry[0]: entry for entry in inputs})
+        return SimpleNamespace(slots=[
+            AgentActivityObservation(slot_id=candidate.owner_slot_id, state="idle", reason="native_turn_completed"),
+            AgentActivityObservation(slot_id=worker.id, state=state, reason=reason, observed_at=timestamp),
+        ], valid_until=observed + timedelta(seconds=60))
+
+    monkeypatch.setattr(activity, "observe_team", native)
+    summary, _ = service(monkeypatch)
+    global_summary = await summary.summary(db, team.id)
+    assert global_summary.coverage_complete is complete
+    gate_item = candidate if complete else active_work
+    gate = await summary.for_work_item(db, team.id, gate_item.id)
+    assert gate.coverage_complete is complete
+    assert [(row.code, row.slot_id) for row in gate.coverage_reason] == (
+        [] if complete else [("native_unknown", worker.id)])
+
+
+async def bind_quiet_summary_member(
+    db, team, monkeypatch, *, reason, age_seconds=600, waiting=False, recent_registration=False,
+):
+    slot = await db.scalar(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == team.id))
+    slot_id = slot.id
+    if recent_registration:
+        # The Pi binding takes its registration time from the authenticated Mail session.
+        slot.provider = "pi-cli"
+    member = MailTeamMember(identity_key="quiet-member", repo_id="fixture", repo_path="/synthetic/project",
+        repo_name="fixture", display_name="Worker", team_preset_id=team.id, team_slot_id=slot_id)
+    db.add(member)
+    await db.flush()
+    db.add_all([
+        AgentPaneBinding(pane_pid=41002, pane_proc_start="29", slot_id=slot_id, preset_id=team.id, tmux_target="%10"),
+        MailAgentSession(member_id=member.id, provider=slot.provider, source="mcp", session_key="quiet-session",
+            team_slot_id=slot_id, team_preset_id=team.id, bound_pane_pid=41002, bound_pane_proc_start="29",
+            cwd="/synthetic/project", capability_token_hash="synthetic-hash", mailbox_status="connected",
+            pid=41003 if recent_registration else None, created_at=datetime.utcnow()),
+    ])
+    await db.commit()
+
+    def observe(slot_id, provider, session_id, bindings, duplicate, now, *, provenance=None):
+        assert len(bindings) == 1
+        observed_at = now - timedelta(seconds=age_seconds) if reason == "native_event_stale" else None
+        wait = NativeInputWait(reason="question", observed_at=now) if waiting else None
+        return AgentActivityObservation(
+            slot_id=slot_id, state="unknown", reason=reason, observed_at=observed_at, waiting_input=wait)
+
+    monkeypatch.setattr(activity, "_observe", observe)
+    monkeypatch.setattr(activity, "_process_started_at",
+        lambda start: datetime.now(timezone.utc) - timedelta(seconds=age_seconds))
+    return member
+
+
+def request_for(member_id):
+    return MailMessage(kind="context_request", request_status="pending", recipient_member_id=member_id,
+        audience_type="member", audience_id=str(member_id), body_markdown="Fixture request")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario,reason,expected_complete", [
+    ("quiet", "native_event_stale", True),
+    ("quiet", "no_native_event", True),
+    ("just-launched", "no_native_event", False),
+    ("recent-registration", "no_native_event", False),
+    ("waiting-for-input", "no_native_event", False),
+    ("dispatched", "no_native_event", False),
+    ("filtered-dispatch", "native_event_stale", False),
+    ("retained-lease", "native_event_stale", False),
+    ("pending-request", "native_event_stale", False),
+    ("unreadable", "observation_unavailable", False),
+])
+async def test_only_quiet_live_slots_without_work_stop_blocking_coverage(
+    db, monkeypatch, scenario, reason, expected_complete,
+):
+    statuses = {"dispatched": ("dispatched",), "filtered-dispatch": ("dispatched",), "retained-lease": ("merged",)}
+    team, scope, items = await seed(db, statuses.get(scenario, ()))
+    member = await bind_quiet_summary_member(
+        db, team, monkeypatch, reason=reason, age_seconds=5 if scenario == "just-launched" else 600,
+        waiting=scenario == "waiting-for-input", recent_registration=scenario == "recent-registration")
+    scope_filter = None
+    if scenario == "retained-lease":
+        db.add(GithubWorkspace(scope_id=scope.id, path="/synthetic/leased", leased_item_id=items[0].id,
+            lease_token="fixture-retained-lease"))
+    if scenario == "pending-request":
+        db.add(request_for(member.id))
+    if scenario == "filtered-dispatch":
+        other_scope = TeamGithubScope(preset_id=team.id, repo_owner="example", repo_name="other",
+            repo_path="/synthetic/other")
+        db.add(other_scope)
+        await db.flush()
+        scope_filter = other_scope.id
+    await db.commit()
+
+    slot_id = member.team_slot_id
+    summary, _ = service(monkeypatch)
+    result = await summary.summary(db, team.id, scope_id=scope_filter)
+    assert result.coverage_complete is expected_complete
+    assert [(row.code, row.slot_id, row.activity_reason) for row in result.coverage_reason] == (
+        [] if expected_complete else [("native_unknown", slot_id, reason)])
+    assert [row.reason for row in result.waiting_input] == (["question"] if scenario == "waiting-for-input" else [])
+
+
+@pytest.mark.asyncio
+async def test_request_arriving_during_the_summary_invalidates_quiet_coverage(db, monkeypatch):
+    team, _, _ = await seed(db, ())
+    member = await bind_quiet_summary_member(db, team, monkeypatch, reason="native_event_stale")
+    member_id = member.id
+
+    class NewRequestCampaign:
+        async def summary(self, db, preset_id, actions, **kwargs):
+            result = await agent_team_campaign_service.summary(db, preset_id, actions, **kwargs)
+            db.add(request_for(member_id))
+            await db.commit()
+            return result
+
+    summary, _ = service(monkeypatch, campaign=NewRequestCampaign())
+    result = await summary.summary(db, team.id)
+    assert not result.coverage_complete
+    assert [row.code for row in result.coverage_reason] == ["source_changed"]
+    assert result.waiting_input is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase,error_type,coverage_code", [
+    ("native", OSError, "observation_failed"),
+    ("native", TimeoutError, "observation_timeout"),
+    ("publication", OperationalError, "observation_failed"),
+])
+async def test_summary_logs_sanitized_observation_failure(db, monkeypatch, caplog, phase, error_type, coverage_code):
+    team, _, _ = await seed(db, ())
+    team_id = team.id
+    summary, _ = service(monkeypatch)
+    diagnostic = "forced observation failure\npassword=fixture-private-password"
+
+    if phase == "native":
+        async def fail(*args, **kwargs):
+            raise error_type(diagnostic)
+
+        monkeypatch.setattr(activity, "observe_team", fail)
+    else:
+        original = summary._snapshot
+        snapshots = 0
+
+        async def fail_at_publication(*args, **kwargs):
+            nonlocal snapshots
+            snapshots += 1
+            if snapshots == 3:
+                raise OperationalError("fixture-private-statement", ("fixture-private-parameter",), OSError(diagnostic))
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(summary, "_snapshot", fail_at_publication)
+
+    with caplog.at_level("WARNING", logger="app.services.agent_team_summary_service"):
+        result = await summary.summary(db, team_id)
+    assert not result.coverage_complete
+    assert coverage_code in {reason.code for reason in result.coverage_reason}
+    records = [record for record in caplog.records if record.name == "app.services.agent_team_summary_service"]
+    (record,) = records
+    message = record.getMessage()
+    assert phase in message and error_type.__name__ in message
+    assert "forced observation failure password=[redacted]" in message
+    assert "fixture-private" not in message
+    assert "\n" not in message and record.exc_info is None
 
 
 @pytest.mark.asyncio
@@ -323,7 +571,7 @@ async def test_harness_filter_keeps_a_reason_without_exposing_the_other_slot(db,
     result = await summary.needs_you(db, team.id, provider="codex-cli")
     assert not result.coverage_complete and not result.next_actor_coverage_complete
     assert [(entry.code, entry.slot_id, entry.activity_reason) for entry in result.coverage_reason] == [
-        ("native_unknown", None, None)]
+        ("native_unknown", None, "observation_unavailable")]
 
 
 @pytest.mark.asyncio
@@ -382,6 +630,23 @@ async def test_team_ci_signal_has_safe_context_and_clears_without_authority_chan
     await db.commit()
     assert (await summary.summary(db, team_id)).required_ci_unreadable == []
     assert (await db.get(TeamGithubScope, scope_id)).enabled
+
+
+@pytest.mark.asyncio
+async def test_work_item_gate_keeps_only_its_own_unreadable_ci(db, monkeypatch):
+    team, _, (candidate, unrelated) = await seed(db, ("verifying", "verifying"))
+    unrelated.checks_unavailable_since = datetime.utcnow() - timedelta(minutes=20)
+    unrelated.checks_unavailable_reason = "api_error"
+    await db.commit()
+
+    summary, _ = service(monkeypatch)
+    whole = await summary.summary(db, team.id)
+    scoped = await summary.for_work_item(db, team.id, candidate.id)
+    blocked = await summary.for_work_item(db, team.id, unrelated.id)
+    assert not scoped.required_ci_unreadable
+    assert [row.work_item_id for row in blocked.required_ci_unreadable] == [unrelated.id]
+    assert blocked.required_ci_unreadable == whole.required_ci_unreadable
+    assert scoped.coverage_complete == whole.coverage_complete
 
 
 @pytest.mark.asyncio
@@ -455,41 +720,18 @@ async def test_stopped_attempts_and_recorded_pauses_use_existing_signals(db, mon
 
 
 @pytest.mark.asyncio
-async def test_shared_time_limit_and_item_limit_keep_unknown_coverage(db, monkeypatch):
+async def test_shared_time_limit_and_item_limit_keep_unknown_coverage(db, monkeypatch, observation_clock):
     team, _, items = await seed(db, ("dispatched", "dispatched"))
-    # Deterministic collaborators for this test only: the pre-item activity and
-    # supervisor reads return instantly, so the shared budget below is spent
-    # only on the real snapshot/pauses reads and the blocked item read. The
-    # budget does not race their scheduling latency (the old flake: when those
-    # reads ate the 0.5s budget, the item read was never invoked).
-    from types import SimpleNamespace
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    async def empty_activity(db, preset_id, **kwargs):
-        return SimpleNamespace(slots=[], valid_until=datetime.now(timezone.utc) + timedelta(seconds=60))
-
-    async def empty_inputs(db, preset_id, max_rows=None):
-        return []
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
-    monkeypatch.setattr("app.services.agent_activity_service.observe_team", empty_activity)
-    monkeypatch.setattr("app.services.agent_activity_service._team_inputs", empty_inputs)
     started, cancelled = [], []
-    never = asyncio.Event()
 
     async def blocked(db, item_id):
         started.append(item_id)
         try:
-            await never.wait()
+            await observation_clock.spend(2)
         except asyncio.CancelledError:
             cancelled.append(item_id)
             raise
 
-    # The blocked read can never complete on its own, at any budget length, so
-    # a 1s budget (vs ~0.01-0.03s of real pre-item sqlite reads) keeps the same
-    # time-limit semantics as 0.5s: only deadline cancellation can end the read.
     summary, reads = service(monkeypatch, {items[0].id: blocked}, observation_seconds=1)
     item_id, team_id = items[0].id, team.id
     result = await summary.summary(db, team.id)
@@ -697,6 +939,24 @@ async def test_real_existing_attention_rules_are_collected(db, monkeypatch, stat
 
 
 @pytest.mark.asyncio
+async def test_repository_milestone_conflict_appears_on_both_teams(db, monkeypatch):
+    team, scope, _ = await seed(db, ())
+    team.backlog_milestone = "V1"
+    other = AgentTeamPreset(name="Other", backlog_milestone="V1")
+    db.add(other)
+    await db.flush()
+    peer = TeamGithubScope(preset_id=other.id, repo_owner="EXAMPLE", repo_name=scope.repo_name,
+                           repo_path=scope.repo_path)
+    db.add(peer)
+    await db.commit()
+    summary, _ = service(monkeypatch)
+    for preset_id, repo_scope_id in ((team.id, scope.id), (other.id, peer.id)):
+        result = await summary.summary(db, preset_id)
+        assert any(signal.code == "milestone_routing_conflict" and signal.scope_id == repo_scope_id
+                   for signal in result.attention)
+
+
+@pytest.mark.asyncio
 async def test_deleted_team_during_read_returns_none(db, monkeypatch):
     from sqlalchemy import delete
     team, _, items = await seed(db)
@@ -710,17 +970,22 @@ async def test_deleted_team_during_read_returns_none(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_observation_budget_is_shared_across_items(db, monkeypatch):
+async def test_observation_budget_is_shared_across_items(db, monkeypatch, observation_clock):
     team, _, items = await seed(db, ("dispatched", "dispatched"))
+    item_ids = [item.id for item in items]
+
     async def delayed(db, item_id):
-        await asyncio.sleep(0.3)
+        await observation_clock.spend(3)
         return progress(item_id)
-    summary, reads = service(monkeypatch, {item.id: delayed for item in items}, observation_seconds=0.5)
+
+    summary, reads = service(monkeypatch, dict.fromkeys(item_ids, delayed), observation_seconds=4)
     result = await summary.summary(db, team.id)
-    assert len(reads.calls) == 2
+    assert reads.calls == item_ids
     assert result.remaining_work.reported_items == 1
     assert result.remaining_work.state == "unknown"
     assert not result.next_actor_coverage_complete
+    assert [(entry.code, entry.source, entry.work_item_id) for entry in result.coverage_reason] == [
+        ("observation_timeout", "progress", item_ids[1])]
 
 
 @pytest.mark.asyncio

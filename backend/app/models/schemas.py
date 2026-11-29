@@ -1,6 +1,6 @@
 """Pydantic schemas for API models."""
 from datetime import datetime
-from typing import Annotated, Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional, get_args
 from pydantic import AfterValidator, BaseModel as PydanticBaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from app.models.api_model import ApiModel as BaseModel, naive_utc_confirmation
 from app.config import settings
@@ -1988,6 +1988,10 @@ class SupervisorObservation(BaseModel):
     checked_at: datetime | None
     next_check_at: datetime | None
     grace_seconds: int = Field(ge=1)
+    # Counts the binding writes of the team. An older server does not send it.
+    binding_version: int = Field(default=0, ge=0)
+    # The active context key of the team: it names the team lifetime. Null means the team has none yet: a protected write is refused.
+    team_context_key: str | None = None
     note: str | None
     attention: Literal["Supervisor check-in overdue"] | None
     team_idle: list[TeamIdleItem] = Field(default_factory=list)
@@ -1998,6 +2002,20 @@ class SupervisorBindingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     actor_id: int | None = Field(..., gt=0)
     grace_seconds: int | None = Field(default=None, ge=1)
+    # Omitted: the write is not checked. Given: the write applies only to this binding version (409 otherwise).
+    expected_binding_version: int | None = Field(default=None, ge=0, strict=True)
+    # The context key of the team that the caller reviewed. It comes with the version, so an old reviewed state cannot
+    # reach a different team that reuses the numeric id.
+    expected_team_context_key: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _the_expected_pair_comes_together_as_whole_numbers(self):
+        given = [name for name in ("expected_binding_version", "expected_team_context_key") if name in self.model_fields_set]
+        if any(getattr(self, name) is None for name in given):
+            raise ValueError("expected_binding_version must be a whole number and expected_team_context_key a text")
+        if given and len(given) != 2:
+            raise ValueError("expected_binding_version and expected_team_context_key come together")
+        return self
 
 
 class SupervisorCheckinRequest(BaseModel):
@@ -2075,6 +2093,7 @@ class MailDecisionRequest(BaseModel):
     approval_request_id: int
     decision: Literal["approved", "rejected"]
     reason: str = Field(min_length=1)
+    reassign_to_slot_id: int | None = Field(default=None, gt=0)
 
 
 class MailRequiredCheckWatchCreate(BaseModel):
@@ -2141,12 +2160,25 @@ class GithubHeadReviewCreate(BaseModel):
     evidence_url: str = Field(min_length=1, max_length=2000)
 
 
+class InitialPathComparison(BaseModel):
+    """Changed repository paths compared at one PR head and base."""
+
+    model_config = ConfigDict(extra="forbid")
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    in_scope: list[str]
+    approved_companions: list[str]
+    outside_scope: list[str]
+    note: str | None
+
+
 class GithubReviewBindingResponse(BaseModel):
-    """#999: only what a current reviewer needs to record a head or revision review. Never a lease token."""
+    """Current reviewer binding and optional first-plan comparison. Never a lease token."""
     work_item_id: int
     pr_number: int
     dispatch_nonce: str
     active_scope_revision: int
+    initial_path_comparison: InitialPathComparison | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class GithubHeadReviewResponse(BaseModel):
@@ -2370,14 +2402,19 @@ class MailExternalActorCreate(BaseModel):
     description: Optional[str] = None
 
 
-class MailExternalActorResponse(BaseModel):
+class MailExternalActorInventoryEntry(BaseModel):
     id: int
     actor_key: str
     display_name: str
     kind: str
-    description: Optional[str] = None
     created_at: datetime
     last_used_at: Optional[datetime] = None
+    revoked_at: Optional[datetime] = None
+
+
+class MailExternalActorResponse(MailExternalActorInventoryEntry):
+    description: Optional[str] = None
+    revoked_by: Optional[str] = None
 
 
 class MailExternalActorCreateResponse(BaseModel):
@@ -2535,6 +2572,9 @@ AgentTeamLaunchStatus = Literal[
 ]
 
 
+CapabilityTier = Literal["low", "medium", "high"]
+
+
 class AgentTeamSlotCreate(BaseModel):
     """A desired agent slot in a saved team roster."""
 
@@ -2555,6 +2595,7 @@ class AgentTeamSlotCreate(BaseModel):
         return self
     area_labels: Optional[List[str]] = None
     expertise: Optional[str] = None
+    capability_tier: CapabilityTier | None = None
     enabled: bool = True
     position: Optional[int] = None
 
@@ -2572,6 +2613,7 @@ class AgentTeamSlotUpdate(BaseModel):
     launch_options: Optional[Dict[str, Any]] = None
     area_labels: Optional[List[str]] = None
     expertise: Optional[str] = None
+    capability_tier: CapabilityTier | None = None
     enabled: Optional[bool] = None
     position: Optional[int] = None
 
@@ -2594,7 +2636,9 @@ class AgentTeamSlotResponse(BaseModel):
     launch_options: Dict[str, Any] = Field(default_factory=dict)
     area_labels: Optional[List[str]] = None
     expertise: Optional[str] = None
+    capability_tier: CapabilityTier | None = None
     warnings: List[str] = Field(default_factory=list)
+    workspace_trust_status: str | None = None
     enabled: bool
     created_at: datetime
     updated_at: datetime
@@ -2658,7 +2702,17 @@ class AgentTeamPresetCreate(CampaignPresetFields):
     slots: List[AgentTeamSlotCreate] = Field(default_factory=list)
 
 
-class AgentTeamPresetUpdate(CampaignPresetFields):
+class TeamWorkSettings(BaseModel):
+    mail_request_unanswered_seconds: int | None = Field(default=None, strict=True, ge=60, le=86400)
+    github_team_idle_timeout_seconds: int | None = Field(default=None, strict=True, ge=30, le=86400)
+    github_publish_summaries_enabled: bool | None = Field(default=None, strict=True)
+    github_owner_idle_timeout_seconds: int | None = Field(default=None, strict=True, ge=60, le=86400)
+    github_nudge_grace_seconds: int | None = Field(default=None, strict=True, ge=30, le=3600)
+    wake_followup_enabled: bool | None = Field(default=None, strict=True)
+    wake_followup_delay_seconds: int | None = Field(default=None, strict=True, ge=30, le=3600)
+
+
+class AgentTeamPresetUpdate(CampaignPresetFields, TeamWorkSettings):
     name: Optional[str] = None
     description: Optional[str] = None
     parent_issue_url: Optional[GithubParentIssueUrl] = None
@@ -2674,8 +2728,17 @@ class AgentTeamPresetResponse(CampaignPresetFields):
     created_at: datetime
     updated_at: datetime
     autonomy_enabled: bool = False
+    dispatch_paused: bool = False
+    dispatch_pause_reason: str | None = None
+    dispatch_paused_by: str | None = None
     leader_slot_id: Optional[int] = None
     slots: List[AgentTeamSlotResponse] = Field(default_factory=list)
+
+
+class AgentTeamDispatchPauseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    paused: bool
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class AgentTeamLeaderUpdateRequest(BaseModel):
@@ -2771,6 +2834,71 @@ class FactoryDeliveryPolicy(BaseModel):
         return self
 
 
+class CampaignStartUpdate(BaseModel):
+    """#1243: the Director's new campaign start, and the start the Director saw (a compare-and-set)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    started_at: datetime
+    expected_started_at: datetime
+
+
+class CampaignAskCreate(BaseModel):
+    """#1260: the Director's ask of one agent about a campaign (design §6)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["leader", "supervisor", "verifier"]
+    member_id: int | None = Field(default=None, gt=0)  # the verifier slot's member
+    director_question: str | None = Field(default=None, max_length=2000)
+    acknowledge_verifier_warning: bool = False
+
+
+class CampaignAskLessonCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class CampaignAskReply(BaseModel):
+    id: int
+    body: str
+    created_at: datetime
+    snapshot_version_id: int  # the version of the request that this reply answers
+
+
+class CampaignAskLesson(BaseModel):
+    id: int
+    text: str
+    created_at: datetime
+    snapshot_version_id: int
+
+
+class CampaignAskView(BaseModel):
+    """One ask: its request, its reply and whether the numbers have moved since. State lives in Mail."""
+
+    id: int  # the Mail request's id
+    campaign_id: int
+    role: Literal["leader", "supervisor", "verifier"]
+    agent_key: str
+    agent_label: str
+    status: Literal["open", "answered"]
+    director_question: str | None
+    created_at: datetime
+    referenced_version_id: int
+    referenced_version: int
+    page_link: str  # the campaign page at the referenced version: /insights/retrospectives/{id}?version={version id}
+    calculation_version: str
+    current_version_id: int | None
+    version_changed: bool | None
+    stale: bool | None  # None: unknown, see unknown_reason
+    metrics_unchanged: bool | None  # detail only: it never changes ``stale``
+    state: Literal["known", "unknown"]
+    unknown_reason: str | None = None
+    reply: CampaignAskReply | None = None
+    lesson: CampaignAskLesson | None = None
+
+
 class TeamGithubDeliveryPolicyUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -2789,6 +2917,51 @@ class GithubAttemptDeliveryPolicyUpdate(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+_PositiveScopeCount = Annotated[int, Field(ge=1)]
+_NonnegativeScopeCount = Annotated[int, Field(ge=0)]
+_ScopeEffortMinutes = Annotated[int, Field(ge=15, le=1440)]
+_ScopeMergeWaitMinutes = Annotated[int, Field(strict=True, ge=1, le=1440)]
+_ScopeExtensionMinutes = Annotated[int, Field(strict=True, ge=0, le=1440)]
+_ScopeExtensionPercent = Annotated[int, Field(strict=True, ge=0, le=100)]
+DEFAULT_PLAN_ESTIMATE_MINUTES = 60
+DEFAULT_MERGE_CHECK_WAIT_MINUTES = 60
+DEFAULT_EFFORT_EXTENSION_CAP_MINUTES = 30
+DEFAULT_EFFORT_EXTENSION_CAP_PERCENT = 25
+_ScopeAmendmentCount = Annotated[int, Field(strict=True, ge=0, le=32)]
+_ScopeAmendmentRequests = Annotated[int, Field(strict=True, ge=0, le=128)]
+_ScopeAmendmentAddedPaths = Annotated[int, Field(strict=True, ge=0, le=256)]
+_ScopeCompanionPaths = Annotated[int, Field(strict=True, ge=0, le=128)]
+
+
+ContinuationReason = Literal[
+    "retry_count_exhausted", "plan_blocked", "owner_idle_timeout", "owner_offline",
+    "leader_offline", "leader_ack_timeout", "continuation_revision_exhausted",
+    "amendment_budget_exhausted",
+]
+CONTINUABLE_ESCALATIONS = frozenset(get_args(ContinuationReason))
+DEFAULT_HEAD_VERIFIER_ROLES = ("verifier",)
+ROLE_TRIM = " \t\r\n"
+_ROLE_CASE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _normalize_verifier_role(role: str) -> str:
+    return role.strip(ROLE_TRIM).translate(_ROLE_CASE)
+
+
+_ContinuationReasons = Annotated[list[ContinuationReason], AfterValidator(lambda reasons: sorted(set(reasons)))]
+_VerifierRole = Annotated[str, AfterValidator(_normalize_verifier_role), Field(min_length=1, max_length=64)]
+_VerifierRoles = Annotated[list[_VerifierRole], Field(max_length=32), AfterValidator(lambda roles: sorted(set(roles)))]
+
+
+class TeamGithubScopeSafetyBounds(BaseModel):
+    continuation_allowed_reasons: _ContinuationReasons | None = None
+    verifier_roles: _VerifierRoles | None = None
+    max_scope_amendments: _ScopeAmendmentCount = 3
+    max_scope_amendment_requests: _ScopeAmendmentRequests = 8
+    max_amendment_added_paths: _ScopeAmendmentAddedPaths = 16
+    max_companion_paths: _ScopeCompanionPaths = 32
+
+
 class TeamGithubScopeCreate(BaseModel):
     repo_owner: str
     repo_name: str
@@ -2797,17 +2970,25 @@ class TeamGithubScopeCreate(BaseModel):
     design_label: str = "albiex-synth-city-design"
     merge_policy: Literal["human", "auto"] = "human"
     review_hold_label: Optional[str] = None
-    max_approval_rounds: int = Field(default=3, ge=1)
-    max_concurrent_dispatched: int = Field(default=3, ge=1)
-    max_verification_retries: int = Field(default=2, ge=0)
-    max_auto_merges_per_day: int = Field(default=5, ge=0)
-    max_item_effort_minutes: int = Field(default=120, ge=15, le=1440)
+    max_approval_rounds: _PositiveScopeCount = 3
+    max_concurrent_dispatched: _PositiveScopeCount = 3
+    max_verification_retries: _NonnegativeScopeCount = 2
+    max_auto_merges_per_day: _NonnegativeScopeCount = 5
+    max_item_effort_minutes: _ScopeEffortMinutes = 120
+    merge_check_wait_minutes: _ScopeMergeWaitMinutes = DEFAULT_MERGE_CHECK_WAIT_MINUTES
+    effort_extension_cap_minutes: _ScopeExtensionMinutes = DEFAULT_EFFORT_EXTENSION_CAP_MINUTES
+    effort_extension_cap_percent: _ScopeExtensionPercent = DEFAULT_EFFORT_EXTENSION_CAP_PERCENT
+    max_plan_estimate_minutes: _ScopeEffortMinutes = Field(
+        DEFAULT_PLAN_ESTIMATE_MINUTES,
+        description="The initial plan limit. The default is capped by the item effort ceiling.",
+    )
+    initial_paths_required: bool = Field(False, description="Require a usable file list when approving a first plan.")
     base_ref: str = "origin/HEAD"
     github_auth_mode: Literal["unknown", "ambient", "app"] = "unknown"
     builds_out_of_tree: bool = False
     build_dir_template: str = "build"
     build_command_hint: Optional[str] = None
-    max_build_parallelism: int = Field(default=4, ge=1)
+    max_build_parallelism: _PositiveScopeCount = 4
     enabled: bool = True
 
 
@@ -2819,18 +3000,62 @@ class TeamGithubScopeUpdate(BaseModel):
     design_label: Optional[str] = None
     merge_policy: Optional[Literal["human", "auto"]] = None
     review_hold_label: Optional[str] = None
-    max_approval_rounds: Optional[int] = Field(default=None, ge=1)
-    max_concurrent_dispatched: Optional[int] = Field(default=None, ge=1)
-    max_verification_retries: Optional[int] = Field(default=None, ge=0)
-    max_auto_merges_per_day: Optional[int] = Field(default=None, ge=0)
-    max_item_effort_minutes: Optional[int] = Field(default=None, ge=15, le=1440)
+    max_approval_rounds: _PositiveScopeCount | None = None
+    max_concurrent_dispatched: _PositiveScopeCount | None = None
+    max_verification_retries: _NonnegativeScopeCount | None = None
+    max_auto_merges_per_day: _NonnegativeScopeCount | None = None
+    max_item_effort_minutes: _ScopeEffortMinutes | None = None
+    merge_check_wait_minutes: _ScopeMergeWaitMinutes | None = None
+    effort_extension_cap_minutes: _ScopeExtensionMinutes | None = None
+    effort_extension_cap_percent: _ScopeExtensionPercent | None = None
+    max_plan_estimate_minutes: _ScopeEffortMinutes | None = None
+    initial_paths_required: bool | None = None
+    max_scope_amendments: _ScopeAmendmentCount | None = None
+    max_scope_amendment_requests: _ScopeAmendmentRequests | None = None
+    max_amendment_added_paths: _ScopeAmendmentAddedPaths | None = None
+    max_companion_paths: _ScopeCompanionPaths | None = None
+    continuation_allowed_reasons: _ContinuationReasons | None = None
+    verifier_roles: _VerifierRoles | None = None
+    confirm: str | None = None
     base_ref: Optional[str] = None
     github_auth_mode: Optional[Literal["unknown", "ambient", "app"]] = None
     builds_out_of_tree: Optional[bool] = None
     build_dir_template: Optional[str] = None
     build_command_hint: Optional[str] = None
-    max_build_parallelism: Optional[int] = Field(default=None, ge=1)
+    max_build_parallelism: _PositiveScopeCount | None = None
     enabled: Optional[bool] = None
+
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class ScopeSettingChange(BaseModel):
+    before: Any
+    after: Any
+
+
+class ScopeSettingsHistoryEntry(BaseModel):
+    event_id: int
+    occurred_at: datetime
+    actor_kind: str
+    actor_reference: str | None
+    via: str | None
+    reason: str | None
+    changes: dict[str, ScopeSettingChange]
+    redacted_fields: list[str]
+
+
+class TeamGithubScopeSettingsResponse(BaseModel):
+    definitions: dict[str, dict[str, Any]]
+    required: list[str]
+    history: list[ScopeSettingsHistoryEntry]
+    next_before_id: int | None = None
+
+
+class TeamWorkSettingsResponse(BaseModel):
+    overrides: TeamWorkSettings
+    defaults: dict[str, int | bool]
+    history: list[ScopeSettingsHistoryEntry]
+    next_before_id: int | None = None
 
 
 class GithubRateLimitStatus(BaseModel):
@@ -2841,7 +3066,7 @@ class GithubRateLimitStatus(BaseModel):
     observed_at: datetime
 
 
-class TeamGithubScopeResponse(BaseModel):
+class TeamGithubScopeResponse(TeamGithubScopeSafetyBounds):
     id: int
     preset_id: int
     repo_owner: str
@@ -2862,6 +3087,11 @@ class TeamGithubScopeResponse(BaseModel):
     max_verification_retries: int
     max_auto_merges_per_day: int
     max_item_effort_minutes: int = 120
+    merge_check_wait_minutes: int = DEFAULT_MERGE_CHECK_WAIT_MINUTES
+    effort_extension_cap_minutes: int = DEFAULT_EFFORT_EXTENSION_CAP_MINUTES
+    effort_extension_cap_percent: int = DEFAULT_EFFORT_EXTENSION_CAP_PERCENT
+    max_plan_estimate_minutes: int = DEFAULT_PLAN_ESTIMATE_MINUTES
+    initial_paths_required: bool = False
     auto_merges_last_24h: Optional[int] = None
     base_ref: str
     builds_out_of_tree: bool
@@ -2961,6 +3191,27 @@ class GithubWorkspaceListResponse(BaseModel):
     workspaces: List[GithubWorkspaceResponse] = Field(default_factory=list)
 
 
+class GithubWorkspaceReadiness(BaseModel):
+    workspace_id: int
+    path: str
+    kind: str
+    state: Literal["free", "leased", "blocked", "missing"]
+    reason: str | None = None
+    leased_issue_number: int | None = None
+
+
+class GithubWorkspaceWaitingItem(BaseModel):
+    work_item_id: int
+    issue_number: int
+    reason: str
+
+
+class GithubWorkspaceReadinessResponse(BaseModel):
+    scope_id: int
+    workspaces: list[GithubWorkspaceReadiness]
+    waiting_items: list[GithubWorkspaceWaitingItem]
+
+
 class GithubCredentialRequest(BaseModel):
     workspace_token: str
     protocol: str
@@ -3003,6 +3254,17 @@ class RequiredCIUnreadableSignal(BaseModel):
     ])
 
 
+class IssueDifficultyWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    difficulty: CapabilityTier
+
+
+class IssueDifficultyProvenance(BaseModel):
+    difficulty: CapabilityTier
+    source: Literal["leader", "director", "supervisor", "github"]
+    actor_reference: str | None
+
+
 class GithubWorkItemResponse(BaseModel):
     id: int
     scope_id: int
@@ -3016,12 +3278,16 @@ class GithubWorkItemResponse(BaseModel):
     github_updated_at: datetime
     issue_type: str
     dispatch_status: str
+    difficulty_provenance: IssueDifficultyProvenance | None = Field(default=None, exclude_if=lambda value: value is None)
     pending_reason: Optional[str] = None
+    workspace_wait_reason: str | None = None
     launch_id: Optional[int] = None
     owner_slot_id: Optional[int] = None
     routing_method: Optional[str] = None
     handoff_state: Optional[str] = None
     handoff_target_slot_id: Optional[int] = None
+    handoff_queued_at: Optional[datetime] = None
+    handoff_expires_at: Optional[datetime] = None
     approval_round_count: int
     ack_approver_member_id: Optional[int] = None
     ack_evidence_message_id: Optional[int] = None
@@ -3039,6 +3305,9 @@ class GithubWorkItemResponse(BaseModel):
     checks_unavailable_since: Optional[datetime] = None
     checks_unavailable_reason: Optional[str] = None
     required_ci_unreadable: Optional[RequiredCIUnreadableSignal] = None
+    scope_default_effort_limit_minutes: int | None = Field(default=None, exclude=True)
+    plan_estimate_minutes: int | None = Field(default=None, exclude=True)
+    plan_limit_minutes: int | None = Field(default=None, exclude=True)
     auto_merged_at: Optional[datetime] = None
     active_scope_revision: int
     active_scope_summary: Optional[str] = None
@@ -3293,6 +3562,8 @@ class FactoryMetricSample(BaseModel):
     unknown_reasons: list[str] = []
     source: str = "factory_audit_events"
     coverage: str = "full"
+    # #1244: which calculation produced the sample, so a frozen campaign snapshot says it. The window leaves it unset.
+    calculation_version: str | None = None
 
 
 class FactoryMetricsWindow(BaseModel):

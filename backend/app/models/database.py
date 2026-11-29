@@ -2,6 +2,7 @@
 from datetime import datetime
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     ForeignKey,
     String,
     Integer,
@@ -158,9 +159,19 @@ class AgentTeamPreset(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     autonomy_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    dispatch_paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    dispatch_pause_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    dispatch_paused_by: Mapped[str | None] = mapped_column(String, nullable=True)
     leader_slot_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     leader_ack_timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     leader_ack_max_wait_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mail_request_unanswered_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    github_team_idle_timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    github_publish_summaries_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    github_owner_idle_timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    github_nudge_grace_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    wake_followup_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    wake_followup_delay_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     parent_issue_url: Mapped[str | None] = mapped_column(String, nullable=True)
     backlog_milestone: Mapped[str | None] = mapped_column(String, nullable=True)
     planned_decisions: Mapped[list | None] = mapped_column(JSON, nullable=True)
@@ -171,6 +182,8 @@ class AgentTeamPreset(Base):
     supervisor_next_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     supervisor_note: Mapped[str | None] = mapped_column(String, nullable=True)
     supervisor_grace_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Counts the binding writes of this team. A write that carries the version it reviewed cannot change a newer binding.
+    supervisor_binding_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     supervisor_observed_status: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
@@ -200,6 +213,9 @@ class AgentTeamSlot(Base):
     launch_options: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     area_labels: Mapped[list | None] = mapped_column(JSON, nullable=True)
     expertise: Mapped[str | None] = mapped_column(String, nullable=True)
+    capability_tier: Mapped[str | None] = mapped_column(String, nullable=True)
+    workspace_trust_status: Mapped[str | None] = mapped_column(String, nullable=True)
+    workspace_trust_target: Mapped[str | None] = mapped_column(String, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
@@ -269,6 +285,11 @@ class TeamGithubScope(Base):
     max_verification_retries: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     max_auto_merges_per_day: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     max_item_effort_minutes: Mapped[int] = mapped_column(Integer, default=120, server_default="120", nullable=False)
+    merge_check_wait_minutes: Mapped[int] = mapped_column(Integer, default=60, server_default="60", nullable=False)
+    effort_extension_cap_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default="30", nullable=False)
+    effort_extension_cap_percent: Mapped[int] = mapped_column(Integer, default=25, server_default="25", nullable=False)
+    max_plan_estimate_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    initial_paths_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     base_ref: Mapped[str] = mapped_column(String, default="origin/HEAD", nullable=False)
     builds_out_of_tree: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     build_dir_template: Mapped[str | None] = mapped_column(String, default="build", nullable=True)
@@ -279,6 +300,8 @@ class TeamGithubScope(Base):
     continuation_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )
+    continuation_allowed_reasons: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    verifier_roles: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     max_continuation_revisions: Mapped[int] = mapped_column(
         Integer, default=6, nullable=False
     )
@@ -290,6 +313,10 @@ class TeamGithubScope(Base):
     )
     max_scope_paths: Mapped[int] = mapped_column(Integer, default=32, nullable=False)
     max_scope_commands: Mapped[int] = mapped_column(Integer, default=16, nullable=False)
+    max_scope_amendments: Mapped[int] = mapped_column(Integer, default=3, server_default="3", nullable=False)
+    max_scope_amendment_requests: Mapped[int] = mapped_column(Integer, default=8, server_default="8", nullable=False)
+    max_amendment_added_paths: Mapped[int] = mapped_column(Integer, default=16, server_default="16", nullable=False)
+    max_companion_paths: Mapped[int] = mapped_column(Integer, default=32, server_default="32", nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     last_polled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
@@ -381,8 +408,13 @@ class GithubWorkItem(Base):
     github_updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     issue_type: Mapped[str] = mapped_column(String, default="code", nullable=False)
     dispatch_status: Mapped[str] = mapped_column(String, default="pending", nullable=False)
+    # A milestone return gets a new item while its predecessor remains addressable.
+    milestone_replaced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     pending_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    workspace_wait_reason: Mapped[str | None] = mapped_column(String, nullable=True)
     dispatch_priority: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    issue_difficulty: Mapped[str | None] = mapped_column(String, nullable=True)
+    issue_difficulty_provenance: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     launch_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("agent_team_launches.id", ondelete="SET NULL"), nullable=True
     )
@@ -394,6 +426,7 @@ class GithubWorkItem(Base):
     handoff_target_slot_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("agent_team_slots.id", ondelete="SET NULL"), nullable=True
     )
+    handoff_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     approval_round_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -412,14 +445,17 @@ class GithubWorkItem(Base):
     ack_approver_member_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ack_evidence_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dispatch_nonce: Mapped[str | None] = mapped_column(String, nullable=True)
+    dispatch_attempt: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     ack_enforcement_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ack_approval_round: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dispatch_head_ref: Mapped[str | None] = mapped_column(String, nullable=True)
     dispatch_base_ref: Mapped[str | None] = mapped_column(String, nullable=True)
     escalation_reason: Mapped[str | None] = mapped_column(String, nullable=True)
     status_note: Mapped[str | None] = mapped_column(String, nullable=True)
+    initial_paths_readiness: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     checks_unavailable_since: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     checks_unavailable_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    checks_unavailable_head_sha: Mapped[str | None] = mapped_column(String, nullable=True)
     auto_merged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     active_scope_revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     attempt_phase: Mapped[str] = mapped_column(
@@ -457,8 +493,41 @@ class GithubWorkItem(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (
-        UniqueConstraint("scope_id", "issue_number", name="uix_scope_issue"),
+        Index("uix_scope_issue_current", "scope_id", "issue_number", unique=True,
+              sqlite_where=text("milestone_replaced_at IS NULL"), postgresql_where=text("milestone_replaced_at IS NULL")),
     )
+
+
+class GithubMilestoneWait(Base):
+    """A repository issue waiting for a team, projected onto a repository scope.
+
+    A null title clears the wait while retaining its GitHub observation time.
+    """
+
+    __tablename__ = "github_milestone_waits"
+
+    scope_id: Mapped[int] = mapped_column(
+        ForeignKey("team_github_scopes.id", ondelete="CASCADE"), primary_key=True,
+    )
+    issue_number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    milestone_title: Mapped[str | None] = mapped_column(String)
+    github_updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    repository: Mapped[str | None] = mapped_column(String)
+
+
+class GithubIssueClosure(Base):
+    """Durable post-merge closure of one already-delivered work item."""
+
+    __tablename__ = "github_issue_closures"
+
+    work_item_id: Mapped[int] = mapped_column(
+        ForeignKey("github_work_items.id", ondelete="CASCADE"), primary_key=True)
+    repo_owner: Mapped[str] = mapped_column(String, nullable=False)
+    repo_name: Mapped[str] = mapped_column(String, nullable=False)
+    issue_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class GithubRequiredCheckWatch(Base):
@@ -519,6 +588,115 @@ class GithubDeliveryPolicyEvent(Base):
     reason: Mapped[str] = mapped_column(String, nullable=False)
     actor: Mapped[str] = mapped_column(String, default="operator", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class GithubCheckRunHistory(Base):
+    """A completed check, classified by the delivery policy at first observation."""
+
+    __tablename__ = "github_check_run_history"
+
+    repository: Mapped[str] = mapped_column(String, primary_key=True)
+    check_run_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    head_sha: Mapped[str] = mapped_column(String, nullable=False)
+    # Scalar attribution survives deletion of the scope or work item.
+    scope_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    pr_number: Mapped[int | None] = mapped_column(Integer)
+    policy_revision: Mapped[int | None] = mapped_column(Integer)
+    check_name: Mapped[str | None] = mapped_column(String)
+    app_id: Mapped[int | None] = mapped_column(BigInteger)
+    app_slug: Mapped[str | None] = mapped_column(String)
+    required: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    conclusion: Mapped[str | None] = mapped_column(String)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    job_created_at: Mapped[datetime | None] = mapped_column(DateTime)
+    run_attempt: Mapped[int | None] = mapped_column(Integer)
+    workflow_name: Mapped[str | None] = mapped_column(String)
+    workflow_path: Mapped[str | None] = mapped_column(String)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+    __table_args__ = (Index("ix_github_check_run_history_head", "repository", "head_sha"),)
+
+
+class GithubMergeAttempt(Base):
+    """#1310: one Synth City automatic-merge attempt, committed before the merge call's fences.
+
+    ``attempted`` until its outcome is known: ``merged``, ``refused`` (the call failed, or a fence stopped it after the
+    record) or ``uncertain`` (it may have reached GitHub). An attempt left ``attempted`` (a crash) reads as uncertain.
+    Plain ids, so the history survives the work item's deletion. The repository and pull request identify the merge
+    for every scope that observes it (V1 review 6074761059); the scope lifetime key keeps the audit trail.
+    """
+
+    __tablename__ = "github_merge_attempts"
+    __table_args__ = (
+        CheckConstraint("status IN ('attempted', 'merged', 'refused', 'uncertain')",
+                        name="ck_github_merge_attempts_status"),
+        Index("ix_github_merge_attempts_pull", "repository", "pr_number"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scope_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    scope_context_key: Mapped[str] = mapped_column(String, nullable=False)
+    work_item_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    # "owner/repo" as watched at attempt time, case-folded: GitHub names are case-insensitive.
+    repository: Mapped[str] = mapped_column(String, nullable=False)
+    pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    head_sha: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="attempted")
+    reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class GithubMergeAttemptCoverage(Base):
+    """#1310: when merge-attempt recording began; a PR merged before it is unknown, never "outside"."""
+
+    __tablename__ = "github_merge_attempt_coverage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class GithubCheckRunHistoryCoverage(Base):
+    """The installation's forward coverage boundary, independent of its first poll."""
+
+    __tablename__ = "github_check_run_history_coverage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class GithubRateLimitWindow(Base):
+    """An exhausted installation-level rate-limit window as first observed."""
+
+    __tablename__ = "github_rate_limit_windows"
+
+    source: Mapped[str] = mapped_column(String, primary_key=True)
+    # Extensions keep the first deadline as their logical window identity.
+    window_reset_at: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
+    reset_at: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+    __table_args__ = (Index("ix_github_rate_limit_windows_reset", "reset_at"),)
+
+
+class GithubRateLimitHistoryCoverage(Base):
+    """The first installation time of the rate-limit recorder."""
+
+    __tablename__ = "github_rate_limit_history_coverage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class GithubRateLimitHistoryGap(Base):
+    """An unknown interval, or an open guard for a running recorder."""
+
+    __tablename__ = "github_rate_limit_history_gaps"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class GithubMaintenanceEvent(Base):
@@ -780,6 +958,8 @@ class MailExternalActor(Base):
     token_hash: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_by: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class MailMessage(Base):
@@ -845,6 +1025,24 @@ class MailReceipt(Base):
     __table_args__ = (
         UniqueConstraint("message_id", "member_id", name="uix_mail_receipt_message_member"),
     )
+
+
+class GithubPlanRefusal(Base):
+    """Bounded history of initial plans refused by the scope's plan limit."""
+
+    __tablename__ = "github_plan_refusals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    work_item_id: Mapped[int] = mapped_column(ForeignKey("github_work_items.id", ondelete="CASCADE"))
+    dispatch_nonce: Mapped[str] = mapped_column(String)
+    estimate_minutes: Mapped[float]
+    limit_minutes: Mapped[int]
+    code: Mapped[str] = mapped_column(String)
+    split_suggestion: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    cleared: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    __table_args__ = (Index("ix_github_plan_refusals_attempt", "work_item_id", "dispatch_nonce", "id"),)
 
 
 class GithubApprovalRequest(Base):
@@ -999,7 +1197,7 @@ class GithubAttemptScopeRevision(Base):
 
 
 class GithubRevisionReview(Base):
-    """Authenticated negative review fact; never independent acceptance authority."""
+    """Authenticated revision verdict bound to its watched PR head."""
 
     __tablename__ = "github_revision_reviews"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -1060,6 +1258,101 @@ class FactoryContextKey(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     # R01: set when the live resource is deleted; NULL for the active lifetime.
     retired_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class Campaign(Base):
+    """#1242: a team's campaign across every repository it watches (design §2).
+
+    Bound to the team's lifetime key, so a reused preset id never inherits an old campaign. The selector is
+    ``label:<name>`` or ``milestone:<title>``, matched in each repository. At most one active or finishing campaign
+    per team lifetime. Membership is read live; it is not stored.
+    """
+
+    __tablename__ = "campaigns"
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'finishing', 'finished')", name="ck_campaigns_status"),
+        Index("uix_campaigns_team_open", "team_context_key", unique=True,
+              sqlite_where=text("status IN ('active', 'finishing')"),
+              postgresql_where=text("status IN ('active', 'finishing')")),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    team_context_key: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    preset_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    selector: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="active")
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # The recorded actor reference of whoever finished it (an operator key proves no person).
+    finished_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class CampaignUpgradeBackfill(Base):
+    """#1243: a team that had a backlog milestone or a parent issue when this version was first started.
+
+    The poll gives it one campaign (``created``), or decides it gets none (``none``, with the reason). Bound to the
+    team's lifetime key: a reused preset id never inherits the backfill.
+    """
+
+    __tablename__ = "campaign_upgrade_backfill"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending', 'created', 'none')", name="ck_campaign_upgrade_backfill_status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    preset_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    team_context_key: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="pending")
+    reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class CampaignSnapshot(Base):
+    """#1244: one frozen campaign snapshot version (design §9). Append-only: a freeze or the Director's recompute
+    adds the next version; no path updates or deletes one."""
+
+    __tablename__ = "campaign_snapshots"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "version", name="uq_campaign_snapshots_version"),
+        # #1260: at most one ask version per campaign, record state and calculation.
+        Index("uix_campaign_snapshots_ask", "campaign_id", "fingerprint", "calculation_version", unique=True,
+              sqlite_where=text("purpose = 'ask'"), postgresql_where=text("purpose = 'ask'")),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    campaign_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    calculation_version: Mapped[str] = mapped_column(String, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_by: Mapped[str] = mapped_column(String, nullable=False)  # the recorded actor kind
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    # #1260: ``final`` rows are the freeze and the Director's recomputes (versions 1, 2, ...). An ``ask`` row pins the
+    # numbers that a Mail ask was made from, with a negative version (-1, -2, ...) so the final numbering never moves.
+    purpose: Mapped[str] = mapped_column(String, default="final", server_default="final", nullable=False)
+    # The hash of the records that the snapshot read; NULL on a final row and on a row from before this column.
+    fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class CampaignFinishRun(Base):
+    """The reply batch and clock for a Director-confirmed staged snapshot."""
+
+    __tablename__ = "campaign_finish_runs"
+
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"), primary_key=True)
+    deadline_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    request_ids: Mapped[list[int]] = mapped_column(JSON, nullable=False)
+    reply_ids: Mapped[list[int | None] | None] = mapped_column(JSON, nullable=True)
+
+
+class CampaignUpgradeCoverage(Base):
+    """#1243: when this version was first started; the backfill is enqueued only then."""
+
+    __tablename__ = "campaign_upgrade_coverage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 # R01: lifetime retirement of context keys. One active key per kind and ID;

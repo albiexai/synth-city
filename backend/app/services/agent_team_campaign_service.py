@@ -2,23 +2,27 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 import time
 
 from sqlalchemy import select
 
 from app.config import settings
-from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, TeamGithubScope
+from app.models.database import AgentTeamPreset, AgentTeamSlot, Campaign, GithubWorkItem, TeamGithubScope
 from app.models.factory_schemas import (
     CampaignAreaGroup, CampaignDecision, CampaignDispatchItem, CampaignDoneItem, CampaignQueuedItem,
     CampaignUnderWayItem, TeamCampaignSummary,
 )
 from app.models.schemas import PlannedCampaignDecision
+from app.services.github_client import GithubCampaignPaginationError
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.work_item_states import is_done, needs_attention
+
+logger = logging.getLogger(__name__)
 
 _PARENT = re.compile(r"https://github\.com/([^/]+)/([^/]+)/issues/([1-9][0-9]*)\Z")
 _STATE_PHRASES = {
@@ -41,9 +45,10 @@ _DECISION_TEXT = {
 
 @dataclass(frozen=True)
 class BacklogObservation:
-    expires_at: float
+    read_at: float
     # None means unavailable. An empty tuple means a complete, empty backlog.
     issues: tuple[tuple[int, tuple[str, ...]], ...] | None
+    observed_at: datetime | None
 
 
 def _parent(url):
@@ -56,10 +61,17 @@ def _branch(value):
 
 
 class AgentTeamCampaignService:
-    def __init__(self, *, interval_seconds=None, clock=time.monotonic):
+    def __init__(self, *, interval_seconds=None, clock=time.monotonic, wall_clock=None):
         self.interval_seconds = max(1, interval_seconds or settings.github_dispatch_interval_seconds)
         self.clock = clock
+        self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._cache: dict[tuple, BacklogObservation] = {}
+        self._logged_pagination_refusals: set[int] = set()
+
+    def _expires_at(self, observation: BacklogObservation) -> float:
+        # A failed first read delays the next attempt for one interval.
+        intervals = 1 if observation.issues is None else 3
+        return observation.read_at + intervals * self.interval_seconds
 
     async def _scopes(self, db, preset_id=None, scope_id=None):
         query = select(TeamGithubScope.id, TeamGithubScope.preset_id, TeamGithubScope.created_at,
@@ -120,23 +132,50 @@ class AgentTeamCampaignService:
         if not rows:
             return
         captured = rows[0]
+        # #1243: a team recorded at the upgrade gets its campaign once, through this poll's client. It runs in its own
+        # session (V1 review 6078808159), so its commits and rollbacks never expire what the caller loaded. A failure
+        # stays pending for a later poll and never stops the backlog read.
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        from app.services import campaign_upgrade_service
+
+        try:
+            async with AsyncSession(db.bind, expire_on_commit=False) as own:
+                await campaign_upgrade_service.resolve_pending(own, captured.preset_id, client)
+        except Exception:  # noqa: BLE001  (the backlog read must run whatever happens here)
+            logger.info("Upgrade campaign unresolved for team %s", captured.preset_id)
         key, started = self._key(captured), self.clock()
         cached = self._cache.get(key)
-        if cached and cached.expires_at > started:
+        if cached and cached.read_at + self.interval_seconds > started:
             return
+        observed_at = self.wall_clock()
+        refusal = None
         try:
             issues = await asyncio.wait_for(self._read_backlog(captured, client), timeout=8)
+        except GithubCampaignPaginationError as exc:
+            refusal = exc.reason
+            issues = None
         except Exception:
             # Never expose credential-bearing request objects or raw GitHub errors.
             issues = None
         fresh = await self._scopes(db, scope_id=scope_id)
         if not fresh or self._key(fresh[0]) != key:
             return
-        self._cache = {k: v for k, v in self._cache.items() if v.expires_at > started}
-        if len(self._cache) >= 1024:
-            oldest = min(self._cache, key=lambda k: self._cache[k].expires_at)
+        if refusal is not None and scope_id not in self._logged_pagination_refusals:
+            self._logged_pagination_refusals.add(scope_id)
+            logger.warning("GitHub campaign pagination refused for scope %s: %s", scope_id, refusal)
+        now = self.clock()
+        latest = self._cache.get(key)
+        if latest is not None:
+            if latest.read_at > started and (latest.issues is not None or issues is None):
+                return
+            if issues is None and latest.issues is not None and self._expires_at(latest) > now:
+                return
+        self._cache = {k: v for k, v in self._cache.items() if self._expires_at(v) > now}
+        if key not in self._cache and len(self._cache) >= 1024:
+            oldest = min(self._cache, key=lambda k: self._expires_at(self._cache[k]))
             self._cache.pop(oldest)
-        self._cache[key] = BacklogObservation(started + self.interval_seconds, issues)
+        self._cache[key] = BacklogObservation(started, issues, observed_at if issues is not None else None)
 
     async def summary(self, db, preset_id, human_actions=(), scope_id=None, provider=None):
         """The campaign counts. scope_id narrows them to one repository and provider to the work that an owner of
@@ -154,8 +193,9 @@ class AgentTeamCampaignService:
         by_scope = {scope.id: scope for scope in scopes}
         now = self.clock()
         observations = {scope.id: self._cache.get(self._key(scope)) for scope in scopes}
-        available = bool(scopes) and all(observation is not None and observation.expires_at > now
+        available = bool(scopes) and all(observation is not None and self._expires_at(observation) > now
             and observation.issues is not None for observation in observations.values())
+        oldest_observation = min(observations.values(), key=lambda observation: observation.read_at) if available else None
         backlog = {}
         if available:
             for scope in scopes:
@@ -239,13 +279,28 @@ class AgentTeamCampaignService:
                 continue
             decisions.append(CampaignDecision(text=decision.text, state=decision.state))
         return TeamCampaignSummary(backlog_state="available" if available else "backlog unavailable",
+            backlog_observed_at=oldest_observation.observed_at if oldest_observation else None,
+            backlog_stale=oldest_observation is not None and oldest_observation.read_at + self.interval_seconds < now,
             done_count=len(done), done_on_other_branch_count=other_branch, latest_done=[CampaignDoneItem(title=row.issue_title,
                 merged_at=row.auto_merged_at) for row in done[:3]],
             under_way_count=len(under_way), under_way=under_way, attention_count=attention, queued_count=len(queued), queued=queued,
             dispatch_order=dispatch_order,
             not_started_count=sum(groups.values()) if available else None,
             not_started_groups=[CampaignAreaGroup(area=area, count=count) for area, count in sorted(groups.items())],
-            decisions_ahead=decisions)
+            decisions_ahead=decisions, **(await self._campaign_record(db, preset_id) if matches else {}))
+
+    @staticmethod
+    async def _campaign_record(db, preset_id):
+        """The team lifetime's recorded campaigns (#1415): the open one's status, else ``finished`` when it has only
+        finished ones, and how many have finished. The key is read with the team, in the same statement (#1356), so a
+        replacement team's key never meets this team's campaigns."""
+        from app.services.agent_team_supervisor_service import active_team_key_subquery
+
+        statuses = (await db.scalars(select(Campaign.status).select_from(AgentTeamPreset)
+            .join(Campaign, Campaign.team_context_key == active_team_key_subquery())
+            .where(AgentTeamPreset.id == preset_id))).all()
+        status = next((status for status in ("active", "finishing", "finished") if status in statuses), None)
+        return {"campaign_status": status, "finished_campaign_count": statuses.count("finished")}
 
 
 agent_team_campaign_service = AgentTeamCampaignService()

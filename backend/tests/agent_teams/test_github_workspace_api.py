@@ -13,6 +13,7 @@ from app.database import get_db
 from app.main import app
 from app.models.database import (
     AgentPaneBinding,
+    FactoryAuditEvent,
     GithubApprovalRequest,
     GithubAcceptedSourceImport,
     GithubAttemptScopeRevision,
@@ -93,6 +94,85 @@ async def _scope(db, repo_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_workspace_readiness_is_operator_only_and_scope_local(client, db, tmp_path):
+    preset, scope = await _scope(db, tmp_path / "repo")
+    _, other_scope = await _scope(db, tmp_path / "other")
+    items = [
+        GithubWorkItem(
+            scope_id=scope_id,
+            issue_number=number,
+            issue_title=f"Issue {number}",
+            issue_url="https://example.test/issues",
+            github_updated_at=datetime.utcnow(),
+            dispatch_status=status,
+            pending_reason=pending_reason,
+            workspace_wait_reason=detail,
+            milestone_replaced_at=datetime.utcnow() if number == 7 else None,
+        )
+        for scope_id, number, status, pending_reason, detail in (
+            (scope.id, 1, "pending", "queued_no_workspace", "workspace_missing"),
+            (scope.id, 2, "pending", "queued_no_workspace", None),
+            (scope.id, 3, "pending", "queued_slot_busy", "workspace_missing"),
+            (scope.id, 4, "dispatched", None, "workspace_missing"),
+            (scope.id, 5, "pending", "queued_no_workspace", "private diagnostic"),
+            (other_scope.id, 6, "pending", "queued_no_workspace", "workspace_missing"),
+            (scope.id, 7, "pending", "queued_no_workspace", "workspace_missing"),
+        )
+    ]
+    db.add_all(items)
+    await db.flush()
+    workspace = GithubWorkspace(
+        scope_id=scope.id, path=str(tmp_path / "leased"), leased_item_id=items[3].id,
+        leased_at=datetime.utcnow(), lease_token="private diagnostic",
+    )
+    cross_scope = GithubWorkspace(
+        scope_id=scope.id, path=str(tmp_path / "foreign-lease"), leased_item_id=items[5].id,
+    )
+    other_workspace = GithubWorkspace(scope_id=other_scope.id, path=str(tmp_path / "other-workspace"))
+    db.add_all([workspace, cross_scope, other_workspace])
+    await db.commit()
+
+    root = "/api/v1/agent-teams"
+    route = f"{root}/github-scopes/{scope.id}/workspaces/readiness"
+    assert (await client.get(route)).status_code == 401
+    assert (await client.get(
+        f"{root}/github-scopes/{other_scope.id + 1}/workspaces/readiness", headers=OPERATOR_HEADERS,
+    )).status_code == 404
+
+    def refuse_write(_conn, _cursor, sql, _parameters, _context, _many):
+        assert sql.lstrip().upper().startswith("SELECT")
+
+    event.listen(db.bind.sync_engine, "before_cursor_execute", refuse_write)
+    try:
+        result = await client.get(route, headers=OPERATOR_HEADERS)
+    finally:
+        event.remove(db.bind.sync_engine, "before_cursor_execute", refuse_write)
+    assert result.status_code == 200
+    assert "private diagnostic" not in result.text
+    assert result.json() == {
+        "scope_id": scope.id,
+        "workspaces": [
+            {
+                "workspace_id": row.id, "path": row.path, "kind": "worktree",
+                "state": "leased", "reason": None, "leased_issue_number": issue_number,
+            }
+            for row, issue_number in [(workspace, 4), (cross_scope, None)]
+        ],
+        "waiting_items": [
+            {"work_item_id": items[index].id, "issue_number": items[index].issue_number, "reason": reason}
+            for index, reason in [(0, "workspace_missing"), (1, "no_free_workspace"), (4, "no_free_workspace")]
+        ],
+    }
+
+    listing = await client.get(f"{root}/presets/{preset.id}/github-work-items")
+    assert listing.status_code == 200
+    assert {row["issue_number"]: row["workspace_wait_reason"] for row in listing.json()["items"]} == {
+        1: "workspace_missing", 2: "no_free_workspace", 3: None, 4: None,
+        5: "no_free_workspace", 7: "workspace_missing",
+    }
+
+
+@pytest.mark.asyncio
 async def test_continuation_policy_is_operator_only_and_updates_all_fields(
     client, db, tmp_path
 ):
@@ -141,6 +221,282 @@ async def test_generic_scope_patch_cannot_enable_continuation(client, db, tmp_pa
     assert response.json()["continuation_enabled"] is False
     await db.refresh(scope)
     assert scope.continuation_enabled is False
+
+
+@pytest.mark.asyncio
+async def test_scope_settings_read_definitions_and_audit_history(client, db, tmp_path):
+    from app.services import factory_audit_service as audit
+
+    _, scope = await _scope(db, tmp_path / "settings-repo")
+    _, other = await _scope(db, tmp_path / "other-settings-repo")
+    scope_id, other_scope_id = scope.id, other.id
+    path = f"/api/v1/agent-teams/github-scopes/{scope_id}"
+    other_path = f"/api/v1/agent-teams/github-scopes/{other_scope_id}"
+    assert (await client.get(f"{path}/settings")).status_code == 401
+    response = await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)
+    assert response.status_code == 200
+    definitions = response.json()["definitions"]
+    assert set(response.json()["required"]) == {"repo_owner", "repo_name", "repo_path"}
+    effort = definitions["max_item_effort_minutes"]
+    assert (effort["type"], effort["minimum"], effort["maximum"], effort["default"]) == ("integer", 15, 1440, 120)
+    assert definitions["merge_policy"]["enum"] == ["human", "auto"]
+    assert definitions["builds_out_of_tree"]["default"] is False
+    assert definitions["initial_paths_required"]["type"] == "boolean"
+    assert definitions["initial_paths_required"]["default"] is False
+    assert response.json()["history"] == []
+
+    invalid = await client.patch(path, headers=OPERATOR_HEADERS, json={"max_item_effort_minutes": 14})
+    assert invalid.status_code == 422
+    update_response = await client.patch(path, headers=OPERATOR_HEADERS, json={
+        "max_item_effort_minutes": 45, "review_hold_label": "needs-review", "reason": "Use the project review gate",
+        "initial_paths_required": True,
+    })
+    assert update_response.status_code == 200
+    assert update_response.json()["initial_paths_required"] is True
+    clear_response = await client.patch(path, headers=OPERATOR_HEADERS, json={"review_hold_label": None})
+    assert clear_response.status_code == 200
+    assert (await client.patch(path, headers=OPERATOR_HEADERS, json={"review_hold_label": None})).status_code == 200
+
+    page = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS, params={"limit": 1})).json()
+    latest, = page["history"]
+    assert latest["changes"] == {"review_hold_label": {"before": "needs-review", "after": None}}
+    assert latest["reason"] == "scope configuration update"
+    assert latest["actor_kind"] == "operator"
+    assert latest["via"] == "api"
+    assert latest["occurred_at"]
+    assert page["next_before_id"] == latest["event_id"]
+
+    older = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS, params={
+        "limit": 1, "before_id": page["next_before_id"],
+    })).json()
+    first, = older["history"]
+    assert first["changes"] == {
+        "review_hold_label": {"before": None, "after": "needs-review"},
+        "max_item_effort_minutes": {"before": 120, "after": 45},
+        "initial_paths_required": {"before": False, "after": True},
+    }
+    assert first["reason"] == "Use the project review gate"
+    assert older["next_before_id"] is None
+    event = await db.get(FactoryAuditEvent, first["event_id"])
+    assert (event.scope_id, event.source) == (scope_id, "agent_teams.update_github_scope")
+    assert event.before_values["max_item_effort_minutes"] == 120
+    assert event.after_values["max_item_effort_minutes"] == 45
+
+    other_update = await client.patch(
+        other_path, headers=OPERATOR_HEADERS, json={"max_item_effort_minutes": 60},
+    )
+    assert other_update.status_code == 200
+
+    before = {"max_item_effort_minutes": 45}
+    after = {"max_item_effort_minutes": 90}
+    for source, outcome in (
+        ("agent_teams.update_github_scope_continuation_policy", "applied"),
+        ("agent_teams.update_github_scope", "rejected"),
+    ):
+        ignored = await audit.record_event(
+            db,
+            event_kind="policy_change",
+            source=source,
+            occurred_at=datetime.now(timezone.utc),
+            actor=audit.derive_actor(actor_kind="operator"),
+            scope_id=scope_id,
+            before_values=before,
+            after_values=after,
+            action_outcome=outcome,
+        )
+        assert (ignored.before_values, ignored.after_values) == (before, after)
+    await db.commit()
+
+    scope_history = await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)
+    assert scope_history.status_code == 200
+    assert [entry["event_id"] for entry in scope_history.json()["history"]] == [
+        latest["event_id"], first["event_id"],
+    ]
+    other_history = await client.get(f"{other_path}/settings", headers=OPERATOR_HEADERS)
+    assert other_history.status_code == 200
+    other_entry, = other_history.json()["history"]
+    assert other_entry["changes"] == {
+        "max_item_effort_minutes": {"before": 120, "after": 60},
+    }
+
+
+@pytest.mark.asyncio
+async def test_plan_estimate_setting_validates_the_ceiling_and_records_history(client, db, tmp_path):
+    preset, scope = await _scope(db, tmp_path / "plan-settings-repo")
+    path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
+    definitions = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()["definitions"]
+    plan = definitions["max_plan_estimate_minutes"]
+    assert (plan["type"], plan["minimum"], plan["maximum"], plan["default"]) == ("integer", 15, 120, 60)
+    for invalid in (14, 121):
+        response = await client.patch(path, headers=OPERATOR_HEADERS, json={"max_plan_estimate_minutes": invalid})
+        assert response.status_code == 422
+
+    update = {"max_item_effort_minutes": 80, "max_plan_estimate_minutes": 75}
+    response = await client.patch(path, headers=OPERATOR_HEADERS, json=update)
+    assert response.status_code == 200
+    assert {name: response.json()[name] for name in update} == update
+    refused = await client.patch(path, headers=OPERATOR_HEADERS, json={"max_item_effort_minutes": 74})
+    assert (refused.status_code, refused.json()["detail"]) == (422, "plan_estimate_limit_exceeds_effort_ceiling")
+    await db.refresh(scope)
+    assert (scope.max_item_effort_minutes, scope.max_plan_estimate_minutes) == (80, 75)
+
+    response = await client.patch(path, headers=OPERATOR_HEADERS, json={
+        "max_item_effort_minutes": 45, "max_plan_estimate_minutes": None,
+    })
+    assert response.status_code == 200
+    assert response.json()["max_plan_estimate_minutes"] == 45
+    readback = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()
+    plan = readback["definitions"]["max_plan_estimate_minutes"]
+    assert (plan["maximum"], plan["default"]) == (45, 45)
+    assert [row["changes"]["max_plan_estimate_minutes"] for row in readback["history"]] == [
+        {"before": 75, "after": None}, {"before": None, "after": 75},
+    ]
+
+    create_url = f"/api/v1/agent-teams/presets/{preset.id}/github-scopes"
+    payload = {"repo_owner": "owner", "repo_name": "plan-create", "repo_path": scope.repo_path,
+               "max_item_effort_minutes": 45}
+    refused = await client.post(create_url, headers=OPERATOR_HEADERS, json=payload | {"max_plan_estimate_minutes": 46})
+    assert (refused.status_code, refused.json()["detail"]) == (422, "plan_estimate_limit_exceeds_effort_ceiling")
+    created = await client.post(create_url, headers=OPERATOR_HEADERS, json=payload)
+    assert created.status_code == 200
+    assert created.json()["max_plan_estimate_minutes"] == 45
+
+
+@pytest.mark.asyncio
+async def test_scope_settings_history_records_private_fields_without_values(client, db, tmp_path):
+    _, scope = await _scope(db, tmp_path / "private-settings-repo")
+    path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
+    payload = {"build_command_hint": "private-local-operation {parallelism}"}
+    for _ in range(2):
+        assert (await client.patch(path, headers=OPERATOR_HEADERS, json=payload)).status_code == 200
+
+    response = await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)
+    assert response.status_code == 200
+    entry, = response.json()["history"]
+    assert entry["changes"] == {}
+    assert entry["redacted_fields"] == ["build_command_hint"]
+    assert "private-local-operation" not in response.text
+
+    event = await db.get(FactoryAuditEvent, entry["event_id"])
+    assert event.context_snapshot["scope_changed_fields"] == ["build_command_hint"]
+    assert "build_command_hint" not in event.before_values
+    assert "build_command_hint" not in event.after_values
+
+
+@pytest.mark.asyncio
+async def test_scope_patch_rolls_back_settings_and_history_on_audit_error(client, db, tmp_path, monkeypatch):
+    from app.services import factory_audit_service as audit
+
+    _, scope = await _scope(db, tmp_path / "audit-settings-repo")
+    scope_id = scope.id
+    original = audit.record_event
+
+    async def fail_after_insert(*args, **kwargs):
+        await original(*args, **kwargs)
+        raise RuntimeError("synthetic settings audit failure")
+
+    monkeypatch.setattr(audit, "record_event", fail_after_insert)
+    with pytest.raises(RuntimeError, match="synthetic settings audit failure"):
+        await client.patch(f"/api/v1/agent-teams/github-scopes/{scope_id}", headers=OPERATOR_HEADERS,
+                           json={"max_item_effort_minutes": 45, "reason": "Change budget",
+                                 "merge_check_wait_minutes": 12, "effort_extension_cap_minutes": 7,
+                                 "effort_extension_cap_percent": 10, "max_scope_amendments": 2})
+    await db.refresh(scope)
+    assert scope.max_item_effort_minutes == 120
+    assert (scope.merge_check_wait_minutes, scope.effort_extension_cap_minutes,
+            scope.effort_extension_cap_percent) == (60, 30, 25)
+    assert scope.max_scope_amendments == 3
+    assert await db.scalar(select(FactoryAuditEvent.id).where(FactoryAuditEvent.scope_id == scope_id)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "default", "minimum", "maximum", "custom"), [
+    ("merge_check_wait_minutes", 60, 1, 1440, 12),
+    ("effort_extension_cap_minutes", 30, 0, 1440, 7),
+    ("effort_extension_cap_percent", 25, 0, 100, 10),
+])
+async def test_scope_timing_settings_validate_and_record_history(
+    client, db, tmp_path, field, default, minimum, maximum, custom,
+):
+    preset, scope = await _scope(db, tmp_path / "timing-settings")
+    path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
+    create_url = f"/api/v1/agent-teams/presets/{preset.id}/github-scopes"
+    payload = {"repo_owner": "owner", "repo_name": "new-timing", "repo_path": scope.repo_path, "enabled": False}
+    initial = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()
+    definition = initial["definitions"][field]
+    assert (definition["type"], definition["default"], definition["minimum"], definition["maximum"]) == (
+        "integer", default, minimum, maximum,
+    )
+    assert getattr(scope, field) == default
+    for invalid in (minimum - 1, maximum + 1, True):
+        assert (await client.post(create_url, headers=OPERATOR_HEADERS, json={**payload, field: invalid})).status_code == 422
+        assert (await client.patch(path, headers=OPERATOR_HEADERS, json={field: invalid})).status_code == 422
+    assert (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()["history"] == []
+
+    created = await client.post(create_url, headers=OPERATOR_HEADERS, json={**payload, field: custom})
+    assert created.status_code == 200 and created.json()[field] == custom
+    changed = await client.patch(path, headers=OPERATOR_HEADERS, json={field: custom, "reason": "Tune scope limits"})
+    assert changed.status_code == 200 and changed.json()[field] == custom
+    record, = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()["history"]
+    assert record["changes"] == {field: {"before": default, "after": custom}}
+    assert (record["actor_kind"], record["via"], record["reason"]) == ("operator", "api", "Tune scope limits")
+    assert record["occurred_at"]
+    await db.refresh(scope)
+    assert getattr(scope, field) == custom
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,default,maximum", [
+    ("max_scope_amendments", 3, 32), ("max_scope_amendment_requests", 8, 128),
+    ("max_amendment_added_paths", 16, 256), ("max_companion_paths", 32, 128),
+])
+async def test_scope_safety_bound_only_requires_confirmation_for_increase(client, db, tmp_path, field, default, maximum):
+    _, scope = await _scope(db, tmp_path / "safety-bounds")
+    path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
+    settings_path = f"{path}/settings"
+    settings = (await client.get(settings_path, headers=OPERATOR_HEADERS)).json()
+    definition = settings["definitions"][field]
+    assert (definition["type"], definition["minimum"], definition["maximum"], definition["default"]) == (
+        "integer", 0, maximum, default,
+    )
+    for invalid in (-1, maximum + 1, True, "2"):
+        assert (await client.patch(path, headers=OPERATOR_HEADERS, json={field: invalid})).status_code == 422
+    for confirm in ({}, {"confirm": "Safety_Bounds"}):
+        refused = await client.patch(path, headers=OPERATOR_HEADERS, json={field: default + 1, **confirm})
+        assert refused.status_code == 400
+        assert refused.json()["detail"] == {
+            "code": "director_confirmation_required", "confirm": "safety_bounds",
+            "increases": {field: {"before": default, "after": default + 1}},
+        }
+    assert (await client.get(settings_path, headers=OPERATOR_HEADERS)).json()["history"] == []
+
+    tight = await client.patch(path, headers=OPERATOR_HEADERS, json={field: 0})
+    assert tight.status_code == 200 and tight.json()[field] == 0
+    loose = await client.patch(path, headers=OPERATOR_HEADERS, json={field: default, "confirm": "safety_bounds"})
+    assert loose.status_code == 200 and loose.json()[field] == default
+    history = (await client.get(settings_path, headers=OPERATOR_HEADERS)).json()["history"]
+    assert [event["changes"] for event in history] == [
+        {field: {"before": 0, "after": default}}, {field: {"before": default, "after": 0}},
+    ]
+    assert all(event["via"] == "api" and event["actor_kind"] == "operator" for event in history)
+
+
+@pytest.mark.asyncio
+async def test_scope_safety_bound_refuses_mail_even_with_operator_token(client, db, tmp_path, monkeypatch):
+    from app.utils import peer_process
+    from tests.agent_mail.test_api import _dispatch_approval_fixture
+
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
+    _, _, tokens = await _dispatch_approval_fixture(db)
+    _, scope = await _scope(db, tmp_path / "director-only")
+    path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
+    refused = await client.patch(path, headers={**OPERATOR_HEADERS, "X-Synth-City-Session-Token": tokens[1]},
+                                 json={"max_scope_amendments": 2})
+    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "director_action_not_via_mail"
+    await db.refresh(scope)
+    assert scope.max_scope_amendments == 3
+    assert (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()["history"] == []
 
 
 class ApiGitRunner:

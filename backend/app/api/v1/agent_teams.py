@@ -9,18 +9,21 @@ from typing import NamedTuple
 
 import httpx
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from app.models.api_model import format_utc_time
-from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy import String, and_, cast, delete, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.api.v1.deps import (
+    enforce_director_access_path,
     mail_session,
+    operator_audit_actor as _write_actor,
     require_mail_session_or_operator,
     operator_write_context,
+    require_director_action,
     require_operator,
     require_session_slot,
     resolve_request_pane_detailed,
@@ -34,8 +37,10 @@ from app.models.database import (
     AgentTeamSlot,
     AgentTeamPreset,
     AgentPaneBinding,
+    FactoryAuditEvent,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
+    GithubMilestoneWait,
     GithubWorkItem,
     GithubWorkspace,
     MailAgentSession,
@@ -48,12 +53,15 @@ from app.services.github_leader_recovery_service import (
 )
 from app.services.github_end_stopped_item_service import EndStoppedItemRequest
 from app.models.schemas import (
+    IssueDifficultyProvenance,
+    IssueDifficultyWrite,
     GithubScopeAmendmentCreate, GithubRevisionReviewCreate, GithubRevisionReviewWithdraw,
     GithubSubmittedRevisionEnd, GithubRevisionReviewResponse,
     GithubHeadReviewCreate, GithubHeadReviewResponse, GithubReviewBindingResponse,
     AgentTeamActivityResponse,
     AgentTeamCreateFromBridgeRequest,
     AgentTeamCreateFromMailRequest,
+    AgentTeamDispatchPauseRequest,
     AgentTeamLaunchPlan,
     AgentTeamLaunchRequest,
     AgentTeamLaunchResult,
@@ -86,13 +94,20 @@ from app.models.schemas import (
     GithubWorkspaceForceReleaseRequest,
     GithubWorkspaceForceReleaseResponse,
     GithubWorkspaceListResponse,
+    GithubWorkspaceReadinessResponse,
     GithubWorkspaceResponse,
     MailMessageCreate,
     TeamGithubScopeCreate,
     TeamGithubContinuationPolicyUpdate,
     TeamGithubScopeListResponse,
     TeamGithubScopeResponse,
+    CONTINUABLE_ESCALATIONS,
+    DEFAULT_HEAD_VERIFIER_ROLES,
+    TeamGithubScopeSafetyBounds,
+    TeamGithubScopeSettingsResponse,
     TeamGithubScopeUpdate,
+    TeamWorkSettings,
+    TeamWorkSettingsResponse,
     SupervisorBindingRequest,
     SupervisorObservation,
 )
@@ -104,8 +119,8 @@ from app.services.agent_mail_service import (
 from app.services.agent_activity_service import observe_team
 from app.services.sqlite_busy_retry import SqliteBusyExhausted, is_sqlite_busy, retry_when_busy
 from app.services.github_approval_service import (
-    CONTINUABLE_ESCALATIONS,
     ActiveCancellationNoticeError,
+    continuation_reasons,
     GithubApprovalError,
     github_approval_service,
 )
@@ -115,6 +130,7 @@ from app.services.github_dispatch_service import (
     HandoffExternalEffectError,
     ResumeAttemptError,
     _item_identity,
+    dispatch_ref_contains_private_binding,
     github_dispatch_service,
 )
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
@@ -129,24 +145,6 @@ _CONTINUATION_POLICY_FIELDS = (
     "max_scope_commands",
 )
 
-
-
-def _operator_actor() -> dict:
-    """C08: the shared operator credential is a role, never a named person."""
-    from app.services import factory_audit_service as _audit
-    return _audit.derive_actor(actor_kind="operator")
-
-
-def _write_actor(context: dict | None) -> dict:
-    """#945: the operator key authorized the write; the context says how it arrived (server-derived, see deps).
-
-    Only the dependency supplies a context. A direct call of the route function has none, and records the plain operator.
-    """
-    from app.services import factory_audit_service as _audit
-    if not isinstance(context, dict):
-        return _audit.derive_actor(actor_kind="operator")
-    return _audit.derive_actor(
-        actor_kind="operator", via=context["via"], session_id=context["session_id"])
 
 
 def _session_actor(session) -> dict:
@@ -226,25 +224,25 @@ def _policy_event_snapshot(scope, request) -> dict:
     }
 
 
-async def _observe_policy_rejection(db, code: str, *, scope_id: int | None) -> None:
+async def _observe_policy_rejection(db, code: str, *, scope_id: int | None, actor: dict) -> None:
     """C09: an optimistic-concurrency policy refusal with its scope."""
     await _observe_refusal(
         db,
         event_kind="policy_change",
         source="agent_teams.update_github_scope",
-        actor=_operator_actor(),
+        actor=actor,
         code=code,
         scope_id=scope_id,
     )
 
 
-async def _observe_resume_rejection(db, item_id: int, code: str) -> None:
+async def _observe_resume_rejection(db, item_id: int, code: str, *, actor: dict) -> None:
     """C09: an operator resume refusal on the operator-protected route."""
     await _observe_refusal(
         db,
         event_kind="prepared_attempt_resume",
         source="agent_teams.resume_github_work_item_attempt",
-        actor=_operator_actor(),
+        actor=actor,
         code=code,
         item_id=item_id,
     )
@@ -289,6 +287,7 @@ async def _record_notice(
 
 _HANDOFF_ACCEPTANCE_CODES = (
     ("cannot accept a handoff targeted", "not_handoff_target"),
+    ("handoff_target_below_difficulty", "handoff_target_below_difficulty"),
     ("is unavailable", "handoff_context_unavailable"),
     ("continuation authority changed", "handoff_authority_changed"),
     ("state changed before acceptance", "handoff_state_changed"),
@@ -328,6 +327,7 @@ from app.services.github_app_auth_service import (
     GithubAppUnconfigured,
     github_app_auth_service,
 )
+from app.services.github_workspace_readiness import read_workspace_readiness
 from app.services.github_workspace_service import (
     _RELEASABLE_STATUSES,
     GithubWorkspaceCredentialRevokeError,
@@ -340,7 +340,9 @@ from app.services.github_verification_service import (
     ContinuationCompletionError,
     github_verification_service,
 )
-from app.services.agent_team_service import PlanConflictError, TeamDeletionConflictError, agent_team_service
+from app.services.agent_team_service import (
+    TEAM_WORK_SETTINGS_AUDIT_SOURCE, PlanConflictError, TeamDeletionConflictError, agent_team_service,
+)
 from app.services.providers import get_providers
 from app.services.providers.base import ProviderLaunchError
 
@@ -349,9 +351,14 @@ from app.services.github_work_item_projection import (
     _load_work_item_authority,
     _reload_work_item_response,
     _work_item_response,
+    _work_item_status_note,
+    work_item_path_comparison,
 )
 from app.api.v1.factory_delivery import router as delivery_router
 from app.services.factory_delivery_policy import scope_policy
+
+from app.services.github_coordination_service import CoordinationError
+from app.services.github_issue_difficulty_service import set_issue_difficulty
 
 router = APIRouter()
 
@@ -367,13 +374,16 @@ async def read_supervisor(preset_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.put("/presets/{preset_id}/supervisor", response_model=SupervisorObservation,
-            dependencies=[Depends(require_operator)])
+            dependencies=[Depends(require_director_action())])
 async def update_supervisor(preset_id: int, request: SupervisorBindingRequest,
-                            db: AsyncSession = Depends(get_db)):
+                            db: AsyncSession = Depends(get_db),
+                            write_context: dict | None = Depends(operator_write_context)):
     from app.services.agent_team_supervisor_service import bind_supervisor
     try:
         return await bind_supervisor(db, preset_id, actor_id=request.actor_id,
-            grace_seconds=request.grace_seconds, set_grace="grace_seconds" in request.model_fields_set)
+            grace_seconds=request.grace_seconds, set_grace="grace_seconds" in request.model_fields_set,
+            expected_binding_version=request.expected_binding_version,
+            expected_team_context_key=request.expected_team_context_key, recording_actor=_write_actor(write_context))
     except ValueError as exc:
         code = str(exc)
         raise HTTPException(status_code=409 if code == "supervisor_binding_changed" else 404,
@@ -508,6 +518,11 @@ def _scope_response(
         max_verification_retries=scope.max_verification_retries,
         max_auto_merges_per_day=scope.max_auto_merges_per_day,
         max_item_effort_minutes=scope.max_item_effort_minutes,
+        merge_check_wait_minutes=scope.merge_check_wait_minutes,
+        effort_extension_cap_minutes=scope.effort_extension_cap_minutes,
+        effort_extension_cap_percent=scope.effort_extension_cap_percent,
+        max_plan_estimate_minutes=effort_limit_service.plan_estimate_limit(scope),
+        initial_paths_required=scope.initial_paths_required,
         auto_merges_last_24h=auto_merges_last_24h,
         base_ref=scope.base_ref,
         builds_out_of_tree=scope.builds_out_of_tree,
@@ -520,6 +535,12 @@ def _scope_response(
         max_failed_heads_per_revision=scope.max_failed_heads_per_revision,
         max_scope_paths=scope.max_scope_paths,
         max_scope_commands=scope.max_scope_commands,
+        max_scope_amendments=scope.max_scope_amendments,
+        max_scope_amendment_requests=scope.max_scope_amendment_requests,
+        max_amendment_added_paths=scope.max_amendment_added_paths,
+        max_companion_paths=scope.max_companion_paths,
+        continuation_allowed_reasons=scope.continuation_allowed_reasons,
+        verifier_roles=scope.verifier_roles,
         enabled=scope.enabled,
         last_polled_at=scope.last_polled_at,
         created_at=scope.created_at,
@@ -709,9 +730,12 @@ async def _scope_identity_in_use(db: AsyncSession, scope_id: int) -> bool:
 
 
 _SCOPE_CONFIGURATION_FIELDS = (
+    *TeamGithubScopeSafetyBounds.model_fields,
+    "merge_check_wait_minutes", "effort_extension_cap_minutes", "effort_extension_cap_percent",
     "preset_id", "repo_owner", "repo_name", "repo_path", "dispatch_label", "design_label",
     "merge_policy", "review_hold_label", "max_approval_rounds", "max_concurrent_dispatched", "max_verification_retries",
-    "max_auto_merges_per_day", "max_item_effort_minutes", "base_ref", "builds_out_of_tree", "build_dir_template",
+    "max_auto_merges_per_day", "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "base_ref",
+    "builds_out_of_tree", "build_dir_template",
     "build_command_hint", "max_build_parallelism", "github_auth_mode", "github_app_installation_id",
     "continuation_enabled", "max_continuation_revisions", "max_continuation_failed_heads",
     "max_failed_heads_per_revision", "max_scope_paths", "max_scope_commands", "enabled",
@@ -741,7 +765,7 @@ async def _scope_residual_workspace_authority(db: AsyncSession, scope_id: int) -
     return residual is not None
 
 
-async def _reserve_scope_writer(db: AsyncSession, scope_id: int) -> TeamGithubScope:
+async def _reserve_scope_writer(db: AsyncSession, scope_id: int, *, actor: dict | None = None) -> TeamGithubScope:
     """Acquire the SQLite writer before authoritative scope-use checks."""
     if db.get_bind().dialect.name != "sqlite":
         raise HTTPException(status_code=503, detail="scope_update_serialization_unavailable")
@@ -755,7 +779,7 @@ async def _reserve_scope_writer(db: AsyncSession, scope_id: int) -> TeamGithubSc
     except OperationalError as exc:
         await db.rollback()
         await _observe_policy_rejection(
-            db, "scope_changed_during_update", scope_id=scope_id)
+            db, "scope_changed_during_update", scope_id=scope_id, actor=actor or _write_actor(None))
         raise HTTPException(status_code=409, detail="scope_changed_during_update") from exc
     if result.rowcount != 1:
         raise HTTPException(status_code=404, detail="GitHub scope not found")
@@ -795,14 +819,17 @@ async def _resolve_scope_app_installation(scope: TeamGithubScope) -> int:
 def _apply_scope_create(
     scope: TeamGithubScope,
     request: TeamGithubScopeCreate | TeamGithubScopeUpdate,
+    *,
+    normalized_repo_path: str | None = None,
 ) -> None:
     if request.repo_owner is not None:
         scope.repo_owner = _clean_repo_part(request.repo_owner, "Repo owner")
     if request.repo_name is not None:
         scope.repo_name = _clean_repo_part(request.repo_name, "Repo name")
     if request.repo_path is not None:
-        repo_path, _ = agent_team_service.normalize_repo_path(request.repo_path)
-        scope.repo_path = repo_path
+        if normalized_repo_path is None:
+            normalized_repo_path, _ = agent_team_service.normalize_repo_path(request.repo_path)
+        scope.repo_path = normalized_repo_path
     if request.dispatch_label is not None:
         scope.dispatch_label = _clean_label(request.dispatch_label, "Dispatch label")
     if request.design_label is not None:
@@ -824,6 +851,19 @@ def _apply_scope_create(
         scope.max_auto_merges_per_day = request.max_auto_merges_per_day
     if request.max_item_effort_minutes is not None:
         scope.max_item_effort_minutes = request.max_item_effort_minutes
+    if request.merge_check_wait_minutes is not None:
+        scope.merge_check_wait_minutes = request.merge_check_wait_minutes
+    if request.effort_extension_cap_minutes is not None:
+        scope.effort_extension_cap_minutes = request.effort_extension_cap_minutes
+    if request.effort_extension_cap_percent is not None:
+        scope.effort_extension_cap_percent = request.effort_extension_cap_percent
+    if "max_plan_estimate_minutes" in request.model_fields_set:
+        scope.max_plan_estimate_minutes = request.max_plan_estimate_minutes
+    if request.initial_paths_required is not None:
+        scope.initial_paths_required = request.initial_paths_required
+    if (scope.max_plan_estimate_minutes is not None
+            and scope.max_plan_estimate_minutes > scope.max_item_effort_minutes):
+        raise HTTPException(status_code=422, detail="plan_estimate_limit_exceeds_effort_ceiling")
     if request.base_ref is not None:
         scope.base_ref = _clean_required(request.base_ref, "Base ref")
     if request.github_auth_mode is not None:
@@ -873,6 +913,7 @@ _DISPATCH_STATUS_RULES: dict[str, _StatusRule] = {
     "handoff_initiated": _OWNER,
     "revision_requested": _OWNER,
     "handoff_accepted": _StatusRule("target", "not_handoff_target"),
+    "handoff_withdrawn": _StatusRule("leader", "current_leader_required"),
     "pr_opened": _StatusRule("owner", "not_item_owner", lease_token_required=True),
     "pr_ready": _StatusRule("owner", "not_item_owner", lease_token_required=True),
     "continuation_completed": _StatusRule(
@@ -911,6 +952,9 @@ async def _authorize_dispatch_report(
     rule = _DISPATCH_STATUS_RULES.get(report.status)
     if rule is None:
         raise HTTPException(status_code=400, detail=f"unknown status {report.status}")
+
+    if rule.role == "leader":
+        return  # The withdrawal checks the authenticated Leader under the team dispatch lock.
 
     authorized = item.owner_slot_id if rule.role == "owner" else item.handoff_target_slot_id
     if authorized is None or slot_id != authorized:
@@ -1156,7 +1200,17 @@ async def report_dispatch_status(
     scope = await db.get(TeamGithubScope, item.scope_id)
     await _authorize_dispatch_report(db, item, report, session)
 
-    if item.dispatch_status in TERMINAL_ITEMS and report.status != "workspace_released":
+    if report.status == "handoff_withdrawn":
+        from app.services.github_coordination_service import CoordinationError
+
+        try:
+            await github_dispatch_service.withdraw_queued_handoff(
+                db, item, scope, leader_session=session, dispatch_nonce=report.dispatch_nonce,
+            )
+        except CoordinationError as exc:
+            await db.rollback()
+            raise HTTPException(status_code=exc.status, detail=exc.code) from exc
+    elif item.dispatch_status in TERMINAL_ITEMS and report.status != "workspace_released":
         await _observe_terminal_dispatch_report(db, item, report, session)
     elif report.status == "triaging":
         if report.note is not None:
@@ -1864,6 +1918,7 @@ async def cancel_github_work_item_initial_approval(
     request: GithubInitialApprovalCancelRequest,
     _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     try:
         # C09: the service records the applied fact with its guarded
@@ -1874,7 +1929,7 @@ async def cancel_github_work_item_initial_approval(
             request_id=request_id,
             dispatch_nonce=request.dispatch_nonce,
             reason=request.reason,
-            actor=_operator_actor(),
+            actor=_write_actor(write_context),
         )
         return _approval_authority_response(approval)
     except GithubApprovalError as exc:
@@ -1884,7 +1939,7 @@ async def cancel_github_work_item_initial_approval(
                 db,
                 event_kind="recovery_cancellation",
                 source="agent_teams.cancel_github_work_item_initial_approval",
-                actor=_operator_actor(),
+                actor=_write_actor(write_context),
                 code=exc.detail,
                 item_id=item_id,
                 request_id=request_id,
@@ -1901,6 +1956,7 @@ async def cancel_github_work_item_continuation_request(
     request_id: int,
     principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
     db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     approval = await db.get(GithubApprovalRequest, request_id)
     if (
@@ -1911,7 +1967,7 @@ async def cancel_github_work_item_continuation_request(
         raise HTTPException(status_code=404, detail="approval_request_not_found")
     # C08: the operator route and the authenticated requester act as
     # themselves. The service records one fact only for a changed request.
-    actor = _operator_actor() if principal is None else _session_actor(principal)
+    actor = _write_actor(write_context) if principal is None else _session_actor(principal)
     try:
         if principal is None:
             cancelled, _changed = await github_approval_service._cancel_authorized(
@@ -1950,6 +2006,7 @@ async def release_github_recovery_checkpoint(
     request: GithubRecoveryCheckpointReleaseRequest,
     _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     item = await db.get(GithubWorkItem, item_id)
     if item is None:
@@ -1962,7 +2019,7 @@ async def release_github_recovery_checkpoint(
             dispatch_nonce=request.dispatch_nonce,
             approval_request_id=request.approval_request_id,
             stage=request.stage,
-            actor=_operator_actor(),
+            actor=_write_actor(write_context),
         )
     except GithubApprovalError as exc:
         # C09: stale stage, lease, approval and CAS refusals are recorded;
@@ -1971,7 +2028,7 @@ async def release_github_recovery_checkpoint(
             db,
             event_kind="recovery_checkpoint_release",
             source="agent_teams.release_github_recovery_checkpoint",
-            actor=_operator_actor(),
+            actor=_write_actor(write_context),
             code=exc.detail,
             item_id=item_id,
         )
@@ -1989,6 +2046,7 @@ async def cancel_active_github_work_item_scope_revision(
     request: GithubActiveContinuationCancelRequest,
     _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     item = await db.get(GithubWorkItem, item_id)
     if item is None:
@@ -2004,7 +2062,7 @@ async def cancel_active_github_work_item_scope_revision(
             revision_number=revision_number,
             dispatch_nonce=request.dispatch_nonce,
             reason=request.reason,
-            actor=_operator_actor(),
+            actor=_write_actor(write_context),
         )
     except ActiveCancellationNoticeError as exc:
         # The cancellation is committed; only its notice failed and the
@@ -2015,7 +2073,7 @@ async def cancel_active_github_work_item_scope_revision(
             db,
             event_kind="recovery_cancellation",
             source="agent_teams.cancel_active_github_work_item_scope_revision",
-            actor=_operator_actor(),
+            actor=_write_actor(write_context),
             code=exc.detail,
             item_id=item_id,
         )
@@ -2253,7 +2311,7 @@ async def claim_github_work_item_continuation(
         continuation_block_code = None
     elif item.dispatch_status != "escalated":
         continuation_block_code = "continuation_not_escalated"
-    elif item.escalation_reason not in CONTINUABLE_ESCALATIONS:
+    elif item.escalation_reason not in continuation_reasons(scope):
         continuation_block_code = "continuation_reason_not_allowed"
     elif item.pr_number is None:
         continuation_block_code = "continuation_pr_required"
@@ -2284,7 +2342,7 @@ async def claim_github_work_item_continuation(
         workspace_path=workspace.path if workspace is not None else None,
         lease_token=workspace.lease_token if workspace is not None else None,
         leader_member_id=leader_member.id if leader_member is not None else None,
-        status_note=github_rate_limit_service.work_item_note(item.dispatch_status, item.status_note),
+        status_note=_work_item_status_note(item),
         active_revision=(
             _scope_revision_response(active_revision, effort=effort_view, current_view=True)
             if active_revision is not None
@@ -2420,7 +2478,7 @@ async def list_presets(db: AsyncSession = Depends(get_db)):
 @router.post("/presets", response_model=AgentTeamPresetResponse)
 async def create_preset(
     request: AgentTeamPresetCreate,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -2432,7 +2490,7 @@ async def create_preset(
 @router.post("/presets/from-agent-mail", response_model=AgentTeamPresetResponse)
 async def create_preset_from_agent_mail(
     request: AgentTeamCreateFromMailRequest,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -2444,7 +2502,7 @@ async def create_preset_from_agent_mail(
 @router.post("/presets/from-agent-bridge", response_model=AgentTeamPresetResponse)
 async def create_preset_from_agent_bridge(
     request: AgentTeamCreateFromBridgeRequest,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -2499,15 +2557,32 @@ async def get_team_activity(preset_id: int, response: Response, db: AsyncSession
     return await observe_team(db, preset_id)
 
 
+async def _check_preset_mail_write(
+    preset_id: int,
+    request: AgentTeamPresetUpdate,
+    x_synth_city_operator_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
+) -> AgentTeamPresetUpdate:
+    director_change = request.autonomy_enabled is True or bool(
+        request.model_fields_set.intersection(("backlog_milestone", "planned_decisions")),
+    )
+    if director_change and write_context is not None:
+        await enforce_director_access_path(
+            db, write_context, operator_token=x_synth_city_operator_token,
+            source="director_action.update_preset", preset_id=preset_id,
+        )
+    return request
+
+
 @router.patch("/presets/{preset_id}", response_model=AgentTeamPresetResponse)
 async def update_preset(
     preset_id: int,
-    request: AgentTeamPresetUpdate,
+    request: AgentTeamPresetUpdate = Depends(_check_preset_mail_write),
     _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
     write_context: dict | None = Depends(operator_write_context),
 ):
-    # A direct call (no request) leaves write_context as the dependency marker, not a dict: no attribution then.
     session_invalid = isinstance(write_context, dict) and write_context["session_invalid"]
     try:
         response = await agent_team_service.update_preset(
@@ -2518,6 +2593,8 @@ async def update_preset(
             name=request.name,
             description=request.description,
             autonomy_enabled=request.autonomy_enabled,
+            work_settings=TeamWorkSettings.model_validate(
+                request.model_dump(include=set(TeamWorkSettings.model_fields), exclude_unset=True)),
             **({"parent_issue_url": request.parent_issue_url}
                if "parent_issue_url" in request.model_fields_set else {}),
             **{field: getattr(request, field) for field in ("backlog_milestone", "planned_decisions",
@@ -2543,12 +2620,68 @@ async def update_preset(
     return response
 
 
+@router.put("/presets/{preset_id}/dispatch-pause", response_model=AgentTeamPresetResponse,
+            dependencies=[Depends(require_director_action())])
+async def set_team_dispatch_pause(
+    preset_id: int,
+    request: AgentTeamDispatchPauseRequest,
+    db: AsyncSession = Depends(get_db),
+    write_context: dict = Depends(operator_write_context),
+):
+    try:
+        return await agent_team_service.set_dispatch_pause(
+            db, preset_id, paused=request.paused, reason=request.reason, actor=_write_actor(write_context),
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.get("/presets/{preset_id}/work-settings", response_model=TeamWorkSettingsResponse)
+async def read_team_work_settings(
+    preset_id: int,
+    limit: int = Query(25, ge=1, le=100),
+    before_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    _operator: None = Depends(require_operator),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services import factory_audit_service as audit
+
+    preset = await db.get(AgentTeamPreset, preset_id)
+    if preset is None:
+        raise HTTPException(status_code=404, detail="Agent team preset not found")
+    key = await audit.current_context_key(db, "team", preset_id)
+    events = []
+    if key is not None:
+        query = select(FactoryAuditEvent).where(
+            FactoryAuditEvent.team_context_key == key,
+            FactoryAuditEvent.event_kind == "policy_change",
+            FactoryAuditEvent.source == TEAM_WORK_SETTINGS_AUDIT_SOURCE,
+            FactoryAuditEvent.action_outcome == "applied",
+        )
+        if before_id is not None:
+            query = query.where(FactoryAuditEvent.id < before_id)
+        events = (await db.scalars(query.order_by(FactoryAuditEvent.id.desc()).limit(limit + 1))).all()
+    names = TeamWorkSettings.model_fields
+    history = [
+        dict(event_id=event.id, occurred_at=event.occurred_at, actor_kind=event.actor_kind,
+             actor_reference=event.actor_reference, via=event.via, reason=event.sanitized_reason,
+             changes={name: {"before": event.before_values[name], "after": event.after_values[name]}
+                      for name in names if name in (event.before_values or {}) and name in (event.after_values or {})},
+             redacted_fields=[])
+        for event in events[:limit]
+    ]
+    return dict(overrides={name: getattr(preset, name) for name in names},
+                defaults={name: getattr(settings, name) for name in names}, history=history,
+                next_before_id=events[limit - 1].id if len(events) > limit else None)
+
+
 @router.put("/presets/{preset_id}/leader", response_model=AgentTeamPresetResponse)
 async def set_preset_leader(
     preset_id: int,
     request: AgentTeamLeaderUpdateRequest,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     try:
         return await agent_team_service.set_leader(
@@ -2558,6 +2691,7 @@ async def set_preset_leader(
             expected_leader_slot_id=request.expected_leader_slot_id,
             expected_updated_at=request.expected_updated_at,
             reason=request.reason,
+            actor=_write_actor(write_context),
         )
     except ValueError as exc:
         code = str(exc)
@@ -2569,7 +2703,7 @@ async def set_preset_leader(
                 db,
                 event_kind="leader_assignment",
                 source="agent_teams.set_preset_leader",
-                actor=_operator_actor(),
+                actor=_write_actor(write_context),
                 code=code,
                 team_preset_id=preset_id,
             )
@@ -2579,7 +2713,7 @@ async def set_preset_leader(
 @router.delete("/presets/{preset_id}", status_code=204)
 async def delete_preset(
     preset_id: int,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -2624,7 +2758,7 @@ async def list_github_scopes(preset_id: int, db: AsyncSession = Depends(get_db))
 async def create_github_scope(
     preset_id: int,
     request: TeamGithubScopeCreate,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -2649,32 +2783,105 @@ async def create_github_scope(
         raise HTTPException(status_code=409, detail="GitHub scope already exists for this repo") from exc
     except ValueError as exc:
         raise _bad_request(exc) from exc
+    if scope.enabled:
+        from app.services.dispatch_workspace_provisioning import ensure_dispatch_capacity
+
+        await ensure_dispatch_capacity(db, scope.id, _reserve_scope_writer)
+        await db.refresh(scope)
     await _sync_github_jobs(db)
     return _scope_response(
         scope, await github_verification_service.auto_merges_last_24h(db, scope.id))
+
+
+@router.get("/github-scopes/{scope_id}/settings", response_model=TeamGithubScopeSettingsResponse)
+async def read_github_scope_settings(
+    scope_id: int,
+    limit: int = Query(25, ge=1, le=100),
+    before_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    _operator: None = Depends(require_operator),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services import factory_audit_service as audit
+
+    scope = await db.get(TeamGithubScope, scope_id)
+    if scope is None:
+        raise HTTPException(status_code=404, detail="GitHub scope not found")
+    definition = TeamGithubScopeCreate.model_json_schema()
+    plan_limit = definition["properties"]["max_plan_estimate_minutes"]
+    plan_limit["maximum"] = scope.max_item_effort_minutes
+    plan_limit["default"] = min(plan_limit["default"], scope.max_item_effort_minutes)
+    scope_context = await audit.current_context_key(db, "scope", scope_id)
+    records = []
+    if scope_context is not None:
+        query = select(FactoryAuditEvent).where(
+            FactoryAuditEvent.scope_context_key == scope_context,
+            FactoryAuditEvent.event_kind == "policy_change",
+            FactoryAuditEvent.source == "agent_teams.update_github_scope",
+            FactoryAuditEvent.action_outcome == "applied",
+            or_(
+                cast(FactoryAuditEvent.before_values, String) != cast(FactoryAuditEvent.after_values, String),
+                func.json_array_length(FactoryAuditEvent.context_snapshot["scope_changed_fields"]) > 0,
+            ),
+        )
+        if before_id is not None:
+            query = query.where(FactoryAuditEvent.id < before_id)
+        records = (await db.scalars(query.order_by(FactoryAuditEvent.id.desc()).limit(limit + 1))).all()
+    history = []
+    for record in records[:limit]:
+        before = record.before_values or {}
+        after = record.after_values or {}
+        changes = {
+            name: {"before": before[name], "after": after[name]}
+            for name in before.keys() & after.keys() if before[name] != after[name]
+        }
+        recorded_fields = (record.context_snapshot or {}).get("scope_changed_fields", [])
+        redacted_fields = sorted(set(recorded_fields) - changes.keys())
+        if changes or redacted_fields:
+            history.append(dict(event_id=record.id, occurred_at=record.occurred_at,
+                actor_kind=record.actor_kind, actor_reference=record.actor_reference,
+                via=record.via, reason=record.sanitized_reason, changes=changes, redacted_fields=redacted_fields))
+    definitions = definition["properties"] | TeamGithubScopeSafetyBounds.model_json_schema()["properties"]
+    definitions["continuation_allowed_reasons"]["choices"] = sorted(CONTINUABLE_ESCALATIONS)
+    definitions["verifier_roles"]["default_head_roles"] = list(DEFAULT_HEAD_VERIFIER_ROLES)
+    return dict(definitions=definitions, required=definition["required"], history=history,
+                next_before_id=records[limit - 1].id if len(records) > limit else None)
+
+
+def _widens_safety_bound(name, before, after):
+    if name == "continuation_allowed_reasons":
+        return bool(set(CONTINUABLE_ESCALATIONS if after is None else after)
+                    - set(CONTINUABLE_ESCALATIONS if before is None else before))
+    if name == "verifier_roles":
+        if after is None:
+            return before is not None  # The named revision path restores eligibility for every role.
+        return bool(set(after) - set(DEFAULT_HEAD_VERIFIER_ROLES if before is None else before))
+    return after is not None and after > before
 
 
 @router.patch("/github-scopes/{scope_id}", response_model=TeamGithubScopeResponse)
 async def update_github_scope(
     scope_id: int,
     request: TeamGithubScopeUpdate,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     observed = await db.get(TeamGithubScope, scope_id)
     if observed is None:
         raise HTTPException(status_code=404, detail="GitHub scope not found")
+    from app.services.dispatch_workspace_provisioning import dispatch_worktree_bindings, dispatch_worktrees_match_checkout
+
     try:
         observed_configuration = _scope_configuration(observed)
         proposed_owner = _clean_repo_part(request.repo_owner, "Repo owner") if request.repo_owner is not None else observed.repo_owner
         proposed_repo = _clean_repo_part(request.repo_name, "Repo name") if request.repo_name is not None else observed.repo_name
+        proposed_repo_path = (agent_team_service.normalize_repo_path(request.repo_path)[0]
+                              if request.repo_path is not None else observed.repo_path)
+        repo_path_change = proposed_repo_path != observed.repo_path
         identity_change = (
             proposed_owner != observed.repo_owner
             or proposed_repo != observed.repo_name
-            or (
-                request.repo_path is not None
-                and agent_team_service.normalize_repo_path(request.repo_path)[0] != observed.repo_path
-            )
+            or repo_path_change
             or (request.base_ref is not None and _clean_required(request.base_ref, "Base ref") != observed.base_ref)
         )
         auth_change = (
@@ -2687,16 +2894,35 @@ async def update_github_scope(
             auth_change or identity_change or (not observed.enabled and target_enabled)
         )
 
-        # Remote discovery must finish before reserving the SQLite writer.
+        worktree_bindings = await dispatch_worktree_bindings(db, scope_id) if repo_path_change else ()
+        # Remote discovery and Git probes must finish before reserving the SQLite writer.
         # Drop the read snapshot so the later reservation sees concurrent commits.
         await db.rollback()
         installation_id = None
         if resolve_app:
             installation_id = await _resolve_app_installation_for_repository(proposed_owner, proposed_repo)
+        compatible_checkout = await dispatch_worktrees_match_checkout(worktree_bindings, proposed_repo_path)
 
-        scope = await _reserve_scope_writer(db, scope_id)
+        scope = await _reserve_scope_writer(db, scope_id, actor=_write_actor(write_context))
         if _scope_configuration(scope) != observed_configuration:
             raise HTTPException(status_code=409, detail="scope_changed_during_app_lookup")
+        bounds = request.model_dump(include=set(TeamGithubScopeSafetyBounds.model_fields), exclude_unset=True)
+        bounds = {name: value for name, value in bounds.items()
+                  if value is not None or name in {"continuation_allowed_reasons", "verifier_roles"}}
+        increases = {
+            name: {"before": getattr(scope, name), "after": value}
+            for name, value in bounds.items() if _widens_safety_bound(name, getattr(scope, name), value)
+        }
+        if increases and request.confirm != "safety_bounds":
+            raise HTTPException(status_code=400, detail={
+                "code": "director_confirmation_required", "confirm": "safety_bounds", "increases": increases,
+            })
+        scope.max_scope_amendments = bounds.get("max_scope_amendments", scope.max_scope_amendments)
+        scope.max_scope_amendment_requests = bounds.get("max_scope_amendment_requests", scope.max_scope_amendment_requests)
+        scope.max_amendment_added_paths = bounds.get("max_amendment_added_paths", scope.max_amendment_added_paths)
+        scope.max_companion_paths = bounds.get("max_companion_paths", scope.max_companion_paths)
+        scope.continuation_allowed_reasons = bounds.get("continuation_allowed_reasons", scope.continuation_allowed_reasons)
+        scope.verifier_roles = bounds.get("verifier_roles", scope.verifier_roles)
         if identity_change and await _scope_identity_in_use(db, scope_id):
             raise HTTPException(status_code=409, detail="scope_identity_in_use")
         if auth_change and await _scope_identity_in_use(db, scope_id):
@@ -2714,7 +2940,17 @@ async def update_github_scope(
             # Residual workspace authority blocks effective changes. Unchanged
             # safe resumes are not affected.
             raise HTTPException(status_code=409, detail="scope_workspace_authority_in_use")
-        _apply_scope_create(scope, request)
+        if repo_path_change:
+            if worktree_bindings != await dispatch_worktree_bindings(db, scope_id):
+                raise HTTPException(status_code=409, detail="scope_workspace_pool_changed")
+            if not compatible_checkout:
+                raise HTTPException(status_code=409, detail="scope_workspace_repository_mismatch")
+        previously_enabled, previous_limit = scope.enabled, scope.max_concurrent_dispatched
+        previous_repository = (scope.repo_owner.lower(), scope.repo_name.lower())
+        _apply_scope_create(scope, request, normalized_repo_path=proposed_repo_path)
+        if (scope.repo_owner.lower(), scope.repo_name.lower()) != previous_repository:
+            # #1337: a wait stores no repository. After a move it would name the new repository's issues.
+            await db.execute(delete(GithubMilestoneWait).where(GithubMilestoneWait.scope_id == scope.id))
         if scope.github_auth_mode == "app":
             if installation_id is not None:
                 scope.github_app_installation_id = installation_id
@@ -2729,20 +2965,34 @@ async def update_github_scope(
         from app.services import factory_audit_service as _audit
         _policy_before = dict(zip(_SCOPE_CONFIGURATION_FIELDS, observed_configuration))
         _policy_after = dict(zip(_SCOPE_CONFIGURATION_FIELDS, _scope_configuration(scope)))
+        _policy_actor, _policy_at = _write_actor(write_context), datetime.now(timezone.utc)
+        _policy_correlation = f"policy:scope:{scope.id}:{scope.updated_at.isoformat()}"
         await _audit.record_event(
             db,
             event_kind="policy_change",
             source="agent_teams.update_github_scope",
-            occurred_at=datetime.now(timezone.utc),
-            actor=_operator_actor(),
+            occurred_at=_policy_at,
+            actor=_policy_actor,
             scope_id=scope.id,
-            context_snapshot=_policy_event_snapshot(scope, request),
+            context_snapshot={
+                **_policy_event_snapshot(scope, request),
+                "scope_changed_fields": [
+                    name for name in (*TeamGithubScopeCreate.model_fields, *TeamGithubScopeSafetyBounds.model_fields)
+                    if _policy_before.get(name) != _policy_after.get(name)
+                ],
+            },
             before_values=_policy_before,
             after_values=_policy_after,
-            sanitized_reason="scope configuration update",
+            sanitized_reason=(request.reason or "").strip() or "scope configuration update",
             action_outcome="applied",
-            correlation_id=f"policy:scope:{scope.id}:{scope.updated_at.isoformat()}",
+            correlation_id=_policy_correlation,
         )
+        if _policy_before.get("max_item_effort_minutes") != scope.max_item_effort_minutes:
+            # #1300: a Supervisor ceiling wait ends here only when its asked step now fits.
+            await effort_limit_service.end_resolved_ceiling_waits(
+                db, scope_id=scope.id, ceiling_before=_policy_before.get("max_item_effort_minutes"),
+                ceiling_after=scope.max_item_effort_minutes, actor=_policy_actor,
+                correlation_id=_policy_correlation, now=_policy_at)
         await db.commit()
         await db.refresh(scope)
     except HTTPException as exc:
@@ -2750,7 +3000,7 @@ async def update_github_scope(
         # C09: guarded CAS and authority refusals record their rejected
         # outcome. _reserve_scope_writer already observed its own refusal.
         if exc.status_code == 409 and exc.detail != "scope_changed_during_update":
-            await _observe_policy_rejection(db, str(exc.detail), scope_id=scope_id)
+            await _observe_policy_rejection(db, str(exc.detail), scope_id=scope_id, actor=_write_actor(write_context))
         raise
     except IntegrityError as exc:
         await db.rollback()
@@ -2758,10 +3008,19 @@ async def update_github_scope(
     except OperationalError as exc:
         await db.rollback()
         await _observe_policy_rejection(
-            db, "scope_changed_during_update", scope_id=scope_id)
+            db, "scope_changed_during_update", scope_id=scope_id, actor=_write_actor(write_context))
         raise HTTPException(status_code=409, detail="scope_changed_during_update") from exc
     except ValueError as exc:
+        await db.rollback()
         raise _bad_request(exc) from exc
+    except Exception:
+        await db.rollback()
+        raise
+    if scope.enabled and (not previously_enabled or scope.max_concurrent_dispatched > previous_limit):
+        from app.services.dispatch_workspace_provisioning import ensure_dispatch_capacity
+
+        await ensure_dispatch_capacity(db, scope.id, _reserve_scope_writer)
+        await db.refresh(scope)
     await _sync_github_jobs(db)
     return _scope_response(
         scope, await github_verification_service.auto_merges_last_24h(db, scope.id))
@@ -2774,8 +3033,9 @@ async def update_github_scope(
 async def update_github_scope_continuation_policy(
     scope_id: int,
     request: TeamGithubContinuationPolicyUpdate,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     scope = await db.get(TeamGithubScope, scope_id)
     if scope is None:
@@ -2801,7 +3061,7 @@ async def update_github_scope_continuation_policy(
         event_kind="policy_change",
         source="agent_teams.update_github_scope_continuation_policy",
         occurred_at=datetime.now(timezone.utc),
-        actor=_operator_actor(),
+        actor=_write_actor(write_context),
         scope_id=scope.id,
         before_values=before_values,
         after_values=after_values,
@@ -2896,6 +3156,21 @@ async def list_github_workspaces(
     )
 
 
+@router.get(
+    "/github-scopes/{scope_id}/workspaces/readiness",
+    response_model=GithubWorkspaceReadinessResponse,
+)
+async def get_github_workspace_readiness(
+    scope_id: int,
+    _operator: None = Depends(require_operator),
+    db: AsyncSession = Depends(get_db),
+):
+    scope = await db.get(TeamGithubScope, scope_id)
+    if scope is None:
+        raise HTTPException(status_code=404, detail="GitHub scope not found")
+    return await read_workspace_readiness(db, scope)
+
+
 @router.post(
     "/github-scopes/{scope_id}/workspaces",
     response_model=GithubWorkspaceResponse,
@@ -2970,6 +3245,13 @@ async def reprobe_github_workspace(
     workspace = await db.get(GithubWorkspace, workspace_id)
     if workspace is None or workspace.scope_id != scope_id:
         raise HTTPException(status_code=404, detail="GitHub workspace not found")
+    from app.services.dispatch_workspace_provisioning import automatic_provision_is_incomplete
+
+    if automatic_provision_is_incomplete(workspace):
+        raise _conflict(
+            "Automatic workspace provisioning has not been verified",
+            block_code="workspace_provision_incomplete",
+        )
     if workspace.leased_item_id is not None:
         raise _conflict(
             "Workspace is currently leased",
@@ -3007,6 +3289,7 @@ async def force_release_github_workspace(
     request: GithubWorkspaceForceReleaseRequest,
     _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     scope = await db.get(TeamGithubScope, scope_id)
     if scope is None:
@@ -3014,6 +3297,7 @@ async def force_release_github_workspace(
     workspace = await db.get(GithubWorkspace, workspace_id)
     if workspace is None or workspace.scope_id != scope_id:
         raise HTTPException(status_code=404, detail="GitHub workspace not found")
+    actor = _write_actor(write_context)
     if workspace.leased_item_id is None:
         # C09: an authenticated operator refusal is recorded for the scope;
         # no item lease exists to bind.
@@ -3021,7 +3305,7 @@ async def force_release_github_workspace(
             db,
             event_kind="workspace_release",
             source="agent_teams.force_release_github_workspace",
-            actor=_operator_actor(),
+            actor=actor,
             code="workspace_not_leased",
             scope_id=scope_id,
         )
@@ -3043,6 +3327,8 @@ async def force_release_github_workspace(
         released = await github_workspace_service.force_release_acquisition(
             db,
             actor_kind="operator",
+            actor_session_id=actor["actor_session_id"],
+            actor_via=actor.get("via"),
             workspace_id=workspace_id,
             scope_id=scope_id,
             item_id=released_item_id,
@@ -3089,6 +3375,20 @@ async def force_release_github_workspace(
     )
 
 
+@router.put("/github-work-items/{work_item_id}/difficulty", response_model=IssueDifficultyProvenance,
+            dependencies=[Depends(require_director_action())])
+async def set_director_issue_difficulty(
+    work_item_id: int,
+    request: IssueDifficultyWrite,
+    write_context: dict = Depends(operator_write_context),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await set_issue_difficulty(db, work_item_id, request.difficulty, source="director", via=write_context["via"])
+    except CoordinationError as exc:
+        raise HTTPException(exc.status, detail=exc.code) from exc
+
+
 @router.get(
     "/presets/{preset_id}/github-work-items",
     response_model=GithubWorkItemListResponse,
@@ -3132,7 +3432,13 @@ async def list_github_work_items(
                 pending_revision=authority_by_item[item.id].pending_revision,
                 continuation_revision_count=authority_by_item[item.id].revision_count,
                 continuation_failed_head_count=authority_by_item[item.id].failed_head_count,
-            ).model_copy(update={"dispatch_nonce": None})  # unauthenticated read: the public generation names the dispatch
+            ).model_copy(update={
+                "dispatch_nonce": None,
+                "dispatch_head_ref": (
+                    None if dispatch_ref_contains_private_binding(item.dispatch_head_ref, item.dispatch_nonce)
+                    else item.dispatch_head_ref
+                ),
+            })
             for item, scope, workspace_path, _total in rows
         ],
         total=rows[0].total if rows else 0,
@@ -3209,6 +3515,7 @@ async def resume_github_work_item_attempt(
     request: GithubWorkItemResumeAttemptRequest,
     _operator: None = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     try:
         await agent_team_service.require_preset_row(db, preset_id)
@@ -3234,9 +3541,10 @@ async def resume_github_work_item_attempt(
             scope,
             list(slots),
             reassign_to_slot_id=request.reassign_to_slot_id,
+            actor=_write_actor(write_context),
         )
     except ResumeAttemptError as exc:
-        await _observe_resume_rejection(db, item_id, exc.block_code)
+        await _observe_resume_rejection(db, item_id, exc.block_code, actor=_write_actor(write_context))
         raise _conflict(str(exc), exc.block_code) from exc
     return await _reload_work_item_response(db, item.id)
 
@@ -3250,6 +3558,7 @@ async def abandon_github_work_item(
     request: GithubWorkItemAbandonRequest | None = None,
     db: AsyncSession = Depends(get_db),
     _operator: None = Depends(require_operator),
+    write_context: dict | None = Depends(operator_write_context),
 ):
     item = await db.get(GithubWorkItem, work_item_id)
     if item is None:
@@ -3269,7 +3578,7 @@ async def abandon_github_work_item(
             db,
             event_kind="operator_escalation",
             source="agent_teams.abandon_github_work_item",
-            actor=_operator_actor(),
+            actor=_write_actor(write_context),
             code="work_item_not_abandonable",
             scope_id=item.scope_id,
             item_id=item.id,
@@ -3292,7 +3601,7 @@ async def abandon_github_work_item(
     # outcome and later retries never inflate non-delivery counts.
     abandoned_item_id = item.id
     await github_dispatch_service.abandon_by_operator(
-        db, item, note, actor=_operator_actor())
+        db, item, note, actor=_write_actor(write_context))
     return await _reload_work_item_response(db, abandoned_item_id)
 
 
@@ -3300,7 +3609,7 @@ async def abandon_github_work_item(
 async def duplicate_preset(
     preset_id: int,
     request: AgentTeamPresetUpdate,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -3313,7 +3622,7 @@ async def duplicate_preset(
 async def add_slot(
     preset_id: int,
     request: AgentTeamSlotCreate,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -3326,7 +3635,7 @@ async def add_slot(
 async def update_slot(
     slot_id: int,
     request: AgentTeamSlotUpdate,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -3338,7 +3647,7 @@ async def update_slot(
 @router.delete("/slots/{slot_id}", response_model=AgentTeamPresetResponse)
 async def delete_slot(
     slot_id: int,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -3351,7 +3660,7 @@ async def delete_slot(
 async def reorder_slots(
     preset_id: int,
     request: AgentTeamSlotReorderRequest,
-    _operator: None = Depends(require_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
     try:
@@ -3849,10 +4158,9 @@ async def plan_launch_compat(
 async def launch_preset(
     preset_id: int,
     request: AgentTeamLaunchRequest,
-    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    _operator: None = Depends(require_director_action()),
     db: AsyncSession = Depends(get_db),
 ):
-    _require_safe_agent_launch(request, principal)
     try:
         return await agent_team_service.launch(db, preset_id, request)
     except PlanConflictError as exc:
@@ -3985,21 +4293,23 @@ async def _named_reviewer_binding(db, item, scope, member_id):
     except ValueError:
         raise _not_reviewer() from None
     try:
-        return await read_current_named_review_attempt(db, context, watch, member_slot)
+        bound = await read_current_named_review_attempt(db, context, watch, member_slot)
     except GithubApprovalError:
         raise _binding_unavailable() from None
+    base = pull.get('base')
+    return bound, (sha, base.get('sha') if isinstance(base, dict) else None)
 
 
 @router.get('/github-work-items/{item_id}/review-binding', response_model=GithubReviewBindingResponse)
 async def get_github_review_binding(item_id: int, session: MailAgentSession | None = Depends(mail_session),
     db: AsyncSession = Depends(get_db)):
-    """#999: the binding a current reviewer needs to record a head or revision review, and nothing more.
+    """Read the binding and any current first-plan comparison for an authorized reviewer.
 
     Allowed: the team's current verifier (the same rule as head reviews), or the reviewer named on the item's
     required-check watch for the PR's exact current head, revision and policy. Everyone else is refused. The
     nonce is private: it is returned to the reviewer only and must never be published.
     """
-    from app.services.github_head_acceptance_service import _fresh_item, current_reviewer
+    from app.services.github_head_acceptance_service import current_reviewer
     if session is None:
         raise HTTPException(status_code=401, detail='session_token_required')
     require_session_slot(session)
@@ -4009,14 +4319,20 @@ async def get_github_review_binding(item_id: int, session: MailAgentSession | No
     scope = await db.get(TeamGithubScope, item.scope_id)
     if scope is None:
         raise _binding_unavailable()
+    observed_head_and_base = None
     if await current_reviewer(db, scope, item, session.member_id) == session.member_id:
-        fresh = await _fresh_item(db, item.id)
+        fresh = await db.get(GithubWorkItem, item_id, populate_existing=True)
     else:
-        fresh = await _named_reviewer_binding(db, item, scope, session.member_id)
-    if fresh is None or fresh.pr_number is None or not fresh.dispatch_nonce:
+        fresh, observed_head_and_base = await _named_reviewer_binding(db, item, scope, session.member_id)
+    if fresh is None or fresh.scope_id != scope.id or fresh.pr_number is None or not fresh.dispatch_nonce:
         raise _binding_unavailable()
+    comparison = work_item_path_comparison(fresh)
+    if (comparison is not None and observed_head_and_base is not None
+            and (comparison.head_sha, comparison.base_sha) != observed_head_and_base):
+        comparison = None
     return GithubReviewBindingResponse(work_item_id=item.id, pr_number=fresh.pr_number,
-        dispatch_nonce=fresh.dispatch_nonce, active_scope_revision=fresh.active_scope_revision)
+        dispatch_nonce=fresh.dispatch_nonce, active_scope_revision=fresh.active_scope_revision,
+        initial_path_comparison=comparison)
 
 
 @router.post('/github-work-items/{item_id}/head-reviews', response_model=GithubHeadReviewResponse)

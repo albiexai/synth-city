@@ -11,10 +11,11 @@ No credential, credential hash or agent token is ever stored.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime, timezone
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, literal, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import FactoryAuditEvent, FactoryContextKey
@@ -22,7 +23,7 @@ from app.models.database import FactoryAuditEvent, FactoryContextKey
 # Allowlisted value keys for before/after snapshots. Values outside this
 # allowlist are dropped at write time.
 SAFE_VALUE_FIELDS = {
-    "status", "dispatch_status", "attempt_phase", "enabled", "autonomy_enabled",
+    "status", "dispatch_status", "attempt_phase", "enabled", "autonomy_enabled", "dispatch_paused",
     "reminder_count", "reminder_cap", "lease_held_seconds",
     "leader_slot_id", "owner_slot_id", "owner_member_id", "approval_round",
     "approval_round_count", "retry_count", "diagnostic_retry_count",
@@ -37,16 +38,31 @@ SAFE_VALUE_FIELDS = {
     "continuation_enabled", "max_continuation_revisions",
     "max_continuation_failed_heads", "max_failed_heads_per_revision",
     "max_scope_paths", "max_scope_commands",
+    "max_scope_amendments", "max_scope_amendment_requests", "max_amendment_added_paths", "max_companion_paths",
+    "continuation_allowed_reasons", "verifier_roles",
     # R05: every audited finite scope policy setting. Command hints and
     # templates are free text that can hold commands; they stay excluded.
     "max_approval_rounds", "max_concurrent_dispatched", "max_verification_retries",
     "max_auto_merges_per_day", "max_build_parallelism", "builds_out_of_tree",
+    "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "review_hold_label", "github_auth_mode",
+    "merge_check_wait_minutes", "effort_extension_cap_minutes", "effort_extension_cap_percent",
     "supervisor_actor_id", "supervisor_grace_seconds", "supervisor_status",
+    "mail_request_unanswered_seconds", "github_team_idle_timeout_seconds", "github_publish_summaries_enabled",
+    "github_owner_idle_timeout_seconds", "github_nudge_grace_seconds",
+    "wake_followup_enabled", "wake_followup_delay_seconds",
     "origin_kind", "previous_scope_revision", "review_id", "reviewer_member_id",
     "head_sha", "verdict", "outcome",
     "target_milestone", "superseding_pr_number", "merge_commit_sha",
     # #945: a campaign change stores the milestone title and only the number of planned decisions.
     "backlog_milestone", "planned_decisions_count",
+    # #1239: a wait on a decision, keyed by its request id.
+    "wait_request_id", "awaited_member_id", "awaited_role", "wait_outcome", "answered_by_member_id",
+    # #1240: Mail request and input waits.
+    "wait_message_id", "wait_binding_id", "owner_actor_id", "awaited_actor_id",
+    # #1338: an observation pause wait, keyed by the pause id.
+    "wait_pause_id",
+    # #1238: the facts of a merged pull request, as GitHub reports them, and how it is known to have merged.
+    "additions", "deletions", "changed_files", "commit_count", "merged_by", "merged_by_type", "merge_path",
 }
 
 # C10: typed, named fields for event-time snapshots. Values are primitive
@@ -55,8 +71,8 @@ SAFE_SNAPSHOT_FIELDS = {
     "github_auth_mode", "configured_provider", "observed_runtime_provider",
     "repo_owner", "repo_name", "scope_created_at", "scope_updated_at",
     "team_created_at", "team_display_name", "slot_display_name",
-    "issue_number", "pr_number", "issue_type", "artifact", "fact_source",
-    "event_time_labels",
+    "issue_number", "pr_number", "issue_type", "artifact", "fact_source", "external_actor_id",
+    "event_time_labels", "scope_changed_fields",
     # #945: the session token on an operator write was not usable, so the write is unattributed (a flag, never the token).
     "session_invalid",
     # C06/C12: stable non-secret attempt identities and the retry class.
@@ -70,6 +86,8 @@ SAFE_SNAPSHOT_FIELDS = {
     "item_created_at", "slot_created_at",
     # R-final: the stable lifetime of a revision result.
     "revision_created_at",
+    # #1238: marks a delivery fact whose pull request facts are still to be read.
+    "pull_facts",
 }
 
 # C10/C03: the typed fields of a human review evidence record.
@@ -184,6 +202,10 @@ def allowlist_values(values: dict[str, Any] | None) -> dict[str, Any] | None:
     for key, value in values.items():
         if key not in SAFE_VALUE_FIELDS or _SECRET_KEY.search(str(key)):
             continue
+        if key in {"continuation_allowed_reasons", "verifier_roles"} and isinstance(value, list):
+            if len(value) <= 32 and all(isinstance(entry, str) and len(entry) <= 64 for entry in value):
+                safe[key] = [sanitize_text(entry) for entry in value]
+            continue
         keep, projected = _safe_primitive(value)
         if keep:
             safe[key] = projected
@@ -204,6 +226,13 @@ def project_snapshot(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
                     label for label in value
                     if isinstance(label, str) and label in SAFE_SNAPSHOT_FIELDS
                 ]
+            continue
+        if key == "scope_changed_fields":
+            from app.models.schemas import TeamGithubScopeCreate, TeamGithubScopeSafetyBounds
+
+            fields = TeamGithubScopeCreate.model_fields | TeamGithubScopeSafetyBounds.model_fields
+            if isinstance(value, (list, tuple)) and len(value) <= len(fields):
+                safe[key] = sorted({name for name in value if isinstance(name, str) and name in fields})
             continue
         keep, projected = _safe_primitive(value)
         if keep:
@@ -637,6 +666,42 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
 
 
+# #1238: the event kind of a merged pull request's facts, the mark of a delivery fact that waits for them, and the
+# delivery source that confirms Synth City's own automatic merge.
+PULL_FACTS_KIND = "pull_request_facts"
+# #1310: a later settlement of a pull request's `unknown` merge path, once its merge attempt finished.
+MERGE_PATH_KIND = "pull_request_merge_path"
+PULL_FACTS_DUE = "due"
+AUTOMATIC_MERGE_SOURCE = "github_verification_service._process_review_item.auto_merge"
+
+
+@dataclass(frozen=True)
+class DuePullFacts:
+    """#1238: one merged pull request whose facts are not recorded yet."""
+
+    event_id: int
+    artifact: str
+    attempt: str | None
+    scope_context_key: str
+    team_context_key: str | None
+
+
+_PULL_FACTS_PREFIX = "pull_facts:"
+
+
+def _pull_facts_operation(artifact: str) -> str:
+    """One identity per pull request: GitHub owner and repository names are case-insensitive."""
+    return _PULL_FACTS_PREFIX + artifact.lower()
+
+
+def _count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 async def record_merged_delivery(
     db: AsyncSession, item: Any, pull: dict | None, *, source: str,
     attempt_identity: tuple[str, int | None, str] | None = None,
@@ -676,6 +741,9 @@ async def record_merged_delivery(
     original = original_context or {}
     issue_type = original.get("issue_type") or item.issue_type
     snapshot["issue_type"] = issue_type
+    if artifact is not None:
+        # #1238: durable with the merge. The watcher reads the pull request's facts after it and records them once.
+        snapshot["pull_facts"] = PULL_FACTS_DUE
     return await record_delivery_fact(
         db, item_id=item.id, revision_id=revision_id, scope_id=item.scope_id,
         team_context_key=original.get("team_context_key"),
@@ -688,6 +756,119 @@ async def record_merged_delivery(
         artifact=artifact,
         actor=derive_actor(actor_kind="scheduler", scheduler="github_dispatch_scheduler"),
         attempt=attempt, launch_attempt=launch, snapshot=snapshot, source=source)
+
+
+async def due_pull_facts(
+    db: AsyncSession, scope_id: int, *, repository: str, after: int, limit: int,
+) -> list[DuePullFacts]:
+    """#1238: at most ``limit`` merged pull requests of this scope lifetime and repository without recorded facts.
+
+    Each pull request is represented by its first delivery event. The order is a rotation: events after ``after``
+    first, then the older ones. GitHub names are case-insensitive, so one pull request is one identity whatever its
+    spelling. The selection is made in the database; the recorded history is never loaded.
+    """
+    scope_key = await current_context_key(db, "scope", scope_id)
+    if scope_key is None:
+        return []
+    artifact = func.lower(FactoryAuditEvent.context_snapshot["artifact"].as_string())
+    prefix = f"{repository.lower()}/pull/"
+    recorded = select(FactoryAuditEvent.operation_id).where(
+        FactoryAuditEvent.event_kind == PULL_FACTS_KIND, FactoryAuditEvent.scope_context_key == scope_key,
+        FactoryAuditEvent.operation_id.is_not(None))
+    first = (
+        select(func.min(FactoryAuditEvent.id).label("event_id"))
+        .where(FactoryAuditEvent.event_kind == "delivery_evidence", FactoryAuditEvent.scope_context_key == scope_key,
+               FactoryAuditEvent.delivery_outcome == "delivered",
+               FactoryAuditEvent.context_snapshot["pull_facts"].as_string() == PULL_FACTS_DUE,
+               func.substr(artifact, 1, len(prefix)) == prefix,
+               literal(_PULL_FACTS_PREFIX).concat(artifact).not_in(recorded))
+        .group_by(artifact)).subquery()
+    rows = (await db.execute(
+        select(FactoryAuditEvent.id, FactoryAuditEvent.team_context_key, FactoryAuditEvent.context_snapshot)
+        .where(FactoryAuditEvent.id.in_(select(first.c.event_id)))
+        .order_by(FactoryAuditEvent.id <= after, FactoryAuditEvent.id)
+        .limit(limit))).all()
+    return [DuePullFacts(
+        event_id=row.id, artifact=row.context_snapshot["artifact"], attempt=row.context_snapshot.get("attempt"),
+        scope_context_key=scope_key, team_context_key=row.team_context_key) for row in rows]
+
+
+async def record_pull_request_facts(
+    db: AsyncSession, *, scope_id: int, due: DuePullFacts, pull: dict[str, Any],
+) -> FactoryAuditEvent:
+    """#1238: the facts of one merged pull request, once per scope lifetime and pull request.
+
+    The pull request is immutable after its merge, so an existing record is returned as it is. A value GitHub did not
+    report is null, never zero. ``merge_path`` is ``automatic`` only for a merge that Synth City's own automatic merge
+    confirmed, ``outside`` for one merged after the attempt recording began with no attempt or only refused ones, and
+    ``unknown`` otherwise (#1310); nothing is inferred from ``merged_by``.
+    """
+    operation_id = _pull_facts_operation(due.artifact)
+    existing = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.event_kind == PULL_FACTS_KIND, FactoryAuditEvent.operation_id == operation_id,
+        FactoryAuditEvent.scope_context_key == due.scope_context_key).limit(1))).first()
+    if existing is not None:
+        return existing
+    automatic = (await db.scalars(select(FactoryAuditEvent.id).where(
+        FactoryAuditEvent.event_kind == "delivery_evidence", FactoryAuditEvent.delivery_outcome == "delivered",
+        FactoryAuditEvent.scope_context_key == due.scope_context_key,
+        FactoryAuditEvent.source == AUTOMATIC_MERGE_SOURCE,
+        func.lower(FactoryAuditEvent.context_snapshot["artifact"].as_string()) == due.artifact.lower(),
+    ).limit(1))).first()
+    merger = pull.get("merged_by")
+    merger = merger if isinstance(merger, dict) else {}
+    # #1310: confirmed attempts, refused or no attempts after the recording began, else unknown.
+    from app.services import github_merge_attempt_service as merge_attempts
+
+    repository, _, number = due.artifact.rpartition("/pull/")
+    path = "automatic" if automatic is not None else await merge_attempts.merge_path(
+        db, repository=repository or None, pr_number=int(number) if number.isdigit() else None,
+        merged_at=_parse_time(pull.get("merged_at")))
+    values = {
+        "additions": _count(pull.get("additions")), "deletions": _count(pull.get("deletions")),
+        "changed_files": _count(pull.get("changed_files")), "commit_count": _count(pull.get("commits")),
+        "merged_by": _text(merger.get("login")), "merged_by_type": _text(merger.get("type")),
+        "merge_path": path,
+    }
+    unknown = [name for name in values if values[name] is None]
+    fact = await record_event(
+        db, event_kind=PULL_FACTS_KIND, source="github_watcher_service._record_due_pull_facts",
+        occurred_at=datetime.utcnow(), fact_source="github_pull_request_merged",
+        fact_time=_parse_time(pull.get("merged_at")),
+        actor=derive_actor(actor_kind="scheduler", scheduler="github_watcher"),
+        scope_id=scope_id, scope_context_key=due.scope_context_key, team_context_key=due.team_context_key,
+        context_snapshot={"artifact": due.artifact, "attempt": due.attempt,
+                          "fact_source": "github_pull_request_merged"},
+        after_values=values, action_outcome="applied", operation_id=operation_id, correlation_id=operation_id,
+        sanitized_reason="pull request facts"
+        + (f": GitHub did not report {', '.join(unknown)}" if unknown else ""))
+    if path == "unknown" and repository and number.isdigit():
+        # V1 review 6076315724: an attempt that finished after the classification read found no fact here to settle.
+        # The flushed insert holds SQLite's single write lock, so a second read sees every earlier finish, and a
+        # later finish waits for this commit and then sees the fact. SQLite only, the default and documented store.
+        await db.flush()
+        await merge_attempts.settle_observations(db, repository=repository, pr_number=int(number))
+    return fact
+
+
+async def record_merge_path_settlement(db: AsyncSession, fact: FactoryAuditEvent, path: str) -> FactoryAuditEvent:
+    """#1310: settle one scope's stored ``unknown`` merge path, once; the original fact stays as it was observed."""
+    artifact = str((fact.context_snapshot or {}).get("artifact", "")).lower()
+    operation_id = f"merge_path:{artifact}"
+    existing = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.event_kind == MERGE_PATH_KIND, FactoryAuditEvent.operation_id == operation_id,
+        FactoryAuditEvent.scope_context_key == fact.scope_context_key).limit(1))).first()
+    if existing is not None:
+        return existing
+    return await record_event(
+        db, event_kind=MERGE_PATH_KIND, source="github_merge_attempt_service.settle_observations",
+        occurred_at=datetime.now(UTC), fact_source="github_merge_attempts", fact_time=fact.fact_time,
+        actor=derive_actor(actor_kind="system"), scope_context_key=fact.scope_context_key,
+        team_context_key=fact.team_context_key,
+        context_snapshot={"artifact": artifact, "fact_source": "github_merge_attempts"},
+        before_values={"merge_path": "unknown"}, after_values={"merge_path": path}, action_outcome="applied",
+        operation_id=operation_id, correlation_id=fact.operation_id,
+        sanitized_reason=f"merge path settled by the merge attempt's outcome: {path}")
 
 
 async def record_revision_outcome(

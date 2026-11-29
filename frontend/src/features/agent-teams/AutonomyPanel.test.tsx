@@ -89,6 +89,7 @@ function renderPanel(overrides: Partial<PanelProps> = {}) {
     loadError: null,
     onRefresh: vi.fn().mockResolvedValue(undefined),
     onToggleAutonomy: vi.fn().mockResolvedValue(undefined),
+    onSetDispatchPause: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   }
   return render(
@@ -121,5 +122,15 @@ describe('AutonomyPanel item count', () => {
     renderPanel({ workItems: [], workItemTotal: 0 })
 
     expect(screen.queryByText('0 items · 0 active')).not.toBeNull()
+  })
+})
+
+describe('AutonomyPanel workspace navigation', () => {
+  it('links to the repository workspace section for each watched scope', () => {
+    renderPanel({ scopes: [scope, { ...scope, id: 7, repo_name: 'other' }] })
+    expect(screen.getByRole('link', { name: 'Workspaces for example/project' }))
+      .toHaveAttribute('href', '/repositories/2#workspaces')
+    expect(screen.getByRole('link', { name: 'Workspaces for example/other' }))
+      .toHaveAttribute('href', '/repositories/7#workspaces')
   })
 })

@@ -1,6 +1,8 @@
+import type { AgentTeamSummary } from '../../src/types/agentTeams'
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
+import { localClockPattern, seedAgo } from '../support/time'
 
 // #508: the Overview answers the Director's three questions. In the idle
 // state the page fits one viewport and states "idle and paused" once; with
@@ -68,7 +70,14 @@ for (const theme of ['light', 'dark'] as Theme[]) {
   })
 
   test(`@active the Progress card draws the full readable backlog in the ${theme} theme`, async ({ page }) => {
-    // The live duplicate-name Retired crew has one not-started issue (#652).
+    // The live duplicate-name Retired crew has one not-started issue (#652). It has no recorded campaign, and a team
+    // without one shows only while work is under way, queued or needs attention (#1415): record it as active here.
+    await page.route('**/api/v1/agent-teams/presets/*/summary*', async route => {
+      const response = await route.fetch()
+      const summary: AgentTeamSummary = await response.json()
+      if (summary.campaign) summary.campaign.campaign_status = 'active'
+      await route.fulfill({ response, json: summary })
+    })
     await useTheme(page, theme)
     await page.goto('/?team_id=4')
     const card = page.locator('main').getByRole('article', { name: /^Progress:/ })
@@ -90,6 +99,76 @@ for (const theme of ['light', 'dark'] as Theme[]) {
   })
 }
 
+// #1256: the campaign health block. The offline seed records no campaign, so the list and the health reads are
+// answered here. The block shows item time, the unknown cost with its reason and the labelled four-hour window, and its
+// link goes to a page that exists (the Retrospectives list).
+const HEALTH = {
+  schema_version: 1, campaign_id: 41, source: 'live', as_of: new Date().toISOString(),
+  item_time: { items: 41, timed: 41, coverage: 'full', unknown_reasons: [], bands: [
+    { band: '0-100', items: 41, timed: 41, median_seconds: 2280, p85_seconds: 4260, small_sample: false, coverage: 'full', unknown_reasons: [] },
+    { band: 'over-400', items: 3, timed: 3, median_seconds: 9000, p85_seconds: 12000, small_sample: true, coverage: 'partial', unknown_reasons: [] }] },
+  item_time_reason: null,
+  cost: { value_usd: null, coverage: 'unavailable', members_total: null, members_known: null, unknown_members: [], prices_as_of: null, reasons: ['cost_not_recorded'] },
+  bottleneck: { window: 'last_four_hours', label: 'Last 4 hours', started_at: new Date().toISOString(), as_of: new Date().toISOString(),
+    coverage: 'full', unknown_reasons: [], items: 9, credited_seconds: 8700, state: 'ranked', stages: [{
+      key: 'k', group: 'waiting', stage: 'decision', actor: 'the Leader with a long responsible name that must wrap on a phone',
+      credited_seconds: 5400, share: 0.62, items: 9, median_seconds: 600, small_sample: false, coverage: 'full' }], largest_observed: null },
+  bottleneck_reason: null,
+}
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  for (const theme of ['light', 'dark'] as Theme[]) {
+    test(`@active the campaign health block fits, reads and links at ${viewport.width}px in the ${theme} theme`, async ({ page }) => {
+      await page.setViewportSize(viewport)
+      await useTheme(page, theme)
+      const presets: { presets: { id: number; name: string }[] } = await (await page.request.get('/api/v1/agent-teams/presets')).json()
+      const team = presets.presets.find(preset => preset.name === 'Release crew')!
+      await page.route('**/api/v1/agent-teams/presets/*/summary*', async route => {
+        const response = await route.fetch()
+        const summary: AgentTeamSummary = await response.json()
+        if (summary.campaign) summary.campaign.campaign_status = 'active'
+        await route.fulfill({ response, json: summary })
+      })
+      const row = {
+        id: 41, team: { id: team.id, name: team.name }, selector: 'label:health-check', status: 'active',
+        started_at: new Date().toISOString(), finished_at: null,
+        merged: { value: 3, reason: null }, in_scope: { value: 5, reason: null }, repositories: [],
+        repositories_unknown_reason: 'no_snapshot', source: null,
+      }
+      await page.route('**/api/v1/factory/campaigns?*', route => route.fulfill({ json: {
+        schema_version: 1, generated_at: new Date().toISOString(), campaigns: [row], total: 1,
+        counts: { live: 1, finished: 0 }, hidden_unknown_repositories: 0, finished_before_recording: 0,
+        has_more: false, next_cursor: null } }))
+      await page.route('**/api/v1/factory/campaigns/41/health', route => route.fulfill({ json: HEALTH }))
+      await page.goto('/')
+      const card = page.locator('main').getByRole('article', { name: /^Progress:/ }).filter({ hasText: 'Release crew' })
+      const block = card.getByRole('group', { name: 'Campaign health' })
+      await expect(block).toBeVisible()
+      await expect(block.getByText('38 min')).toBeVisible()
+      await expect(block.getByText(/over-400 lines .* small sample/)).toBeVisible()
+      await expect(block.getByText(/the cost is not recorded yet/)).toBeVisible()
+      await expect(block.getByText(/^Waiting for the Leader with a long responsible name/)).toBeVisible()
+      await expect(block.getByText(/^Last 4 hours/)).toBeVisible()
+      // The card keeps its counts and the block fits the card, also on a phone.
+      await expect(card.getByRole('heading', { name: /^Done/ })).toBeVisible()
+      const fits = await block.evaluate(element => element.scrollWidth <= element.clientWidth + 1)
+      expect(fits, 'the health block does not scroll sideways').toBe(true)
+      const page_fits = await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)
+      expect(page_fits, 'the page does not scroll sideways').toBe(true)
+      expect(await contrastFailures(block)).toEqual([])
+      if (process.env.E2E_SHOT_DIR) await card.screenshot({ path: `${process.env.E2E_SHOT_DIR}/health-${viewport.width}-${theme}.png` })
+      // The link opens the live page of this campaign (#1494). The page reads its snapshot: a header-only answer keeps the
+      // isolated instance free of an unexpected 404 for the mocked campaign.
+      await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: {
+        schema_version: 1, campaign: { id: 41, selector: row.selector, status: 'active', started_at: row.started_at, finished_at: null,
+          team: row.team }, source: 'unavailable', frozen_at: null, snapshot: null, reason: 'no_snapshot' } }))
+      await block.getByRole('link', { name: /Live retrospective/ }).click()
+      await expect(page).toHaveURL(/\/insights\/retrospectives\/41$/)
+      await expect(page.getByRole('heading', { name: /label:health-check/ })).toBeVisible()
+    })
+  }
+}
+
 test('@active no empty section shows a filter message when no filter is set', async ({ page }) => {
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
@@ -106,5 +185,58 @@ for (const theme of ['light', 'dark'] as Theme[]) {
     const failures = await contrastFailures(page.locator('main'))
     expect(failures, JSON.stringify(failures)).toEqual([])
     await expectKeyboardReachable(page, page.locator('main'), 3)
+  })
+}
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`@active the document stays fixed at the end of main at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport)
+    const finished = Array.from({ length: 3 }, (_, index) => seedAgo({ days: index + 1, minutes: 22 }))
+    // Fill the three recent-finish positions for each seeded campaign.
+    await page.route('**/api/v1/agent-teams/presets/*/summary', async route => {
+      const response = await route.fetch()
+      const summary: AgentTeamSummary = await response.json()
+      if (summary.campaign) {
+        summary.campaign.campaign_status = 'active'  // the seeded teams have no campaign record (#1415)
+        summary.campaign.done_count = finished.length
+        summary.campaign.latest_done = finished.map((moment, index) => ({
+          title: `Completed release task ${index + 1}`,
+          merged_at: moment.toISOString(),
+        }))
+      }
+      await route.fulfill({ response, json: summary })
+    })
+
+    const main = page.getByRole('main')
+    const pages = [
+      { path: '/', title: 'Overview', loaded: 'Completed release task 1' },
+      { path: '/work', title: 'Work', loaded: 'Add the CSV export button' },
+      { path: '/teams', title: 'Teams', loaded: 'Quiet team' },
+    ]
+    for (const { path, title, loaded } of pages) {
+      await page.goto(path)
+      await expect(main.getByRole('heading', { name: title, exact: true })).toBeVisible()
+      await expect(main.getByText(loaded, { exact: false }).first()).toBeVisible()
+      if (title === 'Overview') {
+        const timestamps = main.getByRole('article', { name: /^Progress:/ }).locator('time[datetime]')
+        await expect.poll(() => timestamps.count()).toBeGreaterThanOrEqual(9)
+        const firstFinish = main.locator(`time[datetime="${finished[0].toISOString()}"]`).first()
+        expect(await firstFinish.ariaSnapshot()).toMatch(localClockPattern(finished[0]))
+      }
+      const layout = await main.evaluate(element => {
+        element.scrollTop = element.scrollHeight
+        window.scrollTo(0, document.documentElement.scrollHeight)
+        return {
+          documentHeight: document.documentElement.scrollHeight,
+          documentScroll: window.scrollY,
+          mainScroll: element.scrollTop,
+          mainEnd: element.scrollHeight - element.clientHeight,
+        }
+      })
+      expect(layout.documentHeight, title).toBe(viewport.height)
+      expect(layout.documentScroll, title).toBe(0)
+      expect(layout.mainScroll, title).toBeCloseTo(layout.mainEnd, 0)
+      if (title === 'Overview') expect(layout.mainScroll).toBeGreaterThan(0)
+    }
   })
 }
