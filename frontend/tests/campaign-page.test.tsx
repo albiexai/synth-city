@@ -90,7 +90,7 @@ describe("the campaign page header", () => {
     expect(within(crumbs).getByRole("link", { name: "Retrospectives" })).toHaveAttribute("href", "/insights/retrospectives")
   })
 
-  it("has Refresh and no Ask, Finish or repository picker", async () => {
+  it("has Refresh and, without the Director key, no Ask, Finish or repository picker", async () => {
     open(page())
     mount()
     await screen.findByRole("heading", { name: /label:release/ })
@@ -712,4 +712,170 @@ describe("the frozen campaign page", () => {
     expect(fixture.requests.filter((r) => r.method === "POST")).toHaveLength(1);
     expect(getOperatorToken()).toBeNull();
   });
+});
+
+// #1502: the finish prompt and Finish with confirmation; Director-only
+const FINISH = "agent-teams/campaigns/41/finish"
+const OPEN_ISSUES = [{ repo: "o/a1", issue_number: 7, title: "Open thing", state: "open" },
+  { repo: "o/b2", issue_number: 3, title: "Another open thing", state: "open" }]
+function finishing(handler: (method: string, options?: RequestInit) => Response, body = page()) {
+  window.history.replaceState({}, "", "/insights/retrospectives/41")
+  return fixtureFetch((path, _query, options) => {
+    if (path === "factory/campaigns/41/snapshot") return jsonResponse(body)
+    if (path === FINISH) return handler(options?.method ?? "GET", options)
+    return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] })
+  })
+}
+const preview = (open_issues = OPEN_ISSUES) => jsonResponse({ campaign_id: 41, status: "active", open_issues, staged_snapshot_id: null })
+
+describe("finishing the campaign", () => {
+  it("prompts to finish when every member issue is finished", async () => {
+    open(page({ ready_to_finish: true }))
+    mount()
+    expect(await screen.findByRole("status", { name: "Ready to finish" }))
+      .toHaveTextContent("Every member issue is merged, closed, deferred or superseded.")
+  })
+
+  it("has no prompt while issues remain open", async () => {
+    open(page({ ready_to_finish: false }))
+    mount()
+    await screen.findByRole("heading", { name: /label:release/ })
+    expect(screen.queryByRole("status", { name: "Ready to finish" })).not.toBeInTheDocument()
+  })
+
+  it("hides Finish from anyone without the Director key and offers the key instead", async () => {
+    const fixture = finishing(() => preview(), page({ ready_to_finish: true }))
+    mount()
+    await screen.findByRole("status", { name: "Ready to finish" })
+    expect(screen.queryByRole("button", { name: /^Finish campaign/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getAllByRole("button", { name: "Enter the Director key" })[0])
+    const dialog = within(await screen.findByRole("dialog", { name: "Director key" }))
+    fireEvent.change(dialog.getByLabelText(/^Director key/), { target: { value: "synthetic-finish-key" } })
+    fireEvent.click(dialog.getByRole("button", { name: "Use key" }))
+    expect((await screen.findAllByRole("button", { name: "Finish campaign…" })).length).toBeGreaterThan(0)
+    expect(fixture.requests.filter((r) => r.path === FINISH)).toHaveLength(0)
+  })
+
+  it("confirms an early finish listing the open issues, frozen as open", async () => {
+    setOperatorToken("synthetic-finish-key")
+    let sent: { key: string | null; body: unknown } | null = null
+    let previewKey: string | null = null
+    const fixture = finishing((method, options) => {
+      if (method === "GET") {
+        previewKey = new Headers(options?.headers).get("X-Synth-City-Operator-Token")
+        return preview()
+      }
+      sent = { key: new Headers(options?.headers).get("X-Synth-City-Operator-Token"), body: JSON.parse(String(options?.body)) }
+      return jsonResponse({ campaign_id: 41, status: "finishing", open_issues: OPEN_ISSUES, staged_snapshot_id: 5 })
+    })
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Finish campaign…" }))
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Finish the campaign?" }))
+    expect(previewKey).toBe("synthetic-finish-key")
+    expect(dialog.getByText("2 issues are still open. They are frozen as open, not as deferred.")).toBeInTheDocument()
+    const listed = dialog.getByRole("list", { name: "Open issues" })
+    expect(within(listed).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "o/a1#7 Open thing", "o/b2#3 Another open thing"])
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }))
+    expect(fixture.requests.filter((r) => r.path === FINISH && r.method === "POST")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Finish campaign…" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Finish campaign" }))
+    await waitFor(() => expect(sent).not.toBeNull())
+    expect(sent).toEqual({ key: "synthetic-finish-key", body: { confirm: "FINISH", expected_open_issues: [["o/a1", 7], ["o/b2", 3]] } })
+    expect(await screen.findByRole("status", { name: "Finish" })).toHaveTextContent("Finishing")
+  })
+
+  it("confirms a finish with nothing open without listing issues", async () => {
+    setOperatorToken("synthetic-finish-key")
+    finishing(() => preview([]), page({ ready_to_finish: true }))
+    mount()
+    fireEvent.click((await screen.findAllByRole("button", { name: "Finish campaign…" }))[0])
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Finish the campaign?" }))
+    expect(dialog.queryByRole("list", { name: "Open issues" })).not.toBeInTheDocument()
+    expect(dialog.getByText(/This cannot be undone/)).toBeInTheDocument()
+  })
+
+  it("shows the server's reason when Finish is refused", async () => {
+    setOperatorToken("synthetic-finish-key")
+    finishing((method) => method === "GET" ? preview()
+      : jsonResponse({ detail: { code: "director_action_not_via_mail", message: "Director actions are not available through Mail." } }, 403))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Finish campaign…" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Finish campaign" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("Finish was refused: Director actions are not available through Mail.")
+    expect(getOperatorToken()).toBe("synthetic-finish-key")
+  })
+
+  it("clears a rejected Director key", async () => {
+    setOperatorToken("synthetic-rejected-key")
+    finishing(() => jsonResponse({ detail: "operator_token_invalid" }, 401))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Finish campaign…" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("The Director key was rejected.")
+    expect(getOperatorToken()).toBeNull()
+  })
+
+  // V1 review 550
+  it("has no whole-campaign Finish while a selected repository cannot be read", async () => {
+    setOperatorToken("synthetic-finish-key")
+    const repositories = ["o/app", "o/docs"].map((repo) => ({ repo, issues: 1, complete: true, reason: null }))
+    window.history.replaceState({}, "", "/insights/retrospectives/41?repository=o/app")
+    fixtureFetch((path, query) => {
+      if (path === "factory/campaigns/41/snapshot") return query.get("repository")
+        ? jsonResponse({ detail: "unavailable" }, 503) : jsonResponse(page({ snapshot: snapshot({ repositories }) }))
+      return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] })
+    })
+    mount()
+    expect(await screen.findByText(/The snapshot of o\/app could not be read/)).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /^Finish campaign/ })).not.toBeInTheDocument()
+  })
+
+  it.each(["finishing", "finished"])("reports a preview that is already %s and refreshes instead of confirming", async (status) => {
+    setOperatorToken("synthetic-finish-key")
+    const fixture = finishing((method) => method === "GET"
+      ? jsonResponse({ campaign_id: 41, status, open_issues: OPEN_ISSUES, staged_snapshot_id: 5 }) : jsonResponse({}, 500))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Finish campaign…" }))
+    expect(await screen.findByRole("status", { name: "Finish" })).toHaveTextContent(`The campaign is already ${status}.`)
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    await waitFor(() => expect(fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length).toBeGreaterThan(1))
+    expect(fixture.requests.filter((r) => r.path === FINISH && r.method === "POST")).toHaveLength(0)
+  })
+
+  it("reports a finished result without assuming why it froze", async () => {
+    setOperatorToken("synthetic-finish-key")
+    finishing((method) => method === "GET" ? preview()
+      : jsonResponse({ campaign_id: 41, status: "finished", open_issues: OPEN_ISSUES, staged_snapshot_id: 5 }))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Finish campaign…" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Finish campaign" }))
+    const done = await screen.findByRole("status", { name: "Finish" })
+    expect(done).toHaveTextContent("Finished: the snapshot is frozen.")
+    expect(done).not.toHaveTextContent(/session/)
+  })
+
+  it("reports an unknown outcome when the confirmed Finish times out, and refreshes", async () => {
+    setOperatorToken("synthetic-finish-key")
+    const fixture = finishing((method) => method === "GET" ? preview() : jsonResponse({ detail: "gateway timeout" }, 504))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Finish campaign…" }))
+    const reads = fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Finish campaign" }))
+    const unknown = await screen.findByRole("alert")
+    expect(unknown).toHaveTextContent("The outcome of Finish is unknown.")
+    expect(unknown).not.toHaveTextContent(/refused/)
+    await waitFor(() => expect(fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length).toBeGreaterThan(reads))
+  })
+
+  it("has no Finish once the campaign is finishing or finished", async () => {
+    setOperatorToken("synthetic-finish-key")
+    for (const status of ["finishing", "finished"]) {
+      cleanup()
+      resetFactoryReads()
+      open(page({ campaign: { ...page().campaign, status } }))
+      mount()
+      await screen.findByRole("heading", { name: /label:release/ })
+      expect(screen.queryByRole("button", { name: /^Finish campaign/ })).not.toBeInTheDocument()
+    }
+  })
 });
