@@ -13,7 +13,7 @@ import type { Verifier } from "../../useVerifiers";
 
 const SHOWN = 3;
 const ASK_BUTTON = "h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere py-2 text-left";
-type BottleneckAsk = (role: AskRole, question: string, verifier?: Verifier) => void;
+type BottleneckAsk = (role: AskRole, evidence: string, verifier?: Verifier) => void;
 const REASONS: Record<string, string> = {
   snapshot_without_bottlenecks: "the snapshot has no ranking",
   actor_unavailable: "the actor is not known",

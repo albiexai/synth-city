@@ -759,6 +759,12 @@ describe("a bottleneck card", () => {
   const firstCard = async () => within(within(await screen.findByRole("region", { name: "Top bottlenecks" })).getAllByRole("article")[0]);
   const evidence = askCreateRoute.bottleneck_question;
   const pin = "/insights/retrospectives/41?version=7";
+  const evidenceBlock = (container: HTMLElement) => within(container).getByRole("region", { name: "Bottleneck evidence as selected" });
+  const bodyFor = (text: string, question = "") => [
+    askCreateRoute.bottleneck_marker,
+    ...text.split("\n").map((line) => `> ${line}`),
+    ...(question ? ["", question] : []),
+  ].join("\n");
 
   it.each([
     { role: "leader", name: "the Leader", view: "Leader", key: "member:1" },
@@ -766,8 +772,9 @@ describe("a bottleneck card", () => {
     { role: "verifier", name: "V2", view: "V2", key: "member:4", memberId: 4 },
   ])("sends the selected evidence to the $role and shows its pin and reply as judgement", async ({ role, name, view, key, memberId }) => {
     let list: unknown[] = [];
-    const question = `${evidence}\n\nWhat would help?`;
-    const answered = ask(20, key, view, role, { director_question: question, page_link: pin });
+    const question = role === "leader" ? "" : "What would help?";
+    const stored = bodyFor(evidence, question);
+    const answered = ask(20, key, view, role, { director_question: stored, page_link: pin });
     const fixture = serve({
       asks: () => list,
       post: (body) => {
@@ -783,14 +790,18 @@ describe("a bottleneck card", () => {
     fireEvent.click(await (await firstCard()).findByRole("button", { name: `Ask ${name} about this` }));
     const dlg = await dialog();
     const draft = within(dlg);
-    expect(draft.getByLabelText("Your question (optional)")).toHaveValue(evidence);
+    expect(evidenceBlock(dlg).textContent).toContain(evidence);
+    expect(draft.getByLabelText("Your question (optional)")).toHaveValue("");
+    type(dlg, "First draft of the question");
     type(dlg, question);
+    expect(evidenceBlock(dlg).textContent).toContain(evidence);
     fireEvent.click(draft.getByRole("button", { name: "Send" }));
-    const sent = { method: askCreateRoute.method, path: ASKS, body: { role, director_question: question, ...(memberId && { member_id: memberId }) } };
+    const sent = { method: askCreateRoute.method, path: ASKS, body: { role, director_question: stored, ...(memberId && { member_id: memberId }) } };
     if (role === "verifier") {
       expect(await draft.findByText(WARNING)).toBeInTheDocument();
       expect(draft.getByRole("button", { name: "Send" })).toBeDisabled();
       expect(draft.getByLabelText("Your question (optional)")).toHaveValue(question);
+      expect(evidenceBlock(dlg).textContent).toContain(evidence);
       fireEvent.click(draft.getByRole("checkbox", { name: /takes the verifier from review/ }));
       fireEvent.click(draft.getByRole("button", { name: "Send" }));
       await waitFor(() => expect(fixture.posted).toEqual([sent, { ...sent, body: { ...sent.body, acknowledge_verifier_warning: true } }]));
@@ -798,14 +809,16 @@ describe("a bottleneck card", () => {
       await waitFor(() => expect(fixture.posted).toEqual([sent]));
     }
     await waitFor(() => expect(dlg).not.toBeInTheDocument());
-    const card = within(await screen.findByRole("article", { name: `${view}'s view` }));
+    const answerCard = await screen.findByRole("article", { name: `${view}'s view` });
+    const card = within(answerCard);
     expect(await card.findByRole("link", { name: "snapshot version 3" })).toHaveAttribute("href", pin);
     expect(card.getByText("Open · waiting for a reply")).toBeInTheDocument();
     list = [answered];
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(await card.findByText("Judgement")).toBeInTheDocument();
     expect(card.getByText(`${view} replied.`)).toBeInTheDocument();
-    expect(card.getByText(/Top bottleneck 1/)).toHaveClass("whitespace-pre-wrap");
+    expect(evidenceBlock(answerCard).textContent).toContain(evidence);
+    if (question) expect(card.getByText(question)).toBeInTheDocument();
   });
 
   it("uses the selected card in a repository view and still sends a whole-campaign ask", async () => {
@@ -821,9 +834,93 @@ describe("a bottleneck card", () => {
     expect(dlg).toHaveTextContent("You are viewing o/a1. This ask covers the whole campaign");
     const expected = evidence.replace("bottleneck 1", "bottleneck 2").replace("decision (waiting on someone)", "required check (process)")
       .replace("Actor: the Leader", "Actor: e2e").replace("Items: 6", "Items: 5");
-    expect(within(dlg).getByLabelText("Your question (optional)")).toHaveValue(expected);
+    expect(evidenceBlock(dlg).textContent).toContain(expected);
     fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(fixture.posted).toEqual([{ method: "POST", path: ASKS, body: { role: "leader", director_question: expected } }]));
+    await waitFor(() => expect(fixture.posted).toEqual([{ method: "POST", path: ASKS, body: { role: "leader", director_question: bodyFor(expected) } }]));
+  });
+
+  it("shows the original evidence beside the new whole-campaign pin when the ranking changes before Send", async () => {
+    let page = live;
+    let list: unknown[] = [];
+    const newPin = "/insights/retrospectives/41?version=8";
+    const fixture = serve({ page: () => page, asks: () => list, post: (body) => {
+      const record = ask(50, "member:1", "L1", "leader", { director_question: body.director_question,
+        page_link: newPin, referenced_version: 4, referenced_version_id: 8, status: "open", reply: null });
+      list = [record];
+      return jsonResponse(record, 201);
+    } });
+    mount();
+    const region = await screen.findByRole("region", { name: "Top bottlenecks" });
+    fireEvent.click(await (await firstCard()).findByRole("button", { name: "Ask the Leader about this" }));
+    const draft = await dialog();
+    const other = { ...stage, key: "process:required_check:New gate", group: "process", stage: "required_check", actor: "New gate" };
+    page = { ...live, snapshot: { ...snapshot, bottlenecks: { ...snapshot.bottlenecks, whole_campaign: ranking({ stages: [other] }) } } };
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(await within(region).findByText("Required check: New gate")).toBeInTheDocument();
+    fireEvent.click(within(draft).getByRole("button", { name: "Send" }));
+    const answer = await screen.findByRole("article", { name: "Leader's view" });
+    const link = await within(answer).findByRole("link", { name: "snapshot version 4" });
+    expect(link).toHaveAttribute("href", newPin);
+    const original = evidenceBlock(answer);
+    expect(link.parentElement?.nextElementSibling).toBe(original);
+    expect(original.textContent).toContain(evidence);
+    expect(original).not.toHaveTextContent("New gate");
+    expect(fixture.posted[0]?.body.director_question).toBe(bodyFor(evidence));
+  });
+
+  it("counts the complete stored message against the existing Ask limit", async () => {
+    serve();
+    mount();
+    fireEvent.click(await (await firstCard()).findByRole("button", { name: "Ask the Leader about this" }));
+    const draft = await dialog();
+    const send = within(draft).getByRole("button", { name: "Send" });
+    const allowed = "x".repeat(2000 - bodyFor(evidence).length - 2);
+    type(draft, allowed);
+    expect(send).toBeEnabled();
+    type(draft, allowed + "x");
+    expect(send).toBeDisabled();
+  });
+
+  it.each([evidence, `${askCreateRoute.bottleneck_marker}\nThis was a plain question.`,
+    `${askCreateRoute.bottleneck_marker}\n> This old question merely looks quoted.`,
+    askCreateRoute.plain_question_marker])("renders ordinary and malformed stored questions verbatim", async (question) => {
+    serve({ asks: () => [ask(50, "member:1", "L1", "leader", { director_question: question })] });
+    mount();
+    const card = within(await screen.findByRole("article", { name: "Leader's view" }));
+    const label = card.getByText("Director's question:");
+    expect(label.parentElement?.textContent).toBe(`Director's question: ${question}`);
+    expect(card.queryByRole("region", { name: "Bottleneck evidence as selected" })).not.toBeInTheDocument();
+  });
+
+  it("keeps a typed ordinary question that resembles a complete evidence block plain", async () => {
+    const typed = bodyFor(evidence, "This is text in the ordinary question.");
+    let list: unknown[] = [];
+    const fixture = serve({ asks: () => list, post: (body) => {
+      const record = ask(50, "member:1", "L1", "leader", { director_question: body.director_question, status: "open", reply: null });
+      list = [record];
+      return jsonResponse(record, 201);
+    } });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const draft = await dialog();
+    type(draft, typed);
+    fireEvent.click(within(draft).getByRole("button", { name: "Send" }));
+    const card = within(await screen.findByRole("article", { name: "Leader's view" }));
+    expect(await card.findByText("Director's question:")).toBeInTheDocument();
+    expect(card.getByText("Director's question:").parentElement?.textContent).toBe(`Director's question: ${typed}`);
+    expect(card.queryByRole("region", { name: "Bottleneck evidence as selected" })).not.toBeInTheDocument();
+    expect(fixture.posted[0]?.body.director_question).toBe(`${askCreateRoute.plain_question_marker}\n${typed}`);
+  });
+
+  it("keeps blank lines, quoted text and marker-like text inside evidence and the question", async () => {
+    const marker = askCreateRoute.bottleneck_marker;
+    const selected = evidence.replace("Actor: the Leader", `Actor: the Leader\n\n> a quoted line\n${marker}`);
+    const question = `${marker}\n> a quoted question\n\nAnother paragraph`;
+    serve({ asks: () => [ask(50, "member:1", "L1", "leader", { director_question: bodyFor(selected, question) })] });
+    mount();
+    const card = await screen.findByRole("article", { name: "Leader's view" });
+    expect(evidenceBlock(card).textContent).toContain(selected);
+    expect(within(card).getByText("Director's question:").parentElement?.textContent).toBe(`Director's question: ${question}`);
   });
 
   it("offers only the bound roles and eligible verifiers on the bottleneck card", async () => {

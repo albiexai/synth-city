@@ -146,7 +146,7 @@ type Around = {
   failed?: string | null; // the read of this repository failed: a retryable state within the chosen scope
   asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views
   // #1535: Ask, only with a Director key, on a live or finishing campaign. ``supervisor``: the team has a binding.
-  ask?: { open: (role: AskRole, question?: string, verifier?: Verifier) => void; supervisor: boolean; verifiers: Verifier[] };
+  ask?: { open: (role: AskRole, evidence?: string, verifier?: Verifier) => void; supervisor: boolean; verifiers: Verifier[] };
   lesson?: (ask: CampaignAsk) => void; // #1537: Record a lesson, under the same gate as Ask
 };
 
@@ -204,7 +204,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
               ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
               : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
                   onAsk={around.ask?.open} supervisor={around.ask?.supervisor} verifiers={around.ask?.verifiers} />} />
-          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, "", verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
+          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
             verifiers={around.ask?.verifiers} />}
         </>
       )}
@@ -287,7 +287,7 @@ const usableRepository = (name: string) => name.length <= 200 && /^[A-Za-z0-9_.-
 const UNKNOWN_SUPERVISOR = "The Supervisor binding is not confirmed now. Ask is not available.";
 const UNKNOWN_VERIFIER = "This verifier is not confirmed now. Ask is not available.";
 const teamSummaryPath = (teamId: number) => `agent-teams/presets/${teamId}/summary`;
-type AskDraft = { id: number; campaignId: number; role: AskRole; question: string; verifier?: Verifier };
+type AskDraft = { id: number; campaignId: number; role: AskRole; evidence?: string; verifier?: Verifier };
 
 function hasSupervisor(summary: AgentTeamSummary | null, teamId: number) {
   return summary?.preset_id === teamId && (summary.supervisor_observation?.actor_id ?? null) !== null;
@@ -413,7 +413,7 @@ function LiveCampaignPage() {
         waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
         failed: !resolving && scoped && repoState.error ? shown : null,
         ask: canAsk && campaignNumber !== null
-          ? { open: (role, question = "", verifier) => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question, verifier }),
+          ? { open: (role, evidence, verifier) => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, evidence, verifier }),
               supervisor: supervisorBound, verifiers } : undefined,
         // A frozen page stays read-only: a lesson recorded after the freeze would not reach its lessons.
         lesson: canAsk && campaignNumber !== null ? (ask) => setRecording({ id: ++drafts.current, campaignId: campaignNumber, ask }) : undefined,
@@ -428,7 +428,7 @@ function LiveCampaignPage() {
           onReread={() => void refreshAsks()} />
       )}
       {asking && (
-        <AskDialog key={asking.id} campaignId={asking.campaignId} role={asking.role} verifier={asking.verifier} initialQuestion={asking.question}
+        <AskDialog key={asking.id} campaignId={asking.campaignId} role={asking.role} verifier={asking.verifier} selectedEvidence={asking.evidence}
           repository={showRepository ? shown : null} frozen={status === "finished"}
           unavailable={asking.role === "supervisor" && canAsk && !supervisorBound ? UNKNOWN_SUPERVISOR
             : asking.role === "verifier" && canAsk && !verifiers.some((v) => v.memberId === asking.verifier?.memberId) ? UNKNOWN_VERIFIER : null}

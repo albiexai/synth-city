@@ -1031,10 +1031,11 @@ async def test_bottleneck_evidence_travels_with_the_pinned_ask_and_its_reply(cli
     fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/factory/campaign-ask-create-route.json"
     route = json.loads(fixture.read_text(encoding="utf-8"))
     evidence = route["bottleneck_question"]
+    stored = "\n".join([route["bottleneck_marker"], *(f"> {line}" for line in evidence.split("\n"))])
     campaign_id = team.campaign.id
     member = team.v1 if role == "verifier" else team.leader
     supervisor = team.actor
-    body: dict[str, str | int | bool] = {"role": role, "director_question": evidence}
+    body: dict[str, str | int | bool] = {"role": role, "director_question": stored}
     if role == "verifier":
         body.update(member_id=member.id, acknowledge_verifier_warning=True)
     url = route["path"].format(campaign_id=campaign_id)
@@ -1042,10 +1043,10 @@ async def test_bottleneck_evidence_travels_with_the_pinned_ask_and_its_reply(cli
     assert response.status_code == 201
     created = response.json()
     version_id = created["referenced_version_id"]
-    assert created["director_question"] == evidence
+    assert created["director_question"] == stored
     assert created["page_link"] == f"/insights/retrospectives/{campaign_id}?version={version_id}"
     request = await db.get(MailMessage, created["id"])
-    assert request.payload["snapshot_version_id"] == version_id and request.body_markdown.endswith(evidence)
+    assert request.payload["snapshot_version_id"] == version_id and request.body_markdown.endswith(stored)
     read = await client.get(f"/api/v1/factory/campaigns/{campaign_id}/snapshot/versions/{version_id}")
     assert read.status_code == 200 and read.json()["snapshot_version_id"] == version_id
     assert read.json()["snapshot"]["campaign_id"] == campaign_id
@@ -1056,7 +1057,7 @@ async def test_bottleneck_evidence_travels_with_the_pinned_ask_and_its_reply(cli
     else:
         await _answer(db, created["id"], member, judgement)
     [view] = (await client.get(url)).json()
-    assert (view["id"], view["status"], view["director_question"]) == (created["id"], "answered", evidence)
+    assert (view["id"], view["status"], view["director_question"]) == (created["id"], "answered", stored)
     assert (view["reply"]["snapshot_version_id"], view["reply"]["body"]) == (version_id, judgement)
 
 
@@ -1073,15 +1074,20 @@ async def test_the_pin_records_the_whole_campaign_at_send_time(client, db, team,
     snapshot_url = f"/api/v1/factory/campaigns/{campaign_id}/snapshot"
     live = await client.get(snapshot_url)
     assert live.status_code == 200
-    [selected] = live.json()["snapshot"]["bottlenecks"]["whole_campaign"]["stages"]
+    before = live.json()["snapshot"]["bottlenecks"]["whole_campaign"]
+    [selected] = before["stages"]
     assert (selected["stage"], selected["items"], selected["credited_seconds"]) == ("required_check", 5, 18_000)
-    evidence = f"Actor: {selected['actor']}\nItems: {selected['items']}\nTime: 5 h"
+    fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/factory/campaign-ask-create-route.json"
+    marker = json.loads(fixture.read_text(encoding="utf-8"))["bottleneck_marker"]
+    stored = "\n".join([marker, "> Top bottleneck 1 of the live campaign page", f"> Window: {before['label']}",
+                         f"> Actor: {selected['actor']}", f"> Items: {selected['items']}", "> Time: 5 h",
+                         f"> Coverage: {selected['coverage']}"])
     if ranking_changed:
         await db.execute(update(GithubCheckRunHistory).values(check_name="new gate"))
         await db.commit()
 
-    sent = await client.post(_url(team.campaign), json={"role": "leader", "director_question": evidence})
-    assert sent.status_code == 201 and sent.json()["director_question"] == evidence
+    sent = await client.post(_url(team.campaign), json={"role": "leader", "director_question": stored})
+    assert sent.status_code == 201 and sent.json()["director_question"] == stored
     pinned = await client.get(f"{snapshot_url}/versions/{sent.json()['referenced_version_id']}")
     assert pinned.status_code == 200
     [stage] = pinned.json()["snapshot"]["bottlenecks"]["whole_campaign"]["stages"]

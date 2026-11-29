@@ -1,4 +1,5 @@
 import askListRoute from '../../tests/fixtures/factory/campaign-asks-route.json' with { type: 'json' }
+import askCreateRoute from '../../tests/fixtures/factory/campaign-ask-create-route.json' with { type: 'json' }
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
@@ -135,13 +136,17 @@ for (const [width, theme, role] of [[1280, 'light', 'leader'], [1280, 'dark', 's
     const [evidence] = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied)
     await card.getByRole('button', { name: `Ask ${to.recipient} about this` }).click()
     const dialog = page.getByRole('dialog')
-    await expect(dialog.getByLabel('Your question (optional)')).toHaveValue(evidence)
+    const selected = dialog.getByRole('region', { name: 'Bottleneck evidence as selected' })
+    expect(await selected.locator('p').last().textContent()).toBe(evidence)
+    await dialog.getByLabel('Your question (optional)').fill('Keep the original evidence.')
     await fits(page, dialog)
     await dialog.getByRole('button', { name: 'Send' }).click()
     const answered = page.getByRole('article', { name: `${to.label}'s view` })
     await expect(answered.getByText('Judgement')).toBeVisible()
     await expect(answered).toContainText('Batch the decision waits.')
-    expect(posted).toEqual({ role, director_question: evidence, ...(role === 'verifier' ? { member_id: 4 } : {}) })
+    expect(await answered.getByRole('region', { name: 'Bottleneck evidence as selected' }).locator('p').last().textContent()).toBe(evidence)
+    const stored = [askCreateRoute.bottleneck_marker, ...evidence.split('\n').map(line => `> ${line}`), '', 'Keep the original evidence.'].join('\n')
+    expect(posted).toEqual({ role, director_question: stored, ...(role === 'verifier' ? { member_id: 4 } : {}) })
     await answered.getByRole('link', { name: 'snapshot version 3' }).click()
     await expect(page).toHaveURL(new RegExp(`${PIN_URL.replace('?', '\\?')}$`))
     await expect(page.getByRole('region', { name: 'Top bottlenecks' })).toContainText('Waiting for the Leader')
