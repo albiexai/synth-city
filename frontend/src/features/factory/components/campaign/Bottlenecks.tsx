@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import type { CampaignSnapshot, HealthBottleneckStage, HealthBottleneckWindow } from "@/types/factory";
-import { actorText, type ActorLabels } from "../../actorNames";
+import { actorEvidence, actorText, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
@@ -73,7 +73,7 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
     `Top bottleneck ${rank} of the live campaign page`,
     `Window: ${window.label}`,
     `Stage: ${stageName(stage)} (${stage.group === "waiting" ? "waiting on someone" : "process"})`,
-    `Actor: ${actorText(stage.actor, labels)}`,
+    `Actor: ${actorEvidence(stage.actor, labels)}`,
     `Time: ${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, minShare, true)} of waiting and process time (${denominator(window)})`,
     `Items: ${stage.items}`,
     `Median per item: ${formatDuration(stage.median_seconds)}`,

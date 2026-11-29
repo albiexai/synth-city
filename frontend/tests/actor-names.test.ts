@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { actorText } from "@/features/factory/actorNames";
+import { actorEvidence, actorText } from "@/features/factory/actorNames";
 
 // v4.4.1: a required check is shown by its name, not its full identity "owner/repo[app]:name"
 describe("actorText", () => {
@@ -15,3 +15,16 @@ describe("actorText", () => {
     expect(actorText("o/r[github-actions]:E2E shard ${{ matrix.shard }}")).toBe("E2E shard …");
   });
 });
+
+describe("actorEvidence", () => {
+  it("keeps a required check's full identity beside its name", () => {
+    expect(actorEvidence("o/a1[github-actions]:e2e")).toBe("e2e (o/a1[github-actions]:e2e)");
+    expect(actorEvidence("o/a2[github-actions]:e2e")).toBe("e2e (o/a2[github-actions]:e2e)");
+  });
+
+  it("reads any other actor as actorText", () => {
+    expect(actorEvidence("member:57", { "member:57": "V1" })).toBe("V1");
+    expect(actorEvidence("leader")).toBe("leader");
+  });
+});
+
