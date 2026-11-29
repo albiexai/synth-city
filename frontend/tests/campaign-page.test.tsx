@@ -4,6 +4,7 @@ import { ThemeProvider } from "../src/contexts/ThemeContext";
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
 import { resetFactoryReads } from "../src/features/factory/reads";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
+import { formatServerTime } from "../src/lib/serverTime";
 
 vi.mock("../src/features/factory/AuditMetricsPanel", () => ({ AuditMetricsPage: () => <h2>Audit page stub</h2> }));
 
@@ -879,3 +880,155 @@ describe("finishing the campaign", () => {
     }
   })
 });
+
+// #1541 (design §7): while finishing, the status from #1530's read, the deadline and the Director's Freeze now.
+const FREEZE = "agent-teams/campaigns/41/finish/freeze-now"
+const TIME: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" }
+const VIEWS = [{ role: "leader", name: "L1", answered: true }, { role: "supervisor", name: "Supervisor", answered: true },
+  { role: "verifier", name: "V1", answered: true }, { role: "verifier", name: "V2", answered: false }]
+const FINISHING = { snapshot_taken_at: "2026-11-29T16:40:00", deadline_at: "2026-11-29T18:40:00", views: VIEWS }
+const finishingPage = (over: Record<string, unknown> = {}) =>
+  page({ campaign: { ...page().campaign, status: "finishing" }, finishing: FINISHING, ...over })
+function freezing(handler: (method: string, options?: RequestInit) => Response, body: unknown = finishingPage()) {
+  window.history.replaceState({}, "", "/insights/retrospectives/41")
+  return fixtureFetch((path, _query, options) => {
+    if (path === "factory/campaigns/41/snapshot") return jsonResponse(body)
+    if (path === FREEZE) return handler(options?.method ?? "GET", options)
+    return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] })
+  })
+}
+const frozen = () => jsonResponse({ campaign_id: 41 })
+
+describe("the finishing campaign", () => {
+  it("shows who has answered, with one verifier not received", async () => {
+    freezing(() => frozen())
+    mount()
+    const status = await screen.findByRole("status", { name: "Finishing" })
+    expect(status).toHaveTextContent("3 of 4 views received. The page freezes when V2 answers, or at")
+    expect(within(status).getByRole("list", { name: "Views" }).querySelectorAll("li")).toHaveLength(4)
+    expect(within(status).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "L1 (Leader): answered", "Supervisor (Supervisor): answered", "V1 (Verifier): answered", "V2 (Verifier): not received yet"])
+  })
+
+  it("shows the snapshot time and the freeze deadline", async () => {
+    freezing(() => frozen())
+    mount()
+    const status = await screen.findByRole("status", { name: "Finishing" })
+    expect(status).toHaveTextContent(`Final snapshot taken ${formatServerTime(FINISHING.snapshot_taken_at, TIME)}.`)
+    expect(status).toHaveTextContent(`or at ${formatServerTime(FINISHING.deadline_at, TIME)}.`)
+  })
+
+  // V1 review 559: the issued deadline stays visible until the freeze, and a missing reply status stays unknown.
+  it("all replies received shows the deadline, not an imminent freeze", async () => {
+    freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: VIEWS.map((view) => ({ ...view, answered: true })) } }))
+    mount()
+    const status = await screen.findByRole("status", { name: "Finishing" })
+    expect(status).toHaveTextContent(`4 of 4 views received. The page freezes at ${formatServerTime(FINISHING.deadline_at, TIME)} at the latest.`)
+    expect(status).not.toHaveTextContent(/shortly/)
+  })
+
+  it("an empty batch shows 0 of 0 and the deadline", async () => {
+    setOperatorToken("synthetic-freeze-key")
+    freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: [] } }))
+    mount()
+    const status = await screen.findByRole("status", { name: "Finishing" })
+    expect(status).toHaveTextContent(`No views were requested (0 of 0). The page freezes at ${formatServerTime(FINISHING.deadline_at, TIME)} at the latest.`)
+    expect(status).not.toHaveTextContent(/shortly/)
+    fireEvent.click(screen.getByRole("button", { name: "Freeze now…" }))
+    expect(await screen.findByRole("alertdialog", { name: "Freeze now?" })).toHaveTextContent("The snapshot freezes at once. No views were requested.")
+  })
+
+  it("a finishing campaign without the reply status keeps it unknown in the confirmation", async () => {
+    setOperatorToken("synthetic-freeze-key")
+    freezing(() => frozen(), finishingPage({ finishing: null }))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Freeze now…" }))
+    expect(screen.queryByRole("status", { name: "Finishing" })).not.toBeInTheDocument()
+    const dialog = await screen.findByRole("alertdialog", { name: "Freeze now?" })
+    expect(dialog).toHaveTextContent("The snapshot freezes at once. The reply status is not available. Any view not received yet is shown as not received.")
+    expect(dialog).not.toHaveTextContent(/Every view is received/)
+  })
+
+  it("Freeze now confirms, posts with the Director key and reports Frozen", async () => {
+    const fixture = freezing(() => frozen())
+    mount()
+    await screen.findByRole("status", { name: "Finishing" })
+    expect(screen.queryByRole("button", { name: /^Freeze now/ })).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Enter the Director key" })).toBeInTheDocument()
+    cleanup()
+    resetFactoryReads()
+    setOperatorToken("synthetic-freeze-key")
+    const keys: (string | null)[] = []
+    const keyed = freezing((_method, options) => {
+      keys.push(new Headers(options?.headers).get("X-Synth-City-Operator-Token"))
+      return frozen()
+    })
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Freeze now…" }))
+    let dialog = await screen.findByRole("alertdialog", { name: "Freeze now?" })
+    expect(dialog).toHaveTextContent("The snapshot freezes at once. 1 view not received yet is shown as not received.")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(keyed.requests.filter((r) => r.path === FREEZE)).toHaveLength(0)
+    const reads = keyed.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length
+    fireEvent.click(screen.getByRole("button", { name: "Freeze now…" }))
+    dialog = await screen.findByRole("alertdialog", { name: "Freeze now?" })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Freeze now" }))
+    expect(await screen.findByRole("status", { name: "Freeze now" })).toHaveTextContent("Frozen: the snapshot is final.")
+    const posts = keyed.requests.filter((r) => r.path === FREEZE)
+    expect(posts).toHaveLength(1)
+    expect(posts[0].method).toBe("POST")
+    expect(keys).toEqual(["synthetic-freeze-key"])
+    await waitFor(() => expect(keyed.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length).toBeGreaterThan(reads))
+    expect(fixture.requests.filter((r) => r.path === FREEZE)).toHaveLength(0)
+  })
+
+  it("a refused Freeze now shows the server's reason", async () => {
+    setOperatorToken("synthetic-freeze-key")
+    freezing(() => jsonResponse({ detail: { code: "director_action_not_via_mail", message: "Director actions are not available through Mail." } }, 403))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Freeze now…" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Freeze now" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("Freeze now was refused: Director actions are not available through Mail.")
+    expect(getOperatorToken()).toBe("synthetic-freeze-key")
+    cleanup()
+    resetFactoryReads()
+    freezing(() => jsonResponse({ detail: "operator_token_required" }, 401))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Freeze now…" }))
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Freeze now" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("The Director key was rejected.")
+    expect(getOperatorToken()).toBeNull()
+  })
+
+  it.each([200, 503])("no finishing status or Freeze now in a repository view (repository read %s)", async (code) => {
+    setOperatorToken("synthetic-freeze-key")
+    const repositories = ["o/app", "o/docs"].map((repo) => ({ repo, issues: 1, complete: true, reason: null }))
+    window.history.replaceState({}, "", "/insights/retrospectives/41?repository=o/app")
+    fixtureFetch((path, query) => {
+      if (path !== "factory/campaigns/41/snapshot") return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] })
+      if (!query.get("repository")) return jsonResponse(finishingPage({ snapshot: snapshot({ repositories }) }))
+      return code === 503 ? jsonResponse({ detail: "unavailable" }, 503)
+        : jsonResponse(finishingPage({ finishing: null, scope: { kind: "repository", repository: "o/app", team_wide: [] } }))
+    })
+    mount()
+    await screen.findByRole("heading", { name: /label:release/ })
+    await waitFor(() => expect(screen.queryByText(/Recalculating for/)).not.toBeInTheDocument())
+    expect(screen.queryByRole("status", { name: "Finishing" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /^Freeze now/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Enter the Director key" })).not.toBeInTheDocument()
+  })
+
+  it("a 504 after confirming reports an unknown outcome, never Frozen, and refreshes", async () => {
+    setOperatorToken("synthetic-freeze-key")
+    const fixture = freezing(() => jsonResponse({ detail: "gateway timeout" }, 504))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Freeze now…" }))
+    const reads = fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Freeze now" }))
+    const unknown = await screen.findByRole("alert")
+    expect(unknown).toHaveTextContent("The outcome of Freeze now is unknown.")
+    expect(unknown).not.toHaveTextContent(/refused|Frozen/)
+    await waitFor(() => expect(fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length).toBeGreaterThan(reads))
+  })
+})

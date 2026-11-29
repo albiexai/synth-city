@@ -1,5 +1,5 @@
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
-import { enterDirectorKey } from '../support/director-key'
+import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
@@ -302,5 +302,60 @@ for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [
       .map(element => `${element.tagName}:${(element.textContent ?? '').slice(0, 40)}`))
     expect(clipped, 'no clipped text').toEqual([])
     expect(await contrastFailures(page.locator('main'))).toEqual([])
+  })
+}
+
+// #1541: while finishing, the status from #1530's read, the deadline and the Director's Freeze now.
+const FINISHING = { ...SNAPSHOT, campaign: { ...SNAPSHOT.campaign, status: 'finishing' }, finishing: {
+  snapshot_taken_at: '2026-11-29T16:40:00', deadline_at: '2026-11-29T18:40:00', views: [
+    { role: 'leader', name: 'L1', answered: true }, { role: 'supervisor', name: 'Supervisor', answered: true },
+    { role: 'verifier', name: 'V1', answered: true },
+    { role: 'verifier', name: 'the-release-candidate-integration-reviewer-long-name', answered: false }] } }
+const FREEZE = /\/api\/v1\/agent-teams\/campaigns\/41\/finish\/freeze-now$/
+
+test('@active the Director freezes a finishing campaign at once, after the status shows who has not answered', async ({ page }) => {
+  await open(page, 1440, 'light', FINISHING)
+  const status = page.getByRole('status', { name: 'Finishing' })
+  await expect(status).toContainText('3 of 4 views received. The page freezes when the-release-candidate-integration-reviewer-long-name answers, or at')
+  await expect(status.getByRole('listitem')).toHaveText(['L1 (Leader): answered', 'Supervisor (Supervisor): answered',
+    'V1 (Verifier): answered', 'the-release-candidate-integration-reviewer-long-name (Verifier): not received yet'])
+  await expect(page.getByRole('button', { name: /^Freeze now/ })).toHaveCount(0)
+  let key: string | null = null
+  await page.route(FREEZE, async (route) => {
+    key = route.request().headers()['x-synth-city-operator-token'] ?? null
+    await route.fulfill({ json: { campaign_id: 41 } })
+  })
+  await enterDirectorKey(page)
+  await page.getByRole('button', { name: 'Freeze now…' }).click()
+  const dialog = page.getByRole('alertdialog', { name: 'Freeze now?' })
+  await expect(dialog).toContainText('The snapshot freezes at once. 1 view not received yet is shown as not received.')
+  await dialog.getByRole('button', { name: 'Freeze now' }).click()
+  await expect(page.getByRole('status', { name: 'Freeze now', exact: true })).toContainText('Frozen: the snapshot is final.')
+  expect(key).toBe(DIRECTOR_KEY)
+})
+
+test('@active a refused Freeze now shows the server\'s reason', async ({ page, guard }) => {
+  await open(page, 1440, 'dark', FINISHING)
+  guard.expectStatus('POST', FREEZE, 403)
+  await page.route(FREEZE, route => route.fulfill({ status: 403,
+    json: { detail: { code: 'director_action_not_via_mail', message: 'Director actions are not available through Mail.' } } }))
+  await enterDirectorKey(page)
+  await page.getByRole('button', { name: 'Freeze now…' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Freeze now' }).click()
+  await expect(page.getByRole('alert').filter({ hasText: 'Freeze now was refused' }))
+    .toContainText('Freeze now was refused: Director actions are not available through Mail.')
+})
+
+for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
+  test(`@active the finishing status and the Freeze now confirmation fit ${width} px in the ${theme} theme`, async ({ page }) => {
+    await open(page, width, theme, FINISHING)
+    await page.route(FREEZE, route => route.abort())
+    await enterDirectorKey(page)
+    await expect(page.getByRole('status', { name: 'Finishing' })).toBeVisible()
+    await fits(page, page.locator('main'))
+    await page.getByRole('button', { name: 'Freeze now…' }).click()
+    const dialog = page.getByRole('alertdialog', { name: 'Freeze now?' })
+    await expect(dialog).toBeVisible()
+    await fits(page, dialog)
   })
 }

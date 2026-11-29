@@ -1,0 +1,118 @@
+import { useRef, useState } from "react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import { operatorHeaders } from "@/features/agent-teams/api";
+import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
+import { apiClient } from "@/lib/api";
+import { MODAL_SIZES } from "@/lib/constants";
+import { formatServerTime } from "@/lib/serverTime";
+import type { CampaignFinishingStatus, CampaignFinishingView } from "@/types/factory";
+import { directorFailure } from "./CampaignFinish";
+
+// #1541 (design §7): between Finish and the freeze. The page freezes when every asked agent has answered, or at the
+// Director's time limit; the Director can Freeze now. The status is shown to everyone.
+const ROLE = { leader: "Leader", supervisor: "Supervisor", verifier: "Verifier" } as const;
+const TIME: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
+
+const names = (views: CampaignFinishingStatus["views"]) => {
+  const list = views.map((view) => view.name);
+  return list.length < 2 ? list.join("") : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+};
+
+export function FinishingStatus({ finishing }: { finishing: CampaignFinishingStatus }) {
+  const waiting = finishing.views.filter((view) => !view.answered);
+  const deadline = formatServerTime(finishing.deadline_at, TIME);
+  return (
+    <div role="status" aria-label="Finishing" className="space-y-2 rounded border border-primary/60 p-3 text-sm wrap-anywhere">
+      {/* V1 review 559: the issued deadline stays shown until the freeze; nothing promises an earlier one. */}
+      <p>
+        <strong>Final snapshot taken {formatServerTime(finishing.snapshot_taken_at, TIME)}.</strong>{" "}
+        {finishing.views.length === 0
+          ? `No views were requested (0 of 0). The page freezes at ${deadline} at the latest.`
+          : `${finishing.views.length - waiting.length} of ${finishing.views.length} views received. ${waiting.length > 0
+            ? `The page freezes when ${names(waiting)} ${waiting.length === 1 ? "answers" : "answer"}, or at ${deadline}.`
+            : `The page freezes at ${deadline} at the latest.`}`}
+      </p>
+      <ul aria-label="Views" className="list-disc space-y-1 pl-5">
+        {finishing.views.map((view) => (
+          <li key={`${view.role}:${view.name}`} className="wrap-anywhere">
+            {view.name} ({ROLE[view.role]}): {view.answered ? "answered" : "not received yet"}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function replies(views: CampaignFinishingView[] | null) {
+  if (views === null) return "The reply status is not available. Any view not received yet is shown as not received.";
+  if (views.length === 0) return "No views were requested.";
+  const unanswered = views.filter((view) => !view.answered).length;
+  return unanswered === 0 ? "Every view is received."
+    : `${unanswered} ${unanswered === 1 ? "view" : "views"} not received yet ${unanswered === 1 ? "is" : "are"} shown as not received.`;
+}
+
+// Freeze now is Director-only: without a stored Director key it is not shown, only the key entry.
+// views is null when the reply status is not available (no finishing projection): the count stays unknown (review 559).
+export function FreezeNow({ campaignId, views, onRefresh }: { campaignId: number; views: CampaignFinishingView[] | null; onRefresh: () => void }) {
+  const { operatorTokenStored, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to freeze this campaign");
+  const working = useRef(false);
+  const [confirming, setConfirming] = useState(false);
+  const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
+
+  async function freeze() {
+    if (working.current) return;
+    working.current = true;
+    setConfirming(false);
+    setResult(null);
+    try {
+      const token = await requestToken();
+      if (!token) return;
+      // apiClient refreshes the campaign observation after a successful write.
+      await apiClient(`agent-teams/campaigns/${campaignId}/finish/freeze-now`, { method: "POST", headers: operatorHeaders(token) });
+      setResult({ kind: "success", message: "Frozen: the snapshot is final." });
+    } catch (error) {
+      setResult({ kind: "error", message: directorFailure(error, {
+        write: true, action: "Freeze now", retry: "freezing", clearStoredToken, onRefresh }) });
+    } finally {
+      working.current = false;
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      {operatorTokenStored
+        ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => setConfirming(true)}>Freeze now…</Button>
+        : <Button variant="outline" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
+      <AlertDialog open={confirming} onOpenChange={setConfirming}>
+        <AlertDialogContent className={MODAL_SIZES.SM}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Freeze now?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The snapshot freezes at once. {replies(views)}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void freeze()}>Freeze now</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      {tokenDialog}
+      {result && (
+        <p role={result.kind === "error" ? "alert" : "status"} aria-label="Freeze now" className="text-sm wrap-anywhere">
+          {result.message}
+        </p>
+      )}
+    </div>
+  );
+}
