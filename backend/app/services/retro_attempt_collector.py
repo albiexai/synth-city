@@ -583,14 +583,15 @@ async def _repository(db, item: _ItemRow) -> str | None:
 
 async def _required_runs(db, item: _ItemRow, repository: str | None,
                          pairs: set[tuple[int, str]]) -> list:
-    """The required check runs of the watched (PR, SHA) pairs in the scope's own repository."""
+    """The required check runs of the watched (PR, SHA) pairs in the scope's own repository. A skipped run never ran
+    and is no check time (#1565 audit C1), as in the snapshot's CI measures."""
     if not pairs or repository is None:
         return []
     runs = (await db.execute(_columns(GithubCheckRunHistory).where(
         GithubCheckRunHistory.scope_id == item.scope_id, GithubCheckRunHistory.repository == repository,
         GithubCheckRunHistory.required.is_(True),
         GithubCheckRunHistory.head_sha.in_({sha for _, sha in pairs})))).all()
-    return [run for run in runs if (run.pr_number, run.head_sha) in pairs]
+    return [run for run in runs if (run.pr_number, run.head_sha) in pairs and run.conclusion != "skipped"]
 
 
 def _workflow_run(run) -> tuple | None:

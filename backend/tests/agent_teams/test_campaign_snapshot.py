@@ -906,6 +906,22 @@ async def test_ci_measures_work_for_two_apps_and_preserve_their_evidence(db, wor
     assert refreshed_actions.flaky_heads.value == 0
 
 
+async def test_a_skipped_check_run_is_not_a_ci_measure(db, world):
+    """#1565 audit C1: GitHub reports a skipped matrix job under its unexpanded name with no run time. It is dropped
+    from the timings, the outcomes and the observed checks."""
+    campaign = await _ci_campaign(db, world)
+    skipped = "E2E shard ${{ matrix.shard }} of ${{ strategy.job-total }}"
+    db.add_all([_ci_run(world, 1), _ci_run(world, 2, name=skipped, required=False, outcome="skipped", queued=0,
+                                           started=1, completed=1),
+                _ci_run(world, 3, name="e2e", outcome="skipped", queued=0, started=1, completed=1)])
+    await db.commit()
+    ci = (await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)).ci
+    assert [row.check_name for row in ci.required_checks] == ["Compile"]
+    assert ci.non_required_checks == []
+    assert [row.check_name for row in ci.check_outcomes] == ["Compile"]
+    assert ci.observed_checks.value == 1
+
+
 async def test_ci_unknowns_and_queue_load_use_only_observed_overlapping_prs(db, world):
     campaign = await _ci_campaign(db, world)
     db.add(GithubWorkItem(scope_id=world.scopes["a1"], issue_number=4, issue_title="Issue 4",

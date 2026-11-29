@@ -1510,6 +1510,8 @@ async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
                              .order_by(GithubCheckRunHistory.repository, GithubCheckRunHistory.check_run_id))).all()
     runs, unknown, future_process_evidence = [], 0, False
     for run in rows:
+        if run.conclusion == "skipped":
+            continue  # #1565 audit C1: a job that never ran, e.g. a skipped matrix job under its unexpanded name
         repo, scope_started = scopes[run.scope_id]
         if repo != run.repository.lower() or run.observed_at < scope_started:
             continue  # history retains numeric scope ids after deletion

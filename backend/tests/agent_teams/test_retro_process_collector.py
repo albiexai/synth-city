@@ -150,6 +150,15 @@ async def test_a_required_gate_job_counts_from_the_first_job_of_its_workflow_run
                                  ("process", "required_check", "example/repo[github-actions]:e2e", 25, 31)]
 
 
+async def test_a_skipped_required_run_is_no_check_time(db):
+    """#1565 audit C1: a skipped job never ran; the snapshot's CI measures drop it, and so does the stage."""
+    team, item = await _one(db)
+    await _watched(db, item, "h1", _at(1), completion=None)
+    await _run(db, item, "h1", "e2e", 5, 6, 15, conclusion="skipped")
+    (attempt,) = (await _collect(db, team, as_of=30)).attempts
+    assert (_process(attempt), attempt.placed_required_runs) == ([], set())
+
+
 async def test_overlapping_checks_share_their_time_and_keep_their_own_wall_time(db):
     team, item = await _one(db)
     await _watched(db, item, "h1", _at(1), completion=None)
