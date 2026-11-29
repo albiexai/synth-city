@@ -1,0 +1,12 @@
+{
+  "method": "POST",
+  "path": "/api/v1/agent-teams/campaigns/{campaign_id}/asks",
+  "body": {
+    "role": "leader",
+    "director_question": "Why?"
+  },
+  "supervisor_read": {
+    "method": "GET",
+    "path": "/api/v1/agent-teams/presets/{preset_id}/summary"
+  }
+}

@@ -1,10 +1,12 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { ApiHttpError } from "@/lib/api";
 import { formatServerTime } from "@/lib/serverTime";
+import type { AgentTeamSummary } from "@/types/agentTeams";
 import type { CampaignPageResponse, RepositoryDetailResponse } from "@/types/factory";
 import { AgentViews } from "../components/campaign/AgentViews";
+import { AskDialog, type AskRole } from "../components/campaign/AskDialog";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
@@ -22,6 +24,7 @@ import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
 import { useObservation, type ReadState } from "../reads";
+import { useOperatorKeyStored } from "../useOperatorKeyStored";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.
 
@@ -121,7 +124,9 @@ type Around = {
   picker?: ReactNode; notes?: string[]; repository?: string | null; header?: CampaignPageResponse | null;
   waiting?: string | null; // a read is pending: no figure of another view is shown meanwhile
   failed?: string | null; // the read of this repository failed: a retryable state within the chosen scope
-  asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views, read only
+  asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views
+  // #1535: Ask, only with a Director key, on a live or finishing campaign. ``supervisor``: the team has a binding.
+  ask?: { open: (role: AskRole, question?: string) => void; supervisor: boolean };
 };
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
@@ -178,13 +183,13 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <CampaignTimeWent time={data.snapshot.time_went} />
           {data.source === "frozen"
             ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
-            : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />}
+            : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} onAsk={around.ask?.open} supervisor={around.ask?.supervisor} />}
           {data.scope?.kind !== "repository" && <CampaignRepositories rows={data.snapshot.repositories} />}
           <CampaignFlow snapshot={data.snapshot} teamId={data.campaign.team?.id} />
           <CampaignCI ci={data.snapshot.ci} />
           <CampaignFriction friction={data.snapshot.friction} />
           <CampaignSize size={data.snapshot.size} />
-          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} />}
+          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role) => around.ask?.open(role))} supervisor={around.ask?.supervisor} />}
         </>
       )}
     </div>
@@ -211,6 +216,25 @@ export function CampaignPage() {
   // The asks are read only for a page that shows the section: a campaign without a snapshot has none.
   const hasSnapshot = Boolean((whole.data ?? repo.data)?.snapshot);
   const asks = useObservation<unknown>(valid && hasSnapshot ? `agent-teams/campaigns/${campaignId}/asks` : null);
+  // #1535: Ask is a Director action on a live or finishing campaign; a frozen page shows its asks read only.
+  const keyStored = useOperatorKeyStored();
+  const campaignNumber = valid ? Number(campaignId) : null;
+  // Each draft has an identity, so the end of a send clears only the draft that started it (a late answer of an earlier
+  // campaign must not close the dialog that is open now).
+  const drafts = useRef(0);
+  const [asking, setAsking] = useState<{ id: number; campaignId: number; role: AskRole; question: string } | null>(null);
+  // A draft belongs to the campaign where it opened: going to another campaign (Back, a link) drops it. React renders
+  // again at once, so the other campaign's page never shows the dialog.
+  if (asking && asking.campaignId !== campaignNumber) setAsking(null);
+  const read = whole.data ?? repo.data;
+  const status = read?.campaign.status;
+  const teamId = read?.campaign.team?.id ?? null; // null when the team's lifetime is over: the page service omits it
+  const canAsk = keyStored && hasSnapshot && status !== undefined && status !== "finished";
+  // Design section 6: Ask the Supervisor only for a team with a binding. The binding is the current team's own summary
+  // saying so. No team, no summary, a failed read or another team's summary is unknown, and unknown is not a binding.
+  const summary = useObservation<AgentTeamSummary>(canAsk && teamId !== null ? `agent-teams/presets/${teamId}/summary` : null);
+  const supervisorBound = teamId !== null && summary.data?.preset_id === teamId && (summary.data.supervisor_observation?.actor_id ?? null) !== null
+    && summary.error === null; // the shared read keeps old data after a failed refresh: only a read that succeeded now counts
   const resolved = detail.data ? `${detail.data.repository.github.owner}/${detail.data.repository.github.name}` : null;
   useEffect(() => {
     if (!resolved) return;
@@ -254,10 +278,22 @@ export function CampaignPage() {
   const shown = option ?? chosen;
   const scoped = showRepository && !repoState.data;
   return (
-    <CampaignView state={state} onRefresh={onRefresh} around={{
-      picker, notes, header: wholeState.data, asks: { state: asksState, onRetry: () => void refreshAsks() }, repository: showRepository && repoState.data ? shown : null,
-      waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
-      failed: !resolving && scoped && repoState.error ? shown : null,
-    }} />
+    <>
+      <CampaignView state={state} onRefresh={onRefresh} around={{
+        picker, notes, header: wholeState.data, asks: { state: asksState, onRetry: () => void refreshAsks() }, repository: showRepository && repoState.data ? shown : null,
+        waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
+        failed: !resolving && scoped && repoState.error ? shown : null,
+        ask: canAsk && campaignNumber !== null
+          ? { open: (role, question = "") => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question }), supervisor: supervisorBound } : undefined,
+      }} />
+      {asking && (
+        <AskDialog campaignId={asking.campaignId} role={asking.role} initialQuestion={asking.question} repository={showRepository ? shown : null}
+          unavailable={status === "finished" ? "This campaign is frozen. Ask is not available."
+            : asking.role === "supervisor" && canAsk && !supervisorBound ? "The Supervisor binding is not confirmed now. Ask is not available." : null}
+          onClose={() => setAsking((now) => (now?.id === asking.id ? null : now))}
+          onSent={() => setAsking((now) => (now?.id === asking.id ? null : now))} /* a successful write already refreshes the shared reads */
+          onUnknown={() => void refreshAsks()} />
+      )}
+    </>
   );
 }

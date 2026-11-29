@@ -1,0 +1,506 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ThemeProvider } from "../src/contexts/ThemeContext";
+import { clearOperatorToken, getOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
+import { resetFactoryReads } from "../src/features/factory/reads";
+import askListRoute from "./fixtures/factory/campaign-asks-route.json";
+import askCreateRoute from "./fixtures/factory/campaign-ask-create-route.json";
+import { fixtureFetch, jsonResponse } from "./helpers/factory";
+
+vi.mock("../src/features/factory/AuditMetricsPanel", () => ({ AuditMetricsPage: () => <h2>Audit page stub</h2> }));
+
+import App from "../src/App";
+
+// #1535 (#1475 part 2): Ask the Leader or the Supervisor from the agents' views and from a bottleneck card. The Director
+// key shows the controls; a frozen page shows none. The request is checked against the shared route fixture.
+const route = (fixture: { path: string }) => fixture.path.replace("/api/v1/", "").replace("{campaign_id}", "41");
+const ASKS = route(askListRoute);
+const campaign = { id: 41, selector: "label:release:v4.4", status: "active", started_at: "2026-11-26T08:00:00", finished_at: null,
+  team: { id: 9, name: "synth-city-v4.4" } };
+const metric = (name: string, value: number) => ({ name, counting_unit: "issue", value, sample_count: 63, unknown_count: 0,
+  unknown_reasons: [], source: "github_membership", coverage: "full" });
+const stage = { key: "waiting:decision:the Leader", group: "waiting", stage: "decision", actor: "the Leader", credited_seconds: 3600,
+  share: 0.5, items: 6, median_seconds: 600, small_sample: false, coverage: "full" };
+const ranking = (over = {}) => ({ window: "whole_campaign", label: "Whole campaign", started_at: "2026-11-26T08:00:00", as_of: "2026-11-28T14:20:00",
+  coverage: "full", unknown_reasons: [], items: 6, credited_seconds: 7200, state: "ranked", stages: [stage], largest_observed: null, ...over });
+const snapshot = { campaign_id: 41, started_at: "2026-11-26T08:00:00", as_of: "2026-11-28T14:20:00", item_time: null, friction: null,
+  metrics: [metric("issues_in_scope", 63), metric("merged", 41), metric("deferred", 0), metric("closed_without_delivery", 0)],
+  recorded_coverage: [], repositories: [{ repo: "o/a1", issues: 40, complete: true, reason: null }, { repo: "o/a2", issues: 23, complete: true, reason: null }],
+  bottlenecks: { whole_campaign: ranking(), last_four_hours: ranking({ window: "last_four_hours" }), minimum_share: 0.1, minimum_items: 5, new_since_last_visit: null } };
+const live = { schema_version: 1, source: "live", frozen_at: null, reason: null, campaign, snapshot, scope: { kind: "campaign", repository: null, team_wide: [] } };
+const ask = (id: number, key: string, label: string, role: string, over: Record<string, unknown> = {}) => ({
+  id, campaign_id: 41, role, agent_key: key, agent_label: label, status: "answered", director_question: null, created_at: "2026-11-28T14:05:00",
+  referenced_version_id: 7, referenced_version: 3, page_link: "/x", calculation_version: "v12", current_version_id: 7, version_changed: false,
+  stale: false, metrics_unchanged: true, state: "known", unknown_reason: null,
+  reply: { id: id + 1000, body: `${label} replied.`, created_at: "2026-11-28T14:11:00", snapshot_version_id: 7 }, lesson: null, ...over });
+const LEADER = ask(10, "member:1", "L1", "leader");
+const OPEN_SUPERVISOR = ask(11, "supervisor:6", "Supervisor", "supervisor", { status: "open", reply: null });
+
+const bound = (id: number) => jsonResponse({ preset_id: id, supervisor_observation: { status: "healthy", actor_id: 6 } });
+const unbound = (id: number) => jsonResponse({ preset_id: id, supervisor_observation: { status: "none", actor_id: null } });
+const SNAPSHOT_OF = /^factory\/campaigns\/(\d+)\/snapshot$/;
+const ASKS_OF = /^agent-teams\/campaigns\/(\d+)\/asks$/;
+const SUMMARY_OF = /^agent-teams\/presets\/(\d+)\/summary$/;
+type Posted = { method: string; path: string; body: Record<string, unknown> };
+// ``post`` answers the write; ``asks`` is the list that the page reads (a function, so a send can change it).
+function serve(opts: { asks?: () => unknown; post?: (body: Record<string, unknown>) => Response | Promise<Response>; page?: unknown | (() => unknown);
+  pages?: Record<number, unknown>; summary?: (id: number) => Response | Promise<Response>; url?: string } = {}) {
+  const posted: Posted[] = [];
+  window.history.replaceState({}, "", opts.url ?? "/insights/retrospectives/41");
+  const fixture = fixtureFetch((path, _query, options) => {
+    const snapshotOf = SNAPSHOT_OF.exec(path);
+    if (snapshotOf) {
+      const id = Number(snapshotOf[1]);
+      const page = opts.pages?.[id] ?? (id === 41 ? (typeof opts.page === "function" ? (opts.page as () => unknown)() : opts.page ?? live) : null);
+      return page ? jsonResponse(page) : jsonResponse({ detail: "campaign_not_found" }, 404);
+    }
+    if (ASKS_OF.test(path) && options?.method === "POST") {
+      const body = JSON.parse(String(options.body));
+      posted.push({ method: "POST", path, body });
+      return (opts.post ?? (() => jsonResponse(ask(20, "member:1", "L1", "leader", { status: "open", reply: null }), 201)))(body);
+    }
+    if (ASKS_OF.test(path)) return jsonResponse((opts.asks ?? (() => []))());
+    const summaryOf = SUMMARY_OF.exec(path);
+    if (summaryOf) return (opts.summary ?? bound)(Number(summaryOf[1]));
+    return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] });
+  });
+  return { ...fixture, posted };
+}
+const mount = () => render(<ThemeProvider><App /></ThemeProvider>);
+const section = () => screen.findByRole("region", { name: "Agents' views" });
+const dialog = () => screen.findByRole("dialog");
+const type = (dlg: HTMLElement, text: string) => fireEvent.change(within(dlg).getByLabelText("Your question (optional)"), { target: { value: text } });
+
+beforeEach(() => {
+  resetFactoryReads();
+  localStorage.setItem("theme", "dark");
+  vi.stubGlobal("APP_VERSION", "0.0.0-test");
+  setOperatorToken("director-key");
+});
+afterEach(() => {
+  cleanup();
+  clearOperatorToken();
+  resetFactoryReads();
+  vi.unstubAllGlobals();
+  window.history.replaceState({}, "", "/");
+});
+
+describe("where Ask shows", () => {
+  it("shows no Ask control without a Director key, and shows it when the key is entered elsewhere", async () => {
+    clearOperatorToken();
+    serve();
+    mount();
+    expect(await section()).not.toHaveTextContent("Not asked yet");
+    expect(screen.queryByRole("button", { name: /^Ask/ })).not.toBeInTheDocument();
+    act(() => setOperatorToken("director-key"));
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+  });
+
+  it("shows no Ask control on a frozen campaign, although the key is stored, and keeps its cards read-only", async () => {
+    const frozen = { ...live, source: "frozen", frozen_at: "2026-11-27T10:00:00", campaign: { ...campaign, status: "finished", finished_at: "2026-11-27T09:00:00" } };
+    serve({ page: frozen, asks: () => [LEADER] });
+    mount();
+    expect(await screen.findByRole("article", { name: "Leader's view" })).toHaveTextContent("L1 replied.");
+    expect(screen.queryByRole("button", { name: /^Ask/ })).not.toBeInTheDocument();
+  });
+
+  it("shows a Leader row and a Supervisor row with Ask, for roles not asked yet", async () => {
+    serve();
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask the Supervisor" })).toBeInTheDocument();
+    expect(await section()).toHaveTextContent("Not asked yet");
+  });
+
+  it("offers Ask again for an answered ask, and a disabled Waiting for the reply for an open one", async () => {
+    serve({ asks: () => [LEADER, OPEN_SUPERVISOR] });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Leader again" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Waiting for the reply" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Ask the Supervisor" })).not.toBeInTheDocument();
+  });
+
+  it("takes the controls away when the key is cleared elsewhere", async () => {
+    serve();
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    act(() => clearOperatorToken());
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^Ask/ })).not.toBeInTheDocument());
+  });
+
+  it("gives a verifier's card no Ask control: the verifier Ask is a later part", async () => {
+    serve({ asks: () => [ask(12, "member:3", "V1", "verifier", { status: "answered" })] });
+    mount();
+    const card = await screen.findByRole("article", { name: "V1's view" });
+    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+  });
+
+  it("shows no Ask control in the agents' views while the asks cannot be read: whether an ask is open is unknown", async () => {
+    serve({ asks: () => ({ rows: [] }) });
+    mount();
+    const region = await section();
+    expect(await within(region).findByText(/Unknown · the asks could not be read/)).toBeInTheDocument();
+    expect(within(region).queryByRole("button", { name: /^Ask/ })).not.toBeInTheDocument();
+  });
+});
+
+describe("sending", () => {
+  it("sends the request that the shared route fixture names, then reads the asks again and shows the new card", async () => {
+    let list: unknown[] = [];
+    const reads = () => fixture.requests.filter((r) => r.path === ASKS && r.method === "GET").length;
+    const fixture = serve({ asks: () => list, post: () => { list = [ask(20, "member:1", "L1", "leader", { status: "open", reply: null, director_question: "Why?" })]; return jsonResponse(list[0], 201); } });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const readsBefore = reads();
+    const dlg = await dialog();
+    expect(dlg).toHaveTextContent("Synth City saves the current snapshot as a version");
+    expect(dlg).toHaveTextContent("The campaign keeps running.");
+    expect(dlg).not.toHaveTextContent(/freez|frozen/i);
+    type(dlg, "Why?");
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(fixture.posted).toEqual([{ method: askCreateRoute.method, path: route(askCreateRoute), body: askCreateRoute.body }]);
+    await waitFor(() => expect(reads()).toBeGreaterThan(readsBefore));
+    const card = await screen.findByRole("article", { name: "Leader's view" });
+    expect(card).toHaveTextContent("Open · waiting for a reply");
+    expect(card).toHaveTextContent("pinned to snapshot version 3");
+    expect(screen.getByRole("button", { name: "Waiting for the reply" })).toBeDisabled();
+  });
+
+  it("sends only the role when the question is empty, to the Supervisor", async () => {
+    const fixture = serve();
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Supervisor" }));
+    fireEvent.click(within(await dialog()).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(fixture.posted).toEqual([{ method: "POST", path: ASKS, body: { role: "supervisor" } }]));
+  });
+
+  it("Cancel sends nothing", async () => {
+    const fixture = serve();
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    fireEvent.click(within(await dialog()).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(fixture.posted).toEqual([]);
+  });
+
+  it("takes at most 2,000 characters: Send is off above the limit and the counter says so", async () => {
+    serve();
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const dlg = await dialog();
+    type(dlg, "x".repeat(2000));
+    expect(within(dlg).getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(dlg).toHaveTextContent("2000 / 2000");
+    type(dlg, "x".repeat(2001));
+    expect(within(dlg).getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(dlg).toHaveTextContent("2001 / 2000");
+  });
+
+  it("keeps Cancel off while a send runs, so the refusal shows, and sends one request", async () => {
+    let release: (response: Response) => void = () => undefined;
+    const fixture = serve({ post: () => new Promise<Response>((resolve) => { release = resolve; }) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const dlg = await dialog();
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(within(dlg).getByRole("button", { name: "Cancel" })).toBeDisabled());
+    fireEvent.click(within(dlg).getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(dlg, { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await act(async () => { release(jsonResponse({ detail: { code: "campaign_ask_open", message: "This agent has an open request in this campaign." } }, 409)); await Promise.resolve(); });
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("The ask was refused: This agent has an open request in this campaign.");
+    expect(within(dlg).getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(fixture.posted).toHaveLength(1);
+  });
+
+  it("sends once when Send is pressed twice while the first request runs", async () => {
+    let release: (response: Response) => void = () => undefined;
+    const fixture = serve({ post: () => new Promise<Response>((resolve) => { release = resolve; }) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const send = within(await dialog()).getByRole("button", { name: "Send" });
+    // Both clicks land before React renders the disabled button: only the guard in the handler stops the second send.
+    act(() => { fireEvent.click(send); fireEvent.click(send); });
+    await waitFor(() => expect(fixture.posted).toHaveLength(1));
+    await act(async () => { release(jsonResponse(ask(20, "member:1", "L1", "leader", { status: "open", reply: null }), 201)); await Promise.resolve(); });
+    expect(fixture.posted).toHaveLength(1);
+  });
+});
+
+// Review 562, finding 2: design section 6 limits the Supervisor button to a team with a binding. The binding comes from the
+// current team's summary. Anything else (no team, no summary, a failed read, another team's summary) is unknown.
+describe("the Supervisor needs a bound team", () => {
+  const supervisorAsks = () => screen.queryAllByRole("button", { name: /Ask the Supervisor/ });
+  const SUPERVISOR = ask(11, "supervisor:6", "Supervisor", "supervisor");
+
+  it("offers it in the agents' views and on the bottleneck card when the team is bound, reading the route that the fixture names", async () => {
+    const fixture = serve();
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Supervisor" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask the Supervisor about this" })).toBeInTheDocument();
+    const expected = askCreateRoute.supervisor_read.path.replace("/api/v1/", "").replace("{preset_id}", "9");
+    expect(fixture.requests.filter((r) => r.path.endsWith("/summary")).map((r) => [r.method, r.path]))
+      .toContainEqual([askCreateRoute.supervisor_read.method, expected]);
+  });
+
+  it("offers no Supervisor Ask on either host when the team has no binding, and shows no empty row for it", async () => {
+    serve({ summary: unbound });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Ask the Leader about this" })).toBeInTheDocument();
+    expect(supervisorAsks()).toHaveLength(0);
+    expect(screen.queryByRole("article", { name: "Supervisor's view" })).not.toBeInTheDocument();
+  });
+
+  it("keeps a historical Supervisor reply readable, without an Ask, when the team has no binding", async () => {
+    serve({ summary: unbound, asks: () => [SUPERVISOR] });
+    mount();
+    const card = await screen.findByRole("article", { name: "Supervisor's view" });
+    expect(card).toHaveTextContent("Supervisor replied.");
+    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    expect(supervisorAsks()).toHaveLength(0);
+  });
+
+  it.each([
+    ["a failed read", () => jsonResponse({ detail: "boom" }, 500)],
+    ["a summary without an observation", (id: number) => jsonResponse({ preset_id: id })],
+    ["a null observation", (id: number) => jsonResponse({ preset_id: id, supervisor_observation: null })],
+    ["the summary of another team", () => jsonResponse({ preset_id: 99, supervisor_observation: { status: "healthy", actor_id: 6 } })],
+    ["an answer that is not a summary", () => jsonResponse({ rows: [] })],
+  ])("is unknown for %s: no Supervisor Ask, but the Leader Ask stays", async (_name, summary) => {
+    serve({ summary });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    await waitFor(() => expect(supervisorAsks()).toHaveLength(0));
+    expect(screen.queryByRole("button", { name: "Ask the Supervisor about this" })).not.toBeInTheDocument();
+  });
+
+  it("reads no summary, and offers no Supervisor Ask, for a campaign without a team", async () => {
+    const fixture = serve({ page: { ...live, campaign: { ...campaign, team: null } } });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    expect(supervisorAsks()).toHaveLength(0);
+    expect(fixture.requests.some((r) => r.path.endsWith("/summary"))).toBe(false);
+  });
+
+  it("reads no summary while no Director key is stored", async () => {
+    clearOperatorToken();
+    const fixture = serve();
+    mount();
+    expect(await section()).toBeInTheDocument();
+    expect(fixture.requests.some((r) => r.path.endsWith("/summary"))).toBe(false);
+  });
+
+  it("does not carry the binding of one team to the next campaign, not even while the next team's summary is pending", async () => {
+    let release: (response: Response) => void = () => undefined;
+    const other = { ...live, campaign: { ...campaign, id: 42, selector: "label:other", team: { id: 12, name: "other-team" } }, snapshot: { ...snapshot, campaign_id: 42 } };
+    serve({ pages: { 42: other }, summary: (id) => (id === 9 ? bound(id) : new Promise<Response>((resolve) => { release = resolve; })) });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Supervisor" })).toBeInTheDocument();
+    act(() => { window.history.pushState({}, "", "/insights/retrospectives/42"); window.dispatchEvent(new PopStateEvent("popstate")); });
+    expect(await screen.findByRole("heading", { name: /label:other/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    expect(supervisorAsks()).toHaveLength(0);
+    await act(async () => { release(unbound(12)); await Promise.resolve(); });
+    expect(supervisorAsks()).toHaveLength(0);
+  });
+});
+
+// Review 562, finding 1: the draft belongs to the campaign where it opened.
+describe("a draft belongs to the campaign where it opened", () => {
+  it("goes away, and posts nothing, when the person goes to another campaign and back", async () => {
+    const other = { ...live, campaign: { ...campaign, id: 42, selector: "label:other" }, snapshot: { ...snapshot, campaign_id: 42 } };
+    const fixture = serve({ pages: { 42: other } });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    type(await dialog(), "A draft for campaign 41");
+    act(() => { window.history.pushState({}, "", "/insights/retrospectives/42"); window.dispatchEvent(new PopStateEvent("popstate")); });
+    expect(await screen.findByRole("heading", { name: /label:other/ })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    act(() => { window.history.pushState({}, "", "/insights/retrospectives/41"); window.dispatchEvent(new PopStateEvent("popstate")); });
+    expect(await screen.findByRole("heading", { name: /label:release:v4.4/ })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(fixture.posted).toEqual([]);
+  });
+
+  it("turns Send off, with a reason, when a fresh read makes the campaign read-only, and posts nothing", async () => {
+    let current: unknown = live;
+    const fixture = serve({ page: () => current });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const dlg = await dialog();
+    type(dlg, "A draft");
+    expect(within(dlg).getByRole("button", { name: "Send" })).toBeEnabled();
+    current = { ...live, source: "frozen", frozen_at: "2026-11-27T10:00:00", campaign: { ...campaign, status: "finished", finished_at: "2026-11-27T09:00:00" } };
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await waitFor(() => expect(within(dlg).getByRole("button", { name: "Send" })).toBeDisabled());
+    expect(dlg).toHaveTextContent("This campaign is frozen. Ask is not available.");
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    expect(fixture.posted).toEqual([]);
+  });
+
+  it("sends to the campaign where the dialog opened", async () => {
+    const fixture = serve();
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    fireEvent.click(within(await dialog()).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(fixture.posted.map((p) => p.path)).toEqual([ASKS]));
+  });
+});
+
+// Revision review 140: a late send, a failed refresh of the binding, and an open Supervisor dialog after an unbinding.
+describe("what a late answer and a changing binding do", () => {
+  const supervisorAsks = () => screen.queryAllByRole("button", { name: /Ask the Supervisor/ });
+  const refresh = async () => { await act(async () => { document.dispatchEvent(new Event("visibilitychange")); await Promise.resolve(); }); };
+  const goTo = (path: string) => act(() => { window.history.pushState({}, "", path); window.dispatchEvent(new PopStateEvent("popstate")); });
+
+  it("keeps the next campaign's open dialog and its text when an earlier campaign's send succeeds late", async () => {
+    let release: (response: Response) => void = () => undefined;
+    const other = { ...live, campaign: { ...campaign, id: 42, selector: "label:other" }, snapshot: { ...snapshot, campaign_id: 42 } };
+    const fixture = serve({ pages: { 42: other }, post: () => new Promise<Response>((resolve) => { release = resolve; }) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    fireEvent.click(within(await dialog()).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(fixture.posted).toHaveLength(1));
+    goTo("/insights/retrospectives/42");
+    expect(await screen.findByRole("heading", { name: /label:other/ })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    type(await dialog(), "The question for the second campaign");
+    await act(async () => { release(jsonResponse(ask(20, "member:1", "L1", "leader", { status: "open", reply: null }), 201)); await Promise.resolve(); });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(within(screen.getByRole("dialog")).getByLabelText("Your question (optional)")).toHaveValue("The question for the second campaign");
+    expect(fixture.posted).toHaveLength(1);
+  });
+
+  it("takes every Supervisor Ask away when a refresh of the binding fails, keeps the Leader Ask and brings them back on recovery", async () => {
+    let answer: (id: number) => Response = bound;
+    serve({ summary: (id) => answer(id) });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Supervisor" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask the Supervisor about this" })).toBeInTheDocument();
+    answer = () => jsonResponse({ detail: "unavailable" }, 503);
+    await refresh();
+    await waitFor(() => expect(supervisorAsks()).toHaveLength(0));
+    expect(screen.getByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask the Leader about this" })).toBeInTheDocument();
+    answer = bound;
+    await refresh();
+    await waitFor(() => expect(supervisorAsks()).toHaveLength(2));
+  });
+
+  it("turns Send off in an open Supervisor dialog when a refresh confirms that the team is unbound, and posts nothing", async () => {
+    let answer: (id: number) => Response = bound;
+    const fixture = serve({ summary: (id) => answer(id) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Supervisor" }));
+    const dlg = await dialog();
+    type(dlg, "A draft");
+    expect(within(dlg).getByRole("button", { name: "Send" })).toBeEnabled();
+    answer = unbound;
+    await refresh();
+    await waitFor(() => expect(within(dlg).getByRole("button", { name: "Send" })).toBeDisabled());
+    expect(dlg).toHaveTextContent("The Supervisor binding is not confirmed now. Ask is not available.");
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    expect(fixture.posted).toEqual([]);
+  });
+
+  it("does the same when a refresh of the binding fails, and leaves an open Leader dialog alone", async () => {
+    let answer: (id: number) => Response = bound;
+    const fixture = serve({ summary: (id) => answer(id) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Supervisor" }));
+    const dlg = await dialog();
+    answer = () => jsonResponse({ detail: "unavailable" }, 503);
+    await refresh();
+    await waitFor(() => expect(within(dlg).getByRole("button", { name: "Send" })).toBeDisabled());
+    expect(fixture.posted).toEqual([]);
+    fireEvent.click(within(dlg).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const leader = await dialog();
+    expect(within(leader).getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(leader).not.toHaveTextContent("binding is not confirmed");
+  });
+});
+
+describe("the dialog says what the ask covers", () => {
+  it("names the whole campaign, not the chosen repository, in a repository view, and says nothing of it otherwise", async () => {
+    const view = { ...live, scope: { kind: "repository", repository: "o/a1", team_wide: ["cost"] } };
+    serve({ page: view, url: "/insights/retrospectives/41?repository=o/a1" });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    expect(await dialog()).toHaveTextContent("You are viewing o/a1. This ask covers the whole campaign, not o/a1.");
+    cleanup();
+    resetFactoryReads();
+    serve();
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    expect(await dialog()).not.toHaveTextContent("This ask covers the whole campaign");
+  });
+});
+
+describe("a bottleneck card", () => {
+  it("opens the dialog with one editable line that names the bottleneck, and sends it as the question", async () => {
+    const fixture = serve();
+    mount();
+    const card = (await screen.findByRole("region", { name: "Top bottlenecks" })).querySelector("article") as HTMLElement;
+    fireEvent.click(within(card).getByRole("button", { name: "Ask the Supervisor about this" }));
+    const dlg = await dialog();
+    const box = within(dlg).getByLabelText("Your question (optional)") as HTMLTextAreaElement;
+    expect(box.value).toBe("About the bottleneck: Waiting for the Leader (decision).");
+    type(dlg, `${box.value} Why so long?`);
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(fixture.posted).toEqual([{ method: "POST", path: ASKS,
+      body: { role: "supervisor", director_question: "About the bottleneck: Waiting for the Leader (decision). Why so long?" } }]));
+  });
+
+  it("offers no Ask on a bottleneck card without a Director key", async () => {
+    clearOperatorToken();
+    serve();
+    mount();
+    await screen.findByRole("region", { name: "Top bottlenecks" });
+    expect(screen.queryByRole("button", { name: /about this/ })).not.toBeInTheDocument();
+  });
+});
+
+describe("what a refusal or a failure says", () => {
+  const send = async (role: string) => {
+    fireEvent.click(await screen.findByRole("button", { name: `Ask the ${role}` }));
+    const dlg = await dialog();
+    type(dlg, "Keep this text");
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    return dlg;
+  };
+
+  it("shows the server's reason for a refusal, keeps the dialog and the text", async () => {
+    serve({ post: () => jsonResponse({ detail: { code: "campaign_ask_role_unavailable", message: "The team has no Supervisor binding." } }, 404) });
+    mount();
+    const dlg = await send("Supervisor");
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("The ask was refused: The team has no Supervisor binding.");
+    expect(within(dlg).getByLabelText("Your question (optional)")).toHaveValue("Keep this text");
+    expect(within(dlg).getByRole("button", { name: "Send" })).toBeEnabled();
+  });
+
+  it("says that the Director key was rejected on a 401, and clears the key", async () => {
+    serve({ post: () => jsonResponse({ detail: "operator_token_invalid" }, 401) });
+    mount();
+    const dlg = await send("Leader");
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("The Director key was rejected.");
+    expect(getOperatorToken()).toBeNull();
+  });
+
+  it("says that the outcome is unknown after a 5xx, reads the asks again and does not allow an immediate second send", async () => {
+    const fixture = serve({ post: () => jsonResponse({ detail: "boom" }, 500) });
+    mount();
+    const before = (await screen.findByRole("button", { name: "Ask the Leader" })) && fixture.requests.filter((r) => r.path === ASKS && r.method === "GET").length;
+    const dlg = await send("Leader");
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("The outcome of the ask is unknown");
+    expect(within(dlg).getByRole("alert")).toHaveTextContent("check the cards before you ask again");
+    await waitFor(() => expect(fixture.requests.filter((r) => r.path === ASKS && r.method === "GET").length).toBeGreaterThan(before));
+    expect(within(dlg).getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(fixture.posted).toHaveLength(1);
+  });
+});

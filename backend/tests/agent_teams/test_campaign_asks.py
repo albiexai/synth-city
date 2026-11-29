@@ -1002,6 +1002,28 @@ async def test_the_routes_ask_list_and_record_a_lesson(client, db, team):
     assert listed[0]["lesson"]["text"] == "Batch the approvals."
 
 
+async def test_the_frontend_create_route_is_registered_and_takes_the_body_that_the_frontend_sends(client, team):
+    """#1535: the same fixture is checked by the frontend test against the requests the dialog sends."""
+    from app.main import app
+
+    fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/factory/campaign-ask-create-route.json"
+    route = json.loads(fixture.read_text(encoding="utf-8"))
+    methods = app.openapi()["paths"].get(route["path"], {})
+    assert route["method"].lower() in methods, f"{route['method']} {route['path']} is not registered"
+
+    campaign_id, preset_id = team.campaign.id, team.campaign.preset_id  # before any request: a commit expires the objects
+    created = await client.request(route["method"], route["path"].format(campaign_id=campaign_id), json=route["body"])
+    assert created.status_code == 201
+    assert (created.json()["role"], created.json()["director_question"]) == (route["body"]["role"], route["body"]["director_question"])
+
+    # The Supervisor Ask shows only for a bound team: the page reads the team summary for the binding (#1535).
+    read = route["supervisor_read"]
+    assert read["method"].lower() in app.openapi()["paths"].get(read["path"], {}), f"{read['method']} {read['path']} is not registered"
+    summary = await client.request(read["method"], read["path"].format(preset_id=preset_id))
+    assert summary.status_code == 200
+    assert summary.json()["preset_id"] == preset_id and "supervisor_observation" in summary.json()
+
+
 async def test_the_verifier_warning_is_a_409_with_its_code_and_text(client, team):
     response = await client.post(_url(team.campaign), json={"role": "verifier", "member_id": team.v1.id})
     assert response.status_code == 409 and response.json()["detail"]["code"] == "campaign_ask_verifier_warning"
