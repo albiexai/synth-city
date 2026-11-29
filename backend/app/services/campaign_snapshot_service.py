@@ -620,7 +620,12 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     single_flight = cached and live_read
     pending = _building.get(_cache_key(campaign, repository)) if single_flight else None
     if pending is not None:
-        return await asyncio.shield(pending)
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            if not pending.cancelled():
+                raise  # this request itself was cancelled
+            # V2 review (PR #1566): the building request was cancelled; this one builds instead of failing with it
     future = asyncio.get_running_loop().create_future() if single_flight else None
     if future is not None:
         _building[_cache_key(campaign, repository)] = future
@@ -631,8 +636,11 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     except BaseException as error:
         if future is not None:
             _building.pop(_cache_key(campaign, repository), None)
-            future.set_exception(error) if not future.done() else None
-            future.exception()  # marks it retrieved when no request is waiting
+            if isinstance(error, asyncio.CancelledError):
+                future.cancel()  # waiters see a cancelled build and build again themselves
+            elif not future.done():
+                future.set_exception(error)
+                future.exception()  # marks it retrieved when no request is waiting
         raise
     if not live_read or repository is not None:
         snapshot._ready_to_finish = None
@@ -913,14 +921,16 @@ _POPULATION_GAPS = frozenset({"ambiguous_tracking", "item_lifetime_changed_durin
                               "no_forward_coverage_marker", "dispatch_before_instrumentation"})
 
 
-# v4.4.1: "Waits on a decision" counts the waits for someone to decide (a plan approval or continuation, an effort
-# extension, a decision past the ceiling). A wait for a Mail reply or for an answer to a question on screen is "waiting
-# on someone" in where the time went, but not a decision; before, 469 short Mail waits on the Leader inflated the tile.
-_NOT_DECISIONS = frozenset({"dispatch", "mail", "input"})
+# v4.4.1: "Waits on a decision" counts the waits for someone to decide: a plan approval or continuation (decision), an
+# effort extension (effort), a decision past the ceiling (ceiling) and a checkpoint hold, which the Supervisor or the
+# Director releases (hold). A wait for a Mail reply or an answer on screen, for dispatch, or an observation pause is
+# "waiting on someone" in where the time went, but not a decision; before, 469 short Mail waits on the Leader inflated
+# the tile. An allowlist, so a new waiting stage is never counted as a decision by default (V2 review, PR #1566).
+_DECISIONS = frozenset({"decision", "effort", "ceiling", "hold"})
 
 
 def _is_decision_wait(span) -> bool:
-    return span.group == "waiting" and span.stage not in _NOT_DECISIONS
+    return span.group == "waiting" and span.stage in _DECISIONS
 
 
 async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], coverage, as_of: datetime,
