@@ -101,6 +101,18 @@ def isolated_github_rate_limit_state(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_cost_reader_caches():
+    # #1565: the cost readers keep parsed session facts per file version, process-wide; one test's files must not
+    # answer the next test's read.
+    from app.services import claude_cost_reader, codex_cost_reader
+    claude_cost_reader.clear_cache()
+    codex_cost_reader.clear_cache()
+    yield
+    claude_cost_reader.clear_cache()
+    codex_cost_reader.clear_cache()
+
+
+@pytest.fixture(autouse=True)
 def real_home_environment():
     """Fail the test that points HOME, XDG or the configuration back at a real path, then put them right.
 

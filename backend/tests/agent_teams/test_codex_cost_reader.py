@@ -471,3 +471,34 @@ def test_a_window_edge_without_a_time_zone_is_refused(team):
     home, _, _ = team
     with pytest.raises(ValueError):
         reader.read_codex_usage(START.replace(tzinfo=None), END, [], codex_home=home, uid=os.getuid())
+
+
+# #1565: each rollout version is parsed once; builds only filter the cached events by their window
+def test_an_unchanged_rollout_is_parsed_once_and_an_appended_event_is_counted(team, monkeypatch):
+    home, a, _ = team
+    path = _rollout(home, SA, a, [_event(START + timedelta(hours=1), (3000, 2500, 300, 50, 3300))])
+    calls = {"n": 0}
+    real = reader.json.loads
+
+    def loads(line, *args, **kwargs):
+        calls["n"] += 1
+        return real(line, *args, **kwargs)
+    monkeypatch.setattr(reader.json, "loads", loads)
+    members = [reader.CodexMember("B1", str(a), SA)]
+    first = _member(_read(home, members), "B1")
+    parsed = calls["n"]
+    assert parsed > 0 and first.messages == 1
+    assert _member(_read(home, members), "B1").messages == 1
+    assert calls["n"] == parsed  # nothing parsed again
+    with path.open("a") as stream:
+        stream.write(json.dumps(_event(START + timedelta(hours=2), (5000, 4000, 400, 60, 5400))) + "\n")
+    assert _member(_read(home, members), "B1").messages == 2  # the new version is read
+
+
+def test_a_rollout_line_still_being_written_is_not_read_yet(team):
+    home, a, _ = team
+    path = _rollout(home, SA, a, [_event(START + timedelta(hours=1), (3000, 2500, 300, 50, 3300))])
+    with path.open("a") as stream:
+        stream.write('{"type": "event_msg", "payload": {"type": "tok')
+    member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
+    assert (member.messages, [r for r in member.unknown_reasons if r == "format_unknown"]) == (1, [])

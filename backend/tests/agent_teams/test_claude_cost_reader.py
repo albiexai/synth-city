@@ -501,3 +501,60 @@ def test_a_folder_that_vanishes_after_a_member_read_is_a_coverage_gap(team, monk
     by_member = {m.member: m for m in report.members}
     assert by_member["B1"].cost_usd == pytest.approx(_price((1000, 200, 50, 10)) + _price((2000, 0, 0, 100)))
     assert [(u.workspaces, u.reason) for u in report.unlisted] == [([members[0].workspace], "native_log_unlisted")]
+
+
+# #1565: each session file version is parsed once; builds only filter the cached facts by their window
+def _counting_loads(monkeypatch):
+    calls = {"n": 0}
+    real = reader.json.loads
+
+    def loads(line, *args, **kwargs):
+        calls["n"] += 1
+        return real(line, *args, **kwargs)
+    monkeypatch.setattr(reader.json, "loads", loads)
+    return calls
+
+
+def test_an_unchanged_session_file_is_parsed_once_across_reads(team, monkeypatch):
+    home, members = team
+    calls = _counting_loads(monkeypatch)
+    first = _read(home, members)
+    parsed = calls["n"]
+    assert parsed > 0
+    second = _read(home, members)
+    assert calls["n"] == parsed  # the second read parsed nothing: every file came from the cache
+    assert [(m.member, m.messages, m.cost_usd) for m in second.members] == \
+        [(m.member, m.messages, m.cost_usd) for m in first.members]
+
+
+def test_a_line_appended_to_a_session_is_counted_on_the_next_read(team):
+    home, members = team
+    before = {m.member: m.messages for m in _read(home, members).members}
+    path = next((home / ".claude" / "projects").rglob(f"{SA}.jsonl"))
+    workspace = members[0].workspace
+    with path.open("a") as stream:
+        stream.write(json.dumps({"sessionId": SA, "cwd": workspace,
+                                 **_row("m3", START + timedelta(hours=5), session=SA)}) + "\n")
+    after = {m.member: m.messages for m in _read(home, members).members}
+    assert after["B1"] == before["B1"] + 1
+    assert after["B2"] == before["B2"]
+
+
+def test_a_final_line_still_being_written_is_not_read_yet(team):
+    home, members = team
+    path = next((home / ".claude" / "projects").rglob(f"{SA}.jsonl"))
+    before = {m.member: m for m in _read(home, members).members}["B1"]
+    with path.open("a") as stream:  # half a JSON row, no newline: Claude Code is writing it now
+        stream.write('{"type": "assistant", "sessionId": "')
+    during = {m.member: m for m in _read(home, members).members}["B1"]
+    assert (during.messages, during.unknown_reasons) == (before.messages, [])  # not format_unknown
+
+
+def test_a_later_window_is_answered_from_the_same_parse(team, monkeypatch):
+    home, members = team
+    calls = _counting_loads(monkeypatch)
+    _read(home, members)
+    parsed = calls["n"]
+    later = reader.read_claude_usage(START + timedelta(hours=1, minutes=30), END, members, home=home, uid=os.getuid())
+    assert calls["n"] == parsed
+    assert {m.member: m.messages for m in later.members}["B1"] == 1  # only m2 is inside the later window
