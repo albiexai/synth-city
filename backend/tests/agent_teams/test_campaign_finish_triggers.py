@@ -14,6 +14,7 @@ from app.services import campaign_ask_service as asks
 from app.services import campaign_finish_service as finish
 from app.services import campaign_snapshot_service as snapshots
 from app.services import provider_upgrade
+from app.models.schemas import MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
 from tests.agent_teams.test_campaign_asks import _answer, _ask, _supervisor_reply
 from tests.agent_teams.test_campaign_asks import team as team
@@ -334,6 +335,11 @@ async def test_finishing_page_shows_one_unanswered_view_and_the_run_deadline(db,
     for member in (team.leader, team.v1):
         await _answer(db, roots[f"member:{member.id}"], member)
     await _supervisor_reply(db, roots[f"supervisor:{team.actor.id}"], team.actor)
+    # V1 review 557: an ordinary note in V2's thread, on the pinned version, is not an answer (the freeze ignores it).
+    note = await agent_mail_service.send_message(db, MailMessageCreate(
+        kind="message", thread_root_id=roots[f"member:{team.v2.id}"], sender_member_id=team.v2.id,
+        body_markdown="A note, not my view."))
+    assert (await db.get(MailMessage, note.id)).payload["snapshot_version_id"] == (await finish.staged_snapshot(db, campaign.id)).id
     finishing = (await page(campaign))["finishing"]
     staged = await finish.staged_snapshot(db, campaign.id)
     assert finishing["deadline_at"] == run.deadline_at.isoformat()
@@ -343,6 +349,13 @@ async def test_finishing_page_shows_one_unanswered_view_and_the_run_deadline(db,
     roles = {key: (await db.get(MailMessage, request_id)).payload["role"] for key, request_id in roots.items()}
     assert finishing["views"] == [
         {"role": roles[key], "name": names[key], "answered": key != f"member:{team.v2.id}"} for key in roots]
+    # V1 review 557: a time limit that the Director changes while finishing reaches the page as the persisted deadline.
+    default = run.deadline_at  # run_for refreshes this same object
+    changed = await client.patch(path(campaign) + "/time-limit", json={"duration_seconds": 14400})
+    assert changed.status_code == 200, changed.text
+    extended = (await run_for(db, campaign)).deadline_at
+    assert extended != default
+    assert (await page(campaign))["finishing"]["deadline_at"] == extended.isoformat()
 
 
 async def test_finishing_page_status_is_null_after_freeze_now(db, team, client, page, live_member):
