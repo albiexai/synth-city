@@ -8,5 +8,22 @@
   "supervisor_read": {
     "method": "GET",
     "path": "/api/v1/agent-teams/presets/{preset_id}/summary"
+  },
+  "verifier_body": {
+    "role": "verifier",
+    "member_id": 3,
+    "director_question": "Why?"
+  },
+  "verifier_roster_read": {
+    "method": "GET",
+    "path": "/api/v1/agent-mail/team"
+  },
+  "verifier_roles_read": {
+    "method": "GET",
+    "path": "/api/v1/agent-teams/presets/{preset_id}/github-scopes"
+  },
+  "verifier_slots_read": {
+    "method": "GET",
+    "path": "/api/v1/agent-teams/presets/{preset_id}"
   }
 }
