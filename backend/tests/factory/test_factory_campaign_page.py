@@ -1,5 +1,5 @@
 """#1253 piece 1: the read-only snapshot route behind the live campaign page."""
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -9,14 +9,17 @@ from sqlalchemy.exc import OperationalError
 from app.api.v1 import factory as factory_api
 from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey
 from app.services import campaign_snapshot_service as snapshots
-from tests.agent_teams.test_campaign_record import db, world  # noqa: F401  (fixtures)
-from tests.factory.test_factory_campaign_health import (  # noqa: F401  (fixtures and helpers)
-    CUTOFF, START, _campaign, _finish, _snapshot, client, fresh_cache,
-)
+from tests.agent_teams.test_campaign_record import FakeGithub, _issue, _stopped
+from tests.agent_teams.test_campaign_record import db as db
+from tests.agent_teams.test_campaign_record import world as world
+from tests.agent_teams.test_campaign_snapshot import _deliver
+from tests.factory.test_factory_campaign_health import CUTOFF, START, _campaign, _finish, _snapshot
+from tests.factory.test_factory_campaign_health import client as client
+from tests.factory.test_factory_campaign_health import fresh_cache as fresh_cache
 
 pytestmark = pytest.mark.asyncio
 PATH = "/api/v1/factory/campaigns"
-LATER_SECTIONS = ("time_went", "flow", "size", "ci", "friction")
+LATER_SECTIONS = ("time_went", "flow", "size", "ci", "friction", "lessons")
 
 
 def _s(name, value):
@@ -55,6 +58,60 @@ async def test_a_live_campaign_returns_its_header_and_the_full_snapshot(db, worl
     assert (snapshot["campaign_id"], snapshot["as_of"]) == (campaign.id, CUTOFF.isoformat())
     assert snapshot["item_time"]["bands"][0]["median_seconds"] == 2280.0
     assert snapshot["bottlenecks"]["last_four_hours"]["label"] == "Last 4 hours"
+
+
+@pytest.mark.parametrize(("outcome", "ready"), [
+    ("closed", True), ("merged", True), ("deferred", True), ("superseded", True),
+    ("open", False), ("empty", False), ("unreadable", None),
+])
+async def test_finish_prompt_uses_the_campaign_membership_and_disposition(db, world, client, monkeypatch, outcome, ready):
+    campaign = await _campaign(db, world)
+    issue = _issue("a1", 1, state="closed" if outcome in {"closed", "unreadable"} else "open")
+    labelled = {"a1": [] if outcome == "empty" else [issue], "a2": []}
+    if outcome == "open":
+        labelled["a1"].append(_issue("a1", 2, state="closed"))
+    github = FakeGithub(labelled=labelled, broken=["a2"] if outcome == "unreadable" else [])
+    monkeypatch.setattr(factory_api, "github_client", github)
+    at = START + timedelta(hours=1)
+    item_id = world.items[("a1", 1)]
+    if outcome == "merged":
+        await _deliver(db, item_id, at)
+    elif outcome in {"deferred", "superseded"}:
+        await _stopped(db, item_id, outcome, at, target_milestone="Next release", superseding_pr_number=77)
+
+    data = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
+    assert data["ready_to_finish"] is ready
+    assert github.read == ["a1", "a2"]  # the prompt uses the snapshot's observation
+
+
+async def test_live_prompt_does_not_reuse_a_historical_snapshot_without_readiness(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    github = FakeGithub(labelled={"a1": [_issue("a1", 1, "closed")]})
+    monkeypatch.setattr(factory_api, "github_client", github)
+    historical = await snapshots.build_snapshot(db, campaign, github, as_of=datetime.now(UTC))
+    assert historical.ready_to_finish is None
+    assert (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()["ready_to_finish"] is True
+
+
+async def test_a_finished_repository_cannot_trigger_the_campaign_finish_prompt(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    github = FakeGithub(labelled={"a1": [_issue("a1", 1, "closed")], "a2": [_issue("a2", 3)]})
+    monkeypatch.setattr(factory_api, "github_client", github)
+    url = f"{PATH}/{campaign.id}/snapshot"
+    filtered = (await client.get(url, params={"repository": "o/a1"})).json()
+    assert filtered["scope"]["repository"] == "o/a1"
+    assert filtered["ready_to_finish"] is None
+    assert (await client.get(url)).json()["ready_to_finish"] is False
+
+
+async def test_finishing_and_frozen_campaigns_do_not_prompt(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    monkeypatch.setattr(factory_api, "github_client", FakeGithub(labelled={"a1": [_issue("a1", 1, "closed")]}))
+    campaign.status = "finishing"
+    await db.commit()
+    assert (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()["ready_to_finish"] is None
+    await _finish(db, campaign, _snapshot(campaign).model_dump(mode="json"))
+    assert (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()["ready_to_finish"] is None
 
 
 async def test_the_ci_and_friction_sections_are_present_when_recorded_and_null_when_not(db, world, client, monkeypatch):

@@ -65,6 +65,7 @@ class CampaignPageResponse(BaseModel):
     frozen_at: datetime | None  # when the frozen version was stored
     snapshot: snapshots.Snapshot | None
     reason: str | None  # why there is no snapshot: no_snapshot, snapshot_invalid or repository_view_not_stored
+    ready_to_finish: bool | None = None  # None when campaign-wide live readiness is unavailable
 
 
 async def _team(db, campaign: Campaign) -> CampaignPageTeam | None:
@@ -100,8 +101,9 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
                           else snapshots.build_snapshot(db, campaign, client, repository=repository))
         if repository is not None and snapshot.repositories:
             scope = scope.model_copy(update={"repository": snapshot.repositories[0].repo})
-        return CampaignPageResponse(campaign=header, scope=scope, source="live", frozen_at=None, snapshot=snapshot,
-                                    reason=None)
+        return CampaignPageResponse(
+            campaign=header, scope=scope, source="live", frozen_at=None, snapshot=snapshot, reason=None,
+            ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" else None)
     if repository is not None:  # a finished campaign has only its campaign-wide frozen version: never rebuilt or guessed
         try:
             stored = await snapshots.latest(db, campaign.id)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import datetime
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -248,6 +249,37 @@ async def finish_replies(db, request_ids: list[int], *, seal: bool = False) -> l
         if seal and root is not None and reply is None:
             root.request_status = "superseded"
     return replies
+
+
+async def frozen_lesson_mail(db, version: CampaignSnapshot, request_ids: list[int],
+                             reply_ids: list[int | None], *, cutoff: datetime
+                             ) -> tuple[list[snapshots.FrozenLessonSuggestion], list[snapshots.FrozenFinishView]]:
+    """Capture recorded-only suggestions and only the verified, sealed views of this finish batch."""
+    roots = {root.id: root for root in await db.scalars(_requests(version.campaign_id))}
+    replies = {reply.id: reply for reply in await db.scalars(
+        select(MailMessage).where(MailMessage.id.in_([reply_id for reply_id in reply_ids if reply_id is not None])))}
+    views = []
+    for request_id, reply_id in zip(request_ids, reply_ids, strict=True):
+        root = roots.get(request_id)
+        if root is None or root.payload["snapshot_version_id"] != version.id:
+            continue
+        reply = replies.get(reply_id) if reply_id is not None else None
+        if reply is not None and (reply.thread_root_id != root.id or _valid_reply(root, [reply]) is None):
+            reply = None
+        views.append(snapshots.FrozenFinishView(
+            request_id=request_id, role=root.payload["role"], agent_label=await _label(db, root.payload),
+            status="received" if reply is not None else "not_received",
+            body=reply.body_markdown if reply is not None else None))
+
+    lessons = await db.scalars(
+        select(MailMessage).where(
+            MailMessage.thread_root_id.in_(list(roots)), MailMessage.sender_type == "system",
+            MailMessage.delivery_key.startswith(LESSON_KEY_PREFIX), MailMessage.created_at <= cutoff,
+            MailMessage.payload["kind"].as_string() == "campaign_ask_lesson",
+            MailMessage.payload["campaign_id"].as_integer() == version.campaign_id,
+        ).order_by(MailMessage.id))
+    suggestions = [snapshots.FrozenLessonSuggestion(id=lesson.id, text=lesson.body_markdown) for lesson in lessons]
+    return suggestions, views
 
 
 async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None, client, actor: dict,

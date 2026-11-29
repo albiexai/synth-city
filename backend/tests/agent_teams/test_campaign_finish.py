@@ -145,7 +145,8 @@ async def test_first_freeze_survives_restart_and_keeps_early_open_issues(client,
             assert stored.finished_by == OPERATOR["actor_reference"]
             final = await snapshots.latest(restarted, campaign_id)
             assert final.version == 1
-            assert final.payload == staged.payload
+            assert final.payload | {"lessons": None} == staged.payload
+            assert final.payload["lessons"]["views"] == []
             assert final.payload["early_open_issues"] == [OPEN_ISSUE]
             versions = await restarted.scalars(select(CampaignSnapshot.version).where(
                 CampaignSnapshot.campaign_id == campaign_id).order_by(CampaignSnapshot.version))
