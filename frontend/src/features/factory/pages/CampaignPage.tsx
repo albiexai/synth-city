@@ -6,7 +6,7 @@ import { formatServerTime } from "@/lib/serverTime";
 import type { AgentTeamSummary } from "@/types/agentTeams";
 import type { CampaignAsk, CampaignPageResponse, CampaignSnapshot, RepositoryDetailResponse } from "@/types/factory";
 import { AgentViews } from "../components/campaign/AgentViews";
-import { AskDialog, type AskRole } from "../components/campaign/AskDialog";
+import { AskDialog, FROZEN_ASK, type AskRole } from "../components/campaign/AskDialog";
 import { LessonDialog } from "../components/campaign/LessonDialog";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
@@ -26,6 +26,7 @@ import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
 import { useObservation, type ReadState } from "../reads";
 import { useOperatorKeyStored } from "../useOperatorKeyStored";
+import { readVerifiers, useVerifiers, type Verifier } from "../useVerifiers";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.
 
@@ -145,7 +146,7 @@ type Around = {
   failed?: string | null; // the read of this repository failed: a retryable state within the chosen scope
   asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views
   // #1535: Ask, only with a Director key, on a live or finishing campaign. ``supervisor``: the team has a binding.
-  ask?: { open: (role: AskRole, question?: string) => void; supervisor: boolean };
+  ask?: { open: (role: AskRole, question?: string, verifier?: Verifier) => void; supervisor: boolean; verifiers: Verifier[] };
   lesson?: (ask: CampaignAsk) => void; // #1537: Record a lesson, under the same gate as Ask
 };
 
@@ -202,7 +203,8 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
             diagnosis={data.source === "frozen"
               ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
               : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} onAsk={around.ask?.open} supervisor={around.ask?.supervisor} />} />
-          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role) => around.ask?.open(role))} onLesson={around.lesson} supervisor={around.ask?.supervisor} />}
+          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, "", verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
+            verifiers={around.ask?.verifiers} />}
         </>
       )}
     </div>
@@ -281,6 +283,32 @@ function PinnedCampaignPage({ campaignId, version }: { campaignId: string; versi
 // The route's own owner/name rule (backend campaign_page_service.REPOSITORY_PATTERN): only a value that fits it is sent.
 const usableRepository = (name: string) => name.length <= 200 && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name);
 
+const UNKNOWN_SUPERVISOR = "The Supervisor binding is not confirmed now. Ask is not available.";
+const UNKNOWN_VERIFIER = "This verifier is not confirmed now. Ask is not available.";
+const teamSummaryPath = (teamId: number) => `agent-teams/presets/${teamId}/summary`;
+type AskDraft = { id: number; campaignId: number; role: AskRole; question: string; verifier?: Verifier };
+
+function hasSupervisor(summary: AgentTeamSummary | null, teamId: number) {
+  return summary?.preset_id === teamId && (summary.supervisor_observation?.actor_id ?? null) !== null;
+}
+
+async function confirmAskAfterKey({ campaignId, role, verifier }: AskDraft, teamId: number | null) {
+  const read = await apiClient<CampaignPageResponse>(`factory/campaigns/${campaignId}/snapshot`, { cache: "no-store" }).catch(() => null);
+  if (read?.campaign?.id !== campaignId) return "The campaign could not be confirmed. Ask is not available.";
+  if (read.campaign.status === "finished") return FROZEN_ASK;
+  if (!read.snapshot || (read.campaign.status !== "active" && read.campaign.status !== "finishing")) {
+    return "The campaign could not be confirmed. Ask is not available.";
+  }
+  if (role === "leader") return null;
+  const reason = role === "supervisor" ? UNKNOWN_SUPERVISOR : UNKNOWN_VERIFIER;
+  if (teamId === null || read.campaign.team?.id !== teamId) return reason;
+  const eligible = role === "supervisor"
+    ? await apiClient<AgentTeamSummary>(teamSummaryPath(teamId), { cache: "no-store" })
+      .then((summary) => hasSupervisor(summary, teamId)).catch(() => false)
+    : await readVerifiers(teamId).then((list) => list.some((v) => v.memberId === verifier?.memberId)).catch(() => false);
+  return eligible ? null : reason;
+}
+
 export function CampaignPage() {
   const { campaignId = "" } = useParams();
   const [params] = useSearchParams();
@@ -313,7 +341,7 @@ function LiveCampaignPage() {
   // Each draft has an identity, so the end of a send clears only the draft that started it (a late answer of an earlier
   // campaign must not close the dialog that is open now).
   const drafts = useRef(0);
-  const [asking, setAsking] = useState<{ id: number; campaignId: number; role: AskRole; question: string } | null>(null);
+  const [asking, setAsking] = useState<AskDraft | null>(null);
   // A draft belongs to the campaign where it opened: going to another campaign (Back, a link) drops it. React renders
   // again at once, so the other campaign's page never shows the dialog.
   if (asking && asking.campaignId !== campaignNumber) setAsking(null);
@@ -326,9 +354,12 @@ function LiveCampaignPage() {
   const canAsk = keyStored && hasSnapshot && status !== undefined && status !== "finished";
   // Design section 6: Ask the Supervisor only for a team with a binding. The binding is the current team's own summary
   // saying so. No team, no summary, a failed read or another team's summary is unknown, and unknown is not a binding.
-  const summary = useObservation<AgentTeamSummary>(canAsk && teamId !== null ? `agent-teams/presets/${teamId}/summary` : null);
-  const supervisorBound = teamId !== null && summary.data?.preset_id === teamId && (summary.data.supervisor_observation?.actor_id ?? null) !== null
+  const summary = useObservation<AgentTeamSummary>(canAsk && teamId !== null ? teamSummaryPath(teamId) : null);
+  const supervisorBound = teamId !== null && hasSupervisor(summary.data, teamId)
     && summary.error === null; // the shared read keeps old data after a failed refresh: only a read that succeeded now counts
+  // #1536: the verifiers that can be asked (none while the roster is unknown). The header Refresh reads the roster again.
+  const [rosterTick, setRosterTick] = useState(0);
+  const verifiers = useVerifiers(teamId, canAsk, rosterTick);
   const resolved = detail.data ? `${detail.data.repository.github.owner}/${detail.data.repository.github.name}` : null;
   useEffect(() => {
     if (!resolved) return;
@@ -367,7 +398,10 @@ function LiveCampaignPage() {
   const { refresh: refreshWhole, ...wholeState } = whole;
   const { refresh: refreshRepo, ...repoState } = repo;
   const { refresh: refreshAsks, ...asksState } = asks;
-  const onRefresh = () => void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined, refreshAsks()]);
+  const onRefresh = () => {
+    setRosterTick((tick) => tick + 1);
+    void Promise.all([refreshWhole(), chosen ? refreshRepo() : undefined, resolving ? detail.refresh() : undefined, refreshAsks()]);
+  };
   const state = showRepository ? repoState : wholeState;
   const shown = option ?? chosen;
   const scoped = showRepository && !repoState.data;
@@ -378,7 +412,8 @@ function LiveCampaignPage() {
         waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
         failed: !resolving && scoped && repoState.error ? shown : null,
         ask: canAsk && campaignNumber !== null
-          ? { open: (role, question = "") => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question }), supervisor: supervisorBound } : undefined,
+          ? { open: (role, question = "", verifier) => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question, verifier }),
+              supervisor: supervisorBound, verifiers } : undefined,
         // A frozen page stays read-only: a lesson recorded after the freeze would not reach its lessons.
         lesson: canAsk && campaignNumber !== null ? (ask) => setRecording({ id: ++drafts.current, campaignId: campaignNumber, ask }) : undefined,
       }} />
@@ -392,9 +427,11 @@ function LiveCampaignPage() {
           onReread={() => void refreshAsks()} />
       )}
       {asking && (
-        <AskDialog campaignId={asking.campaignId} role={asking.role} initialQuestion={asking.question} repository={showRepository ? shown : null}
-          unavailable={status === "finished" ? "This campaign is frozen. Ask is not available."
-            : asking.role === "supervisor" && canAsk && !supervisorBound ? "The Supervisor binding is not confirmed now. Ask is not available." : null}
+        <AskDialog key={asking.id} campaignId={asking.campaignId} role={asking.role} verifier={asking.verifier} initialQuestion={asking.question}
+          repository={showRepository ? shown : null} frozen={status === "finished"}
+          unavailable={asking.role === "supervisor" && canAsk && !supervisorBound ? UNKNOWN_SUPERVISOR
+            : asking.role === "verifier" && canAsk && !verifiers.some((v) => v.memberId === asking.verifier?.memberId) ? UNKNOWN_VERIFIER : null}
+          confirmAfterKey={() => confirmAskAfterKey(asking, teamId)}
           onClose={() => setAsking((now) => (now?.id === asking.id ? null : now))}
           onSent={() => setAsking((now) => (now?.id === asking.id ? null : now))} /* a successful write already refreshes the shared reads */
           onUnknown={() => void refreshAsks()} />

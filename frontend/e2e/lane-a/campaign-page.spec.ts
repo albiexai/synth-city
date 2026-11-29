@@ -44,6 +44,10 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
   await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
   // #1535: with a Director key the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
   await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
+  // #1536: with a Director key the page reads the Mail roster, the scopes and the slots for the verifiers. None here: no verifier Ask.
+  await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members: [] } }))
+  await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
+  await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({ json: { id: 9, slots: [] } }))
   await page.goto('/insights/retrospectives/41')
   await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
 }
@@ -198,6 +202,10 @@ test('@active with a repository chosen whose snapshot fails, no whole-campaign F
   await page.route(ASK_LIST, route => route.fulfill({ json: [] }))
   // #1535: with a Director key the page reads the team summary for the Supervisor binding. Unknown here: no Supervisor Ask.
   await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
+  // #1536: with a Director key the page reads the Mail roster, the scopes and the slots for the verifiers. None here: no verifier Ask.
+  await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members: [] } }))
+  await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
+  await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({ json: { id: 9, slots: [] } }))
   await page.goto('/insights/retrospectives/41')
   await enterDirectorKey(page)
   await expect(page.getByRole('button', { name: 'Finish campaign…' })).toBeVisible()
@@ -497,5 +505,45 @@ for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [
     await page.keyboard.press('Escape')
     await expect(dialog).toBeHidden()
     await fits(page, region)
+  })
+}
+
+// #1536, V1 of #1553: a long verifier name stays inside its Ask button, and the button inside its card, also for Ask again.
+const LONG_VERIFIER = 'V2 Release Candidate Integration and Deployment Verification Reviewer'
+const verifierAsk = {
+  id: 30, campaign_id: 41, role: 'verifier', agent_key: 'member:4', agent_label: LONG_VERIFIER, status: 'answered', director_question: 'Why?',
+  created_at: '2026-11-28T14:05:00', referenced_version_id: 7, referenced_version: 3, page_link: '/x', calculation_version: 'v12', current_version_id: 7,
+  version_changed: false, stale: false, metrics_unchanged: true, state: 'known', unknown_reason: null, lesson: null,
+  reply: { id: 1030, body: 'The queue was the limit.', created_at: '2026-11-28T14:11:00', snapshot_version_id: 7 },
+}
+for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
+  test(`@active a long verifier name wraps inside the Ask button and its card at ${width} px in the ${theme} theme`, async ({ page }) => {
+    await page.setViewportSize({ width, height: width > 600 ? 900 : 844 })
+    await useTheme(page, theme)
+    const members = [
+      { id: 3, display_name: 'V1 Short', role: 'verifier', team_preset_id: 9, team_slot_id: 3 },
+      { id: 4, display_name: LONG_VERIFIER, role: 'verifier', team_preset_id: 9, team_slot_id: 4 },
+    ]
+    await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: SNAPSHOT }))
+    await page.route(ASK_LIST, route => route.fulfill({ json: [verifierAsk] }))
+    await page.route('**/api/v1/agent-teams/presets/*/summary', route => route.fulfill({ json: { preset_id: 9, supervisor_observation: null } }))
+    await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members } }))
+    await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
+    await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({ json: { id: 9, slots: [{ id: 3, role: 'verifier', enabled: true }, { id: 4, role: 'verifier', enabled: true }] } }))
+    await page.goto('/insights/retrospectives/41')
+    await enterDirectorKey(page)
+    const again = page.getByRole('button', { name: `Ask ${LONG_VERIFIER} again`, exact: true })
+    await expect(again).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Ask V1 Short', exact: true })).toBeVisible()
+    for (const button of await page.getByRole('region', { name: "Agents' views" }).getByRole('button', { name: /^Ask / }).all()) {
+      const box = await button.boundingBox()
+      const card = await button.locator('xpath=ancestor::article[1]').boundingBox()
+      expect(box && card, 'the button and its card are laid out').toBeTruthy()
+      expect(box!.x, 'left edge inside the card').toBeGreaterThanOrEqual(card!.x - 0.5)
+      expect(box!.x + box!.width, 'right edge inside the card').toBeLessThanOrEqual(card!.x + card!.width + 0.5)
+      expect(await button.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'the label is not clipped').toBe(true)
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'the page does not scroll sideways').toBe(true)
+    expect(await contrastFailures(page.getByRole('region', { name: "Agents' views" }))).toEqual([])
   })
 }
