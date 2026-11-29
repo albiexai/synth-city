@@ -204,7 +204,7 @@ async def test_bottlenecks_use_campaign_members_and_carry_the_same_attribution_g
     whole, recent = snapshot.bottlenecks.whole_campaign, snapshot.bottlenecks.last_four_hours
     assert whole.credited_seconds == recent.credited_seconds == 30 * MIN
     assert whole.items == recent.items == 2
-    assert (whole.coverage, whole.state) == ("partial", "unknown")
+    assert (whole.coverage, whole.state) == ("partial", "below_thresholds")  # #1565 audit B3: never "unknown" here
     assert "no_attempt_recorded" in whole.unknown_reasons
     assert (whole.largest_observed.stage, whole.largest_observed.credited_seconds,
             whole.largest_observed.items) == ("effort", 10 * MIN, 1)

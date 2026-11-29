@@ -163,13 +163,20 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
         row._class_exact = dict(classes[key])
         row._class_items = {correction: len(issues) for correction, issues in class_issues[key].items()}
         rows.append(row)
-    ranked = [row for row in rows if row.items >= MINIMUM_ITEMS and (
-        row.share >= MINIMUM_SHARE or isclose(row.share, MINIMUM_SHARE, rel_tol=1e-12))]
+    def qualifies(items: int, share: float) -> bool:
+        return items >= MINIMUM_ITEMS and (share >= MINIMUM_SHARE or isclose(share, MINIMUM_SHARE, rel_tol=1e-12))
+
+    ranked = [row for row in rows if qualifies(row.items, row.share)]
+    # #1565 audit B3 (design §5): under partial coverage the recorded stages are lower bounds; when none of them, nor
+    # time whose actor is unknown, reaches the thresholds, the window says so and names its largest stage, with its
+    # coverage. Nothing recorded, or unnamed time that would qualify, stays unknown.
+    below = coverage == "full" or bool(rows) and not any(
+        qualifies(len(samples[key]), totals[key] / denominator) for key in totals if key[2] == "unknown")
     return BottleneckWindow(
         window=window, label=label, started_at=_utc(start), as_of=_utc(as_of), coverage=coverage,
         unknown_reasons=sorted(reasons),
         items=len(observed_items) if known_time else None, credited_seconds=denominator if known_time else None,
-        state="ranked" if ranked else ("below_thresholds" if coverage == "full" else "unknown"),
+        state="ranked" if ranked else ("below_thresholds" if below else "unknown"),
         stages=ranked, largest_observed=rows[0] if rows else None)
 
 

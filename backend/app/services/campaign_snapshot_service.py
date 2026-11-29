@@ -90,7 +90,8 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v14 (#1565, 4.4.1 retrospective audit): an automatic merge's untimed fact is dated by its PR's facts or the item's
 # auto_merged_at and joined to its PR, and ends its attempt; item time starts at the first dispatch; a required gate
 # check counts from its workflow run's first job; skipped check runs are dropped; a measured zero whose only gap is
-# the time before recording is a partial lower bound
+# the time before recording is a partial lower bound; a bottleneck window under partial coverage can be below the
+# thresholds
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
