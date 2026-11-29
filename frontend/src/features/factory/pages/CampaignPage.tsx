@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { ApiHttpError } from "@/lib/api";
@@ -219,7 +219,10 @@ export function CampaignPage() {
   // #1535: Ask is a Director action on a live or finishing campaign; a frozen page shows its asks read only.
   const keyStored = useOperatorKeyStored();
   const campaignNumber = valid ? Number(campaignId) : null;
-  const [asking, setAsking] = useState<{ campaignId: number; role: AskRole; question: string } | null>(null);
+  // Each draft has an identity, so the end of a send clears only the draft that started it (a late answer of an earlier
+  // campaign must not close the dialog that is open now).
+  const drafts = useRef(0);
+  const [asking, setAsking] = useState<{ id: number; campaignId: number; role: AskRole; question: string } | null>(null);
   // A draft belongs to the campaign where it opened: going to another campaign (Back, a link) drops it. React renders
   // again at once, so the other campaign's page never shows the dialog.
   if (asking && asking.campaignId !== campaignNumber) setAsking(null);
@@ -230,7 +233,8 @@ export function CampaignPage() {
   // Design section 6: Ask the Supervisor only for a team with a binding. The binding is the current team's own summary
   // saying so. No team, no summary, a failed read or another team's summary is unknown, and unknown is not a binding.
   const summary = useObservation<AgentTeamSummary>(canAsk && teamId !== null ? `agent-teams/presets/${teamId}/summary` : null);
-  const supervisorBound = teamId !== null && summary.data?.preset_id === teamId && (summary.data.supervisor_observation?.actor_id ?? null) !== null;
+  const supervisorBound = teamId !== null && summary.data?.preset_id === teamId && (summary.data.supervisor_observation?.actor_id ?? null) !== null
+    && summary.error === null; // the shared read keeps old data after a failed refresh: only a read that succeeded now counts
   const resolved = detail.data ? `${detail.data.repository.github.owner}/${detail.data.repository.github.name}` : null;
   useEffect(() => {
     if (!resolved) return;
@@ -280,12 +284,15 @@ export function CampaignPage() {
         waiting: resolving ? "Resolving the repository of this filter…" : scoped && !repoState.error ? `Recalculating for ${shown}…` : null,
         failed: !resolving && scoped && repoState.error ? shown : null,
         ask: canAsk && campaignNumber !== null
-          ? { open: (role, question = "") => setAsking({ campaignId: campaignNumber, role, question }), supervisor: supervisorBound } : undefined,
+          ? { open: (role, question = "") => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question }), supervisor: supervisorBound } : undefined,
       }} />
       {asking && (
         <AskDialog campaignId={asking.campaignId} role={asking.role} initialQuestion={asking.question} repository={showRepository ? shown : null}
-          readOnly={status === "finished"}
-          onClose={() => setAsking(null)} onSent={() => setAsking(null)} /* a successful write already refreshes the shared reads */ onUnknown={() => void refreshAsks()} />
+          unavailable={status === "finished" ? "This campaign is frozen. Ask is not available."
+            : asking.role === "supervisor" && canAsk && !supervisorBound ? "The Supervisor binding is not confirmed now. Ask is not available." : null}
+          onClose={() => setAsking((now) => (now?.id === asking.id ? null : now))}
+          onSent={() => setAsking((now) => (now?.id === asking.id ? null : now))} /* a successful write already refreshes the shared reads */
+          onUnknown={() => void refreshAsks()} />
       )}
     </>
   );

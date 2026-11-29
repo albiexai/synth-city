@@ -350,6 +350,82 @@ describe("a draft belongs to the campaign where it opened", () => {
   });
 });
 
+// Revision review 140: a late send, a failed refresh of the binding, and an open Supervisor dialog after an unbinding.
+describe("what a late answer and a changing binding do", () => {
+  const supervisorAsks = () => screen.queryAllByRole("button", { name: /Ask the Supervisor/ });
+  const refresh = async () => { await act(async () => { document.dispatchEvent(new Event("visibilitychange")); await Promise.resolve(); }); };
+  const goTo = (path: string) => act(() => { window.history.pushState({}, "", path); window.dispatchEvent(new PopStateEvent("popstate")); });
+
+  it("keeps the next campaign's open dialog and its text when an earlier campaign's send succeeds late", async () => {
+    let release: (response: Response) => void = () => undefined;
+    const other = { ...live, campaign: { ...campaign, id: 42, selector: "label:other" }, snapshot: { ...snapshot, campaign_id: 42 } };
+    const fixture = serve({ pages: { 42: other }, post: () => new Promise<Response>((resolve) => { release = resolve; }) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    fireEvent.click(within(await dialog()).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(fixture.posted).toHaveLength(1));
+    goTo("/insights/retrospectives/42");
+    expect(await screen.findByRole("heading", { name: /label:other/ })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    type(await dialog(), "The question for the second campaign");
+    await act(async () => { release(jsonResponse(ask(20, "member:1", "L1", "leader", { status: "open", reply: null }), 201)); await Promise.resolve(); });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(within(screen.getByRole("dialog")).getByLabelText("Your question (optional)")).toHaveValue("The question for the second campaign");
+    expect(fixture.posted).toHaveLength(1);
+  });
+
+  it("takes every Supervisor Ask away when a refresh of the binding fails, keeps the Leader Ask and brings them back on recovery", async () => {
+    let answer: (id: number) => Response = bound;
+    serve({ summary: (id) => answer(id) });
+    mount();
+    expect(await screen.findByRole("button", { name: "Ask the Supervisor" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask the Supervisor about this" })).toBeInTheDocument();
+    answer = () => jsonResponse({ detail: "unavailable" }, 503);
+    await refresh();
+    await waitFor(() => expect(supervisorAsks()).toHaveLength(0));
+    expect(screen.getByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Ask the Leader about this" })).toBeInTheDocument();
+    answer = bound;
+    await refresh();
+    await waitFor(() => expect(supervisorAsks()).toHaveLength(2));
+  });
+
+  it("turns Send off in an open Supervisor dialog when a refresh confirms that the team is unbound, and posts nothing", async () => {
+    let answer: (id: number) => Response = bound;
+    const fixture = serve({ summary: (id) => answer(id) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Supervisor" }));
+    const dlg = await dialog();
+    type(dlg, "A draft");
+    expect(within(dlg).getByRole("button", { name: "Send" })).toBeEnabled();
+    answer = unbound;
+    await refresh();
+    await waitFor(() => expect(within(dlg).getByRole("button", { name: "Send" })).toBeDisabled());
+    expect(dlg).toHaveTextContent("The Supervisor binding is not confirmed now. Ask is not available.");
+    fireEvent.click(within(dlg).getByRole("button", { name: "Send" }));
+    expect(fixture.posted).toEqual([]);
+  });
+
+  it("does the same when a refresh of the binding fails, and leaves an open Leader dialog alone", async () => {
+    let answer: (id: number) => Response = bound;
+    const fixture = serve({ summary: (id) => answer(id) });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Supervisor" }));
+    const dlg = await dialog();
+    answer = () => jsonResponse({ detail: "unavailable" }, 503);
+    await refresh();
+    await waitFor(() => expect(within(dlg).getByRole("button", { name: "Send" })).toBeDisabled());
+    expect(fixture.posted).toEqual([]);
+    fireEvent.click(within(dlg).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    const leader = await dialog();
+    expect(within(leader).getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(leader).not.toHaveTextContent("binding is not confirmed");
+  });
+});
+
 describe("the dialog says what the ask covers", () => {
   it("names the whole campaign, not the chosen repository, in a repository view, and says nothing of it otherwise", async () => {
     const view = { ...live, scope: { kind: "repository", repository: "o/a1", team_wide: ["cost"] } };
