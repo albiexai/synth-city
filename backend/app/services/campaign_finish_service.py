@@ -80,6 +80,16 @@ async def _recorded_state(db, campaign_id, status):
     return _state(campaign_id, status, staged.payload["early_open_issues"], staged.id)
 
 
+async def finishing_status(db: AsyncSession, campaign_id: int) -> dict | None:
+    """#1530: while finishing, when the final snapshot was taken, when the page freezes and who has answered."""
+    staged = await staged_snapshot(db, campaign_id)
+    run = await db.get(CampaignFinishRun, campaign_id)
+    if staged is None or run is None:
+        return None
+    return {"snapshot_taken_at": staged.created_at, "deadline_at": run.deadline_at,
+            "views": await asks.finish_views(db, run.request_ids)}
+
+
 async def preview(db: AsyncSession, campaign_id: int, client) -> dict:
     campaign = await _campaign(db, campaign_id)
     if campaign.status != "active":

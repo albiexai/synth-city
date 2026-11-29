@@ -310,3 +310,67 @@ async def test_only_owned_campaign_ask_roots_are_listed_or_superseded(db, team, 
     await db.refresh(copy)
     assert copy.request_status == "pending"
     assert copy.id not in [view.id for view in await asks.list_asks(db, campaign, github)]
+
+
+# #1530: the finishing status on the campaign page snapshot, read only. The page reads GitHub through the factory route.
+@pytest_asyncio.fixture
+async def page(client, github, monkeypatch):
+    from app.api.v1 import factory as factory_api
+
+    monkeypatch.setattr(factory_api, "github_client", github)
+
+    async def read(campaign, **params):
+        response = await client.get(f"/api/v1/factory/campaigns/{campaign.id}/snapshot", params=params)
+        assert response.status_code == 200, response.text
+        return response.json()
+    return read
+
+
+async def test_finishing_page_shows_one_unanswered_view_and_the_run_deadline(db, team, client, page, live_member):
+    campaign = team.campaign
+    assert (await start(client, campaign)).status_code == 200
+    run = await run_for(db, campaign)
+    roots = {root.payload["agent_key"]: root.id for root in [await db.get(MailMessage, i) for i in run.request_ids]}
+    for member in (team.leader, team.v1):
+        await _answer(db, roots[f"member:{member.id}"], member)
+    await _supervisor_reply(db, roots[f"supervisor:{team.actor.id}"], team.actor)
+    finishing = (await page(campaign))["finishing"]
+    staged = await finish.staged_snapshot(db, campaign.id)
+    assert finishing["deadline_at"] == run.deadline_at.isoformat()
+    assert finishing["snapshot_taken_at"] == staged.created_at.isoformat()
+    names = {f"member:{team.leader.id}": "L1", f"member:{team.v1.id}": "V1", f"member:{team.v2.id}": "V2",
+             f"supervisor:{team.actor.id}": "Supervisor"}
+    roles = {key: (await db.get(MailMessage, request_id)).payload["role"] for key, request_id in roots.items()}
+    assert finishing["views"] == [
+        {"role": roles[key], "name": names[key], "answered": key != f"member:{team.v2.id}"} for key in roots]
+
+
+async def test_finishing_page_status_is_null_after_freeze_now(db, team, client, page, live_member):
+    campaign = team.campaign
+    assert (await start(client, campaign)).status_code == 200
+    assert (await page(campaign))["finishing"] is not None
+    assert (await client.post(path(campaign) + "/freeze-now")).status_code == 200
+    frozen = await page(campaign)
+    assert frozen["campaign"]["status"] == "finished" and frozen["finishing"] is None
+
+
+async def test_finishing_page_status_is_null_for_active_and_repository_reads(db, team, client, page, live_member):
+    campaign = team.campaign
+    assert (await page(campaign))["finishing"] is None
+    assert (await start(client, campaign)).status_code == 200
+    assert (await page(campaign, repository="o/a1"))["finishing"] is None
+    assert (await page(campaign))["finishing"] is not None
+
+
+async def test_finishing_page_read_writes_and_seals_nothing(db, team, client, page, live_member):
+    campaign = team.campaign
+    assert (await start(client, campaign)).status_code == 200
+
+    async def mail_state():
+        rows = (await db.execute(select(MailMessage.id, MailMessage.request_status)
+                                 .execution_options(populate_existing=True))).all()
+        return sorted(rows)
+    before = await mail_state()
+    for _ in range(2):
+        assert (await page(campaign))["finishing"]["views"]
+    assert await mail_state() == before
