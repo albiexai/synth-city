@@ -125,6 +125,7 @@ test('@active with a repository chosen whose snapshot fails, no whole-campaign F
   const repositories = ['o/app', 'o/docs'].map(repo => ({ repo, issues: 1, complete: true, reason: null }))
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: { ...READY, snapshot: { ...READY.snapshot, repositories } } }))
   await page.route(REPOSITORY, route => route.fulfill({ status: 503, json: { detail: 'unavailable' } }))
+  await page.route('**/api/v1/factory/campaigns/41/asks', route => route.fulfill({ json: [] }))
   await page.goto('/insights/retrospectives/41')
   await enterDirectorKey(page)
   await expect(page.getByRole('button', { name: 'Finish campaign…' })).toBeVisible()
