@@ -87,9 +87,9 @@ def _key(item, launch):
 
 
 async def _ev(db, kind, at, *, item=None, team=None, op=None, request_id=None, revision_id=None, after=None,
-              snapshot=None, outcome=None, fact_source=None):
+              snapshot=None, outcome=None, fact_source=None, timed=True):
     await audit.record_event(
-        db, event_kind=kind, source="test", occurred_at=at, fact_time=at, fact_source=fact_source,
+        db, event_kind=kind, source="test", occurred_at=at, fact_time=at if timed else None, fact_source=fact_source,
         actor=audit.derive_actor(actor_kind="system"), item_id=item.id if item else None, team_preset_id=team,
         request_id=request_id, revision_id=revision_id, after_values=after, context_snapshot=snapshot,
         delivery_outcome=outcome, action_outcome="applied", operation_id=op, correlation_id=op)
@@ -114,11 +114,12 @@ async def _revision(db, item, nonce, owner=OWNER, number=0):
     return row
 
 
-async def _bound(db, item, launch, revision, at, *, kind="delivery_evidence", merged=False):
-    """A revision-bound audit event (evidence E2): its revision row holds the nonce, its context the launch."""
+async def _bound(db, item, launch, revision, at, *, kind="delivery_evidence", merged=False, timed=True):
+    """A revision-bound audit event (evidence E2): its revision row holds the nonce, its context the launch. An
+    untimed merge is the automatic merge's fact: GitHub's merge response carries no merge time (#1565 audit §0)."""
     key = _key(item, launch)
     await _ev(db, kind, at, item=item, revision_id=revision.id, outcome="delivered" if merged else None,
-              fact_source="github_pull_request_merged" if merged else "test",
+              fact_source="github_pull_request_merged" if merged else "test", timed=timed,
               snapshot={"attempt": f"{key}:revision:{revision.id}", "launch_attempt": key})
 
 
@@ -433,6 +434,19 @@ async def test_a_failed_event_of_the_launch_ends_its_attempt(db):
               snapshot={"launch_attempt": _key(item, 1)})
     (attempt,) = (await _collect(db, team, as_of=60)).attempts
     assert attempt.window.end == _at(20)
+
+
+async def test_an_automatic_merge_without_a_merge_time_ends_its_attempt_at_its_record(db):
+    """#1565 audit §0 fix 1: the automatic merge's fact has no merge time and is recorded in the merge transaction, so
+    its record time ends the attempt. Before, only a timed merge did, and every merged item ran to the cutoff."""
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    rev = await _revision(db, item, "nonce-a")
+    await _bound(db, item, 1, rev, _at(60), merged=True, timed=False)
+    (attempt,) = (await _collect(db, team, as_of=600)).attempts
+    assert attempt.window.end == _at(60)
+    result = breakdown(attempt.window, attempt.intervals)
+    assert result.unaccounted_seconds == 60 * 60  # dispatch to merge, never merge to cutoff
 
 
 # V1 review 431: the campaign period, revision verdicts and head pairs

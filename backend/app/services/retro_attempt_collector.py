@@ -6,8 +6,8 @@ is #1419.
 
 The rules are the Supervisor's design answers on #1245 and the approved plan (2026-11-27):
 - An attempt is a ``work_lifecycle`` dispatched event, named by its launch key. Its window runs from the previous
-  attempt's end (the first attempt's from campaign membership, labelled) to its merge fact, its failed event, the next
-  dispatch or ``as_of``.
+  attempt's end (the first attempt's from campaign membership, labelled) to its merge fact (an untimed one at its
+  record time, #1565), its failed event, the next dispatch or ``as_of``.
 - The ledger never holds a nonce. A nonce maps to a launch only on persisted evidence: the item row's current nonce
   and launch, or an audit event whose revision row holds the nonce and whose attempt key names that revision and
   launch. Missing or conflicting evidence leaves every row of the nonce unattributed; nothing is placed by its time.
@@ -325,8 +325,10 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     boundary: dict[str, datetime] = {}
     for event in events:
         launch = (event.context_snapshot or {}).get("launch_attempt")
+        # #1565: an untimed merge (the automatic merge's: GitHub's merge response has no time) ends its attempt at its
+        # record, written in the merge transaction; before, only a timed merge did and the window ran to ``as_of``.
         merged = (event.event_kind == "delivery_evidence" and event.delivery_outcome == "delivered"
-                  and event.fact_source == "github_pull_request_merged" and event.fact_time is not None)
+                  and event.fact_source == "github_pull_request_merged")
         if launch and (merged or lifecycle(event, "failed")):
             boundary[launch] = min(boundary.get(launch, _when(event)), _when(event))
     launches = [e for e in events if lifecycle(e, "dispatched") and _naive(e.occurred_at) <= as_of]
