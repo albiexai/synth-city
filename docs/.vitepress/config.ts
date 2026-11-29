@@ -44,6 +44,8 @@ export default defineConfig({
     siteTitle: false,
 
     nav: [
+      // The docs are served under albiex.org/docs; this is the way back to the main site.
+      { text: '← albiex.org', link: 'https://albiex.org/', target: '_self', noIcon: true },
       { text: 'Guide', link: '/guide/' },
       { text: 'Features', link: '/features/dashboard' },
       { text: 'API Reference', link: '/api/' },
