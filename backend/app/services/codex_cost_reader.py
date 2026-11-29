@@ -7,9 +7,10 @@ each ``token_count`` event in ``[start, end)`` adds its increase over the event 
 its new total is new usage. Every total carries its event count. Usage of a rollout no member claims is unattributed,
 shown and never dropped, but only where the rollout's own working directory places it in a team workspace.
 
-The read is bounded and fails closed: a file that isn't the agents' own regular file, is writable by its group or by
-others (the Leader's rule for #1250: live rollouts, observed as mode 660, read unknown), is over the bound or fails to
-read; an unknown format; a missing session; or a model without a dated price reads unknown with a reason, never zero.
+The read is bounded and fails closed: a file that isn't the agents' own regular file, is writable by others, or by its
+group unless that group is the agent's own private group with no other member (#1565, the Director's decision, which
+replaces the Leader's rule for #1250 that read the live rollouts, observed as mode 660 and 664, as unknown), is over
+the bound or fails to read; an unknown format; a missing session; or a model without a dated price reads unknown with a reason, never zero.
 The report types are #1249's; the cost headline that reads them is #1488.
 """
 from __future__ import annotations
@@ -22,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+from app.services import claude_cost_reader
 from app.services.claude_cost_reader import (
     MAX_BYTES,
     CostReport,
@@ -207,7 +209,7 @@ def _lines(path: Path, uid: int, max_bytes: int):
         raise _Unknown("native_log_unreadable") from None
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or claude_cost_reader.writable_by_others(info, uid):
             raise _Unknown("native_log_unreadable")
         if info.st_size > max_bytes:
             raise _Unknown("native_log_unreadable")

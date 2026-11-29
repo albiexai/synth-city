@@ -3,13 +3,16 @@
 Follows the #1248 spike's reader rules. Each assistant message counts once, at its first row's time, and only inside
 the window. A session counts for a member only when it is the session the product recorded for that member's launch;
 every other session in the team's folders is unattributed usage, shown and never dropped. The read is bounded and
-fails closed: a file that can't be read safely, an unknown format, a missing session or a model without a dated price
+fails closed: a file that can't be read safely (anyone but the agent user can write it; group write is safe only under
+the agent's own private group, #1565), an unknown format, a missing session or a model without a dated price
 reads unknown with a reason, never zero. Codex members are #1250's.
 """
 from __future__ import annotations
 
+import grp
 import json
 import os
+import pwd
 import stat
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -206,6 +209,23 @@ def clear_cache() -> None:
     _FACTS_CACHE.clear()
 
 
+def _private_group(gid: int, uid: int) -> bool:
+    """#1565 (the Director's decision): the agent user's own primary group, with no member but the agent and no other
+    user's primary group. Group write there grants nobody else anything. An unknown user or group is not private."""
+    try:
+        user, group = pwd.getpwuid(uid), grp.getgrgid(gid)
+    except KeyError:
+        return False
+    return (user.pw_gid == gid and set(group.gr_mem) <= {user.pw_name}
+            and all(other.pw_gid != gid or other.pw_uid == uid for other in pwd.getpwall()))
+
+
+def writable_by_others(info: os.stat_result, uid: int) -> bool:
+    """Whether anyone but the agent user can write the file: write by others always, group write unless the file's
+    group is the agent's own private group (#1565; live Codex rollouts are 660 or 664 under it)."""
+    return bool(info.st_mode & stat.S_IWOTH or info.st_mode & stat.S_IWGRP and not _private_group(info.st_gid, uid))
+
+
 def _lines(path: Path, uid: int, max_bytes: int):
     """The file's complete lines, streamed, with the identity they were read at. Only the agents' own regular file that
     nobody else can write, within the bound. A final line still being written (no newline yet) is not read."""
@@ -217,7 +237,7 @@ def _lines(path: Path, uid: int, max_bytes: int):
         raise _Unknown("native_log_unreadable") from None
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or writable_by_others(info, uid):
             raise _Unknown("native_log_unreadable")
         if info.st_size > max_bytes:
             raise _Unknown("native_log_unreadable")

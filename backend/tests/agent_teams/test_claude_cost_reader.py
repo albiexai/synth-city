@@ -140,7 +140,9 @@ def test_an_unpriced_model_shows_its_tokens_with_cost_unknown(tmp_path):
 
 
 @pytest.mark.parametrize("damage", ["symlink", "other_writable", "group_writable", "oversized", "unreadable"])
-def test_a_file_that_cannot_be_read_safely_is_unknown(tmp_path, damage):
+def test_a_file_that_cannot_be_read_safely_is_unknown(tmp_path, damage, monkeypatch):
+    # #1565: group write is refused unless the group is the agent's own empty primary group; here it is shared
+    monkeypatch.setattr(reader, "_private_group", lambda gid, uid: False)
     home, workspace = tmp_path / "home", tmp_path / "w"
     workspace.mkdir()
     path = _session(home, workspace, S1, [_row("x", START + timedelta(hours=1), session=S1)])
@@ -161,6 +163,37 @@ def test_a_file_that_cannot_be_read_safely_is_unknown(tmp_path, damage):
             pytest.skip("running with privileges that read any file")
     (member,) = _read(home, [reader.ClaudeMember("B1", str(workspace), S1)], **kwargs).members
     assert member.cost_usd is None and member.unknown_reasons == ["native_log_unreadable"]
+
+
+def test_a_transcript_writable_only_by_the_agents_own_private_group_is_read(tmp_path, monkeypatch):
+    """#1565 (Director decision): group write under the agent's user-private group with no other member grants nobody
+    else anything, so the file is read; the file's own group is the one checked."""
+    home, workspace = tmp_path / "home", tmp_path / "w"
+    workspace.mkdir()
+    path = _session(home, workspace, S1, [_row("x", START + timedelta(hours=1), session=S1)], mode=0o660)
+    asked = []
+    monkeypatch.setattr(reader, "_private_group", lambda gid, uid: asked.append((gid, uid)) or True)
+    (member,) = _read(home, [reader.ClaudeMember("B1", str(workspace), S1)]).members
+    assert member.unknown_reasons == [] and member.messages == 1
+    assert (path.stat().st_gid, os.getuid()) in asked
+
+
+@pytest.mark.parametrize(("members", "others", "primary", "private"), [
+    ([], [], 5000, True),  # the agent's user-private group with no member
+    (["agent"], [], 5000, True),  # listing the agent itself adds no one
+    (["someone"], [], 5000, False),  # a supplementary member
+    ([], ["someone"], 5000, False),  # another user's primary group too
+    ([], [], 5001, False),  # not the agent's primary group
+])
+def test_only_the_agents_own_primary_group_with_no_other_member_is_private(monkeypatch, members, others, primary,
+                                                                           private):
+    from types import SimpleNamespace
+
+    agent = SimpleNamespace(pw_name="agent", pw_uid=5000, pw_gid=primary)
+    users = [agent, *(SimpleNamespace(pw_name=name, pw_uid=2000 + n, pw_gid=5000) for n, name in enumerate(others))]
+    monkeypatch.setattr(reader, "pwd", SimpleNamespace(getpwuid=lambda uid: agent, getpwall=lambda: users))
+    monkeypatch.setattr(reader, "grp", SimpleNamespace(getgrgid=lambda gid: SimpleNamespace(gr_mem=members)))
+    assert reader._private_group(5000, 5000) is private
 
 
 def test_a_file_owned_by_another_user_is_unknown(tmp_path):
