@@ -186,3 +186,43 @@ describe("reviewer and actor names (#1565 item 11)", () => {
     expect(document.body.textContent).not.toMatch(/member:\d/);
   });
 });
+
+describe("the cost tile (#1565 item 13)", () => {
+  const tile = async () => {
+    const tiles = within(await screen.findByRole("group", { name: "Headline" }));
+    return tiles.getByText("Cost so far (API-equivalent)").closest("div")!;
+  };
+
+  it("says the v4.4 cost covers the current session only, how many members it covers and the price date", async () => {
+    open(page());
+    mount();
+    const cost = await tile();
+    expect(cost).toHaveTextContent("≈ $1,348");
+    expect(cost).toHaveTextContent("covers 6 of 7 members · prices as of 2026-11-29");
+    expect(cost).toHaveTextContent("current session only");
+  });
+
+  it("prints no price date without an applied price, and still says the session was read", async () => {
+    open(page((snapshot) => {
+      const cost = snapshot.cost as Json & { members: Json[] };
+      Object.assign(cost, { value_usd: null, coverage: "unavailable", members_known: 0, prices_as_of: null,
+        reasons: ["price_unknown"] });
+      cost.members.forEach((member) => { member.value_usd = null; });
+    }));
+    mount();
+    const cost = await tile();
+    expect(cost).not.toHaveTextContent("prices as of");
+    expect(cost).toHaveTextContent("covers 0 of 7 members");
+    expect(cost).toHaveTextContent("current session only");
+  });
+
+  it("counts the priced members when the snapshot does not, and says nothing of a session that was not read", async () => {
+    open(page((snapshot) => {
+      Object.assign(snapshot.cost as Json, { members_known: null, current_session_only: false });
+    }));
+    mount();
+    const cost = await tile();
+    expect(cost).toHaveTextContent("covers 6 of 7 members");
+    expect(cost).not.toHaveTextContent("current session only");
+  });
+});

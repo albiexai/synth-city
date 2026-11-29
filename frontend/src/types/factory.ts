@@ -379,6 +379,12 @@ export type HealthCost = {
   reasons: string[];
   unattributed?: { events: number | null; value_usd: number | null; reasons: string[] };
 };
+// The snapshot's cost section: the headline plus each member's subtotal. #1565: ``current_session_only`` is true when a
+// member's current session was read, whether an amount is known or not.
+export type CampaignCost = HealthCost & {
+  members?: { slot_id: number; member: string; provider: string; value_usd: number | null; reasons: string[] }[];
+  current_session_only?: boolean;
+};
 export type HealthBottleneckStage = {
   key: string;
   group: "waiting" | "process";
@@ -583,7 +589,7 @@ export type CampaignSnapshot = {
   time_went?: SnapshotTimeWent | null;
   friction: SnapshotFriction | null;
   ci?: SnapshotCI | null;
-  cost?: HealthCost | null;
+  cost?: CampaignCost | null;
   bottlenecks?: CampaignBottlenecksSection | null;
   flow?: SnapshotFlow | null;
   size?: SnapshotSize | null;

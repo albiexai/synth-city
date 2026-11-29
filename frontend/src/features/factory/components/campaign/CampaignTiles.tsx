@@ -1,4 +1,4 @@
-import type { CampaignSnapshot, HealthCost, SnapshotMetric } from "@/types/factory";
+import type { CampaignCost, CampaignSnapshot, SnapshotMetric } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 
 // #1491 (#1253 piece 2): the five headline tiles of the live campaign page (design section 8). The page only shows
@@ -129,9 +129,12 @@ const money = (value: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: value >= 100 ? 0 : 2 }).format(value);
 
 /** The cost headline (#1488) adds a ``cost`` section. Without it the tile reads unknown, with the reason. */
-function Cost({ cost, teamWide }: { cost: HealthCost; teamWide: boolean }) {
-  const covers = cost.members_total !== null && cost.members_known !== null
-    ? `covers ${cost.members_known} of ${cost.members_total} members` : null;
+function Cost({ cost, teamWide }: { cost: CampaignCost; teamWide: boolean }) {
+  // #1565: a snapshot that lists its members but not how many are priced: count the priced ones.
+  const known = cost.members_known ?? (cost.members?.length ? cost.members.filter((member) => member.value_usd !== null).length : null);
+  const total = cost.members_total ?? (cost.members?.length || null);
+  const covers = total !== null && known !== null ? `covers ${known} of ${total} members` : null;
+  // The price date only when a price was applied (the backend sets it only then).
   const line = [covers, cost.prices_as_of && `prices as of ${cost.prices_as_of}`].filter(Boolean).join(" · ");
   return (
     <Tile name="Cost so far (API-equivalent)">
@@ -143,6 +146,7 @@ function Cost({ cost, teamWide }: { cost: HealthCost; teamWide: boolean }) {
         </>
       )}
       {line && <Note>{line}</Note>}
+      {cost.current_session_only && <Note>current session only: each member's earlier sessions are not read</Note>}
       {teamWide && <Note>team-wide, not split by repository</Note>}
       {cost.unknown_members.map((member) => (
         <Note key={member.member}>{member.member} unknown: {reasonText(member.reason)}</Note>
