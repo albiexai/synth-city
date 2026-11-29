@@ -9,6 +9,7 @@ import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignLessons } from "../components/campaign/CampaignLessons";
+import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFinish";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignSize } from "../components/campaign/CampaignSize";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
@@ -32,6 +33,7 @@ const NO_SNAPSHOT: Record<string, string> = {
 function Header({ data, onRefresh, picker }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode }) {
   const { campaign, snapshot } = data;
   const frozenSnapshot = data.source === "frozen" && data.scope?.kind !== "repository" ? snapshot : null;
+  const finishable = campaign.status === "active" && data.scope?.kind !== "repository";  // #1502: campaign-wide only
   return (
     <header className="space-y-2">
       <nav aria-label="Breadcrumb" className="min-w-0 text-sm text-muted-foreground wrap-anywhere">
@@ -66,6 +68,7 @@ function Header({ data, onRefresh, picker }: { data: CampaignPageResponse; onRef
           {frozenSnapshot && campaign.status === "finished" && (
             <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
           )}
+          {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} />}
         </div>
       </div>
     </header>
@@ -145,6 +148,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
     <div className="space-y-4">
       <Header data={head} onRefresh={onRefresh} picker={around.picker} />
       {around.repository && <RepositoryNote repository={around.repository} />}
+      {data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository" && <FinishPrompt />}
       {notes}
       {state.error && (
         <p role="status" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
