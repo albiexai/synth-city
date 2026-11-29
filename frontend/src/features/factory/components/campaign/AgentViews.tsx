@@ -1,0 +1,102 @@
+import { Button } from "@/components/ui/button";
+import { formatServerTime } from "@/lib/serverTime";
+import type { CampaignAsk } from "@/types/factory";
+import type { ReadState } from "../../reads";
+import { panel } from "../styles";
+
+// #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent shows
+// its latest ask, its reply marked as judgement, whether the numbers have moved since, and its lesson. Unknown is never
+// "current". Asking, the pinned link and lessons are written by the later parts (#1534 to #1537).
+
+const RANK = { leader: 0, supervisor: 1, verifier: 2 } as const;
+const title = (ask: CampaignAsk) =>
+  ask.role === "leader" ? "Leader's view" : ask.role === "supervisor" ? "Supervisor's view" : `${ask.agent_label}'s view`;
+const words = (code: string) => code.replaceAll("_", " ");
+
+/** The latest ask of each agent, ordered Leader, Supervisor, then verifiers by label. */
+function latestAsks(asks: CampaignAsk[]): CampaignAsk[] {
+  const latest = new Map<string, CampaignAsk>();
+  for (const ask of asks) {
+    const kept = latest.get(ask.agent_key);
+    if (!kept || ask.created_at > kept.created_at || (ask.created_at === kept.created_at && ask.id > kept.id)) latest.set(ask.agent_key, ask);
+  }
+  return [...latest.values()].sort((a, b) => RANK[a.role] - RANK[b.role] || a.agent_label.localeCompare(b.agent_label));
+}
+
+function Staleness({ ask }: { ask: CampaignAsk }) {
+  if (ask.state === "unknown" || ask.stale === null) {
+    return <p>Unknown whether stale{ask.unknown_reason && ` · ${words(ask.unknown_reason)}`}</p>;
+  }
+  if (!ask.stale) return <p>Current</p>;
+  return (
+    <p>
+      <strong>Stale: the numbers have moved since this ask.</strong>
+      {ask.metrics_unchanged === true && " The recorded numbers are unchanged."}
+    </p>
+  );
+}
+
+function Card({ ask }: { ask: CampaignAsk }) {
+  return (
+    <article aria-label={title(ask)} className="min-w-0 space-y-2 rounded border p-3 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <h5 className="font-medium wrap-anywhere">{title(ask)}</h5>
+        <span className="rounded border px-2 text-xs">{ask.status === "answered" ? "Answered" : "Open · waiting for a reply"}</span>
+        {ask.reply && <span className="rounded border px-2 text-xs">Judgement</span>}
+      </div>
+      <p className="text-muted-foreground wrap-anywhere">
+        Asked {formatServerTime(ask.created_at)} · pinned to snapshot version {ask.referenced_version}
+      </p>
+      <div className="text-muted-foreground"><Staleness ask={ask} /></div>
+      {ask.director_question && (
+        <p className="wrap-anywhere"><span className="font-medium">Director's question: </span>{ask.director_question}</p>
+      )}
+      {ask.reply && (
+        <div className="space-y-1">
+          <p className="whitespace-pre-wrap wrap-anywhere">{ask.reply.body}</p>
+          <p className="text-xs text-muted-foreground">Replied {formatServerTime(ask.reply.created_at)}</p>
+        </div>
+      )}
+      {ask.lesson && (
+        <div className="space-y-1 rounded border-l-2 pl-2">
+          <p><strong>Lesson recorded</strong> <span className="text-xs text-muted-foreground">{formatServerTime(ask.lesson.created_at)}</span></p>
+          <p className="whitespace-pre-wrap wrap-anywhere">{ask.lesson.text}</p>
+        </div>
+      )}
+    </article>
+  );
+}
+
+export function AgentViews({ state, onRetry, wholeCampaign }: { state: ReadState<unknown>; onRetry: () => void; wholeCampaign: boolean }) {
+  const asks = Array.isArray(state.data) ? (state.data as CampaignAsk[]) : null;
+  return (
+    <section aria-labelledby="agents-views" className={`${panel} min-w-0 space-y-3`}>
+      <h4 id="agents-views" className="font-semibold">Agents' views</h4>
+      {wholeCampaign && <p className="text-sm text-muted-foreground">Asks cover the whole campaign, not the chosen repository.</p>}
+      {asks === null ? (
+        state.data === null && !state.error ? (
+          <p role="status" className="text-sm text-muted-foreground">Reading the asks…</p>
+        ) : (
+          <p className="flex flex-wrap items-center gap-2 text-sm">
+            <span>Unknown · the asks could not be read.</span>
+            <Button variant="outline" size="sm" aria-label="Retry reading the agents' views" onClick={onRetry}>Retry</Button>
+          </p>
+        )
+      ) : (
+        <>
+          {state.error && (
+            <p className="flex flex-wrap items-center gap-2 text-sm">
+              <span>The latest read of the asks failed. Showing the earlier read.</span>
+              <Button variant="outline" size="sm" aria-label="Retry reading the agents' views" onClick={onRetry}>Retry</Button>
+            </p>
+          )}
+          {asks.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No agent has been asked about this campaign yet.</p>
+          ) : (
+            <div className="grid min-w-0 gap-3 md:grid-cols-2">{latestAsks(asks).map((ask) => <Card key={ask.agent_key} ask={ask} />)}</div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
