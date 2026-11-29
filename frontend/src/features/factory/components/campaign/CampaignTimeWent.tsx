@@ -31,7 +31,7 @@ function sentence(value: string) {
 
 function actorLabel(actor: string, labels?: ActorLabels) {
   if (isMemberActor(actor)) return actorText(actor, labels);
-  return ACTORS[actor] ?? (/^[a-z_]+$/.test(actor) ? sentence(actor) : actor);
+  return ACTORS[actor] ?? (/^[a-z_]+$/.test(actor) ? sentence(actor) : actorText(actor));
 }
 
 function stageLabel(row: TimeWentStage, labels?: ActorLabels) {

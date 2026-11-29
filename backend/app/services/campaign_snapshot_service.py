@@ -93,7 +93,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # the time before recording is a partial lower bound; a bottleneck window under partial coverage can be below the
 # thresholds; time went counts the changes-required verdicts; pause and resume are paused spans, not change markers;
 # a change marker carries its fields' recorded before and after values, and saves less than a second apart are one
-# change; the flow also counts merges per UTC day; the snapshot names its member actors (outside the digest)
+# change; the flow also counts merges per UTC day; the snapshot names its member actors (outside the digest); a check row names its workflow file
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -316,6 +316,9 @@ class CheckIdentity(BaseModel):
 
 
 class CheckMeasureRow(CheckIdentity):
+    # #1565 item 15: the workflow file of its runs, so the page can group a workflow's jobs (shards); None when no run
+    # recorded one or its runs name different files. Additive.
+    workflow_path: str | None = None
     median_seconds: FactoryMetricSample
     p85_seconds: FactoryMetricSample
     queue_seconds: FactoryMetricSample
@@ -1698,8 +1701,9 @@ def _check_row(identity: CheckIdentity, runs: list[Row], gaps: list[str]) -> Che
     runtime_gaps = gaps + (["runtime_not_recorded"] if missing_runtime else [])
     queue_gaps = gaps + (["ci_does_not_report_queue_time"] if identity.app_slug and not any(_is_actions(r) for r in runs)
                          else ["queue_time_not_recorded"] if len(queues) < len(runs) else [])
+    paths = {run.workflow_path for run in runs}
     return CheckMeasureRow(
-        **identity.model_dump(),
+        **identity.model_dump(), workflow_path=next(iter(paths)) if len(paths) == 1 else None,
         median_seconds=_retro_stat("median_seconds", "second", durations, source, runtime_gaps, missing=missing_runtime),
         p85_seconds=_retro_stat("p85_seconds", "second", durations, source, runtime_gaps, reduce=_p85,
                                 missing=missing_runtime),

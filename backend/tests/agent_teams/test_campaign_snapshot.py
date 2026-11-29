@@ -853,7 +853,7 @@ async def _ci_campaign(db, world):
 
 
 def _ci_run(world, run_id, *, repo="a1", pr=101, head="a" * 40, name="Compile", app="github-actions",
-            required=True, outcome="success", queued=0, started=10, completed=30, observed=None):
+            required=True, outcome="success", queued=0, started=10, completed=30, observed=None, workflow=None):
     def at(seconds):
         return T0 + timedelta(seconds=seconds) if seconds is not None else None
 
@@ -861,7 +861,8 @@ def _ci_run(world, run_id, *, repo="a1", pr=101, head="a" * 40, name="Compile", 
     return GithubCheckRunHistory(
         repository=f"o/{repo}", check_run_id=run_id, scope_id=world.scopes[repo], pr_number=pr, head_sha=head,
         required=required, check_name=name, app_id=app_id, app_slug=app, conclusion=outcome, job_created_at=at(queued),
-        started_at=at(started), completed_at=at(completed), observed_at=observed or at(completed or 1))
+        started_at=at(started), completed_at=at(completed), observed_at=observed or at(completed or 1),
+        workflow_path=workflow)
 
 
 async def test_ci_measures_work_for_two_apps_and_preserve_their_evidence(db, world):
@@ -922,6 +923,27 @@ async def test_a_skipped_check_run_is_not_a_ci_measure(db, world):
     assert ci.non_required_checks == []
     assert [row.check_name for row in ci.check_outcomes] == ["Compile"]
     assert ci.observed_checks.value == 1
+
+
+async def test_a_check_row_names_its_workflow_file_when_its_runs_agree(db, world):
+    """#1565 item 15 (audit C4): the page groups the non-required checks by workflow file, one row per workflow with
+    its shards' totals. A check row carries its runs' workflow path; none when no run recorded one or they differ."""
+    campaign = await _ci_campaign(db, world)
+    db.add_all([
+        _ci_run(world, 1, name="E2E shard 1 of 2", required=False, workflow=".github/workflows/e2e.yml"),
+        _ci_run(world, 2, name="E2E shard 1 of 2", required=False, pr=102, workflow=".github/workflows/e2e.yml"),
+        _ci_run(world, 3, name="E2E shard 2 of 2", required=False, workflow=".github/workflows/e2e.yml"),
+        _ci_run(world, 4, name="Lint", required=False),
+        _ci_run(world, 5, name="Docs", required=False, workflow=".github/workflows/docs.yml"),
+        _ci_run(world, 6, name="Docs", required=False, pr=102, workflow=".github/workflows/site.yml"),
+        _ci_run(world, 7, name="Pages", required=False, workflow=".github/workflows/site.yml"),
+        _ci_run(world, 8, name="Pages", required=False, pr=102),  # one run without a recorded path: not assumed
+    ])
+    await db.commit()
+    ci = (await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)).ci
+    assert {row.check_name: row.workflow_path for row in ci.non_required_checks} == {
+        "E2E shard 1 of 2": ".github/workflows/e2e.yml", "E2E shard 2 of 2": ".github/workflows/e2e.yml",
+        "Lint": None, "Docs": None, "Pages": None}
 
 
 async def test_ci_unknowns_and_queue_load_use_only_observed_overlapping_prs(db, world):

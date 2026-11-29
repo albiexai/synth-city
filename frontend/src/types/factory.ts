@@ -450,6 +450,7 @@ export type SnapshotCheckIdentity = {
   check_name: string;
 };
 export type SnapshotCheckMeasure = SnapshotCheckIdentity & {
+  workflow_path?: string | null; // #1565: its runs' workflow file; absent before v4.4.1
   median_seconds: SnapshotMetric;
   p85_seconds: SnapshotMetric;
   queue_seconds: SnapshotMetric;

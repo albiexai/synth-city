@@ -226,3 +226,64 @@ describe("the cost tile (#1565 item 13)", () => {
     expect(cost).not.toHaveTextContent("current session only");
   });
 });
+
+describe("non-required checks by workflow (#1565 item 15)", () => {
+  const files: Record<string, string> = {
+    // CodeQL itself reports from its own app, not as an Actions job: no workflow file
+    "Analyze (javascript-typescript)": ".github/workflows/codeql.yml", "Analyze (python)": ".github/workflows/codeql.yml",
+    ...Object.fromEntries([1, 2, 3, 4].map((n) => [`Backend shard ${n} of 4`, ".github/workflows/ci.yml"])),
+    ...Object.fromEntries([1, 2, 3, 4].map((n) => [`E2E shard ${n} of 4`, ".github/workflows/e2e.yml"])),
+    "E2E change scope": ".github/workflows/e2e.yml",
+  };
+  const withPaths = (snapshot: Json) => {
+    for (const row of (snapshot.ci as { non_required_checks: Json[] }).non_required_checks) {
+      row.workflow_path = files[row.check_name as string] ?? null;
+    }
+  };
+
+  it("shows one row per workflow with its jobs' runner time, expandable to the jobs", async () => {
+    open(page(withPaths));
+    mount();
+    const ci = await region("CI");
+    const rows = within(ci.getByRole("list", { name: "Non-required checks" })).getAllByRole("listitem")
+      .filter((item) => item.parentElement?.getAttribute("aria-label") === "Non-required checks");
+    expect(rows).toHaveLength(8); // three workflows and five checks without a recorded workflow file
+    const backend = rows.find((row) => row.textContent?.includes(".github/workflows/ci.yml"))!;
+    expect(backend).toHaveTextContent("4 jobs");
+    expect(backend).toHaveTextContent("5 d 13 h"); // 110,016 + 119,015 + 121,862 + 131,114 s
+    expect(backend).toHaveTextContent("n = 956");
+    const jobs = within(backend).getByRole("list", { name: "Jobs of .github/workflows/ci.yml" });
+    expect(within(jobs).getAllByRole("listitem")).toHaveLength(4);
+    expect(backend.querySelector("details")).not.toHaveAttribute("open");
+    expect(rows.find((row) => row.textContent?.includes("Hosted real-sudo attach"))).toHaveTextContent("1 h 53 min");
+  });
+
+  it("reads a workflow total as unknown when one of its jobs' runner time is unknown, never as a smaller sum", async () => {
+    open(page((snapshot) => {
+      withPaths(snapshot);
+      const shard = (snapshot.ci as { non_required_checks: Json[] }).non_required_checks
+        .find((row) => row.check_name === "Backend shard 2 of 4")!;
+      shard.runner_seconds = { ...(shard.runner_seconds as Json), value: null, coverage: "unavailable", unknown_count: 238,
+        unknown_reasons: ["runtime_not_recorded"] };
+    }));
+    mount();
+    const backend = within((await region("CI")).getByRole("list", { name: "Non-required checks" })).getAllByRole("listitem")
+      .find((row) => row.textContent?.includes(".github/workflows/ci.yml"))!;
+    const total = backend.querySelector("summary")!;
+    expect(total).toHaveTextContent("Unknown");
+    expect(total).toHaveTextContent("unavailable coverage · 238 unknown · before recording, runtime not recorded");
+    expect(total.textContent!.match(/before recording/g)).toHaveLength(1); // each reason once
+  });
+
+  it("never shows an unexpanded workflow expression in a check name", async () => {
+    open(page((snapshot) => {
+      const ci = snapshot.ci as { non_required_checks: Json[]; check_outcomes: Json[] };
+      ci.non_required_checks[0].check_name = "E2E shard ${{ matrix.shard }} of ${{ strategy.job-total }}";
+      ci.check_outcomes[0].check_name = "E2E shard ${{ matrix.shard }} of ${{ strategy.job-total }}";
+    }));
+    mount();
+    const ci = await region("CI");
+    expect(ci.getAllByText("E2E shard … of …").length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toContain("${{");
+  });
+});
