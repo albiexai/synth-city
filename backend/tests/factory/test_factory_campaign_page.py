@@ -7,6 +7,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
 
 from app.api.v1 import factory as factory_api
+from app.config import settings
 from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey
 from app.services import campaign_snapshot_service as snapshots
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue, _stopped
@@ -19,6 +20,8 @@ from tests.factory.test_factory_campaign_health import fresh_cache as fresh_cach
 
 pytestmark = pytest.mark.asyncio
 PATH = "/api/v1/factory/campaigns"
+RECOMPUTE = "/api/v1/agent-teams/campaigns"
+OPERATOR_KEY = "synthetic-recompute-key"
 LATER_SECTIONS = ("time_went", "flow", "size", "ci", "friction", "lessons")
 
 
@@ -136,6 +139,48 @@ async def test_a_finished_campaign_returns_its_stored_version_and_builds_nothing
     assert (data["source"], data["reason"], builder.await_count) == ("frozen", None, 0)
     assert data["campaign"]["status"] == "finished" and data["campaign"]["finished_at"] == CUTOFF.isoformat()
     assert data["frozen_at"] is not None and data["snapshot"]["friction"]["hand_merges"]["value"] == 2
+    assert data["snapshot_version"] == 1
+
+
+@pytest.mark.parametrize("key", [None, "wrong-key"])
+async def test_recompute_requires_the_director_key(db, world, client, monkeypatch, key):
+    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+    campaign = await _campaign(db, world)
+    await _finish(db, campaign, _snapshot(campaign).model_dump(mode="json"))
+    headers = {"X-Synth-City-Operator-Token": key} if key is not None else {}
+    refused = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute", headers=headers)
+    assert refused.status_code == 401
+    assert (await _rows(db))[0] == 1
+
+
+async def test_recompute_rejects_an_active_campaign(db, world, client, monkeypatch):
+    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+    campaign = await _campaign(db, world)
+    refused = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
+                                headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == "campaign_snapshot_not_frozen"
+    assert (await _rows(db))[0] == 0
+
+
+async def test_recompute_appends_a_version_and_keeps_the_frozen_lessons(db, world, client, monkeypatch):
+    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+    campaign = await _campaign(db, world)
+    lessons = snapshots.CampaignLessons(changes=[], change_coverage="full", timing_coverage="unavailable",
+                                        timing_unknown_reasons=[], unacted_suggestions=[], views=[])
+    original = _snapshot(campaign, lessons=lessons).model_dump(mode="json")
+    await _finish(db, campaign, original)
+    monkeypatch.setattr(snapshots, "_build", AsyncMock(return_value=_recorded(campaign)))
+    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
+                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    assert result.status_code == 204
+    versions = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
+                                .order_by(CampaignSnapshot.version))).all()
+    assert [version.version for version in versions] == [1, 2]
+    assert versions[0].payload == original
+    assert versions[1].payload["lessons"] == original["lessons"]
+    body = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
+    assert body["snapshot_version"] == 2 and body["snapshot"]["lessons"] == original["lessons"]
 
 
 async def test_a_finished_campaign_without_a_snapshot_is_unavailable_with_a_reason(db, world, client):

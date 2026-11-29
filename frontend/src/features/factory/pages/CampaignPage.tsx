@@ -8,6 +8,8 @@ import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
+import { CampaignLessons } from "../components/campaign/CampaignLessons";
+import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignSize } from "../components/campaign/CampaignSize";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
 import { RepositoryNote, RepositoryPicker } from "../components/campaign/RepositoryPicker";
@@ -17,7 +19,7 @@ import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
 import { useObservation, type ReadState } from "../reads";
 
-// Campaign snapshots use the same read-only page for live and frozen campaigns.
+// Campaign snapshots use the same sections for live and frozen campaigns.
 
 const STATUS = { active: "Live", finishing: "Finishing", finished: "Finished" } as const;
 const BAD = "This campaign does not exist.";
@@ -29,6 +31,7 @@ const NO_SNAPSHOT: Record<string, string> = {
 
 function Header({ data, onRefresh, picker }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode }) {
   const { campaign, snapshot } = data;
+  const frozenSnapshot = data.source === "frozen" && data.scope?.kind !== "repository" ? snapshot : null;
   return (
     <header className="space-y-2">
       <nav aria-label="Breadcrumb" className="min-w-0 text-sm text-muted-foreground wrap-anywhere">
@@ -51,10 +54,18 @@ function Header({ data, onRefresh, picker }: { data: CampaignPageResponse; onRef
                 : <>Snapshot <RelativeTime value={snapshot.as_of} /></>}
             </p>
           )}
+          {frozenSnapshot && (
+            <p className="text-sm text-muted-foreground wrap-anywhere">
+              Snapshot version {data.snapshot_version ?? "unknown"} · Calculation version {frozenSnapshot.calculation_version ?? "unknown"}
+            </p>
+          )}
         </div>
         <div className="flex w-full min-w-0 flex-wrap items-end gap-2 sm:w-auto">
           {picker}
           <Button variant="outline" size="sm" className="min-h-11" onClick={onRefresh}>Refresh</Button>
+          {frozenSnapshot && campaign.status === "finished" && (
+            <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
+          )}
         </div>
       </div>
     </header>
@@ -152,7 +163,9 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <Recording data={data} />
           <CampaignTiles snapshot={data.snapshot} teamWide={data.scope?.kind === "repository"} />
           <CampaignTimeWent time={data.snapshot.time_went} />
-          <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />
+          {data.source === "frozen"
+            ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
+            : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />}
           <CampaignFlow snapshot={data.snapshot} teamId={data.campaign.team?.id} />
           <CampaignCI ci={data.snapshot.ci} />
           <CampaignFriction friction={data.snapshot.friction} />
