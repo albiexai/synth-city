@@ -19,7 +19,8 @@ The rules are the Supervisor's design answers on #1245 and the approved plan (20
 - A head is a (PR, SHA) pair; a changes-required verdict, on the PR or on a revision, ends at a different commit.
 - Process (#1418): each required check run on a watched head of the scope's own repository (a reused scope id keeps
   another repository's history), per repository and check name, from its queue start
-  (Actions' job creation, else its start) to its completion. Review per verifier runs from the review notice the
+  (Actions' job creation, else its start; for an Actions job, its workflow run's first job on that head, #1565) to its
+  completion. Review per verifier runs from the review notice the
   watch delivered to that member (its own message, under its delivery key) to their first verdict on the head in the
   watch's review context (its PR and scope revision). The notice is the later of the reviewer's
   binding and the checks' success, not an assignment time, which is not recorded. A missing notice, a verdict before
@@ -51,6 +52,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
+from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts
 
 # #1565 (the Director's decision for 4.4.1): an item's time starts at its first dispatch. Time before it, the backlog
@@ -438,10 +440,14 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             if following:
                 _place(out, period, attempt, "active", "building", "owner", begun, min(following))
         # Process: required checks per check, and review per verifier (#1418)
-        for run in await _required_runs(db, item, repository, {(w.pr_number, w.head_sha) for w in mine["check_watch"]}):
+        watched = {(w.pr_number, w.head_sha) for w in mine["check_watch"]}
+        firsts = await _workflow_run_starts(db, item, repository, watched)
+        for run in await _required_runs(db, item, repository, watched):
             queued, ended = _naive(run.job_created_at or run.started_at), _naive(run.completed_at)
             if queued is None or ended is None:
                 continue
+            # #1565 audit W4: a required aggregator job (``needs:`` its shards) waits for its workflow run's first job
+            queued = min(queued, firsts.get(_workflow_run(run), queued))
             # Keep the app separate from the name, which can contain punctuation.
             app = f"[{run.app_slug}]" if run.app_slug else ""
             actor = f"{run.repository}{app}:{run.check_name}"
@@ -585,6 +591,31 @@ async def _required_runs(db, item: _ItemRow, repository: str | None,
         GithubCheckRunHistory.required.is_(True),
         GithubCheckRunHistory.head_sha.in_({sha for _, sha in pairs})))).all()
     return [run for run in runs if (run.pr_number, run.head_sha) in pairs]
+
+
+def _workflow_run(run) -> tuple | None:
+    """An Actions job's workflow run on its head: (PR, SHA, workflow file, run attempt); None for another app's run or
+    a job whose workflow file isn't recorded. A rerun is another run attempt, so it starts again."""
+    if run.app_id != ACTIONS_APP_ID or run.app_slug != "github-actions" or not run.workflow_path:
+        return None
+    return run.pr_number, run.head_sha, run.workflow_path, run.run_attempt
+
+
+async def _workflow_run_starts(db, item: _ItemRow, repository: str | None,
+                               pairs: set[tuple[int, str]]) -> dict[tuple, datetime]:
+    """#1565 audit W4: each watched head's Actions workflow runs, by their first job's queue start (job creation, else
+    start), required or not, in the scope's repository. A required gate that ``needs:`` the shards of its run starts
+    when the run's first job does, so the shards' time is the check's time."""
+    if not pairs or repository is None:
+        return {}
+    firsts: dict[tuple, datetime] = {}
+    for run in (await db.execute(_columns(GithubCheckRunHistory).where(
+            GithubCheckRunHistory.scope_id == item.scope_id, GithubCheckRunHistory.repository == repository,
+            GithubCheckRunHistory.head_sha.in_({sha for _, sha in pairs})))).all():
+        key, at = _workflow_run(run), _naive(run.job_created_at or run.started_at)
+        if key is not None and at is not None and (run.pr_number, run.head_sha) in pairs:
+            firsts[key] = min(firsts.get(key, at), at)
+    return firsts
 
 
 async def _reviews(db, watch, head_reviews, revision_verdicts):
