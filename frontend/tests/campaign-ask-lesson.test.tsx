@@ -248,6 +248,61 @@ describe("the draft and the current ask", () => {
   });
 });
 
+// Revision review 143: Record waits for the Director key, and the campaign can freeze, or a lesson can be recorded
+// elsewhere, meanwhile. The check right before the write uses what the page shows then.
+describe("a change while Record waits for the Director key", () => {
+  async function waitForKey(change: () => void) {
+    const dlg = await openDialog();
+    fireEvent.change(text(dlg), { target: { value: "My edited lesson" } });
+    act(() => clearOperatorToken()); // another tab cleared the key: Record asks for it
+    fireEvent.click(record(dlg));
+    const key = within(await screen.findByRole("dialog", { name: "Director key" }));
+    change();
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    return { dlg, key };
+  }
+  const enter = (key: ReturnType<typeof within>) => {
+    fireEvent.change(key.getByLabelText(/^Director key/), { target: { value: "director-key" } });
+    fireEvent.click(key.getByRole("button", { name: "Use key" }));
+  };
+
+  it("sends nothing when the campaign freezes meanwhile, and keeps the text with the frozen reason", async () => {
+    let current: unknown = live;
+    const fixture = serve({ page: () => current });
+    mount();
+    const { dlg, key } = await waitForKey(() => { current = frozen; });
+    await waitFor(() => expect(dlg).toHaveTextContent("This campaign is frozen. A lesson can no longer be recorded."));
+    enter(key);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Director key" })).not.toBeInTheDocument());
+    await act(async () => { await Promise.resolve(); });
+    expect(fixture.posted).toEqual([]);
+    expect(text(dlg)).toHaveValue("My edited lesson");
+    expect(record(dlg)).toBeDisabled();
+  });
+
+  it("sends nothing when a lesson is recorded elsewhere meanwhile, and shows that lesson", async () => {
+    let list = [LEADER];
+    const fixture = serve({ asks: () => list });
+    mount();
+    const { dlg, key } = await waitForKey(() => { list = [{ ...LEADER, lesson: { ...RECORDED, text: "Recorded in another tab." } }]; });
+    await waitFor(() => expect(dlg).toHaveTextContent("A lesson is already recorded for this ask: Recorded in another tab."));
+    enter(key);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Director key" })).not.toBeInTheDocument());
+    await act(async () => { await Promise.resolve(); });
+    expect(fixture.posted).toEqual([]);
+    expect(text(dlg)).toHaveValue("My edited lesson");
+    expect(record(dlg)).toBeDisabled();
+  });
+
+  it("still records when nothing changed meanwhile, with the text and the key just entered", async () => {
+    const fixture = serve();
+    mount();
+    const { key } = await waitForKey(() => undefined);
+    enter(key);
+    await waitFor(() => expect(fixture.posted).toEqual([{ path: LESSON, body: { text: "My edited lesson" }, key: "director-key" }]));
+  });
+});
+
 describe("refusals and unknown outcomes", () => {
   it("shows the reason when a lesson is already recorded, and reads the asks again", async () => {
     const fixture = serve({ post: () => jsonResponse({ detail: { code: "campaign_ask_lesson_recorded", message: "A lesson is already recorded for this ask." } }, 409) });

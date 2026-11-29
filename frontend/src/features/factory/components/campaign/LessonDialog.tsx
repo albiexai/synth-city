@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
@@ -40,6 +40,10 @@ export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onR
   const [result, setResult] = useState<string | null>(null);
   const working = useRef(false);
   const lesson = text.trim();
+  // What the page shows now. Record may wait for the Director key, and a fresh read can freeze the campaign or show a
+  // lesson recorded elsewhere meanwhile: the check right before the write uses these, not the state at the click.
+  const latest = useRef({ frozen, ask, lesson });
+  useLayoutEffect(() => { latest.current = { frozen, ask, lesson }; });
 
   // Only a 4xx answer is a definite refusal. A 5xx answer or a lost connection does not establish whether the lesson
   // was recorded, so the dialog says so, the page reads the asks again, and Record stays off.
@@ -50,12 +54,13 @@ export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onR
     setResult(null);
     try {
       const token = await requestToken();
-      if (!token) return;
+      const now = latest.current;
+      if (!token || now.frozen || now.ask.lesson || now.lesson === "" || now.lesson.length > LIMIT) return;
       // apiClient refreshes the shared reads, the asks among them, after a successful write.
       await apiClient(`agent-teams/campaigns/${campaignId}/asks/${ask.id}/lesson`, {
         method: "POST",
         headers: operatorHeaders(token),
-        body: JSON.stringify({ text: lesson }),
+        body: JSON.stringify({ text: now.lesson }),
       });
       onRecorded();
     } catch (error) {
