@@ -6,6 +6,8 @@ import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
+import { CampaignLessons } from "../components/campaign/CampaignLessons";
+import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignSize } from "../components/campaign/CampaignSize";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
 import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
@@ -14,7 +16,7 @@ import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
 import { useObservation, type ReadState } from "../reads";
 
-// Campaign snapshots use the same read-only page for live and frozen campaigns.
+// Campaign snapshots use the same sections for live and frozen campaigns.
 
 const STATUS = { active: "Live", finishing: "Finishing", finished: "Finished" } as const;
 const BAD = "This campaign does not exist.";
@@ -48,8 +50,18 @@ function Header({ data, onRefresh }: { data: CampaignPageResponse; onRefresh: ()
                 : <>Snapshot <RelativeTime value={snapshot.as_of} /></>}
             </p>
           )}
+          {data.source === "frozen" && snapshot && (
+            <p className="text-sm text-muted-foreground wrap-anywhere">
+              Snapshot version {data.snapshot_version ?? "unknown"} · Calculation version {snapshot.calculation_version ?? "unknown"}
+            </p>
+          )}
         </div>
-        <Button variant="outline" size="sm" className="min-h-11" onClick={onRefresh}>Refresh</Button>
+        <div className="flex min-w-0 flex-wrap items-start gap-2">
+          <Button variant="outline" size="sm" className="min-h-11" onClick={onRefresh}>Refresh</Button>
+          {data.source === "frozen" && campaign.status === "finished" && snapshot && (
+            <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
+          )}
+        </div>
       </div>
     </header>
   );
@@ -113,7 +125,9 @@ export function CampaignView({ state, onRefresh }: { state: ReadState<CampaignPa
           <Recording data={data} />
           <CampaignTiles snapshot={data.snapshot} />
           <CampaignTimeWent time={data.snapshot.time_went} />
-          <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />
+          {data.source === "frozen"
+            ? <CampaignLessons lessons={data.snapshot.lessons} />
+            : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} />}
           <CampaignFlow snapshot={data.snapshot} teamId={data.campaign.team?.id} />
           <CampaignCI ci={data.snapshot.ci} />
           <CampaignFriction friction={data.snapshot.friction} />

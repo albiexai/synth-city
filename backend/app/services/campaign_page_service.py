@@ -63,6 +63,7 @@ class CampaignPageResponse(BaseModel):
     scope: CampaignPageScope = CampaignPageScope()
     source: Literal["live", "frozen", "unavailable"]
     frozen_at: datetime | None  # when the frozen version was stored
+    snapshot_version: int | None = None
     snapshot: snapshots.Snapshot | None
     reason: str | None  # why there is no snapshot: no_snapshot, snapshot_invalid or repository_view_not_stored
     ready_to_finish: bool | None = None  # None when campaign-wide live readiness is unavailable
@@ -130,4 +131,4 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
     if snapshot is None:
         return unreadable
     return CampaignPageResponse(campaign=header, source="frozen", frozen_at=_naive_utc(stored.created_at),
-                                snapshot=snapshot, reason=None)
+                                snapshot_version=stored.version, snapshot=snapshot, reason=None)

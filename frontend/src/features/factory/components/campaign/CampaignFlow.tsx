@@ -62,6 +62,20 @@ function Comparison({ label, side }: { label: string; side: SnapshotMarkerSide }
   );
 }
 
+export function CampaignChangeComparisons({ markers }: { markers: SnapshotFlow["markers"] }) {
+  return markers.map(({ at, source, fields, before, after, straddling, unknown }) => (
+    <div key={`${at}-${source}-${fields.join()}`} className="space-y-2 rounded border p-3 text-sm">
+      <h6 className="font-medium wrap-anywhere">{fields.join(", ").replaceAll("_", " ")}</h6>
+      <p className="text-xs text-muted-foreground">{formatServerTime(at)} · Median item time</p>
+      <dl className="grid grid-cols-2 gap-2">
+        <Comparison label="Before" side={before} />
+        <Comparison label="After" side={after} />
+      </dl>
+      <p className="text-xs text-muted-foreground">Excluded {straddling} across the change and {unknown} with unknown time.</p>
+    </div>
+  ));
+}
+
 export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot; teamId?: number }) {
   const { flow } = snapshot;
   const audit = teamId === undefined ? null : new URLSearchParams({
@@ -88,17 +102,7 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
           <h5 className="text-sm font-semibold">Before and after each change</h5>
           {flow.marker_coverage !== "full" && <p className="text-sm text-muted-foreground">Change marker coverage is {flow.marker_coverage}.</p>}
           {flow.markers.length === 0 && <p className="text-sm text-muted-foreground">No configuration changes recorded.</p>}
-          {flow.markers.map(({ at, source, fields, before, after, straddling, unknown }) => (
-            <div key={`${at}-${source}-${fields.join()}`} className="space-y-2 rounded border p-3 text-sm">
-              <h6 className="font-medium wrap-anywhere">{fields.join(", ").replaceAll("_", " ")}</h6>
-              <p className="text-xs text-muted-foreground">{formatServerTime(at)} · Median item time</p>
-              <dl className="grid grid-cols-2 gap-2">
-                <Comparison label="Before" side={before} />
-                <Comparison label="After" side={after} />
-              </dl>
-              <p className="text-xs text-muted-foreground">Excluded {straddling} across the change and {unknown} with unknown time.</p>
-            </div>
-          ))}
+          <CampaignChangeComparisons markers={flow.markers} />
         </>
       )}
     </section>

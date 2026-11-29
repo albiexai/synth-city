@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../src/contexts/ThemeContext";
+import { clearOperatorToken, getOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
 import { resetFactoryReads } from "../src/features/factory/reads";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
 
@@ -71,6 +72,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  clearOperatorToken()
   resetFactoryReads()
   vi.unstubAllGlobals()
   window.history.replaceState({}, "", "/")
@@ -599,5 +601,90 @@ describe("CI and friction", () => {
     mount();
     expect(await screen.findByRole("region", { name: "CI" })).toHaveTextContent("Unknown · CI was not recorded");
     expect(screen.getByRole("region", { name: "Friction" })).toHaveTextContent("Unknown · friction was not recorded");
+  });
+});
+
+describe("the frozen campaign page", () => {
+  function frozen(version: number, over: Record<string, unknown> = {}) {
+    return page({ source: "frozen", frozen_at: AS_OF, snapshot_version: version,
+      campaign: { ...page().campaign, status: "finished", finished_at: AS_OF },
+      snapshot: snapshot({ calculation_version: "campaign-snapshot-v13", ...over }) });
+  }
+
+  it("puts stored lessons in the bottlenecks position and shows both versions", async () => {
+    open(frozen(7, { lessons: {
+      change_coverage: "full", timing_coverage: "partial", timing_unknown_reasons: ["merge_time_not_recorded"],
+      changes: [{ at: AS_OF, source: "policy_change", fields: ["effort_limit"],
+        before: { items: 2, median_seconds: 1800, small_sample: true },
+        after: { items: 0, median_seconds: null, small_sample: false }, straddling: 0, unknown: 1 }],
+      unacted_suggestions: [{ id: 11, text: "<b>Review the queue</b>" }],
+      views: [{ request_id: 30, role: "leader", agent_label: "L1", status: "received", body: "A recorded view." },
+        { request_id: 31, role: "verifier", agent_label: "V1", status: "not_received", body: null }],
+    } }));
+    mount();
+    const lessons = await screen.findByRole("region", { name: "Lessons" });
+    expect(screen.getByText(/Snapshot version 7 · Calculation version campaign-snapshot-v13/)).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Top bottlenecks" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /ask|finish/i })).not.toBeInTheDocument();
+    expect(lessons).toHaveTextContent("30 min · n = 2");
+    expect(lessons).toHaveTextContent("Unknown · n = 0");
+    expect(lessons).toHaveTextContent("Timing coverage partial · merge time not recorded");
+    expect(within(lessons).getByText("<b>Review the queue</b>")).toBeInTheDocument();
+    expect(within(lessons).getByText("A recorded view.")).toBeInTheDocument();
+    expect(within(lessons).getByText("Not received")).toBeInTheDocument();
+    expect(lessons.compareDocumentPosition(screen.getByRole("region", { name: "Flow" }))
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("reports old frozen lessons as unknown", async () => {
+    open(frozen(1));
+    mount();
+    expect(await screen.findByRole("region", { name: "Lessons" })).toHaveTextContent("Unknown · lessons were not stored");
+  });
+
+  it("confirms recompute, requires the Director key and refreshes to the new version", async () => {
+    let version = 1;
+    let sentKey: string | null = null;
+    const endpoint = "agent-teams/campaigns/41/snapshot/recompute";
+    window.history.replaceState({}, "", "/insights/retrospectives/41");
+    const fixture = fixtureFetch((path, _query, options) => {
+      if (path === "factory/campaigns/41/snapshot") return jsonResponse(frozen(version));
+      if (path === endpoint) {
+        sentKey = new Headers(options?.headers).get("X-Synth-City-Operator-Token");
+        version++;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] });
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Recompute…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(fixture.requests.filter((r) => r.method === "POST")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Recompute…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save new version" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Director key" }));
+    expect(fixture.requests.filter((r) => r.method === "POST")).toHaveLength(0);
+    fireEvent.change(dialog.getByLabelText(/^Director key/), { target: { value: "synthetic-recompute-key" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Use key" }));
+    expect(await screen.findByText(/Snapshot version 2/)).toBeInTheDocument();
+    expect(fixture.requests.filter((r) => r.path === endpoint && r.method === "POST")).toHaveLength(1);
+    expect(sentKey).toBe("synthetic-recompute-key");
+  });
+
+  it("clears a refused Director key and leaves the recorded version visible", async () => {
+    setOperatorToken("synthetic-refused-key");
+    window.history.replaceState({}, "", "/insights/retrospectives/41");
+    const fixture = fixtureFetch((path) => {
+      if (path === "factory/campaigns/41/snapshot") return jsonResponse(frozen(1));
+      if (path.endsWith("/recompute")) return jsonResponse({ detail: "operator_token_invalid" }, 401);
+      return jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] });
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Recompute…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save new version" }));
+    expect(await screen.findByText("The Director key was rejected.")).toBeInTheDocument();
+    expect(screen.getByText(/Snapshot version 1/)).toBeInTheDocument();
+    expect(fixture.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+    expect(getOperatorToken()).toBeNull();
   });
 });

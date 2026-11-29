@@ -503,6 +503,20 @@ export type SnapshotFlow = {
   coverage: string;
   unknown_reasons: string[];
 };
+export type CampaignLessons = {
+  changes: SnapshotFlow["markers"] | null;
+  change_coverage: string;
+  timing_coverage: string;
+  timing_unknown_reasons: string[];
+  unacted_suggestions: { id: number; text: string }[];
+  views: {
+    request_id: number;
+    role: "leader" | "supervisor" | "verifier";
+    agent_label: string;
+    status: "received" | "not_received";
+    body: string | null;
+  }[];
+};
 export type SnapshotSizeMeasure = {
   items: number;
   median: number | null;
@@ -533,6 +547,7 @@ export type CampaignSnapshot = {
   campaign_id: number;
   started_at: string;
   as_of: string;
+  calculation_version?: string;
   metrics: SnapshotMetric[];
   recorded_coverage: SnapshotRecordedCoverage[];
   item_time: HealthItemTime | null;
@@ -543,6 +558,7 @@ export type CampaignSnapshot = {
   bottlenecks?: CampaignBottlenecksSection | null;
   flow?: SnapshotFlow | null;
   size?: SnapshotSize | null;
+  lessons?: CampaignLessons | null;
 };
 // #1257: the ranking in two labelled windows. The page of #1493 shows the whole-campaign one.
 export type CampaignBottlenecksSection = {
@@ -564,6 +580,7 @@ export type CampaignPageResponse = {
   };
   source: "live" | "frozen" | "unavailable";
   frozen_at: string | null;
+  snapshot_version?: number | null;
   snapshot: CampaignSnapshot | null;
   reason: string | null;
 };

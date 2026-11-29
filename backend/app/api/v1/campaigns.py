@@ -1,13 +1,15 @@
 """#1243: the Director's campaign actions. Director only: the operator key over the UI or the operator API."""
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, PositiveInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import operator_write_context, require_director_action
 from app.database import get_db
+from app.models.database import Campaign
 from app.models.schemas import CampaignStartUpdate
 from app.services import campaign_finish_service as finish
 from app.services import campaign_record_service as campaigns
+from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.github_client import github_client
 
@@ -80,3 +82,23 @@ async def start_campaign_finish(campaign_id: int, request: CampaignFinishRequest
                                   expected_open_issues=request.expected_open_issues)
     except campaigns.CampaignError as error:
         raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
+
+
+@router.post("/campaigns/{campaign_id}/snapshot/recompute", status_code=204,
+             dependencies=[Depends(require_director_action())])
+async def recompute_campaign_snapshot(campaign_id: int, context: dict = Depends(operator_write_context),
+                                      db: AsyncSession = Depends(get_db)) -> Response:
+    """Append a version of a finished campaign's snapshot."""
+    if not 0 < campaign_id < 2**63:
+        raise HTTPException(422, "invalid_filter")
+    campaign = await db.get(Campaign, campaign_id)
+    if campaign is None:
+        raise HTTPException(404, "campaign_not_found")
+    if campaign.status != "finished":
+        raise HTTPException(409, "campaign_snapshot_not_frozen")
+    actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
+    try:
+        await snapshots.recompute(db, campaign, github_client, actor=actor)
+    except campaigns.CampaignError as error:
+        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
+    return Response(status_code=204)
