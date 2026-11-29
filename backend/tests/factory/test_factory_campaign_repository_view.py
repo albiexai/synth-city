@@ -1,16 +1,22 @@
 """#1254 part 1: the per-repository snapshot read behind the campaign page's repository picker."""
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock
+
 import pytest
 from sqlalchemy import func, select
 
 from app.api.v1 import factory as factory_api
-from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey
+from app.models.database import (
+    AgentTeamLaunch, Campaign, CampaignSnapshot, FactoryContextKey, GithubRequiredCheckWatch, GithubWorkItem,
+)
 from app.services import campaign_snapshot_service as snapshots
-from tests.agent_teams.test_campaign_record import db, world  # noqa: F401  (fixtures)
+from tests.agent_teams.test_campaign_record import _issue, db, world  # noqa: F401  (fixtures)
 from app.models.database import MailTeamMember
 from app.services import factory_audit_service as audit
 from tests.agent_teams.test_campaign_snapshot import (  # noqa: F401  (the two-repository campaign and its recorders)
-    AS_OF, SYSTEM, T0, _campaign, _ci_campaign, _ci_run, _client,
+    AS_OF, SYSTEM, T0, _campaign, _ci_campaign, _ci_run, _client, _record_merge_fixture,
 )
+from tests.agent_teams.test_retro_attempt_collector import _dispatch
 from tests.factory.test_factory_campaign_health import _snapshot, client, fresh_cache  # noqa: F401  (fixtures and helper)
 
 pytestmark = pytest.mark.asyncio
@@ -35,6 +41,142 @@ def _counts(data):
 async def _read(client, campaign, repository=None):
     query = f"?repository={repository}" if repository is not None else ""
     return await client.get(f"{PATH}/{campaign.id}/snapshot{query}")
+
+
+async def _row_evidence(db, world, github):
+    campaign = await _ci_campaign(db, world)
+    launch = AgentTeamLaunch(preset_id=world.team, plan_hash="repository-rows")
+    db.add(launch)
+    await db.flush()
+    evidence = (
+        ("a1", 10, 30, [(100, 10), (110, 10), (120, 220), (140, 220), (250, 450)]),
+        ("a2", 20, 50, [(80, 10)]),
+    )
+    for repo, first, check_end, merges in evidence:
+        github.labelled[repo] = [_issue(repo, number, "closed") for number in range(first, first + len(merges))]
+        for number, (merge_seconds, lines) in enumerate(merges, start=first):
+            pr, nonce = 100 + number, f"repository-row-{number}"
+            item = GithubWorkItem(scope_id=world.scopes[repo], issue_number=number, issue_title="Fixture",
+                                  issue_url=f"https://github.com/o/{repo}/issues/{number}", pr_number=pr,
+                                  created_at=T0, github_updated_at=T0, dispatch_status="dispatched")
+            db.add(item)
+            await db.flush()
+            await _dispatch(db, item, launch.id, T0, current_nonce=nonce)
+            db.add(GithubRequiredCheckWatch(work_item_id=item.id, dispatch_nonce=nonce, scope_revision=0,
+                                           pr_number=pr, head_sha="a" * 40, owner_slot_id=1, policy_digest="p",
+                                           observed_at=T0, changed_at=T0))
+            db.add(_ci_run(world, number, repo=repo, pr=pr, name=f"Check {repo}", queued=10, completed=check_end))
+            ended = T0 + timedelta(seconds=merge_seconds)
+            artifact = f"o/{repo}/pull/{pr}"
+            await _record_merge_fixture(db, item.id, observed_at=ended, fact_time=ended, artifact=artifact,
+                                        launch_attempt=audit.launch_attempt_key(item.id, launch.id))
+            await audit.record_event(db, event_kind=audit.PULL_FACTS_KIND, source="test", occurred_at=ended,
+                                     fact_time=ended, actor=SYSTEM, scope_id=world.scopes[repo],
+                                     context_snapshot={"artifact": artifact}, after_values={"additions": lines, "deletions": 0})
+    await db.commit()
+    return campaign, launch
+
+
+async def test_the_snapshot_has_attributed_repository_measurements_and_preserves_them_when_frozen(
+        db, world, github, client, monkeypatch):
+    campaign, _ = await _row_evidence(db, world, github)
+    cost = AsyncMock(wraps=snapshots.campaign_cost)
+    mail = AsyncMock(wraps=snapshots._mail_by_role)
+    collect = AsyncMock(wraps=snapshots.retro_attempt_collector.collect_team_attempts)
+    monkeypatch.setattr(snapshots, "campaign_cost", cost)
+    monkeypatch.setattr(snapshots, "_mail_by_role", mail)
+    monkeypatch.setattr(snapshots.retro_attempt_collector, "collect_team_attempts", collect)
+    response = await _read(client, campaign)
+    assert response.status_code == 200, response.text
+    snapshot = response.json()["snapshot"]
+    first, second = snapshot["repositories"]
+    assert (first["repo"], second["repo"]) == ("o/a1", "o/a2")
+    for row, n, seconds, share in ((first, 5, 120, 100 / 720), (second, 1, 80, 40 / 80)):
+        for field, value in (("issue_count", n), ("merged", n), ("item_time", seconds), ("ci_share", share)):
+            metric = row[field]
+            assert metric["value"] == pytest.approx(value)
+            assert (metric["sample_count"], metric["coverage"]) == (n, "full")
+        assert {"cost", "mail_messages", "mail_by_role"}.isdisjoint(row)
+    first_top, second_top = first["top_bottleneck"], second["top_bottleneck"]
+    assert (first_top["state"], first_top["sample_count"], first_top["coverage"]) == ("ranked", 5, "full")
+    assert first_top["stage"]["actor"] == "o/a1[github-actions]:Check a1"
+    assert (second_top["state"], second_top["sample_count"], second_top["coverage"]) == ("below_thresholds", 1, "full")
+    assert second_top["stage"] is None
+    assert snapshot["repository_team_wide"] == ["cost", "size.mail_messages", "size.mail_by_role"]
+    assert snapshot["size"]["mail_scope"] == "team"
+    assert cost.await_count == mail.await_count == collect.await_count == 1 and github.read == ["a1", "a2"]
+    selected = (await _read(client, campaign, "O/A1")).json()["snapshot"]["repositories"]
+    assert selected == [first]
+
+    await snapshots.freeze(db, campaign, github, actor=SYSTEM, as_of=datetime.fromisoformat(snapshot["as_of"]))
+    campaign.status = "finished"
+    campaign.finished_at = AS_OF
+    await db.commit()
+    frozen = (await _read(client, campaign)).json()
+    assert frozen["source"] == "frozen"
+    assert frozen["snapshot"]["repositories"] == [first, second]
+    assert frozen["snapshot"]["repository_team_wide"] == snapshot["repository_team_wide"]
+
+
+async def test_repository_rows_keep_partial_timing_and_bottleneck_evidence_local(db, world, github, client):
+    campaign, launch = await _row_evidence(db, world, github)
+    # One more observed attempt contributes no time to the leading stage. The
+    # source recorded its merge but supplied no timestamp.
+    github.labelled["a1"].extend(_issue("a1", number, "closed") for number in (15, 16))
+    untimed = GithubWorkItem(scope_id=world.scopes["a1"], issue_number=15, issue_title="Untimed merge",
+                             issue_url="https://github.com/o/a1/issues/15", pr_number=115,
+                             created_at=T0, github_updated_at=T0, dispatch_status="dispatched")
+    db.add(untimed)
+    await db.flush()
+    await _dispatch(db, untimed, launch.id, T0, current_nonce="repository-row-15")
+    await _record_merge_fixture(db, untimed.id, observed_at=T0 + timedelta(seconds=150), fact_time=None,
+                                artifact="o/a1/pull/115", launch_attempt=audit.launch_attempt_key(untimed.id, launch.id))
+    await db.commit()
+
+    response = await _read(client, campaign)
+    assert response.status_code == 200, response.text
+    first, second = response.json()["snapshot"]["repositories"]
+    timing = first["item_time"]
+    assert (timing["value"], timing["sample_count"], timing["unknown_count"], timing["coverage"]) == (
+        120, 5, 1, "partial")
+    assert timing["unknown_reasons"] == ["delivery_history_missing", "merge_time_not_recorded"]
+    top = first["top_bottleneck"]
+    assert (top["state"], top["sample_count"], top["coverage"]) == ("ranked", 5, "partial")
+    assert top["stage"]["items"] == top["sample_count"]
+    assert top["stage"]["actor"] == "o/a1[github-actions]:Check a1"
+    assert "no_attempt_recorded" in top["unknown_reasons"]
+    scoped = (await _read(client, campaign, "o/a1")).json()["snapshot"]
+    assert scoped["bottlenecks"]["whole_campaign"]["items"] == 6
+    assert scoped["repositories"] == [first]
+
+    for field, value in (("issue_count", 1), ("merged", 1), ("item_time", 80), ("ci_share", 0.5)):
+        metric = second[field]
+        assert (metric["value"], metric["sample_count"], metric["coverage"], metric["unknown_reasons"]) == (
+            value, 1, "full", [])
+    top = second["top_bottleneck"]
+    assert (top["state"], top["sample_count"], top["coverage"], top["unknown_reasons"]) == (
+        "below_thresholds", 1, "full", [])
+
+
+async def test_repository_rows_keep_unavailable_evidence_unknown(db, world, github, client):
+    campaign = await _campaign(db, world)
+    github.broken.add("a2")
+    first, second = (await _read(client, campaign)).json()["snapshot"]["repositories"]
+    assert first["issue_count"]["value"] == 2 and first["issue_count"]["coverage"] == "full"
+    assert first["merged"]["value"] == 1 and first["merged"]["sample_count"] == 2
+    assert first["item_time"]["value"] is None and first["ci_share"]["value"] is None
+    assert first["item_time"]["unknown_reasons"] and first["ci_share"]["unknown_reasons"]
+    assert second["issues"] is None and second["reason"] == "github_unreadable"
+    for field in ("issue_count", "merged", "item_time", "ci_share"):
+        assert second[field]["value"] is None and second[field]["coverage"] == "unavailable"
+        assert second[field]["unknown_reasons"] == ["github_unreadable"]
+    assert second["top_bottleneck"]["state"] == "unknown" and second["top_bottleneck"]["stage"] is None
+    assert second["top_bottleneck"]["unknown_reasons"] == ["github_unreadable"]
+    github.broken.clear()
+    snapshots.clear_cache()
+    second = (await _read(client, campaign)).json()["snapshot"]["repositories"][1]
+    assert second["merged"]["value"] == 0 and second["merged"]["coverage"] == "full"
+    assert second["item_time"]["value"] is None and second["ci_share"]["value"] is None
 
 
 async def test_each_repository_read_differs_correctly_and_the_campaign_read_is_unchanged(db, world, client):
@@ -205,7 +347,8 @@ async def test_a_delivery_without_an_issue_of_this_repository_keeps_this_reposit
 async def _freeze(db, campaign, repositories):
     campaign.status = "finished"
     campaign.finished_at = campaign.started_at
-    payload = _snapshot(campaign).model_copy(update={"repositories": repositories}).model_dump(mode="json")
+    payload = _snapshot(campaign).model_dump(mode="json", exclude_unset=True)
+    payload["repositories"] = [row.model_dump(mode="json", exclude_unset=True) for row in repositories]
     db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version=snapshots.CALCULATION_VERSION,
                             payload=payload, created_by="operator"))
     await db.commit()
@@ -223,6 +366,11 @@ async def test_a_repository_that_a_complete_frozen_snapshot_excludes_is_404_and_
     assert known.status_code == 200 and known.json()["reason"] == "repository_view_not_stored"
     absent = await _read(client, campaign, "o/zzz")
     assert absent.status_code == 404 and "repository_not_in_campaign" in absent.text
+    legacy = (await _read(client, campaign)).json()["snapshot"]
+    assert legacy["repository_team_wide"] == []
+    assert legacy["repositories"][0]["issues"] == 1
+    assert all(legacy["repositories"][0][key] is None
+               for key in ("issue_count", "merged", "item_time", "ci_share", "top_bottleneck"))
 
 
 @pytest.mark.parametrize("listed", [[], [_repo("o/a1"), _repo("o/a2", complete=False)]])

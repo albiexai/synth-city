@@ -72,12 +72,13 @@ from app.services.campaign_cost_service import CampaignCost, campaign_cost
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_upgrade_service as upgrade
 from app.services import factory_audit_service as audit
+from app.services import retro_attempt_collector
 from app.services import retro_diagnosis_service as diagnosis
 from app.services.factory_metrics_service import _coverage, _naive_utc
 from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.github_rate_limit_history import campaign_rate_limit_time
 from app.services.retro_bottleneck_service import (
-    CampaignBottleneckResponse, CampaignBottlenecks, RankingAttempt, build_bottlenecks,
+    BottleneckStage, CampaignBottleneckResponse, CampaignBottlenecks, RankingAttempt, build_bottlenecks,
 )
 
 FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
@@ -103,14 +104,29 @@ class MeasureCoverageEntry(BaseModel):
     reason: str | None = None
 
 
+class RepositoryBottleneck(BaseModel):
+    """The first qualifying stage, with its window's coverage and the number of measured items."""
+
+    state: Literal["ranked", "below_thresholds", "unknown"]
+    coverage: str
+    sample_count: int | None
+    stage: BottleneckStage | None = None
+    unknown_reasons: list[str]
+
+
 class SnapshotRepository(BaseModel):
-    """#1252: one repository's issue count in the campaign. ``issues`` is None while its members are unknown."""
+    """The picker count and the optional measurements from the repository's own evidence."""
 
     repo: str
     issues: int | None
     complete: bool
     reason: str | None = None
     cutoff_gaps: list[str] = []  # why the count is unknown although the read was complete
+    issue_count: FactoryMetricSample | None = None
+    merged: FactoryMetricSample | None = None
+    item_time: FactoryMetricSample | None = None
+    ci_share: FactoryMetricSample | None = None
+    top_bottleneck: RepositoryBottleneck | None = None
 
 
 class BandRow(BaseModel):
@@ -341,6 +357,7 @@ class Snapshot(BaseModel):
     recorded_coverage: list[MeasureCoverageEntry]
     # Added by #1252. A snapshot stored before it has no such field and reads as an empty list.
     repositories: list[SnapshotRepository] = []
+    repository_team_wide: list[str] = []  # snapshot field paths that the repository table does not apportion
     item_time: ItemTimeSection | None = None  # additive (#1246): an older frozen payload reads back unchanged
     time_went: TimeWentSection | None = None  # additive (#1419)
     bottlenecks: CampaignBottlenecks | None = None
@@ -569,19 +586,31 @@ async def _refresh_rate_limited(db, campaign: Campaign, hit: tuple, cache_key=No
     return refreshed
 
 
-async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None,
-                 repository: str | None = None) -> Snapshot:
-    started = _naive_utc(campaign.started_at)
-    if membership is None:
-        membership = await campaigns.members(db, campaign, client)
-    if repository is not None:
-        membership = _restrict(membership, repository)
+@dataclass
+class _ScopeMeasures:
+    members: dict[tuple[str, int], campaigns.CampaignMember]
+    facts: _Deliveries
+    coverage: str
+    gaps: list[str]
+    delivery_gaps: list[str]
+    metrics: dict[str, FactoryMetricSample]
+    item_time: ItemTimeSection
+    spans: list[tuple[datetime | None, datetime | None, list[str]]]
+    time_went: TimeWentSection
+    bottlenecks: CampaignBottlenecks
+    wait_durations: list[float]
+    ci: CiSection
+    ready_to_finish: bool | None
+
+
+async def _measure_scope(db, campaign, membership, coverage, as_of, observed, collected,
+                         only: str | None) -> _ScopeMeasures:
+    """The counts and timings used by both a snapshot and a row in its repository table."""
     gaps = [f"{repository.reason}: {repository.repo}" for repository in membership.repositories
             if not repository.complete]
     if membership.unavailable:
         gaps.append(membership.unavailable)
     complete = membership.complete
-    only = None if repository is None else repository.lower()
     # ``only`` is passed to the evidence readers only for a repository view, so a double with the old signature is valid.
     facts = await _deliveries(db, campaign, **({} if only is None else {"only": only}))
     # One member per GitHub issue: two scopes may spell the same repository differently (V1 review 6086115646).
@@ -624,29 +653,51 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
 
     deferred = sum(1 for departure in membership.departures
                    if departure.outcome == "deferred" and _naive_utc(departure.at) <= as_of)
-    metrics = [
+    metrics = {sample.name: sample for sample in (
         membership_sample("issues_in_scope", len(members)),
         delivery_sample("merged", merged),
         delivery_sample("closed_without_delivery", len(undelivered)),
         _sample("deferred", "issue", deferred, deferred, source="factory_audit_events"),
-    ]
-    coverage = await upgrade.recorded_coverage(db, campaign)
-    rate_limit = await _rate_limited(db, coverage, started, as_of)
-    metrics.append(rate_limit)
+    )}
     # Missing delivery history the counts already know of makes item time partial too (V1 review 448).
+    delivery_gaps = [reason] if unknown else []
     spans: list[tuple[datetime | None, datetime | None, list[str]]] = []
     item_time = await _item_time(db, campaign, list(members), facts, coverage, as_of,
-                                 gaps + ([reason] if unknown else []), label, spans)  # both kept (V1 review 115)
+                                 gaps + delivery_gaps, label, spans)  # both kept (V1 review 115)
     time_went, bottlenecks, wait_durations, placed_required_runs = await _time_went(
-        db, campaign, list(members), coverage, as_of, gaps)
-    flow = await _flow(db, campaign, spans, as_of, gaps + ([reason] if unknown else []), label)
-    size = await _size(db, campaign, list(members), facts, coverage, as_of, gaps + ([reason] if unknown else []), label)
+        db, campaign, list(members), coverage, as_of, gaps, collected=collected)
     scoped = {} if only is None else {"only": only}
     ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs, **scoped)
-    friction = await _friction_measures(db, campaign, members, facts, coverage, as_of, gaps,
-                                        [reason] if unknown else [], time_went, wait_durations, rate_limit, **scoped)
+    ready = None
+    if known:
+        ready = bool(members or membership.departures) and all(
+            member.state == "closed" or key in done for key, member in members.items())
+    return _ScopeMeasures(members, facts, label, gaps, delivery_gaps, metrics, item_time, spans, time_went,
+                          bottlenecks, wait_durations, ci, ready)
+
+
+async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None,
+                 repository: str | None = None) -> Snapshot:
+    started = _naive_utc(campaign.started_at)
+    if membership is None:
+        membership = await campaigns.members(db, campaign, client)
+    if repository is not None:
+        membership = _restrict(membership, repository)
+    only = None if repository is None else repository.lower()
+    coverage = await upgrade.recorded_coverage(db, campaign)
+    collected = await retro_attempt_collector.collect_team_attempts(
+        db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
+    measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only)
+    gap_reasons = measured.gaps + measured.delivery_gaps
+    rate_limit = await _rate_limited(db, coverage, started, as_of)
+    flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage)
+    size = await _size(db, campaign, list(measured.members), measured.facts, coverage, as_of, gap_reasons, measured.coverage)
+    scoped = {} if only is None else {"only": only}
+    ci, time_went = measured.ci, measured.time_went
+    friction = await _friction_measures(db, campaign, measured.members, measured.facts, coverage, as_of, measured.gaps,
+                                        measured.delivery_gaps, time_went, measured.wait_durations, rate_limit, **scoped)
     bottlenecks = diagnosis.diagnose(  # #1258, #1495
-        bottlenecks, ci.check_outcomes if ci is not None else None,
+        measured.bottlenecks, ci.check_outcomes if ci is not None else None,
         required_checks=ci.required_checks if ci is not None else None,
         queue_under_load=ci.queue_under_load if ci is not None else None,
         item_time_share=ci.item_time_share if ci is not None else None, item_time_seconds=time_went.total_seconds,
@@ -654,16 +705,23 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         factory_results=time_went.factory_results)
     cost_end = min(as_of, _naive_utc(campaign.finished_at)) if campaign.finished_at else as_of
     cost = await campaign_cost(db, campaign, started.replace(tzinfo=UTC), cost_end.replace(tzinfo=UTC))
+    rows = _repositories(membership, measured.members, [gap for gap in measured.gaps if gap in _CUTOFF_GAPS])
+    repositories = []
+    for row in rows:
+        evidence = None
+        if row.issues is not None:
+            evidence = measured if only is not None else await _measure_scope(
+                db, campaign, _restrict(membership, row.repo), coverage, as_of, observed, collected, row.repo.lower())
+        repositories.append(_repository_row(row, evidence))
     snapshot = Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
-        calculation_version=CALCULATION_VERSION, metrics=sorted(metrics, key=lambda sample: sample.name),
+        calculation_version=CALCULATION_VERSION,
+        metrics=sorted([*measured.metrics.values(), rate_limit], key=lambda sample: sample.name),
         recorded_coverage=[MeasureCoverageEntry(measure=c.measure, started_at=c.started_at, covered=c.covered,
-                                                reason=c.reason) for c in coverage], item_time=item_time,
+                                                reason=c.reason) for c in coverage], item_time=measured.item_time,
         time_went=time_went, bottlenecks=bottlenecks, flow=flow, size=size, ci=ci, friction=friction, cost=cost,
-        repositories=_repositories(membership, members, [gap for gap in gaps if gap in _CUTOFF_GAPS]))
-    if known:
-        snapshot._ready_to_finish = bool(members or membership.departures) and all(
-            member.state == "closed" or key in done for key, member in members.items())
+        repositories=repositories, repository_team_wide=["cost", "size.mail_messages", "size.mail_by_role"])
+    snapshot._ready_to_finish = measured.ready_to_finish
     return snapshot
 
 
@@ -689,6 +747,38 @@ def _repositories(membership, members, cutoff: list[str]) -> list[SnapshotReposi
                                        complete=complete, reason=None if complete else reason,
                                        cutoff_gaps=cutoff)
     return list(rows.values())
+
+
+def _repository_row(row: SnapshotRepository, measured: _ScopeMeasures | None) -> SnapshotRepository:
+    if measured is None:
+        reasons = row.cutoff_gaps or [row.reason or "membership_unavailable"]
+
+        def unknown(name, unit):
+            return _sample(name, unit, None, 0, source="repository_snapshot", reasons=reasons, coverage="unavailable")
+
+        return row.model_copy(update={
+            "issue_count": unknown("issues_in_scope", "issue"), "merged": unknown("merged", "issue"),
+            "item_time": unknown("median_item_time_seconds", "second"), "ci_share": unknown("ci_item_time_share", "fraction"),
+            "top_bottleneck": RepositoryBottleneck(state="unknown", coverage="unavailable", sample_count=None,
+                                                   unknown_reasons=reasons),
+        })
+
+    spans = measured.spans
+    durations = [(end - start).total_seconds() for start, end, _ in spans if start is not None and end is not None]
+    timing_gaps = sorted(set(measured.gaps + measured.delivery_gaps)
+                         | {reason for _, _, reasons in spans for reason in reasons}
+                         | ({"merge_time_not_recorded"} if any(end is None for _, end, _ in spans) else set()))
+    item_time = _retro_stat("median_item_time_seconds", "second", durations, "first_dispatch_to_merge",
+                            timing_gaps, missing=len(spans) - len(durations))
+    window = measured.bottlenecks.whole_campaign
+    stage = window.stages[0] if window.stages else None
+    top = RepositoryBottleneck(state=window.state, coverage=window.coverage,
+                               sample_count=stage.items if stage is not None else window.items,
+                               stage=stage, unknown_reasons=window.unknown_reasons)
+    return row.model_copy(update={
+        "issue_count": measured.metrics["issues_in_scope"], "merged": measured.metrics["merged"],
+        "item_time": item_time, "ci_share": measured.ci.item_time_share, "top_bottleneck": top,
+    })
 
 
 _LOST_GROUP = {source: "waiting" for source in ("dispatch", "decision", "effort", "ceiling", "hold", "pause", "mail",
@@ -718,19 +808,21 @@ _POPULATION_GAPS = frozenset({"ambiguous_tracking", "item_lifetime_changed_durin
 
 
 async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], coverage, as_of: datetime,
-                     gaps: list[str]) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], Counter[tuple[str, int]]]:
+                     gaps: list[str], *, collected: retro_attempt_collector.TeamAttempts | None = None
+                     ) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], Counter[tuple[str, int]]]:
     """The campaign members' attempt time, split by the stage engine and summed; it reconciles with item time.
 
     A member whose attempts come from two overlapping item lifetimes (two rows tracking one issue) is ambiguous and
     unknown, never counted twice. Each group carries its recorder's coverage: a recorder not installed makes the group
     unknown, one that began inside the measured windows makes it a lower bound (V1 review 118)."""
-    from app.services.retro_attempt_collector import FIRST_LABEL, collect_team_attempts
+    from app.services.retro_attempt_collector import FIRST_LABEL
     from app.services.retro_stage_engine import GROUPS, breakdown
 
     started = _naive_utc(campaign.started_at)
     wanted = set(members)
-    collected = await collect_team_attempts(db, campaign.preset_id, campaign_start=started, as_of=as_of,
-                                            team_context_key=campaign.team_context_key)
+    if collected is None:
+        collected = await retro_attempt_collector.collect_team_attempts(
+            db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
     # Members come from the collector's own lifetime-bound item read, never a separate one (V1 review 119).
     member_items = collected.item_identity
     by_member: dict[tuple[str, int], list] = {}
