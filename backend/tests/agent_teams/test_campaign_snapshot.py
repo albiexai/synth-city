@@ -1422,3 +1422,12 @@ async def test_factory_evidence_changes_miss_the_snapshot_cache(db, world):
     pause.paused_at, pause.status = T0 + timedelta(minutes=5), "paused"
     await db.commit()
     assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is not fourth
+
+
+# v4.4.1: "Waits on a decision" counts decisions, not Mail replies or answers on screen
+@pytest.mark.parametrize("stage, counted", [("decision", True), ("effort", True), ("ceiling", True),
+                                            ("mail", False), ("input", False), ("dispatch", False)])
+def test_only_a_wait_for_a_decision_counts_as_a_decision_wait(stage, counted):
+    from types import SimpleNamespace
+    assert snapshots._is_decision_wait(SimpleNamespace(group="waiting", stage=stage)) is counted
+    assert snapshots._is_decision_wait(SimpleNamespace(group="process", stage=stage)) is False

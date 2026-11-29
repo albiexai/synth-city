@@ -913,6 +913,16 @@ _POPULATION_GAPS = frozenset({"ambiguous_tracking", "item_lifetime_changed_durin
                               "no_forward_coverage_marker", "dispatch_before_instrumentation"})
 
 
+# v4.4.1: "Waits on a decision" counts the waits for someone to decide (a plan approval or continuation, an effort
+# extension, a decision past the ceiling). A wait for a Mail reply or for an answer to a question on screen is "waiting
+# on someone" in where the time went, but not a decision; before, 469 short Mail waits on the Leader inflated the tile.
+_NOT_DECISIONS = frozenset({"dispatch", "mail", "input"})
+
+
+def _is_decision_wait(span) -> bool:
+    return span.group == "waiting" and span.stage not in _NOT_DECISIONS
+
+
 async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], coverage, as_of: datetime,
                      gaps: list[str], *, collected: retro_attempt_collector.TeamAttempts | None = None
                      ) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], Counter[tuple[str, int]]]:
@@ -958,7 +968,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     placed_required_runs: Counter[tuple[str, int]] = Counter()
     for attempt in attempts:
         wait_durations.extend((span.end - span.start).total_seconds() for span in attempt.intervals
-                              if span.group == "waiting" and span.stage != "dispatch")
+                              if _is_decision_wait(span))
         placed_required_runs.update(attempt.placed_required_runs)
         result = breakdown(attempt.window, attempt.intervals)
         ranking_attempts.append(RankingAttempt(member_items[attempt.item_id], attempt.window, attempt.intervals, result))
