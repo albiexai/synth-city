@@ -1,4 +1,5 @@
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
+import { enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
@@ -29,7 +30,7 @@ const SNAPSHOT = {
     bottlenecks: { whole_campaign: window(), last_four_hours: window({ window: 'last_four_hours', label: 'Last 4 hours' }),
       minimum_share: 0.1, minimum_items: 5, new_since_last_visit: null } },
 }
-const open = async (page: import('@playwright/test').Page, width: number, theme: Theme) => {
+const open = async (page: import('@playwright/test').Page, width: number, theme: Theme, body: object = SNAPSHOT) => {
   await page.setViewportSize({ width, height: width > 600 ? 900 : 844 })
   await useTheme(page, theme)
   await page.addInitScript(() => {
@@ -37,13 +38,13 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
     Object.defineProperty(window, '__copied', { value: copied })
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text: string) => { copied.push(text) } }, configurable: true })
   })
-  await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: SNAPSHOT }))
+  await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: body }))
   await page.route('**/api/v1/factory/campaigns/41/asks', route => route.fulfill({ json: [] }))
   await page.goto('/insights/retrospectives/41')
   await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
 }
 
-test('@active the page shows the header, the five tiles and the top three bottlenecks, and no Ask or Finish control', async ({ page }) => {
+test('@active the page shows the header, the five tiles and the top three bottlenecks, and without the Director key no Ask or Finish control', async ({ page }) => {
   await open(page, 1440, 'light')
   await expect(page.getByRole('heading', { name: /label:release-candidate/ })).toBeVisible()
   const tiles = page.getByRole('group', { name: 'Headline' })
@@ -71,6 +72,93 @@ test('@active Copy evidence copies the text that the card shows, and the setting
   await expect(card).toContainText('4 h 12 min · 27% of waiting and process time · 14 items')
   await expect(card.getByRole('link', { name: /settings/i })).toHaveAttribute('href', '/teams/9')
 })
+
+// #1502: the Director finishes, early or not; the confirmation lists the open issues, frozen as open.
+const READY = { ...SNAPSHOT, ready_to_finish: true }
+const OPEN_ISSUES = [{ repo: 'o/a1', issue_number: 7, title: 'An open issue with a long title that has to wrap on a narrow screen', state: 'open' },
+  { repo: 'o/b2', issue_number: 3, title: 'Another open issue', state: 'open' }]
+const FINISH = /\/api\/v1\/agent-teams\/campaigns\/41\/finish$/
+const routeFinish = async (page: import('@playwright/test').Page, post: (route: import('@playwright/test').Route) => Promise<void>) => {
+  await page.route(FINISH, route => route.request().method() === 'GET'
+    ? route.fulfill({ json: { campaign_id: 41, status: 'active', open_issues: OPEN_ISSUES, staged_snapshot_id: null } })
+    : post(route))
+}
+
+test('@active the Director finishes early: the confirmation lists the open issues, frozen as open', async ({ page }) => {
+  await open(page, 1440, 'light', READY)
+  await expect(page.getByRole('status', { name: 'Ready to finish' })).toContainText('Every member issue is merged, closed, deferred or superseded.')
+  await expect(page.getByRole('button', { name: /^Finish campaign/ })).toHaveCount(0)
+  let posted: unknown = null
+  await routeFinish(page, async (route) => {
+    posted = route.request().postDataJSON()
+    await route.fulfill({ json: { campaign_id: 41, status: 'finishing', open_issues: OPEN_ISSUES, staged_snapshot_id: 5 } })
+  })
+  await enterDirectorKey(page)
+  await page.getByRole('button', { name: 'Finish campaign…' }).click()
+  const dialog = page.getByRole('alertdialog', { name: 'Finish the campaign?' })
+  await expect(dialog).toContainText('2 issues are still open. They are frozen as open, not as deferred.')
+  await expect(dialog.getByRole('list', { name: 'Open issues' }).getByRole('listitem')).toHaveText([
+    'o/a1#7 An open issue with a long title that has to wrap on a narrow screen', 'o/b2#3 Another open issue'])
+  await dialog.getByRole('button', { name: 'Finish campaign' }).click()
+  await expect(page.getByRole('status', { name: 'Finish', exact: true })).toContainText('Finishing')
+  expect(posted).toEqual({ confirm: 'FINISH', expected_open_issues: [['o/a1', 7], ['o/b2', 3]] })
+})
+
+test('@active a refused Finish shows the server\'s reason', async ({ page, guard }) => {
+  await open(page, 1440, 'dark', READY)
+  guard.expectStatus('POST', FINISH, 403)
+  await routeFinish(page, route => route.fulfill({ status: 403,
+    json: { detail: { code: 'director_action_not_via_mail', message: 'Director actions are not available through Mail.' } } }))
+  await enterDirectorKey(page)
+  await page.getByRole('button', { name: 'Finish campaign…' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Finish campaign' }).click()
+  await expect(page.getByRole('alert').filter({ hasText: 'Finish was refused' }))
+    .toContainText('Finish was refused: Director actions are not available through Mail.')
+})
+
+// V1 review 550: Finish addresses the whole campaign, so a failed repository view does not offer it.
+test('@active with a repository chosen whose snapshot fails, no whole-campaign Finish is offered at 390 px', async ({ page, guard }) => {
+  const REPOSITORY = /\/api\/v1\/factory\/campaigns\/41\/snapshot\?.*repository=/
+  guard.expectStatus('GET', REPOSITORY, 503)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await useTheme(page, 'light')
+  const repositories = ['o/app', 'o/docs'].map(repo => ({ repo, issues: 1, complete: true, reason: null }))
+  await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: { ...READY, snapshot: { ...READY.snapshot, repositories } } }))
+  await page.route(REPOSITORY, route => route.fulfill({ status: 503, json: { detail: 'unavailable' } }))
+  await page.goto('/insights/retrospectives/41')
+  await enterDirectorKey(page)
+  await expect(page.getByRole('button', { name: 'Finish campaign…' })).toBeVisible()
+  // The key stays stored in this tab; the repository view still offers no Finish.
+  await page.goto('/insights/retrospectives/41?repository=o/app')
+  await expect(page.getByRole('alert').filter({ hasText: 'The snapshot of o/app could not be read' })).toBeVisible()
+  await expect(page.getByRole('button', { name: /^Finish campaign/ })).toHaveCount(0)
+  await expect(page.getByRole('status', { name: 'Ready to finish' })).toHaveCount(0)
+})
+
+const fits = async (page: import('@playwright/test').Page, root: import('@playwright/test').Locator) => {
+  const document_ = await page.evaluate(() => ({ s: document.documentElement.scrollWidth, c: document.documentElement.clientWidth }))
+  expect(document_.s, 'the document does not scroll sideways').toBeLessThanOrEqual(document_.c)
+  const clipped = await root.evaluate(element => [element, ...element.querySelectorAll('*')]
+    .filter(node => !node.classList.contains('sr-only') && node.scrollWidth > node.clientWidth + 1
+      && getComputedStyle(node).display !== 'inline' && getComputedStyle(node).overflowX !== 'auto')
+    .map(node => `${node.tagName}:${(node.textContent ?? '').slice(0, 40)}`))
+  expect(clipped, 'no clipped text').toEqual([])
+  expect(await contrastFailures(root)).toEqual([])
+}
+
+for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
+  test(`@active the finish prompt and its confirmation fit ${width} px in the ${theme} theme`, async ({ page }) => {
+    await open(page, width, theme, READY)
+    await routeFinish(page, route => route.abort())
+    await enterDirectorKey(page)
+    await expect(page.getByRole('status', { name: 'Ready to finish' })).toBeVisible()
+    await fits(page, page.locator('main'))
+    await page.getByRole('button', { name: 'Finish campaign…' }).click()
+    const dialog = page.getByRole('alertdialog', { name: 'Finish the campaign?' })
+    await expect(dialog.getByRole('list', { name: 'Open issues' })).toBeVisible()
+    await fits(page, dialog)
+  })
+}
 
 for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
   test(`@active the page fits ${width} px in the ${theme} theme, with a long selector and a long actor name`, async ({ page }) => {

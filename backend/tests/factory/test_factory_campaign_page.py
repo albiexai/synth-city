@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
 
+from app.api.v1 import campaigns as campaigns_api
 from app.api.v1 import factory as factory_api
 from app.config import settings
 from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey
@@ -181,6 +182,57 @@ async def test_recompute_appends_a_version_and_keeps_the_frozen_lessons(db, worl
     assert versions[1].payload["lessons"] == original["lessons"]
     body = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
     assert body["snapshot_version"] == 2 and body["snapshot"]["lessons"] == original["lessons"]
+
+
+@pytest.mark.parametrize("prior_recompute", [False, True])
+async def test_recompute_uses_version_ones_cutoff_after_finish(db, world, client, monkeypatch, prior_recompute):
+    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+    campaign = await _campaign(db, world)
+    github = FakeGithub(labelled={"a1": [_issue("a1", 1, "closed"), _issue("a1", 2)]})
+    monkeypatch.setattr(campaigns_api, "github_client", github)
+    await _deliver(db, world.items[("a1", 1)], CUTOFF - timedelta(hours=1))
+    actor = {"actor_kind": "operator"}
+    first = await snapshots.freeze(db, campaign, github, actor=actor, as_of=CUTOFF)
+    assert first.item_time.items == 1
+    original = first.model_dump(mode="json")
+
+    await _deliver(db, world.items[("a1", 2)], CUTOFF + timedelta(hours=1))
+    github.labelled["a1"][1] = _issue("a1", 2, "closed")
+    campaign.status = "finished"
+    campaign.finished_at = CUTOFF + timedelta(hours=2)
+    await db.commit()
+    if prior_recompute:
+        wider = await snapshots.recompute(db, campaign, github, actor=actor, as_of=campaign.finished_at)
+        assert wider.as_of == campaign.finished_at and wider.item_time.items == 2
+
+    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
+                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    assert result.status_code == 204, result.text
+    body = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
+    assert body["snapshot_version"] == (3 if prior_recompute else 2)
+    assert body["snapshot"]["item_time"]["items"] == first.item_time.items
+    assert body["snapshot"]["as_of"] == original["as_of"]
+    in_scope = next(metric for metric in body["snapshot"]["metrics"] if metric["name"] == "issues_in_scope")
+    assert in_scope["value"] is None and "membership_read_after_cutoff" in in_scope["unknown_reasons"]
+    assert (await snapshots._first(db, campaign.id)).payload == original
+
+
+@pytest.mark.parametrize("cutoff", [None, "unreadable"])
+async def test_recompute_needs_a_readable_original_cutoff(db, world, client, monkeypatch, cutoff):
+    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+    campaign = await _campaign(db, world)
+    original = _snapshot(campaign).model_dump(mode="json")
+    original.pop("as_of")
+    if cutoff is not None:
+        original["as_of"] = cutoff
+    await _finish(db, campaign, original)
+    github = FakeGithub()
+    monkeypatch.setattr(campaigns_api, "github_client", github)
+
+    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
+                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    assert result.status_code == 409 and result.json()["detail"] == "campaign_snapshot_cutoff_unavailable"
+    assert (await _rows(db))[0] == 1 and not getattr(github, "read", [])
 
 
 async def test_a_finished_campaign_without_a_snapshot_is_unavailable_with_a_reason(db, world, client):
