@@ -263,7 +263,7 @@ class PricingService:
         """
         if model_name in self.MODEL_PRICING:
             return self.MODEL_PRICING[model_name]
-        for prefix in ("anthropic/", "anthropic."):
+        for prefix in ("anthropic/", "anthropic.", "openai/", "openai."):  # a provider-prefixed model id
             if model_name.startswith(prefix) and model_name[len(prefix):] in self.MODEL_PRICING:
                 return self.MODEL_PRICING[model_name[len(prefix):]]
         return None

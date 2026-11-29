@@ -424,6 +424,10 @@ def test_the_dated_price_is_an_exact_lookup():
     assert pricing.get_model_pricing("claude-sonnet-5-9") == PricingService.MODEL_PRICING["claude-sonnet-5"]
     assert pricing.dated_price("claude-sonnet-5-5") == PricingService.MODEL_PRICING["claude-sonnet-5-5"]  # its own
     assert pricing.dated_price("claude-fable-5-1") is None
+    # v4.4.1: a provider-prefixed GPT id is priced as its model, and only as its model
+    assert pricing.dated_price("openai.gpt-6.1-terra") == PricingService.MODEL_PRICING["gpt-6.1-terra"]
+    assert pricing.dated_price("openai/gpt-6.2-sol") == PricingService.MODEL_PRICING["gpt-6.2-sol"]
+    assert pricing.dated_price("openai.gpt-6.9-terra") is None
     assert pricing.dated_price("opus-4-8") is None  # the family prefix is part of the id
 
 
