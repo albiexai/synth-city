@@ -90,12 +90,15 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 CALCULATION_VERSION = "campaign-snapshot-v13"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
-CACHE_SECONDS = 30.0  # the Overview panel polls
+CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
 ASK_MEMBERSHIP_CACHE_SECONDS = 30.0
 _clock = time.monotonic
 # The campaign-wide read is keyed by the campaign id. A repository read (#1254) has its own key, so it never replaces
 # the campaign's entry that the Overview, the list and the asks read.
 _cache: dict[int | tuple[int, str], tuple[float, tuple, Snapshot]] = {}
+# #1565: the build running now for a cache key. A second live read of the same campaign waits for it instead of
+# starting its own; before, every concurrent request built in parallel and they slowed each other down.
+_building: dict[int | tuple[int, str], asyncio.Future] = {}
 _item_keys = aliased(FactoryContextKey)
 
 
@@ -401,6 +404,7 @@ def _restrict(membership, repository: str):
 
 def clear_cache() -> None:
     _cache.clear()
+    _building.clear()
     _ask_membership_cache.clear()
 
 
@@ -553,7 +557,9 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     as_of = _naive_utc(as_of if as_of is not None else datetime.now(UTC))
     observed = _naive_utc(observed_at) if observed_at is not None else as_of
     if cached:
-        key = (await _fingerprint(db, campaign), as_of, observed, live_read)
+        # #1565: this team lifetime's own records key the cache. The factory-wide newest audit event changed on almost
+        # every request, so the cache never hit; the ask identity already reads the team's events the same way.
+        key = (await _fingerprint(db, campaign, scoped=True), as_of, observed, live_read)
         hit = _cache.get(_cache_key(campaign, repository))
         if hit is not None and hit[0] > _clock():
             earlier_key = hit[1]
@@ -562,13 +568,30 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
             if earlier_key == key or current_live_read:
                 # The recorder's pending windows are not records: its coverage is read again on every hit.
                 return await _refresh_rate_limited(db, campaign, hit, _cache_key(campaign, repository))
-    # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
-    args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
-    snapshot = await _build(*args, **({} if repository is None else {"repository": repository}))
+    single_flight = cached and live_read
+    pending = _building.get(_cache_key(campaign, repository)) if single_flight else None
+    if pending is not None:
+        return await asyncio.shield(pending)
+    future = asyncio.get_running_loop().create_future() if single_flight else None
+    if future is not None:
+        _building[_cache_key(campaign, repository)] = future
+    try:
+        # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
+        args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
+        snapshot = await _build(*args, **({} if repository is None else {"repository": repository}))
+    except BaseException as error:
+        if future is not None:
+            _building.pop(_cache_key(campaign, repository), None)
+            future.set_exception(error) if not future.done() else None
+            future.exception()  # marks it retrieved when no request is waiting
+        raise
     if not live_read or repository is not None:
         snapshot._ready_to_finish = None
     if cached:
         _cache[_cache_key(campaign, repository)] = (_clock() + CACHE_SECONDS, key, snapshot)
+    if future is not None:
+        _building.pop(_cache_key(campaign, repository), None)
+        future.set_result(snapshot)
     return snapshot
 
 

@@ -7,6 +7,8 @@ a freeze or the Director's recompute adds a version and leaves the earlier ones 
 """
 from __future__ import annotations
 
+import asyncio
+
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -198,6 +200,55 @@ async def test_the_cache_expires_after_its_lifetime(db, world, monkeypatch):
     assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is first
     now[0] += 2
     assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is not first
+
+
+# #1565: a live read is served from the cache while this team's records are unchanged, and concurrent live reads share
+# one build
+async def test_another_teams_audit_event_leaves_a_live_read_cached(db, world):
+    campaign = await _campaign(db, world)
+    first = await snapshots.build_snapshot(db, campaign, _client())
+    await audit.record_event(db, event_kind="owner_status_report", source="test",
+                             occurred_at=datetime.now(UTC).replace(tzinfo=None), actor=SYSTEM,
+                             action_outcome="rejected")  # no team, scope or item of this campaign
+    await db.commit()
+    assert await snapshots.build_snapshot(db, campaign, _client()) is first
+
+
+async def test_concurrent_live_reads_of_one_campaign_share_one_build(db, world, monkeypatch):
+    campaign = await _campaign(db, world)
+    builds, release = [], asyncio.Event()
+    real_build = snapshots._build
+
+    async def slow_build(*args, **kwargs):
+        builds.append(1)
+        await release.wait()
+        return await real_build(*args, **kwargs)
+    monkeypatch.setattr(snapshots, "_build", slow_build)
+
+    async def fingerprint(*_args, **_kwargs):  # the second read must not touch the shared test session meanwhile
+        return ("records",)
+    monkeypatch.setattr(snapshots, "_fingerprint", fingerprint)
+    first = asyncio.ensure_future(snapshots.build_snapshot(db, campaign, _client()))
+    await asyncio.sleep(0)
+    second = asyncio.ensure_future(snapshots.build_snapshot(db, campaign, _client()))
+    await asyncio.sleep(0)
+    release.set()
+    one, two = await asyncio.gather(first, second)
+    assert builds == [1] and one is two
+
+
+async def test_a_failed_build_does_not_leave_later_reads_waiting(db, world, monkeypatch):
+    campaign = await _campaign(db, world)
+
+    async def failing(*_args, **_kwargs):
+        raise RuntimeError("build failed")
+    real_build = snapshots._build
+    monkeypatch.setattr(snapshots, "_build", failing)
+    with pytest.raises(RuntimeError):
+        await snapshots.build_snapshot(db, campaign, _client())
+    monkeypatch.setattr(snapshots, "_build", real_build)
+    assert not snapshots._building  # the failed build is no longer waited on
+    assert await snapshots.build_snapshot(db, campaign, _client()) is not None
 
 
 # Frozen snapshots: append-only versions
