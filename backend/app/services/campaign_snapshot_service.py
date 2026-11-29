@@ -91,7 +91,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # auto_merged_at and joined to its PR, and ends its attempt; item time starts at the first dispatch; a required gate
 # check counts from its workflow run's first job; skipped check runs are dropped; a measured zero whose only gap is
 # the time before recording is a partial lower bound; a bottleneck window under partial coverage can be below the
-# thresholds; time went counts the changes-required verdicts
+# thresholds; time went counts the changes-required verdicts; pause and resume are paused spans, not change markers
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -231,12 +231,22 @@ class ChangeMarker(BaseModel):
     unknown: int  # merged in the campaign with an unknown item time: excluded
 
 
+class PausedSpan(BaseModel):
+    """#1565 (the Director's decision): an operator pause of the team, shown as a span, never as a configuration change
+    with a before and an after. ``field`` is what paused it: autonomy off, or the dispatch limit at 0."""
+    field: str  # autonomy_enabled or max_concurrent_dispatched
+    source: str
+    start: datetime  # the pause, or the campaign start when it was paused then
+    end: datetime | None  # the resume; None while still paused at the cutoff
+
+
 class FlowSection(BaseModel):
     """#1453: merges per week and the change markers. Absent in snapshots frozen before v5."""
     merges: int  # members whose first merge in the campaign has a time
     unknown_merges: int  # PR merges GitHub gave no time: never placed in a week
     weeks: list[WeekRow]
-    markers: list[ChangeMarker]
+    markers: list[ChangeMarker]  # #1565: pause and resume are not markers; they are ``paused`` spans
+    paused: list[PausedSpan] = []  # additive (#1565): an older payload reads back with none
     marker_coverage: str  # partial when audit recording began after the campaign start, or isn't marked
     coverage: str
     unknown_reasons: list[str]
@@ -1066,7 +1076,8 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
         monday = following
     timed = [(start, end) for start, end, _ in spans if start is not None and end is not None]
     markers = []
-    for at, source, fields in await _markers(db, campaign, began, as_of):
+    changes, paused = await _markers(db, campaign, began, as_of)
+    for at, source, fields in changes:
         before = [(end - start).total_seconds() for start, end in timed if end < at]
         after = [(end - start).total_seconds() for start, end in timed if start >= at]
         markers.append(ChangeMarker(at=at, source=source, fields=fields, before=_side(before), after=_side(after),
@@ -1082,7 +1093,7 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
                      | {why for start, _, whys in spans if start is None for why in whys}
                      | ({marker_gap} if marker_gap else set()))
     label = "unavailable" if membership == "unavailable" else ("partial" if reasons else "full")
-    return FlowSection(merges=len(ends), unknown_merges=unknown_merges, weeks=weeks, markers=markers,
+    return FlowSection(merges=len(ends), unknown_merges=unknown_merges, weeks=weeks, markers=markers, paused=paused,
                        marker_coverage="partial" if marker_gap else "full", coverage=label, unknown_reasons=reasons)
 
 
@@ -1091,10 +1102,24 @@ def _side(seconds: list[float]) -> MarkerSide:
                       small_sample=0 < len(seconds) < SMALL_SAMPLE)
 
 
-async def _markers(db, campaign: Campaign, began: datetime, as_of: datetime) -> list[tuple[datetime, str, list[str]]]:
+# #1565 (the Director's decision): pause and resume, not configuration changes. Each field's value when paused.
+_PAUSE_FIELDS = {"autonomy_enabled": False, "max_concurrent_dispatched": 0}
+
+
+def _pause_value(field: str, value) -> bool | None:
+    """Whether the recorded value is the paused one; None when it isn't recorded."""
+    if value is None:
+        return None
+    return value == _PAUSE_FIELDS[field] and type(value) is type(_PAUSE_FIELDS[field])
+
+
+async def _markers(db, campaign: Campaign, began: datetime, as_of: datetime
+                   ) -> tuple[list[tuple[datetime, str, list[str]]], list[PausedSpan]]:
     """The team lifetime's applied configuration changes in the campaign, with the names of the fields they changed.
-    A save that changed nothing is not a change."""
-    found = []
+    A save that changed nothing is not a change. A pause (autonomy off, the dispatch limit to 0) and its resume are
+    not changes (#1565): they make the paused spans, from the pause (or the campaign start, when the first recorded
+    event is a resume) to the resume, or open at the cutoff. A save that also changed other fields keeps those."""
+    found, paused, open_since = [], [], {}
     for row in (await db.execute(
             select(FactoryAuditEvent.occurred_at, FactoryAuditEvent.source, FactoryAuditEvent.context_snapshot,
                    FactoryAuditEvent.before_values, FactoryAuditEvent.after_values)
@@ -1108,9 +1133,21 @@ async def _markers(db, campaign: Campaign, began: datetime, as_of: datetime) -> 
         named = (row.context_snapshot or {}).get("scope_changed_fields")
         before, after = row.before_values or {}, row.after_values or {}
         fields = sorted(named) if named is not None else sorted(k for k in after if before.get(k) != after.get(k))
+        for name in [f for f in fields if f in _PAUSE_FIELDS]:
+            was, now = _pause_value(name, before.get(name)), _pause_value(name, after.get(name))
+            if was is None or now is None or was == now:
+                continue  # a change between two running values (dispatch limit 4 to 3) stays a change
+            fields.remove(name)
+            if now:
+                open_since.setdefault(name, (at, row.source))
+            else:
+                start, source = open_since.pop(name, (began, row.source))
+                paused.append(PausedSpan(field=name, source=source, start=start, end=at))
         if fields:
             found.append((at, row.source, fields))
-    return found
+    paused += [PausedSpan(field=name, source=source, start=start, end=None)
+               for name, (start, source) in open_since.items()]
+    return found, sorted(paused, key=lambda span: (span.start, span.field))
 
 
 async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,

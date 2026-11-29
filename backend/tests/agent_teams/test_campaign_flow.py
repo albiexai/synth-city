@@ -202,6 +202,45 @@ async def test_a_marker_stores_field_names_never_their_values(db, world):
     assert "1234" not in flow.model_dump_json()
 
 
+PRESET, SCOPE = "agent_team_service.update_preset", "agent_teams.update_github_scope"
+
+
+async def test_pause_and_resume_are_paused_spans_not_configuration_changes(db, world):
+    """#1565 (the Director's decision, audit C-3, F3, F6): turning autonomy off and on, or the dispatch limit to 0 and
+    back, is an operator pause, shown as a span without a before and an after. A real change stays a marker, and so
+    does a save's other field changed with a pause."""
+    await _policy(db, world, 30, source=PRESET, before={"autonomy_enabled": True}, after={"autonomy_enabled": False})
+    await _policy(db, world, 40, source=SCOPE, changed=["max_concurrent_dispatched"],
+                  before={"max_concurrent_dispatched": 4}, after={"max_concurrent_dispatched": 0})
+    await _policy(db, world, 60)  # a real change between them
+    await _policy(db, world, 85, source=SCOPE, changed=["max_concurrent_dispatched", "max_scope_amendments"],
+                  before={"max_concurrent_dispatched": 0, "max_scope_amendments": 1},
+                  after={"max_concurrent_dispatched": 4, "max_scope_amendments": 2})
+    await _policy(db, world, 90, source=PRESET, before={"autonomy_enabled": False}, after={"autonomy_enabled": True})
+    await _policy(db, world, 95, source=SCOPE, changed=["max_concurrent_dispatched"],
+                  before={"max_concurrent_dispatched": 4}, after={"max_concurrent_dispatched": 3})  # a limit change
+    flow = (await _flow(db, world, [(10, 0, 60, True)])).flow
+    assert [(m.at, m.fields) for m in flow.markers] == [
+        (_m(60), ["github_nudge_grace_seconds"]), (_m(85), ["max_scope_amendments"]),
+        (_m(95), ["max_concurrent_dispatched"])]
+    assert [(p.field, p.source, p.start, p.end) for p in flow.paused] == [
+        ("autonomy_enabled", PRESET, _m(30), _m(90)), ("max_concurrent_dispatched", SCOPE, _m(40), _m(85))]
+
+
+async def test_a_pause_open_at_the_cutoff_or_begun_before_the_campaign_is_a_span_to_its_edge(db, world):
+    await _policy(db, world, 30, source=PRESET, before={"autonomy_enabled": False}, after={"autonomy_enabled": True})
+    await _policy(db, world, 600, source=PRESET, before={"autonomy_enabled": True}, after={"autonomy_enabled": False})
+    flow = (await _flow(db, world, [(10, 0, 60, True)])).flow
+    assert flow.markers == []
+    assert [(p.start, p.end) for p in flow.paused] == [(T0, _m(30)), (_m(600), None)]
+
+
+async def test_a_stored_snapshot_without_paused_spans_reads_back_with_none(db, world):
+    payload = (await _flow(db, world, [(10, 0, 60, True)])).model_dump(mode="json")
+    payload["flow"].pop("paused")
+    assert snapshots.Snapshot.model_validate(payload).flow.paused == []
+
+
 # Before and after
 async def test_only_items_wholly_on_one_side_are_compared(db, world):
     """Marker at 1000: two before, two straddling (one merged exactly at it), two after (one dispatched exactly at
