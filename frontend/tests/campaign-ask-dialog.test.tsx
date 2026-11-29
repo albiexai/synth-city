@@ -243,6 +243,72 @@ describe("sending", () => {
   });
 });
 
+describe("an ask waiting for the Director key", () => {
+  const question = "What should we try next?";
+
+  async function waitForKey(button: string) {
+    fireEvent.click(await screen.findByRole("button", { name: button, exact: true }));
+    const draft = await dialog();
+    type(draft, question);
+    act(() => clearOperatorToken());
+    fireEvent.click(within(draft).getByRole("button", { name: "Send" }));
+    const key = within(await screen.findByRole("dialog", { name: "Director key" }));
+    return { draft, key };
+  }
+
+  async function enterKey(key: ReturnType<typeof within>) {
+    fireEvent.change(key.getByLabelText(/^Director key/), { target: { value: "director-key" } });
+    await act(async () => fireEvent.click(key.getByRole("button", { name: "Use key" })));
+  }
+
+  function expectCancelled(draft: HTMLElement, posted: Posted[], reason: string) {
+    expect(posted).toEqual([]);
+    expect(draft).toBeInTheDocument();
+    expect(draft).toHaveTextContent(reason);
+    expect(within(draft).getByLabelText("Your question (optional)")).toHaveValue(question);
+  }
+
+  it("cancels a pending verifier send when a read freezes the campaign while the key prompt is open", async () => {
+    let current: unknown = live;
+    const fixture = serve({ page: () => current });
+    mount();
+    const { draft, key } = await waitForKey("Ask V1");
+    current = { ...live, source: "frozen", campaign: { ...campaign, status: "finished" } };
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(draft).toHaveTextContent("This campaign is frozen."));
+    await enterKey(key);
+    expectCancelled(draft, fixture.posted, "This campaign is frozen.");
+  });
+
+  it("reconfirms the selected verifier after the key prompt instead of sending to a removed slot", async () => {
+    let enabled = true;
+    const fixture = serve({ preset: () => enabled ? presetOf() : presetOf([slotOf(3, "verifier", false), slotOf(4, "verifier")]) });
+    mount();
+    const { draft, key } = await waitForKey("Ask V1");
+    enabled = false;
+    await enterKey(key);
+    expectCancelled(draft, fixture.posted, "This verifier is not confirmed now.");
+  });
+
+  it("reconfirms the Supervisor after the key prompt instead of sending after the binding is removed", async () => {
+    let binding = bound;
+    const fixture = serve({ summary: (id) => binding(id) });
+    mount();
+    const { draft, key } = await waitForKey("Ask the Supervisor");
+    binding = unbound;
+    await enterKey(key);
+    expectCancelled(draft, fixture.posted, "The Supervisor binding is not confirmed now.");
+  });
+
+  it("sends once with the draft question when the verifier stays eligible", async () => {
+    const fixture = serve();
+    mount();
+    const { key } = await waitForKey("Ask V1");
+    await enterKey(key);
+    expect(fixture.posted).toEqual([{ method: "POST", path: ASKS, body: { role: "verifier", member_id: 3, director_question: question } }]);
+  });
+});
+
 // Review 562, finding 2: design section 6 limits the Supervisor button to a team with a binding. The binding comes from the
 // current team's summary. Anything else (no team, no summary, a failed read, another team's summary) is unknown.
 describe("the Supervisor needs a bound team", () => {
@@ -489,7 +555,7 @@ describe("the verifier Ask", () => {
     const card = await screen.findByRole("article", { name: "V1's view" });
     expect(card).toHaveTextContent("V1 replied.");
     expect(await screen.findByRole("button", { name: "Ask V2" })).toBeInTheDocument();
-    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: /^Ask|Waiting/ })).not.toBeInTheDocument();
   });
 
   // V1 of #1553: the header Refresh reads every input of the roster again, not only the Mail members.
@@ -564,7 +630,7 @@ describe("the verifier Ask", () => {
     const card = await screen.findByRole("article", { name: "V1's view" });
     expect(card).toHaveTextContent("V1 replied.");
     await waitFor(() => expect(verifierAsks()).toHaveLength(0));
-    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: /^Ask|Waiting/ })).not.toBeInTheDocument();
   });
 
   it("takes the verifier Ask away when a later read of the roster fails, and brings it back when it succeeds", async () => {

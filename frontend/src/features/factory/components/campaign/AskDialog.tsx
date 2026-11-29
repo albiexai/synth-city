@@ -1,9 +1,10 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { operatorHeaders } from "@/features/agent-teams/api";
+import { getOperatorToken } from "@/features/agent-teams/operatorAuth";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
@@ -16,6 +17,7 @@ export type AskRole = "leader" | "supervisor" | "verifier";
 const NAME = { leader: "the Leader", supervisor: "the Supervisor" } as const;
 const WARNING_CODE = "campaign_ask_verifier_warning"; // the server raises it for a live verifier ask
 const LIMIT = 2000;
+export const FROZEN_ASK = "This campaign is frozen. Ask is not available.";
 
 type Props = {
   campaignId: number;
@@ -23,13 +25,15 @@ type Props = {
   verifier?: Verifier; // the verifier who is asked, for the role "verifier"
   initialQuestion: string;
   repository: string | null; // the repository on screen: the ask still covers the whole campaign
-  unavailable: string | null; // why this draft cannot be sent now (a frozen campaign, an unconfirmed Supervisor binding)
+  frozen: boolean;
+  unavailable: string | null; // why the recipient cannot be confirmed now
+  confirmAfterKey: () => Promise<string | null>;
   onClose: () => void;
   onSent: () => void;
   onUnknown: () => void; // the outcome is not known: the page reads the asks again
 };
 
-export function AskDialog({ campaignId, role, verifier, initialQuestion, repository, unavailable, onClose, onSent, onUnknown }: Props) {
+export function AskDialog({ campaignId, role, verifier, initialQuestion, repository, frozen, unavailable, confirmAfterKey, onClose, onSent, onUnknown }: Props) {
   const { requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to send this ask");
   const [question, setQuestion] = useState(initialQuestion);
   const [sending, setSending] = useState(false);
@@ -38,18 +42,32 @@ export function AskDialog({ campaignId, role, verifier, initialQuestion, reposit
   const [warning, setWarning] = useState<string | null>(null); // the server's text, once it has raised the warning
   const [understood, setUnderstood] = useState(false);
   const working = useRef(false);
+  const blocked = frozen ? FROZEN_ASK : unavailable;
+  const current = useRef<{ frozen: boolean; blocked: string | null } | null>({ frozen, blocked });
+  useLayoutEffect(() => {
+    current.current = { frozen, blocked };
+    return () => { current.current = null; };
+  }, [frozen, blocked]);
   const target = role === "verifier" ? verifier?.label ?? "the verifier" : NAME[role];
 
   // Only a 4xx answer is a definite refusal. A 5xx answer or a lost connection does not establish whether the ask was
   // sent, so the dialog says so, the page reads the asks again, and Send stays off.
   async function send() {
-    if (working.current || locked) return;
+    if (working.current || locked || blocked) return;
     working.current = true;
     setSending(true);
     setResult(null);
     try {
+      const prompted = getOperatorToken() === null;
       const token = await requestToken();
-      if (!token) return;
+      if (!token || current.current === null) return;
+      // Role reads can be absent or stale while the key prompt is open. Confirm with fresh reads before the write.
+      const reason = prompted && !current.current.frozen ? await confirmAfterKey() : current.current.blocked;
+      if (current.current === null) return;
+      if (current.current.frozen || reason) {
+        setResult(current.current.frozen ? FROZEN_ASK : reason);
+        return;
+      }
       const text = question.trim();
       await apiClient(`agent-teams/campaigns/${campaignId}/asks`, {
         method: "POST",
@@ -109,12 +127,12 @@ export function AskDialog({ campaignId, role, verifier, initialQuestion, reposit
             </label>
           </div>
         )}
-        {unavailable && <p role="status" className="rounded border border-amber-500/60 p-3 text-sm">{unavailable}</p>}
-        {result && <p role="alert" className="text-sm wrap-anywhere">{result}</p>}
+        {blocked && <p role="status" className="rounded border border-amber-500/60 p-3 text-sm">{blocked}</p>}
+        {result && result !== blocked && <p role="alert" className="text-sm wrap-anywhere">{result}</p>}
         <DialogFooter>
           {/* While a send runs, the dialog stays: its result (a refusal, an unknown outcome) must show. */}
           <Button variant="outline" disabled={sending} onClick={onClose}>Cancel</Button>
-          <Button disabled={sending || locked || unavailable !== null || (warning !== null && !understood) || question.length > LIMIT} onClick={() => void send()}>Send</Button>
+          <Button disabled={sending || locked || blocked !== null || (warning !== null && !understood) || question.length > LIMIT} onClick={() => void send()}>Send</Button>
         </DialogFooter>
         {tokenDialog}
       </DialogContent>

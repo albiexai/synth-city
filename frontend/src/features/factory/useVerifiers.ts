@@ -1,10 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchAgentMailTeam } from "@/features/agent-mail/api";
+import { apiClient } from "@/lib/api";
 import type { MailMemberResponse } from "@/types/agentMail";
 import type { AgentTeamPreset, TeamGithubScopeListResponse } from "@/types/agentTeams";
 import { useObservation } from "./reads";
 
 export type Verifier = { memberId: number; label: string };
+const presetPath = (teamId: number) => `agent-teams/presets/${teamId}`;
+const scopesPath = (teamId: number) => `${presetPath(teamId)}/github-scopes`;
+
+// A send that waited for a key cannot use the roster from before the prompt.
+export async function readVerifiers(teamId: number): Promise<Verifier[]> {
+  const [roster, scopes, preset] = await Promise.all([
+    fetchAgentMailTeam(false),
+    apiClient<TeamGithubScopeListResponse>(scopesPath(teamId), { cache: "no-store" }),
+    apiClient<AgentTeamPreset>(presetPath(teamId), { cache: "no-store" }),
+  ]);
+  return eligibleVerifiers(teamId, roster?.members, scopes, preset);
+}
 
 // #1536: the verifiers that can be asked. No route lists them, so they come from three registered reads: the Mail roster
 // (the Director key goes with it, as on the other pages), the preset's slots and the scopes' verifier roles. The server
@@ -13,8 +26,8 @@ export type Verifier = { memberId: number; label: string };
 // gives an empty list: the page then shows no verifier Ask, as for an empty roster. ``refresh`` reads all three again.
 export function useVerifiers(teamId: number | null, enabled: boolean, refresh: number): Verifier[] {
   const on = enabled && teamId !== null;
-  const scopes = useObservation<TeamGithubScopeListResponse>(on ? `agent-teams/presets/${teamId}/github-scopes` : null);
-  const preset = useObservation<AgentTeamPreset>(on ? `agent-teams/presets/${teamId}` : null);
+  const scopes = useObservation<TeamGithubScopeListResponse>(on ? scopesPath(teamId) : null);
+  const preset = useObservation<AgentTeamPreset>(on ? presetPath(teamId) : null);
   const [roster, setRoster] = useState<MailMemberResponse[] | null>(null);
   const { refresh: refreshScopes } = scopes;
   const { refresh: refreshPreset } = preset;
@@ -35,10 +48,14 @@ export function useVerifiers(teamId: number | null, enabled: boolean, refresh: n
     return () => { current = false; };
   }, [on, refresh]);
 
-  if (!on || roster === null || scopes.error !== null || preset.error !== null
-    || !Array.isArray(scopes.data?.scopes) || !Array.isArray(preset.data?.slots)) return [];
-  const roles = new Set(["verifier", ...scopes.data.scopes.flatMap((scope) => scope.verifier_roles ?? []).map((role) => role.trim().toLowerCase())]);
-  const slots = new Map(preset.data.slots.map((slot) => [slot.id, slot]));
+  return on && !scopes.error && !preset.error ? eligibleVerifiers(teamId, roster, scopes.data, preset.data) : [];
+}
+
+function eligibleVerifiers(teamId: number, roster: MailMemberResponse[] | null | undefined,
+  scopes: TeamGithubScopeListResponse | null, preset: AgentTeamPreset | null): Verifier[] {
+  if (!Array.isArray(roster) || !Array.isArray(scopes?.scopes) || !Array.isArray(preset?.slots)) return [];
+  const roles = new Set(["verifier", ...scopes.scopes.flatMap((scope) => scope.verifier_roles ?? []).map((role) => role.trim().toLowerCase())]);
+  const slots = new Map(preset.slots.map((slot) => [slot.id, slot]));
   return roster
     .filter((member) => {
       const slot = member.team_slot_id == null ? undefined : slots.get(member.team_slot_id);
