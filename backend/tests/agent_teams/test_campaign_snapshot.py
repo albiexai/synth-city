@@ -135,12 +135,14 @@ async def test_a_partial_membership_is_unknown_with_a_reason(db, world):
     assert by_name["deferred"].value == 0  # departures are recorded facts, not GitHub reads
 
 
-async def test_a_campaign_from_before_the_recording_is_unknown_with_a_reason(db, world):
+async def test_a_campaign_from_before_the_recording_is_a_lower_bound_with_a_reason(db, world):
     campaign = await _campaign(db, world, recording=T0 + timedelta(days=2))
     snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
     rate = _measures(snapshot)["rate_limited_seconds"]
-    assert rate.value is None and rate.coverage == "partial"  # the recording began during the campaign
-    assert any("before_recording" in reason for reason in rate.unknown_reasons)
+    # #1565 (the Director's decision): the recording began during the campaign, so the time since then is measured and
+    # shown as a lower bound; before, it was unknown
+    assert rate.value == 0.0 and rate.coverage == "partial"
+    assert rate.unknown_reasons == ["before_recording"]
     coverage = {entry.measure: entry for entry in snapshot.recorded_coverage}
     assert not coverage["rate_limit_windows"].covered
 
@@ -1089,6 +1091,58 @@ async def test_friction_reconciles_the_automatic_merge_fallback_by_pr_and_item(
     result = await snapshots.build_snapshot(db, campaign, client, as_of=AS_OF, cached=False)
     assert result.friction.hand_merges.value is None
     assert "merge_path_unknown" in result.friction.hand_merges.unknown_reasons
+
+
+@pytest.mark.parametrize(("gaps", "value", "coverage"), [
+    (["before_recording", "before_recording"], 0, "partial"),  # the merge-path and PR-facts recorders' own reason
+    ([], 0, "full"),
+    (["before_recording", "merge_path_unknown"], None, "unavailable"),
+    (["delivery_history_missing"], None, "unavailable")])
+def test_a_measured_zero_is_a_lower_bound_only_when_its_one_gap_is_before_recording(gaps, value, coverage):
+    """#1565 (the Director's decision, audit C-1 option 3): zero over a population whose only gap is the time before its
+    recording began is that zero, partial; any other gap leaves it unknown, never zero."""
+    sample = snapshots._retro_population_sample("hand_merges", "pull_request", 0, 123, "pull_request_facts", gaps,
+                                                missing=21)
+    assert (sample.value, sample.coverage, sample.sample_count, sample.unknown_count) == (value, coverage, 123, 21)
+
+
+@pytest.mark.parametrize("unknown_after_recording", [False, True])
+async def test_hand_merges_reruns_and_rate_limit_measured_since_recording_began_are_lower_bounds(
+        db, world, unknown_after_recording):
+    """#1565: recorders that began an hour into the campaign. A merge before them is the "before recording" gap they
+    report; an unclassified merge after them is a gap of its own, so hand merges stay unknown then."""
+    began = T0 + timedelta(hours=1)
+    db.add_all([CampaignUpgradeCoverage(id=1, started_at=began), GithubCheckRunHistoryCoverage(id=1, started_at=began),
+                GithubMergeAttemptCoverage(id=1, started_at=began), GithubRateLimitHistoryCoverage(id=1, started_at=began)])
+    await audit.install_forward_coverage(await db.connection(), installed_at=T0 - timedelta(days=1))
+    for scope_id in world.scopes.values():
+        (await db.get(TeamGithubScope, scope_id)).created_at = T0 - timedelta(days=1)
+    classified, other = world.items["a1", 1], world.items["a1", 2]
+    merged = T0 + timedelta(hours=2)
+    await _record_merge_fixture(db, classified, observed_at=merged, fact_time=merged, artifact="o/a1/pull/101",
+                                source=audit.AUTOMATIC_MERGE_SOURCE)
+    await audit.record_event(
+        db, event_kind=audit.PULL_FACTS_KIND, source="test", occurred_at=merged, fact_time=merged, actor=SYSTEM,
+        scope_id=world.scopes["a1"], context_snapshot={"artifact": "o/a1/pull/101"},
+        after_values={"merge_path": "automatic"})
+    unclassified = T0 + timedelta(hours=3 if unknown_after_recording else 0, minutes=30)
+    await _record_merge_fixture(db, other, observed_at=unclassified, fact_time=unclassified, artifact="o/a1/pull/102")
+    db.add(_ci_run(world, 1, completed=2 * 3600, observed=merged))
+    await db.commit()
+    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+    client = FakeGithub(labelled={"a1": [_issue("a1", 1, state="closed"), _issue("a1", 2, state="closed")]})
+    snapshot = await snapshots.build_snapshot(db, campaign, client, as_of=AS_OF, cached=False)
+    hand = snapshot.friction.hand_merges
+    if unknown_after_recording:
+        assert (hand.value, hand.coverage) == (None, "unavailable")
+        assert "merge_path_unknown" in hand.unknown_reasons
+    else:
+        assert (hand.value, hand.sample_count, hand.unknown_count, hand.coverage) == (0, 1, 1, "partial")
+        assert set(hand.unknown_reasons) == {"before_recording"}
+    (outcome,) = snapshot.ci.check_outcomes
+    assert (outcome.reruns.value, outcome.reruns.coverage, outcome.flaky_heads.value) == (0, "partial", 0)
+    rate = snapshot.friction.rate_limited_time
+    assert (rate.value, rate.coverage, rate.unknown_reasons) == (0.0, "partial", ["before_recording"])
 
 
 async def test_ci_groups_a_missing_app_id_only_when_the_slug_is_unambiguous(db, world):

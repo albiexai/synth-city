@@ -88,7 +88,9 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v9 (#1258): bottleneck diagnosis; v10 (#1495): diagnosis rules 3 and 5; v11 (#1496): diagnosis rule 1
 # v12 (#1488, #1512): campaign cost; v13 (#1497): diagnosis rule 2
 # v14 (#1565, 4.4.1 retrospective audit): an automatic merge's untimed fact is dated by its PR's facts or the item's
-# auto_merged_at and joined to its PR, and ends its attempt
+# auto_merged_at and joined to its PR, and ends its attempt; item time starts at the first dispatch; a required gate
+# check counts from its workflow run's first job; skipped check runs are dropped; a measured zero whose only gap is
+# the time before recording is a partial lower bound
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -1419,12 +1421,22 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None) -> _Deliv
 
 async def _rate_limited(db, coverage, started: datetime, as_of: datetime) -> FactoryMetricSample:
     entry = next(c for c in coverage if c.measure == "rate_limit_windows")
-    label, _available, missing = _coverage(entry.started_at and _naive_utc(entry.started_at), started, as_of)
-    if not entry.covered or label != "full":
+    recorded_from = entry.started_at and _naive_utc(entry.started_at)
+    label, _available, missing = _coverage(recorded_from, started, as_of)
+    late = entry.reason == BEFORE_RECORDING and label == "partial"  # recording began inside the campaign
+    if (not entry.covered or label != "full") and not late:
         return _sample("rate_limited_seconds", "second", None, 0, source="github_rate_limit_windows",
                        reasons=[entry.reason or "before_recording", *missing], coverage=label)
     if as_of <= started:
         return _sample("rate_limited_seconds", "second", 0.0, 0, source="github_rate_limit_windows")
+    if late:
+        # #1565 (the Director's decision): the time since recording began, a lower bound with its start
+        measured = await campaign_rate_limit_time(db, recorded_from.replace(tzinfo=UTC), as_of.replace(tzinfo=UTC))
+        return _sample("rate_limited_seconds", "second", measured.seconds, measured.sample_count,
+                       source="github_rate_limit_windows",
+                       reasons=[BEFORE_RECORDING] if measured.seconds is not None
+                       else [BEFORE_RECORDING, "rate_limit_history_incomplete"],
+                       coverage="partial" if measured.seconds is not None else "unavailable")
     measured = await campaign_rate_limit_time(db, started.replace(tzinfo=UTC), as_of.replace(tzinfo=UTC))
     if measured.seconds is None:
         return _sample("rate_limited_seconds", "second", None, measured.sample_count,
@@ -1435,10 +1447,15 @@ async def _rate_limited(db, coverage, started: datetime, as_of: datetime) -> Fac
 
 
 # CI and friction (#1247)
+# #1565 (the Director's decision, audit C-1 option 3): the reason a recorder gives for the time before it was installed
+BEFORE_RECORDING = "before_recording"
+
+
 def _retro_population_sample(name: str, unit: str, value: float, count: int, source: str, gaps: list[str],
                              *, missing: int = 0) -> FactoryMetricSample:
-    # A positive observed population may be a lower bound. Zero requires complete coverage.
-    known = value > 0 or not gaps
+    # A positive observed population may be a lower bound. Zero requires complete coverage, or a population whose only
+    # gap is the time before its recording began: then the measured zero is shown as a partial lower bound (#1565).
+    known = value > 0 or not gaps or all(gap == BEFORE_RECORDING for gap in gaps)
     return _sample(name, unit, value if known else None, count, source=source, reasons=gaps,
                    coverage=("partial" if gaps else "full") if known else "unavailable", unknown=missing or None)
 
@@ -1694,10 +1711,12 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
         queue_under_load=_queue_under_load(runs, check_gaps))
 
 
-def _friction_prs(members, facts: _Deliveries, began: datetime, as_of: datetime) -> tuple[dict[tuple[str, int], str], int]:
-    """Use a fallback only with a recorded PR of the same issue and item lifetime."""
+def _friction_prs(members, facts: _Deliveries, began: datetime, as_of: datetime
+                  ) -> tuple[dict[tuple[str, int], tuple[str, datetime]], list[datetime | None]]:
+    """Use a fallback only with a recorded PR of the same issue and item lifetime. Each merged PR with its artifact and
+    merge time, and each unknown merge's time (None when it has none), for the recording boundary (#1565)."""
     merges = {}
-    unknown = int(facts.unidentified)
+    unknown: list[datetime | None] = [None] if facts.unidentified else []
     for member in members:
         entries = []
         for event in facts.merge_evidence.get(member, ()):
@@ -1714,7 +1733,7 @@ def _friction_prs(members, facts: _Deliveries, began: datetime, as_of: datetime)
             when = event.fact_time
             if event.fallback:
                 if bound not in audited and began <= event.observed_at <= as_of:
-                    unknown += 1
+                    unknown.append(event.observed_at)
                 continue
             if when is None:
                 if bound in timed:
@@ -1723,9 +1742,9 @@ def _friction_prs(members, facts: _Deliveries, began: datetime, as_of: datetime)
                     when = fallback_times.get(bound)
             if when is None or pull is None:
                 if began <= (when or event.observed_at) <= as_of:
-                    unknown += 1
+                    unknown.append(when or event.observed_at)
             elif began <= when <= as_of:
-                merges[pull] = f"{pull[0]}/pull/{pull[1]}"
+                merges[pull] = (f"{pull[0]}/pull/{pull[1]}", min(when, merges.get(pull, (None, when))[1]))
     return merges, unknown
 
 
@@ -1768,17 +1787,17 @@ async def _friction_measures(db, campaign, members, facts, coverage, as_of, gaps
                 error_count += _identity(f"{owner}/{name}", issue) in members
             else:
                 error_unknown += 1
-    merges, unknown = _friction_prs(members, facts, began, as_of)
+    merges, unknown_times = _friction_prs(members, facts, began, as_of)
     outside = []
     classified = 0
-    for identity, artifact in sorted(merges.items()):
+    for identity, (artifact, merged) in sorted(merges.items()):
         paths = {}
         for scope, values in observations[identity].items():
             path = settlements.get((identity, scope), values.get("merge_path"))
             if path in ("automatic", "outside"):
                 paths[path] = values
         if len(paths) != 1:
-            unknown += 1
+            unknown_times.append(merged)
             continue
         classified += 1
         if "outside" in paths:
@@ -1787,7 +1806,12 @@ async def _friction_measures(db, campaign, members, facts, coverage, as_of, gaps
                                         merged_by_type=values.get("merged_by_type")))
     merge_gaps = [*gaps, *delivery_gaps, *_recording_gaps(coverage, "merge_path"),
                   *_recording_gaps(coverage, "pull_request_facts")]
-    if unknown:
+    # #1565: a merge before both recorders began is the "before recording" gap they already report; any other unknown
+    # merge is its own gap, so the measured count stays unknown
+    starts = [c.started_at for c in coverage if c.measure in ("merge_path", "pull_request_facts")]
+    recorded_from = max(map(_naive_utc, starts)) if starts and None not in starts else None
+    unknown = len(unknown_times)
+    if any(recorded_from is None or when is None or when >= recorded_from for when in unknown_times):
         merge_gaps.append("merge_path_unknown")
     wait_gaps = gaps + _recording_gaps(coverage, "decision_waits")
     if members and (time_went.unknown_items or time_went.group_coverage["waiting"] != "full"):
