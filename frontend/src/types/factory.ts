@@ -439,6 +439,8 @@ export type SnapshotFriction = {
   hand_merges: SnapshotMetric;
   decision_waits: SnapshotMetric;
   decision_wait_seconds: SnapshotMetric;
+  decision_wait_median_seconds?: SnapshotMetric | null; // #1565; absent before v4.4.1
+  decision_wait_longest_seconds?: SnapshotMetric | null;
   outside_merges?: { artifact: string; merged_by: string | null; merged_by_type: string | null }[];
   rate_limited_time?: SnapshotMetric;
   agent_errors?: SnapshotMetric;

@@ -94,7 +94,8 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # thresholds; time went counts the changes-required verdicts; pause and resume are paused spans, not change markers;
 # a change marker carries its fields' recorded before and after values, and saves less than a second apart are one
 # change; the flow also counts merges per UTC day; the snapshot names its member actors (outside the digest); a check
-# row names its workflow file; a sample lists each unknown reason once
+# row names its workflow file; a sample lists each unknown reason once; friction adds the median and the longest
+# decision wait
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -368,6 +369,9 @@ class FrictionSection(BaseModel):
     outside_merges: list[OutsideMerge]
     decision_waits: FactoryMetricSample
     decision_wait_seconds: FactoryMetricSample
+    # #1565 item 15 (audit T4): the median and the longest wait, as the mockup shows them. Additive.
+    decision_wait_median_seconds: FactoryMetricSample | None = None
+    decision_wait_longest_seconds: FactoryMetricSample | None = None
     rate_limited_time: FactoryMetricSample
     agent_errors: FactoryMetricSample
 
@@ -1967,6 +1971,10 @@ async def _friction_measures(db, campaign, members, facts, coverage, as_of, gaps
                                                 "campaign_attempt_waits", wait_gaps),
         decision_wait_seconds=_retro_population_sample("decision_wait_seconds", "second", sum(wait_durations),
                                                        len(wait_durations), "campaign_attempt_waits", wait_gaps),
+        decision_wait_median_seconds=_retro_stat("decision_wait_median_seconds", "second", wait_durations,
+                                                 "campaign_attempt_waits", wait_gaps),
+        decision_wait_longest_seconds=_retro_stat("decision_wait_longest_seconds", "second", wait_durations,
+                                                  "campaign_attempt_waits", wait_gaps, reduce=max),
         rate_limited_time=rate_limit,
         agent_errors=_retro_population_sample("agent_errors", "audit_event", error_count, error_count,
                                               "factory_audit_events", error_gaps, missing=error_unknown))

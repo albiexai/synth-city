@@ -1010,6 +1010,16 @@ async def test_friction_uses_scoped_merge_path_waits_and_errors_through_the_cuto
     before = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     assert before.friction.hand_merges.value is None
     assert before.friction.decision_waits.value == 2 and before.friction.decision_wait_seconds.value == 30
+    # #1565 item 15 (audit T4): the median and the longest wait, with the same n and coverage as the total
+    friction = before.friction
+    assert (friction.decision_wait_median_seconds.value, friction.decision_wait_longest_seconds.value) == (15, 20)
+    for sample in (friction.decision_wait_median_seconds, friction.decision_wait_longest_seconds):
+        assert (sample.sample_count, sample.coverage, sample.unknown_reasons) == (
+            2, friction.decision_wait_seconds.coverage, friction.decision_wait_seconds.unknown_reasons)
+    payload = before.model_dump(mode="json")
+    payload["friction"].pop("decision_wait_median_seconds")
+    payload["friction"].pop("decision_wait_longest_seconds")
+    assert snapshots.Snapshot.model_validate(payload).friction.decision_wait_median_seconds is None
     assert before.friction.agent_errors.value == 1 and before.friction.agent_errors.sample_count == 1
     assert before.friction.rate_limited_time == _measures(before)["rate_limited_seconds"]
 

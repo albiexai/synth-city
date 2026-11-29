@@ -315,3 +315,41 @@ describe("the recording notice (#1565 item 15)", () => {
     expect(screen.queryByText(/before 4\.4|Recording is incomplete/)).not.toBeInTheDocument();
   });
 });
+
+describe("waits on a decision (#1565 item 15)", () => {
+  const wait = (name: string, value: number | null) => ({ name, counting_unit: "second", value, sample_count: value === null ? 0 : 666,
+    unknown_count: 0, unknown_reasons: ["before_recording", "wait_attribution_incomplete"], coverage: value === null ? "unavailable" : "partial" });
+
+  it("adds the median and the longest wait to the tile and to Friction", async () => {
+    open(page((snapshot) => Object.assign(snapshot.friction as Json, {
+      decision_wait_median_seconds: wait("decision_wait_median_seconds", 540),
+      decision_wait_longest_seconds: wait("decision_wait_longest_seconds", 6480),
+    })));
+    mount();
+    const tiles = within(await screen.findByRole("group", { name: "Headline" }));
+    const tile = tiles.getByText("Waits on a decision").closest("div")!;
+    expect(tile).toHaveTextContent("666");
+    expect(tile).toHaveTextContent("22 h 42 min (partial)");
+    expect(tile).toHaveTextContent("median 9 min · longest 1 h 48 min");
+    const friction = await region("Friction");
+    expect(friction.getByText("Median decision wait").closest("div")).toHaveTextContent("9 min");
+    expect(friction.getByText("Longest decision wait").closest("div")).toHaveTextContent("n = 666 · partial coverage");
+  });
+
+  it("says nothing of a median or a longest wait that the snapshot does not have", async () => {
+    open(page());
+    mount();
+    const tiles = within(await screen.findByRole("group", { name: "Headline" }));
+    expect(tiles.getByText("Waits on a decision").closest("div")).not.toHaveTextContent(/median|longest/);
+  });
+
+  it("reads an unknown median as unknown, never as zero", async () => {
+    open(page((snapshot) => Object.assign(snapshot.friction as Json, {
+      decision_wait_median_seconds: wait("decision_wait_median_seconds", null),
+      decision_wait_longest_seconds: wait("decision_wait_longest_seconds", null),
+    })));
+    mount();
+    const tiles = within(await screen.findByRole("group", { name: "Headline" }));
+    expect(tiles.getByText("Waits on a decision").closest("div")).toHaveTextContent("median unknown · longest unknown");
+  });
+});

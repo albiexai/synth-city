@@ -162,6 +162,9 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
   const hand = friction?.hand_merges ?? null;
   const waits = friction?.decision_waits ?? null;
   const seconds = friction?.decision_wait_seconds ?? null;
+  const middle = friction?.decision_wait_median_seconds ?? null;
+  const longest = friction?.decision_wait_longest_seconds ?? null;
+  const spread = (sample: SnapshotMetric | null) => (sample?.value == null ? "unknown" : formatDuration(sample.value));
   return (
     <>
       <Tile name="Hand merges">
@@ -185,6 +188,9 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
             )}
             {waits?.value != null && seconds?.value == null && (
               <Note>time <em>unknown</em> · {reasonsText(seconds?.unknown_reasons ?? [])}</Note>
+            )}
+            {waits?.value != null && (middle !== null || longest !== null) && (
+              <Note>median {spread(middle)} · longest {spread(longest)}</Note>
             )}
             {waits?.value != null && seconds?.value != null && seconds.coverage !== "full" && (
               <Note>time: {reasonsText(seconds.unknown_reasons)}</Note>
