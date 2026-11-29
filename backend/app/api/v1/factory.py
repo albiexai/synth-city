@@ -24,6 +24,7 @@ from app.models.schemas import (
 )
 from app.services.github_client import github_client, GithubClientResponseError
 from app.services.github_app_auth_service import GithubAppAuthError, github_app_auth_service
+from app.services import campaign_ask_service as campaign_asks
 from app.services import campaign_health_service
 from app.services import campaign_page_service
 from app.services import campaign_snapshot_service as campaign_snapshots
@@ -431,6 +432,20 @@ async def campaign_snapshot(
         return await campaign_page_service.campaign_page(db, campaign, github_client, repository)
     except campaign_snapshots.RepositoryNotInCampaign:
         raise HTTPException(status_code=404, detail="repository_not_in_campaign") from None
+
+
+@router.get("/campaigns/{campaign_id}/snapshot/versions/{version_id}", response_model=campaign_asks.PinnedCampaignSnapshot)
+async def campaign_pinned_snapshot(campaign_id: int, version_id: int, db: AsyncSession = Depends(read_snapshot)):
+    """Return the stored snapshot identified by an ask's referenced_version_id."""
+    if not (0 < campaign_id < 2**63 and 0 < version_id < 2**63):
+        raise projections.FactoryReadError("invalid_filter", 422)
+    if await db.get(Campaign, campaign_id) is None:
+        raise projections.FactoryReadError("resource_not_found", 404)
+    try:
+        return await campaign_asks.read_pinned_snapshot(db, campaign_id, version_id)
+    except campaign_asks.AskError as error:
+        status = 404 if error.code == "campaign_ask_pin_not_found" else 409
+        raise HTTPException(status_code=status, detail={"code": error.code, "message": error.detail}) from None
 
 
 @router.get("/repositories/{scope_id}", response_model=wire.RepositoryDetailResponse)
