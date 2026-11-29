@@ -322,6 +322,8 @@ async def test_checks_and_review_are_clipped_to_the_campaign_and_the_attempt(db)
     await _run(db, item, "h1", "e2e", -20, -15, 10)  # queued before the campaign start at -10
     await _notice(db, watch, V1, 20)
     result = await _collect(db, team, as_of=30)
-    assert _process(result.attempts[0]) == [("process", "required_check", "example/repo:e2e", -10, 10),
+    # The attempt starts at its dispatch at 0 (#1565): the run's campaign part before it is outside the attempt
+    assert _process(result.attempts[0]) == [("process", "required_check", "example/repo:e2e", 0, 10),
                                             ("process", "review", "member:57", 20, 30)]
-    assert result.unattributed == []
+    assert [(u.source, u.reason, u.start, u.end) for u in result.unattributed] == [
+        ("required_check", "before_attempt_start", _at(-10), _at(0))]

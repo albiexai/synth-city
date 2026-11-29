@@ -41,7 +41,7 @@ from app.services.retro_attempt_collector import CollectedAttempt, _factory_span
 from app.services.retro_stage_engine import AttemptWindow, WaitFacts, breakdown
 
 T0 = datetime(2026, 11, 20, 9, 0)
-LABEL = "from campaign membership; ready time not recorded"
+LABEL = "from the first dispatch; time before it is not item time"
 OWNER, OTHER = 61, 62
 RUNS = count(1)
 
@@ -195,22 +195,40 @@ async def test_one_attempt_waits_for_dispatch_plans_waits_on_the_leader_and_buil
     await _bound(db, item, 1, rev, _at(50), merged=True)
     result = await _collect(db, team)
     (attempt,) = result.attempts
-    assert (attempt.window.start, attempt.window.end, attempt.window.start_label) == (_at(-10), _at(50), LABEL)
+    # #1565: the first window starts at the dispatch, never before it
+    assert (attempt.window.start, attempt.window.end, attempt.window.start_label) == (_at(0), _at(50), LABEL)
     assert _spans(attempt) == [
         ("active", "building", "owner", 20, 35), ("active", "planning", "owner", 0, 10),
-        ("waiting", "decision", "leader", 10, 20), ("waiting", "dispatch", "dispatch", -10, 0)]
+        ("waiting", "decision", "leader", 10, 20)]
     stages = breakdown(attempt.window, attempt.intervals)
-    assert stages.groups == {"waiting": 1200, "process": 0, "active": 1500}
-    assert sum(stages.groups.values()) + stages.unaccounted_seconds == stages.total_seconds == 3600
+    assert stages.groups == {"waiting": 600, "process": 0, "active": 1500}
+    assert sum(stages.groups.values()) + stages.unaccounted_seconds == stages.total_seconds == 3000
     assert result.unattributed == []
 
 
-async def test_the_first_window_starts_at_the_items_creation_when_it_joined_later(db):
+async def test_the_first_window_starts_at_the_first_dispatch_whenever_the_item_joined(db):
     team, (item,) = await _team(db)
-    item.created_at = _at(-5)
+    item.created_at = _at(-5)  # #1565: before, the window started at the item's creation
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
     (attempt,) = (await _collect(db, team, as_of=30)).attempts
-    assert (attempt.window.start, attempt.window.end) == (_at(-5), _at(30))
+    assert (attempt.window.start, attempt.window.end) == (_at(0), _at(30))
+
+
+async def test_time_before_the_first_dispatch_is_not_item_time_but_a_redispatch_wait_is(db):
+    """#1565 audit C-2 (A), the Director's decision for 4.4.1: the first window starts at the first dispatch, so the
+    backlog queue behind the dispatch limit is no "waiting for dispatch". A failed attempt's wait to its re-dispatch
+    stays, with a truthful basis."""
+    team, (item,) = await _team(db)
+    item.created_at = _at(-300)  # admitted five hours before its first dispatch
+    await _dispatch(db, item, 1, _at(0))
+    await _ev(db, "work_lifecycle", _at(20), item=item, after={"dispatch_status": "failed"},
+              snapshot={"launch_attempt": _key(item, 1)})
+    await _dispatch(db, item, 2, _at(50), current_nonce="nonce-b")
+    first, second = (await _collect(db, team, as_of=90, start=-400)).attempts
+    assert (first.window.start, first.window.end, first.window.start_label) == (_at(0), _at(20), LABEL)
+    assert all(i.stage != "dispatch" for i in first.intervals)
+    assert (second.window.start, second.window.start_label) == (_at(20), None)
+    assert _spans(second) == [("waiting", "dispatch", "dispatch", 20, 50)]
 
 
 async def test_waits_are_split_by_who_had_to_answer(db):
@@ -462,7 +480,8 @@ async def test_the_period_runs_from_the_campaign_start_and_drops_what_lies_wholl
     await _request(db, item, "nonce-b", _at(5))
     result = await _collect(db, team, as_of=60, start=10)
     (attempt,) = result.attempts
-    assert (attempt.window.start, attempt.window.end, attempt.window.start_label) == (_at(10), _at(60), LABEL)
+    assert (attempt.window.start, attempt.window.end, attempt.window.start_label) == (
+        _at(10), _at(60), "from the campaign start; the attempt began before it")
     assert _spans(attempt) == []  # dispatch at 0 and planning to 5 both precede the campaign
     assert [(u.source, u.reason, u.start, u.end) for u in result.unattributed] == [
         ("decision", "after_attempt_end", _at(10), _at(20))]
@@ -624,7 +643,7 @@ async def test_the_real_lifecycle_and_decision_wait_events_are_read(db):
                                          as_of=started + timedelta(minutes=10))
     (attempt,) = result.attempts
     assert {(i.group, i.stage, i.actor) for i in attempt.intervals} == {
-        ("waiting", "dispatch", "dispatch"), ("active", "planning", "owner"), ("waiting", "decision", "leader")}
+        ("active", "planning", "owner"), ("waiting", "decision", "leader")}  # no wait before the dispatch (#1565)
 
 
 async def test_collecting_writes_nothing(db):

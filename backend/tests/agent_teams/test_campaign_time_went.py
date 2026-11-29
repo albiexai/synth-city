@@ -1,7 +1,7 @@
 """#1419 (#1245 part 4): "where the time went" in the campaign snapshot.
 
 Item time is Q1's (recorded on #1245): per attempt, from waiting for dispatch to the merge, or ``as_of`` while open;
-before the first attempt, from campaign membership. One item's attempt windows are contiguous, so their sum is the
+the first attempt from its dispatch (#1565: time before it is not item time). One item's attempt windows are contiguous, so their sum is the
 item's campaign time. The stage engine splits each window into waiting on someone, process, active and an explicit
 unaccounted remainder, so the stages plus unaccounted equal item time. A member with no recorded attempt is unknown,
 never zero time.
@@ -169,14 +169,14 @@ async def _two_items(db, world):
 async def test_stages_and_unaccounted_reconcile_with_item_time_across_attempts(db, world):
     await _two_items(db, world)
     went = (await _build(db, world, [10, 11, 12])).time_went
-    # A: 0-60 and 60-120, contiguous; B: 0-180. Item time 300 minutes.
-    assert (went.items, went.attempts, went.total_seconds) == (2, 3, 300 * MIN)
-    assert went.groups == {"waiting": 45 * MIN, "process": 20 * MIN, "active": 0}
+    # A: 5-60 and 60-120, contiguous; B: 30-180. Item time 265 minutes: from each first dispatch (#1565).
+    assert (went.items, went.attempts, went.total_seconds) == (2, 3, 265 * MIN)
+    assert went.groups == {"waiting": 10 * MIN, "process": 20 * MIN, "active": 0}
     assert went.unaccounted_seconds == 235 * MIN
     assert sum(went.groups.values()) + went.unaccounted_seconds == went.total_seconds
     assert sum(row.share_seconds for row in went.stages) == sum(went.groups.values())
     assert {(row.group, row.stage, row.actor): row.share_seconds for row in went.stages} == {
-        ("waiting", "dispatch", "dispatch"): 35 * MIN, ("waiting", "effort", "leader"): 10 * MIN,
+        ("waiting", "effort", "leader"): 10 * MIN,
         ("process", "required_check", "o/a1:e2e"): 10 * MIN, ("process", "review", "member:57"): 10 * MIN}
 
 
@@ -193,7 +193,7 @@ async def test_an_item_outside_the_campaign_adds_no_time(db, world):
     outside = await _item(db, world, 13, nonce="nonce-x", launch=True)  # tracked, but not a campaign member
     await _dispatch(db, outside.id, 0, launch=outside.launch_id)
     went = (await _build(db, world, [10, 11, 12])).time_went
-    assert (went.items, went.attempts, went.total_seconds) == (2, 3, 300 * MIN)
+    assert (went.items, went.attempts, went.total_seconds) == (2, 3, 265 * MIN)
 
 
 async def test_bottlenecks_use_campaign_members_and_carry_the_same_attribution_gaps(db, world):
@@ -202,12 +202,12 @@ async def test_bottlenecks_use_campaign_members_and_carry_the_same_attribution_g
     await _dispatch(db, outside.id, 150, launch=outside.launch_id)
     snapshot = await _build(db, world, [10, 11, 12])
     whole, recent = snapshot.bottlenecks.whole_campaign, snapshot.bottlenecks.last_four_hours
-    assert whole.credited_seconds == recent.credited_seconds == 65 * MIN
+    assert whole.credited_seconds == recent.credited_seconds == 30 * MIN
     assert whole.items == recent.items == 2
     assert (whole.coverage, whole.state) == ("partial", "unknown")
     assert "no_attempt_recorded" in whole.unknown_reasons
     assert (whole.largest_observed.stage, whole.largest_observed.credited_seconds,
-            whole.largest_observed.items) == ("dispatch", 35 * MIN, 2)
+            whole.largest_observed.items) == ("effort", 10 * MIN, 1)
 
 
 async def _checked_items(db, world, app_slugs, *, queued=10, done=70, merged_at=90):
@@ -399,7 +399,7 @@ async def test_two_rows_tracking_one_issue_one_after_the_other_still_sum(db, wor
     await db.flush()
     await _dispatch(db, second.id, 60, launch=0)
     went = (await _build(db, world, [10])).time_went
-    assert (went.items, went.attempts, went.total_seconds) == (1, 2, (50 + 125) * MIN)
+    assert (went.items, went.attempts, went.total_seconds) == (1, 2, (50 + 120) * MIN)  # each from its dispatch
     assert "ambiguous_tracking" not in went.unknown_reasons
 
 
@@ -432,7 +432,7 @@ async def test_lifecycle_recording_that_starts_inside_the_window_is_partial(db, 
     went = (await _build(db, world, [10])).time_went
     assert went.coverage == "partial"
     assert "dispatch_before_instrumentation" in went.unknown_reasons
-    assert went.total_seconds == 180 * MIN  # the known contribution is kept
+    assert went.total_seconds == 120 * MIN  # the known contribution is kept, from the dispatch (#1565)
 
 
 async def test_without_a_check_run_recorder_process_time_is_unknown_not_zero(db, world):
@@ -441,7 +441,7 @@ async def test_without_a_check_run_recorder_process_time_is_unknown_not_zero(db,
     await _dispatch(db, a.id, 30, launch=a.launch_id)
     went = (await _build(db, world, [10])).time_went
     assert (went.groups["process"], went.group_coverage["process"]) == (None, "unavailable")
-    assert (went.groups["waiting"], went.group_coverage["waiting"]) == (30 * MIN, "full")
+    assert (went.groups["waiting"], went.group_coverage["waiting"]) == (0, "full")  # no wait before the dispatch
 
 
 async def test_check_runs_recorded_late_make_process_time_a_lower_bound(db, world):
@@ -471,12 +471,17 @@ async def test_a_cached_read_after_a_check_name_change_matches_a_fresh_read(db, 
 
 
 async def test_stage_rows_carry_their_attempts_coverage_and_the_dispatch_basis(db, world):
-    await _two_items(db, world)
+    a, _ = await _two_items(db, world)
+    await audit.record_event(  # A's attempt 1 fails at 40, so it waits for its re-dispatch at 60 (#1565)
+        db, event_kind="work_lifecycle", source="test", occurred_at=_m(40), actor=audit.derive_actor(actor_kind="system"),
+        item_id=a.id, after_values={"dispatch_status": "failed"},
+        context_snapshot={"launch_attempt": audit.launch_attempt_key(a.id, 0)}, action_outcome="applied")
     went = (await _build(db, world, [10, 11, 12])).time_went
     rows = {(row.group, row.stage): row for row in went.stages}
     dispatch = rows[("waiting", "dispatch")]
-    assert (dispatch.attempts, dispatch.basis, dispatch.coverage) == (
-        2, "from campaign membership; ready time not recorded", "full")
+    assert (dispatch.attempts, dispatch.share_seconds, dispatch.basis, dispatch.coverage) == (
+        1, 20 * MIN, "from the previous attempt's end to the next dispatch; time before the first dispatch is not item "
+        "time", "full")
     assert (rows[("process", "required_check")].attempts, rows[("process", "review")].attempts) == (1, 1)
     assert went.group_coverage == {"waiting": "full", "process": "full", "active": "full"}
 
@@ -777,5 +782,5 @@ async def test_a_new_freeze_stores_the_current_version_with_both_sections(db, wo
     frozen = await snapshots.freeze(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR, as_of=AS_OF)
     stored = await snapshots.latest(db, campaign.id)
     assert (stored.calculation_version, frozen.calculation_version) == (snapshots.CALCULATION_VERSION,) * 2
-    assert stored.payload["time_went"]["total_seconds"] == 300 * MIN
-    assert stored.payload["bottlenecks"]["whole_campaign"]["credited_seconds"] == 65 * MIN
+    assert stored.payload["time_went"]["total_seconds"] == 265 * MIN
+    assert stored.payload["bottlenecks"]["whole_campaign"]["credited_seconds"] == 30 * MIN

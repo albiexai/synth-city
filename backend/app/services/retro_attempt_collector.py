@@ -6,7 +6,7 @@ is #1419.
 
 The rules are the Supervisor's design answers on #1245 and the approved plan (2026-11-27):
 - An attempt is a ``work_lifecycle`` dispatched event, named by its launch key. Its window runs from the previous
-  attempt's end (the first attempt's from campaign membership, labelled) to its merge fact (an untimed one at its
+  attempt's end (the first attempt's from its dispatch, #1565, labelled) to its merge fact (an untimed one at its
   record time, #1565), its failed event, the next dispatch or ``as_of``.
 - The ledger never holds a nonce. A nonce maps to a launch only on persisted evidence: the item row's current nonce
   and launch, or an audit event whose revision row holds the nonce and whose attempt key names that revision and
@@ -53,7 +53,11 @@ from app.models.database import (
 from app.services import factory_audit_service as audit
 from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts
 
-FIRST_LABEL = "from campaign membership; ready time not recorded"
+# #1565 (the Director's decision for 4.4.1): an item's time starts at its first dispatch. Time before it, the backlog
+# queue behind the dispatch limit, is not item time, so the first window has no "waiting for dispatch".
+FIRST_LABEL = "from the first dispatch; time before it is not item time"
+CAMPAIGN_START_LABEL = "from the campaign start; the attempt began before it"
+DISPATCH_BASIS = "from the previous attempt's end to the next dispatch; time before the first dispatch is not item time"
 ITEM_WAITS = ("decision", "effort", "ceiling", "hold", "pause", "provider")
 CORRECTION_KINDS = frozenset({"continuation", "scope_amendment"})  # #1496: requests that can be correction batches
 SMALL_CORRECTION_PATHS = 2  # a configurable default: paths a small batch adds to the preceding approved path set
@@ -333,13 +337,15 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             boundary[launch] = min(boundary.get(launch, _when(event)), _when(event))
     launches = [e for e in events if lifecycle(e, "dispatched") and _naive(e.occurred_at) <= as_of]
     attempts: list[CollectedAttempt] = []
-    start = min(max(campaign_start, _naive(item.created_at)), _naive(launches[0].occurred_at)) if launches else None
+    # #1565: the first window starts at the first dispatch, never at admission (``item.created_at``)
+    start = _naive(launches[0].occurred_at) if launches else None
     for n, event in enumerate(launches):
         key, dispatched = event.context_snapshot["launch_attempt"], _naive(event.occurred_at)
         following = _naive(launches[n + 1].occurred_at) if n + 1 < len(launches) else as_of
         end = max(dispatched, min(following, as_of, boundary.get(key, as_of)))
         shown = max(start, campaign_start)  # an attempt that ended before the campaign keeps its own window, unshown
-        window = AttemptWindow(shown, end, FIRST_LABEL if n == 0 or start < campaign_start else None) if (
+        label = CAMPAIGN_START_LABEL if start < campaign_start else FIRST_LABEL if n == 0 else None
+        window = AttemptWindow(shown, end, label) if (
             end > campaign_start or dispatched >= campaign_start) else AttemptWindow(start, end)
         attempt = CollectedAttempt(item.id, key, dispatched, window, opened_at=start)
         if shown < dispatched:
