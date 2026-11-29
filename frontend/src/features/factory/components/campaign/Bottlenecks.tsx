@@ -77,9 +77,9 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
   ].join("\n");
 }
 
-function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false }: {
+function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false, pinned }: {
   rank: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
-  teamId: number | null; isNew: boolean; onAsk?: (role: AskRole, question: string) => void; supervisor?: boolean;
+  teamId: number | null; isNew: boolean; onAsk?: (role: AskRole, question: string) => void; supervisor?: boolean; pinned: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);
@@ -124,7 +124,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" className="min-h-11" onClick={() => void copy()}>Copy evidence</Button>
         {copied && <span role="status" className="text-xs text-muted-foreground">Copied</span>}
-        <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>
+        {!pinned && <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>}
         {onAsk && (["leader", "supervisor"] as const).filter((role) => role === "leader" || supervisor).map((role) => (
           <Button key={role} variant="outline" size="sm" className="min-h-11"
             onClick={() => onAsk(role, `About the bottleneck: ${stageLabel(stage)}.`)}>
@@ -140,17 +140,20 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
   );
 }
 
-export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor }: { snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; onAsk?: (role: AskRole, question: string) => void; supervisor?: boolean }) {
+export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, pinned = false }: {
+  snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; onAsk?: (role: AskRole, question: string) => void;
+  supervisor?: boolean; pinned?: boolean;
+}) {
   const section = snapshot.bottlenecks ?? null;
   const window = section?.whole_campaign ?? null;
   // The stage that the Director saw last time, read once for this view. A change shows only on a complete read.
-  const [previous] = useState(() => lastSeen(campaignId));
+  const [previous] = useState(() => pinned ? null : lastSeen(campaignId));
   const top = window?.state === "ranked" ? window.stages[0] ?? null : null;
   const complete = window !== null && window.coverage === "full" && window.state !== "unknown";
   const topKey = top?.key ?? "";
   useEffect(() => {
-    if (complete) remember(campaignId, topKey);
-  }, [complete, campaignId, topKey]);
+    if (complete && !pinned) remember(campaignId, topKey);
+  }, [complete, campaignId, pinned, topKey]);
   const changed = complete && previous !== null && top !== null && top.key !== previous;
 
   const largest = window?.largest_observed ?? null;
@@ -175,7 +178,8 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor }:
               <div className="space-y-2">
                 {window.stages.slice(0, SHOWN).map((stage, index) => (
                   <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
-                    minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} onAsk={onAsk} supervisor={supervisor} />
+                    minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
+                    supervisor={supervisor} pinned={pinned} />
                 ))}
               </div>
               {window.stages.length > SHOWN && (
