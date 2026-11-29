@@ -322,9 +322,11 @@ def _read(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, m
         price = pricing.dated_price(model) if model != _UNRECORDED else None
         if price is None or usage.cost_usd is None:
             usage.cost_usd = None
-        else:
-            usage.cost_usd += (uncached * price["input"] + gained["cached_input"] * price["cache_read"]
-                               + gained["output"] * price["output"])
+        else:  # the event's whole prompt picks the tier, and that tier prices every class, output included
+            tier = ("_above_272k" if gained["input"] > PricingService.OPENAI_LONG_CONTEXT_THRESHOLD
+                    and "input_above_272k" in price else "")
+            usage.cost_usd += (uncached * price[f"input{tier}"] + gained["cached_input"] * price[f"cache_read{tier}"]
+                               + gained["output"] * price[f"output{tier}"])
     return sorted(by_model.values(), key=lambda usage: usage.model), workspace
 
 

@@ -502,3 +502,16 @@ def test_a_rollout_line_still_being_written_is_not_read_yet(team):
         stream.write('{"type": "event_msg", "payload": {"type": "tok')
     member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
     assert (member.messages, [r for r in member.unknown_reasons if r == "format_unknown"]) == (1, [])
+
+
+# v4.4.1: a dated GPT price, with OpenAI's long-context tier above 272K input tokens
+@pytest.mark.parametrize("inp, cached, out, tier", [(100_000, 60_000, 2_000, ""), (300_000, 100_000, 5_000, "_above_272k")])
+def test_a_priced_codex_model_is_charged_at_the_tier_its_prompt_falls_in(team, inp, cached, out, tier):
+    home, a, _ = team
+    _rollout(home, SA, a, [_event(START + timedelta(hours=1), (inp, cached, out, 0, inp + out))], model="gpt-6.2-sol")
+    member = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1")
+    price = reader.PricingService.MODEL_PRICING["gpt-6.2-sol"]
+    expected = ((inp - cached) * price[f"input{tier}"] + cached * price[f"cache_read{tier}"]
+                + out * price[f"output{tier}"])
+    assert member.unknown_reasons == []
+    assert member.cost_usd == pytest.approx(expected)

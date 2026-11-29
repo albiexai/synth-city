@@ -12,22 +12,67 @@ class PricingService:
     """Service for model pricing and cost calculation."""
 
     # Bump when MODEL_PRICING changes so cached usage aggregates are recalculated.
-    PRICING_VERSION = "2026-07-02"
+    PRICING_VERSION = "2026-11-29"
     # #1249: the date the prices below were taken, for "at prices as of <date>". Move it with PRICING_VERSION.
-    PRICES_AS_OF = date(2026, 7, 2)
+    PRICES_AS_OF = date(2026, 11, 29)
 
     # Default token threshold for tiered pricing (200k tokens)
     TIERED_THRESHOLD = 200_000
+    # OpenAI's long-context tier starts above 272K input tokens (the _above_272k keys)
+    OPENAI_LONG_CONTEXT_THRESHOLD = 272_000
 
     # Model pricing data (costs per token)
     # Based on LiteLLM pricing data
     MODEL_PRICING = {
-        # Claude Sonnet 5 (June 2026)
+        # v4.4.1 (#1565 follow-up): checked against the published API price lists on 2026-11-29, USD per token.
+        # Claude: platform.claude.com/docs/en/about-claude/pricing. cache_creation is the 5-minute cache write. These
+        # models price the full context window at one rate (no tier).
+        "claude-opus-5-5": {
+            "input": 4.00 / 1_000_000,
+            "output": 20.00 / 1_000_000,
+            "cache_creation": 5.00 / 1_000_000,
+            "cache_read": 0.20 / 1_000_000,
+        },
+        "claude-sonnet-5-5": {
+            "input": 2.00 / 1_000_000,
+            "output": 10.00 / 1_000_000,
+            "cache_creation": 2.50 / 1_000_000,
+            "cache_read": 0.10 / 1_000_000,
+        },
+        "claude-opus-5": {
+            "input": 5.00 / 1_000_000,
+            "output": 25.00 / 1_000_000,
+            "cache_creation": 6.25 / 1_000_000,
+            "cache_read": 0.50 / 1_000_000,
+        },
+        # Claude Sonnet 5: its introductory $2 / $10 became the standard price (the September increase was cancelled).
         "claude-sonnet-5": {
-            "input": 3.00 / 1_000_000,
-            "output": 15.00 / 1_000_000,
-            "cache_creation": 3.75 / 1_000_000,
-            "cache_read": 0.30 / 1_000_000,
+            "input": 2.00 / 1_000_000,
+            "output": 10.00 / 1_000_000,
+            "cache_creation": 2.50 / 1_000_000,
+            "cache_read": 0.20 / 1_000_000,
+        },
+        # OpenAI (Codex members): developers.openai.com/api/docs/pricing, standard tier. "Short context: <=272K input
+        # tokens. Long context: >272K input tokens." The long-context prices are the _above_272k keys.
+        "gpt-6.2-sol": {
+            "input": 2.00 / 1_000_000, "cache_read": 0.10 / 1_000_000, "output": 10.00 / 1_000_000,
+            "input_above_272k": 4.00 / 1_000_000, "cache_read_above_272k": 0.20 / 1_000_000,
+            "output_above_272k": 15.00 / 1_000_000,
+        },
+        "gpt-6.2-astra": {
+            "input": 8.00 / 1_000_000, "cache_read": 0.40 / 1_000_000, "output": 40.00 / 1_000_000,
+            "input_above_272k": 16.00 / 1_000_000, "cache_read_above_272k": 0.80 / 1_000_000,
+            "output_above_272k": 60.00 / 1_000_000,
+        },
+        "gpt-6.1-terra": {
+            "input": 1.00 / 1_000_000, "cache_read": 0.05 / 1_000_000, "output": 5.00 / 1_000_000,
+            "input_above_272k": 2.00 / 1_000_000, "cache_read_above_272k": 0.10 / 1_000_000,
+            "output_above_272k": 7.50 / 1_000_000,
+        },
+        "gpt-6.1-sol": {
+            "input": 2.00 / 1_000_000, "cache_read": 0.10 / 1_000_000, "output": 10.00 / 1_000_000,
+            "input_above_272k": 4.00 / 1_000_000, "cache_read_above_272k": 0.20 / 1_000_000,
+            "output_above_272k": 15.00 / 1_000_000,
         },
         # Claude Fable 5 (June 2026)
         "claude-fable-5": {

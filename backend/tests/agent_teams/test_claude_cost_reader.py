@@ -22,7 +22,7 @@ from app.utils.path_utils import convert_path_to_folder_name
 START = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
 END = START + timedelta(days=1)
 OPUS = "claude-opus-4-8"  # priced in the dated table: 5 / 25 / 6.25 / 0.50 USD per million tokens
-UNPRICED = "claude-opus-5-5"
+UNPRICED = "claude-opus-9-9"  # a model the dated table does not price
 SONNET_4 = "claude-sonnet-4-20250514"  # tiered: 3 / 15 / 3.75 / 0.30, above 200k 6 / 22.50 / 7.50 / 0.60
 SA, SB, SZ, S1, S2 = (f"{n}{n}{n}{n}{n}{n}{n}{n}-{n}{n}{n}{n}-4{n}{n}{n}-8{n}{n}{n}-{n * 12}" for n in "12345")
 
@@ -98,7 +98,7 @@ def test_two_members_are_read_over_the_window_only(team):
     assert b2.cost_usd == pytest.approx(_price((500, 0, 1000, 50)))
     assert (b1.unknown_reasons, b2.unknown_reasons) == ([], [])
     assert (report.members_priced, report.members_total) == (2, 2)
-    assert report.prices_as_of == PricingService.PRICES_AS_OF == date(2026, 7, 2)
+    assert report.prices_as_of == PricingService.PRICES_AS_OF == date(2026, 11, 29)
 
 
 def test_a_session_the_product_did_not_record_is_unattributed_never_dropped(team):
@@ -387,8 +387,9 @@ def test_the_dated_price_is_an_exact_lookup():
     pricing = PricingService()
     assert pricing.dated_price(OPUS) == PricingService.MODEL_PRICING[OPUS]
     assert pricing.dated_price(f"anthropic/{OPUS}") == PricingService.MODEL_PRICING[OPUS]
-    assert pricing.dated_price("claude-sonnet-5-5") is None  # get_model_pricing would give claude-sonnet-5's
-    assert pricing.get_model_pricing("claude-sonnet-5-5") == PricingService.MODEL_PRICING["claude-sonnet-5"]
+    assert pricing.dated_price("claude-sonnet-5-9") is None  # get_model_pricing would give claude-sonnet-5's
+    assert pricing.get_model_pricing("claude-sonnet-5-9") == PricingService.MODEL_PRICING["claude-sonnet-5"]
+    assert pricing.dated_price("claude-sonnet-5-5") == PricingService.MODEL_PRICING["claude-sonnet-5-5"]  # its own
     assert pricing.dated_price("claude-fable-5-1") is None
     assert pricing.dated_price("opus-4-8") is None  # the family prefix is part of the id
 
