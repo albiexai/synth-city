@@ -192,6 +192,35 @@ async def test_preserves_reader_reasons_without_an_invented_amount(
     assert cost.unattributed.model_dump() == {"events": None, "value_usd": None, "reasons": ["native_log_unlisted"]}
 
 
+@pytest.mark.parametrize("priced", [True, False])
+async def test_the_cost_says_it_covers_the_current_session_and_dates_only_applied_prices(
+    db, world, tmp_path, monkeypatch, native_proc, priced,
+):
+    """#1565 audit K4, K5: a read session covers only the current session, whether or not an amount is known; the
+    price date is shown only when a price was applied (the v4.4 page showed it with no member priced)."""
+    monkeypatch.setattr(settings, "harness_agent_user", "fixture")
+    monkeypatch.setattr("pwd.getpwnam", lambda _: SimpleNamespace(pw_dir=str(tmp_path), pw_uid=os.getuid()))
+    slot = await _slot(db, world.team, tmp_path / "work", "codex-cli", "Codex", SB)
+    native_proc(slot, ["codex", "resume", SB])
+    model = ModelUsage(MODEL, messages=3, input=10, cost_usd=0.25 if priced else None)
+    report = CostReport(PricingService.PRICES_AS_OF, [MemberCost(
+        str(slot.id), messages=3, models=[model], cost_usd=0.25 if priced else None,
+        unknown_reasons=[] if priced else [f"price_unknown:{MODEL}"])], [], members_priced=int(priced), members_total=1)
+    monkeypatch.setattr(costs, "read_codex_usage", Mock(return_value=report))
+    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+    cost = await costs.campaign_cost(db, campaign, T0.replace(tzinfo=UTC), END.replace(tzinfo=UTC))
+    assert (cost.members[0].events, cost.current_session_only) == (3, True)
+    assert cost.prices_as_of == (PricingService.PRICES_AS_OF.isoformat() if priced else None)
+
+
+async def test_nothing_read_is_not_said_to_cover_the_current_session(db, world, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "harness_agent_user", None)
+    await _slot(db, world.team, tmp_path / "a", "claude-code", "Claude", SA)
+    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+    cost = await costs.campaign_cost(db, campaign, T0.replace(tzinfo=UTC), END.replace(tzinfo=UTC))
+    assert (cost.current_session_only, cost.prices_as_of) == (False, None)
+
+
 async def test_empty_unbound_and_competing_slots_are_unknown(db, world, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", "fixture")
     monkeypatch.setattr("pwd.getpwnam", lambda _: SimpleNamespace(pw_dir=str(tmp_path), pw_uid=os.getuid()))
