@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
-import { ApiHttpError } from "@/lib/api";
+import { ApiHttpError, apiClient } from "@/lib/api";
 import { formatServerTime } from "@/lib/serverTime";
 import type { AgentTeamSummary } from "@/types/agentTeams";
-import type { CampaignPageResponse, RepositoryDetailResponse } from "@/types/factory";
+import type { CampaignPageResponse, CampaignSnapshot, RepositoryDetailResponse } from "@/types/factory";
 import { AgentViews } from "../components/campaign/AgentViews";
 import { AskDialog, type AskRole } from "../components/campaign/AskDialog";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
@@ -98,8 +98,8 @@ const WHY: Record<string, string> = {
 };
 
 /** One note, naming only the measures that were not recorded for all of this campaign, with their reasons. */
-function Recording({ data }: { data: CampaignPageResponse }) {
-  const gaps = data.snapshot?.recorded_coverage.filter((entry) => !entry.covered) ?? [];
+function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
+  const gaps = snapshot.recorded_coverage.filter((entry) => !entry.covered);
   if (gaps.length === 0) return null;
   // The pull request facts and the decision waits start with the upgrade to 4.4. When they began after the campaign,
   // it ran before 4.4. One recorder that began late (rate limits, say) does not date the whole campaign.
@@ -115,6 +115,24 @@ function Recording({ data }: { data: CampaignPageResponse }) {
       Not recorded for all of this campaign: {named.join(", ")}. The tiles that need them show unknown.
       Counts and item time are shown.
     </p>
+  );
+}
+
+function SnapshotSections({ snapshot, diagnosis, repositoryView = false, teamId }: {
+  snapshot: CampaignSnapshot; diagnosis: ReactNode; repositoryView?: boolean; teamId?: number;
+}) {
+  return (
+    <>
+      <Recording snapshot={snapshot} />
+      <CampaignTiles snapshot={snapshot} teamWide={repositoryView} />
+      <CampaignTimeWent time={snapshot.time_went} />
+      {diagnosis}
+      {!repositoryView && <CampaignRepositories rows={snapshot.repositories} />}
+      <CampaignFlow snapshot={snapshot} teamId={teamId} />
+      <CampaignCI ci={snapshot.ci} />
+      <CampaignFriction friction={snapshot.friction} />
+      <CampaignSize size={snapshot.size} />
+    </>
   );
 }
 
@@ -178,17 +196,10 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
         </p>
       ) : (
         <>
-          <Recording data={data} />
-          <CampaignTiles snapshot={data.snapshot} teamWide={data.scope?.kind === "repository"} />
-          <CampaignTimeWent time={data.snapshot.time_went} />
-          {data.source === "frozen"
-            ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
-            : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} onAsk={around.ask?.open} supervisor={around.ask?.supervisor} />}
-          {data.scope?.kind !== "repository" && <CampaignRepositories rows={data.snapshot.repositories} />}
-          <CampaignFlow snapshot={data.snapshot} teamId={data.campaign.team?.id} />
-          <CampaignCI ci={data.snapshot.ci} />
-          <CampaignFriction friction={data.snapshot.friction} />
-          <CampaignSize size={data.snapshot.size} />
+          <SnapshotSections snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id}
+            diagnosis={data.source === "frozen"
+              ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
+              : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null} onAsk={around.ask?.open} supervisor={around.ask?.supervisor} />} />
           {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role) => around.ask?.open(role))} supervisor={around.ask?.supervisor} />}
         </>
       )}
@@ -196,13 +207,91 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
   );
 }
 
+type PinnedSnapshot = {
+  snapshot_version_id: number;
+  snapshot_version: number;
+  calculation_version: string;
+  cutoff: string;
+  snapshot: CampaignSnapshot;
+};
+const PIN_ERRORS = {
+  unknown: "This snapshot pin is unknown.",
+  unavailable: "This pinned snapshot can no longer be reproduced.",
+  failed: "The pinned snapshot could not be read.",
+};
+const positiveId = /^[1-9]\d{0,18}$/;
+
+function PinnedCampaignPage({ campaignId, version }: { campaignId: string; version: string | null }) {
+  const [read, setRead] = useState<PinnedSnapshot | keyof typeof PIN_ERRORS | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const valid = positiveId.test(campaignId) && version !== null;
+  useEffect(() => {
+    if (!valid) return;
+    const controller = new AbortController();
+    void apiClient<PinnedSnapshot>(`factory/campaigns/${campaignId}/snapshot/versions/${version}`, { signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const matches = data?.snapshot?.campaign_id === Number(campaignId) && data.snapshot_version_id === Number(version);
+        setRead(matches ? data : "unavailable");
+      }).catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiHttpError) {
+          if (error.status === 404 || error.status === 422) return setRead("unknown");
+          if (error.code === "campaign_ask_snapshot_unavailable") return setRead("unavailable");
+        }
+        setRead("failed");
+      });
+    return () => controller.abort();
+  }, [attempt, campaignId, valid, version]);
+
+  const current = valid ? read : "unknown";
+  return (
+    <section aria-labelledby="pinned-snapshot" className="min-w-0 space-y-4">
+      <header className="space-y-2">
+        <Link className={`${anchor} text-sm`} to={`/insights/retrospectives/${campaignId}`}>Back to campaign</Link>
+        <h3 id="pinned-snapshot" className="text-xl font-semibold">Pinned campaign snapshot</h3>
+        {current && typeof current !== "string" && (
+          <p className="text-sm text-muted-foreground wrap-anywhere">
+            Snapshot version {current.snapshot_version} · Calculation version {current.calculation_version} · Counts as of{" "}
+            <time dateTime={current.cutoff}>{formatServerTime(current.cutoff)}</time>
+          </p>
+        )}
+      </header>
+      {current === null ? <p role="status" className="text-sm">Reading the pinned snapshot…</p>
+        : typeof current === "string" ? (
+          <div className="space-y-2">
+            <p role="alert" className="rounded border border-destructive p-3 text-sm">{PIN_ERRORS[current]}</p>
+            {current === "failed" && <Button variant="outline" size="sm" onClick={() => {
+              setRead(null);
+              setAttempt((value) => value + 1);
+            }}>Retry</Button>}
+          </div>
+        ) : (
+          <SnapshotSections snapshot={current.snapshot} diagnosis={<>
+            <Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />
+            {current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />}
+          </>} />
+        )}
+    </section>
+  );
+}
+
 // The route's own owner/name rule (backend campaign_page_service.REPOSITORY_PATTERN): only a value that fits it is sent.
 const usableRepository = (name: string) => name.length <= 200 && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name);
 
 export function CampaignPage() {
+  const { campaignId = "" } = useParams();
+  const [params] = useSearchParams();
+  const versions = params.getAll("version");
+  if (versions.length === 0) return <LiveCampaignPage />;
+  const version = versions.length === 1 && positiveId.test(versions[0]) ? versions[0] : null;
+  return <PinnedCampaignPage key={`${campaignId}/${version}`} campaignId={campaignId} version={version} />;
+}
+
+function LiveCampaignPage() {
   const { campaignId } = useParams();
   // A campaign id is a positive whole number. Anything else cannot exist, so it sends no request.
-  const valid = /^[1-9]\d{0,18}$/.test(campaignId ?? "");
+  const valid = positiveId.test(campaignId ?? "");
   const [params, setParams] = useSearchParams();
   const raw = params.get("repository");
   const scopeId = params.get("scope_id");
