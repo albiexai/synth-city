@@ -483,7 +483,9 @@ async def test_a_verifier_request_lists_the_recorded_review_and_rework_first_wit
     lines = asks._numbers(payload, "verifier").splitlines()
     assert lines[0] == "- Review time: 600 s of item time, 900 s of its own time (coverage full, 4 samples)"
     assert lines[1] == "- Rework: 3 attempts beyond the first, 5 attempts over 2 items (coverage partial, 1 items unknown)"
-    assert lines[2].startswith("- issues_in_scope: 3 issue")
+    # #1565: an older version has no changes-required count, and says so; the key numbers follow the metrics
+    assert lines[2] == "- Changes-required verdicts: not recorded in this version"
+    assert lines[3].startswith("- issues_in_scope: 3 issue")
     assert asks._numbers(payload, "leader").splitlines()[0].startswith("- issues_in_scope")  # only the verifier's
     none = asks._numbers({"metrics": [], "time_went": _went(stages=[], attempts=0, items=0)}, "verifier")
     assert "Review time: unknown, no review recorded" in none and "Rework: unknown, no attempt recorded" in none
@@ -491,6 +493,46 @@ async def test_a_verifier_request_lists_the_recorded_review_and_rework_first_wit
     view = await _ask(db, team, "verifier", team.v1, acknowledge_verifier_warning=True)
     body = (await db.get(MailMessage, view.id)).body_markdown
     assert body.index("- Review time:") < body.index("- issues_in_scope:") and "- Rework:" in body
+
+
+async def test_every_request_carries_item_time_the_time_split_and_hand_merges(db, team):
+    """#1565 audit A1, A2: the key numbers an agent answers from, with their counts and coverage; a verifier's rework
+    counts the changes-required verdicts, most of this factory's rework (a new head inside one attempt)."""
+    went = _went(changes_required=4, total_seconds=1000.0, unaccounted_seconds=100.0,
+                 groups={"waiting": 200.0, "process": 650.0, "active": 50.0})
+    payload = {"metrics": [{"name": "merged", "value": 2, "counting_unit": "issue", "coverage": "full",
+                            "sample_count": 2}], "time_went": went,
+               "item_time": {"coverage": "partial", "bands": [
+                   {"band": "0-100", "items": 2, "timed": 2, "median_seconds": 1800.0, "p85_seconds": 3600.0},
+                   {"band": "101-400", "items": 0, "timed": 0, "median_seconds": None, "p85_seconds": None},
+                   {"band": "unknown", "items": 1, "timed": 0, "median_seconds": None, "p85_seconds": None}]},
+               "friction": {"hand_merges": {"value": 0, "sample_count": 2, "unknown_count": 1, "coverage": "partial"}}}
+    verifier = asks._numbers(payload, "verifier").splitlines()
+    assert verifier[2] == "- Changes-required verdicts: 4 on 2 items, head and revision reviews (coverage full)"
+    for role in ("leader", "supervisor", "verifier"):
+        lines = asks._numbers(payload, role).splitlines()
+        assert lines[-3:] == [
+            "- Item time (first dispatch to merge): 0-100 lines median 1800 s, p85 3600 s, 2 of 2 timed; unknown "
+            "lines median unknown, p85 unknown, 0 of 1 timed (coverage partial)",
+            "- Where the time went: waiting 20%, process 65%, active 5%, unaccounted 10% of 1000 s (coverage partial)",
+            "- Hand merges: 0 of 2 classified merges (coverage partial, 1 unknown)"]
+    older = asks._numbers({"metrics": payload["metrics"]}, "leader")
+    assert "Item time: not recorded in this version" in older and "Hand merges: not recorded" in older
+
+
+async def test_a_snapshot_counts_the_changes_required_verdicts_of_its_attempts(db, team):
+    """#1565 audit A2: the snapshot carries the verdict count the verifier's rework line reads."""
+    from app.services.retro_attempt_collector import CollectedAttempt
+    from app.services.retro_stage_engine import AttemptWindow
+
+    window = AttemptWindow(T0, T0 + timedelta(hours=1))
+    collected = snapshots.retro_attempt_collector.TeamAttempts(
+        attempts=[CollectedAttempt(1, "k1", T0, window, changes_required=2),
+                  CollectedAttempt(2, "k2", T0, window, changes_required=1)],
+        item_identity={1: ("o/a1", 1), 2: ("o/a1", 2)})
+    went, *_ = await snapshots._time_went(db, team.campaign, [("o/a1", 1), ("o/a1", 2)], (), T0 + timedelta(hours=2),
+                                          [], collected=collected)
+    assert went.changes_required == 3
 
 
 async def test_metrics_unchanged_compares_the_repository_counts_too(db, team):

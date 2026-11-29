@@ -279,6 +279,21 @@ async def test_a_review_verdict_to_the_next_head_is_building(db):
         ("active", "building", "owner", 10, 20), ("active", "building", "owner", 30, 45)]
 
 
+async def test_an_attempt_counts_its_changes_required_verdicts_in_its_window(db):
+    """#1565 audit A2: rework inside one attempt is a changes-required verdict and a new head; exact-head and revision
+    verdicts both count, an accepted one or one outside the window doesn't."""
+    team, (item,) = await _team(db)
+    await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
+    await _head(db, item, "nonce-a", "h1", _at(5), verdict="changes_required", reviewed=_at(10))
+    await _head(db, item, "nonce-a", "h2", _at(15), verdict="changes_required", reviewed=_at(200))  # after as_of
+    await _head(db, item, "nonce-a", "h3", _at(20), verdict="accepted", reviewed=_at(25))
+    revision = await _revision(db, item, "nonce-a")
+    watch = await _watch(db, item, "nonce-a", "h4", _at(30))
+    await _revision_verdict(db, item, revision, watch, _at(35))
+    (attempt,) = (await _collect(db, team, as_of=60)).attempts
+    assert attempt.changes_required == 2
+
+
 # Several attempts: windows and evidence-only attribution
 async def _redispatched(db, *, evidence=True):
     """Attempt 1 (nonce-a, launch 1) from 0 to 60, attempt 2 (nonce-b, current, launch 2) from 60."""

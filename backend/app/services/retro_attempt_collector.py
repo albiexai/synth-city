@@ -91,6 +91,8 @@ class CollectedAttempt:
     # factory-caused spans (source, start, end) within its window, apart from the stage intervals
     limit_reached_at: datetime | None = None
     factory_spans: list[tuple[str, datetime, datetime]] = field(default_factory=list)
+    # #1565 audit A2: the attempt's changes-required verdicts in its shown window, exact-head and revision reviews
+    changes_required: int = 0
 
 
 @dataclass
@@ -421,6 +423,9 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     # Active: planning and building, from recorded times only
     for attempt in attempts:
         mine = rows[attempt.launch_attempt]
+        attempt.changes_required = sum(
+            1 for r in mine["head_review"] + [v for _, v in mine["revision_review"]]
+            if r.verdict == "changes_required" and attempt.window.start <= _naive(r.created_at) <= attempt.window.end)
         owners = ({r.owner_member_id for r in mine["approval_request"]}
                   | {r.owner_member_id for r in revisions if mapped(r.dispatch_nonce)[0] is attempt})
         attempt.owner_member_id = owners.pop() if len(owners) == 1 else None

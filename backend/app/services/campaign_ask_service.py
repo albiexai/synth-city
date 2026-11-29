@@ -172,8 +172,9 @@ def _seconds(value) -> str:
 
 def _review_lines(payload: dict) -> list[str]:
     """The recorded review and rework measures of a snapshot, each with its sample count and coverage. Review time is
-    the time went in the review stage; rework is the attempts beyond the first for each item. Nothing recorded is
-    unknown, never zero."""
+    the time went in the review stage; rework is the attempts beyond the first for each item, and the changes-required
+    verdicts, which are most of this factory's rework: a new head inside one attempt (#1565 audit A2). Nothing
+    recorded is unknown, never zero."""
     went = payload.get("time_went")
     if not went:
         return ["- Review time: not recorded in this version", "- Rework: not recorded in this version"]
@@ -193,7 +194,49 @@ def _review_lines(payload: dict) -> list[str]:
                      f"{items} items (coverage {went.get('coverage')}, {went.get('unknown_items')} items unknown)")
     else:
         lines.append(f"- Rework: unknown, no attempt recorded (coverage {went.get('coverage')}, 0 samples)")
+    verdicts = went.get("changes_required")
+    if verdicts is None:
+        lines.append("- Changes-required verdicts: not recorded in this version")
+    else:
+        lines.append(f"- Changes-required verdicts: {verdicts} on {items} items, head and revision reviews "
+                     f"(coverage {coverage})")
     return lines
+
+
+def _flow_lines(payload: dict) -> list[str]:
+    """#1565 audit A1: item time per size band, the time-went split and hand merges, with their counts and coverage.
+    A section an older version lacks says so."""
+    item_time, went = payload.get("item_time"), payload.get("time_went")
+    hand = (payload.get("friction") or {}).get("hand_merges")
+    lines = []
+    if not item_time:
+        lines.append("- Item time: not recorded in this version")
+    else:
+        bands = [f"{row['band']} lines median {_seconds(row.get('median_seconds'))}, p85 "
+                 f"{_seconds(row.get('p85_seconds'))}, {row.get('timed')} of {row.get('items')} timed"
+                 for row in item_time.get("bands") or [] if row.get("items")]
+        lines.append(f"- Item time (first dispatch to merge): {'; '.join(bands) or 'no merged item'} "
+                     f"(coverage {item_time.get('coverage')})")
+    total = (went or {}).get("total_seconds")
+    if not total:
+        lines.append("- Where the time went: unknown, no attempt time recorded")
+    else:
+        parts = [f"{group} {_share((went.get('groups') or {}).get(group), total)}" for group in ("waiting", "process",
+                                                                                                "active")]
+        parts.append(f"unaccounted {_share(went.get('unaccounted_seconds'), total)}")
+        lines.append(f"- Where the time went: {', '.join(parts)} of {_seconds(total)} "
+                     f"(coverage {went.get('coverage')})")
+    if not hand:
+        lines.append("- Hand merges: not recorded in this version")
+    else:
+        value = "unknown" if hand.get("value") is None else f"{round(hand['value'])}"
+        lines.append(f"- Hand merges: {value} of {hand.get('sample_count')} classified merges "
+                     f"(coverage {hand.get('coverage')}, {hand.get('unknown_count') or 0} unknown)")
+    return lines
+
+
+def _share(value, total) -> str:
+    return "unknown" if value is None else f"{round(100 * value / total)}%"
 
 
 def _numbers(payload: dict, role: str) -> str:
@@ -204,6 +247,8 @@ def _numbers(payload: dict, role: str) -> str:
         value = "unknown" if metric.get("value") is None else f"{metric['value']} {metric.get('counting_unit') or ''}".strip()
         lines.append(f"- {metric.get('name')}: {value} (coverage {metric.get('coverage')}, "
                      f"{metric.get('sample_count')} samples)")
+    if payload.get("metrics"):
+        lines += _flow_lines(payload)
     return "\n".join(lines) or "- No numbers are recorded yet."
 
 

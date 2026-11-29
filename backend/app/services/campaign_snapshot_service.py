@@ -91,7 +91,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # auto_merged_at and joined to its PR, and ends its attempt; item time starts at the first dispatch; a required gate
 # check counts from its workflow run's first job; skipped check runs are dropped; a measured zero whose only gap is
 # the time before recording is a partial lower bound; a bottleneck window under partial coverage can be below the
-# thresholds
+# thresholds; time went counts the changes-required verdicts
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -184,6 +184,9 @@ class TimeWentSection(BaseModel):
     stages: list[StageRow]
     coverage: str
     unknown_reasons: list[str]
+    # #1565 audit A2: changes-required verdicts (exact-head and revision reviews) in the members' attempts, the rework
+    # inside one attempt; None in versions before it and when no attempt is known
+    changes_required: int | None = None
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
     _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
     _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
@@ -937,7 +940,8 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         stages=[StageRow(group=g, stage=st, actor=a, share_seconds=v[0], wall_seconds=v[1], attempts=v[2],
                          coverage=group_coverage[g], basis=DISPATCH_BASIS if v[3] else None)
                 for (g, st, a), v in sorted(stages.items(), key=lambda kv: (GROUPS.index(kv[0][0]), kv[0][1:]))],
-        coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons))
+        coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons),
+        changes_required=sum(a.changes_required for a in attempts) if known else None)
     section._total_exact = total_exact if known else None
     section._factory_results = factory_results if known else None
     # The waiting denominator needs the whole population: every member timed, the membership read complete and no
