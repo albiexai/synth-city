@@ -15,7 +15,7 @@ import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlo
 import { apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
 import { formatServerTime } from "@/lib/serverTime";
-import type { CampaignFinishingStatus } from "@/types/factory";
+import type { CampaignFinishingStatus, CampaignFinishingView } from "@/types/factory";
 import { directorFailure } from "./CampaignFinish";
 
 // #1541 (design §7): between Finish and the freeze. The page freezes when every asked agent has answered, or at the
@@ -33,12 +33,14 @@ export function FinishingStatus({ finishing }: { finishing: CampaignFinishingSta
   const deadline = formatServerTime(finishing.deadline_at, TIME);
   return (
     <div role="status" aria-label="Finishing" className="space-y-2 rounded border border-primary/60 p-3 text-sm wrap-anywhere">
+      {/* V1 review 559: the issued deadline stays shown until the freeze; nothing promises an earlier one. */}
       <p>
         <strong>Final snapshot taken {formatServerTime(finishing.snapshot_taken_at, TIME)}.</strong>{" "}
-        {finishing.views.length - waiting.length} of {finishing.views.length} views received.{" "}
-        {waiting.length > 0
-          ? `The page freezes when ${names(waiting)} ${waiting.length === 1 ? "answers" : "answer"}, or at ${deadline}.`
-          : "The page freezes shortly."}
+        {finishing.views.length === 0
+          ? `No views were requested (0 of 0). The page freezes at ${deadline}.`
+          : `${finishing.views.length - waiting.length} of ${finishing.views.length} views received. ${waiting.length > 0
+            ? `The page freezes when ${names(waiting)} ${waiting.length === 1 ? "answers" : "answer"}, or at ${deadline}.`
+            : `The page freezes at ${deadline} at the latest.`}`}
       </p>
       <ul aria-label="Views" className="list-disc space-y-1 pl-5">
         {finishing.views.map((view) => (
@@ -51,8 +53,17 @@ export function FinishingStatus({ finishing }: { finishing: CampaignFinishingSta
   );
 }
 
+function replies(views: CampaignFinishingView[] | null) {
+  if (views === null) return "The reply status is not available. Any view not received yet is shown as not received.";
+  if (views.length === 0) return "No views were requested.";
+  const unanswered = views.filter((view) => !view.answered).length;
+  return unanswered === 0 ? "Every view is received."
+    : `${unanswered} ${unanswered === 1 ? "view" : "views"} not received yet ${unanswered === 1 ? "is" : "are"} shown as not received.`;
+}
+
 // Freeze now is Director-only: without a stored Director key it is not shown, only the key entry.
-export function FreezeNow({ campaignId, unanswered, onRefresh }: { campaignId: number; unanswered: number; onRefresh: () => void }) {
+// views is null when the reply status is not available (no finishing projection): the count stays unknown (review 559).
+export function FreezeNow({ campaignId, views, onRefresh }: { campaignId: number; views: CampaignFinishingView[] | null; onRefresh: () => void }) {
   const { operatorTokenStored, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to freeze this campaign");
   const working = useRef(false);
   const [confirming, setConfirming] = useState(false);
@@ -87,9 +98,7 @@ export function FreezeNow({ campaignId, unanswered, onRefresh }: { campaignId: n
           <AlertDialogHeader>
             <AlertDialogTitle>Freeze now?</AlertDialogTitle>
             <AlertDialogDescription>
-              The snapshot freezes at once.{" "}
-              {unanswered === 0 ? "Every view is received."
-                : `${unanswered} ${unanswered === 1 ? "view" : "views"} not received yet ${unanswered === 1 ? "is" : "are"} shown as not received.`}
+              The snapshot freezes at once. {replies(views)}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

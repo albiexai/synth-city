@@ -75,8 +75,7 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
             <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
           )}
           {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} />}
-          {freezable && <FreezeNow key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh}
-            unanswered={data.finishing?.views.filter((view) => !view.answered).length ?? 0} />}
+          {freezable && <FreezeNow key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} views={data.finishing?.views ?? null} />}
         </div>
       </div>
     </header>

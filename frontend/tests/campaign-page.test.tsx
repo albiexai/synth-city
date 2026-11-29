@@ -918,6 +918,37 @@ describe("the finishing campaign", () => {
     expect(status).toHaveTextContent(`or at ${formatServerTime(FINISHING.deadline_at, TIME)}.`)
   })
 
+  // V1 review 559: the issued deadline stays visible until the freeze, and a missing reply status stays unknown.
+  it("all replies received shows the deadline, not an imminent freeze", async () => {
+    freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: VIEWS.map((view) => ({ ...view, answered: true })) } }))
+    mount()
+    const status = await screen.findByRole("status", { name: "Finishing" })
+    expect(status).toHaveTextContent(`4 of 4 views received. The page freezes at ${formatServerTime(FINISHING.deadline_at, TIME)} at the latest.`)
+    expect(status).not.toHaveTextContent(/shortly/)
+  })
+
+  it("an empty batch shows 0 of 0 and the deadline", async () => {
+    setOperatorToken("synthetic-freeze-key")
+    freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: [] } }))
+    mount()
+    const status = await screen.findByRole("status", { name: "Finishing" })
+    expect(status).toHaveTextContent(`No views were requested (0 of 0). The page freezes at ${formatServerTime(FINISHING.deadline_at, TIME)}.`)
+    expect(status).not.toHaveTextContent(/shortly/)
+    fireEvent.click(screen.getByRole("button", { name: "Freeze now…" }))
+    expect(await screen.findByRole("alertdialog", { name: "Freeze now?" })).toHaveTextContent("The snapshot freezes at once. No views were requested.")
+  })
+
+  it("a finishing campaign without the reply status keeps it unknown in the confirmation", async () => {
+    setOperatorToken("synthetic-freeze-key")
+    freezing(() => frozen(), finishingPage({ finishing: null }))
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Freeze now…" }))
+    expect(screen.queryByRole("status", { name: "Finishing" })).not.toBeInTheDocument()
+    const dialog = await screen.findByRole("alertdialog", { name: "Freeze now?" })
+    expect(dialog).toHaveTextContent("The snapshot freezes at once. The reply status is not available. Any view not received yet is shown as not received.")
+    expect(dialog).not.toHaveTextContent(/Every view is received/)
+  })
+
   it("Freeze now confirms, posts with the Director key and reports Frozen", async () => {
     const fixture = freezing(() => frozen())
     mount()
