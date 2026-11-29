@@ -11,6 +11,7 @@ import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignLessons } from "../components/campaign/CampaignLessons";
 import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFinish";
+import { FinishingStatus, FreezeNow } from "../components/campaign/CampaignFinishing";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignRepositories } from "../components/campaign/CampaignRepositories";
 import { CampaignSize } from "../components/campaign/CampaignSize";
@@ -38,6 +39,7 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
   // #1502: Finish addresses the whole campaign, so it follows the view on screen: never while a repository is chosen,
   // resolving or failing, even though the header then describes the campaign-wide read.
   const finishable = finish && campaign.status === "active" && data.scope?.kind !== "repository";
+  const freezable = finish && campaign.status === "finishing" && data.scope?.kind !== "repository";  // #1541
   return (
     <header className="space-y-2">
       <nav aria-label="Breadcrumb" className="min-w-0 text-sm text-muted-foreground wrap-anywhere">
@@ -73,6 +75,8 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
             <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
           )}
           {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} />}
+          {freezable && <FreezeNow key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh}
+            unanswered={data.finishing?.views.filter((view) => !view.answered).length ?? 0} />}
         </div>
       </div>
     </header>
@@ -154,6 +158,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
       <Header data={head} onRefresh={onRefresh} picker={around.picker} finish />
       {around.repository && <RepositoryNote repository={around.repository} />}
       {data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository" && <FinishPrompt />}
+      {data.finishing && data.campaign.status === "finishing" && data.scope?.kind !== "repository" && <FinishingStatus finishing={data.finishing} />}
       {notes}
       {state.error && (
         <p role="status" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">

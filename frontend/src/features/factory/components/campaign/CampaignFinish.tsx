@@ -27,6 +27,24 @@ export function FinishPrompt() {
   );
 }
 
+// Only a 4xx answer is a definite refusal. A 5xx answer or a lost connection after confirming does not establish
+// whether the server applied the action, so the page says the outcome is unknown and reads the campaign state again.
+// Shared by Finish and Freeze now (#1541).
+// eslint-disable-next-line react-refresh/only-export-components
+export function directorFailure(error: unknown, { write, action, retry, clearStoredToken, onRefresh }: {
+  write: boolean; action: string; retry: string; clearStoredToken: () => void; onRefresh: () => void;
+}) {
+  const reason = error instanceof Error ? error.message : String(error);
+  if (error instanceof ApiHttpError && error.status === 401) {
+    clearStoredToken();
+    return "The Director key was rejected.";
+  }
+  if (error instanceof ApiHttpError && error.status >= 400 && error.status < 500) return `${action} was refused: ${reason}`;
+  if (!write) return `The ${action.toLowerCase()} preview could not be read: ${reason}`;
+  onRefresh();
+  return `The outcome of ${action} is unknown. The campaign state is refreshed; check it before ${retry} again.`;
+}
+
 // Finish is Director-only: without a stored Director key it is not shown, only the key entry.
 export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; onRefresh: () => void }) {
   const { operatorTokenStored, requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow("to finish this campaign");
@@ -35,19 +53,8 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
   const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
   const endpoint = `agent-teams/campaigns/${campaignId}/finish`;
 
-  // Only a 4xx answer is a definite refusal. A 5xx answer or a lost connection after confirming does not establish
-  // whether the server finished, so the page says the outcome is unknown and reads the campaign state again.
-  function failure(error: unknown, write: boolean) {
-    const reason = error instanceof Error ? error.message : String(error);
-    if (error instanceof ApiHttpError && error.status === 401) {
-      clearStoredToken();
-      return "The Director key was rejected.";
-    }
-    if (error instanceof ApiHttpError && error.status >= 400 && error.status < 500) return `Finish was refused: ${reason}`;
-    if (!write) return `The finish preview could not be read: ${reason}`;
-    onRefresh();
-    return "The outcome of Finish is unknown. The campaign state is refreshed; check it before finishing again.";
-  }
+  const failure = (error: unknown, write: boolean) =>
+    directorFailure(error, { write, action: "Finish", retry: "finishing", clearStoredToken, onRefresh });
 
   async function run(action: (token: string) => Promise<void>, write: boolean) {
     if (working.current) return;

@@ -589,6 +589,9 @@ export type CampaignBottlenecksSection = {
   new_since_last_visit: boolean | null;
 };
 // #1502: the Director-only finish preview and its result. Open issues are frozen as open when the campaign finishes.
+// #1541: #1530's read-only finishing status, set only for a finishing campaign's campaign-wide read.
+export type CampaignFinishingView = { role: "leader" | "supervisor" | "verifier"; name: string; answered: boolean };
+export type CampaignFinishingStatus = { snapshot_taken_at: string; deadline_at: string; views: CampaignFinishingView[] };
 export type CampaignOpenIssue = { repo: string; issue_number: number; title: string; state: string };
 export type CampaignFinishState = {
   campaign_id: number;
@@ -600,6 +603,7 @@ export type CampaignPageResponse = {
   schema_version: 1;
   // #1501: true only while the campaign is active and every member issue is merged, closed, deferred or superseded.
   ready_to_finish?: boolean | null;
+  finishing?: CampaignFinishingStatus | null;
   campaign: {
     id: number;
     selector: string;
