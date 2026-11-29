@@ -864,6 +864,66 @@ def _url(campaign, tail=""):
     return f"/api/v1/agent-teams/campaigns/{campaign.id}/asks{tail}"
 
 
+async def test_ask_polls_share_membership_until_it_expires(client, db, team, monkeypatch):
+    from app.api.v1 import campaign_asks as routes
+
+    await _ask(db, team)
+    github = routes.github_client
+    now = 0.0
+    monkeypatch.setattr(snapshots, "_clock", lambda: now)
+
+    async def poll():
+        response = await client.get(_url(team.campaign))
+        assert response.status_code == 200
+        return response.json()[0]
+
+    assert (await poll())["stale"] is False
+    assert github.read == ["a1", "a2"]
+    now = 15.0
+    assert (await poll())["stale"] is False
+    await _record_changes(db, team.world)
+    now = 29.0
+    assert (await poll())["stale"] is True
+    assert github.read == ["a1", "a2"]
+
+    now = 30.0
+    assert (await poll())["stale"] is True
+    assert github.read == ["a1", "a2"] * 2
+    github.broken.add("a2")
+    for now in (60.0, 75.0):
+        view = await poll()
+        assert (view["state"], view["stale"], view["unknown_reason"]) == ("unknown", None, "membership_incomplete")
+    assert github.read == ["a1", "a2"] * 3
+
+
+async def test_overlapping_ask_polls_share_one_membership_refresh(client, db, team, monkeypatch):
+    from app.api.v1 import campaign_asks as routes
+    from app.database import get_db
+    from app.main import app
+
+    await _ask(db, team)
+    session = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    async def get_session():
+        async with session() as request_db:
+            yield request_db
+
+    both_polling = asyncio.Barrier(2)
+    live_identity = snapshots._live_identity
+
+    async def observe_poll(*args, **kwargs):
+        await both_polling.wait()
+        return await live_identity(*args, **kwargs)
+
+    monkeypatch.setattr(snapshots, "_live_identity", observe_poll)
+    url = _url(team.campaign)
+    with monkeypatch.context() as patch:
+        patch.setitem(app.dependency_overrides, get_db, get_session)
+        responses = await asyncio.wait_for(asyncio.gather(client.get(url), client.get(url)), timeout=5)
+    assert [(r.status_code, r.json()[0]["stale"]) for r in responses] == [(200, False)] * 2
+    assert routes.github_client.read == ["a1", "a2"]
+
+
 async def test_the_routes_ask_list_and_record_a_lesson(client, db, team):
     created = await client.post(_url(team.campaign), json={"role": "leader", "director_question": "Why?"})
     assert created.status_code == 201 and created.json()["status"] == "open"
