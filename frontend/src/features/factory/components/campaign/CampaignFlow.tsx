@@ -1,8 +1,12 @@
+import { useState } from "react";
 import { Link } from "react-router-dom";
-import { Bar, BarChart, CartesianGrid, ReferenceLine, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, ReferenceArea, ReferenceLine, XAxis, YAxis } from "recharts";
+import { Button } from "@/components/ui/button";
 import { ChartContainer } from "@/components/ui/chart";
 import { formatServerTime, parseServerTime } from "@/lib/serverTime";
-import type { CampaignSnapshot, SnapshotFlow, SnapshotMarkerSide } from "@/types/factory";
+import type {
+  CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, SnapshotMarkerSide, SnapshotPausedSpan,
+} from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { anchor, panel } from "../styles";
 
@@ -12,7 +16,7 @@ const weekLabel = (time: number) => new Intl.DateTimeFormat(undefined, {
 }).format(time);
 const chartConfig = { merges: { label: "Merges", color: "hsl(var(--chart-1))" } };
 
-function Throughput({ flow }: { flow: SnapshotFlow }) {
+function Throughput({ flow, asOf }: { flow: SnapshotFlow; asOf: string }) {
   const weeks = flow.weeks.map((week) => ({ ...week, midpoint: Date.parse(week.week_start) + WEEK_MS / 2 }));
   if (flow.coverage === "unavailable" || weeks.length === 0) {
     return <p className="text-sm text-muted-foreground">Weekly merges are unknown.</p>;
@@ -33,9 +37,18 @@ function Throughput({ flow }: { flow: SnapshotFlow }) {
               <ReferenceLine key={`${at}-${source}-${fields.join()}`} x={parseServerTime(at).getTime()}
                 stroke="hsl(var(--chart-4))" strokeWidth={2} strokeDasharray="4 3" />
             ))}
+            {(flow.paused ?? []).map(({ field, start, end }) => (
+              <ReferenceArea key={`${field}-${start}`} x1={parseServerTime(start).getTime()} x2={parseServerTime(end ?? asOf).getTime()}
+                fill="hsl(var(--muted-foreground))" fillOpacity={0.15} ifOverflow="hidden" />
+            ))}
           </BarChart>
         </ChartContainer>
-        {flow.markers.length > 0 && <figcaption className="text-xs text-muted-foreground">Dashed lines mark configuration changes.</figcaption>}
+        {(flow.markers.length > 0 || (flow.paused ?? []).length > 0) && (
+          <figcaption className="text-xs text-muted-foreground">
+            {[flow.markers.length > 0 && "Dashed lines mark configuration changes.",
+              (flow.paused ?? []).length > 0 && "Shaded spans mark when the team was paused."].filter(Boolean).join(" ")}
+          </figcaption>
+        )}
       </figure>
       <details className="text-sm">
         <summary className="w-fit cursor-pointer">Weekly merge counts</summary>
@@ -62,18 +75,81 @@ function Comparison({ label, side }: { label: string; side: SnapshotMarkerSide }
   );
 }
 
-export function CampaignChangeComparisons({ markers }: { markers: SnapshotFlow["markers"] }) {
-  return markers.map(({ at, source, fields, before, after, straddling, unknown }) => (
-    <div key={`${at}-${source}-${fields.join()}`} className="space-y-2 rounded border p-3 text-sm">
-      <h6 className="font-medium wrap-anywhere">{fields.join(", ").replaceAll("_", " ")}</h6>
-      <p className="text-xs text-muted-foreground">{formatServerTime(at)} · Median item time</p>
-      <dl className="grid grid-cols-2 gap-2">
-        <Comparison label="Before" side={before} />
-        <Comparison label="After" side={after} />
-      </dl>
-      <p className="text-xs text-muted-foreground">Excluded {straddling} across the change and {unknown} with unknown time.</p>
-    </div>
-  ));
+type Marker = SnapshotFlow["markers"][number];
+const markerKey = ({ at, source, fields }: Marker) => `${at}-${source}-${fields.join()}`;
+const fieldName = (field: string) => `${field.charAt(0).toUpperCase()}${field.slice(1).replaceAll("_", " ")}`;
+const value = (recorded: SnapshotFieldValue) => {
+  if (recorded === null || (Array.isArray(recorded) && recorded.length === 0)) return "none";
+  if (typeof recorded === "boolean") return recorded ? "on" : "off";
+  return Array.isArray(recorded) ? recorded.join(", ") : String(recorded);
+};
+/** "Max concurrent dispatched: 4 → 3". A snapshot from before the values were carried names only the field. */
+const changeText = (field: string, change?: SnapshotFieldChange) =>
+  change === undefined ? fieldName(field)
+    : `${fieldName(field)}: ${change.recorded ? `${value(change.before)} → ${value(change.after)}` : "value not recorded"}`;
+
+export function CampaignChangeComparisons({ markers }: { markers: Marker[] }) {
+  return markers.map((marker) => {
+    const { at, fields, changes, before, after, straddling, unknown } = marker;
+    return (
+      <li key={markerKey(marker)} className="space-y-2 rounded border p-3 text-sm">
+        <h6 className="font-medium wrap-anywhere">
+          {fields.map((field) => (
+            <span key={field} className="block">{changeText(field, changes?.find((change) => change.field === field))}</span>
+          ))}
+        </h6>
+        <p className="text-xs text-muted-foreground">{formatServerTime(at)} · Median item time</p>
+        <dl className="grid grid-cols-2 gap-2">
+          <Comparison label="Before" side={before} />
+          {after.items === 0 ? (
+            <div>
+              <dt className="font-medium">After</dt>
+              <dd className="text-muted-foreground">No item dispatched since</dd>
+            </div>
+          ) : <Comparison label="After" side={after} />}
+        </dl>
+        <p className="text-xs text-muted-foreground">Excluded {straddling} across the change and {unknown} with unknown time.</p>
+      </li>
+    );
+  });
+}
+
+const PAUSED: Record<string, string> = { autonomy_enabled: "autonomy off", max_concurrent_dispatched: "dispatch limit 0" };
+
+function PausedSpans({ spans, asOf }: { spans: SnapshotPausedSpan[]; asOf: string }) {
+  return (
+    <ul aria-label="Paused" className="space-y-1 text-sm">
+      {spans.map(({ field, start, end }) => (
+        <li key={`${field}-${start}`} className="rounded border border-dashed px-3 py-2 wrap-anywhere">
+          Paused · {PAUSED[field] ?? field.replaceAll("_", " ")} · {end === null
+            ? <>since {formatServerTime(start)} · still paused at the snapshot ({formatDuration((parseServerTime(asOf).getTime() - parseServerTime(start).getTime()) / 1000)})</>
+            : <>{formatServerTime(start)} to {formatServerTime(end)} · {formatDuration((parseServerTime(end).getTime() - parseServerTime(start).getTime()) / 1000)}</>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** A side under the small-sample threshold, or with no item, says little: such a change waits behind Show all. */
+const small = (side: SnapshotMarkerSide) => side.small_sample || side.items === 0;
+
+function Changes({ markers }: { markers: Marker[] }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? markers : markers.filter((marker) => !small(marker.before) && !small(marker.after));
+  const hidden = markers.length - markers.filter((marker) => !small(marker.before) && !small(marker.after)).length;
+  return (
+    <>
+      {shown.length > 0 && <ul aria-label="Changes" className="space-y-2"><CampaignChangeComparisons markers={shown} /></ul>}
+      {hidden > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          {!all && <span>{hidden} {hidden === 1 ? "change" : "changes"} with fewer than 5 items on a side {hidden === 1 ? "is" : "are"} hidden.</span>}
+          <Button variant="outline" size="sm" className="min-h-11" onClick={() => setAll((value) => !value)}>
+            {all ? "Show fewer" : markers.length === 1 ? "Show the change" : `Show all ${markers.length} changes`}
+          </Button>
+        </div>
+      )}
+    </>
+  );
 }
 
 export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot; teamId?: number }) {
@@ -98,11 +174,12 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
           {flow.unknown_reasons.length > 0 && (
             <p className="text-sm text-muted-foreground wrap-anywhere">{flow.unknown_reasons.join(", ").replaceAll("_", " ")}</p>
           )}
-          <Throughput flow={flow} />
+          <Throughput flow={flow} asOf={snapshot.as_of} />
           <h5 className="text-sm font-semibold">Before and after each change</h5>
           {flow.marker_coverage !== "full" && <p className="text-sm text-muted-foreground">Change marker coverage is {flow.marker_coverage}.</p>}
           {flow.markers.length === 0 && <p className="text-sm text-muted-foreground">No configuration changes recorded.</p>}
-          <CampaignChangeComparisons markers={flow.markers} />
+          <Changes markers={flow.markers} />
+          {(flow.paused ?? []).length > 0 && <PausedSpans spans={flow.paused ?? []} asOf={snapshot.as_of} />}
         </>
       )}
     </section>

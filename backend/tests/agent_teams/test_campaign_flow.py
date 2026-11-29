@@ -4,7 +4,8 @@ Merges per week count each member once, in the UTC ISO week of its first merge i
 no time is unknown, never placed in a week. Change markers are applied ``policy_change`` events of the campaign's team
 lifetime from an allowlist of configuration sources: the Supervisor's clock and registration transitions and the
 dispatch pause are not settings (the Supervisor's answers on #1246, 2026-11-25 and 2026-11-27). A marker carries the
-changed field names, never their values. Before and after each marker: the median item time and n of the items wholly
+changed field names and, since
+v4.4.1 (#1565), their recorded (allowlisted) before and after values. Before and after each marker: the median item time and n of the items wholly
 on each side (dispatched and merged before; dispatched at or after), with the straddling and unknown items counted,
 a small-sample label under five, and no verdict.
 """
@@ -41,6 +42,7 @@ from tests.agent_teams.test_campaign_snapshot import AS_OF, OPERATOR, T0
 pytestmark = pytest.mark.asyncio
 DAY, MIN = 24 * 60, 60
 SETTINGS = "agent_team_service.update_work_settings"
+PRESET, SCOPE = "agent_team_service.update_preset", "agent_teams.update_github_scope"
 
 
 @pytest.fixture(autouse=True)
@@ -194,15 +196,37 @@ async def test_only_an_applied_change_of_this_team_in_the_campaign_is_a_marker(d
     assert (await _flow(db, world, [(10, 0, 60, True)])).flow.markers == []
 
 
-async def test_a_marker_stores_field_names_never_their_values(db, world):
+async def test_a_marker_carries_each_changed_fields_recorded_before_and_after_values(db, world):
+    """#1565 audit F3 (v4.4.1): a marker shows what changed, "autonomy on -> off", not only the field's name. The ledger
+    keeps allowlisted values only (``factory_audit_service.SAFE_VALUE_FIELDS``), so a value the ledger did not keep is
+    marked as not recorded, never guessed; an unchanged field is not listed."""
     await _policy(db, world, 600, before={"github_nudge_grace_seconds": 60, "wake_followup_enabled": True},
                   after={"github_nudge_grace_seconds": 1234, "wake_followup_enabled": True})
+    await _policy(db, world, 700, source=SCOPE, changed=["build_command_hint"])  # free text: never in the ledger
     flow = (await _flow(db, world, [(10, 0, 60, True)])).flow
     assert flow.markers[0].fields == ["github_nudge_grace_seconds"]
-    assert "1234" not in flow.model_dump_json()
+    assert [(c.field, c.before, c.after, c.recorded) for c in flow.markers[0].changes] == [
+        ("github_nudge_grace_seconds", 60, 1234, True)]
+    assert [(c.field, c.before, c.after, c.recorded) for c in flow.markers[1].changes] == [
+        ("build_command_hint", None, None, False)]
 
 
-PRESET, SCOPE = "agent_team_service.update_preset", "agent_teams.update_github_scope"
+async def test_changes_saved_less_than_a_second_apart_are_one_marker(db, world):
+    """#1565 audit F2: one operation writes a scope save and a settings save milliseconds apart; they are one change.
+    Saves a second or more apart stay separate. A field changed twice in one entry goes from the first value to the
+    last."""
+    await _policy(db, world, 600, before={"github_nudge_grace_seconds": 60}, after={"github_nudge_grace_seconds": 90})
+    await _policy(db, world, 600 + 0.03 / 60, source=SCOPE, changed=["max_scope_amendments"],
+                  before={"max_scope_amendments": 1}, after={"max_scope_amendments": 2})
+    await _policy(db, world, 600 + 0.5 / 60, before={"github_nudge_grace_seconds": 90},
+                  after={"github_nudge_grace_seconds": 120})
+    await _policy(db, world, 600 + 1 / 60, source=SCOPE, changed=["max_scope_amendments"],  # one second after
+                  before={"max_scope_amendments": 2}, after={"max_scope_amendments": 3})
+    flow = (await _flow(db, world, [(10, 0, 60, True)])).flow
+    assert [(m.at, m.fields) for m in flow.markers] == [
+        (_m(600), ["github_nudge_grace_seconds", "max_scope_amendments"]), (_m(600 + 1 / 60), ["max_scope_amendments"])]
+    assert [(c.field, c.before, c.after) for c in flow.markers[0].changes] == [
+        ("github_nudge_grace_seconds", 60, 120), ("max_scope_amendments", 1, 2)]
 
 
 async def test_pause_and_resume_are_paused_spans_not_configuration_changes(db, world):
@@ -268,7 +292,7 @@ async def test_a_side_under_five_items_is_labelled_a_small_sample_not_hidden(db,
 async def test_a_marker_carries_no_verdict(db, world):
     await _policy(db, world, 1000)
     (marker,) = (await _flow(db, world, [(10, 0, 100, True)])).flow.markers
-    assert set(marker.model_dump()) == {"at", "source", "fields", "before", "after", "straddling", "unknown"}
+    assert set(marker.model_dump()) == {"at", "source", "fields", "changes", "before", "after", "straddling", "unknown"}
     assert set(marker.before.model_dump()) == {"items", "median_seconds", "small_sample"}
 
 

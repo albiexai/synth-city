@@ -1,0 +1,122 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ThemeProvider } from "../src/contexts/ThemeContext";
+import { clearOperatorToken } from "../src/features/agent-teams/operatorAuth";
+import { resetFactoryReads } from "../src/features/factory/reads";
+import { fixtureFetch, jsonResponse } from "./helpers/factory";
+import v44 from "./fixtures/campaign/v44-campaign-page.json";
+
+vi.mock("../src/features/factory/AuditMetricsPanel", () => ({ AuditMetricsPage: () => <h2>Audit page stub</h2> }));
+
+import App from "../src/App";
+
+// #1565 (v4.4.1): the v4.4 campaign page as the fixed backend reads it. The fixture is the live page response of the
+// v4.4 campaign (snapshot campaign-snapshot-v14), trimmed: the metrics' calculation version, source and excluded count,
+// the bottleneck diagnosis, the non-required checks' medians, the token counts and the model ids' platform prefix are
+// dropped. Fields added after it was read (change values, daily counts, actor labels, workflow paths, wait median and
+// longest) are added by each test that needs them.
+
+type Json = Record<string, unknown>;
+const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+function page(edit: (snapshot: Json) => void = () => {}) {
+  const body = clone(v44) as unknown as Json & { snapshot: Json };
+  edit(body.snapshot);
+  return body;
+}
+function open(body: unknown) {
+  window.history.replaceState({}, "", "/insights/retrospectives/1");
+  return fixtureFetch((requested) => requested === "factory/campaigns/1/snapshot"
+    ? jsonResponse(body)
+    : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }));
+}
+const mount = () => render(<ThemeProvider><App /></ThemeProvider>);
+const region = async (name: string) => within(await screen.findByRole("region", { name }));
+const side = (items: number, median: number | null = items ? 3600 : null) =>
+  ({ items, median_seconds: median, small_sample: items > 0 && items < 5 });
+const marker = (at: string, over: Json = {}) => ({
+  at, source: "agent_teams.update_github_scope", fields: ["max_concurrent_dispatched"],
+  before: side(20), after: side(30), straddling: 0, unknown: 0, ...over,
+});
+
+beforeEach(() => {
+  resetFactoryReads();
+  localStorage.setItem("theme", "dark");
+  vi.stubGlobal("APP_VERSION", "0.0.0-test");
+});
+afterEach(() => {
+  cleanup();
+  clearOperatorToken();
+  resetFactoryReads();
+  vi.unstubAllGlobals();
+  window.history.replaceState({}, "", "/");
+});
+
+describe("before and after each change (#1565 item 8)", () => {
+  it("lists the v4.4 pauses as paused spans, not as changes, and marks them on the chart", async () => {
+    open(page());
+    mount();
+    const flow = await region("Flow");
+    const paused = within(flow.getByRole("list", { name: "Paused" })).getAllByRole("listitem");
+    expect(paused).toHaveLength(6);
+    expect(paused[0]).toHaveTextContent(/^Paused · autonomy off/);
+    expect(paused[0]).toHaveTextContent("13 min");
+    expect(paused[5]).toHaveTextContent("still paused at the snapshot");
+    expect(flow.getByText(/Shaded spans mark when the team was paused/)).toBeInTheDocument();
+    // The eleven remaining markers are changes, each with enough items on both sides to be listed.
+    expect(within(flow.getByRole("list", { name: "Changes" })).getAllByRole("listitem")).toHaveLength(11);
+    expect(flow.queryByText(/autonomy enabled/)).not.toBeInTheDocument();
+  });
+
+  it("shows each change's recorded before and after values in plain words", async () => {
+    open(page((snapshot) => {
+      (snapshot.flow as Json).markers = [
+        marker("2026-11-26T01:32:31", { fields: ["max_concurrent_dispatched", "review_hold_label", "wake_followup_enabled"],
+          changes: [
+            { field: "max_concurrent_dispatched", before: 4, after: 3, recorded: true },
+            { field: "review_hold_label", before: null, after: "hold", recorded: true },
+            { field: "wake_followup_enabled", before: true, after: false, recorded: true },
+          ] }),
+        marker("2026-11-26T11:10:39", { fields: ["build_command_hint"],
+          changes: [{ field: "build_command_hint", before: null, after: null, recorded: false }] }),
+      ];
+    }));
+    mount();
+    const changes = within((await region("Flow")).getByRole("list", { name: "Changes" })).getAllByRole("listitem");
+    expect(changes[0]).toHaveTextContent("Max concurrent dispatched: 4 → 3");
+    expect(changes[0]).toHaveTextContent("Review hold label: none → hold");
+    expect(changes[0]).toHaveTextContent("Wake followup enabled: on → off");
+    expect(changes[1]).toHaveTextContent("Build command hint: value not recorded");
+  });
+
+  it("says no item was dispatched since a change instead of an unknown after with n = 0", async () => {
+    open(page((snapshot) => {
+      (snapshot.flow as Json).markers = [marker("2026-11-29T08:53:00", { before: side(140), after: side(0) })];
+    }));
+    mount();
+    const flow = await region("Flow");
+    fireEvent.click(flow.getByRole("button", { name: "Show the change" }));
+    const item = within(flow.getByRole("list", { name: "Changes" })).getByRole("listitem");
+    expect(item).toHaveTextContent("No item dispatched since");
+    expect(item).not.toHaveTextContent("n = 0");
+    expect(item).not.toHaveTextContent("Unknown");
+  });
+
+  it("keeps the list short: a change with a small sample on either side is behind Show all", async () => {
+    open(page((snapshot) => {
+      (snapshot.flow as Json).markers = [
+        marker("2026-11-26T01:00:00"),
+        marker("2026-11-26T02:00:00", { before: side(4) }),
+        marker("2026-11-26T03:00:00", { after: side(0) }),
+        marker("2026-11-26T04:00:00", { before: side(5), after: side(5) }),
+      ];
+    }));
+    mount();
+    const flow = await region("Flow");
+    const listed = () => within(flow.getByRole("list", { name: "Changes" })).getAllByRole("listitem");
+    expect(listed()).toHaveLength(2);
+    expect(flow.getByText("2 changes with fewer than 5 items on a side are hidden.")).toBeInTheDocument();
+    fireEvent.click(flow.getByRole("button", { name: "Show all 4 changes" }));
+    expect(listed()).toHaveLength(4);
+    expect(flow.getByRole("button", { name: "Show fewer" })).toBeInTheDocument();
+  });
+});

@@ -19,7 +19,7 @@ export function CampaignLessons({ lessons }: { lessons?: Lessons | null }) {
             {lessons.changes === null ? <p className="text-sm text-muted-foreground">Unknown · changes unavailable.</p> : (
               <>
                 {lessons.changes.length === 0 && <p className="text-sm text-muted-foreground">No applied changes recorded.</p>}
-                <CampaignChangeComparisons markers={lessons.changes} />
+                {lessons.changes.length > 0 && <ul aria-label="Applied changes" className="space-y-2"><CampaignChangeComparisons markers={lessons.changes} /></ul>}
               </>
             )}
           </div>

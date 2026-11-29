@@ -486,14 +486,21 @@ export type SnapshotTimeWent = {
   unknown_reasons: string[];
 };
 export type SnapshotMarkerSide = { items: number; median_seconds: number | null; small_sample: boolean };
+// #1565: a changed field's recorded values. ``recorded`` is false when the ledger did not keep them (free text).
+export type SnapshotFieldValue = boolean | number | string | string[] | null;
+export type SnapshotFieldChange = { field: string; before: SnapshotFieldValue; after: SnapshotFieldValue; recorded: boolean };
+// #1565: an operator pause of the team (autonomy off, or the dispatch limit at 0), from start to end (null: still paused).
+export type SnapshotPausedSpan = { field: string; source: string; start: string; end: string | null };
 export type SnapshotFlow = {
   merges: number;
   unknown_merges: number;
   weeks: { week_start: string; merges: number; partial: boolean }[];
+  paused?: SnapshotPausedSpan[];
   markers: {
     at: string;
     source: string;
     fields: string[];
+    changes?: SnapshotFieldChange[];
     before: SnapshotMarkerSide;
     after: SnapshotMarkerSide;
     straddling: number;

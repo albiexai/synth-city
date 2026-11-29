@@ -513,9 +513,12 @@ describe("flow and size", () => {
     fireEvent.click(within(flowRegion).getByText("Weekly merge counts"));
     expect(flowRegion).toHaveTextContent("2 observed merges · partial week");
     expect(flowRegion).toHaveTextContent("1 merge without a recorded week");
+    // #1565: a change with a small sample on a side waits behind Show all
+    expect(flowRegion).not.toHaveTextContent("30 min · n = 2");
+    fireEvent.click(within(flowRegion).getByRole("button", { name: "Show the change" }));
     expect(flowRegion).toHaveTextContent("30 min · n = 2");
     expect(flowRegion).toHaveTextContent("Small sample");
-    expect(flowRegion).toHaveTextContent("Unknown · n = 0");
+    expect(flowRegion).toHaveTextContent("AfterNo item dispatched since");
     expect(flowRegion).toHaveTextContent("Excluded 1 across the change and 1 with unknown time");
     const href = within(flowRegion).getByRole("link", { name: "Audit log for configuration changes" }).getAttribute("href")!;
     expect(new URL(href, window.location.origin).searchParams.get("campaignTeam")).toBe("9");
@@ -628,7 +631,7 @@ describe("the frozen campaign page", () => {
     expect(screen.queryByRole("region", { name: "Top bottlenecks" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /ask|finish/i })).not.toBeInTheDocument();
     expect(lessons).toHaveTextContent("30 min · n = 2");
-    expect(lessons).toHaveTextContent("Unknown · n = 0");
+    expect(lessons).toHaveTextContent("AfterNo item dispatched since"); // #1565: not "Unknown · n = 0"
     expect(lessons).toHaveTextContent("Timing coverage partial · merge time not recorded");
     expect(within(lessons).getByText("<b>Review the queue</b>")).toBeInTheDocument();
     expect(within(lessons).getByText("A recorded view.")).toBeInTheDocument();

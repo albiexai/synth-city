@@ -91,7 +91,9 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # auto_merged_at and joined to its PR, and ends its attempt; item time starts at the first dispatch; a required gate
 # check counts from its workflow run's first job; skipped check runs are dropped; a measured zero whose only gap is
 # the time before recording is a partial lower bound; a bottleneck window under partial coverage can be below the
-# thresholds; time went counts the changes-required verdicts; pause and resume are paused spans, not change markers
+# thresholds; time went counts the changes-required verdicts; pause and resume are paused spans, not change markers;
+# a change marker carries its fields' recorded before and after values, and saves less than a second apart are one
+# change
 CALCULATION_VERSION = "campaign-snapshot-v14"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
@@ -220,11 +222,21 @@ class MarkerSide(BaseModel):
     small_sample: bool
 
 
+class FieldChange(BaseModel):
+    """#1565 audit F3: one changed field's recorded value before and after the change. The ledger keeps only allowlisted
+    values (``factory_audit_service.SAFE_VALUE_FIELDS``); a value it did not keep is ``recorded=False``, never guessed."""
+    field: str
+    before: bool | int | float | str | list[str] | None = None
+    after: bool | int | float | str | list[str] | None = None
+    recorded: bool = False  # both values are in the ledger
+
+
 class ChangeMarker(BaseModel):
     """An applied configuration change, with the item time on each side of it. Never a verdict (design §8)."""
     at: datetime
-    source: str
-    fields: list[str]  # the changed field names, never their values
+    source: str  # the first save's source when saves less than a second apart make one change (#1565)
+    fields: list[str]  # the changed field names
+    changes: list[FieldChange] = []  # additive (#1565): per field, its recorded before and after values
     before: MarkerSide  # dispatched and merged before the marker
     after: MarkerSide  # dispatched at or after it
     straddling: int  # dispatched before it, merged at or after it: excluded (design answer Q3)
@@ -1077,10 +1089,11 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
     timed = [(start, end) for start, end, _ in spans if start is not None and end is not None]
     markers = []
     changes, paused = await _markers(db, campaign, began, as_of)
-    for at, source, fields in changes:
+    for at, source, fields, values in changes:
         before = [(end - start).total_seconds() for start, end in timed if end < at]
         after = [(end - start).total_seconds() for start, end in timed if start >= at]
-        markers.append(ChangeMarker(at=at, source=source, fields=fields, before=_side(before), after=_side(after),
+        markers.append(ChangeMarker(at=at, source=source, fields=fields, changes=values,
+                                    before=_side(before), after=_side(after),
                                     straddling=sum(start < at <= end for start, end in timed),
                                     unknown=len(spans) - len(timed)))
     # Changes before audit recording began are unknown, so the marker list is only complete from its start on
@@ -1113,12 +1126,40 @@ def _pause_value(field: str, value) -> bool | None:
     return value == _PAUSE_FIELDS[field] and type(value) is type(_PAUSE_FIELDS[field])
 
 
+# #1565 audit F2: one operation writes its saves milliseconds apart (a scope save and a settings save). Saves less than
+# this after the first save of a change are the same change.
+_SAME_CHANGE = timedelta(seconds=1)
+
+
+def _field_change(name: str, before: dict, after: dict) -> FieldChange:
+    recorded = name in before and name in after
+    return FieldChange(field=name, before=before.get(name), after=after.get(name), recorded=recorded)
+
+
+def _same_change(found: list) -> list[tuple[datetime, str, list[str], list[FieldChange]]]:
+    """Saves less than a second after a change's first save join it: their fields together, each field from its first
+    recorded value to its last."""
+    merged: list[tuple[datetime, str, dict[str, FieldChange]]] = []
+    for at, source, fields, values in found:
+        if merged and at - merged[-1][0] < _SAME_CHANGE:
+            joined = merged[-1][2]
+            for name in fields:
+                now = values[name]
+                kept = joined.get(name)
+                joined[name] = now if kept is None else FieldChange(
+                    field=name, before=kept.before, after=now.after, recorded=kept.recorded and now.recorded)
+        else:
+            merged.append((at, source, {name: values[name] for name in fields}))
+    return [(at, source, sorted(joined), [joined[name] for name in sorted(joined)]) for at, source, joined in merged]
+
+
 async def _markers(db, campaign: Campaign, began: datetime, as_of: datetime
-                   ) -> tuple[list[tuple[datetime, str, list[str]]], list[PausedSpan]]:
-    """The team lifetime's applied configuration changes in the campaign, with the names of the fields they changed.
-    A save that changed nothing is not a change. A pause (autonomy off, the dispatch limit to 0) and its resume are
-    not changes (#1565): they make the paused spans, from the pause (or the campaign start, when the first recorded
-    event is a resume) to the resume, or open at the cutoff. A save that also changed other fields keeps those."""
+                   ) -> tuple[list[tuple[datetime, str, list[str], list[FieldChange]]], list[PausedSpan]]:
+    """The team lifetime's applied configuration changes in the campaign, with the fields they changed and each one's
+    recorded before and after values. A save that changed nothing is not a change; saves less than a second apart are
+    one change (#1565). A pause (autonomy off, the dispatch limit to 0) and its resume are not changes (#1565): they
+    make the paused spans, from the pause (or the campaign start, when the first recorded event is a resume) to the
+    resume, or open at the cutoff. A save that also changed other fields keeps those."""
     found, paused, open_since = [], [], {}
     for row in (await db.execute(
             select(FactoryAuditEvent.occurred_at, FactoryAuditEvent.source, FactoryAuditEvent.context_snapshot,
@@ -1144,10 +1185,10 @@ async def _markers(db, campaign: Campaign, began: datetime, as_of: datetime
                 start, source = open_since.pop(name, (began, row.source))
                 paused.append(PausedSpan(field=name, source=source, start=start, end=at))
         if fields:
-            found.append((at, row.source, fields))
+            found.append((at, row.source, fields, {name: _field_change(name, before, after) for name in fields}))
     paused += [PausedSpan(field=name, source=source, start=start, end=None)
                for name, (start, source) in open_since.items()]
-    return found, sorted(paused, key=lambda span: (span.start, span.field))
+    return _same_change(found), sorted(paused, key=lambda span: (span.start, span.field))
 
 
 async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,
