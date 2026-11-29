@@ -492,6 +492,7 @@ export type SnapshotTimeWent = {
   group_coverage?: Partial<Record<TimeWentGroup, HealthCoverage>>;
   unaccounted_seconds: number | null;
   stages: TimeWentStage[];
+  changes_required?: number | null; // #1565: changes-required review verdicts in the attempts; absent before v4.4.1
   coverage: HealthCoverage;
   unknown_reasons: string[];
 };

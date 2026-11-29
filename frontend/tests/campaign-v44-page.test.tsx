@@ -353,3 +353,26 @@ describe("waits on a decision (#1565 item 15)", () => {
     expect(tiles.getByText("Waits on a decision").closest("div")).toHaveTextContent("median unknown · longest unknown");
   });
 });
+
+describe("changes required where review is shown (#1565 item 15)", () => {
+  it("says how often review asked for changes in the v4.4 attempts", async () => {
+    open(page());
+    mount();
+    expect((await region("Where the time went")).getByText("Review asked for changes 181 times in 148 attempts."))
+      .toBeInTheDocument();
+  });
+
+  it("says a counted zero as zero", async () => {
+    open(page((snapshot) => { (snapshot.time_went as Json).changes_required = 0; }));
+    mount();
+    expect((await region("Where the time went")).getByText("Review asked for changes 0 times in 148 attempts."))
+      .toBeInTheDocument();
+  });
+
+  it("reads a snapshot that did not count them as unknown, never zero", async () => {
+    open(page((snapshot) => { delete (snapshot.time_went as Json).changes_required; }));
+    mount();
+    expect((await region("Where the time went")).getByText("Changes required in review: unknown, not counted in this snapshot."))
+      .toBeInTheDocument();
+  });
+});

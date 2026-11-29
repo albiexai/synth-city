@@ -182,6 +182,13 @@ export function CampaignTimeWent({ time, labels }: { time?: SnapshotTimeWent | n
         </p>
       )}
       {time && <TimeBreakdown time={time} labels={labels} />}
+      {time && time.stages.some((row) => row.stage === "review") && (
+        <p className="text-sm text-muted-foreground">
+          {time.changes_required == null
+            ? "Changes required in review: unknown, not counted in this snapshot."
+            : `Review asked for changes ${time.changes_required} ${time.changes_required === 1 ? "time" : "times"} in ${time.attempts} ${time.attempts === 1 ? "attempt" : "attempts"}.`}
+        </p>
+      )}
     </section>
   );
 }
