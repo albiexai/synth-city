@@ -77,6 +77,72 @@ test('@active Copy evidence copies the text that the card shows, and the setting
   await expect(card.getByRole('link', { name: /settings/i })).toHaveAttribute('href', '/teams/9')
 })
 
+const PIN_URL = '/insights/retrospectives/41?version=7'
+const PIN_READ = /\/api\/v1\/factory\/campaigns\/41\/snapshot\/versions\/7$/
+const PIN_CUTOFF = '2026-11-29T03:20:00Z'
+const PIN = {
+  snapshot_version_id: 7, snapshot_version: 3, calculation_version: 'v12', cutoff: PIN_CUTOFF,
+  snapshot: { ...SNAPSHOT.snapshot, as_of: PIN_CUTOFF,
+    bottlenecks: { ...SNAPSHOT.snapshot.bottlenecks, whole_campaign: window({ stages: [stages[1]] }) },
+    metrics: [metric('issues_in_scope', 63), metric('merged', 17)] },
+}
+const PINNED_ASK = {
+  id: 10, campaign_id: 41, role: 'leader', agent_key: 'member:1', agent_label: 'Leader', status: 'open',
+  created_at: PIN_CUTOFF, referenced_version_id: 7, referenced_version: 3, page_link: PIN_URL,
+  state: 'known', stale: true, metrics_unchanged: false, reply: null, lesson: null,
+}
+
+for (const width of [1280, 390]) {
+  for (const theme of ['light', 'dark'] as const) {
+    test(`@active an ask opens its recorded snapshot at ${width}px in ${theme} mode`, async ({ page }) => {
+      await open(page, width, theme, { ...SNAPSHOT, snapshot: PIN.snapshot })
+      await page.route(ASK_LIST, route => route.fulfill({ json: [PINNED_ASK] }))
+      await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: SNAPSHOT }))
+      await page.route(PIN_READ, route => route.fulfill({ json: PIN }))
+      await enterDirectorKey(page)
+      const headline = page.getByRole('group', { name: 'Headline' })
+      await expect(headline.getByText('17', { exact: true })).toBeVisible()
+      await page.getByRole('button', { name: 'Refresh' }).click()
+      await expect(headline.getByText('41', { exact: true })).toBeVisible()
+      await page.getByRole('link', { name: 'snapshot version 3' }).click()
+      await expect(page).toHaveURL(/\/retrospectives\/41\?version=7$/)
+      const pinned = page.getByRole('region', { name: 'Pinned campaign snapshot' })
+      await expect(pinned).toContainText('Snapshot version 3')
+      await expect(pinned).toContainText('Calculation version v12')
+      await expect(pinned.locator('time')).toHaveAttribute('datetime', PIN_CUTOFF)
+      await expect(headline.getByText('17', { exact: true })).toBeVisible()
+      await expect(headline.getByText('41', { exact: true })).toHaveCount(0)
+      await expect(pinned.getByRole('button', { name: /^(Ask|Finish|Recompute)/ })).toHaveCount(0)
+      await expect(pinned.getByRole('link', { name: /settings/i })).toHaveCount(0)
+      await expect(pinned.getByRole('region', { name: 'Top bottlenecks' })).toContainText('e2e')
+      await expect(pinned.getByText('New since your last visit')).toHaveCount(0)
+      await fits(page, pinned)
+      await pinned.getByRole('link', { name: 'Back to campaign' }).click()
+      await expect(headline.getByText('41', { exact: true })).toBeVisible()
+      await expect(page.getByText('New since your last visit')).toHaveCount(0)
+    })
+  }
+}
+
+for (const [status, code, message] of [
+  [404, 'campaign_ask_pin_not_found', 'This snapshot pin is unknown.'],
+  [409, 'campaign_ask_snapshot_unavailable', 'This pinned snapshot can no longer be reproduced.'],
+] as const) {
+  test(`@active a ${status} pin response shows its own notice without current figures`, async ({ page, guard }) => {
+    guard.expectStatus('GET', PIN_READ, status)
+    await page.route(PIN_READ, route => route.fulfill({ status, json: { detail: { code } } }))
+    let liveReads = 0
+    await page.route('**/api/v1/factory/campaigns/41/snapshot', route => {
+      liveReads++
+      return route.fulfill({ json: SNAPSHOT })
+    })
+    await page.goto(PIN_URL)
+    await expect(page.getByRole('alert')).toHaveText(message)
+    await expect(page.getByRole('group', { name: 'Headline' })).toHaveCount(0)
+    expect(liveReads).toBe(0)
+  })
+}
+
 // #1502: the Director finishes, early or not; the confirmation lists the open issues, frozen as open.
 const READY = { ...SNAPSHOT, ready_to_finish: true }
 const OPEN_ISSUES = [{ repo: 'o/a1', issue_number: 7, title: 'An open issue with a long title that has to wrap on a narrow screen', state: 'open' },

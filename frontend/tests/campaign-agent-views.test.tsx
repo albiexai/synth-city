@@ -132,12 +132,14 @@ describe("the cards", () => {
     expect(await card("V1's view")).not.toHaveTextContent("recorded numbers");
   });
 
-  it("shows the pin as a version and a time, with no link, and no Ask or lesson control", async () => {
-    serve();
+  it("links each sent ask to its own pin and keeps frozen cards read-only", async () => {
+    const supervisor = { ...SUPERVISOR, referenced_version_id: 9, referenced_version: 4, page_link: "/insights/retrospectives/41?version=9" };
+    serve([LEADER, supervisor], { ...live, source: "frozen", campaign: { ...campaign, status: "finished" } });
     mount();
     const leader = await card("Leader's view");
     expect(leader).toHaveTextContent(/Asked .* · pinned to snapshot version 3/);
-    expect(leader.querySelectorAll("a")).toHaveLength(0);
+    expect(within(leader).getByRole("link", { name: "snapshot version 3" })).toHaveAttribute("href", LEADER.page_link);
+    expect(within(await card("Supervisor's view")).getByRole("link", { name: "snapshot version 4" })).toHaveAttribute("href", supervisor.page_link);
     expect(within(await section()).queryAllByRole("button")).toHaveLength(0);
     expect(screen.queryByRole("button", { name: /ask|finish|lesson/i })).not.toBeInTheDocument();
   });
@@ -149,6 +151,16 @@ describe("the cards", () => {
     const leader = await card("Leader's view");
     expect(leader).toHaveTextContent("<b>bold</b><img src=x onerror=alert(1)>");
     expect(leader.querySelector("b, img")).toBeNull();
+  });
+});
+
+describe("the pinned snapshot route", () => {
+  it.each(["", "not-an-id", "7&version=8"])("fails closed for an invalid or ambiguous pin (%s)", async (version) => {
+    const fixture = serve([], live, `/insights/retrospectives/41?version=${version}`);
+    mount();
+    expect(await screen.findByRole("alert")).toHaveTextContent("This snapshot pin is unknown.");
+    expect(screen.queryByRole("group", { name: "Headline" })).not.toBeInTheDocument();
+    expect(fixture.requests.filter(({ path }) => path.startsWith(SNAPSHOT) || path === ASKS)).toHaveLength(0);
   });
 });
 
