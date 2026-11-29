@@ -62,6 +62,7 @@ function serve(opts: { asks?: () => unknown; post?: (body: Record<string, unknow
     if (snapshotOf) {
       const id = Number(snapshotOf[1]);
       const page = opts.pages?.[id] ?? (id === 41 ? (typeof opts.page === "function" ? (opts.page as () => unknown)() : opts.page ?? live) : null);
+      if (page instanceof Response) return page;
       return page ? jsonResponse(page) : jsonResponse({ detail: "campaign_not_found" }, 404);
     }
     if (ASKS_OF.test(path) && options?.method === "POST") {
@@ -288,6 +289,16 @@ describe("an ask waiting for the Director key", () => {
     enabled = false;
     await enterKey(key);
     expectCancelled(draft, fixture.posted, "This verifier is not confirmed now.");
+  });
+
+  it("keeps the draft and sends nothing if the fresh campaign read fails after the key prompt", async () => {
+    let readable = true;
+    const fixture = serve({ page: () => readable ? live : jsonResponse({ detail: "snapshot unavailable" }, 503) });
+    mount();
+    const { draft, key } = await waitForKey("Ask V1");
+    readable = false;
+    await enterKey(key);
+    expectCancelled(draft, fixture.posted, "The campaign could not be confirmed.");
   });
 
   it("reconfirms the Supervisor after the key prompt instead of sending after the binding is removed", async () => {
