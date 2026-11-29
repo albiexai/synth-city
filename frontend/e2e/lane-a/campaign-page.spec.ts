@@ -365,3 +365,71 @@ for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [
     await fits(page, dialog)
   })
 }
+
+// #1537: the Director records a lesson from an answered ask. The card then shows it; a frozen page lists it in Lessons.
+const LESSON = /\/api\/v1\/agent-teams\/campaigns\/41\/asks\/10\/lesson$/
+const LONG = 'the-release-candidate-integration-reviewer-long-name'
+const answered = (over = {}) => ({ id: 10, campaign_id: 41, role: 'verifier', agent_key: 'member:3', agent_label: LONG, status: 'answered',
+  director_question: null, created_at: '2026-11-29T14:05:00', referenced_version_id: 7, referenced_version: 3, page_link: '/x',
+  calculation_version: 'v13', current_version_id: 9, version_changed: true, stale: true, metrics_unchanged: false, state: 'known', unknown_reason: null,
+  reply: { id: 1010, body: `The queue was the limit: ${'x'.repeat(120)}`, created_at: '2026-11-29T14:11:00', snapshot_version_id: 7 }, lesson: null, ...over })
+const withAsks = async (page: import('@playwright/test').Page, list: () => object[]) => {
+  await page.route(ASK_LIST, route => route.fulfill({ json: list() }))
+  await page.getByRole('button', { name: 'Refresh' }).click()
+}
+
+test('@active the Director records a lesson from an answered ask, and the card shows it', async ({ page }) => {
+  await open(page, 1280, 'light')
+  let list = [answered()]
+  await withAsks(page, () => list)
+  let sent: { body: unknown; key: string | null } | null = null
+  await page.route(LESSON, async (route) => {
+    sent = { body: route.request().postDataJSON(), key: route.request().headers()['x-synth-city-operator-token'] ?? null }
+    list = [answered({ lesson: { id: 2001, text: 'Split the e2e queue.', created_at: '2026-11-29T14:30:00', snapshot_version_id: 7 } })]
+    await route.fulfill({ json: list[0] })
+  })
+  await enterDirectorKey(page)
+  const card = page.getByRole('article', { name: `${LONG}'s view` })
+  await card.getByRole('button', { name: 'Record a lesson…' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Record a lesson' })
+  await expect(dialog).toContainText('Stale: the pinned snapshot is out of date. The lesson is recorded against snapshot version 3.')
+  await dialog.getByLabel('Lesson').fill('Split the e2e queue.')
+  await dialog.getByRole('button', { name: 'Record' }).click()
+  await expect(dialog).toBeHidden()
+  await expect(card).toContainText('Lesson recorded')
+  await expect(card).toContainText('Split the e2e queue.')
+  await expect(card.getByRole('button', { name: 'Record a lesson…' })).toHaveCount(0)
+  expect(sent).toEqual({ body: { text: 'Split the e2e queue.' }, key: DIRECTOR_KEY })
+})
+
+test('@active a frozen page lists the recorded lesson and offers no Record a lesson', async ({ page }) => {
+  const FROZEN = { ...SNAPSHOT, source: 'frozen', frozen_at: '2026-11-29T16:00:00', snapshot_version: 4,
+    campaign: { ...SNAPSHOT.campaign, status: 'finished', finished_at: '2026-11-29T15:00:00' },
+    snapshot: { ...SNAPSHOT.snapshot, calculation_version: 'campaign-snapshot-v13', lessons: { changes: [], change_coverage: 'full',
+      timing_coverage: 'full', timing_unknown_reasons: [], unacted_suggestions: [{ id: 2001, text: 'Split the e2e queue.' }], views: [] } } }
+  // The key is entered on the live page: a frozen page offers no key entry. The next read is the frozen one.
+  await open(page, 1280, 'dark')
+  await enterDirectorKey(page)
+  await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: FROZEN }))
+  await withAsks(page, () => [answered()])
+  await expect(page.getByRole('region', { name: 'Lessons' })).toContainText('Split the e2e queue.')
+  await expect(page.getByRole('article', { name: `${LONG}'s view` })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Record a lesson…' })).toHaveCount(0)
+})
+
+for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
+  test(`@active the agents' views with Record a lesson, and its dialog, fit ${width} px in the ${theme} theme`, async ({ page }) => {
+    await open(page, width, theme)
+    await withAsks(page, () => [answered()])
+    await page.route(LESSON, route => route.abort())
+    await enterDirectorKey(page)
+    const region = page.getByRole('region', { name: "Agents' views" })
+    await region.getByRole('button', { name: 'Record a lesson…' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Record a lesson' })
+    await expect(dialog.getByLabel('Lesson')).toBeVisible()
+    await fits(page, dialog)
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    await fits(page, region)
+  })
+}

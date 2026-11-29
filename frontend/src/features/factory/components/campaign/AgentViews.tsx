@@ -81,7 +81,13 @@ function AskButton({ ask, role, onAsk }: { ask?: CampaignAsk; role: AskRole; onA
   return <Button variant="outline" size="sm" className="min-h-11" onClick={() => onAsk(role)}>Ask the {NAME[role]}{ask ? " again" : ""}</Button>;
 }
 
-export function AgentViews({ state, onRetry, wholeCampaign, onAsk, supervisor = false }: { state: ReadState<unknown>; onRetry: () => void; wholeCampaign: boolean; onAsk?: (role: AskRole) => void; supervisor?: boolean }) {
+// #1537: a lesson is recorded once, from an answered ask of any role.
+function LessonButton({ ask, onLesson }: { ask: CampaignAsk; onLesson: (ask: CampaignAsk) => void }) {
+  if (ask.status !== "answered" || !ask.reply || ask.lesson) return null;
+  return <Button variant="outline" size="sm" className="min-h-11" onClick={() => onLesson(ask)}>Record a lesson…</Button>;
+}
+
+export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, supervisor = false }: { state: ReadState<unknown>; onRetry: () => void; wholeCampaign: boolean; onAsk?: (role: AskRole) => void; onLesson?: (ask: CampaignAsk) => void; supervisor?: boolean }) {
   // Design section 6: the Supervisor can be asked only when the team has a binding. An unknown binding is not one.
   const askable = (role: string): role is AskRole => role === "leader" || (role === "supervisor" && supervisor);
   const asks = Array.isArray(state.data) ? (state.data as CampaignAsk[]) : null;
@@ -118,7 +124,8 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, supervisor = 
             <div className="grid min-w-0 gap-3 md:grid-cols-2">
               {rows.map(({ ask, role }) => {
                 const action = onAsk && askable(role) ? <AskButton ask={ask} role={role} onAsk={onAsk} /> : undefined;
-                return ask ? <Card key={ask.agent_key} ask={ask} action={action} /> : (
+                const lesson = ask && onLesson ? <LessonButton ask={ask} onLesson={onLesson} /> : undefined;
+                return ask ? <Card key={ask.agent_key} ask={ask} action={action || lesson ? <div className="flex flex-wrap gap-2">{action}{lesson}</div> : undefined} /> : (
                   <article key={role} aria-label={`${NAME[role as AskRole]}'s view`} className="min-w-0 space-y-2 rounded border p-3 text-sm">
                     <h5 className="font-medium">{NAME[role as AskRole]}'s view</h5>
                     <p className="text-muted-foreground">Not asked yet</p>

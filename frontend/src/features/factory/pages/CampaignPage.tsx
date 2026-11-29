@@ -4,9 +4,10 @@ import { Button } from "@/components/ui/button";
 import { ApiHttpError } from "@/lib/api";
 import { formatServerTime } from "@/lib/serverTime";
 import type { AgentTeamSummary } from "@/types/agentTeams";
-import type { CampaignPageResponse, RepositoryDetailResponse } from "@/types/factory";
+import type { CampaignAsk, CampaignPageResponse, RepositoryDetailResponse } from "@/types/factory";
 import { AgentViews } from "../components/campaign/AgentViews";
 import { AskDialog, type AskRole } from "../components/campaign/AskDialog";
+import { LessonDialog } from "../components/campaign/LessonDialog";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
 import { CampaignCI } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
@@ -127,6 +128,7 @@ type Around = {
   asks?: { state: ReadState<unknown>; onRetry: () => void }; // #1475: the agents' views
   // #1535: Ask, only with a Director key, on a live or finishing campaign. ``supervisor``: the team has a binding.
   ask?: { open: (role: AskRole, question?: string) => void; supervisor: boolean };
+  lesson?: (ask: CampaignAsk) => void; // #1537: Record a lesson, under the same gate as Ask
 };
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
@@ -189,7 +191,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <CampaignCI ci={data.snapshot.ci} />
           <CampaignFriction friction={data.snapshot.friction} />
           <CampaignSize size={data.snapshot.size} />
-          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role) => around.ask?.open(role))} supervisor={around.ask?.supervisor} />}
+          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role) => around.ask?.open(role))} onLesson={around.lesson} supervisor={around.ask?.supervisor} />}
         </>
       )}
     </div>
@@ -226,6 +228,9 @@ export function CampaignPage() {
   // A draft belongs to the campaign where it opened: going to another campaign (Back, a link) drops it. React renders
   // again at once, so the other campaign's page never shows the dialog.
   if (asking && asking.campaignId !== campaignNumber) setAsking(null);
+  // #1537: the lesson draft belongs to its campaign too.
+  const [recording, setRecording] = useState<{ campaignId: number; ask: CampaignAsk } | null>(null);
+  if (recording && recording.campaignId !== campaignNumber) setRecording(null);
   const read = whole.data ?? repo.data;
   const status = read?.campaign.status;
   const teamId = read?.campaign.team?.id ?? null; // null when the team's lifetime is over: the page service omits it
@@ -285,7 +290,14 @@ export function CampaignPage() {
         failed: !resolving && scoped && repoState.error ? shown : null,
         ask: canAsk && campaignNumber !== null
           ? { open: (role, question = "") => setAsking({ id: ++drafts.current, campaignId: campaignNumber, role, question }), supervisor: supervisorBound } : undefined,
+        // A frozen page stays read-only: a lesson recorded after the freeze would not reach its lessons.
+        lesson: canAsk && campaignNumber !== null ? (ask) => setRecording({ campaignId: campaignNumber, ask }) : undefined,
       }} />
+      {recording && (
+        <LessonDialog key={recording.ask.id} campaignId={recording.campaignId} ask={recording.ask} frozen={status === "finished"} onClose={() => setRecording(null)}
+          onRecorded={() => setRecording(null)} /* a successful write already refreshes the shared reads */
+          onReread={() => void refreshAsks()} />
+      )}
       {asking && (
         <AskDialog campaignId={asking.campaignId} role={asking.role} initialQuestion={asking.question} repository={showRepository ? shown : null}
           unavailable={status === "finished" ? "This campaign is frozen. Ask is not available."
