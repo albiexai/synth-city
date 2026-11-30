@@ -18,6 +18,7 @@ TREE_SHA = "b" * 40
 BLOB_SHA = "c" * 40
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_rate_limit_stops_other_repositories_and_check_reads():
     reset = int((datetime.now(timezone.utc) + timedelta(minutes=5)).timestamp())
@@ -42,6 +43,7 @@ async def test_rate_limit_stops_other_repositories_and_check_reads():
         assert await GithubClient(http=http, token="quota-test-other").get_pull("o", "two", 1) == {}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_permission_403_does_not_pause_the_client():
     seen = []
@@ -153,6 +155,7 @@ async def test_reordered_responses_preserve_the_current_window_and_lowest_count(
             assert quota["reason"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     "ahead", "identical", "behind", "diverged", "wrong_common", "wrong_base",
@@ -194,6 +197,7 @@ async def test_exact_source_import_ancestry_response(case):
     assert seen[0].headers["Authorization"] == "Bearer explicit-token"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     "ahead", "identical", "behind", "diverged", "wrong_base", "foreign_url", "missing_url", "user_url",
@@ -229,6 +233,7 @@ async def test_exact_merge_base_response(case):
     assert seen[0].headers["Authorization"] == "Bearer explicit-token"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["valid", "missing", "wrong_number", "boolean", "pull", "foreign_url", "foreign_endpoint", "malformed"])
 async def test_exact_progress_issue_endpoint(case):
@@ -255,6 +260,7 @@ async def test_exact_progress_issue_endpoint(case):
     assert seen[0].headers["Authorization"] == "Bearer explicit-token"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["closed", "open", "wrong_issue", "pull", "foreign_endpoint"])
 async def test_close_issue_uses_exact_issue_and_completed_state(case):
@@ -295,6 +301,7 @@ async def test_issue_comment_search_passes_the_merge_time_filter():
     assert len(comments) == 1
 
 
+@pytest.mark.invariant
 def test_explicit_authorization_does_not_mutate_ambient_token():
     client = GithubClient(token="ambient-token")
 
@@ -303,6 +310,7 @@ def test_explicit_authorization_does_not_mutate_ambient_token():
     assert client._headers()["Authorization"] == "Bearer ambient-token"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_existing_watcher_call_keeps_ambient_authorization():
     seen: list[httpx.Request] = []
@@ -345,6 +353,7 @@ async def test_repository_labels_follow_safe_pagination_links():
     assert [request.url.params.get("page", "1") for request in seen] == ["1", "2"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_repository_labels_reject_unsafe_pagination_links():
     def handler(request: httpx.Request) -> httpx.Response:
@@ -363,6 +372,7 @@ async def test_repository_labels_reject_unsafe_pagination_links():
             await client.list_repo_labels("owner", "repo")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_app_transport_uses_explicit_token_and_payloads():
     seen: list[httpx.Request] = []
@@ -409,6 +419,7 @@ async def test_app_transport_uses_explicit_token_and_payloads():
     )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pull_pagination_accumulates_later_pages_and_preserves_query():
     seen: list[httpx.Request] = []
@@ -455,6 +466,7 @@ async def test_pull_pagination_accumulates_later_pages_and_preserves_query():
         assert request.url.params["per_page"] == "100"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "next_url",
@@ -491,6 +503,7 @@ async def test_pull_pagination_rejects_unsafe_next_links(next_url):
     assert calls == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pull_pagination_rejects_cycles():
     def handler(request: httpx.Request) -> httpx.Response:
@@ -510,6 +523,7 @@ async def test_pull_pagination_rejects_cycles():
             )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pull_fetch_rejects_malformed_json_as_an_upstream_response_error():
     def handler(request: httpx.Request) -> httpx.Response:
@@ -522,6 +536,7 @@ async def test_pull_fetch_rejects_malformed_json_as_an_upstream_response_error()
             await GithubClient(http=http).get_pull("owner", "repo", 7)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pull_list_rejects_non_object_members():
     def handler(request: httpx.Request) -> httpx.Response:
@@ -539,6 +554,7 @@ async def test_pull_list_rejects_non_object_members():
             )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_commit_and_recursive_tree_use_explicit_token_and_preserve_identity():
     seen: list[httpx.Request] = []
@@ -595,6 +611,7 @@ async def test_commit_and_recursive_tree_use_explicit_token_and_preserve_identit
     assert seen[1].url.params["recursive"] == "1"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body,match",
@@ -618,6 +635,7 @@ async def test_commit_snapshot_rejects_inconclusive_payloads(body, match):
             )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body,match",
@@ -670,6 +688,7 @@ async def test_recursive_tree_rejects_unsafe_or_inconclusive_payloads(body, matc
             )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["commit", "tree"])
 async def test_git_reads_reject_cross_origin_response_locations(kind):

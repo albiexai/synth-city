@@ -101,6 +101,7 @@ async def team(db, monkeypatch):
                            free=free, approval=approval, client=Client(), wake=wake)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_review_wait_does_not_stop_assessment_of_independent_unlabelled_work(db, team):
     original = (team.item.dispatch_nonce, team.item.last_verified_sha, team.lease.lease_token, team.approval.status)
@@ -117,6 +118,7 @@ async def test_review_wait_does_not_stop_assessment_of_independent_unlabelled_wo
     assert original == (team.item.dispatch_nonce, team.item.last_verified_sha, team.lease.lease_token, team.approval.status)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_leader_admission_dispatches_independent_work_preserving_review_item(db, team, monkeypatch):
     from app.services.github_workspace_service import github_workspace_service
@@ -153,6 +155,7 @@ async def test_leader_admission_dispatches_independent_work_preserving_review_it
     assert team.item.pr_number == 25 and team.item.dispatch_status == "ready_for_review"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pilot_gate_visible_without_implementation_dispatch(db, team):
     await service.reconcile(db, team.scope_id, team.client)
@@ -184,6 +187,7 @@ async def test_unchanged_polls_heartbeat_and_receipt_do_not_repeat_mail(db, team
     assert team.wake.await_count == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_fresh_github_change_refuses_old_assessment(db, team):
     await service.reconcile(db, team.scope_id, team.client)
@@ -245,6 +249,7 @@ async def test_budget_survives_config_edit_restart_and_fallback_is_bounded(db, t
             for n, message in enumerate(messages, 1)] == [True, True, True]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_unknown_backlog_is_not_reported_as_empty(db, team):
     await service.reconcile(db, team.scope_id, team.client)
@@ -254,6 +259,7 @@ async def test_unknown_backlog_is_not_reported_as_empty(db, team):
     assert summary["status"] == "backlog_unavailable" and summary["eligible_count"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_wrong_repository_observation_is_unknown(db, team):
     team.client.issues[8]["repository_url"] = "https://api.github.com/repos/other/r"
@@ -262,6 +268,7 @@ async def test_wrong_repository_observation_is_unknown(db, team):
     assert team.wake.await_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_off_hold_and_stale_leader_do_not_write_assessments(db, team, tmp_path, monkeypatch):
     await service.reconcile(db, team.scope_id, team.client)
@@ -285,6 +292,7 @@ async def test_off_hold_and_stale_leader_do_not_write_assessments(db, team, tmp_
         await service.assess(db, team.scope_id, team.leader, receipt, team.client)
 
 
+@pytest.mark.invariant
 def test_unreadable_or_invalid_hold_configuration_fails_closed(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "github_coordination_hold_paths", ["relative-marker"])
     assert hold_code() == "hold_unavailable"
@@ -293,6 +301,7 @@ def test_unreadable_or_invalid_hold_configuration_fails_closed(monkeypatch, tmp_
     assert hold_code() == "hold"
 
 
+@pytest.mark.invariant
 def test_external_hold_is_observable_during_recovery_only_mode(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "github_recovery_only_attempt", f"1:2:3:{'a' * 16}:task")
     monkeypatch.setattr(settings, "github_coordination_hold_paths", [])
@@ -306,6 +315,7 @@ def test_external_hold_is_observable_during_recovery_only_mode(monkeypatch, tmp_
     assert hold_code() == "recovery_only"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_full_assessment_and_assigned_evidence_required(db, team):
     await service.reconcile(db, team.scope_id, team.client)
@@ -319,6 +329,7 @@ async def test_full_assessment_and_assigned_evidence_required(db, team):
         await service.assess(db, team.scope_id, team.leader, receipt, team.client)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_disabled_workspace_not_claimed_available(db, team):
     team.free.dispatchable = False; await db.commit()
@@ -329,6 +340,7 @@ async def test_disabled_workspace_not_claimed_available(db, team):
         await service.assess(db, team.scope_id, team.leader, report(row), team.client)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_transport_failure_is_bounded_and_sanitized(db, team):
     team.client.get_issues_by_number = AsyncMock(side_effect=httpx.ConnectError("fixture-only"))
@@ -349,6 +361,7 @@ async def test_mail_failure_rolls_back_reserved_quota_and_linkage(db, team, monk
     assert await db.scalar(select(func.count()).select_from(MailMessage)) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_policy_edit_immediately_invalidates_old_current_assessment(db, team):
     await service.reconcile(db, team.scope_id, team.client)
@@ -363,6 +376,7 @@ async def test_policy_edit_immediately_invalidates_old_current_assessment(db, te
     assert summary["entries"] and summary["requests_today"] == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["restart", "resume", "workspace"])
 async def test_local_authority_change_invalidates_summary_before_next_poll(db, team, monkeypatch, change):
@@ -380,6 +394,7 @@ async def test_local_authority_change_invalidates_summary_before_next_poll(db, t
     assert summary["status"] == "stale" and summary["eligible_count"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_work_change_between_snapshot_and_claim_cannot_send_request(db, team, monkeypatch):
     original = service._context
@@ -394,6 +409,7 @@ async def test_work_change_between_snapshot_and_claim_cannot_send_request(db, te
     assert team.wake.await_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_disable_after_mail_commit_prevents_wake(db, team, monkeypatch):
     original = db.commit
@@ -414,6 +430,7 @@ async def test_disable_after_mail_commit_prevents_wake(db, team, monkeypatch):
     assert team.wake.await_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db, team, monkeypatch):
     from app.database import get_db
@@ -454,6 +471,7 @@ async def test_api_requires_operator_for_policy_and_exact_leader_for_receipt(db,
         app.dependency_overrides.pop(get_db, None)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_unrelated_history_does_not_expand_guard_or_invalidate_assessment(db, team):
     await service.reconcile(db, team.scope_id, team.client)
@@ -472,6 +490,7 @@ async def test_unrelated_history_does_not_expand_guard_or_invalidate_assessment(
     assert row.generation == 1 and row.daily_requests == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_oversized_active_context_is_visible_and_does_not_send_mail(db, team):
     db.add_all([GithubWorkItem(scope_id=team.scope_id, issue_number=n, issue_title="Active",
@@ -514,6 +533,7 @@ async def test_owner_reconnect_reopens_capped_snapshot_with_debounce_and_daily_q
     assert row.requested_generation == 2 and row.daily_requests == 4 and row.snapshot_requests == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["disconnect", "stale", "rebound", "dead", "heartbeat"])
 async def test_owner_availability_changes_invalidate_but_heartbeat_does_not(db, team, monkeypatch, change):
@@ -545,6 +565,7 @@ async def fresh_report(db, team, *, eligible=True):
     return report(SimpleNamespace(**read), eligible=eligible).model_copy(update={"snapshot_token":read["snapshot_token"]})
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_active_leader_publishes_without_notification_and_correction_needs_fresh_read(db, team):
     receipt = await fresh_report(db, team)
@@ -569,6 +590,7 @@ async def test_active_leader_publishes_without_notification_and_correction_needs
     assert team.wake.await_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_daily_cap_does_not_block_signed_publication_or_hide_current_assessment(db, team):
     await service.reconcile(db, team.scope_id, team.client)
@@ -595,6 +617,7 @@ async def test_daily_cap_does_not_block_signed_publication_or_hide_current_asses
     assert await db.scalar(select(func.count()).select_from(MailMessage)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_fresh_read_is_read_only_and_tokens_are_principal_only(db, team):
     row = await service.state(db, team.scope_id)
@@ -609,6 +632,7 @@ async def test_fresh_read_is_read_only_and_tokens_are_principal_only(db, team):
     assert "snapshot_token" not in await service.request(db, team.scope_id, principal=team.leader, client=team.client)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["poll", "correction"])
 async def test_fresh_read_uses_post_http_assessment_not_obsolete_summary(db, team, change):
@@ -637,6 +661,7 @@ async def test_fresh_read_uses_post_http_assessment_not_obsolete_summary(db, tea
     await service.assess(db, team.scope_id, team.leader, signed, team.client)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_fresh_read_rejects_change_after_post_http_summary(db, team, monkeypatch):
     original = service.summary
@@ -657,6 +682,7 @@ async def test_fresh_read_rejects_change_after_post_http_summary(db, team, monke
         await service.request(db, team.scope_id, principal=team.leader, client=team.client)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["issue", "workspace", "policy", "session", "secret", "sequence", "expired"])
 async def test_signed_read_rejects_changed_context(db, team, monkeypatch, change):
@@ -684,6 +710,7 @@ async def test_signed_read_rejects_changed_context(db, team, monkeypatch, change
     assert (await service.state(db, team.scope_id)).assessment_revision == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_signed_expiry_is_checked_again_after_http(db, team, monkeypatch):
     receipt = await fresh_report(db, team)
@@ -699,6 +726,7 @@ async def test_signed_expiry_is_checked_again_after_http(db, team, monkeypatch):
         await service.assess(db, team.scope_id, team.leader, receipt, team.client)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("gate", ["off", "hold"])
 async def test_signed_publication_rechecks_pause_gates_after_http(db, team, monkeypatch, tmp_path, gate):
@@ -720,6 +748,7 @@ async def test_signed_publication_rechecks_pause_gates_after_http(db, team, monk
     assert (await service.state(db, team.scope_id)).assessment_revision == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_invalid_supplied_token_never_uses_legacy_path(db, team):
     await service.reconcile(db, team.scope_id, team.client)
@@ -730,6 +759,7 @@ async def test_invalid_supplied_token_never_uses_legacy_path(db, team):
     assert not (await service.state(db, team.scope_id)).assessments
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_only_the_accepted_challenge_can_replay_after_revision_advances(db, team):
     first, other = await fresh_report(db, team), await fresh_report(db, team)
@@ -738,6 +768,7 @@ async def test_only_the_accepted_challenge_can_replay_after_revision_advances(db
         await service.assess(db, team.scope_id, team.leader, other, team.client)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_signed_publication_survives_benign_poll_but_rejects_write_boundary_race(db, team, monkeypatch):
     await service.reconcile(db, team.scope_id, team.client)
@@ -794,6 +825,7 @@ async def test_standing_pr_and_future_gate_are_reported_without_dispatch_or_quot
     assert (await service.state(db, team.scope_id)).request_sequence==0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replaced", [False, True])
 async def test_leader_pr_action_retirement_uses_current_admission(db, team, replaced):
@@ -816,6 +848,7 @@ async def test_leader_pr_action_retirement_uses_current_admission(db, team, repl
                and a["state"] == "requested" for a in actions) is replaced
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_final_gate_binds_unbound_action_to_current_admission(db, team, monkeypatch):
     from app.models.factory_schemas import AgentTeamSummaryResponse, TeamSummaryHumanAction
@@ -842,6 +875,7 @@ async def test_final_gate_binds_unbound_action_to_current_admission(db, team, mo
     assert (await summaries.for_work_item(db, team.preset.id, historical.id)).human_actions == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["head", "closed", "repo", "missing", "draft", "prerequisite"])
 async def test_human_pr_report_refuses_changed_identity_or_unassigned_evidence(db, team, change):
@@ -861,6 +895,7 @@ async def test_human_pr_report_refuses_changed_identity_or_unassigned_evidence(d
     assert (await service.state(db, team.scope_id)).assessment_revision==0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["head", "closed", "unavailable", "off", "hold", "correction"])
 async def test_attention_downgrades_changed_pr_or_local_authority_during_http(db, team, monkeypatch, tmp_path, change):
@@ -890,6 +925,7 @@ async def test_attention_downgrades_changed_pr_or_local_authority_during_http(db
     if change!="closed": assert not summary["coverage_complete"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_legacy_replay_and_operator_gate_do_not_invent_pr_readiness(db, team):
     from app.services.github_operator_attention_service import github_operator_attention_service as attention
@@ -908,6 +944,7 @@ async def test_legacy_replay_and_operator_gate_do_not_invent_pr_readiness(db, te
     assert gate["state"]=="context_pending" and gate["pull_request_number"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_attention_does_not_replace_pending_leader_approval_or_auto_merge(db, team):
     from app.services.github_operator_attention_service import github_operator_attention_service as attention
@@ -921,6 +958,7 @@ async def test_attention_does_not_replace_pending_leader_approval_or_auto_merge(
     assert len(actions)==1 and actions[0]["kind"]=="review_pr"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["decision_hold","ack_hold"])
 async def test_attention_keeps_operator_checkpoint_visible_with_pending_revision(db, team, stage):
@@ -939,6 +977,7 @@ async def test_attention_keeps_operator_checkpoint_visible_with_pending_revision
     assert len(actions)==1 and actions[0]["kind"]=="inspect_checkpoint" and actions[0]["state"]=="context_pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["policy","fallback","nonce"])
 async def test_dispatch_attention_rechecks_all_classification_inputs_after_http(db, team, change):
@@ -959,6 +998,7 @@ async def test_dispatch_attention_rechecks_all_classification_inputs_after_http(
     assert not summary["coverage_complete"] and summary["actions"][0]["state"]=="historical"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_design_review_uses_fresh_pr_identity_without_code_verified_head(db, team):
     from app.services.github_operator_attention_service import github_operator_attention_service as attention
@@ -985,6 +1025,7 @@ async def sibling_scope(db, team):
     return scope, client
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_one_leader_can_assess_two_repositories_with_same_issue_numbers(db, team):
     sibling, client = await sibling_scope(db, team)
@@ -1011,6 +1052,7 @@ async def test_one_leader_can_assess_two_repositories_with_same_issue_numbers(db
     assert (await service.summary(db, team.scope_id))["observations"][0]["pr_number"] == 25
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["start", "prepared", "handoff", "disable", "add_scope", "delete_scope"])
 async def test_sibling_capacity_or_scope_change_refuses_stale_assessment(db, team, change):
@@ -1035,6 +1077,7 @@ async def test_sibling_capacity_or_scope_change_refuses_stale_assessment(db, tea
     assert (await service.state(db, team.scope_id)).assessment_revision == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_disabled_sibling_still_reserves_slots_without_private_projection(db, team):
     import json
@@ -1050,6 +1093,7 @@ async def test_disabled_sibling_still_reserves_slots_without_private_projection(
     assert "private-sibling-nonce" not in json.dumps(read, default=str)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_new_sibling_reservation_at_write_boundary_cannot_send_mail(db, team, monkeypatch):
     sibling, _client = await sibling_scope(db, team)
@@ -1069,6 +1113,7 @@ async def test_new_sibling_reservation_at_write_boundary_cannot_send_mail(db, te
     assert team.wake.await_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_team_scope_overflow_refuses_context(db, team):
     for number in range(64):
@@ -1081,6 +1126,7 @@ async def test_team_scope_overflow_refuses_context(db, team):
     assert row.message_id is None and team.wake.await_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_sibling_uncertain_lease_change_refuses_stale_assessment(db, team):
     sibling, _client = await sibling_scope(db, team)
@@ -1098,6 +1144,7 @@ async def test_sibling_uncertain_lease_change_refuses_stale_assessment(db, team)
         await service.assess(db, team.scope_id, team.leader, receipt, team.client)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_shared_reservation_overflow_refuses_context(db, team):
     sibling, _client = await sibling_scope(db, team)
