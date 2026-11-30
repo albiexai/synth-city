@@ -23,6 +23,7 @@ def shim(monkeypatch):
     return module
 
 
+@pytest.mark.invariant
 def test_pi_bind_pending_handshake_uses_one_key_and_one_heartbeat(shim, monkeypatch):
     sent = []
     started = []
@@ -41,6 +42,7 @@ def test_pi_bind_pending_handshake_uses_one_key_and_one_heartbeat(shim, monkeypa
     assert shim._state["capability_token"] == "synthetic-token"
 
 
+@pytest.mark.invariant
 def test_pi_bind_pending_deadline_and_other_refusals_do_not_restart(shim, monkeypatch):
     clock = [0.0]
     calls = []
@@ -61,6 +63,7 @@ def test_pi_bind_pending_deadline_and_other_refusals_do_not_restart(shim, monkey
     assert not shim._ensure_registered()["ok"] and len(calls) == 1
 
 
+@pytest.mark.invariant
 def test_private_close_ack_is_terminal_and_never_returns_capability(shim, monkeypatch):
     shim._state["capability_token"] = "synthetic-token"
     calls = []
@@ -72,6 +75,7 @@ def test_private_close_ack_is_terminal_and_never_returns_capability(shim, monkey
     assert not shim._ensure_registered()["ok"]
 
 
+@pytest.mark.invariant
 def test_private_close_without_ack_does_not_claim_terminal_success(shim, monkeypatch):
     shim._state["capability_token"] = "synthetic-token"
     monkeypatch.setattr(shim, "_request", lambda *_args, **_kwargs: {"ok": True, "data": {}})
@@ -79,6 +83,7 @@ def test_private_close_without_ack_does_not_claim_terminal_success(shim, monkeyp
     assert not shim._state["closed"] and shim._state["closing"]
 
 
+@pytest.mark.invariant
 def test_post_transport_failure_preserves_outcome_uncertainty(shim, monkeypatch):
     def timeout(*_args, **_kwargs):
         raise httpx.ReadTimeout("synthetic timeout")
@@ -89,6 +94,7 @@ def test_post_transport_failure_preserves_outcome_uncertainty(shim, monkeypatch)
 
 
 @pytest.mark.parametrize("provider", ["pi-cli", "codex-cli", "claude-code", "unknown"])
+@pytest.mark.invariant
 def test_actual_mcp_tool_list_keeps_close_private_to_pi(monkeypatch, provider):
     monkeypatch.setenv("SYNTH_CITY_PROVIDER", provider)
     location = Path(__file__).resolve().parents[2] / "mcp_shim/agent_mail_server.py"
@@ -107,6 +113,7 @@ def test_actual_mcp_tool_list_keeps_close_private_to_pi(monkeypatch, provider):
             "synth_city_prepare_work_remaining_summary"} <= set(names)
 
 
+@pytest.mark.invariant
 def test_delayed_bind_pending_never_starts_a_send_after_deadline(shim, monkeypatch):
     clock = [0.0]
     budgets = []
@@ -121,6 +128,7 @@ def test_delayed_bind_pending_never_starts_a_send_after_deadline(shim, monkeypat
     assert budgets == [15.0] and clock[0] == 15.0
 
 
+@pytest.mark.invariant
 def test_registration_success_within_budget_does_not_retry(shim, monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(shim.time, "monotonic", lambda: clock[0])
@@ -133,6 +141,7 @@ def test_registration_success_within_budget_does_not_retry(shim, monkeypatch):
     assert shim._ensure_registered()["ok"]
 
 
+@pytest.mark.invariant
 def test_http_total_budget_cancels_sequential_phases_and_preserves_uncertainty(shim, monkeypatch):
     cancelled = threading.Event()
     async def request(_self, *_args, **_kwargs):
@@ -150,6 +159,7 @@ def test_http_total_budget_cancels_sequential_phases_and_preserves_uncertainty(s
     assert cancelled.wait(1.0)
 
 
+@pytest.mark.invariant
 def test_whoami_requests_share_the_registration_deadline(shim, monkeypatch):
     clock = [0.0]
     calls = []

@@ -61,6 +61,7 @@ def _assert_authorized_work_continuation(prompt):
         assert instruction in prompt
 
 
+@pytest.mark.invariant
 def test_generic_wake_requires_authorized_work_continuation():
     _assert_authorized_work_continuation(INBOX_CHECK_PROMPT)
 
@@ -131,6 +132,7 @@ async def _bound_wake_slot(db, svc, cwd, observed, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_register_creates_member_named_after_repo(db, svc, tmp_path):
     cwd = tmp_path / "myrepo"
     cwd.mkdir()
@@ -141,6 +143,7 @@ async def test_register_creates_member_named_after_repo(db, svc, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_second_session_same_repo_reuses_member(db, svc, tmp_path):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -154,6 +157,7 @@ async def test_second_session_same_repo_reuses_member(db, svc, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_same_repo_team_slots_are_distinct_mail_participants(db, svc, tmp_path):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -220,6 +224,7 @@ async def test_same_repo_team_slots_are_distinct_mail_participants(db, svc, tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_mcp_registration_infers_slot_from_related_hook_process(
     db,
     svc,
@@ -264,6 +269,7 @@ async def test_mcp_registration_infers_slot_from_related_hook_process(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_observed_tmux_session_infers_slot_from_related_hook_process(
     db,
     svc,
@@ -313,6 +319,7 @@ async def test_observed_tmux_session_infers_slot_from_related_hook_process(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_reused_session_key_clears_stale_team_slot_context(db, svc, tmp_path):
     repo_a = tmp_path / "repo-a"
     repo_b = tmp_path / "repo-b"
@@ -365,6 +372,7 @@ async def test_reused_session_key_clears_stale_team_slot_context(db, svc, tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_reused_manual_mcp_key_keeps_opt_in_only_for_same_registration_identity(
     db, svc, tmp_path
 ):
@@ -398,6 +406,7 @@ async def test_reused_manual_mcp_key_keeps_opt_in_only_for_same_registration_ide
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_register_ignores_mismatched_team_slot_context(db, svc, tmp_path):
     repo_a = tmp_path / "repo-a"
     repo_b = tmp_path / "repo-b"
@@ -424,6 +433,7 @@ async def test_register_ignores_mismatched_team_slot_context(db, svc, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_reregister_same_session_key_updates_not_duplicates(db, svc, tmp_path):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -433,6 +443,7 @@ async def test_reregister_same_session_key_updates_not_duplicates(db, svc, tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_member_identity_survives_session_end(db, svc, tmp_path):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -446,6 +457,7 @@ async def test_member_identity_survives_session_end(db, svc, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_creates_observed_sessions(db, svc, tmp_path):
     cwd = tmp_path / "obs"
     cwd.mkdir()
@@ -472,6 +484,7 @@ async def test_sync_observed_creates_observed_sessions(db, svc, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_keeps_row_whose_pid_is_alive(db, svc, tmp_path):
     """A single failed discovery pass must not delete a live pane's row.
 
@@ -512,6 +525,7 @@ async def test_sync_observed_keeps_row_whose_pid_is_alive(db, svc, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_still_deletes_row_whose_pid_is_dead(db, svc, tmp_path):
     """Retention becomes pid-aware, not pid-only. A dead pane still goes."""
     cwd = tmp_path / "obs"
@@ -543,6 +557,7 @@ async def test_sync_observed_still_deletes_row_whose_pid_is_dead(db, svc, tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_deletes_row_whose_pid_is_gone(db, svc, tmp_path):
     """A non-null pid that is not running must still be deleted."""
     cwd = tmp_path / "obs"
@@ -576,6 +591,7 @@ async def test_sync_observed_deletes_row_whose_pid_is_gone(db, svc, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_binds_slot_from_tmux_environment(db, svc, tmp_path):
     """A rebuilt row recovers its slot from the pane's own tmux env."""
     cwd = tmp_path / "obs"
@@ -611,6 +627,7 @@ async def test_sync_observed_binds_slot_from_tmux_environment(db, svc, tmp_path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_ignores_env_slot_from_another_repo(db, svc, tmp_path):
     """An advertised slot whose repo does not match the pane's cwd is rejected."""
     slot_cwd = tmp_path / "slotrepo"
@@ -647,6 +664,7 @@ async def test_sync_observed_ignores_env_slot_from_another_repo(db, svc, tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_ignores_env_slot_that_no_longer_exists(db, svc, tmp_path):
     """A stale tmux env naming a deleted slot falls back, it does not crash."""
     cwd = tmp_path / "obs"
@@ -678,6 +696,7 @@ async def test_sync_observed_ignores_env_slot_that_no_longer_exists(db, svc, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_ignores_env_slot_with_a_different_provider(db, svc, tmp_path):
     """A pane advertising a slot whose provider disagrees is rejected."""
     cwd = tmp_path / "obs"
@@ -711,6 +730,7 @@ async def test_sync_observed_ignores_env_slot_with_a_different_provider(db, svc,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_ignores_env_slot_whose_preset_disagrees(db, svc, tmp_path):
     """A reused slot id with a contradictory preset id must not bind."""
     cwd = tmp_path / "obs"
@@ -743,6 +763,7 @@ async def test_sync_observed_ignores_env_slot_whose_preset_disagrees(db, svc, tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_observed_session_attaches_to_matching_team_slot_participant(db, svc, tmp_path):
     cwd = tmp_path / "obs"
     cwd.mkdir()
@@ -785,6 +806,7 @@ async def test_observed_session_attaches_to_matching_team_slot_participant(db, s
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_observed_session_ignores_stale_pid_match(db, svc, tmp_path):
     old_cwd = tmp_path / "old"
     new_cwd = tmp_path / "new"
@@ -830,6 +852,7 @@ async def test_observed_session_ignores_stale_pid_match(db, svc, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_preserves_observed_session_team_slot_attachment(db, svc, tmp_path):
     cwd = tmp_path / "obs"
     cwd.mkdir()
@@ -876,6 +899,7 @@ async def test_sync_preserves_observed_session_team_slot_attachment(db, svc, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_does_not_preserve_team_slot_when_observed_pid_changes(db, svc, tmp_path):
     cwd = tmp_path / "obs"
     cwd.mkdir()
@@ -926,6 +950,7 @@ async def test_sync_does_not_preserve_team_slot_when_observed_pid_changes(db, sv
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_observed_unsupported_provider_session_cannot_be_nudged(db, svc, tmp_path):
     cwd = tmp_path / "obs"
     cwd.mkdir()
@@ -962,6 +987,7 @@ async def test_observed_unsupported_provider_session_cannot_be_nudged(db, svc, t
         ("pi-cli", "Pi"),
     ],
 )
+@pytest.mark.invariant
 async def test_queue_inbox_check_sends_prompt_to_tmux_observed_agent(
     db,
     svc,
@@ -1014,6 +1040,7 @@ async def test_queue_inbox_check_sends_prompt_to_tmux_observed_agent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_wake_refuses_enter_after_pane_replacement(db, svc, tmp_path, monkeypatch):
     cwd = tmp_path / "replaced"
     cwd.mkdir()
@@ -1057,6 +1084,7 @@ async def test_wake_refuses_enter_after_pane_replacement(db, svc, tmp_path, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport_fails", [False, True])
+@pytest.mark.invariant
 async def test_wake_audit_is_committed_before_terminal_input(
     db, svc, tmp_path, monkeypatch, transport_fails
 ):
@@ -1099,6 +1127,7 @@ async def test_wake_audit_is_committed_before_terminal_input(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_wake_never_targets_observed_only_pane_in_another_repo(
     db, svc, tmp_path, monkeypatch
 ):
@@ -1160,6 +1189,7 @@ async def test_wake_never_targets_observed_only_pane_in_another_repo(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_wake_refuses_dead_binding_and_changed_tmux_pane(
     db, svc, tmp_path, monkeypatch
 ):
@@ -1214,6 +1244,7 @@ async def test_wake_refuses_dead_binding_and_changed_tmux_pane(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_observed_discovery_alone_does_not_make_repo_session_wakeable(
     db, svc, tmp_path, monkeypatch
 ):
@@ -1233,6 +1264,7 @@ async def test_observed_discovery_alone_does_not_make_repo_session_wakeable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_manual_repo_mcp_can_opt_in_to_exact_observed_pane(
     db, svc, tmp_path, monkeypatch
 ):
@@ -1292,6 +1324,7 @@ async def test_manual_repo_mcp_can_opt_in_to_exact_observed_pane(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_opted_in_repo_binding_refuses_multiple_matching_panes(
     db, svc, tmp_path, monkeypatch
 ):
@@ -1328,6 +1361,7 @@ async def test_opted_in_repo_binding_refuses_multiple_matching_panes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_duplicate_mcp_bindings_for_one_pane_refuse_wake_and_opt_in(
     db, svc, tmp_path, monkeypatch
 ):
@@ -1373,6 +1407,7 @@ async def test_duplicate_mcp_bindings_for_one_pane_refuse_wake_and_opt_in(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["pi-cli", "codex-cli", "muse-cli"])
+@pytest.mark.invariant
 async def test_dead_auxiliary_native_bindings_do_not_block_owner_wake(
     db, svc, tmp_path, monkeypatch, provider
 ):
@@ -1424,6 +1459,7 @@ async def test_dead_auxiliary_native_bindings_do_not_block_owner_wake(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("auxiliary_pid", [None, 4242])
+@pytest.mark.invariant
 async def test_unknown_or_live_native_binding_preserves_ambiguity(
     db, svc, tmp_path, monkeypatch, auxiliary_pid
 ):
@@ -1453,6 +1489,7 @@ async def test_unknown_or_live_native_binding_preserves_ambiguity(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_opt_out_suppresses_manual_and_automatic_team_wakes(
     db, svc, tmp_path, monkeypatch
 ):
@@ -1501,6 +1538,7 @@ async def test_opt_out_suppresses_manual_and_automatic_team_wakes(
         ("pi-cli", "Pi"),
     ],
 )
+@pytest.mark.invariant
 async def test_send_message_auto_nudges_tmux_observed_recipient(
     db,
     svc,
@@ -1572,6 +1610,7 @@ async def test_send_message_auto_nudges_tmux_observed_recipient(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_send_message_auto_nudge_is_throttled(db, svc, tmp_path, monkeypatch):
     cwd = tmp_path / "obs"
     cwd.mkdir()
@@ -1619,6 +1658,7 @@ async def test_send_message_auto_nudge_is_throttled(db, svc, tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_dispatch_brief_nudge_bypasses_the_cooldown(db, svc, tmp_path, monkeypatch):
     cwd = tmp_path / "obs"
     cwd.mkdir()
@@ -1681,6 +1721,7 @@ async def test_dispatch_brief_nudge_bypasses_the_cooldown(db, svc, tmp_path, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_ordinary_send_still_throttled_after_a_bypassed_brief(
     db, svc, tmp_path, monkeypatch
 ):
@@ -1760,6 +1801,7 @@ async def test_sync_observed_removes_stale_observed_only_members(db, svc, tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_sync_observed_keeps_stale_member_with_mail_history(db, svc, tmp_path):
     cwd = tmp_path / "obs"
     cwd.mkdir()
@@ -1799,6 +1841,7 @@ async def test_sync_observed_keeps_stale_member_with_mail_history(db, svc, tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_stale_connected_session_reports_offline(db, svc, tmp_path):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -1809,6 +1852,7 @@ async def test_stale_connected_session_reports_offline(db, svc, tmp_path):
     assert members[0].status == "offline"
 
 
+@pytest.mark.invariant
 def test_observed_session_past_ttl_with_live_pid_reads_observed(svc):
     now = datetime.utcnow()
     session = MailAgentSession(
@@ -1822,6 +1866,7 @@ def test_observed_session_past_ttl_with_live_pid_reads_observed(svc):
     assert svc._effective_status(session, now) == "observed"
 
 
+@pytest.mark.invariant
 def test_observed_session_past_ttl_with_dead_pid_reads_offline(svc, monkeypatch):
     monkeypatch.setattr(svc, "_pid_is_running", lambda pid: False)
     now = datetime.utcnow()
@@ -1836,6 +1881,7 @@ def test_observed_session_past_ttl_with_dead_pid_reads_offline(svc, monkeypatch)
     assert svc._effective_status(session, now) == "offline"
 
 
+@pytest.mark.invariant
 def test_observed_session_past_ttl_without_pid_reads_offline(svc):
     now = datetime.utcnow()
     session = MailAgentSession(
@@ -1849,6 +1895,7 @@ def test_observed_session_past_ttl_without_pid_reads_offline(svc):
     assert svc._effective_status(session, now) == "offline"
 
 
+@pytest.mark.invariant
 def test_explicitly_offline_observed_session_stays_offline_with_live_pid(svc):
     now = datetime.utcnow()
     session = MailAgentSession(
@@ -1862,6 +1909,7 @@ def test_explicitly_offline_observed_session_stays_offline_with_live_pid(svc):
     assert svc._effective_status(session, now) == "offline"
 
 
+@pytest.mark.invariant
 def test_observed_session_within_ttl_keeps_mailbox_status(svc):
     now = datetime.utcnow()
     session = MailAgentSession(
@@ -1875,6 +1923,7 @@ def test_observed_session_within_ttl_keeps_mailbox_status(svc):
     assert svc._effective_status(session, now) == "observed"
 
 
+@pytest.mark.invariant
 def test_mcp_session_past_ttl_with_live_pid_stays_connected(svc):
     now = datetime.utcnow()
     session = MailAgentSession(
@@ -1889,6 +1938,7 @@ def test_mcp_session_past_ttl_with_live_pid_stays_connected(svc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_mcp_session_uses_longer_connected_window(db, svc, tmp_path):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -1908,6 +1958,7 @@ async def test_mcp_session_uses_longer_connected_window(db, svc, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_live_mcp_process_stays_connected_after_heartbeat_ttl(db, svc, tmp_path):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -1931,6 +1982,7 @@ async def test_live_mcp_process_stays_connected_after_heartbeat_ttl(db, svc, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_dead_mcp_process_reports_offline_even_before_ttl(db, svc, tmp_path, monkeypatch):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -1954,6 +2006,7 @@ async def test_dead_mcp_process_reports_offline_even_before_ttl(db, svc, tmp_pat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["codex-cli", "claude-code"])
+@pytest.mark.invariant
 async def test_connected_mcp_session_without_tmux_is_delivered_waiting(db, svc, tmp_path, provider):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -1974,6 +2027,7 @@ async def test_connected_mcp_session_without_tmux_is_delivered_waiting(db, svc, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_queue_inbox_check_does_not_use_app_server_for_connected_codex_mcp_session(db, svc, tmp_path, monkeypatch):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -1994,6 +2048,7 @@ async def test_queue_inbox_check_does_not_use_app_server_for_connected_codex_mcp
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_send_message_to_non_tmux_codex_stays_unread_until_agent_polls(db, svc, tmp_path, monkeypatch):
     cwd = tmp_path / "r"
     cwd.mkdir()
@@ -2031,6 +2086,7 @@ async def test_heartbeat_refreshes_and_sets_activity(db, svc, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["unsupported", "unknown", "ok"])
+@pytest.mark.invariant
 async def test_wake_refuses_an_opencode_member_below_2(db, svc, tmp_path, monkeypatch, state):
     from app.services import opencode_version
 
@@ -2085,6 +2141,7 @@ def _flipping_opencode_gate(monkeypatch, state, seen):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flip", [None, "audit_commit", "delivery_guard"])
+@pytest.mark.invariant
 async def test_wake_rechecks_opencode_version_after_awaits_before_transport(db, svc, tmp_path, monkeypatch, flip):
     from app.services import opencode_version
 
@@ -2134,6 +2191,7 @@ async def test_wake_rechecks_opencode_version_after_awaits_before_transport(db, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flip", [None, "lookup", "text"])
+@pytest.mark.invariant
 async def test_guarded_wake_rechecks_opencode_version_before_each_submission(monkeypatch, flip):
     from app.services import agent_mail_service as mail_module
     from app.services import opencode_version
@@ -2175,6 +2233,7 @@ async def test_guarded_wake_rechecks_opencode_version_before_each_submission(mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flip", [None, "lookup", "text"])
+@pytest.mark.invariant
 async def test_plain_wake_rechecks_opencode_version_before_each_submission(db, svc, tmp_path, monkeypatch, flip):
     from app.services import agent_mail_service as mail_module
     from app.services import opencode_version
