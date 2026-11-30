@@ -9,6 +9,7 @@ delivered to one (a receipt, so a broadcast counts only where it reached the tea
 """
 from __future__ import annotations
 
+import inspect
 from datetime import timedelta
 
 import pytest
@@ -38,6 +39,7 @@ from tests.agent_teams.test_campaign_record import (  # noqa: F401  (fixtures)
     FakeGithub,
     _issue,
     db,
+    fresh_world,
     world,
 )
 from tests.agent_teams.test_campaign_snapshot import AS_OF, OPERATOR, T0
@@ -50,6 +52,27 @@ def fresh_cache():
     snapshots.clear_cache()
     yield
     snapshots.clear_cache()
+
+
+async def _run_cases(tmp_path, monkeypatch, cases):
+    """Run each ``(case, variant)`` of a folded test with its own patches and its own database and world from
+    ``fresh_world``, which clears the snapshot cache on entry and exit."""
+    for n, (case, variant) in enumerate(cases):
+        wanted = set(inspect.signature(case).parameters)
+        with monkeypatch.context() as mp:
+            async with fresh_world(tmp_path, f"v{n}") as (fresh_db, fresh):
+                arguments = dict(variant)
+                if "db" in wanted:
+                    arguments["db"] = fresh_db
+                if "world" in wanted:
+                    arguments["world"] = fresh
+                if "monkeypatch" in wanted:
+                    arguments["monkeypatch"] = mp
+                try:
+                    await case(**arguments)
+                except (AssertionError, pytest.fail.Exception) as failure:  # an assert or an unmet pytest.raises
+                    failure.add_note(f"case: {case.__name__}, variant: {variant}")
+                    raise
 
 
 async def _pr(db, world, item_id, number, minutes, *, pr=None, additions=30, deletions=10, files=4, facts=True,
@@ -142,6 +165,7 @@ async def _mail(db, minutes, *, sender=None, actor=None, recipient=None, kind="m
 
 
 # PRs merged, lines and files
+@pytest.mark.invariant
 async def test_prs_are_counted_once_each_with_lines_and_files_median_and_largest(db, world):
     size = await _size(db, world, [(10, 60, {"additions": 30, "deletions": 10, "files": 4}),
                                    (11, 70, {"additions": 300, "deletions": 100, "files": 12}),
@@ -152,17 +176,44 @@ async def test_prs_are_counted_once_each_with_lines_and_files_median_and_largest
     assert (size.files.items, size.files.median, size.files.largest) == (3, 4, 12)
 
 
-@pytest.mark.parametrize(("kwargs", "reason"), [({"artifact": False}, "artifact_not_recorded"),
-                                                # #1565: no PR facts, else they date it (GitHub's merged_at)
-                                                ({"timed": False, "facts": False}, "merge_time_not_recorded"),
-                                                ({"timed": False, "artifact": False}, "merge_time_not_recorded")])
-async def test_a_merge_without_its_pr_or_time_is_an_unknown_pr(db, world, kwargs, reason):
+@pytest.mark.invariant
+async def test_a_merge_without_its_pr_or_time_is_an_unknown_pr(tmp_path, monkeypatch):
+    # Scenario: a merge without its PR, one without its time or PR facts, and one without its time or PR, each on its
+    # own database and each with its own reason (was 3 parametrized cases).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_merge_without_its_pr_or_time_is_an_unknown_pr, {"kwargs": kwargs, "reason": reason})
+        for kwargs, reason in [({"artifact": False}, "artifact_not_recorded"),
+                               # #1565: no PR facts, else they date it (GitHub's merged_at)
+                               ({"timed": False, "facts": False}, "merge_time_not_recorded"),
+                               ({"timed": False, "artifact": False}, "merge_time_not_recorded")]])
+
+
+async def _case_a_merge_without_its_pr_or_time_is_an_unknown_pr(db, world, kwargs, reason):
     size = await _size(db, world, [(10, 60, {}), (11, 70, kwargs)])
     assert (size.prs_merged, size.unknown_prs, size.coverage) == (1, 1, "partial")
     assert reason in size.unknown_reasons
 
 
-async def test_an_untimed_merge_and_its_items_auto_merge_are_one_merged_pr(db, world):
+@pytest.mark.parametrize("boundary", ["measured", "size_facts_missing"])
+@pytest.mark.invariant
+async def test_one_merges_records_count_as_one_merged_pr(tmp_path, monkeypatch, boundary):
+    # Scenario: [measured] an untimed merge beside its item's auto-merge, automatic merges recorded as production does
+    # with their PR facts, and a same-time record or the item's own auto-merge beside the named merge;
+    # [size_facts_missing] automatic merges without PR facts. Each variant on its own database (was
+    # test_an_untimed_merge_and_its_items_auto_merge_are_one_merged_pr,
+    # test_an_automatic_merge_recorded_as_production_does_counts_once_with_its_size[2 cases] and
+    # test_a_same_time_record_or_the_items_own_auto_merge_is_the_named_merge).
+    await _run_cases(tmp_path, monkeypatch, {
+        "measured": [
+            (_case_an_untimed_merge_and_its_items_auto_merge_are_one_merged_pr, {}),
+            (_case_an_automatic_merge_recorded_as_production_does_counts_once_with_its_size, {"facts": True}),
+            (_case_a_same_time_record_or_the_items_own_auto_merge_is_the_named_merge, {})],
+        "size_facts_missing": [
+            (_case_an_automatic_merge_recorded_as_production_does_counts_once_with_its_size, {"facts": False})],
+    }[boundary])
+
+
+async def _case_an_untimed_merge_and_its_items_auto_merge_are_one_merged_pr(db, world):
     """#1565 audit Z1: the untimed sourced fact and the item's auto_merged_at are the two records of one automatic
     merge. The PR's facts date it, so it is merged and measured, never two unknown PRs."""
     size = await _size(db, world, [(10, 60, {"pr": 15, "timed": False}), (10, 60, {"legacy": True})])
@@ -170,8 +221,7 @@ async def test_an_untimed_merge_and_its_items_auto_merge_are_one_merged_pr(db, w
     assert (size.lines.items, size.lines.median, size.lines.coverage) == (1, 40, "full")
 
 
-@pytest.mark.parametrize("facts", [True, False])
-async def test_an_automatic_merge_recorded_as_production_does_counts_once_with_its_size(db, world, facts):
+async def _case_an_automatic_merge_recorded_as_production_does_counts_once_with_its_size(db, world, facts):
     """#1565: dated by its PR's facts (GitHub's merged_at), else by the same item's auto_merged_at."""
     size = await _size(db, world, [(10, 60, {"auto": True, "facts": facts}), (11, 70, {"auto": True, "facts": facts})])
     assert (size.prs_merged, size.unknown_prs) == (2, 0)
@@ -180,16 +230,25 @@ async def test_an_automatic_merge_recorded_as_production_does_counts_once_with_i
         assert size.lines.unknown_reasons == ["pull_request_facts_missing"]
 
 
+@pytest.mark.invariant
 async def test_a_merge_outside_the_campaign_is_not_counted(db, world):
     size = await _size(db, world, [(10, -60, {}), (11, 60, {}), (12, -30, {"artifact": False})])  # nor one without
     assert (size.prs_merged, size.unknown_prs, size.lines.items) == (1, 0, 1)  # its PR, placed by its own time
 
 
-@pytest.mark.parametrize(("case", "reason"), [("missing", "pull_request_facts_missing"),
-                                              ("incomplete", "pull_request_facts_incomplete"),
-                                              ("before_recording", "merged_before_pull_facts_recording"),
-                                              ("not_installed", "pull_facts_recording_not_installed")])
-async def test_a_pr_without_complete_facts_is_unknown_with_its_reason(db, world, case, reason):
+@pytest.mark.invariant
+async def test_a_pr_without_complete_facts_is_unknown_with_its_reason(tmp_path, monkeypatch):
+    # Scenario: missing facts, incomplete facts, a merge before facts recording began, and recording not installed,
+    # each on its own database and each with its own reason (was 4 parametrized cases).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_pr_without_complete_facts_is_unknown_with_its_reason, {"case": case, "reason": reason})
+        for case, reason in [("missing", "pull_request_facts_missing"),
+                             ("incomplete", "pull_request_facts_incomplete"),
+                             ("before_recording", "merged_before_pull_facts_recording"),
+                             ("not_installed", "pull_facts_recording_not_installed")]])
+
+
+async def _case_a_pr_without_complete_facts_is_unknown_with_its_reason(db, world, case, reason):
     kwargs = {"missing": {"facts": False}, "incomplete": {"deletions": None, "files": None}}.get(case, {})
     facts_from = {"before_recording": _m(65), "not_installed": None}.get(case, FACTS_FROM)
     size = await _size(db, world, [(10, 60, kwargs)], facts_from=facts_from)
@@ -198,6 +257,7 @@ async def test_a_pr_without_complete_facts_is_unknown_with_its_reason(db, world,
     assert reason in size.lines.unknown_reasons and reason in size.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_lines_and_files_keep_their_samples_but_carry_an_unresolved_pr(db, world):
     """V1 review 480: a merge without its PR may be the median or the largest, so neither measure is full."""
     size = await _size(db, world, [(10, 60, {}), (11, 70, {"artifact": False})])
@@ -207,18 +267,21 @@ async def test_lines_and_files_keep_their_samples_but_carry_an_unresolved_pr(db,
         assert "artifact_not_recorded" in measure.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_pr_with_lines_but_no_file_count_keeps_its_lines(db, world):
     size = await _size(db, world, [(10, 60, {"files": None})])
     assert (size.lines.items, size.files.items, size.files.unknown) == (1, 0, 1)
     assert size.files.unknown_reasons == ["pull_request_facts_incomplete"]
 
 
+@pytest.mark.invariant
 async def test_a_pr_recorded_in_another_case_counts_once_and_finds_its_facts(db, world):
     size = await _size(db, world, [(10, 60, {"name": "O/A1/pull/10"}),  # facts recorded under this spelling
                                    (13, 90, {"pr": 10, "facts": False})])
     assert (size.prs_merged, size.lines.items, size.lines.coverage) == (1, 1, "full")
 
 
+@pytest.mark.invariant
 async def test_facts_for_the_same_pr_in_another_team_lifetime_are_not_used(db, world):
     await audit.record_event(
         db, event_kind=audit.PULL_FACTS_KIND, source="test", occurred_at=_m(60), fact_time=_m(60),
@@ -230,20 +293,59 @@ async def test_facts_for_the_same_pr_in_another_team_lifetime_are_not_used(db, w
     assert (size.prs_merged, size.lines.items, size.lines.unknown_reasons) == (1, 0, ["pull_request_facts_missing"])
 
 
-async def test_a_pr_merged_twice_is_measured_at_its_earliest_merge(db, world):
+@pytest.mark.parametrize("boundary", ["outside_campaign", "before_recording", "recorded"])
+@pytest.mark.invariant
+async def test_a_campaign_merge_is_placed_at_its_prs_earliest_known_merge(tmp_path, monkeypatch, boundary):
+    # Scenario: the PR's earliest known merge is [outside_campaign] before the campaign, [before_recording] in it before
+    # size recording began, or [recorded] in it while size was recorded. Each variant on its own database (was
+    # test_a_dated_campaign_merge_is_placed_at_its_prs_earliest_known_merge[3 cases],
+    # test_a_pr_dated_twice_by_other_issues_is_placed_at_its_earliest_merge,
+    # test_a_pr_merged_twice_is_measured_at_its_earliest_merge and
+    # test_a_campaign_merge_dated_after_the_cutoff_counts_at_an_earlier_merge_in_the_campaign).
+    await _run_cases(tmp_path, monkeypatch, {
+        "outside_campaign": [
+            (_case_a_dated_campaign_merge_is_placed_at_its_prs_earliest_known_merge,  # merged before the campaign
+             {"other": -60, "facts_from": FACTS_FROM, "expected": (0, 0)}),
+            (_case_a_pr_dated_twice_by_other_issues_is_placed_at_its_earliest_merge, {})],
+        "before_recording": [
+            (_case_a_dated_campaign_merge_is_placed_at_its_prs_earliest_known_merge,  # merged before size recording
+             {"other": 15, "facts_from": _m(30), "expected": (1, 0)}),
+            (_case_a_pr_merged_twice_is_measured_at_its_earliest_merge, {})],
+        "recorded": [
+            (_case_a_dated_campaign_merge_is_placed_at_its_prs_earliest_known_merge,  # merged while it was recorded
+             {"other": 45, "facts_from": _m(30), "expected": (1, 1)}),
+            (_case_a_campaign_merge_dated_after_the_cutoff_counts_at_an_earlier_merge_in_the_campaign, {})],
+    }[boundary])
+
+
+async def _case_a_pr_merged_twice_is_measured_at_its_earliest_merge(db, world):
     # Recording began between the two merges: the first merge predates it, so the PR's facts are not trusted.
     size = await _size(db, world, [(10, 60, {}), (13, 90, {"pr": 10, "facts": False})], facts_from=_m(65))
     assert (size.prs_merged, size.lines.items) == (1, 0)
     assert size.lines.unknown_reasons == ["merged_before_pull_facts_recording"]
 
 
-async def test_an_untimed_merge_of_another_pr_on_a_measured_issue_is_an_unknown_pr(db, world):
+@pytest.mark.invariant
+async def test_an_unlinked_merge_beside_another_prs_merge_stays_unknown(tmp_path, monkeypatch):
+    # Scenario: an untimed merge of another PR on a measured issue, a merge without its PR beside a named one on a
+    # shared issue, and an auto-merge beside another item lifetime's merge, each on its own database (was
+    # test_an_untimed_merge_of_another_pr_on_a_measured_issue_is_an_unknown_pr,
+    # test_a_merge_without_its_pr_beside_a_named_one_is_unknown_unless_a_record_links_them and
+    # test_an_auto_merge_beside_another_item_lifetimes_merge_is_unknown).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_an_untimed_merge_of_another_pr_on_a_measured_issue_is_an_unknown_pr, {}),
+        (_case_a_merge_without_its_pr_beside_a_named_one_is_unknown_unless_a_record_links_them, {}),
+        (_case_an_auto_merge_beside_another_item_lifetimes_merge_is_unknown, {})])
+
+
+async def _case_an_untimed_merge_of_another_pr_on_a_measured_issue_is_an_unknown_pr(db, world):
     """V1 review 478: issue 10 merged PR 15 at a known time and PR 16 at none; PR 16 must not vanish."""
     size = await _size(db, world, [(10, 60, {"pr": 15}), (10, 70, {"pr": 16, "timed": False, "facts": False})])
     assert (size.prs_merged, size.unknown_prs, size.prs_coverage, size.coverage) == (1, 1, "partial", "partial")
     assert "merge_time_not_recorded" in size.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_untimed_records_of_a_known_pr_are_not_unknown_and_one_untimed_pr_counts_once(db, world):
     size = await _size(db, world, [(10, 60, {"pr": 15}),
                                    (10, 70, {"pr": 15, "timed": False, "facts": False}),  # the same PR again
@@ -257,6 +359,7 @@ async def test_untimed_records_of_a_known_pr_are_not_unknown_and_one_untimed_pr_
     assert (size.prs_merged, size.unknown_prs) == (1, 3)  # the two without a PR (V1 review 483), and PR 16 once
 
 
+@pytest.mark.invariant
 async def test_an_untimed_record_of_a_pr_merged_outside_the_campaign_is_neither_merged_nor_unknown(db, world):
     """V1 review 480: the PR's known merge time places it, before the campaign window is applied."""
     after = int((AS_OF - T0).total_seconds() // 60) + 60  # an hour after the cutoff
@@ -268,6 +371,7 @@ async def test_an_untimed_record_of_a_pr_merged_outside_the_campaign_is_neither_
     assert "merge_time_not_recorded" not in size.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_campaign_pr_dated_only_by_another_tracked_issue_is_merged_and_measured(db, world):
     """V1 review 483: issue 10 names PR 15 with no merge time; issue 20, outside the campaign, dates and sizes it."""
     size = await _size(db, world, [(10, 70, {"pr": 15, "timed": False, "facts": False}),
@@ -276,11 +380,8 @@ async def test_a_campaign_pr_dated_only_by_another_tracked_issue_is_merged_and_m
     assert (size.lines.items, size.lines.median, size.files.largest, size.lines.coverage) == (1, 40, 4, "full")
 
 
-@pytest.mark.parametrize(("other", "facts_from", "expected"), [
-    (-60, FACTS_FROM, (0, 0)),  # merged before the campaign
-    (15, _m(30), (1, 0)),  # merged before size recording began
-    (45, _m(30), (1, 1))])  # merged while it was recorded
-async def test_a_dated_campaign_merge_is_placed_at_its_prs_earliest_known_merge(db, world, other, facts_from, expected):
+async def _case_a_dated_campaign_merge_is_placed_at_its_prs_earliest_known_merge(db, world, other, facts_from,
+                                                                                expected):
     """V1 review 486: issue 10 merged PR 15 at +60; issue 20, outside the campaign, dates it earlier."""
     size = await _size(db, world, [(10, 60, {"pr": 15}), (20, other, {"pr": 15, "member": False, "facts": False})],
                        facts_from=facts_from)
@@ -289,26 +390,27 @@ async def test_a_dated_campaign_merge_is_placed_at_its_prs_earliest_known_merge(
         assert size.lines.unknown_reasons == ["merged_before_pull_facts_recording"]
 
 
-async def test_a_campaign_merge_dated_after_the_cutoff_counts_at_an_earlier_merge_in_the_campaign(db, world):
+async def _case_a_campaign_merge_dated_after_the_cutoff_counts_at_an_earlier_merge_in_the_campaign(db, world):
     after = int((AS_OF - T0).total_seconds() // 60) + 60  # an hour after the cutoff
     size = await _size(db, world, [(10, after, {"pr": 15, "facts": False}), (20, 60, {"pr": 15, "member": False})])
     assert (size.prs_merged, size.lines.items) == (1, 1)
 
 
-async def test_a_pr_dated_twice_by_other_issues_is_placed_at_its_earliest_merge(db, world):
+async def _case_a_pr_dated_twice_by_other_issues_is_placed_at_its_earliest_merge(db, world):
     size = await _size(db, world, [(10, 70, {"pr": 15, "timed": False, "facts": False}),
                                    (20, -60, {"pr": 15, "member": False}),  # before the campaign: outside it
                                    (21, 60, {"pr": 15, "member": False, "facts": False})])
     assert (size.prs_merged, size.unknown_prs) == (0, 0)
 
 
+@pytest.mark.invariant
 async def test_an_undated_merge_recorded_before_the_campaign_is_not_an_unknown_pr(db, world):
     size = await _size(db, world, [(10, 60, {"pr": 15}),
                                    (11, -30, {"pr": 16, "timed": False, "facts": False, "recorded": _m(-30)})])
     assert (size.prs_merged, size.unknown_prs) == (1, 0)
 
 
-async def test_a_merge_without_its_pr_beside_a_named_one_is_unknown_unless_a_record_links_them(db, world):
+async def _case_a_merge_without_its_pr_beside_a_named_one_is_unknown_unless_a_record_links_them(db, world):
     """V1 review 483: a shared issue is no link. A same-time record of the merge, or the item's own auto-merge beside
     that item lifetime's sourced merge, is."""
     size = await _size(db, world, [(10, 60, {"pr": 15}), (10, 90, {"artifact": False})])  # two attempts
@@ -317,18 +419,19 @@ async def test_a_merge_without_its_pr_beside_a_named_one_is_unknown_unless_a_rec
     assert "artifact_not_recorded" in size.lines.unknown_reasons
 
 
-async def test_a_same_time_record_or_the_items_own_auto_merge_is_the_named_merge(db, world):
+async def _case_a_same_time_record_or_the_items_own_auto_merge_is_the_named_merge(db, world):
     size = await _size(db, world, [(10, 60, {"pr": 15}), (10, 60, {"artifact": False}),  # one merge, two records
                                    (11, 70, {"pr": 16}), (11, 75, {"legacy": True})])  # auto-merge, same item
     assert (size.prs_merged, size.unknown_prs, size.prs_coverage) == (2, 0, "full")
 
 
-async def test_an_auto_merge_beside_another_item_lifetimes_merge_is_unknown(db, world):
+async def _case_an_auto_merge_beside_another_item_lifetimes_merge_is_unknown(db, world):
     size = await _size(db, world, [(11, 70, {"pr": 16, "item_key": "item:earlier-lifetime"}),
                                    (11, 75, {"legacy": True})])
     assert (size.prs_merged, size.unknown_prs) == (1, 1)
 
 
+@pytest.mark.invariant
 async def test_an_untimed_merge_recorded_after_the_cutoff_is_not_an_unknown_pr(db, world):
     """With no merge time, the record time places the merge, as for item time."""
     size = await _size(db, world, [(10, 60, {"pr": 15}),
@@ -339,6 +442,7 @@ async def test_an_untimed_merge_recorded_after_the_cutoff_is_not_an_unknown_pr(d
 
 
 @pytest.mark.parametrize(("broken", "coverage"), [({"a2"}, "partial"), ({"a1", "a2"}, "unavailable")])
+@pytest.mark.invariant
 async def test_a_membership_read_gap_makes_the_size_partial_or_unavailable(db, world, broken, coverage):
     await _size(db, world, [(10, 60, {})])
     snapshot = await snapshots.build_snapshot(db, await campaigns.current(db, world.team),
@@ -354,11 +458,13 @@ async def test_a_membership_read_gap_makes_the_size_partial_or_unavailable(db, w
         assert any("a2" in reason for reason in measure.unknown_reasons)
 
 
+@pytest.mark.invariant
 async def test_a_fully_read_empty_campaign_has_zero_prs_with_full_coverage(db, world):
     size = await _size(db, world, [])
     assert (size.prs_merged, size.prs_coverage, size.lines.items, size.lines.coverage) == (0, "full", 0, "full")
 
 
+@pytest.mark.invariant
 async def test_a_closed_issue_without_delivery_history_makes_the_pr_count_a_lower_bound(db, world):
     size = await _size(db, world, [(10, 60, {}), (11, None, {})])
     assert (size.prs_merged, size.unknown_prs, size.prs_coverage) == (1, 0, "partial")
@@ -366,6 +472,7 @@ async def test_a_closed_issue_without_delivery_history_makes_the_pr_count_a_lowe
 
 
 # Team size, and model and member changes
+@pytest.mark.invariant
 async def test_team_size_is_todays_configured_slot_count_with_disabled_slots_and_changes_are_unknown(db, world):
     for position in range(3):
         await _slot(db, world.team, position)
@@ -376,6 +483,7 @@ async def test_team_size_is_todays_configured_slot_count_with_disabled_slots_and
     assert (size.model_changes, size.member_changes, size.changes_reason) == (None, None, "slot_history_not_recorded")
 
 
+@pytest.mark.invariant
 async def test_a_retired_team_has_unknown_team_size_and_mail(db, world):
     await _slot(db, world.team, 0)
     leader = await _member(db, world.team, "leader", "leader")
@@ -393,6 +501,7 @@ async def test_a_retired_team_has_unknown_team_size_and_mail(db, world):
     assert "team_retired" in size.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_team_retired_after_the_membership_read_still_leaves_team_size_and_mail_unknown(db, world, monkeypatch):
     """The membership read saw the live team; the replacement lands before the size read. The size section's own
     lifetime check, not the membership gap, must mark it."""
@@ -418,6 +527,7 @@ async def test_a_team_retired_after_the_membership_read_still_leaves_team_size_a
 
 
 # Agent Mail, team-wide, by sender role
+@pytest.mark.invariant
 async def test_mail_is_counted_team_wide_by_sender_role(db, world):
     leader = await _member(db, world.team, "leader", "leader")
     builder = await _member(db, world.team, "builder", "implementer")
@@ -443,6 +553,7 @@ async def test_mail_is_counted_team_wide_by_sender_role(db, world):
     assert size.mail_scope == "team"
 
 
+@pytest.mark.invariant
 async def test_a_broadcast_counts_once_where_it_reached_a_team_member_and_not_merely_for_its_audience(db, world):
     leader = await _member(db, world.team, "leader", "leader")
     builder = await _member(db, world.team, "builder", "implementer")
@@ -469,6 +580,7 @@ async def test_a_broadcast_counts_once_where_it_reached_a_team_member_and_not_me
 
 
 @pytest.mark.parametrize(("after", "counted"), [(timedelta(0), 1), (timedelta(seconds=1), 0)])
+@pytest.mark.invariant
 async def test_a_broadcast_reaches_the_team_only_by_a_receipt_at_or_before_the_cutoff(db, world, after, counted):
     leader = await _member(db, world.team, "leader", "leader")
     await _mail(db, 30, kind="system", audience=("team_preset", str(world.team)), receipts=[leader],
@@ -490,6 +602,7 @@ async def _ask(db, campaign_id, minutes, asked, *, reply=True):
     await db.flush()
 
 
+@pytest.mark.invariant
 async def test_the_campaigns_own_asks_and_replies_are_not_counted_but_another_campaigns_are(db, world):
     """Supervisor decision (31485): asking about a campaign must not change the Mail it measures."""
     leader = await _member(db, world.team, "leader", "leader")
@@ -508,6 +621,7 @@ async def test_the_campaigns_own_asks_and_replies_are_not_counted_but_another_ca
 
 
 @pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.invariant
 async def test_an_ask_and_its_answer_leave_the_version_and_the_size_unchanged(db, world, scoped):
     leader = await _member(db, world.team, "leader", "leader")
     builder = await _member(db, world.team, "builder", "implementer")
@@ -531,6 +645,7 @@ async def test_an_ask_and_its_answer_leave_the_version_and_the_size_unchanged(db
 
 # The cache
 @pytest.mark.parametrize("change", ["message", "unreceipted", "receipt", "slot", "role", "outside_role", "actor_kind"])
+@pytest.mark.invariant
 async def test_a_new_message_receipt_slot_or_role_misses_the_cache(db, world, change):
     leader = await _member(db, world.team, "leader", "leader")
     undelivered = await _mail(db, 30, kind="system", audience=("team_preset", str(world.team)))
@@ -573,6 +688,7 @@ async def test_a_new_message_receipt_slot_or_role_misses_the_cache(db, world, ch
                                                     as_of=AS_OF, cached=False)).size  # the cached read is the fresh one
 
 
+@pytest.mark.invariant
 async def test_a_cached_count_follows_a_recipient_leaving_the_team(db, world):
     """V1 review 480: the broadcast's only receipt by the cutoff leaves with its member; a later one stays."""
     early = await _member(db, world.team, "early", "implementer")
@@ -592,6 +708,7 @@ async def test_a_cached_count_follows_a_recipient_leaving_the_team(db, world):
 
 
 # Frozen snapshots
+@pytest.mark.invariant
 async def test_a_stored_v6_snapshot_without_the_section_reads_back_unchanged(db, world):
     await _size(db, world, [(10, 60, {})])
     campaign = await campaigns.current(db, world.team)
@@ -607,6 +724,7 @@ async def test_a_stored_v6_snapshot_without_the_section_reads_back_unchanged(db,
     assert (await snapshots.latest(db, campaign.id)).payload == old
 
 
+@pytest.mark.invariant
 async def test_a_new_freeze_stores_the_current_version_with_the_section(db, world):
     await _size(db, world, [(10, 60, {})])
     campaign = await campaigns.current(db, world.team)
