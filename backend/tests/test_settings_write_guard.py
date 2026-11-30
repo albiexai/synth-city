@@ -17,6 +17,8 @@ from fastapi.routing import APIRoute
 from app.config import settings
 from app.main import app
 
+pytestmark = pytest.mark.invariant
+
 KEY = "director-key-for-tests"
 READ_METHODS = {"GET", "HEAD", "OPTIONS"}
 GUARDED_MODULES = [

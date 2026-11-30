@@ -140,6 +140,7 @@ def test_a_finding_is_reported_with_exit_1(serve, change, expected):
     assert expected in out
 
 
+@pytest.mark.invariant
 def test_the_summary_line_names_the_hold_the_attention_and_the_gaps(serve):
     summary = {"hold_code": "hold", "attention": [{"code": "owner_stalled", "issue_number": 5}],
                "human_actions": [{"kind": "review_pr", "issue_number": 5, "state": "requested"}],
@@ -174,6 +175,7 @@ def test_the_idle_limit_is_an_argument(serve):
     assert "slot 2" in run(fake, "--idle-minutes", "5")[1]
 
 
+@pytest.mark.invariant
 def test_the_inbox_lists_newer_messages_without_their_text(serve, token_file):
     messages = [
         {"id": 10, "sender_name": "Old", "subject": "Old one", "body_markdown": "OLD-BODY"},
@@ -196,6 +198,7 @@ def test_a_failed_step_does_not_stop_the_others_and_gives_exit_2(serve):
         assert f"ok {name}" in out
 
 
+@pytest.mark.invariant
 def test_the_headers_go_only_where_they_belong(serve, token_file):
     fake = serve()
     run(fake, "--supervisor-token-file", str(token_file), env={"SYNTH_CITY_OPERATOR_TOKEN": OPERATOR})
@@ -207,12 +210,14 @@ def test_the_headers_go_only_where_they_belong(serve, token_file):
         assert headers.get("x-synth-city-operator-token") == (None if name == "inbox" else OPERATOR)
 
 
+@pytest.mark.invariant
 def test_the_factory_overview_is_read_for_this_team_only(serve):
     fake = serve()
     run(fake)
     assert fake.queries[ROUTES["overview"]] == f"team_id={PRESET}"
 
 
+@pytest.mark.invariant
 def test_no_token_value_reaches_the_output_even_when_the_server_echoes_it(serve, token_file, tmp_path):
     echo = (401, {"detail": f"bad token {OPERATOR} and {SUPERVISOR}"})
     fake = serve({path: echo for path in ROUTES.values()})
@@ -224,6 +229,7 @@ def test_no_token_value_reaches_the_output_even_when_the_server_echoes_it(serve,
     assert sorted(os.listdir(tmp_path)) == before
 
 
+@pytest.mark.invariant
 def test_a_token_inside_a_message_subject_is_removed_from_the_output(serve, token_file):
     leaked = [{"id": 3, "sender_name": f"x {OPERATOR}", "subject": f"key {SUPERVISOR} and {OPERATOR}"}]
     _, out, err = run(serve(inbox=leaked), "--supervisor-token-file", str(token_file),
@@ -232,6 +238,7 @@ def test_a_token_inside_a_message_subject_is_removed_from_the_output(serve, toke
     assert OPERATOR not in out + err and SUPERVISOR not in out + err
 
 
+@pytest.mark.invariant
 def test_a_token_cut_by_the_length_limit_is_not_printed_in_part(serve, token_file):
     # V2: the text was cut to 120 (subject) and 60 (sender) characters before the redaction, so a part of the token stayed.
     messages = [{"id": 3, "sender_name": "y" * 55 + OPERATOR, "subject": "x" * 110 + SUPERVISOR}]
@@ -243,6 +250,7 @@ def test_a_token_cut_by_the_length_limit_is_not_printed_in_part(serve, token_fil
             assert token[:size] not in out + err and token[-size:] not in out + err
 
 
+@pytest.mark.invariant
 def test_control_characters_from_another_party_never_reach_the_terminal(serve, token_file):
     messages = [{"id": 3, "sender_name": "n\x1b]0;title\x07ame", "subject": "a\x1b[31mred\x07\r\nb\x00c"}]
     _, out, _ = run(serve(inbox=messages), "--supervisor-token-file", str(token_file))
@@ -250,6 +258,7 @@ def test_control_characters_from_another_party_never_reach_the_terminal(serve, t
     assert "red" in out and "ame" in out
 
 
+@pytest.mark.invariant
 def test_proxy_settings_are_ignored_so_a_token_never_goes_to_a_proxy(serve, monkeypatch):
     proxy, fake = serve(), serve()
     for name in ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY"):
@@ -259,12 +268,14 @@ def test_proxy_settings_are_ignored_so_a_token_never_goes_to_a_proxy(serve, monk
     assert proxy.seen == [] and len(fake.seen) == 4
 
 
+@pytest.mark.invariant
 def test_the_redaction_removes_both_tokens_and_ignores_empty_ones():
     redact = _common.Redactor(OPERATOR, SUPERVISOR, "", None)
     assert redact(f"a {OPERATOR} b {SUPERVISOR} c") == "a [token removed] b [token removed] c"
     assert redact("nothing here") == "nothing here"
 
 
+@pytest.mark.invariant
 def test_a_token_file_that_others_can_read_is_refused_before_any_request(serve, token_file):
     token_file.chmod(0o644)
     fake = serve()
@@ -274,6 +285,7 @@ def test_a_token_file_that_others_can_read_is_refused_before_any_request(serve, 
     assert "mode" in err
 
 
+@pytest.mark.invariant
 def test_a_missing_empty_or_linked_token_file_is_refused(serve, tmp_path, token_file):
     empty = tmp_path / "empty.token"
     empty.write_text("\n")
@@ -286,11 +298,13 @@ def test_a_missing_empty_or_linked_token_file_is_refused(serve, tmp_path, token_
     assert fake.seen == []
 
 
+@pytest.mark.invariant
 def test_the_token_file_mode_check_accepts_owner_only_files(token_file):
     assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
     assert _common.read_token_file(token_file) == SUPERVISOR
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("url", [
     "http://example.test:8000", "http://10.0.0.5", "ftp://127.0.0.1", "http://user:pw@127.0.0.1:8000", "127.0.0.1:8000",
 ])
@@ -299,12 +313,14 @@ def test_a_base_url_that_could_expose_a_token_is_refused(url):
         _common.check_base_url(url)
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("url", ["http://127.0.0.1:8000", "http://localhost:8000", "http://[::1]:8000",
                                  "https://synth.example.test"])
 def test_loopback_http_and_any_https_are_allowed(url):
     assert _common.check_base_url(url) == url.rstrip("/")
 
 
+@pytest.mark.invariant
 def test_the_command_refuses_a_remote_http_address_without_a_request(capsys):
     out, err = io.StringIO(), io.StringIO()
     code = checkin.run(["--base-url", "http://example.test:8000", "--preset", "7"],
@@ -312,6 +328,7 @@ def test_the_command_refuses_a_remote_http_address_without_a_request(capsys):
     assert code == 2 and OPERATOR not in out.getvalue() + err.getvalue()
 
 
+@pytest.mark.invariant
 def test_a_redirect_is_not_followed_so_a_token_never_goes_to_another_address(serve):
     target = serve()
     fake = serve({ROUTES["health"]: (302, target.url + ROUTES["health"])})
@@ -326,6 +343,7 @@ def test_a_very_large_answer_is_refused(serve):
     assert code == 2 and "error health: the answer is larger than" in out
 
 
+@pytest.mark.invariant
 def test_the_operator_token_is_prompted_only_when_asked(serve):
     asked = []
     fake = serve()
@@ -340,6 +358,7 @@ def test_the_operator_token_is_prompted_only_when_asked(serve):
 
 # --- V1's second security review (#1116 part 1) ---
 
+@pytest.mark.invariant
 def test_a_hidden_prompt_that_cannot_hide_the_input_is_a_setup_error_before_any_read(monkeypatch):
     read = []
 
@@ -354,6 +373,7 @@ def test_a_hidden_prompt_that_cannot_hide_the_input_is_a_setup_error_before_any_
     assert read == []
 
 
+@pytest.mark.invariant
 def test_end_of_input_at_the_prompt_is_a_setup_error(monkeypatch):
     def closed(prompt, stream=None):
         raise EOFError
@@ -363,6 +383,7 @@ def test_end_of_input_at_the_prompt_is_a_setup_error(monkeypatch):
         _common.hidden_prompt("Operator token: ")
 
 
+@pytest.mark.invariant
 def test_a_failed_prompt_ends_the_command_with_exit_2_and_no_request(serve):
     def failing(_):
         raise _common.ConfigError("the terminal cannot hide the input; use the environment variable")
@@ -372,6 +393,7 @@ def test_a_failed_prompt_ends_the_command_with_exit_2_and_no_request(serve):
     assert code == 2 and fake.seen == [] and "environment variable" in err
 
 
+@pytest.mark.invariant
 def test_every_emitted_line_is_printable_whatever_the_server_sends(serve, token_file):
     dirty = "\x1b[31m\x07a\r\nb\x00"
     answers = dict(
@@ -429,11 +451,13 @@ def _one_field_cases():
     return cases
 
 
+@pytest.mark.invariant
 def test_the_complete_answers_used_for_the_one_field_cases_are_a_success(serve):
     code, out, _ = run(serve())
     assert code == 0, out
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("name,answer", _one_field_cases())
 def test_an_incomplete_answer_is_an_error_and_never_a_success(serve, name, answer):
     code, out, _ = run(serve(**{name: answer}))
@@ -442,11 +466,13 @@ def test_an_incomplete_answer_is_an_error_and_never_a_success(serve, name, answe
         assert f"ok {other}" in out
 
 
+@pytest.mark.invariant
 def test_an_inbox_answer_that_is_not_a_list_is_an_error(serve, token_file):
     code, out, _ = run(serve(inbox={"detail": "x"}), "--supervisor-token-file", str(token_file))
     assert code == 2 and "error inbox: the answer has no valid" in out
 
 
+@pytest.mark.invariant
 def test_a_full_inbox_page_above_the_saved_id_is_a_limited_window(serve, token_file):
     page = [{"id": 100 + n, "sender_name": "m", "subject": "s"} for n in range(50)]
     code, out, _ = run(serve(inbox=page), "--supervisor-token-file", str(token_file), "--since-id", "10")
@@ -454,12 +480,14 @@ def test_a_full_inbox_page_above_the_saved_id_is_a_limited_window(serve, token_f
     assert "highest inbox id seen: 149 (not a confirmed cursor)" in out and "highest inbox id: " not in out
 
 
+@pytest.mark.invariant
 def test_a_full_inbox_page_that_reaches_the_saved_id_is_complete(serve, token_file):
     page = [{"id": 10 + n, "sender_name": "m", "subject": "s"} for n in range(50)]
     _, out, _ = run(serve(inbox=page), "--supervisor-token-file", str(token_file), "--since-id", "10")
     assert "earlier messages may be missing" not in out and "highest inbox id: 59" in out
 
 
+@pytest.mark.invariant
 def test_a_pipe_as_the_token_file_is_refused_and_never_waited_for(tmp_path):
     pipe = tmp_path / "pipe.token"
     os.mkfifo(pipe)
@@ -512,6 +540,7 @@ def summary_with(*actions, coverage=True):
             "coverage_complete": coverage, "supervisor_observation": None}
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("state", ["waiting_for_prerequisites", "context_pending", "pr_unavailable",
                                    "pr_identity_unavailable", "head_changed", "surprise_state"])
 def test_a_blocked_human_action_is_reported_with_its_issue_and_state(serve, state):
@@ -520,6 +549,7 @@ def test_a_blocked_human_action_is_reported_with_its_issue_and_state(serve, stat
     assert code == 1 and f"blocked: merge_pr #7 {state}" in out and "act now" not in out
 
 
+@pytest.mark.invariant
 def test_a_request_the_operator_can_act_on_is_told_apart_from_a_blocked_one(serve):
     ready = {"kind": "review_pr", "issue_number": 5, "state": "requested", "assessment_current": True}
     blocked = {"kind": "merge_pr", "issue_number": 7, "state": "waiting_for_prerequisites"}
@@ -527,12 +557,14 @@ def test_a_request_the_operator_can_act_on_is_told_apart_from_a_blocked_one(serv
     assert "act now: review_pr #5" in out and "blocked: merge_pr #7 waiting_for_prerequisites" in out
 
 
+@pytest.mark.invariant
 def test_an_incomplete_coverage_still_names_the_outstanding_action(serve):
     action = {"kind": "merge_pr", "issue_number": 7, "state": "pr_unavailable"}
     _, out, _ = run(serve(summary=summary_with(action, coverage=False)))
     assert "coverage incomplete" in out and "merge_pr #7 pr_unavailable" in out
 
 
+@pytest.mark.invariant
 def test_a_finished_human_action_is_not_reported(serve):
     done = [{"kind": "review_pr", "issue_number": 5, "state": s} for s in ("historical", "resolved")]
     code, out, _ = run(serve(summary=summary_with(*done)))
@@ -548,6 +580,7 @@ def test_an_unreadable_findings_count_is_unknown_and_never_zero(serve):
     assert code == 1 and "attention health" in out and "unknown open findings" in out
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("rows", [
     [{"sender_name": "m", "subject": "no id"}],
     [{"id": "5", "sender_name": "m", "subject": "text id"}],
@@ -559,6 +592,7 @@ def test_an_inbox_row_that_cannot_be_counted_is_an_error_with_no_cursor(serve, t
     assert code == 2 and "error inbox: the answer has no valid message ids" in out and "highest inbox id" not in out
 
 
+@pytest.mark.invariant
 def test_a_directory_as_the_token_file_is_a_setup_error_and_exit_2(serve, tmp_path):
     fake = serve()
     code, out, err = run(fake, "--supervisor-token-file", str(tmp_path))
@@ -567,6 +601,7 @@ def test_a_directory_as_the_token_file_is_a_setup_error_and_exit_2(serve, tmp_pa
         _common.read_token_file(tmp_path)
 
 
+@pytest.mark.invariant
 def test_a_token_file_that_is_not_text_is_a_setup_error_and_exit_2(serve, tmp_path):
     binary = tmp_path / "binary.token"
     binary.write_bytes(b"\xff\xfe\x00\x80")
@@ -578,6 +613,7 @@ def test_a_token_file_that_is_not_text_is_a_setup_error_and_exit_2(serve, tmp_pa
 
 # --- V2's review of 889c5ab0 (#1116 part 1) ---
 
+@pytest.mark.invariant
 def test_a_requested_action_is_act_now_only_when_its_assessment_is_current(serve):
     current = {"kind": "review_pr", "issue_number": 5, "state": "requested", "assessment_current": True}
     old = {"kind": "review_pr", "issue_number": 6, "state": "requested", "assessment_current": False}
@@ -587,6 +623,7 @@ def test_a_requested_action_is_act_now_only_when_its_assessment_is_current(serve
     assert "stale: review_pr #6, merge_pr #7" in out
 
 
+@pytest.mark.invariant
 def test_a_stale_request_alone_is_never_called_act_now(serve):
     old = {"kind": "review_pr", "issue_number": 6, "state": "requested", "assessment_current": False}
     code, out, _ = run(serve(summary=summary_with(old)))

@@ -82,6 +82,7 @@ def test_provider_list_warns_when_containerized_without_agent_clis(monkeypatch):
     assert response["providers"][0]["unavailable_reason"] == runtime_environment.CONTAINER_AGENT_CLI_WARNING
 
 
+@pytest.mark.invariant
 def test_codex_process_detection_matches_interactive_binary():
     from app.services.providers import get_provider
 
@@ -92,6 +93,7 @@ def test_codex_process_detection_matches_interactive_binary():
     assert provider.is_process_match("codex-exec-server", "123") is False
 
 
+@pytest.mark.invariant
 def test_codex_process_detection_matches_node_wrapper_descendant():
     from app.services.providers import get_provider
 
@@ -102,6 +104,7 @@ def test_codex_process_detection_matches_node_wrapper_descendant():
         assert provider.is_process_match("node", "123") is True
 
 
+@pytest.mark.invariant
 def test_copilot_process_detection_matches_binary_and_node_wrapper():
     from app.services.providers import get_provider
 
@@ -115,6 +118,7 @@ def test_copilot_process_detection_matches_binary_and_node_wrapper():
         assert provider.is_process_match("node", "123") is True
 
 
+@pytest.mark.invariant
 def test_opencode_process_detection_matches_binary_and_wrappers(monkeypatch):
     from app.services import opencode_process_identity
     from app.services.providers import get_provider
@@ -137,6 +141,7 @@ def test_opencode_process_detection_matches_binary_and_wrappers(monkeypatch):
     assert provider.is_process_match("opencode-server", "123") is False
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("child", [
     "456 /usr/bin/opencode serve --service",
     "456 /usr/bin/opencode serve --stdio --port 0",
@@ -164,6 +169,7 @@ def test_argv0_name_tolerates_blank_commands():
     assert argv0_name("  codex  ") == "codex"
 
 
+@pytest.mark.invariant
 def test_discovery_survives_a_blank_pane_command():
     from app.services.agent_bridge.discovery import discover_agent_sessions
 
