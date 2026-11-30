@@ -65,7 +65,10 @@ describe('theme contrast', () => { // invariant
       const t = tokens(selector)
       const failures: string[] = []
       for (const [text, background] of pairs) {
-        if (!t[text] || !t[background]) continue
+        if (!t[text] || !t[background]) {
+          failures.push(`${text} on ${background}: token missing in the ${theme} theme`)
+          continue
+        }
         const ratio = contrast(t[text], t[background])
         if (!(ratio >= 4.5)) failures.push(`${text} on ${background}: ${ratio.toFixed(2)}`)
       }

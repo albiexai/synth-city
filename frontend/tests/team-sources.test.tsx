@@ -258,7 +258,11 @@ describe('pure helpers', () => { // invariant
     // Every path runs and every wrong answer is named, so one wrong path cannot hide the next.
     const failures: string[] = []
     for (const [path, expected] of [['/tmp/x', true], ['/var/tmp/x/y', true], ['/tmp', true], ['/home/u/tmp/x', false], ['/work/tmpfs', false]] as const) {
-      if (isTemporaryPath(path) !== expected) failures.push(`${path}: expected ${expected}`)
+      try {
+        if (isTemporaryPath(path) !== expected) failures.push(`${path}: expected ${expected}`)
+      } catch (error) {
+        failures.push(`${path}: threw ${(error as Error).message.split('\n')[0]}`)
+      }
     }
     expect(failures).toEqual([])
   })
