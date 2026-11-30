@@ -57,14 +57,34 @@ const useDefault = () => screen.getByRole('checkbox', { name: 'Use the default g
 const save = () => screen.getByRole('button', { name: 'Save' })
 const retype = async (user: ReturnType<typeof userEvent.setup>, field: HTMLElement, text: string) => { await user.clear(field); if (text) await user.type(field, text) }
 
-beforeEach(() => {
+function resetEditorFixture() {
   setOperatorToken('director-key')
   vi.mocked(updateTeamSupervisor).mockReset().mockResolvedValue(bound)
   vi.mocked(fetchAuditEvents).mockReset().mockResolvedValue(auditPage([bind12]))
-})
+}
+
+beforeEach(resetEditorFixture)
+
+async function runVariants(rows: readonly (readonly [label: string, run: () => Promise<void>])[]) {
+  const failures: { label: string; error: unknown }[] = []
+  for (const [label, run] of rows) {
+    resetEditorFixture()
+    try {
+      await run()
+    } catch (error) {
+      failures.push({ label, error })
+    } finally {
+      cleanup()
+      clearOperatorToken()
+    }
+  }
+  expect(failures).toEqual([])
+}
+
 afterEach(() => { cleanup(); clearOperatorToken() })
 
 describe('the supervisor binding editor', () => {
+  // invariant
   it('shows the bound actor and the grace, or that no supervisor is bound', async () => {
     await openEditor()
     expect(screen.getByText(/Night supervisor/)).toBeInTheDocument()
@@ -75,59 +95,82 @@ describe('the supervisor binding editor', () => {
     expect(screen.queryByRole('button', { name: 'Remove the supervisor' })).not.toBeInTheDocument()
   })
 
-  it('binds an actor by its id and sends only the actor id', async () => {
-    const { user, refresh } = await openEditor(none)
-    await retype(user, actor(), '12'); await user.click(save())
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 12, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
-    expect(refresh).toHaveBeenCalled()
+  // invariant
+  it('sends the new actor id without rewriting the grace', async () => {
+    await runVariants([
+      ['no current supervisor', async () => {
+        const { user, refresh } = await openEditor(none)
+        await retype(user, actor(), '12'); await user.click(save())
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 12, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+        expect(refresh).toHaveBeenCalled()
+      }],
+      ['replace an existing supervisor', async () => {
+        const { user } = await openEditor()
+        await retype(user, actor(), '9'); await user.click(save())
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 9, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+      }],
+    ])
   })
 
-  it.each(['0', '1.5', 'abc', '-3', ''])('refuses the actor id "%s" with no request', async (text) => {
-    const { user } = await openEditor(none)
-    await retype(user, actor(), text); await user.click(save())
-    expect(await screen.findByText('Enter the actor id as a whole number, 1 or more.')).toBeInTheDocument()
-    expect(updateTeamSupervisor).not.toHaveBeenCalled()
+  // invariant
+  it('refuses invalid actor ids without sending a request', async () => {
+    await runVariants(['0', '1.5', 'abc', '-3', ''].map(text => [JSON.stringify(text) ?? 'missing', async () => {
+      const { user } = await openEditor(none)
+      await retype(user, actor(), text); await user.click(save())
+      expect(await screen.findByText('Enter the actor id as a whole number, 1 or more.')).toBeInTheDocument()
+      expect(updateTeamSupervisor).not.toHaveBeenCalled()
+    }] as const))
   })
 
+  // invariant
   it('changes only the grace: the current actor id and the new grace are sent', async () => {
     const { user } = await openEditor()
     await retype(user, grace(), '900'); await user.click(save())
     await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: 900, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
   })
 
-  it.each(['0', '1.5', 'abc', ''])('refuses the grace "%s" with no request', async (text) => {
-    const { user } = await openEditor()
-    await retype(user, grace(), text); await user.click(save())
-    expect(await screen.findByText('Enter the grace as whole seconds, 1 or more.')).toBeInTheDocument()
-    expect(updateTeamSupervisor).not.toHaveBeenCalled()
+  // invariant
+  it('refuses invalid grace values without sending a request', async () => {
+    await runVariants(['0', '1.5', 'abc', ''].map(text => [JSON.stringify(text) ?? 'missing', async () => {
+      const { user } = await openEditor()
+      await retype(user, grace(), text); await user.click(save())
+      expect(await screen.findByText('Enter the grace as whole seconds, 1 or more.')).toBeInTheDocument()
+      expect(updateTeamSupervisor).not.toHaveBeenCalled()
+    }] as const))
   })
 
-  it('returns the grace to the default with an explicit null', async () => {
+  // invariant
+  it('toggles the grace editor and sends explicit null when the default is chosen', async () => {
     const { user } = await openEditor()
+    await user.click(useDefault())
+    expect(grace()).toBeDisabled()
+    await user.click(useDefault())
+    await retype(user, grace(), '700')
+    expect(useDefault()).not.toBeChecked(); expect(grace()).toBeEnabled()
+    expect(grace()).toHaveValue('700')
     await user.click(useDefault()); await user.click(save())
     await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: null, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
   })
 
-  it('changes only the actor: the grace is not sent', async () => {
-    const { user } = await openEditor()
-    await retype(user, actor(), '9'); await user.click(save())
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 9, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+  // invariant
+  it('does not send a save if the binding is unchanged', async () => {
+    await runVariants([
+      ['same grace retyped', async () => {
+        const { user } = await openEditor()
+        await retype(user, grace(), '1800'); await user.click(save())
+        expect(await screen.findByText('No value changed.')).toBeInTheDocument()
+        expect(updateTeamSupervisor).not.toHaveBeenCalled()
+      }],
+      ['untouched form', async () => {
+        const { user } = await openEditor()
+        await user.click(save())
+        expect(await screen.findByText('No value changed.')).toBeInTheDocument()
+        expect(updateTeamSupervisor).not.toHaveBeenCalled()
+      }],
+    ])
   })
 
-  it('says "No value changed." when the same grace is typed again', async () => {
-    const { user } = await openEditor()
-    await retype(user, grace(), '1800'); await user.click(save())
-    expect(await screen.findByText('No value changed.')).toBeInTheDocument()
-    expect(updateTeamSupervisor).not.toHaveBeenCalled()
-  })
-
-  it('says "No value changed." and sends nothing', async () => {
-    const { user } = await openEditor()
-    await user.click(save())
-    expect(await screen.findByText('No value changed.')).toBeInTheDocument()
-    expect(updateTeamSupervisor).not.toHaveBeenCalled()
-  })
-
+  // invariant
   it('removes the supervisor only after a confirmation, with a null actor id', async () => {
     const { user } = await openEditor()
     await user.click(screen.getByRole('button', { name: 'Remove the supervisor' }))
@@ -139,6 +182,7 @@ describe('the supervisor binding editor', () => {
     await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: null, expected_binding_version: 4, expected_team_context_key: 'team:1:k7' }, 'director-key'))
   })
 
+  // invariant
   it('shows a server refusal as words, not as a code', async () => {
     vi.mocked(updateTeamSupervisor).mockRejectedValueOnce(new Error('supervisor_actor_missing'))
     const { user } = await openEditor(none)
@@ -149,6 +193,7 @@ describe('the supervisor binding editor', () => {
     expect(await screen.findByText('The binding changed while you edited. Review the current binding, then save again.')).toBeInTheDocument()
   })
 
+  // invariant
   it('lists only supervisor binding events, in words, with the reason and the actor', async () => {
     vi.mocked(fetchAuditEvents).mockResolvedValue(auditPage([
       event(9, { supervisor_actor_id: 12, supervisor_grace_seconds: 900 }, { supervisor_actor_id: null, supervisor_grace_seconds: null }, { sanitized_reason: 'supervisor_removed' }),
@@ -169,24 +214,47 @@ describe('the supervisor binding editor', () => {
     expect(fetchAuditEvents).toHaveBeenCalledWith(expect.objectContaining({ teamId: 1, eventKind: 'policy_change', operatorToken: 'director-key' }))
   })
 
-  it('pages older history with the next page number, each event once', async () => {
+  // invariant
+  it('loads an older history page once and keeps each event once', async () => {
     vi.mocked(fetchAuditEvents).mockResolvedValueOnce(auditPage([bind12], 150, 1))
     const { user } = await openEditor()
-    vi.mocked(fetchAuditEvents).mockResolvedValueOnce(auditPage([bind12, event(2, { supervisor_actor_id: null, supervisor_grace_seconds: null }, { supervisor_actor_id: 3, supervisor_grace_seconds: null })], 150, 2))
-    await user.click(screen.getByRole('button', { name: 'Load older history' }))
+    const page = deferred<ReturnType<typeof auditPage>>()
+    vi.mocked(fetchAuditEvents).mockReturnValueOnce(page.promise)
+    await user.dblClick(screen.getByRole('button', { name: 'Load older history' }))
+    expect(fetchAuditEvents).toHaveBeenCalledTimes(2)
+    const bind3 = event(2, { supervisor_actor_id: null, supervisor_grace_seconds: null }, { supervisor_actor_id: 3, supervisor_grace_seconds: null })
+    page.resolve(auditPage([bind12, bind3], 150, 2))
     expect(await screen.findByText('Supervisor: none → actor 3')).toBeInTheDocument()
     expect(screen.getAllByText('Supervisor: none → actor 12')).toHaveLength(1)
     expect(fetchAuditEvents).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }))
     expect(screen.queryByRole('button', { name: 'Load older history' })).not.toBeInTheDocument()
   })
 
-  it('reloads the history after a save', async () => {
-    const { user } = await openEditor(none)
-    vi.mocked(fetchAuditEvents).mockResolvedValue(auditPage([event(10, { supervisor_actor_id: null, supervisor_grace_seconds: null }, { supervisor_actor_id: 21, supervisor_grace_seconds: null }), bind12]))
-    await retype(user, actor(), '21'); await user.click(save())
-    expect(await screen.findByText('Supervisor: none → actor 21')).toBeInTheDocument()
+  // invariant
+  it('reloads current history after a save and discards obsolete pages', async () => {
+    await runVariants([
+      ['after binding a supervisor', async () => {
+        const { user } = await openEditor(none)
+        vi.mocked(fetchAuditEvents).mockResolvedValue(auditPage([event(10, { supervisor_actor_id: null, supervisor_grace_seconds: null }, { supervisor_actor_id: 21, supervisor_grace_seconds: null }), bind12]))
+        await retype(user, actor(), '21'); await user.click(save())
+        expect(await screen.findByText('Supervisor: none → actor 21')).toBeInTheDocument()
+      }],
+      ['with a pending older page', async () => {
+        vi.mocked(fetchAuditEvents).mockResolvedValueOnce(auditPage([bind12], 150, 1))
+        const { user } = await openEditor()
+        const slow = deferred<ReturnType<typeof auditPage>>()
+        vi.mocked(fetchAuditEvents).mockReturnValueOnce(slow.promise)
+        await user.click(screen.getByRole('button', { name: 'Load older history' }))
+        vi.mocked(fetchAuditEvents).mockResolvedValue(auditPage([event(10, { supervisor_actor_id: 12, supervisor_grace_seconds: null }, { supervisor_actor_id: 12, supervisor_grace_seconds: 900 }), bind12]))
+        await retype(user, grace(), '900'); await user.click(save())
+        expect(await screen.findByText('Grace: default → 900 seconds')).toBeInTheDocument()
+        slow.resolve(auditPage([event(3, { supervisor_actor_id: null, supervisor_grace_seconds: null }, { supervisor_actor_id: 3, supervisor_grace_seconds: null })], 150, 2)); await flush()
+        expect(screen.queryByText('Supervisor: none → actor 3')).not.toBeInTheDocument()
+      }],
+    ])
   })
 
+  // invariant
   it('does not call an unreadable history empty', async () => {
     vi.mocked(fetchAuditEvents).mockRejectedValue(new Error('audit unavailable'))
     await openEditor()
@@ -194,12 +262,14 @@ describe('the supervisor binding editor', () => {
     expect(screen.queryByText('No changes recorded yet.')).not.toBeInTheDocument()
   })
 
+  // invariant
   it('says "No changes recorded yet." only after a successful read with no events', async () => {
     vi.mocked(fetchAuditEvents).mockResolvedValue(auditPage([]))
     await openEditor()
     expect(screen.getByText('No changes recorded yet.')).toBeInTheDocument()
   })
 
+  // invariant
   it('keeps a typed actor id when the binding refreshes in the background, and lets the untouched grace follow', async () => {
     const { user, view, refresh } = await openEditor()
     await retype(user, actor(), '31')
@@ -208,16 +278,7 @@ describe('the supervisor binding editor', () => {
     expect(actor()).toHaveValue('31'); expect(grace()).toHaveValue('600')
   })
 
-  it('disables the grace field while the default is chosen, and enables it again when it is not', async () => {
-    const { user } = await openEditor()
-    await user.click(useDefault())
-    expect(grace()).toBeDisabled()
-    await user.click(useDefault())
-    await retype(user, grace(), '700')
-    expect(useDefault()).not.toBeChecked(); expect(grace()).toBeEnabled()
-    expect(grace()).toHaveValue('700')
-  })
-
+  // invariant
   it('locks the fields while a save runs, and unlocks them after', async () => {
     const slow = deferred<SupervisorObservation>()
     vi.mocked(updateTeamSupervisor).mockReturnValueOnce(slow.promise)
@@ -229,34 +290,44 @@ describe('the supervisor binding editor', () => {
     await waitFor(() => expect(grace()).toBeEnabled())
   })
 
-  it('does not let a save from an older session touch the new one', async () => {
-    const old = deferred<SupervisorObservation>()
-    vi.mocked(updateTeamSupervisor).mockReturnValueOnce(old.promise)
-    const { user } = await openEditor()
-    await retype(user, grace(), '900'); await user.click(save())
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledTimes(1))
-    await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit supervisor binding for Alpha' }))
-    await screen.findByRole('dialog', { name: 'Supervisor binding' }); await flush()
-    await retype(user, actor(), '41')
-    const reads = vi.mocked(fetchAuditEvents).mock.calls.length
-    old.reject(new Error('supervisor_binding_changed')); await flush()
-    expect(actor()).toHaveValue('41')
-    expect(screen.queryByText(/binding changed/)).not.toBeInTheDocument()
-    expect(fetchAuditEvents).toHaveBeenCalledTimes(reads)
+  // invariant
+  it('isolates an older save response from the new binding draft and history', async () => {
+    await runVariants([
+      ['old save conflicts', async () => {
+        const old = deferred<SupervisorObservation>()
+        vi.mocked(updateTeamSupervisor).mockReturnValueOnce(old.promise)
+        const { user } = await openEditor()
+        await retype(user, grace(), '900'); await user.click(save())
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledTimes(1))
+        await user.keyboard('{Escape}')
+        await user.click(screen.getByRole('button', { name: 'Edit supervisor binding for Alpha' }))
+        await screen.findByRole('dialog', { name: 'Supervisor binding' }); await flush()
+        await retype(user, actor(), '41')
+        const reads = vi.mocked(fetchAuditEvents).mock.calls.length
+        old.reject(new Error('supervisor_binding_changed')); await flush()
+        expect(actor()).toHaveValue('41')
+        expect(screen.queryByText(/binding changed/)).not.toBeInTheDocument()
+        expect(fetchAuditEvents).toHaveBeenCalledTimes(reads)
+      }],
+      ['old save succeeds', async () => {
+        const old = deferred<SupervisorObservation>()
+        vi.mocked(updateTeamSupervisor).mockReturnValueOnce(old.promise)
+        const { user } = await openEditor()
+        await retype(user, grace(), '900'); await user.click(save())
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledTimes(1))
+        await user.keyboard('{Escape}')
+        await user.click(screen.getByRole('button', { name: 'Edit supervisor binding for Alpha' }))
+        await screen.findByRole('dialog', { name: 'Supervisor binding' }); await flush()
+        await retype(user, actor(), '41')
+        const reads = vi.mocked(fetchAuditEvents).mock.calls.length
+        old.resolve(bound); await flush()
+        expect(actor()).toHaveValue('41')
+        expect(fetchAuditEvents).toHaveBeenCalledTimes(reads)
+      }],
+    ])
   })
 
-  it('asks for each older page once, even after a double click, and drops an answer from an older load', async () => {
-    vi.mocked(fetchAuditEvents).mockResolvedValueOnce(auditPage([bind12], 150, 1))
-    const { user } = await openEditor()
-    const slow = deferred<ReturnType<typeof auditPage>>()
-    vi.mocked(fetchAuditEvents).mockReturnValueOnce(slow.promise)
-    await user.dblClick(screen.getByRole('button', { name: 'Load older history' }))
-    expect(fetchAuditEvents).toHaveBeenCalledTimes(2)
-    slow.resolve(auditPage([bind12], 150, 2)); await flush()
-    expect(screen.getAllByText('Supervisor: none → actor 12')).toHaveLength(1)
-  })
-
+  // invariant
   it('forgets the old page cursor when it reopens, and offers older history only after a successful read', async () => {
     vi.mocked(fetchAuditEvents).mockResolvedValueOnce(auditPage([bind12], 150, 1))
     const { user } = await openEditor()
@@ -268,22 +339,7 @@ describe('the supervisor binding editor', () => {
     expect(screen.queryByRole('button', { name: 'Load older history' })).not.toBeInTheDocument()
   })
 
-  it('does not let an older save that succeeds reset the new draft', async () => {
-    const old = deferred<SupervisorObservation>()
-    vi.mocked(updateTeamSupervisor).mockReturnValueOnce(old.promise)
-    const { user } = await openEditor()
-    await retype(user, grace(), '900'); await user.click(save())
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledTimes(1))
-    await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit supervisor binding for Alpha' }))
-    await screen.findByRole('dialog', { name: 'Supervisor binding' }); await flush()
-    await retype(user, actor(), '41')
-    const reads = vi.mocked(fetchAuditEvents).mock.calls.length
-    old.resolve(bound); await flush()
-    expect(actor()).toHaveValue('41')
-    expect(fetchAuditEvents).toHaveBeenCalledTimes(reads)
-  })
-
+  // invariant
   it('keeps the new session locked while its own save runs, when an older save ends first', async () => {
     const old = deferred<SupervisorObservation>(), current = deferred<SupervisorObservation>()
     vi.mocked(updateTeamSupervisor).mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
@@ -301,19 +357,7 @@ describe('the supervisor binding editor', () => {
     await waitFor(() => expect(grace()).toBeEnabled())
   })
 
-  it('drops an older history page that arrives after a newer first page', async () => {
-    vi.mocked(fetchAuditEvents).mockResolvedValueOnce(auditPage([bind12], 150, 1))
-    const { user } = await openEditor()
-    const slow = deferred<ReturnType<typeof auditPage>>()
-    vi.mocked(fetchAuditEvents).mockReturnValueOnce(slow.promise)
-    await user.click(screen.getByRole('button', { name: 'Load older history' }))
-    vi.mocked(fetchAuditEvents).mockResolvedValue(auditPage([event(10, { supervisor_actor_id: 12, supervisor_grace_seconds: null }, { supervisor_actor_id: 12, supervisor_grace_seconds: 900 }), bind12]))
-    await retype(user, grace(), '900'); await user.click(save())
-    expect(await screen.findByText('Grace: default → 900 seconds')).toBeInTheDocument()
-    slow.resolve(auditPage([event(3, { supervisor_actor_id: null, supervisor_grace_seconds: null }, { supervisor_actor_id: 3, supervisor_grace_seconds: null })], 150, 2)); await flush()
-    expect(screen.queryByText('Supervisor: none → actor 3')).not.toBeInTheDocument()
-  })
-
+  // invariant
   it('fails closed: with no binding version from the server, every write is off and none is sent', async () => {
     const { user } = await openEditor({ ...bound, binding_version: undefined })
     expect(screen.getByText(/Changes are off: this server does not report a binding version/)).toBeInTheDocument()
@@ -325,6 +369,7 @@ describe('the supervisor binding editor', () => {
     expect(screen.getByRole('region', { name: 'History' })).toBeInTheDocument()
   })
 
+  // invariant
   it('fails closed when the binding could not be read, and still shows the history', async () => {
     await openEditor(null)
     expect(screen.getByText('The supervisor binding could not be read.')).toBeInTheDocument()
@@ -333,11 +378,15 @@ describe('the supervisor binding editor', () => {
     expect(await screen.findByText('Supervisor: none → actor 12')).toBeInTheDocument()
   })
 
-  it('marks a draft stale when the binding version changes during the edit, and resets it on request', async () => {
+  // invariant
+  it('keeps an edited draft stale across version change and typing until the operator resets it', async () => {
     const { user, view, refresh } = await openEditor()
     await retype(user, grace(), '900')
     view.rerender(<Harness observation={{ ...none, binding_version: 5 }} refresh={refresh} />)
     await flush()
+    expect(screen.getByText('The binding changed while you edited. Review the current binding.')).toBeInTheDocument()
+    expect(save()).toBeDisabled()
+    await user.type(grace(), '5')
     expect(screen.getByText('The binding changed while you edited. Review the current binding.')).toBeInTheDocument()
     expect(save()).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Review the current binding' }))
@@ -348,16 +397,7 @@ describe('the supervisor binding editor', () => {
     await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 12, expected_binding_version: 5, expected_team_context_key: 'team:1:k7' }, 'director-key'))
   })
 
-  it('keeps a stale draft stale when the operator keeps typing', async () => {
-    const { user, view, refresh } = await openEditor()
-    await retype(user, grace(), '900')
-    view.rerender(<Harness observation={{ ...bound, binding_version: 5 }} refresh={refresh} />)
-    await flush()
-    await user.type(grace(), '5')
-    expect(screen.getByText('The binding changed while you edited. Review the current binding.')).toBeInTheDocument()
-    expect(save()).toBeDisabled()
-  })
-
+  // invariant
   it('follows a changed version without a draft, and sends the new version', async () => {
     const { user, view, refresh } = await openEditor()
     view.rerender(<Harness observation={{ ...bound, grace_seconds: 600, binding_version: 6 }} refresh={refresh} />)
@@ -367,20 +407,35 @@ describe('the supervisor binding editor', () => {
     await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: 300, expected_binding_version: 6, expected_team_context_key: 'team:1:k7' }, 'director-key'))
   })
 
-  it('does not let a removal confirmation survive a changed binding', async () => {
-    const { user, view, refresh } = await openEditor()
-    await user.click(screen.getByRole('button', { name: 'Remove the supervisor' }))
-    expect(screen.getByRole('button', { name: 'Remove' })).toBeInTheDocument()
-    view.rerender(<Harness observation={{ ...bound, actor_id: 12, address: { actor_id: 12, address: 'new@example', display_name: 'New supervisor' }, binding_version: 5 }} refresh={refresh} />)
-    await flush()
-    expect(screen.queryByRole('button', { name: 'Remove' })).not.toBeInTheDocument()
-    expect(screen.getByText('The binding changed, so the removal was not confirmed.')).toBeInTheDocument()
-    expect(updateTeamSupervisor).not.toHaveBeenCalled()
-    await user.click(screen.getByRole('button', { name: 'Remove the supervisor' }))
-    await user.click(screen.getByRole('button', { name: 'Remove' }))
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: null, expected_binding_version: 5, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+  // invariant
+  it('invalidates a removal confirmation when binding identity changes', async () => {
+    await runVariants([
+      ['binding version changes', async () => {
+        const { user, view, refresh } = await openEditor()
+        await user.click(screen.getByRole('button', { name: 'Remove the supervisor' }))
+        expect(screen.getByRole('button', { name: 'Remove' })).toBeInTheDocument()
+        view.rerender(<Harness observation={{ ...bound, actor_id: 12, address: { actor_id: 12, address: 'new@example', display_name: 'New supervisor' }, binding_version: 5 }} refresh={refresh} />)
+        await flush()
+        expect(screen.queryByRole('button', { name: 'Remove' })).not.toBeInTheDocument()
+        expect(screen.getByText('The binding changed, so the removal was not confirmed.')).toBeInTheDocument()
+        expect(updateTeamSupervisor).not.toHaveBeenCalled()
+        await user.click(screen.getByRole('button', { name: 'Remove the supervisor' }))
+        await user.click(screen.getByRole('button', { name: 'Remove' }))
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: null, expected_binding_version: 5, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+      }],
+      ['team context key changes', async () => {
+        const { user, view, refresh } = await openEditor()
+        await user.click(screen.getByRole('button', { name: 'Remove the supervisor' }))
+        view.rerender(<Harness observation={{ ...bound, team_context_key: 'team:1:k9' }} refresh={refresh} />)
+        await flush()
+        expect(screen.queryByRole('button', { name: 'Remove' })).not.toBeInTheDocument()
+        expect(screen.getByText('The binding changed, so the removal was not confirmed.')).toBeInTheDocument()
+        expect(updateTeamSupervisor).not.toHaveBeenCalled()
+      }],
+    ])
   })
 
+  // invariant
   it('on a conflict from the server, refreshes the binding and drops the draft', async () => {
     vi.mocked(updateTeamSupervisor).mockRejectedValueOnce(new Error('supervisor_binding_changed'))
     const { user, refresh } = await openEditor()
@@ -390,14 +445,18 @@ describe('the supervisor binding editor', () => {
     expect(grace()).toHaveValue('1800')
   })
 
-  it.each([undefined, null, ''])('fails closed when the team key is %s', async (key) => {
-    const { user } = await openEditor({ ...bound, team_context_key: key })
-    expect(screen.getByText(/Changes are off: this server does not report a binding version and a team key/)).toBeInTheDocument()
-    expect(save()).toBeDisabled(); expect(screen.getByRole('button', { name: 'Remove the supervisor' })).toBeDisabled()
-    await user.click(save())
-    expect(updateTeamSupervisor).not.toHaveBeenCalled()
+  // invariant
+  it('fails closed for missing or empty team keys', async () => {
+    await runVariants([undefined, null, ''].map(key => [JSON.stringify(key) ?? 'missing', async () => {
+      const { user } = await openEditor({ ...bound, team_context_key: key })
+      expect(screen.getByText(/Changes are off: this server does not report a binding version and a team key/)).toBeInTheDocument()
+      expect(save()).toBeDisabled(); expect(screen.getByRole('button', { name: 'Remove the supervisor' })).toBeDisabled()
+      await user.click(save())
+      expect(updateTeamSupervisor).not.toHaveBeenCalled()
+    }] as const))
   })
 
+  // invariant
   it('marks a draft stale when only the team key changes: the same version numbers in a replacement team', async () => {
     const { user, view, refresh } = await openEditor()
     await retype(user, grace(), '900')
@@ -410,16 +469,7 @@ describe('the supervisor binding editor', () => {
     await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 7, grace_seconds: 950, expected_binding_version: 4, expected_team_context_key: 'team:1:k8' }, 'director-key'))
   })
 
-  it('does not let a removal confirmation survive a replacement team with the same version', async () => {
-    const { user, view, refresh } = await openEditor()
-    await user.click(screen.getByRole('button', { name: 'Remove the supervisor' }))
-    view.rerender(<Harness observation={{ ...bound, team_context_key: 'team:1:k9' }} refresh={refresh} />)
-    await flush()
-    expect(screen.queryByRole('button', { name: 'Remove' })).not.toBeInTheDocument()
-    expect(screen.getByText('The binding changed, so the removal was not confirmed.')).toBeInTheDocument()
-    expect(updateTeamSupervisor).not.toHaveBeenCalled()
-  })
-
+  // invariant
   it('does not call a history empty while older pages are not read', async () => {
     vi.mocked(fetchAuditEvents).mockResolvedValueOnce(auditPage([], 150, 1))
     const { user } = await openEditor()
@@ -436,6 +486,7 @@ describe('the Edit supervisor button on the team header', () => {
   beforeEach(() => resetFactoryReads())
   afterEach(() => vi.unstubAllGlobals())
 
+  // invariant
   it('opens the editor from the Supervisor line of the team', async () => {
     const summary = { preset_id: 1, description: null, parent_issue_url: null, supervisor: 'none', supervisor_observation: bound, checked_at: '2026-11-26T08:00:00Z', valid_until: '2026-11-26T08:01:00Z' }
     fixtureFetch((path) => (path === 'agent-teams/presets/1/summary' ? jsonResponse(summary) : jsonResponse({ detail: 'x' }, 404)))

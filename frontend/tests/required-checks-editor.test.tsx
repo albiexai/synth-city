@@ -1,5 +1,5 @@
 import { MemoryRouter } from 'react-router-dom'
-import { act, fireEvent, render as renderUi, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render as renderUi, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RepositorySettings } from '../src/features/agent-teams/RepositorySettings'
@@ -54,14 +54,34 @@ const save = () => screen.getByRole('button', { name: 'Save' })
 const reason = () => screen.getByLabelText('Reason')
 const type = async (user: ReturnType<typeof userEvent.setup>, input: HTMLElement, text: string) => { await user.clear(input); if (text) await user.type(input, text) }
 
-beforeEach(() => {
+function resetEditorFixture() {
   setOperatorToken('director-key')
   vi.mocked(updateTeamGithubDeliveryPolicy).mockReset().mockResolvedValue({ scope_id: 2, revision: 5, policy: policy() })
   vi.mocked(fetchDeliveryPolicyHistory).mockReset().mockResolvedValue({ events: [event(7, 4, [check('Unit tests'), check('Lint')])] })
-})
+}
+
+beforeEach(resetEditorFixture)
+
+async function runVariants(rows: readonly (readonly [label: string, run: () => Promise<void>])[]) {
+  const failures: { label: string; error: unknown }[] = []
+  for (const [label, run] of rows) {
+    resetEditorFixture()
+    try {
+      await run()
+    } catch (error) {
+      failures.push({ label, error })
+    } finally {
+      cleanup()
+      clearOperatorToken()
+    }
+  }
+  expect(failures).toEqual([])
+}
+
 afterEach(() => clearOperatorToken())
 
 describe('the required checks section', () => {
+  // invariant
   it('lists the checks and the policy revision, and says so when none is named', () => {
     const { unmount } = render(view())
     const section = screen.getByRole('region', { name: 'Required checks' })
@@ -73,14 +93,7 @@ describe('the required checks section', () => {
     expect(screen.getByText(/None named\. A head with no check runs is not green/)).toBeInTheDocument()
   })
 
-  it('opens the editor with the current checks and the history', async () => {
-    await openEditor()
-    expect(name(1)).toHaveValue('Unit tests')
-    expect(app(2)).toHaveValue('github-actions')
-    expect(fetchDeliveryPolicyHistory).toHaveBeenCalledWith(2, 'director-key')
-    expect(screen.getByText(/Revision 4/)).toBeInTheDocument()
-  })
-
+  // invariant
   it('refuses to edit when the server sends no delivery policy', async () => {
     await openEditor({ delivery_policy: undefined, delivery_policy_revision: undefined })
     expect(screen.getByText(/did not send the delivery policy/)).toBeInTheDocument()
@@ -89,6 +102,7 @@ describe('the required checks section', () => {
 })
 
 describe('the server rules, shown before a save', () => {
+  // invariant
   it('refuses an empty name', async () => {
     const { user } = await openEditor()
     await type(user, name(1), '')
@@ -99,25 +113,13 @@ describe('the server rules, shown before a save', () => {
     expect(updateTeamGithubDeliveryPolicy).not.toHaveBeenCalled()
   })
 
-  it('refuses an app that is not lowercase letters, digits and hyphens, and an empty app', async () => {
+  // invariant
+  it('checks the app format, required value and character limit', async () => {
     const { user } = await openEditor()
     await type(user, app(1), 'My App')
     expect(screen.getByText(/lowercase letters, digits and hyphens/)).toBeInTheDocument()
     await type(user, app(1), '')
     expect(screen.getByText('Enter an app.')).toBeInTheDocument()
-  })
-
-  it('refuses names and apps that are too long', async () => {
-    await openEditor()
-    fireEvent.change(name(1), { target: { value: 'x'.repeat(201) } })
-    expect(screen.getByText(/at most 200 characters/)).toBeInTheDocument()
-    fireEvent.change(name(1), { target: { value: 'Unit tests' } })
-    fireEvent.change(app(1), { target: { value: 'a'.repeat(101) } })
-    expect(screen.getByText(/at most 100 characters/)).toBeInTheDocument()
-  })
-
-  it('judges an app by its characters, not by UTF-16 units', async () => {
-    await openEditor()
     fireEvent.change(app(1), { target: { value: '\u{1F9EA}'.repeat(60) } }) // 120 UTF-16 units, 60 characters
     expect(screen.getByText(/lowercase letters, digits and hyphens/)).toBeInTheDocument()
     expect(screen.queryByText(/at most 100 characters/)).not.toBeInTheDocument()
@@ -125,6 +127,7 @@ describe('the server rules, shown before a save', () => {
     expect(screen.getByText(/at most 100 characters/)).toBeInTheDocument()
   })
 
+  // invariant
   it('refuses a duplicate name and app, but accepts the same name with another app', async () => {
     const { user } = await openEditor()
     await type(user, name(2), 'Unit tests')
@@ -133,6 +136,7 @@ describe('the server rules, shown before a save', () => {
     expect(screen.queryByText('This name and app are already in the list.')).not.toBeInTheDocument()
   })
 
+  // invariant
   it('refuses more than 32 checks and stops the Add button at 32', async () => {
     const many = Array.from({ length: 32 }, (_, index) => check(`Check ${index}`))
     const { user, rerender } = await openEditor({ delivery_policy: policy(many) })
@@ -143,6 +147,7 @@ describe('the server rules, shown before a save', () => {
     expect(screen.getByText(/at most 32 required checks/)).toBeInTheDocument()
   })
 
+  // invariant
   it('refuses an empty list while the broad checks run on hosted CI', async () => {
     const { user } = await openEditor({ delivery_policy: policy([check('Only check')]) })
     await user.click(screen.getByRole('button', { name: 'Remove check 1' }))
@@ -153,6 +158,7 @@ describe('the server rules, shown before a save', () => {
     expect(updateTeamGithubDeliveryPolicy).not.toHaveBeenCalled()
   })
 
+  // invariant
   it('allows an empty list when the broad checks run locally', async () => {
     const { user } = await openEditor({ delivery_policy: policy([check('Only check')], { broad_checks: 'local' }) })
     await user.click(screen.getByRole('button', { name: 'Remove check 1' }))
@@ -160,7 +166,8 @@ describe('the server rules, shown before a save', () => {
     expect(screen.getByText(/No required checks\. A head with no check runs is not green/)).toBeInTheDocument()
   })
 
-  it('needs a reason and a change', async () => {
+  // invariant
+  it('requires a reason and a change before saving the reordered list', async () => {
     const { user } = await openEditor()
     await user.click(save()) // nothing was touched: the Save button waits for a change
     expect(updateTeamGithubDeliveryPolicy).not.toHaveBeenCalled()
@@ -172,12 +179,22 @@ describe('the server rules, shown before a save', () => {
     await user.click(save())
     expect(await screen.findByText('No change to save.')).toBeInTheDocument()
     expect(updateTeamGithubDeliveryPolicy).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Move check 2 up' }))
+    await type(user, reason(), 'Lint first')
+    await user.click(save())
+    await waitFor(() => expect(updateTeamGithubDeliveryPolicy).toHaveBeenCalled())
+    expect(vi.mocked(updateTeamGithubDeliveryPolicy).mock.calls[0][1].policy.required_checks).toEqual([check('Lint'), check('Unit tests')])
   })
 })
 
 describe('saving', () => {
-  it('sends the whole policy with only the list changed, the revision and the reason', async () => {
+  // invariant
+  it('loads the current policy, saves the edited list and shows the history', async () => {
     const { user, refresh } = await openEditor()
+    expect(name(1)).toHaveValue('Unit tests')
+    expect(app(2)).toHaveValue('github-actions')
+    expect(fetchDeliveryPolicyHistory).toHaveBeenCalledWith(2, 'director-key')
+    expect(screen.getByText(/Revision 4/)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Add a check' }))
     await type(user, name(3), '  End-to-end tests ')
     await user.click(screen.getByRole('button', { name: 'Move check 3 up' }))
@@ -199,15 +216,7 @@ describe('saving', () => {
     expect(fetchDeliveryPolicyHistory).toHaveBeenCalledTimes(2)
   })
 
-  it('sends a reordered list in its new order', async () => {
-    const { user } = await openEditor()
-    await user.click(screen.getByRole('button', { name: 'Move check 2 up' }))
-    await type(user, reason(), 'Lint first')
-    await user.click(save())
-    await waitFor(() => expect(updateTeamGithubDeliveryPolicy).toHaveBeenCalled())
-    expect(vi.mocked(updateTeamGithubDeliveryPolicy).mock.calls[0][1].policy.required_checks).toEqual([check('Lint'), check('Unit tests')])
-  })
-
+  // invariant
   it('sends one request for two clicks, and locks the fields while it runs', async () => {
     const pending = deferred<{ scope_id: number; revision: number; policy: DeliveryPolicy }>()
     vi.mocked(updateTeamGithubDeliveryPolicy).mockReturnValue(pending.promise)
@@ -221,16 +230,12 @@ describe('saving', () => {
     await act(async () => { pending.resolve({ scope_id: 2, revision: 5, policy: policy() }) })
   })
 
-  it('keeps an unsaved draft when the page refreshes the repository in the background', async () => {
+  // invariant
+  it('keeps the draft through a refresh and blocks it when the revision changes', async () => {
     const { user, rerender } = await openEditor()
     await type(user, name(1), 'Renamed tests')
     rerender({ delivery_policy: policy(), delivery_policy_revision: 4, updated_at: '2026-11-27T10:00:00Z' })
     expect(name(1)).toHaveValue('Renamed tests')
-  })
-
-  it('shows a stale revision and keeps nothing saved when the policy changed under the draft', async () => {
-    const { user, rerender } = await openEditor()
-    await type(user, name(1), 'Renamed tests')
     rerender({ delivery_policy: policy([check('Other')]), delivery_policy_revision: 5 })
     expect(screen.getByText(/The policy changed on the server \(revision 4 to 5\)/)).toBeInTheDocument()
     expect(save()).toBeDisabled()
@@ -240,22 +245,7 @@ describe('saving', () => {
     expect(updateTeamGithubDeliveryPolicy).not.toHaveBeenCalled()
   })
 
-  it('explains a 409 from the server and reads the repository again', async () => {
-    vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValue(new ApiHttpError('delivery_policy_revision_changed', 409))
-    const { user, refresh } = await openEditor()
-    await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
-    await type(user, reason(), 'Drop lint')
-    await user.click(save())
-    expect(await screen.findByText(/the policy changed on the server, so nothing was saved/i)).toBeInTheDocument()
-    await waitFor(() => expect(refresh).toHaveBeenCalled())
-    // revision 4 is known to be out of date, so the editor waits for a newer one
-    expect(screen.getByText(/The current policy is not available yet/)).toBeInTheDocument()
-    expect(name(1)).toBeDisabled()
-    refresh.mockClear()
-    await user.click(screen.getByRole('button', { name: 'Read again' }))
-    expect(refresh).toHaveBeenCalledTimes(1)
-  })
-
+  // invariant
   it('shows another server error as it is', async () => {
     vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValue(new Error('Hosted broad checks need required check identities.'))
     const { user } = await openEditor()
@@ -265,6 +255,7 @@ describe('saving', () => {
     expect(await screen.findByText('Hosted broad checks need required check identities.')).toBeInTheDocument()
   })
 
+  // invariant
   it('reconciles a save that finishes after a reopen, and keeps the new draft but marks it stale', async () => {
     const pending = deferred<{ scope_id: number; revision: number; policy: DeliveryPolicy }>()
     vi.mocked(updateTeamGithubDeliveryPolicy).mockReturnValue(pending.promise)
@@ -291,6 +282,7 @@ describe('saving', () => {
 })
 
 describe('the history', () => {
+  // invariant
   it('shows each change from the one before, an order change, an unchanged list and an attempt adoption', async () => {
     vi.mocked(fetchDeliveryPolicyHistory).mockResolvedValue({ events: [
       event(12, 8, [check('Lint'), check('Unit tests')], { reason: 'Reorder', actor: 'director' }),
@@ -306,12 +298,14 @@ describe('the history', () => {
     expect(screen.getByText(/director/)).toBeInTheDocument()
   })
 
+  // invariant
   it('says that nothing was recorded only after a successful read', async () => {
     vi.mocked(fetchDeliveryPolicyHistory).mockResolvedValue({ events: [] })
     await openEditor()
     expect(screen.getByText('No changes recorded yet.')).toBeInTheDocument()
   })
 
+  // invariant
   it('says that the history is not available when the read fails, and does not call it empty', async () => {
     vi.mocked(fetchDeliveryPolicyHistory).mockRejectedValue(new Error('boom'))
     await openEditor()
@@ -323,7 +317,8 @@ describe('the history', () => {
 })
 
 describe('answers that arrive late or out of order (V1 review 106)', () => {
-  it('keeps the confirmed list and revision when the repository read still shows the old policy', async () => {
+  // invariant
+  it('keeps the confirmed policy across an older repository read and reopen', async () => {
     vi.mocked(updateTeamGithubDeliveryPolicy).mockResolvedValue({ scope_id: 2, revision: 5, policy: policy([check('Unit tests')]) })
     const { user, refresh, rerender } = await openEditor() // revision 4: Unit tests, Lint
     await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
@@ -332,6 +327,11 @@ describe('answers that arrive late or out of order (V1 review 106)', () => {
     await waitFor(() => expect(refresh).toHaveBeenCalled())
     // the refresh answered with the old scope, so the dialog still gets revision 4 and the removed check
     expect(name(1)).toHaveValue('Unit tests')
+    expect(screen.queryByLabelText('Check 2 name')).not.toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('button', { name: 'Edit required checks for example/project' }))
+    await screen.findByText('History')
+    await flush()
     expect(screen.queryByLabelText('Check 2 name')).not.toBeInTheDocument()
     // the next edit starts from the confirmed revision, not from the old one
     await user.click(screen.getByRole('button', { name: 'Add a check' }))
@@ -345,7 +345,8 @@ describe('answers that arrive late or out of order (V1 review 106)', () => {
     expect(name(2)).toHaveValue('End-to-end tests')
   })
 
-  it('keeps a draft blocked after a 409, and never sends a second save on the rejected revision', async () => {
+  // invariant
+  it('explains a conflict and blocks a rejected revision until a newer one arrives', async () => {
     vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValue(new ApiHttpError('delivery_policy_revision_changed', 409))
     const { user, refresh, rerender } = await openEditor() // the mocked refresh changes nothing: revision 4 stays
     await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
@@ -355,6 +356,10 @@ describe('answers that arrive late or out of order (V1 review 106)', () => {
     await waitFor(() => expect(refresh).toHaveBeenCalled())
     expect(save()).toBeDisabled()
     expect(screen.queryByLabelText('Check 2 name')).not.toBeInTheDocument() // the draft is still there
+    expect(screen.getByText(/the policy changed on the server, so nothing was saved/i)).toBeInTheDocument()
+    refresh.mockClear()
+    await user.click(screen.getByRole('button', { name: 'Read again' }))
+    expect(refresh).toHaveBeenCalledTimes(1)
     await user.click(screen.getByRole('button', { name: 'Discard my changes' }))
     // the read still shows revision 4, which is known to be out of date: the list is read-only
     expect(screen.getByText(/The current policy is not available yet/)).toBeInTheDocument()
@@ -374,6 +379,7 @@ describe('answers that arrive late or out of order (V1 review 106)', () => {
     expect(vi.mocked(updateTeamGithubDeliveryPolicy).mock.calls[1][1].expected_revision).toBe(5)
   })
 
+  // invariant
   it('keeps the draft blocked after a 409 when the refresh fails too, and offers Read again', async () => {
     vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValue(new ApiHttpError('delivery_policy_revision_changed', 409))
     const refresh = vi.fn().mockRejectedValue(new Error('offline'))
@@ -387,6 +393,7 @@ describe('answers that arrive late or out of order (V1 review 106)', () => {
     expect(screen.getByRole('button', { name: 'Read again' })).toBeInTheDocument()
   })
 
+  // invariant
   it('keeps the newest confirmed policy when an older save answers last', async () => {
     const first = deferred<{ scope_id: number; revision: number; policy: DeliveryPolicy }>()
     const second = deferred<{ scope_id: number; revision: number; policy: DeliveryPolicy }>()
@@ -409,75 +416,57 @@ describe('answers that arrive late or out of order (V1 review 106)', () => {
     expect(name(2)).toHaveValue('Lint')
   })
 
-  it('remembers a rejection that arrives after the dialog was reopened', async () => {
-    const pending = deferred<{ scope_id: number; revision: number; policy: DeliveryPolicy }>()
-    vi.mocked(updateTeamGithubDeliveryPolicy).mockReturnValue(pending.promise)
-    const { user } = await openEditor()
-    await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
-    await type(user, reason(), 'Drop lint')
-    await user.click(save())
-    await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit required checks for example/project' }))
-    await screen.findByText('History')
-    await flush()
-    expect(name(1)).toBeEnabled()
-    await act(async () => { pending.reject(new ApiHttpError('delivery_policy_revision_changed', 409)) })
-    await flush()
-    expect(screen.getByText(/The current policy is not available yet/)).toBeInTheDocument()
-    expect(name(1)).toBeDisabled()
+  // invariant
+  it('keeps a rejected revision obsolete across reopen', async () => {
+    await runVariants([
+      ['rejection after reopen', async () => {
+        const pending = deferred<{ scope_id: number; revision: number; policy: DeliveryPolicy }>()
+        vi.mocked(updateTeamGithubDeliveryPolicy).mockReturnValue(pending.promise)
+        const { user } = await openEditor()
+        await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
+        await type(user, reason(), 'Drop lint')
+        await user.click(save())
+        await user.keyboard('{Escape}')
+        await user.click(screen.getByRole('button', { name: 'Edit required checks for example/project' }))
+        await screen.findByText('History')
+        await flush()
+        expect(name(1)).toBeEnabled()
+        await act(async () => { pending.reject(new ApiHttpError('delivery_policy_revision_changed', 409)) })
+        await flush()
+        expect(screen.getByText(/The current policy is not available yet/)).toBeInTheDocument()
+        expect(name(1)).toBeDisabled()
+      }],
+      ['rejection before reopen', async () => {
+        vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValue(new ApiHttpError('delivery_policy_revision_changed', 409))
+        const { user, rerender } = await openEditor()
+        await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
+        await type(user, reason(), 'Drop lint')
+        await user.click(save())
+        await screen.findByRole('button', { name: 'Discard my changes' })
+        await user.keyboard('{Escape}')
+        await user.click(screen.getByRole('button', { name: 'Edit required checks for example/project' }))
+        await screen.findByText('History')
+        await flush()
+        expect(screen.getByText(/The current policy is not available yet/)).toBeInTheDocument()
+        expect(name(1)).toBeDisabled()
+        rerender({ delivery_policy: policy([check('Other')]), delivery_policy_revision: 5 })
+        await type(user, name(1), 'Renamed tests')
+        await type(user, reason(), 'Rename')
+        expect(save()).toBeEnabled()
+      }],
+    ])
   })
 
-  it('keeps the rejected revision obsolete when the dialog is closed and opened again', async () => {
-    vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValue(new ApiHttpError('delivery_policy_revision_changed', 409))
-    const { user, rerender } = await openEditor()
-    await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
-    await type(user, reason(), 'Drop lint')
-    await user.click(save())
-    await screen.findByRole('button', { name: 'Discard my changes' })
-    await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit required checks for example/project' }))
-    await screen.findByText('History')
-    await flush()
-    expect(screen.getByText(/The current policy is not available yet/)).toBeInTheDocument()
-    expect(name(1)).toBeDisabled()
-    rerender({ delivery_policy: policy([check('Other')]), delivery_policy_revision: 5 })
-    await type(user, name(1), 'Renamed tests')
-    await type(user, reason(), 'Rename')
-    expect(save()).toBeEnabled()
-  })
-
-  it('keeps the confirmed list when the dialog is closed and opened again before the read catches up', async () => {
-    vi.mocked(updateTeamGithubDeliveryPolicy).mockResolvedValue({ scope_id: 2, revision: 5, policy: policy([check('Unit tests')]) })
-    const { user, refresh } = await openEditor()
-    await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
-    await type(user, reason(), 'Drop lint')
-    await user.click(save())
-    await waitFor(() => expect(refresh).toHaveBeenCalled())
-    await flush()
-    await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit required checks for example/project' }))
-    await screen.findByText('History')
-    await flush()
-    expect(screen.queryByLabelText('Check 2 name')).not.toBeInTheDocument()
-  })
-
-  it('keeps the draft blocked after a 409 when the refresh fails too', async () => {
-    vi.mocked(updateTeamGithubDeliveryPolicy).mockRejectedValue(new ApiHttpError('delivery_policy_revision_changed', 409))
-    const { user, refresh } = await openEditor({}, vi.fn().mockRejectedValue(new Error('offline')))
-    await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
-    await type(user, reason(), 'Drop lint')
-    await user.click(save())
-    expect(await screen.findByRole('button', { name: 'Discard my changes' })).toBeInTheDocument()
-    await waitFor(() => expect(refresh).toHaveBeenCalled())
-    expect(save()).toBeDisabled()
-  })
 })
 
 describe('the length limits count characters, as the server does', () => {
   const tubes = (count: number) => '\u{1F9EA}'.repeat(count) // one code point, two UTF-16 units
 
+  // invariant
   it('accepts a check name of 200 emoji and refuses 201', async () => {
     await openEditor()
+    fireEvent.change(name(1), { target: { value: 'x'.repeat(201) } })
+    expect(screen.getByText(/at most 200 characters/)).toBeInTheDocument()
     fireEvent.change(name(1), { target: { value: tubes(101) } }) // 202 UTF-16 units, 101 characters
     expect(screen.queryByText(/at most 200 characters/)).not.toBeInTheDocument()
     fireEvent.change(name(1), { target: { value: tubes(200) } })
@@ -486,6 +475,7 @@ describe('the length limits count characters, as the server does', () => {
     expect(screen.getByText(/at most 200 characters/)).toBeInTheDocument()
   })
 
+  // invariant
   it('accepts a reason of 1000 emoji, sends it whole, and refuses 1001', async () => {
     const { user } = await openEditor()
     await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
