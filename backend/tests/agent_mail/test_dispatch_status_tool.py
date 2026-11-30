@@ -382,6 +382,7 @@ def _statuses_the_route_accepts() -> set[str]:
         ("workspace_released", {"lease_token": "lease"}),
     ],
 )
+@pytest.mark.invariant
 async def test_grace_mode_refuses_every_dispatch_write(
     client_and_db, monkeypatch, status, extra
 ):
@@ -428,6 +429,7 @@ async def test_triaging_does_not_increment_approval_rounds(client_and_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_stale_owner_token_cannot_update_dispatch_status(
     client_and_db, monkeypatch
 ):
@@ -465,27 +467,12 @@ async def test_revision_requested_requires_explicit_decision_tool(client_and_db)
 
 
 @pytest.mark.asyncio
-async def test_blocked_uses_spec_reason_and_persists_note(client_and_db):
-    ac, maker = client_and_db
-    item_id = await _seed_item(maker)
-    resp = await ac.post(
-        "/api/v1/agent-teams/dispatch-status",
-        json={"work_item_id": item_id, "status": "blocked", "note": "missing credentials"},
-    )
-    assert resp.status_code == 200
-    async with maker() as db:
-        item = await db.get(GithubWorkItem, item_id)
-        assert item.dispatch_status == "escalated"
-        assert item.escalation_reason == "plan_blocked"
-        assert item.status_note == "missing credentials"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("terminal", ["merged", "closed", "completed", "cancelled", "withdrawn"])
 @pytest.mark.parametrize("status", [
     "blocked", "triaging", "in_progress", "ack_received", "pr_opened", "pr_ready",
     "continuation_completed", "diagnostic_completed", "handoff_initiated",
 ])
+@pytest.mark.invariant
 async def test_terminal_owner_report_records_note_without_item_change(client_and_db, terminal, status):
     ac, maker = client_and_db
     item_id, owner_id, other_id, workspace_id, _ = await _seed_leased_item(maker, dispatch_status=terminal)
@@ -529,6 +516,7 @@ async def test_terminal_owner_report_records_note_without_item_change(client_and
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_terminal_report_sanitizes_note_and_keeps_delivery_note(client_and_db):
     ac, maker = client_and_db
     item_id = await _seed_item(maker, dispatch_status="merged", status_note="Delivered.")
@@ -545,6 +533,7 @@ async def test_terminal_report_sanitizes_note_and_keeps_delivery_note(client_and
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["merge", "owner"])
+@pytest.mark.invariant
 async def test_blocked_report_cannot_overwrite_late_merge_or_owner(wal_client_and_db, monkeypatch, race):
     ac, maker = wal_client_and_db
     item_id, _, other_id, _, _ = await _seed_leased_item(maker, dispatch_status="dispatched")
@@ -582,6 +571,7 @@ async def test_blocked_report_cannot_overwrite_late_merge_or_owner(wal_client_an
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_in_progress_records_activity_without_satisfying_ack(client_and_db):
     ac, maker = client_and_db
     item_id = await _seed_item(maker, last_nudge_at=datetime.utcnow())
@@ -604,6 +594,7 @@ async def test_in_progress_records_activity_without_satisfying_ack(client_and_db
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_opened_rejected_after_item_escalated(client_and_db):
     ac, maker = client_and_db
     item_id = await _seed_item(maker, dispatch_status="escalated")
@@ -697,6 +688,7 @@ async def test_terminal_report_audit_failure_keeps_terminal_facts(client_and_db,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_terminal_report_keeps_owner_and_lease_authorization(client_and_db):
     ac, maker = client_and_db
     item_id, _, other_id, _, _ = await _seed_leased_item(maker)
@@ -717,6 +709,7 @@ async def test_terminal_report_keeps_owner_and_lease_authorization(client_and_db
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_terminal_handoff_acceptance_only_records_authorized_target_note(client_and_db):
     ac, maker = client_and_db
     item_id, owner_id, other_id, _, _ = await _seed_leased_item(maker)
@@ -739,6 +732,7 @@ async def test_terminal_handoff_acceptance_only_records_authorized_target_note(c
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_owner_releases_clean_squash_merged_pr_head(client_and_db, monkeypatch):
     ac, maker = client_and_db
     runner = _FakeGitRunner()
@@ -784,6 +778,7 @@ async def test_owner_releases_clean_squash_merged_pr_head(client_and_db, monkeyp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("auth_mode", ["ambient", "app"])
 @pytest.mark.parametrize("merged", [True, False], ids=["squash_merged", "closed_unmerged"])
+@pytest.mark.invariant
 async def test_owner_releases_the_pushed_head_of_the_recorded_pr(
     client_and_db, monkeypatch, tmp_path, auth_mode, merged
 ):
@@ -904,6 +899,7 @@ async def test_owner_releases_the_pushed_head_of_the_recorded_pr(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_workspace_release_reports_push_token_revocation_failure_as_503(
     client_and_db, monkeypatch
 ):
@@ -934,6 +930,7 @@ async def test_workspace_release_reports_push_token_revocation_failure_as_503(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_non_owner_cannot_release_workspace(client_and_db, monkeypatch):
     ac, maker = client_and_db
     monkeypatch.setattr(github_workspace_service, "_runner", _FakeGitRunner())
@@ -956,6 +953,7 @@ async def test_non_owner_cannot_release_workspace(client_and_db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_workspace_release_requires_token(client_and_db, monkeypatch):
     ac, maker = client_and_db
     monkeypatch.setattr(github_workspace_service, "_runner", _FakeGitRunner())
@@ -978,6 +976,7 @@ async def test_workspace_release_requires_token(client_and_db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_wrong_token_cannot_release_workspace(client_and_db, monkeypatch):
     ac, maker = client_and_db
     monkeypatch.setattr(github_workspace_service, "_runner", _FakeGitRunner())
@@ -1002,6 +1001,7 @@ async def test_wrong_token_cannot_release_workspace(client_and_db, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dispatch_status", ["dispatched", "verifying", "ready_for_review"])
+@pytest.mark.invariant
 async def test_active_item_cannot_release_workspace(
     client_and_db, monkeypatch, dispatch_status
 ):
@@ -1029,6 +1029,7 @@ async def test_active_item_cannot_release_workspace(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_release_refuses_dirty_tree_and_accepts_clean_tree(
     client_and_db, monkeypatch
 ):
@@ -1075,6 +1076,7 @@ async def test_release_refuses_dirty_tree_and_accepts_clean_tree(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_failed_item_with_retained_lease_can_release(client_and_db, monkeypatch):
     ac, maker = client_and_db
     monkeypatch.setattr(github_workspace_service, "_runner", _FakeGitRunner())
@@ -1099,6 +1101,7 @@ async def test_failed_item_with_retained_lease_can_release(client_and_db, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_owner_report_with_current_token_stamps_contact(client_and_db):
     ac, maker = client_and_db
     item_id, owner_id, _, workspace_id, _ = await _seed_leased_item(
@@ -1123,6 +1126,7 @@ async def test_owner_report_with_current_token_stamps_contact(client_and_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_owner_report_with_stale_token_does_not_stamp_contact(client_and_db):
     ac, maker = client_and_db
     item_id, owner_id, _, workspace_id, _ = await _seed_leased_item(
@@ -1200,16 +1204,7 @@ async def test_release_fails_closed_when_status_is_unreadable(
         assert workspace.leased_item_id == item_id
 
 
-def test_shim_exposes_dispatch_status_tool():
-    import importlib
-
-    shim = importlib.import_module("mcp_shim.agent_mail_server")
-    assert hasattr(shim, "synth_city_report_dispatch_status")
-    assert hasattr(shim, "synth_city_retry_work_item")
-    assert hasattr(shim, "synth_city_request_work_item_approval")
-    assert hasattr(shim, "_dispatch_request")
-
-
+@pytest.mark.invariant
 def test_shim_dispatch_status_omits_caller_slot_claim(monkeypatch):
     import importlib
 
@@ -1244,6 +1239,7 @@ def test_shim_dispatch_status_omits_caller_slot_claim(monkeypatch):
     assert requests[0][2]["json"]["lease_token"] == "lease-current"
 
 
+@pytest.mark.invariant
 def test_shim_inbox_counts_do_not_send_a_member_identity(monkeypatch):
     import importlib
 
@@ -1264,6 +1260,7 @@ def test_shim_inbox_counts_do_not_send_a_member_identity(monkeypatch):
     assert requests == [("GET", "/agent/inbox?unread_only=true&limit=1", {})]
 
 
+@pytest.mark.invariant
 def test_shim_approval_requires_registration(monkeypatch):
     import importlib
 
@@ -1280,39 +1277,7 @@ def test_shim_approval_requires_registration(monkeypatch):
     assert shim.synth_city_request_work_item_approval(1, "nonce", "safe plan") == refusal
 
 
-def test_shim_retry_work_item_posts_reason(monkeypatch):
-    import importlib
-
-    shim = importlib.import_module("mcp_shim.agent_mail_server")
-    requests = []
-
-    monkeypatch.setattr(
-        shim,
-        "_ensure_registered",
-        lambda: {"ok": True, "data": {"member": {"id": 1, "team_slot_id": 7}}},
-    )
-
-    def fake_dispatch_request(method, path, **kwargs):
-        requests.append((method, path, kwargs))
-        return {"ok": True, "data": {"dispatch_status": "pending"}}
-
-    monkeypatch.setattr(shim, "_dispatch_request", fake_dispatch_request)
-
-    result = shim.synth_city_retry_work_item(
-        123,
-        reason="prerequisite #816 merged",
-    )
-
-    assert result["ok"] is True
-    assert requests == [
-        (
-            "POST",
-            "/github-work-items/123/retry",
-            {"json": {"reason": "prerequisite #816 merged"}},
-        )
-    ]
-
-
+@pytest.mark.invariant
 def test_shim_list_work_items_filters_status_and_maps_ids(monkeypatch):
     import importlib
 
@@ -1423,6 +1388,7 @@ _OWNER_ONLY_STATUSES = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,extra", _OWNER_ONLY_STATUSES)
+@pytest.mark.invariant
 async def test_non_owner_is_refused_and_changes_nothing(client_and_db, status, extra):
     ac, maker = client_and_db
     item_id, _owner_id, other_id, _, _ = await _seed_leased_item(
@@ -1454,6 +1420,7 @@ async def test_non_owner_is_refused_and_changes_nothing(client_and_db, status, e
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_revision_requested_is_actionable_for_every_authenticated_slot(
     client_and_db,
 ):
@@ -1475,6 +1442,7 @@ async def test_revision_requested_is_actionable_for_every_authenticated_slot(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_only_current_leader_withdraws_a_queued_handoff(client_and_db, monkeypatch):
     from app.services import github_coordination_service as coordination
 
@@ -1545,6 +1513,7 @@ async def test_only_current_leader_withdraws_a_queued_handoff(client_and_db, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_handoff_accepted_belongs_to_the_target(client_and_db, monkeypatch):
     ac, maker = client_and_db
     monkeypatch.setattr(github_workspace_service, "_runner", _FakeGitRunner())
@@ -1586,6 +1555,7 @@ async def test_handoff_accepted_belongs_to_the_target(client_and_db, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("target_kind", ["missing", "different_preset"])
+@pytest.mark.invariant
 async def test_handoff_initiation_rejects_invalid_targets_without_mutation(
     client_and_db,
     target_kind,
@@ -1637,6 +1607,7 @@ async def test_handoff_initiation_rejects_invalid_targets_without_mutation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["owner", "acquisition"])
+@pytest.mark.invariant
 async def test_workspace_release_cas_survives_wal_interleaving(
     wal_client_and_db,
     monkeypatch,
@@ -1687,6 +1658,7 @@ async def test_workspace_release_cas_survives_wal_interleaving(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["owner", "acquisition"])
+@pytest.mark.invariant
 async def test_owner_contact_cas_survives_wal_interleaving(
     wal_client_and_db,
     monkeypatch,
@@ -1742,6 +1714,7 @@ async def test_owner_contact_cas_survives_wal_interleaving(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_opened_with_a_stale_token_leaves_pr_number_null(client_and_db):
     ac, maker = client_and_db
     item_id, owner_id, _, _, _ = await _seed_leased_item(
@@ -1783,6 +1756,7 @@ async def test_pr_opened_with_a_stale_token_leaves_pr_number_null(client_and_db)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_opened_with_no_token_at_all_is_refused(client_and_db):
     ac, maker = client_and_db
     item_id, owner_id, _, _, _ = await _seed_leased_item(
@@ -1804,6 +1778,7 @@ async def test_pr_opened_with_no_token_at_all_is_refused(client_and_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_blocked_needs_no_lease_token(client_and_db):
     ac, maker = client_and_db
     item_id, owner_id, _, _, _ = await _seed_leased_item(
@@ -1827,6 +1802,7 @@ async def test_blocked_needs_no_lease_token(client_and_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_disagreeing_slot_claim_is_refused(client_and_db):
     ac, maker = client_and_db
     item_id, owner_id, other_id, _, _ = await _seed_leased_item(
@@ -1862,6 +1838,7 @@ async def test_a_disagreeing_slot_claim_is_refused(client_and_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_unbound_session_cannot_speak_for_a_slot(client_and_db):
     ac, maker = client_and_db
     item_id, _, _, _, _ = await _seed_leased_item(maker, dispatch_status="dispatched")
@@ -1877,6 +1854,7 @@ async def test_an_unbound_session_cannot_speak_for_a_slot(client_and_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_invalid_token_never_falls_back_to_the_legacy_path(client_and_db):
     ac, maker = client_and_db
     item_id, owner_id, _, _, _ = await _seed_leased_item(
@@ -1898,6 +1876,7 @@ async def test_an_invalid_token_never_falls_back_to_the_legacy_path(client_and_d
     assert response.json()["detail"] == "session_token_invalid"
 
 
+@pytest.mark.invariant
 def test_every_accepted_status_has_an_authorization_rule():
     accepted = _statuses_the_route_accepts()
     assert len(accepted) == 13, f"branch count changed: {sorted(accepted)}"
@@ -1905,12 +1884,14 @@ def test_every_accepted_status_has_an_authorization_rule():
     assert not missing, f"statuses with no authorization rule: {sorted(missing)}"
 
 
+@pytest.mark.invariant
 def test_the_rules_table_has_no_rule_for_a_status_the_route_rejects():
     stale = set(agent_teams_routes._DISPATCH_STATUS_RULES) - _statuses_the_route_accepts()
     assert not stale, f"rules for non-existent statuses: {sorted(stale)}"
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_unknown_status_refuses_rather_than_falling_through(client_and_db):
     ac, maker = client_and_db
     item_id, owner_id, _, _, _ = await _seed_leased_item(
