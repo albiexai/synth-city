@@ -47,7 +47,7 @@ async function card(data: AgentTeamSummary, slotNames?: Record<number, string>) 
 const supervisorRow = (region: HTMLElement) => within(region).getByText('Supervisor').parentElement!
 
 describe('supervisor line on the team card', () => { // invariant
-  it('shows each supervisor state with its words (None, Healthy, Late, Absent) and keeps the old text when an older server sends no observation', async () => {
+  it('shows each supervisor state with its words (None, Healthy, Late, Absent) keeps the old text when an older server sends no observation, and always shows a word with the colour', async () => {
     {
       const row = supervisorRow(await card(summary({ supervisor_observation: observation({ status: 'none', actor_id: null, checked_at: null, next_check_at: null }) })))
       expect(row).toHaveTextContent('None')
@@ -98,21 +98,20 @@ describe('supervisor line on the team card', () => { // invariant
       const region = await card(summary({ supervisor_observation: undefined }))
       expect(supervisorRow(region)).toHaveTextContent('None, not required.')
     }
-  })
 
-  it('always shows a word with the colour, and shows only the fixed screen words', () => {
     {
       for (const status of ['none', 'healthy', 'late', 'absent'] as const) {
         const { chip } = supervisorWords(observation({ status }), NOW)
         expect(chip).toBe({ none: 'None', healthy: 'Healthy', late: 'Late', absent: 'Absent' }[status])
       }
     }
-    {
-      expect(waitingScreen('question')).toBe('a question')
-      expect(waitingScreen('trust')).toBe('a trust prompt')
-      expect(waitingScreen('sign_in')).toBe('a sign-in screen')
-      expect(waitingScreen('Password: hunter2')).toBe('an input screen')
-    }
+  })
+
+  it('shows only the fixed screen words, never other text', () => {
+    expect(waitingScreen('question')).toBe('a question')
+    expect(waitingScreen('trust')).toBe('a trust prompt')
+    expect(waitingScreen('sign_in')).toBe('a sign-in screen')
+    expect(waitingScreen('Password: hunter2')).toBe('an input screen')
   })
 })
 
@@ -226,14 +225,12 @@ const unanswered = (over: Record<string, unknown> = {}) => ({
 })
 
 describe('unanswered requests on the supervisor line', () => { // invariant
-  it('says how many are unanswered and how long the oldest has waited', async () => {
+  it('says how many are unanswered and how long the oldest has waited, uses the singular for one request, and names the reason when the view is incomplete', async () => {
     const row = supervisorRow(await card(summary({ supervisor_observation: observation({ unanswered_requests: unanswered() } as never) })))
     expect(row).toHaveTextContent('Healthy')
     expect(row).toHaveTextContent('2 unanswered requests, oldest 35 min')
     expect(row.textContent).not.toMatch(/incomplete/i)
-  })
 
-  it('uses the singular for one request, names the reason when the view is incomplete, and falls back to a fixed sentence for an unknown reason', () => {
     {
       const view = unanswered({ items: [unanswered().items[0]] })
       expect(unansweredWords(view as never)).toBe('1 unanswered request, oldest 35 min')
@@ -246,10 +243,11 @@ describe('unanswered requests on the supervisor line', () => { // invariant
       expect(unansweredWords(unanswered({ complete: false, reason: 'entry_limit', omitted_count: 4 }) as never))
         .toContain('4 more not listed')
     }
-    {
-      expect(unansweredWords(unanswered({ items: [], complete: false, reason: 'something_new' }) as never))
-        .toBe('Unanswered-request view incomplete: the view could not be proven')
-    }
+  })
+
+  it('falls back to a fixed sentence for an unknown reason, never the raw reason', () => {
+    expect(unansweredWords(unanswered({ items: [], complete: false, reason: 'something_new' }) as never))
+      .toBe('Unanswered-request view incomplete: the view could not be proven')
   })
 
   it('shows nothing when nothing is unanswered and the view is complete, or when the field is absent', async () => {
