@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -50,7 +50,9 @@ vi.mock("@/features/agent-teams/api", () => ({
 import { RepositorySetupPage } from "../src/features/factory/RepositorySetupPage";
 
 describe("guided repository setup", () => {
-  beforeEach(() => {
+  function resetSetupScenario() {
+    cleanup();
+    sessionStorage.clear();
     vi.clearAllMocks();
     mocks.projects = [];
     mocks.getOperatorToken.mockReturnValue("synthetic-operator");
@@ -70,8 +72,10 @@ describe("guided repository setup", () => {
         scopes: scopeLists.flatMap((list: { scopes: never[] }) => list.scopes),
       };
     });
-  });
+  }
+  beforeEach(resetSetupScenario);
 
+  // invariant
   it("opens with no dialog and no protected read, and asks for the Director key at Check access", async () => {
     let stored: string | null = null;
     mocks.getOperatorToken.mockImplementation(() => stored);
@@ -101,6 +105,7 @@ describe("guided repository setup", () => {
     expect(mocks.setOperatorToken).toHaveBeenCalledWith("fixture-token");
   });
 
+  // invariant
   it("selects the team named in the address, so Add a repository from a team starts there", async () => {
     mocks.apiClient.mockResolvedValue({ status: "ready", observed_at: "2026-10-05T00:00:00Z", checked_at: "2026-10-05T00:00:00Z", checks: {} });
     mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [
@@ -118,6 +123,7 @@ describe("guided repository setup", () => {
     expect(screen.getByLabelText("Team")).toHaveValue("7");
   });
 
+  // invariant
   it("ignores a team in the address that does not exist", async () => {
     mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [{ id: 6, name: "Other crew", autonomy_enabled: false, slots: [] }] });
     render(<MemoryRouter initialEntries={["/repositories/new?team_id=99"]}><RepositorySetupPage /></MemoryRouter>);
@@ -125,6 +131,7 @@ describe("guided repository setup", () => {
     expect(screen.queryByLabelText("Team")).not.toBeInTheDocument();
   });
 
+  // invariant
   it("keeps the form when the key prompt is cancelled and offers Enter key", async () => {
     let stored: string | null = null;
     mocks.getOperatorToken.mockImplementation(() => stored);
@@ -153,6 +160,7 @@ describe("guided repository setup", () => {
     await waitFor(() => expect(mocks.apiClient).toHaveBeenCalledTimes(1));
   });
 
+  // invariant
   it("discards a preflight response when the checked draft changes", async () => {
     let resolveCheck: ((value: unknown) => void) | undefined;
     mocks.apiClient.mockImplementation(() => new Promise((resolve) => { resolveCheck = resolve; }));
@@ -179,6 +187,7 @@ describe("guided repository setup", () => {
     expect(screen.queryByText(/Stale result/)).not.toBeInTheDocument();
   });
 
+  // invariant
   it("keeps Save blocked after an uncertain create until fresh records can be selected", async () => {
     mocks.apiClient.mockResolvedValue({
       status: "ready", checked_at: "2026-10-05T00:00:00Z",
@@ -205,6 +214,7 @@ describe("guided repository setup", () => {
     expect(mocks.createAgentTeamPreset).toHaveBeenCalledTimes(1);
   });
 
+  // invariant
   it("saves separate worker routes and leaves the Leader without worker labels", async () => {
     mocks.apiClient.mockResolvedValue({
       status: "ready", observed_at: "2026-10-05T00:00:00Z", checked_at: "2026-10-05T00:00:00Z",
@@ -256,6 +266,7 @@ describe("guided repository setup", () => {
     }), expect.any(String));
   });
 
+  // invariant
   it("allows safe correction after a definite rejected create without latching", async () => {
     mocks.apiClient.mockResolvedValue({
       status: "ready", observed_at: "2026-10-05T00:00:00Z", checked_at: "2026-10-05T00:00:00Z",
@@ -283,6 +294,7 @@ describe("guided repository setup", () => {
     expect(mocks.createAgentTeamPreset).toHaveBeenCalledTimes(1);
   });
 
+  // invariant
   it("keeps activation blocked while shared readiness has gaps", async () => {
     const preflight = {
       status: "ready", observed_at: "2026-10-05T00:00:00Z", checked_at: "2026-10-05T00:00:00Z",
@@ -397,6 +409,7 @@ describe("guided repository setup", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
   }
 
+  // invariant
   it("saves a separate verifier and a positive cap for a new automatic scope", async () => {
     mockReadyPreflightAndRoster();
     const team = teamFixture(false);
@@ -427,6 +440,7 @@ describe("guided repository setup", () => {
     expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
   });
 
+  // invariant
   it("rechecks the existing team's verifier before saving an automatic scope", async () => {
     mockReadyPreflightAndRoster();
     const team = teamFixture(true);
@@ -444,21 +458,30 @@ describe("guided repository setup", () => {
     expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
   });
 
-  it.each([undefined, 12])("requires a separate PR owner for automatic setup with team %s", async (teamId) => {
-    mockReadyPreflightAndRoster();
-    const team = teamFixture(false);
-    const twoSlots = { ...team, slots: [team.slots[0], { ...team.slots[1], role: "verifier", display_name: "Verifier" }] };
-    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: teamId ? [twoSlots] : [] });
-    mocks.createAgentTeamPreset.mockResolvedValue(twoSlots);
-    mocks.createTeamGithubScope.mockResolvedValue({ ...scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready"), merge_policy: "auto", max_auto_merges_per_day: 5 });
-    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
-    await reviewAutomaticSetup(teamId, "");
+  // invariant
+  it("requires a separate PR owner for automatic setup with a new or existing team", async () => {
+    for (const teamId of [undefined, 12]) {
+      resetSetupScenario();
+      try {
+        mockReadyPreflightAndRoster();
+        const team = teamFixture(false);
+        const twoSlots = { ...team, slots: [team.slots[0], { ...team.slots[1], role: "verifier", display_name: "Verifier" }] };
+        mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: teamId ? [twoSlots] : [] });
+        mocks.createAgentTeamPreset.mockResolvedValue(twoSlots);
+        mocks.createTeamGithubScope.mockResolvedValue({ ...scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready"), merge_policy: "auto", max_auto_merges_per_day: 5 });
+        render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+        await reviewAutomaticSetup(teamId, "");
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/automatic merge needs.*PR owner/i);
-    expect(mocks.createAgentTeamPreset).not.toHaveBeenCalled();
-    expect(mocks.createTeamGithubScope).not.toHaveBeenCalled();
+        expect(await screen.findByRole("alert")).toHaveTextContent(/automatic merge needs.*PR owner/i);
+        expect(mocks.createAgentTeamPreset).not.toHaveBeenCalled();
+        expect(mocks.createTeamGithubScope).not.toHaveBeenCalled();
+      } catch (error) {
+        throw new Error(`Scenario ${JSON.stringify(teamId)}`, { cause: error });
+      }
+    }
   });
 
+  // invariant
   it("rechecks the verifier before retrying an automatic scope save with a new key", async () => {
     mockReadyPreflightAndRoster();
     let storedKey: string | null = "synthetic-operator";
@@ -497,6 +520,7 @@ describe("guided repository setup", () => {
     await screen.findByText(/Saved configuration/);
   }
 
+  // invariant
   it("shows an external collision for a scope resumed by team activation and requires acknowledgement", async () => {
     const team = teamFixture(false);
     const externalTeam = { id: 20, name: "External team", autonomy_enabled: true, leader_slot_id: 201, updated_at: "2026-10-05T00:00:00Z", slots: [] };
@@ -532,6 +556,7 @@ describe("guided repository setup", () => {
     expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
   });
 
+  // invariant
   it("invalidates acknowledgements when a collision appears after the activation review", async () => {
     const team = teamFixture(true);
     const ownScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
@@ -597,6 +622,7 @@ describe("guided repository setup", () => {
     });
   }
 
+  // invariant
   it("keeps the active team unchanged and saves the new scope disabled (V28)", async () => {
     const team = teamFixture(true);
     const siblingA = scopeFixture(56, 12, true, "other-repo-a", "label-a");
@@ -624,6 +650,7 @@ describe("guided repository setup", () => {
     expect(screen.getByText(/Repository record #55 is disabled/)).toBeInTheDocument();
   });
 
+  // invariant
   it("recovers an interrupted save without duplicating the disabled scope (V28)", async () => {
     const team = teamFixture(true);
     const newScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
@@ -661,6 +688,7 @@ describe("guided repository setup", () => {
     expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
   });
 
+  // invariant
   it("recovers a rejected third-scope save on an active team with two scopes (V28)", async () => {
     const team = teamFixture(true);
     const siblingA = scopeFixture(56, 12, true, "other-repo-a", "label-a");
@@ -717,6 +745,7 @@ describe("guided repository setup", () => {
     expect(screen.queryByText(/team 12\/scope 57/)).not.toBeInTheDocument();
   });
 
+  // invariant
   it("refuses an existing team without explicit Leader and never pauses it (V28)", async () => {
     const team = { ...teamFixture(true), leader_slot_id: null };
     mockReadyPreflightAndRoster();
@@ -805,6 +834,7 @@ describe("guided repository setup", () => {
     await screen.findByText(/Launch outcome needs operator reconciliation/);
   }
 
+  // invariant
   it("freezes the original launch request after an uncertain outcome (V21)", async () => {
     await runToUncertainLaunch();
     expect(mocks.launchAgentTeam).toHaveBeenCalledTimes(1);
@@ -825,6 +855,7 @@ describe("guided repository setup", () => {
     expect(mocks.launchAgentTeam).toHaveBeenCalledTimes(1);
   });
 
+  // invariant
   it("confirms reconciliation only when every frozen slot has a session (V21)", async () => {
     await runToUncertainLaunch();
     mocks.planAgentTeamLaunch.mockResolvedValue({
@@ -841,6 +872,7 @@ describe("guided repository setup", () => {
     expect(screen.queryByRole("button", { name: "Launch reviewed slots" })).not.toBeInTheDocument();
   });
 
+  // invariant
   it("requires a fresh reviewed plan after a proven plan conflict (P04)", async () => {
     await runToUncertainLaunchSetupWithPlanConflict();
     await screen.findByText(/Review a new launch plan before launching/);
@@ -851,6 +883,7 @@ describe("guided repository setup", () => {
     expect(mocks.launchAgentTeam).toHaveBeenCalledTimes(1);
   });
 
+  // invariant
   it("discards a late launch-plan response after the selection changes (P04)", async () => {
     const team = teamFixture(false);
     const ownScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
@@ -875,6 +908,7 @@ describe("guided repository setup", () => {
     expect(screen.queryByText(/Plan ready/)).not.toBeInTheDocument();
   });
 
+  // invariant
   it("blocks readiness on an incomplete observation without omitting collisions (P04)", async () => {
     const team = teamFixture(true);
     const externalTeam = { id: 20, name: "External team", autonomy_enabled: true, leader_slot_id: 201, updated_at: "2026-10-05T00:00:00Z", slots: [] };
@@ -898,6 +932,7 @@ describe("guided repository setup", () => {
     expect(screen.getByRole("button", { name: "Enable this scope" })).toBeDisabled();
   });
 
+  // invariant
   it("blocks the write when the final observation turns incomplete (P04)", async () => {
     const team = teamFixture(true);
     const ownScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
@@ -926,6 +961,7 @@ describe("guided repository setup", () => {
     expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
   });
 
+  // invariant
   it("shows saved-stage preflight details with gaps and remedies (P04)", async () => {
     mockReadyPreflightAndRoster();
     mocks.apiClient.mockImplementation((endpoint: string) => {
@@ -967,6 +1003,7 @@ describe("guided repository setup", () => {
     expect(screen.getByText(/Gaps remain in the checks above/)).toBeInTheDocument();
   });
 
+  // invariant
   it("keeps the uncertain latch for a plan conflict without proven non-write (P04)", async () => {
     await runToUncertainLaunchSetupWithUnmarkedConflict();
     await screen.findByText(/Launch outcome needs operator reconciliation/);
@@ -974,6 +1011,7 @@ describe("guided repository setup", () => {
     expect(screen.queryByText(/Review a new launch plan before launching/)).not.toBeInTheDocument();
   });
 
+  // invariant
   it("blocks new launch actions while reconciliation is pending (V21)", async () => {
     await runToUncertainLaunch();
     expect(screen.getByRole("button", { name: "Review current launch plan" })).toBeDisabled();
@@ -982,6 +1020,7 @@ describe("guided repository setup", () => {
     expect(mocks.launchAgentTeam).toHaveBeenCalledTimes(1);
   });
 
+  // invariant
   it("treats the proven 400 validation refusal as a definite non-write (P04)", async () => {
     mockReadyPreflightAndRoster();
     mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
@@ -1007,6 +1046,7 @@ describe("guided repository setup", () => {
     expect(screen.getByRole("button", { name: "Save configuration" })).toBeEnabled();
   });
 
+  // invariant
   it("blocks the write when saved inputs change during the readiness wait (V21)", async () => {
     const team = teamFixture(true);
     const ownScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
@@ -1045,109 +1085,62 @@ describe("guided repository setup", () => {
     expect(mocks.updateTeamGithubScope).not.toHaveBeenCalled();
   });
 
-  it("stops stale save continuation from writing for changed inputs (V21)", async () => {
-    mockReadyPreflightAndRoster();
-    const team = teamFixture(false);
-    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
-    mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
-    let resolveCreate: ((value: unknown) => void) | undefined;
-    mocks.createAgentTeamPreset.mockImplementation(() => new Promise((resolve) => { resolveCreate = resolve; }));
-    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
-    fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
-    fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
-    fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
-    fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
-    fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Synthetic team" } });
-    fireEvent.change(screen.getByLabelText("Worker slots, one name per line"), { target: { value: "Worker A" } });
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
-    fireEvent.click(screen.getByLabelText(/Save configuration only/));
-    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
-    await waitFor(() => expect(resolveCreate).toBeDefined());
+  // invariant
+  it("stops a stale save after labels, team/provider or routing inputs change (V21)", async () => {
+    for (const change of ["labels", "team/provider", "routing"] as const) {
+      resetSetupScenario();
+      try {
+        mockReadyPreflightAndRoster();
+        const team = teamFixture(false);
+        mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
+        mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
+        let resolveCreate: ((value: unknown) => void) | undefined;
+        mocks.createAgentTeamPreset.mockImplementation(() => new Promise((resolve) => { resolveCreate = resolve; }));
+        render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+        fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
+        fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
+        fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
+        fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
+        fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
+        fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Synthetic team" } });
+        fireEvent.change(screen.getByLabelText("Worker slots, one name per line"), { target: { value: "Worker A" } });
+        fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+        if (change === "routing") fireEvent.change(within(screen.getByRole("group", { name: "Worker A" })).getByLabelText("Area labels, comma separated"), { target: { value: "backend" } });
+        fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+        fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
+        fireEvent.click(screen.getByLabelText(/Save configuration only/));
+        fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+        await waitFor(() => expect(resolveCreate).toBeDefined());
 
-    // Keyed inputs change while the create response is still in flight.
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.change(screen.getByLabelText("Dispatch label"), { target: { value: "changed-during-save" } });
-    resolveCreate?.(team);
+        if (change === "labels") {
+          fireEvent.click(screen.getByRole("button", { name: "Back" }));
+          fireEvent.click(screen.getByRole("button", { name: "Back" }));
+          fireEvent.click(screen.getByRole("button", { name: "Back" }));
+          fireEvent.click(screen.getByRole("button", { name: "Back" }));
+          fireEvent.change(screen.getByLabelText("Dispatch label"), { target: { value: "changed-during-save" } });
+        } else if (change === "team/provider") {
+          fireEvent.click(screen.getByRole("button", { name: "Back" }));
+          fireEvent.click(screen.getByRole("button", { name: "Back" }));
+          fireEvent.click(screen.getByRole("button", { name: "Back" }));
+          fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Changed team" } });
+          fireEvent.change(screen.getByLabelText("Worker and Leader provider"), { target: { value: "pi-cli" } });
+        } else {
+          fireEvent.click(screen.getByRole("button", { name: "Back" }));
+          fireEvent.click(screen.getByRole("button", { name: "Back" }));
+          fireEvent.change(within(screen.getByRole("group", { name: "Worker A" })).getByLabelText("Area labels, comma separated"), { target: { value: "frontend" } });
+        }
+        resolveCreate?.(team);
 
-    await screen.findByText(/Inputs changed during the save/);
-    expect(mocks.updateAgentTeamLeader).not.toHaveBeenCalled();
-    expect(mocks.createTeamGithubScope).not.toHaveBeenCalled();
+        await screen.findByText(/Inputs changed during the save/);
+        if (change !== "routing") expect(mocks.updateAgentTeamLeader).not.toHaveBeenCalled();
+        expect(mocks.createTeamGithubScope).not.toHaveBeenCalled();
+      } catch (error) {
+        throw new Error(`Stale save scenario ${change}`, { cause: error });
+      }
+    }
   });
 
-  it("stops stale save for changed team and provider inputs (V21)", async () => {
-    mockReadyPreflightAndRoster();
-    const team = teamFixture(false);
-    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
-    mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
-    let resolveCreate: ((value: unknown) => void) | undefined;
-    mocks.createAgentTeamPreset.mockImplementation(() => new Promise((resolve) => { resolveCreate = resolve; }));
-    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
-    fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
-    fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
-    fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
-    fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
-    fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Synthetic team" } });
-    fireEvent.change(screen.getByLabelText("Worker slots, one name per line"), { target: { value: "Worker A" } });
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
-    fireEvent.click(screen.getByLabelText(/Save configuration only/));
-    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
-    await waitFor(() => expect(resolveCreate).toBeDefined());
-
-    // Team and provider inputs change while the create response is in flight.
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Changed team" } });
-    fireEvent.change(screen.getByLabelText("Worker and Leader provider"), { target: { value: "pi-cli" } });
-    resolveCreate?.(team);
-
-    await screen.findByText(/Inputs changed during the save/);
-    expect(mocks.updateAgentTeamLeader).not.toHaveBeenCalled();
-    expect(mocks.createTeamGithubScope).not.toHaveBeenCalled();
-  });
-
-  it("stops stale save for changed routing inputs (V21)", async () => {
-    mockReadyPreflightAndRoster();
-    const team = teamFixture(false);
-    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
-    mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
-    let resolveCreate: ((value: unknown) => void) | undefined;
-    mocks.createAgentTeamPreset.mockImplementation(() => new Promise((resolve) => { resolveCreate = resolve; }));
-    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
-    fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
-    fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
-    fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
-    fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
-    fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Synthetic team" } });
-    fireEvent.change(screen.getByLabelText("Worker slots, one name per line"), { target: { value: "Worker A" } });
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.change(within(screen.getByRole("group", { name: "Worker A" })).getByLabelText("Area labels, comma separated"), { target: { value: "backend" } });
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
-    fireEvent.click(screen.getByLabelText(/Save configuration only/));
-    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
-    await waitFor(() => expect(resolveCreate).toBeDefined());
-
-    // Routing inputs change while the create response is in flight.
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.change(within(screen.getByRole("group", { name: "Worker A" })).getByLabelText("Area labels, comma separated"), { target: { value: "frontend" } });
-    resolveCreate?.(team);
-
-    await screen.findByText(/Inputs changed during the save/);
-    expect(mocks.createTeamGithubScope).not.toHaveBeenCalled();
-  });
-
+  // invariant
   it("stops stale save for changed existing-team selection during the initial observation (V21)", async () => {
     mockReadyPreflightAndRoster();
     const firstTeam = teamFixture(true);
@@ -1199,6 +1192,7 @@ describe("guided repository setup", () => {
     expect(screen.queryByText(/Saved configuration/)).not.toBeInTheDocument();
   });
 
+  // invariant
   it("stops stale save during the final observation wait (V21)", async () => {
     mockReadyPreflightAndRoster();
     const team = teamFixture(false);
@@ -1254,6 +1248,7 @@ describe("guided repository setup", () => {
     expect(screen.queryByText(/Saved configuration/)).not.toBeInTheDocument();
   });
 
+  // invariant
   it("blocks page input while the operator-token prompt is open (V21 unreachability)", async () => {
     let stored: string | null = null;
     mocks.getOperatorToken.mockImplementation(() => stored);
@@ -1290,6 +1285,7 @@ describe("guided repository setup", () => {
     expect(mocks.createAgentTeamPreset).toHaveBeenCalledTimes(1);
   });
 
+  // invariant
   it("preserves the Leader record and stops stale writes after the Leader wait (V21)", async () => {
     mockReadyPreflightAndRoster();
     const createdTeam = { ...teamFixture(false), leader_slot_id: null };
@@ -1329,96 +1325,63 @@ describe("guided repository setup", () => {
     expect(screen.queryByText(/Saved configuration/)).not.toBeInTheDocument();
   });
 
-  it("cancels the team-create retry in pre-send after a delayed 401 and changed draft (V21)", async () => {
-    let stored: string | null = "synthetic-operator";
-    mocks.getOperatorToken.mockImplementation(() => stored);
-    mocks.clearOperatorToken.mockImplementation(() => { stored = null; });
-    mocks.setOperatorToken.mockImplementation((value: string) => { stored = value; });
-    mockReadyPreflightAndRoster();
-    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
-    mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
-    let rejectCreate: ((cause: unknown) => void) | undefined;
-    mocks.createAgentTeamPreset.mockImplementation(() => new Promise((_resolve, reject) => { rejectCreate = reject; }));
-    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
-    fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
-    fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
-    fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
-    fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
-    fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Synthetic team" } });
-    fireEvent.change(screen.getByLabelText("Worker slots, one name per line"), { target: { value: "Worker A" } });
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
-    fireEvent.click(screen.getByLabelText(/Save configuration only/));
-    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
-    await waitFor(() => expect(rejectCreate).toBeDefined());
+  // invariant
+  it("cancels a stale team or scope retry before sending after a delayed 401 (V21)", async () => {
+    for (const target of ["team", "scope"] as const) {
+      resetSetupScenario();
+      try {
+        let stored: string | null = "synthetic-operator";
+        mocks.getOperatorToken.mockImplementation(() => stored);
+        mocks.clearOperatorToken.mockImplementation(() => { stored = null; });
+        mocks.setOperatorToken.mockImplementation((value: string) => { stored = value; });
+        mockReadyPreflightAndRoster();
+        mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
+        mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
+        if (target === "scope") mocks.createAgentTeamPreset.mockResolvedValue(teamFixture(false));
+        const create = target === "team" ? mocks.createAgentTeamPreset : mocks.createTeamGithubScope;
+        let rejectWrite: ((cause: unknown) => void) | undefined;
+        create.mockImplementation(() => new Promise((_resolve, reject) => { rejectWrite = reject; }));
+        render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+        fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
+        fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
+        fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
+        fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
+        fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
+        fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Synthetic team" } });
+        fireEvent.change(screen.getByLabelText("Worker slots, one name per line"), { target: { value: "Worker A" } });
+        fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+        fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+        fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
+        fireEvent.click(screen.getByLabelText(/Save configuration only/));
+        fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+        await waitFor(() => expect(rejectWrite).toBeDefined());
 
-    // The draft changes while the create is in flight; the delayed 401 then
-    // triggers the replacement credential.
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.change(screen.getByLabelText("Dispatch label"), { target: { value: "changed-before-401" } });
-    rejectCreate?.(new mocks.ApiHttpError("The operator token was rejected.", 401));
+        // The draft changes while the create is in flight; the delayed 401 then
+        // triggers the replacement credential.
+        fireEvent.click(screen.getByRole("button", { name: "Back" }));
+        fireEvent.click(screen.getByRole("button", { name: "Back" }));
+        fireEvent.click(screen.getByRole("button", { name: "Back" }));
+        fireEvent.click(screen.getByRole("button", { name: "Back" }));
+        fireEvent.change(screen.getByLabelText("Dispatch label"), { target: { value: "changed-before-401" } });
+        rejectWrite?.(new mocks.ApiHttpError("The operator token was rejected.", 401));
 
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.change(within(dialog).getByPlaceholderText("Enter secret value"), { target: { value: "replacement-token" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Use key" }));
+        const dialog = await screen.findByRole("dialog");
+        fireEvent.change(within(dialog).getByPlaceholderText("Enter secret value"), { target: { value: "replacement-token" } });
+        fireEvent.click(within(dialog).getByRole("button", { name: "Use key" }));
 
-    // The retry is a pre-send cancellation: nothing was sent and no uncertain
-    // latch is raised.
-    await screen.findByText(/Inputs changed during the save/);
-    expect(mocks.createAgentTeamPreset).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText(/Reconcile uncertain create/)).not.toBeInTheDocument();
-    expect(mocks.createTeamGithubScope).not.toHaveBeenCalled();
+        // The retry is a pre-send cancellation: nothing was sent and no uncertain
+        // latch is raised.
+        await screen.findByText(/Inputs changed during the save/);
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(screen.queryByText(/Reconcile uncertain create/)).not.toBeInTheDocument();
+        if (target === "team") expect(mocks.createTeamGithubScope).not.toHaveBeenCalled();
+      } catch (error) {
+        throw new Error(`Delayed 401 on ${target} create`, { cause: error });
+      }
+    }
   });
 
-  it("cancels the scope-create retry in pre-send after a delayed 401 and changed draft (V21)", async () => {
-    let stored: string | null = "synthetic-operator";
-    mocks.getOperatorToken.mockImplementation(() => stored);
-    mocks.clearOperatorToken.mockImplementation(() => { stored = null; });
-    mocks.setOperatorToken.mockImplementation((value: string) => { stored = value; });
-    mockReadyPreflightAndRoster();
-    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [] });
-    mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [] });
-    mocks.createAgentTeamPreset.mockResolvedValue(teamFixture(false));
-    let rejectScope: ((cause: unknown) => void) | undefined;
-    mocks.createTeamGithubScope.mockImplementation(() => new Promise((_resolve, reject) => { rejectScope = reject; }));
-    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
-    fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
-    fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
-    fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
-    fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Continue to configuration" }));
-    fireEvent.change(screen.getByLabelText("Team name"), { target: { value: "Synthetic team" } });
-    fireEvent.change(screen.getByLabelText("Worker slots, one name per line"), { target: { value: "Worker A" } });
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    fireEvent.click(screen.getByRole("button", { name: "Review setup" }));
-    fireEvent.click(screen.getByLabelText(/Save configuration only/));
-    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
-    await waitFor(() => expect(rejectScope).toBeDefined());
-
-    // The draft changes while the scope create is in flight; the delayed 401
-    // then triggers the replacement credential.
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    fireEvent.change(screen.getByLabelText("Dispatch label"), { target: { value: "changed-before-401" } });
-    rejectScope?.(new mocks.ApiHttpError("The operator token was rejected.", 401));
-
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.change(within(dialog).getByPlaceholderText("Enter secret value"), { target: { value: "replacement-token" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Use key" }));
-
-    await screen.findByText(/Inputs changed during the save/);
-    expect(mocks.createTeamGithubScope).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText(/Reconcile uncertain create/)).not.toBeInTheDocument();
-  });
-
+  // invariant
   it("re-prompts through the shared credential helper after a 401 create (V20)", async () => {
     let stored: string | null = "synthetic-operator";
     mocks.getOperatorToken.mockImplementation(() => stored);
@@ -1457,6 +1420,7 @@ describe("guided repository setup", () => {
     expect(mocks.setOperatorToken).toHaveBeenCalledWith("fresh-token");
   });
 
+  // invariant
   it("keeps the create latch when reconciliation fails (V20/V21)", async () => {
     mockReadyPreflightAndRoster();
     let reads = 0;
@@ -1487,6 +1451,7 @@ describe("guided repository setup", () => {
     expect(screen.queryByRole("button", { name: /Use / })).not.toBeInTheDocument();
   });
 
+  // invariant
   it("resumes an interrupted Leader assignment without a duplicate team (V21)", async () => {
     mockReadyPreflightAndRoster();
     const createdTeam = { ...teamFixture(false), leader_slot_id: null };
@@ -1524,6 +1489,7 @@ describe("guided repository setup", () => {
     expect(mocks.createTeamGithubScope).toHaveBeenCalledTimes(1);
   });
 
+  // invariant
   it("refuses a recovered team after the draft changes (V21)", async () => {
     mockReadyPreflightAndRoster();
     const createdTeam = teamFixture(false);
@@ -1555,6 +1521,7 @@ describe("guided repository setup", () => {
     expect(mocks.createAgentTeamPreset).toHaveBeenCalledTimes(1);
   });
 
+  // invariant
   it("captures implemented-flow configuration and compares it with saved payloads (V32)", async () => {
     mockReadyPreflightAndRoster();
     const team = teamFixture(false);
@@ -1607,6 +1574,7 @@ describe("guided repository setup", () => {
     expect(screen.getByText(/A cached fallback is not current evidence/)).toBeInTheDocument();
   });
 
+  // invariant
   it("activates only the new scope on an active team (V28)", async () => {
     const team = teamFixture(true);
     const siblingA = scopeFixture(56, 12, true, "other-repo-a", "label-a");
@@ -1634,6 +1602,7 @@ describe("guided repository setup", () => {
     expect(mocks.updateAgentTeamLeader).not.toHaveBeenCalled();
   });
 
+  // invariant
   it("previews every resumed sibling for a paused team and gates team activation (V28)", async () => {
     const team = teamFixture(false);
     const siblingA = scopeFixture(56, 12, true, "other-repo-a", "label-a");
@@ -1660,6 +1629,7 @@ describe("guided repository setup", () => {
     expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
   });
 
+  // invariant
   it("requires one acknowledgement per simultaneous overlap (V36)", async () => {
     const team = teamFixture(false);
     const externalTeam = { id: 20, name: "External team", autonomy_enabled: true, leader_slot_id: 201, updated_at: "2026-10-05T00:00:00Z", slots: [] };
@@ -1691,6 +1661,7 @@ describe("guided repository setup", () => {
     expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
   });
 
+  // invariant
   it("B4 cancel credential retry after known401 remains a non-write", async () => {
     let stored: string | null = "synthetic-operator";
     mocks.getOperatorToken.mockImplementation(() => stored);
@@ -1737,6 +1708,7 @@ describe("guided repository setup", () => {
   });
 
 
+  // invariant
   it("refuses a recovered scope selection at resolveCandidate after a changed draft (C4/A1)", async () => {
     const team = teamFixture(true);
     const newScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
@@ -1777,6 +1749,7 @@ describe("guided repository setup", () => {
     expect(mocks.createTeamGithubScope).toHaveBeenCalledTimes(1);
   });
 
+  // invariant
   it("recovers at resolveCandidate with unchanged intent after a credential retry (C4/A1)", async () => {
     let stored: string | null = "synthetic-operator";
     mocks.getOperatorToken.mockImplementation(() => stored);
@@ -1824,6 +1797,7 @@ describe("guided repository setup", () => {
   });
 
   describe("step 1 inputs, steps and the Director key prompt (#537)", () => {
+    // invariant
     it("fills owner and name from a GitHub URL, an SSH URL or owner/name, and clears them for other text", () => {
       render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
       const field = screen.getByLabelText("GitHub repository");
@@ -1842,6 +1816,7 @@ describe("guided repository setup", () => {
       expect(screen.getByLabelText("Repository name")).toHaveValue("");
     });
 
+    // invariant
     it("offers repositories that are already watched, with no extra request", async () => {
       mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [{ id: 12, name: "T", slots: [], autonomy_enabled: false }] });
       mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [scopeFixture(55, 12, true, "synthetic-product", "albiex-synth-city-ready")] });
@@ -1855,6 +1830,7 @@ describe("guided repository setup", () => {
       expect(mocks.fetchTeamGithubScopes).toHaveBeenCalledTimes(1);
     });
 
+    // invariant
     it("completes step 1 with no path or branch typed: a URL, a local project and the default branch", () => {
       mocks.projects = [{ name: "docs-source", path: "/home/me/docs-source" }];
       render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
@@ -1867,6 +1843,7 @@ describe("guided repository setup", () => {
       expect(screen.getByRole("button", { name: "Continue to configuration" })).toBeEnabled();
     });
 
+    // invariant
     it("offers the checkouts that loaded teams already use, once, after the local projects", async () => {
       mocks.projects = [{ name: "docs-source", path: "/home/me/docs-source" }];
       const slot = (id: number, path: string) => ({ id, display_name: `Slot ${id}`, enabled: true, provider: "codex-cli", role: "Worker", repo_path: path, area_labels: [], expertise: null });
@@ -1882,6 +1859,7 @@ describe("guided repository setup", () => {
       expect(screen.getByLabelText("Primary checkout path")).toHaveValue("/work/sample-app");
     });
 
+    // invariant
     it("lets the person pick another path or branch, and returns to the default branch", () => {
       render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
       fireEvent.change(screen.getByLabelText("Branch"), { target: { value: "__other" } });
@@ -1905,6 +1883,7 @@ describe("guided repository setup", () => {
       expect(screen.getByRole("progressbar", { name: "Setup progress" })).toHaveAttribute("aria-valuenow", "1");
     });
 
+    // invariant
     it("skips the optional steps from Routing to Review", async () => {
       mockReadyPreflightAndRoster();
       render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
@@ -1921,6 +1900,7 @@ describe("guided repository setup", () => {
       expect(screen.getByRole("heading", { name: "Policy" })).toBeInTheDocument();
     });
 
+    // invariant
     it("asks for the Director key at Save with its reason, and a cancel keeps the draft", async () => {
       let stored: string | null = "synthetic-operator";
       mocks.getOperatorToken.mockImplementation(() => stored);
@@ -1995,6 +1975,7 @@ describe("guided repository setup", () => {
       fireEvent.click(screen.getByLabelText(/Save configuration only/));
     }
 
+    // invariant
     it("fills a worker charter with verified values and its lane, and leaves the hold label and supervisor unresolved", async () => {
       mockChecks({ base_branch: READY, dispatch_label: READY });
       await toRouting({ baseRef: "origin/release/v4.4" });
@@ -2010,6 +1991,7 @@ describe("guided repository setup", () => {
       expect(within(group("Worker A")).getByRole("status")).toHaveTextContent(HOLD);
     });
 
+    // invariant
     it("leaves the release branch and ready label unresolved without ready checks", async () => {
       mockChecks();
       await toRouting({ baseRef: "origin/release/v4.4" });
@@ -2018,6 +2000,7 @@ describe("guided repository setup", () => {
       expect(charterBox("Worker A").value).toContain("{{ready_label}}");
     });
 
+    // invariant
     it("never takes the symbolic origin/HEAD as the release branch", async () => {
       mockChecks({ base_branch: READY, dispatch_label: READY });
       await toRouting();
@@ -2026,6 +2009,7 @@ describe("guided repository setup", () => {
       expect(charterBox("Worker A").value).toContain("albiex-synth-city-ready");
     });
 
+    // invariant
     it("blocks Save while a charter has an unresolved placeholder, and allows it once they are replaced or cleared", async () => {
       mockChecks({ base_branch: READY, dispatch_label: READY });
       mockCreate();
@@ -2052,6 +2036,7 @@ describe("guided repository setup", () => {
       expect(screen.getByRole("button", { name: "Save configuration" })).toBeEnabled();
     });
 
+    // invariant
     it("creates the team with the edited charters, no placeholder left, and no cap sent for the new scope", async () => {
       mockChecks({ base_branch: READY, dispatch_label: READY });
       mockCreate();
@@ -2075,6 +2060,7 @@ describe("guided repository setup", () => {
       expect(mocks.createTeamGithubScope.mock.calls[0][1]).not.toHaveProperty("max_item_effort_minutes");
     });
 
+    // invariant
     it("keeps the charter text when the operator leaves the step and comes back", async () => {
       mockChecks();
       await toRouting();
@@ -2084,6 +2070,7 @@ describe("guided repository setup", () => {
       expect(charterBox("Worker A").value).toBe("Plain charter.");
     });
 
+    // invariant
     it("sends no charter key when no charter was written", async () => {
       mockChecks();
       mockCreate();
@@ -2094,6 +2081,7 @@ describe("guided repository setup", () => {
       for (const slot of mocks.createAgentTeamPreset.mock.calls[0][0].slots) expect(slot).not.toHaveProperty("charter");
     });
 
+    // invariant
     it("offers a verifier charter in the Policy step for automatic merge, and blocks Save until it is resolved", async () => {
       mockChecks({ base_branch: READY, dispatch_label: READY });
       mockCreate();
@@ -2118,6 +2106,7 @@ describe("guided repository setup", () => {
       expect(slots[slots.length - 1].charter).toMatch(/^# Reviewer charter/);
     });
 
+    // invariant
     it("keeps the verifier charter on the verifier when a worker is later named Verifier", async () => {
       mockChecks();
       mockCreate();
@@ -2142,6 +2131,7 @@ describe("guided repository setup", () => {
       ]);
     });
 
+    // invariant
     it("keeps the Leader charter when the Leader slot is renamed, and never gives it to a worker of the same name", async () => {
       mockChecks();
       mockCreate();
@@ -2161,6 +2151,7 @@ describe("guided repository setup", () => {
       expect(pairs).toEqual([["Worker A", "Leader text."], ["Chief", null]]);
     });
 
+    // invariant
     it("gives worker names that differ only by a space or a hyphen separate Charter fields", async () => {
       mockChecks();
       await toRouting({ workers: "Data Team\nData-Team" });
@@ -2172,6 +2163,7 @@ describe("guided repository setup", () => {
       expect(second.value).toBe("Second only.");
     });
 
+    // invariant
     it("shows no charter field for an existing team and sends none", async () => {
       mockChecks();
       mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [teamFixture(false)] });
@@ -2188,6 +2180,7 @@ describe("guided repository setup", () => {
       expect(screen.queryByRole("button", { name: "Start from a template" })).not.toBeInTheDocument();
     });
 
+    // invariant
     it("stops a stale save when a charter changes while the team is being created", async () => {
       mockChecks();
       let resolveCreate: ((value: unknown) => void) | undefined;
@@ -2205,6 +2198,7 @@ describe("guided repository setup", () => {
       expect(mocks.createTeamGithubScope).not.toHaveBeenCalled();
     });
 
+    // invariant
     it("refuses a recovered team whose charter differs from the draft", async () => {
       mockChecks();
       mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [teamFixture(false)] });
