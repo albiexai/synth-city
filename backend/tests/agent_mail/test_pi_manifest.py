@@ -16,6 +16,7 @@ def sync_module():
     return module
 
 
+@pytest.mark.invariant
 def test_manifest_matches_real_mcp_tools_without_registration(sync_module, monkeypatch):
     def reject_http(*args, **kwargs):
         raise AssertionError("Schema inspection must not make an HTTP request")
@@ -45,22 +46,28 @@ def test_manifest_matches_real_mcp_tools_without_registration(sync_module, monke
     assert '"name": "__synth_city_mail_close_generation"' in private
 
 
-def test_check_reports_drift_without_writing(sync_module, monkeypatch, tmp_path, capsys):
-    path = tmp_path / "manifest.ts"
-    path.write_text("stale list\n")
-    monkeypatch.setattr(sync_module, "__file__", str(tmp_path / "sync_manifest.py"))
-    monkeypatch.setattr(sync_module, "render_manifest", lambda: "current list\n")
-    monkeypatch.setattr(sys, "argv", ["sync_manifest.py", "--check"])
-    assert sync_module.main() == 1
-    assert path.read_text() == "stale list\n"
-    assert "differs" in capsys.readouterr().out
-    path.write_text("current list\n")
-    assert sync_module.main() == 0
+def test_sync_manifest_check_reports_drift_and_write_mode_writes_the_list(sync_module, monkeypatch, tmp_path, capsys):
+    # Scenario: --check reports drift without writing (was test_check_reports_drift_without_writing)
+    check_dir = tmp_path / "check"
+    check_dir.mkdir()
+    with monkeypatch.context() as patch:
+        path = check_dir / "manifest.ts"
+        path.write_text("stale list\n")
+        patch.setattr(sync_module, "__file__", str(check_dir / "sync_manifest.py"))
+        patch.setattr(sync_module, "render_manifest", lambda: "current list\n")
+        patch.setattr(sys, "argv", ["sync_manifest.py", "--check"])
+        assert sync_module.main() == 1
+        assert path.read_text() == "stale list\n"
+        assert "differs" in capsys.readouterr().out
+        path.write_text("current list\n")
+        assert sync_module.main() == 0
 
-
-def test_sync_writes_current_list(sync_module, monkeypatch, tmp_path):
-    monkeypatch.setattr(sync_module, "__file__", str(tmp_path / "sync_manifest.py"))
-    monkeypatch.setattr(sync_module, "render_manifest", lambda: "current list\n")
-    monkeypatch.setattr(sys, "argv", ["sync_manifest.py"])
-    assert sync_module.main() == 0
-    assert (tmp_path / "manifest.ts").read_text() == "current list\n"
+    # Scenario: write mode writes the current list (was test_sync_writes_current_list)
+    write_dir = tmp_path / "write"
+    write_dir.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(sync_module, "__file__", str(write_dir / "sync_manifest.py"))
+        patch.setattr(sync_module, "render_manifest", lambda: "current list\n")
+        patch.setattr(sys, "argv", ["sync_manifest.py"])
+        assert sync_module.main() == 0
+        assert (write_dir / "manifest.ts").read_text() == "current list\n"
