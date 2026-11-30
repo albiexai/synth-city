@@ -350,7 +350,7 @@ ONBOARDING = "Complete Antigravity CLI onboarding (terms and data-use choices) o
 
 @pytest.mark.invariant
 def test_antigravity_readiness_reasons():
-    cases = [
+    cases: list[tuple[dict[str, object], str]] = [
         ({"antigravity_cli_available": False}, "Antigravity CLI is not available on this machine"),
         ({"antigravity_mcp_installed": False}, "Antigravity CLI Agent Mail MCP is not installed"),
         ({"antigravity_hooks_missing": ["PreToolUse"]}, "Antigravity CLI Agent Mail hooks are missing"),
