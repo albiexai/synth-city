@@ -9,7 +9,7 @@ small sample with its value and n.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -35,6 +35,17 @@ pytestmark = pytest.mark.asyncio
 CREATED = T0 - timedelta(days=1)
 MARKER = T0 - timedelta(days=2)
 FACTS_FROM = T0 - timedelta(days=3)
+
+
+@pytest.fixture
+def recorded_before_as_of(monkeypatch):
+    """An untimed merge is placed by its record time (``utcnow`` in the audit service). Pin that clock inside the campaign
+    window, one hour before AS_OF, so the test does not depend on the wall clock (it broke once 2026-11-30 09:00 UTC passed)."""
+    class _Recorded(datetime):
+        @classmethod
+        def utcnow(cls):
+            return AS_OF - timedelta(hours=1)
+    monkeypatch.setattr(audit, "datetime", _Recorded)
 
 
 @pytest.fixture(autouse=True)
@@ -317,7 +328,7 @@ async def test_a_design_artifact_acceptance_does_not_displace_the_pr_merge(db, w
     assert (row.items, row.median_seconds) == (1, 60 * 60)
 
 
-async def test_a_merge_record_without_its_merge_time_is_unknown(db, world):
+async def test_a_merge_record_without_its_merge_time_is_unknown(db, world, recorded_before_as_of):
     # #1565: with no PR facts and no auto_merged_at; recorded PR facts would date it (GitHub's merged_at)
     await _snapshot(db, world, [(10, 0, None, None)])
     await _merge(db, world, await _item(db, 10), 10, 30, None, timed=False)
