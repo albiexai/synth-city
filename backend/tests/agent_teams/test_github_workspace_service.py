@@ -2,6 +2,8 @@
 import asyncio
 import os
 import subprocess
+from collections import OrderedDict
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from app.models.database import (
     GithubWorkspace,
     TeamGithubScope,
 )
+from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.github_workspace_service import (
     GIT_TIMEOUT_SECONDS,
     GithubWorkspaceConfigError,
@@ -33,15 +36,31 @@ from app.services.github_workspace_service import (
 )
 
 
+@asynccontextmanager
+async def _workspace_database():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        async with maker() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
 @pytest_asyncio.fixture
 async def db():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
+    async with _workspace_database() as session:
         yield session
-    await engine.dispose()
+
+
+@contextmanager
+def _row_overrides():
+    """Give a table row its own patches and process-wide GitHub rate-limit state."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(github_rate_limit_service, "_observations", OrderedDict())
+        yield monkeypatch
 
 
 class FakeGitRunner:
@@ -178,6 +197,7 @@ def test_read_proc_start_handles_comm_containing_spaces_and_parens():
     assert service._parse_proc_start(raw) == "987654321"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_by_owner_requires_current_owner_and_token(db, tmp_path):
     scope, slot, item = await _context(db, tmp_path / "repo")
@@ -266,9 +286,19 @@ async def test_release_by_owner_requires_current_owner_and_token(db, tmp_path):
     assert workspace.lease_release_reminded_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("app_auth", [False, True])
-async def test_force_release_clears_lease_when_worktree_directory_is_gone(
+async def test_force_release_clears_lease_when_worktree_directory_is_gone(tmp_path_factory):
+    for app_auth in [False, True]:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _workspace_database() as db:
+                await _assert_force_release_clears_lease_when_worktree_directory_is_gone(
+                    db, tmp_path, monkeypatch, app_auth,
+                )
+
+
+async def _assert_force_release_clears_lease_when_worktree_directory_is_gone(
     db, tmp_path, monkeypatch, app_auth
 ):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -315,6 +345,7 @@ async def test_force_release_clears_lease_when_worktree_directory_is_gone(
     assert len(revoked) == int(app_auth)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_force_release_skips_unavailable_worktree_config(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -346,6 +377,7 @@ async def test_force_release_skips_unavailable_worktree_config(db, tmp_path):
     assert workspace.leased_item_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_release_does_not_revoke_any_acquisition_token(
     db, tmp_path, monkeypatch
@@ -408,6 +440,7 @@ async def test_stale_release_does_not_revoke_any_acquisition_token(
     assert workspace.leased_item_id == item_id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_successful_release_revokes_the_captured_push_token(
     db, tmp_path, monkeypatch
@@ -445,6 +478,7 @@ async def test_successful_release_revokes_the_captured_push_token(
     ]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_quarantines_a_live_token_after_backend_cache_loss(
     db, tmp_path, monkeypatch
@@ -494,6 +528,7 @@ async def test_release_quarantines_a_live_token_after_backend_cache_loss(
     assert workspace.push_token_expires_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_refreshes_quarantine_after_waiting_for_the_config_lock(
     db, tmp_path, monkeypatch
@@ -540,6 +575,7 @@ async def test_release_refreshes_quarantine_after_waiting_for_the_config_lock(
     assert workspace.push_token_expires_at == future_expiry
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_preserves_unflushed_caller_item_state(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -567,6 +603,7 @@ async def test_release_preserves_unflushed_caller_item_state(db, tmp_path):
     assert item.status_note == "Preserve this release diagnostic."
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_cancellation_rolls_back_lease_and_restores_config(
     db, tmp_path, monkeypatch
@@ -750,6 +787,7 @@ async def test_owner_process_alive_is_true_when_proc_unreadable(db, tmp_path, mo
     assert service._owner_process_is_alive(workspace) is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_acquire_leases_oldest_available_workspace(db, tmp_path):
     repo_path = tmp_path / "repo"
@@ -786,6 +824,7 @@ async def test_acquire_mints_a_fresh_token_each_acquisition(db, tmp_path):
     assert second.lease_token != first_token
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_acquire_returning_held_lease_does_not_remint(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -802,6 +841,7 @@ async def test_acquire_returning_held_lease_does_not_remint(db, tmp_path):
     assert again.lease_token == token
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_acquire_returns_none_when_every_workspace_is_leased(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -820,6 +860,7 @@ async def test_acquire_returns_none_when_every_workspace_is_leased(db, tmp_path)
     assert await GithubWorkspaceService(runner=FakeGitRunner()).acquire(db, scope, item) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_acquire_is_idempotent_for_existing_lease(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -839,17 +880,20 @@ async def test_acquire_is_idempotent_for_existing_lease(db, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["enabled", "dispatchable"])
-async def test_acquire_ignores_unavailable_workspace(db, tmp_path, field):
-    scope, _, item = await _context(db, tmp_path / "repo")
-    values = {"enabled": True, "dispatchable": True}
-    values[field] = False
-    db.add(GithubWorkspace(scope_id=scope.id, path=str(tmp_path / "ws"), **values))
-    await db.commit()
+async def test_acquire_ignores_unavailable_workspace(tmp_path_factory):
+    for field in ['enabled', 'dispatchable']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        async with _workspace_database() as db:
+            scope, _, item = await _context(db, tmp_path / "repo")
+            values = {"enabled": True, "dispatchable": True}
+            values[field] = False
+            db.add(GithubWorkspace(scope_id=scope.id, path=str(tmp_path / "ws"), **values))
+            await db.commit()
 
-    assert await GithubWorkspaceService(runner=FakeGitRunner()).acquire(db, scope, item) is None
+            assert await GithubWorkspaceService(runner=FakeGitRunner()).acquire(db, scope, item) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_non_dispatchable_primary_never_wins_acquire(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -868,6 +912,7 @@ async def test_non_dispatchable_primary_never_wins_acquire(db, tmp_path):
     assert acquired.id == worktree.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatchable_primary_is_skipped_by_default(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -890,6 +935,7 @@ async def test_dispatchable_primary_is_skipped_by_default(db, tmp_path):
     assert primary.lease_token is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_allow_primary_is_the_only_positive_primary_path(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -910,6 +956,7 @@ async def test_allow_primary_is_the_only_positive_primary_path(db, tmp_path):
     assert acquired.leased_item_id == item.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_held_primary_is_metadata_released_before_worktree_selection(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -956,6 +1003,7 @@ def test_credential_helper_uses_configured_loopback_port(monkeypatch):
     assert "127.0.0.1:8000" not in command
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_configure_cancellation_restores_the_previous_worktree_config(
     monkeypatch
@@ -1006,6 +1054,7 @@ def _git(env, *args, cwd=None):
     ).stdout
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pull_state", ["merged", "open", "closed_unmerged"])
 async def test_release_accepts_clean_pushed_pr_head_outside_stale_base(
@@ -1088,6 +1137,7 @@ async def test_release_accepts_clean_pushed_pr_head_outside_stale_base(
     assert "not the pushed head" in await service.release_blocker(scope, workspace, item)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_refuses_unverifiable_or_unrelated_pr_head(db, tmp_path, monkeypatch):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1127,9 +1177,19 @@ async def test_release_refuses_unverifiable_or_unrelated_pr_head(db, tmp_path, m
     assert "not the pushed head" in await service.release_blocker(scope, workspace, item)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_proof", ["head", "branch", "repository", "merge_state"])
-async def test_completed_release_requires_exact_closed_pr_proof(db, tmp_path, monkeypatch, bad_proof):
+async def test_completed_release_requires_exact_closed_pr_proof(tmp_path_factory):
+    for bad_proof in ['head', 'branch', 'repository', 'merge_state']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _workspace_database() as db:
+                await _assert_completed_release_requires_exact_closed_pr_proof(
+                    db, tmp_path, monkeypatch, bad_proof,
+                )
+
+
+async def _assert_completed_release_requires_exact_closed_pr_proof(db, tmp_path, monkeypatch, bad_proof):
     scope, _, item = await _context(db, tmp_path / "repo")
     item.pr_number = 42
     item.dispatch_head_ref = "deck/test-attempt"
@@ -1160,6 +1220,7 @@ async def test_completed_release_requires_exact_closed_pr_proof(db, tmp_path, mo
     assert "not the pushed head" in await service.release_blocker(scope, workspace, item)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_worktree_identity_and_app_helper_are_isolated(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -1229,6 +1290,7 @@ async def test_worktree_identity_and_app_helper_are_isolated(tmp_path, monkeypat
     assert _git(env, "config", "--get", "user.name", cwd=sibling).strip() == "Human"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ambient_identity_does_not_shadow_global_helper(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -1292,9 +1354,19 @@ async def test_ambient_identity_does_not_shadow_global_helper(tmp_path, monkeypa
     ).strip() == "ambient-helper"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("app_mode", [False, True])
-async def test_release_removes_managed_worktree_identity_and_helper(
+async def test_release_removes_managed_worktree_identity_and_helper(tmp_path_factory):
+    for app_mode in [False, True]:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _workspace_database() as db:
+                await _assert_release_removes_managed_worktree_identity_and_helper(
+                    db, tmp_path, monkeypatch, app_mode,
+                )
+
+
+async def _assert_release_removes_managed_worktree_identity_and_helper(
     db, tmp_path, monkeypatch, app_mode
 ):
     home = tmp_path / "home"
@@ -1353,18 +1425,20 @@ async def test_release_removes_managed_worktree_identity_and_helper(
     assert workspace.lease_token is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "url",
-    [
-        "git@github.com:owner/repo.git",
-        "https://github.com/other/repo.git",
-        "https://user@github.com/owner/repo.git",
-        "https://github.com:443/owner/repo.git",
-        "https://github.com/owner/repo.git?x=1",
-    ],
-)
-async def test_app_remote_validation_refuses_unsafe_urls(url):
+async def test_app_remote_validation_refuses_unsafe_urls():
+    for url in (
+        'git@github.com:owner/repo.git',
+        'https://github.com/other/repo.git',
+        'https://user@github.com/owner/repo.git',
+        'https://github.com:443/owner/repo.git',
+        'https://github.com/owner/repo.git?x=1',
+    ):
+        await _assert_app_remote_validation_refuses_unsafe_urls(url)
+
+
+async def _assert_app_remote_validation_refuses_unsafe_urls(url):
     async def remote_runner(args):
         return 0, f"{url}\n"
 
@@ -1378,6 +1452,7 @@ async def test_app_remote_validation_refuses_unsafe_urls(url):
     assert "origin" in str(exc_info.value)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_attempt_base_freezes_origin_head_to_the_worktree_branch():
     async def base_runner(args):
@@ -1428,6 +1503,7 @@ async def test_attempt_base_keeps_an_explicit_ref_without_git_lookup():
     assert resolved == "origin/release"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_is_idempotent(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1447,12 +1523,16 @@ async def test_release_is_idempotent(db, tmp_path):
     assert workspace.released_at is not None
 
 
-@pytest.fixture
-def dead_owner(monkeypatch):
+def _mock_dead_owner(monkeypatch):
     def _dead(self, pid):
         raise ProcessLookupError()
 
     monkeypatch.setattr(GithubWorkspaceService, "_read_proc_start", _dead)
+
+
+@pytest.fixture
+def dead_owner(monkeypatch):
+    _mock_dead_owner(monkeypatch)
 
 
 def _stale_lease(scope, tmp_path, item, **overrides):
@@ -1470,19 +1550,25 @@ def _stale_lease(scope, tmp_path, item, **overrides):
     return GithubWorkspace(**fields)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["escalated", "failed", "merged", "completed"])
-async def test_reclaim_releases_dead_silent_clean_lease(db, tmp_path, dead_owner, status):
-    scope, _, item = await _context(db, tmp_path / "repo")
-    item.dispatch_status = status
-    db.add(_stale_lease(scope, tmp_path, item))
-    await db.commit()
+async def test_reclaim_releases_dead_silent_clean_lease(tmp_path_factory):
+    for status in ['escalated', 'failed', 'merged', 'completed']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _mock_dead_owner(monkeypatch)
+            async with _workspace_database() as db:
+                scope, _, item = await _context(db, tmp_path / "repo")
+                item.dispatch_status = status
+                db.add(_stale_lease(scope, tmp_path, item))
+                await db.commit()
 
-    count = await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope)
+                count = await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope)
 
-    assert count == 1
+                assert count == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reclaim_retains_lease_with_live_owner_process(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1502,6 +1588,7 @@ async def test_reclaim_retains_lease_with_live_owner_process(db, tmp_path):
     assert await service.reclaim_stale(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reclaim_retains_lease_within_threshold(db, tmp_path, dead_owner):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1519,6 +1606,7 @@ async def test_reclaim_retains_lease_within_threshold(db, tmp_path, dead_owner):
     assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reclaim_retains_lease_with_dirty_tree(db, tmp_path, dead_owner):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1531,6 +1619,7 @@ async def test_reclaim_retains_lease_with_dirty_tree(db, tmp_path, dead_owner):
     assert await GithubWorkspaceService(runner=runner).reclaim_stale(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reclaim_retains_lease_with_unpushed_commits(db, tmp_path, dead_owner):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1544,21 +1633,25 @@ async def test_reclaim_retains_lease_with_unpushed_commits(db, tmp_path, dead_ow
     assert await GithubWorkspaceService(runner=runner).reclaim_stale(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failing_command", ["status", "rev-list"])
-async def test_reclaim_retains_lease_when_quiescence_cannot_be_determined(
-    db, tmp_path, dead_owner, failing_command
-):
-    scope, _, item = await _context(db, tmp_path / "repo")
-    item.dispatch_status = "escalated"
-    runner = FakeGitRunner()
-    runner.failures[failing_command] = "fatal: not a git repository"
-    db.add(_stale_lease(scope, tmp_path, item))
-    await db.commit()
+async def test_reclaim_retains_lease_when_quiescence_cannot_be_determined(tmp_path_factory):
+    for failing_command in ['status', 'rev-list']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _mock_dead_owner(monkeypatch)
+            async with _workspace_database() as db:
+                scope, _, item = await _context(db, tmp_path / "repo")
+                item.dispatch_status = "escalated"
+                runner = FakeGitRunner()
+                runner.failures[failing_command] = "fatal: not a git repository"
+                db.add(_stale_lease(scope, tmp_path, item))
+                await db.commit()
 
-    assert await GithubWorkspaceService(runner=runner).reclaim_stale(db, scope) == 0
+                assert await GithubWorkspaceService(runner=runner).reclaim_stale(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reclaim_checks_unpushed_commits_against_the_scope_base_ref(
     db, tmp_path, dead_owner
@@ -1577,6 +1670,7 @@ async def test_reclaim_checks_unpushed_commits_against_the_scope_base_ref(
     assert "origin/feature/integration..HEAD" in rev_list[0]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reclaim_retains_lease_with_recent_owner_contact(db, tmp_path, dead_owner):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1594,6 +1688,7 @@ async def test_reclaim_retains_lease_with_recent_owner_contact(db, tmp_path, dea
     assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reclaim_releases_when_owner_contact_has_aged_out(db, tmp_path, dead_owner):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1611,6 +1706,7 @@ async def test_reclaim_releases_when_owner_contact_has_aged_out(db, tmp_path, de
     assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reclaim_rechecks_liveness_in_the_release_write(tmp_path, dead_owner):
     engine = create_async_engine(
@@ -1654,6 +1750,7 @@ async def test_reclaim_rechecks_liveness_in_the_release_write(tmp_path, dead_own
     await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reclaim_never_touches_a_leased_primary_workspace(db, tmp_path, dead_owner):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1664,6 +1761,7 @@ async def test_reclaim_never_touches_a_leased_primary_workspace(db, tmp_path, de
     assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ready_for_review_is_not_reclaimable(db, tmp_path, dead_owner):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -1674,6 +1772,7 @@ async def test_ready_for_review_is_not_reclaimable(db, tmp_path, dead_owner):
     assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_provisions_fresh_worktree(db, tmp_path):
     repo_path = tmp_path / "repo"
@@ -1711,9 +1810,18 @@ async def test_register_empty_directory_takes_provisioning_path(db, tmp_path):
     assert any(call[2:4] == ["worktree", "add"] for call in runner.calls)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("relative_candidate", ["../outside", "nested/ws"])
-async def test_register_rejects_worktree_outside_direct_sibling_root(
+async def test_register_rejects_worktree_outside_direct_sibling_root(tmp_path_factory):
+    for relative_candidate in ['../outside', 'nested/ws']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        async with _workspace_database() as db:
+            await _assert_register_rejects_worktree_outside_direct_sibling_root(
+                db, tmp_path, relative_candidate,
+            )
+
+
+async def _assert_register_rejects_worktree_outside_direct_sibling_root(
     db, tmp_path, relative_candidate
 ):
     workspace_root = tmp_path / "pool"
@@ -1732,6 +1840,7 @@ async def test_register_rejects_worktree_outside_direct_sibling_root(
     assert runner.calls == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_adopts_existing_linked_worktree(db, tmp_path):
     repo_path = tmp_path / "repo"
@@ -1754,9 +1863,16 @@ async def test_register_adopts_existing_linked_worktree(db, tmp_path):
     assert all("--path-format=absolute" in call for call in runner.calls if "rev-parse" in call)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("candidate_kind", ["foreign", "nested", "plain"])
-async def test_register_rejects_invalid_existing_worktree(db, tmp_path, candidate_kind):
+async def test_register_rejects_invalid_existing_worktree(tmp_path_factory):
+    for candidate_kind in ['foreign', 'nested', 'plain']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        async with _workspace_database() as db:
+            await _assert_register_rejects_invalid_existing_worktree(db, tmp_path, candidate_kind)
+
+
+async def _assert_register_rejects_invalid_existing_worktree(db, tmp_path, candidate_kind):
     repo_path = tmp_path / "repo"
     workspace_path = tmp_path / "ws"
     repo_path.mkdir()
@@ -1783,6 +1899,7 @@ async def test_register_rejects_invalid_existing_worktree(db, tmp_path, candidat
     assert exc_info.value.block_code == "workspace_not_a_worktree"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_rejects_primary_as_worktree(db, tmp_path):
     repo_path = tmp_path / "repo"
@@ -1800,6 +1917,7 @@ async def test_register_rejects_primary_as_worktree(db, tmp_path):
     assert exc_info.value.block_code == "workspace_is_primary"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_rejects_linked_worktree_as_primary(db, tmp_path):
     repo_path = tmp_path / "repo"
@@ -1821,6 +1939,7 @@ async def test_register_rejects_linked_worktree_as_primary(db, tmp_path):
     assert exc_info.value.block_code == "workspace_not_a_worktree"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_primary_validates_repository_identity(db, tmp_path):
     repo_path = tmp_path / "repo"
@@ -1841,6 +1960,7 @@ async def test_register_primary_validates_repository_identity(db, tmp_path):
     assert exc_info.value.block_code == "workspace_not_a_worktree"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_rejects_dirty_adopted_worktree(db, tmp_path):
     repo_path = tmp_path / "repo"
@@ -1864,6 +1984,7 @@ async def test_register_rejects_dirty_adopted_worktree(db, tmp_path):
     assert "untracked.txt" in str(exc_info.value)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_rejects_occupied_adopted_worktree(db, tmp_path, monkeypatch):
     repo_path = tmp_path / "repo"
@@ -1924,6 +2045,7 @@ async def test_reset_uses_safe_commands_and_preserves_ignored_files(db, tmp_path
     assert not any("-fdx" in call or "-x" in call for call in runner.calls)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reset_primary_runs_no_git_commands(db, tmp_path):
     scope, _, _ = await _context(db, tmp_path / "repo")
@@ -1939,6 +2061,7 @@ async def test_reset_primary_runs_no_git_commands(db, tmp_path):
     assert runner.calls == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_fetch_failure_is_transient_and_releases_lease(db, tmp_path):
     scope, _, item = await _context(db, tmp_path / "repo")
@@ -2040,6 +2163,7 @@ async def test_git_runner_is_noninteractive_and_timed(monkeypatch):
     assert captured["env"]["SSH_ASKPASS"] == ""
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_timeout_diagnostic_redacts_the_workspace_lease(monkeypatch):
     class Process:

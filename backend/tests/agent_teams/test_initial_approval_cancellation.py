@@ -1,52 +1,27 @@
 """Independent review regressions using disposable, file-backed SQLite."""
-import asyncio
 import sqlite3
 from datetime import datetime
-from types import SimpleNamespace
 
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import HTTPException
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import agent_mail
-from app.config import settings
-from app.database import Base, get_db
+from app.database import get_db
 from app.main import app
 from app.models.database import GithubApprovalRequest, GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, MailReceipt
 from app.models.schemas import MailApprovalRequestCreate
-from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
-from app.utils import peer_process
-from tests.agent_mail.test_api import _dispatch_approval_fixture
-
-
 from app.services.github_initial_approval_recovery import cancel_stranded_initial_approval
+from tests.agent_teams.test_initial_approval_atomicity import _approval_database
 
 
 @pytest_asyncio.fixture
 async def review_db(tmp_path, monkeypatch):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'review.db'}", connect_args={"timeout": .02})
-    async with engine.begin() as conn:
-        await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
-        await conn.run_sync(Base.metadata.create_all)
-    maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    monkeypatch.setattr(settings, "operator_token", "review-operator")
-    monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
-    async def no_wake(*_args, **_kwargs):
-        pass
-    monkeypatch.setattr(agent_mail_service, "auto_nudge_members", no_wake)
-    async with maker() as db:
-        item, members, tokens = await _dispatch_approval_fixture(db)
-        owner_session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == members[1].id))
-        fixture = SimpleNamespace(maker=maker, item_id=item.id, nonce=item.dispatch_nonce, owner_id=members[1].id,
-                                  leader_id=members[0].id, session_id=owner_session.id, tokens=tokens, scope_id=item.scope_id)
-    yield fixture
-    await engine.dispose()
+    async with _approval_database(tmp_path, monkeypatch) as approval:
+        yield approval
 
 
 
@@ -99,9 +74,17 @@ async def cancel(f, request_id, reason="safe recovery"):
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delivery", ["missing", "linked", "orphan"])
-async def test_cancel_preserves_history_and_supersedes_mail(review_db, delivery):
+async def test_cancel_preserves_history_and_supersedes_mail(tmp_path_factory):
+    for delivery in ['missing', 'linked', 'orphan']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _approval_database(tmp_path, monkeypatch) as review_db:
+                await _assert_cancel_preserves_history_and_supersedes_mail(review_db, delivery)
+
+
+async def _assert_cancel_preserves_history_and_supersedes_mail(review_db, delivery):
     f = review_db
     request_id = await stranded(f, delivery)
     first = await cancel(f, request_id)
@@ -120,9 +103,28 @@ async def test_cancel_preserves_history_and_supersedes_mail(review_db, delivery)
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("guard", ["nonce", "round", "status", "pr", "active", "ack", "lease", "orphan_lease", "decision", "mail_conflict"])
-async def test_cancel_refuses_changed_authority(review_db, guard):
+async def test_cancel_refuses_changed_authority(tmp_path_factory):
+    for guard in (
+        'nonce',
+        'round',
+        'status',
+        'pr',
+        'active',
+        'ack',
+        'lease',
+        'orphan_lease',
+        'decision',
+        'mail_conflict',
+    ):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _approval_database(tmp_path, monkeypatch) as review_db:
+                await _assert_cancel_refuses_changed_authority(review_db, guard)
+
+
+async def _assert_cancel_refuses_changed_authority(review_db, guard):
     f = review_db
     request_id = await stranded(f, "linked")
     async with f.maker() as db:
@@ -149,6 +151,7 @@ async def test_cancel_refuses_changed_authority(review_db, guard):
         assert (await db.scalar(select(MailMessage))).request_status == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancellation_requires_operator_and_explicit_confirmation(review_db):
     f = review_db
@@ -174,9 +177,17 @@ async def test_cancellation_requires_operator_and_explicit_confirmation(review_d
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["decision", "lease", "nonce"])
-async def test_cancel_cas_refuses_changes_after_preflight(review_db, monkeypatch, race):
+async def test_cancel_cas_refuses_changes_after_preflight(tmp_path_factory):
+    for race in ['decision', 'lease', 'nonce']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _approval_database(tmp_path, monkeypatch) as review_db:
+                await _assert_cancel_cas_refuses_changes_after_preflight(review_db, monkeypatch, race)
+
+
+async def _assert_cancel_cas_refuses_changes_after_preflight(review_db, monkeypatch, race):
     f = review_db
     request_id = await stranded(f, "linked")
     async with f.maker() as db:
