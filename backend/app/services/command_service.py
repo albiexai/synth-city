@@ -13,6 +13,7 @@ from app.utils.path_utils import (
     get_claude_user_plugins_dir,
 )
 from app.utils.file_utils import read_json_file
+from app.utils.safe_paths import PathNotAllowed, allowed_path
 
 
 class CommandService:
@@ -264,6 +265,13 @@ class CommandService:
         else:
             return None
 
+        # Codebase audit 2026-11-30, WS-3 CRIT-1: a command is a Markdown file inside its commands folder. A path with
+        # .. or a symlink that leaves the folder is not a command.
+        try:
+            allowed_path(str(file_path), roots=[base_dir], suffixes=(".md",))
+        except PathNotAllowed:
+            return None
+
         if not file_path.exists():
             return None
 
@@ -325,6 +333,10 @@ class CommandService:
 
             plugin_dir = Path(install_path)
             file_path = plugin_dir / path
+            try:  # codebase audit 2026-11-30, WS-3 CRIT-1: only Markdown inside the plugin's own folder
+                allowed_path(str(file_path), roots=[plugin_dir], suffixes=(".md",))
+            except PathNotAllowed:
+                return None
 
             if not file_path.exists():
                 return None

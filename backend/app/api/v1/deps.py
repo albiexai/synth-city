@@ -310,6 +310,27 @@ async def require_operator_for_writes(
     await require_operator(x_synth_city_operator_token)
 
 
+async def require_operator_for_file_access(
+    x_synth_city_operator_token: str | None = Header(default=None),
+) -> None:
+    """Guard the routes that return or change the content of a file the caller names (config viewer, memory editor).
+
+    Codebase audit 2026-11-30, WS-3 CRIT-1: unlike other settings reads, these return file content, and the API process
+    can read every file on the machine. When a Director key is configured, every method needs it, reads included. An
+    install without a key keeps working as before, like require_operator_for_writes. The path allowlist
+    (app.utils.safe_paths) applies in both cases.
+    """
+    if not settings.operator_token:
+        return
+    await require_operator(x_synth_city_operator_token)
+
+
+async def registered_project_paths(db: AsyncSession) -> list[str]:
+    """The project folders registered in Synth City: the only project roots the file routes accept."""
+    from app.models.database import Project
+    return [path for path in (await db.scalars(select(Project.path))).all() if path]
+
+
 async def require_mail_session_or_operator(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     x_synth_city_operator_token: Optional[str] = Header(default=None),

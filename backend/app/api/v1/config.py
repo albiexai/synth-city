@@ -1,5 +1,6 @@
 """Configuration API endpoints."""
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 from ...services.config_service import ConfigService
 from ...models.schemas import (
@@ -14,6 +15,9 @@ from ...models.schemas import (
     PatternIssue,
 )
 from ...utils.pattern_utils import validate_permission_pattern, migrate_deprecated_pattern
+from ...utils.safe_paths import PathNotAllowed, allowed_path
+from ...database import get_db
+from .deps import registered_project_paths, require_operator_for_file_access
 
 router = APIRouter(prefix="/config", tags=["config"])
 config_service = ConfigService()
@@ -58,8 +62,9 @@ async def get_merged_config(project_path: Optional[str] = Query(None)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/raw", response_model=RawFileContent)
-async def get_raw_file_content(path: str = Query(..., description="File path to read")):
+@router.get("/raw", response_model=RawFileContent, dependencies=[Depends(require_operator_for_file_access)])
+async def get_raw_file_content(path: str = Query(..., description="File path to read"),
+                               db: AsyncSession = Depends(get_db)):
     """
     Get raw file content.
 
@@ -69,6 +74,14 @@ async def get_raw_file_content(path: str = Query(..., description="File path to 
     Returns:
         Raw file content
     """
+    # Codebase audit 2026-11-30, WS-3 CRIT-1: only the configuration files this viewer lists (user and registered
+    # projects), never an arbitrary path.
+    listed = [item["path"] for project in [None, *await registered_project_paths(db)]
+              for item in config_service.get_all_config_files(project)]
+    try:
+        path = str(allowed_path(path, files=listed))
+    except PathNotAllowed:
+        raise HTTPException(status_code=403, detail="path_not_allowed") from None
     try:
         content_data = config_service.get_file_content(path)
         if content_data is None:

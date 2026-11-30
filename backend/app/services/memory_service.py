@@ -462,7 +462,7 @@ class MemoryService:
 
     @classmethod
     def resolve_imports(
-        cls, file_path: str, visited: Optional[set] = None
+        cls, file_path: str, visited: Optional[set] = None, allow=None
     ) -> Dict[str, Any]:
         """Resolve the import tree for a memory file.
 
@@ -489,6 +489,10 @@ class MemoryService:
 
         visited.add(path_str)
 
+        # Codebase audit 2026-11-30, WS-3 CRIT-1: an import outside the allowed memory files is listed, never read.
+        if allow is not None and not allow(path):
+            return {"path": str(path), "exists": False, "cycle": False, "imports": [], "error": "path_not_allowed"}
+
         result = {
             "path": str(path),
             "exists": path.exists(),
@@ -513,7 +517,7 @@ class MemoryService:
                     imp_path = Path(imp)
 
                 # Recursively resolve
-                imp_tree = cls.resolve_imports(str(imp_path), visited.copy())
+                imp_tree = cls.resolve_imports(str(imp_path), visited.copy(), allow=allow)
                 result["imports"].append(imp_tree)
 
         except Exception as e:

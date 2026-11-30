@@ -1,12 +1,31 @@
 """API endpoints for memory management (CLAUDE.md, rules, etc.)."""
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.deps import registered_project_paths, require_operator_for_file_access
+from app.database import get_db
 from app.services.memory_service import MemoryService
+from app.utils.path_utils import get_user_home
+from app.utils.safe_paths import PathNotAllowed, allowed_path
 
 router = APIRouter(prefix="/memory", tags=["Memory"])
+
+
+async def _memory_path(file_path: str, db: AsyncSession) -> str:
+    """Codebase audit 2026-11-30, WS-3 CRIT-1: a memory file is a Markdown file in the scope user's ~/.claude, the managed
+    policy file, or inside a registered project. Anything else answers 403."""
+    try:
+        return str(_memory_allowed(file_path, await registered_project_paths(db)))
+    except PathNotAllowed:
+        raise HTTPException(status_code=403, detail="path_not_allowed") from None
+
+
+def _memory_allowed(file_path: str, projects: List[str]):
+    return allowed_path(file_path, files=[MemoryService._get_managed_claude_md()],
+                        roots=[get_user_home() / ".claude", *projects], suffixes=(".md",))
 
 
 # Request/Response schemas
@@ -135,15 +154,16 @@ async def get_memory_hierarchy(
     return MemoryHierarchyResponse(files=files)
 
 
-@router.get("/file", response_model=MemoryFileResponse)
+@router.get("/file", response_model=MemoryFileResponse, dependencies=[Depends(require_operator_for_file_access)])
 async def get_memory_file(
     file_path: str = Query(..., description="Absolute path to the memory file"),
     include_imports: bool = Query(True, description="Extract import references"),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Get a specific memory file with content and metadata.
     """
-    result = MemoryService.get_memory_file(file_path, include_imports)
+    result = MemoryService.get_memory_file(await _memory_path(file_path, db), include_imports)
     return MemoryFileResponse(**result)
 
 
@@ -151,6 +171,7 @@ async def get_memory_file(
 async def save_memory_file(
     file_path: str = Query(..., description="Absolute path to the memory file"),
     request: SaveMemoryRequest = ...,
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Save content to a memory file.
@@ -158,7 +179,7 @@ async def save_memory_file(
     Creates the file and parent directories if they don't exist.
     Cannot modify the managed policy file (/etc/claude-code/CLAUDE.md).
     """
-    result = MemoryService.save_memory_file(file_path, request.content)
+    result = MemoryService.save_memory_file(await _memory_path(file_path, db), request.content)
 
     if not result["success"]:
         raise HTTPException(status_code=400, detail=result.get("error", "Save failed"))
@@ -169,13 +190,14 @@ async def save_memory_file(
 @router.delete("/file", response_model=SaveMemoryResponse)
 async def delete_memory_file(
     file_path: str = Query(..., description="Absolute path to the memory file"),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Delete a memory file.
 
     Cannot delete the managed policy file.
     """
-    result = MemoryService.delete_memory_file(file_path)
+    result = MemoryService.delete_memory_file(await _memory_path(file_path, db))
 
     if not result["success"]:
         raise HTTPException(
@@ -238,14 +260,25 @@ async def list_auto_memory(
     return AutoMemoryListResponse(**result)
 
 
-@router.get("/imports", response_model=ImportTreeResponse)
+@router.get("/imports", response_model=ImportTreeResponse, dependencies=[Depends(require_operator_for_file_access)])
 async def resolve_imports(
     file_path: str = Query(..., description="Path to the memory file"),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Resolve the import tree for a memory file.
 
     Returns the full tree of @import references with cycle detection.
     """
-    tree = MemoryService.resolve_imports(file_path)
+    projects = await registered_project_paths(db)
+    root = await _memory_path(file_path, db)
+
+    def allow(path) -> bool:
+        try:
+            _memory_allowed(str(path), projects)
+            return True
+        except PathNotAllowed:
+            return False
+
+    tree = MemoryService.resolve_imports(root, allow=allow)
     return ImportTreeResponse(tree=ImportTreeNode(**tree))
