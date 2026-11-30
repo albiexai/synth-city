@@ -74,6 +74,7 @@ async def test_the_overdue_attention_stays_unless_paused_with_nothing_left(db, p
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_filter_cannot_hide_the_teams_remaining_work(db):
     # Item 1 (merged) is in r1 and item 2 (dispatched) in r2. Filtering to r1 must not silence the attention.
     team, (r1, _r2) = await _team(db, paused=True, statuses=["merged", "dispatched"])

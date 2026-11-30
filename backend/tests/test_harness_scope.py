@@ -6,6 +6,7 @@ real home trees and reads them through the API, so a fall-back to the controller
 """
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,8 +48,7 @@ def _populate(home: Path, tag: str, *, skills=0, agents=0, commands=0, servers=0
         "mcpServers": {f"{tag}-server-{i}": {"command": "true"} for i in range(servers)}}))
 
 
-@pytest.fixture
-def homes(tmp_path, monkeypatch):
+def _make_homes(tmp_path, monkeypatch):
     controller, agent = tmp_path / "controller", tmp_path / "agent"
     controller.mkdir(), agent.mkdir()
     _populate(controller, "ctl")  # the controller has nothing: the page used to say "None yet"
@@ -60,6 +60,11 @@ def homes(tmp_path, monkeypatch):
         lambda name: SimpleNamespace(pw_dir=str(agent)) if name == AGENT else (_ for _ in ()).throw(KeyError(name)),
     )
     return SimpleNamespace(controller=controller, agent=agent)
+
+
+@pytest.fixture
+def homes(tmp_path, monkeypatch):
+    return _make_homes(tmp_path, monkeypatch)
 
 
 @pytest_asyncio.fixture
@@ -121,6 +126,7 @@ async def test_an_agent_user_is_the_default_global_scope_on_a_two_user_install(h
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_header_switches_between_the_two_users_and_nothing_leaks_across_requests(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
     controller = path_utils.controller_user_name()
@@ -134,6 +140,7 @@ async def test_the_header_switches_between_the_two_users_and_nothing_leaks_acros
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_other_surfaces_follow_the_chosen_user(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
     for user, tag in ((AGENT, "agt"), (path_utils.controller_user_name(), "ctl")):
@@ -148,17 +155,19 @@ async def test_other_surfaces_follow_the_chosen_user(homes, client, monkeypatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["root", "someone-else", "../agent", AGENT + " "])
-async def test_a_user_outside_the_allowed_list_is_refused(homes, client, monkeypatch, name):
+@pytest.mark.invariant
+async def test_a_user_outside_the_allowed_list_is_refused(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
-    response = await client.get("/api/v1/agents/skills", headers={HEADER: name})
-    assert response.status_code == 400
+    for name in ("root", "someone-else", "../agent", AGENT + " "):
+        response = await client.get("/api/v1/agents/skills", headers={HEADER: name})
+        assert response.status_code == 400, name
     # With no agent user configured the agent's name is not allowed either.
     monkeypatch.setattr(settings, "harness_agent_user", None)
     assert (await client.get("/api/v1/agents/skills", headers={HEADER: AGENT})).status_code == 400
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_configured_user_that_does_not_exist_is_an_error_not_a_fall_back(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", "nobody-here")
     response = await client.get("/api/v1/agents/skills")
@@ -174,6 +183,7 @@ async def test_the_agent_user_is_the_controller_user_when_they_are_the_same(home
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_home_the_controller_cannot_write_answers_403_and_names_it(homes, client, monkeypatch):
     if os.geteuid() == 0:
         pytest.skip("root can write everywhere")
@@ -205,6 +215,7 @@ async def test_the_harness_scope_listing_reports_an_unwritable_claude_directory(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_backups_and_the_controllers_own_data_never_follow_the_scope(homes, client, monkeypatch):
     from app.services.backup_service import get_backup_storage_dir
 
@@ -237,8 +248,7 @@ class _FakeTokenClient:
         )
 
 
-@pytest.fixture
-def oauth_flow(homes, monkeypatch):
+def _configure_oauth(homes, monkeypatch):
     from app.api.v1 import mcp as mcp_api
     from app.services import oauth_service as oauth_module
 
@@ -260,8 +270,25 @@ def oauth_flow(homes, monkeypatch):
     fake_httpx = SimpleNamespace(**{name: getattr(httpx, name) for name in dir(httpx) if not name.startswith("_")})
     fake_httpx.AsyncClient = _FakeTokenClient
     monkeypatch.setattr(oauth_module, "httpx", fake_httpx)
-    mcp_api.oauth_service._pending.clear()
+    monkeypatch.setattr(mcp_api.oauth_service, "_pending", {})
+
+
+@pytest.fixture
+def oauth_flow(homes, monkeypatch):
+    _configure_oauth(homes, monkeypatch)
     return homes
+
+
+@pytest.fixture
+def fresh_oauth_flow(tmp_path_factory, monkeypatch):
+    @contextmanager
+    def open_flow():
+        with monkeypatch.context() as patch:
+            homes = _make_homes(tmp_path_factory.mktemp("oauth-flow"), patch)
+            _configure_oauth(homes, patch)
+            yield homes
+
+    return open_flow
 
 
 async def _start(client, user):
@@ -275,20 +302,22 @@ def _credentials(home: Path) -> Path:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("callback_headers", [{}, {HEADER: AGENT}, {HEADER: "deckcontroller"}])
-async def test_the_oauth_token_goes_to_the_home_of_the_user_who_started_the_flow(oauth_flow, client, callback_headers):
+@pytest.mark.invariant
+async def test_the_oauth_token_goes_to_the_home_of_the_user_who_started_the_flow(fresh_oauth_flow, client):
     controller = path_utils.controller_user_name()
-    state = await _start(client, controller)  # started on the controller's page
-    headers = {k: (controller if v == "deckcontroller" else v) for k, v in callback_headers.items()}
-
-    response = await client.get("/api/v1/mcp/auth/callback", params={"code": "c", "state": state}, headers=headers)
-
-    assert response.status_code == 200, response.text
-    assert _credentials(oauth_flow.controller).exists()
-    assert not _credentials(oauth_flow.agent).exists()  # a callback never redirects the write
+    for headers in ({}, {HEADER: AGENT}, {HEADER: controller}):
+        with fresh_oauth_flow() as homes:
+            state = await _start(client, controller)
+            response = await client.get(
+                "/api/v1/mcp/auth/callback", params={"code": "c", "state": state}, headers=headers,
+            )
+            assert response.status_code == 200, response.text
+            assert _credentials(homes.controller).exists()
+            assert not _credentials(homes.agent).exists()
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_flow_started_on_the_agent_page_writes_the_agent_home_even_from_a_controller_callback(oauth_flow, client):
     state = await _start(client, AGENT)
 
@@ -303,6 +332,7 @@ async def test_a_flow_started_on_the_agent_page_writes_the_agent_home_even_from_
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_mcp_cache_is_kept_apart_per_user_home(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
     controller = path_utils.controller_user_name()
@@ -333,6 +363,7 @@ async def test_the_mcp_cache_is_kept_apart_per_user_home(homes, client, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_controllers_own_cache_key_is_unchanged(homes):
     from app.services.mcp_service import MCPService
 

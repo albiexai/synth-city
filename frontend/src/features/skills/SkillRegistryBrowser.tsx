@@ -28,6 +28,7 @@ export function SkillRegistryBrowser({
   onInstallComplete?: () => void;
 }) {
   const { activeProject } = useProjectContext();
+  const projectPath = activeProject?.path;
   const [skills, setSkills] = useState<RegistrySkill[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -52,7 +53,7 @@ export function SkillRegistryBrowser({
       setError(null);
       try {
         const params: Record<string, string | number | boolean | undefined> = {
-          project_path: activeProject?.path,
+          project_path: projectPath,
           limit: 50,
         };
         if (debouncedQuery.length >= 2) {
@@ -75,7 +76,7 @@ export function SkillRegistryBrowser({
         setLoading(false);
       }
     },
-    [activeProject?.path, debouncedQuery]
+    [projectPath, debouncedQuery]
   );
 
   useEffect(() => {

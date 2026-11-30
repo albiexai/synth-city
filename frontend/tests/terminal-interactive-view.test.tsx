@@ -27,7 +27,7 @@ beforeEach(() => {
   terminal.setReadOnly.mockReset().mockResolvedValue(undefined)
 })
 
-describe('interactive terminal entry', () => {
+describe('interactive terminal entry', () => { // invariant
   it('keeps delivery context locked read-only even with a stored operator credential', async () => {
     const user = userEvent.setup()
     setOperatorToken('test-stored')

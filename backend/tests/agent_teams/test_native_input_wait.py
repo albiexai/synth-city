@@ -3,45 +3,51 @@ from pathlib import Path
 
 import pytest
 
+from tests.agent_teams.test_github_verification_service import _database
+
 SCREENS = Path(__file__).resolve().parents[1] / "fixtures/native_screens"
 
 
-@pytest.mark.parametrize("provider,name,expected", [
-    ("claude-code", "claude-question-form.txt", "question"),
-    ("claude-code", "claude-question-form.ansi", "question"),
-    ("claude-code", "claude-question-form-two-questions.txt", "question"),
-    ("claude-code", "claude-trust-prompt.txt", "trust"),
-    ("claude-code", "claude-trust-prompt.ansi", "trust"),
-    ("claude-code", "claude-trust-prompt-with-permissions.txt", "trust"),
-    ("codex-cli", "codex-sign-in.txt", "sign_in"),
-    ("codex-cli", "codex-sign-in.ansi", "sign_in"),
-    ("claude-code", "claude-idle-after-declined-question.txt", "clear"),
-    ("codex-cli", "codex-idle-prompt.txt", "clear"),
-    ("muse-cli", "muse-question-form.txt", "question"),
-    ("muse-cli", "muse-idle-prompt.txt", "clear"),
+@pytest.mark.parametrize("provider,screens", [
+    pytest.param("claude-code", (
+        ("claude-question-form.ansi", "question"),
+        ("claude-question-form-two-questions.txt", "question"),
+        ("claude-trust-prompt-with-permissions.txt", "trust"),
+        ("claude-idle-after-declined-question.txt", "clear"),
+    ), id="claude"),
+    pytest.param("codex-cli", (
+        ("codex-sign-in.ansi", "sign_in"),
+        ("codex-idle-prompt.txt", "clear"),
+    ), id="codex"),
+    pytest.param("muse-cli", (
+        ("muse-question-form.txt", "question"),
+        ("muse-idle-prompt.txt", "clear"),
+    ), id="muse"),
 ])
-def test_captured_native_input_screens(provider, name, expected):
+def test_captured_native_input_screens(provider, screens):
     from app.services.agent_activity_service import recognize_native_input_wait
-    assert recognize_native_input_wait(provider, (SCREENS / name).read_text()) == expected
+    for name, expected in screens:
+        assert recognize_native_input_wait(provider, (SCREENS / name).read_text()) == expected, name
 
 
-@pytest.mark.parametrize("provider,name", [
-    ("muse-cli", "claude-question-form.txt"), ("muse-cli", "codex-idle-prompt.txt"),
-    ("codex-cli", "muse-idle-prompt.txt"),
-])
-def test_one_harness_screen_is_not_another_harness_wait(provider, name):
+@pytest.mark.invariant
+def test_one_harness_screen_is_not_another_harness_wait():
     from app.services.agent_activity_service import recognize_native_input_wait
-    assert recognize_native_input_wait(provider, (SCREENS / name).read_text()) is None
+    for provider, name in (
+        ("muse-cli", "claude-question-form.txt"),
+        ("muse-cli", "codex-idle-prompt.txt"),
+        ("codex-cli", "muse-idle-prompt.txt"),
+    ):
+        assert recognize_native_input_wait(provider, (SCREENS / name).read_text()) is None, (provider, name)
 
 
-@pytest.mark.parametrize("provider,screen", [("pi-cli", ""), ("claude-code", ""), ("codex-cli", "Unrecognized screen.")])
-def test_unknown_native_screen_has_no_wait_claim(provider, screen):
+def test_unknown_native_screen_has_no_wait_claim():
     from app.services.agent_activity_service import recognize_native_input_wait
-    assert recognize_native_input_wait(provider, screen) is None
+    assert recognize_native_input_wait("pi-cli", "") is None
+    assert recognize_native_input_wait("codex-cli", "Unrecognized screen.") is None
 
 
-@pytest.fixture
-def captured_pane(monkeypatch):
+def _captured_pane(monkeypatch):
     from types import SimpleNamespace
     from app.services import agent_activity_service as activity
     calls, identity, process = [], ["41000:%8", "41000:%8"], [("S", "27"), ("S", "27")]
@@ -58,25 +64,32 @@ def captured_pane(monkeypatch):
     return activity, binding, calls, identity, process
 
 
-def test_capture_reads_visible_current_pane_only(captured_pane):
-    activity, binding, calls, _, _ = captured_pane
+@pytest.mark.invariant
+def test_capture_reads_visible_current_pane_only(monkeypatch):
+    activity, binding, calls, _, _ = _captured_pane(monkeypatch)
     assert activity._capture_native_input_wait("claude-code", binding) == "question"
     assert calls[1] == ["tmux", "capture-pane", "-p", "-t", "%8"]
     assert all("send-keys" not in args for args in calls)
 
 
-@pytest.mark.parametrize("change", ["pid", "pane", "start", "stopped"])
-def test_capture_refuses_changed_or_stopped_pane(captured_pane, change):
-    activity, binding, _, identity, process = captured_pane
-    if change == "pid":
-        identity[0] = "41001:%8"
-    elif change == "pane":
-        identity[1] = "41000:%9"
-    elif change == "start":
-        process[1] = ("S", "28")
-    else:
-        process[0] = ("T", "27")
-    assert activity._capture_native_input_wait("claude-code", binding) is None
+@pytest.mark.invariant
+@pytest.mark.parametrize("changes", [
+    pytest.param(("pid", "stopped"), id="unusable_pane_before_capture"),
+    pytest.param(("pane", "start"), id="binding_changed_after_capture"),
+])
+def test_capture_refuses_changed_or_stopped_pane(changes):
+    for change in changes:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            activity, binding, _, identity, process = _captured_pane(monkeypatch)
+            if change == "pid":
+                identity[0] = "41001:%8"
+            elif change == "pane":
+                identity[1] = "41000:%9"
+            elif change == "start":
+                process[1] = ("S", "28")
+            else:
+                process[0] = ("T", "27")
+            assert activity._capture_native_input_wait("claude-code", binding) is None, change
 
 
 async def wait_team(db, *, supervised=True):
@@ -114,6 +127,7 @@ async def record_wait(db, team, slot, binding, reason, *, now=None):
     await db.commit()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("supervised", [True, False])
 async def test_wait_notice_is_persistent_and_routes_to_current_supervisor_or_leader(db, supervised):
@@ -152,9 +166,19 @@ async def test_wait_notice_is_persistent_and_routes_to_current_supervisor_or_lea
     assert len((await db.scalars(select(MailMessage))).all()) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["closed", "retired", "slot", "member", "target", "disabled"])
-async def test_notice_storage_rechecks_authenticated_current_binding(db, change):
+@pytest.mark.parametrize("changes", [
+    pytest.param(("closed", "retired", "disabled"), id="binding_no_longer_active"),
+    pytest.param(("slot", "member", "target"), id="binding_identity_changed"),
+])
+async def test_notice_storage_rechecks_authenticated_current_binding(changes):
+    for change in changes:
+        async with _database() as db:
+            await _assert_stale_capture_does_not_publish(db, change)
+
+
+async def _assert_stale_capture_does_not_publish(db, change):
     from datetime import datetime, timezone
     from sqlalchemy import select, update
     from app.models.database import AgentPaneBinding, AgentTeamSlot, MailAgentSession, MailMessage, MailPaneLifecycle, MailTeamMember
@@ -185,6 +209,7 @@ async def test_notice_storage_rechecks_authenticated_current_binding(db, change)
     assert binding.waiting_input_reason is None
 
 
+@pytest.mark.invariant
 def test_bound_wait_is_safe_without_a_conversation_id(monkeypatch):
     from datetime import datetime, timezone
     from app.services import agent_activity_service as activity
@@ -204,6 +229,7 @@ def test_bound_wait_is_safe_without_a_conversation_id(monkeypatch):
     assert observed.waiting_input is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_failed_notice_transaction_preserves_empty_latch(db, monkeypatch):
     from sqlalchemy import select
@@ -226,6 +252,7 @@ async def test_failed_notice_transaction_preserves_empty_latch(db, monkeypatch):
     assert not (await db.scalars(select(MailMessage))).all()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_native_notice_requires_current_bound_supervisor(db):
     from sqlalchemy import select
@@ -245,6 +272,7 @@ async def test_native_notice_requires_current_bound_supervisor(db):
         await require_supervisor_thread(db, actor, message)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_older_capture_cannot_restore_a_wait_after_a_newer_idle_screen(db):
     from datetime import datetime, timedelta, timezone

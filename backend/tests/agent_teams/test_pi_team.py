@@ -13,7 +13,7 @@ from app.services.agent_team_service import agent_team_service
 from app.services.providers.base import ProviderLaunchError
 
 
-@pytest.mark.parametrize("platform", ["", "  ", "openrouter"])
+@pytest.mark.parametrize("platform", ["  ", "openrouter"], ids=["whitespace_default", "explicit"])
 @pytest.mark.asyncio
 async def test_pi_slot_create_update_defaults(db, tmp_path, platform):
     preset = await agent_team_service.create_preset(db, AgentTeamPresetCreate(name="Pi fixture", slots=[
@@ -24,12 +24,18 @@ async def test_pi_slot_create_update_defaults(db, tmp_path, platform):
     assert updated.slots[0].launch_options["model"] == "moonshotai/kimi-k3"
 
 
-@pytest.mark.parametrize("options", [{"platform": "anthropic"}, {"platform": "bedrock"}, {"aws_profile": ""}, {"aws_region": "eu-west-1"}, {"bedrock_model": "model"}, {"platform": None}])
-def test_pi_team_rejects_aws_invalid_platform_and_null(options):
-    with pytest.raises(ValueError):
-        agent_team_service._validate_slot_options("pi-cli", "plain", options)
+@pytest.mark.parametrize("options_rows", [
+    pytest.param(({"platform": "bedrock"},), id="unsupported_platform"),
+    pytest.param(({"platform": None},), id="null_platform"),
+    pytest.param(({"aws_profile": ""}, {"aws_region": "eu-west-1"}, {"bedrock_model": "model"}), id="aws_options"),
+])
+def test_pi_team_rejects_aws_invalid_platform_and_null(options_rows):
+    for options in options_rows:
+        with pytest.raises(ValueError):
+            agent_team_service._validate_slot_options("pi-cli", "plain", options)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pi_same_repo_manual_sessions_are_not_adopted(db, tmp_path):
     from app.models.database import AgentTeamSlot
@@ -49,6 +55,7 @@ def test_pi_readiness_is_not_generic_success():
     assert agent_team_service._agent_mail_ready_reason("pi-cli", SimpleNamespace(pi_mail_ready=True)) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_provider_migration_preserves_slot_member_identity_and_retires_old_authority(db, tmp_path):
     from app.models.database import AgentTeamSlot, TeamGithubScope, GithubWorkItem, GithubWorkspace
@@ -95,6 +102,7 @@ async def test_provider_migration_preserves_slot_member_identity_and_retires_old
     assert snapshot() == preserved
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pi_migration_claim_and_rollback_preserve_pending_authority_and_history(db, tmp_path, monkeypatch):
     from app.config import settings

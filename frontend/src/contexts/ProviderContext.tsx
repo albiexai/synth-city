@@ -72,13 +72,17 @@ export function ProviderProvider({ children }: { children: ReactNode }) {
   )
 }
 
+// For screens that work without the provider.
+// eslint-disable-next-line react-refresh/only-export-components
+export function useOptionalProviderContext() {
+  return useContext(ProviderContext)
+}
+
 // Context consumers share this hook with the provider and route scope.
 // eslint-disable-next-line react-refresh/only-export-components
-export function useProviderContext(): ProviderContextValue
-export function useProviderContext(required: false): ProviderContextValue | undefined
-export function useProviderContext(required = true) {
+export function useProviderContext() {
   const context = useContext(ProviderContext)
-  if (!context && required) {
+  if (!context) {
     throw new Error('useProviderContext must be used within ProviderProvider')
   }
   return context

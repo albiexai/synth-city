@@ -219,7 +219,7 @@ export function TeamSummaryCard({ presetId, name, running, showChecked = true, c
               </Row>
             )}
           </dl>
-          {!!summary.coverage_reason?.length ? (
+          {summary.coverage_reason?.length ? (
             <div role="note" className="text-xs text-muted-foreground">
               <p>Some team observations are incomplete.</p>
               <ul className="list-disc pl-4">

@@ -16,6 +16,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { fetchAgentMailTeam } from '@/features/agent-mail/api'
+import { useNow } from '@/features/factory/sessionEvidence'
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -29,8 +30,10 @@ import type {
   TeamGithubScope,
 } from '@/types/agentTeams'
 import { BacklogCoordination } from './BacklogCoordination'
-import { hasLiveQueuedHandoff, QueuedHandoffDetails } from './QueuedHandoffDetails'
+import { QueuedHandoffDetails } from './QueuedHandoffDetails'
+import { hasLiveQueuedHandoff } from './queuedHandoff'
 import { workItemAttention } from './workItemAttention'
+import { isOperatorTokenRequired } from './operatorAuth'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
 import { fetchGithubRecoveryGate, fetchGithubRecoveryGateActive } from './api'
 
@@ -108,7 +111,8 @@ export function AutonomyPanel({
     [workItems]
   )
   const countsLimited = workItemTotal != null && workItemTotal > workItems.length
-  const queuedHandoffs = workItems.filter(hasLiveQueuedHandoff)
+  const now = useNow()
+  const queuedHandoffs = workItems.filter((item) => hasLiveQueuedHandoff(item, now))
   const inspectGate = async () => {
     setGateOpen(false)
     setGateLoading(true)
@@ -118,7 +122,7 @@ export function AutonomyPanel({
     try {
       setGate(await withOperatorToken(fetchGithubRecoveryGate))
     } catch (error) {
-      if (error instanceof Error && error.message === 'The Director key is required for this action.') {
+      if (isOperatorTokenRequired(error)) {
         cancelled = true
       } else {
         setGateError(error instanceof Error ? error.message : 'Failed to read recovery gate')
@@ -327,7 +331,7 @@ export function AutonomyPanel({
                   <Link className="underline underline-offset-4" to={`/work/${item.id}`}>#{item.issue_number}</Link>{' '}
                   {item.issue_title}
                 </p>
-                <QueuedHandoffDetails item={item}
+                <QueuedHandoffDetails item={item} now={now}
                   targetName={preset.slots.find((slot) => slot.id === item.handoff_target_slot_id)?.display_name} />
               </li>
             ))}
