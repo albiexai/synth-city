@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { CharterField } from "../src/features/factory/CharterField";
 import {
@@ -28,20 +28,20 @@ const start = () => fireEvent.click(screen.getByRole("button", { name: "Start fr
 const typed = (text: string) => fireEvent.change(box(), { target: { value: text } });
 
 describe("CharterField", () => {
-  it("fills an empty field from the template with the given values", () => {
+  it("fills an empty field from the template with the given values", () => { // invariant
     render(<Harness role="leader" />);
     start();
     expect(box().value).toBe(resolveCharterTemplate("leader", FULL).text);
     expect(box().value).toContain("release/v4.4");
   });
 
-  it("uses the template of its own role", () => {
+  it("uses the template of its own role", () => { // invariant
     render(<Harness role="reviewer" />);
     start();
     expect(box().value.startsWith("# Reviewer charter")).toBe(true);
   });
 
-  it("never replaces a non-empty field: it asks first, and Cancel keeps the text byte for byte", () => {
+  it("never replaces a non-empty field: it asks first, and Cancel keeps the text byte for byte", () => { // invariant
     const own = "My own charter.  \n\nSecond line.\n";
     render(<Harness initial={own} />);
     start();
@@ -52,7 +52,7 @@ describe("CharterField", () => {
     expect(screen.queryByText("Append the template below your text?")).not.toBeInTheDocument();
   });
 
-  it("appends after confirmation and keeps the existing text as an exact prefix", () => {
+  it("appends after confirmation and keeps the existing text as an exact prefix", () => { // invariant
     const own = "My own charter.  \n";
     render(<Harness initial={own} />);
     start();
@@ -62,7 +62,7 @@ describe("CharterField", () => {
     expect(screen.queryByText("Append the template below your text?")).not.toBeInTheDocument();
   });
 
-  it("keeps an edit made after the template and does not apply the template again", () => {
+  it("keeps an edit made after the template and does not apply the template again", () => { // invariant
     const { rerender } = render(<Harness />);
     start();
     typed("Edited by the Director.");
@@ -71,7 +71,7 @@ describe("CharterField", () => {
     expect(box().value).toBe("Edited by the Director.");
   });
 
-  it("warns with the exact names left in the current text, and the warning clears when they are replaced", () => {
+  it("warns with the exact names left in the current text, and the warning clears when they are replaced", () => { // invariant
     render(<Harness role="leader" values={{ ...FULL, hold_label: undefined, supervisor_address: undefined }} />);
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     start();
@@ -87,14 +87,14 @@ describe("CharterField", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it("shows no warning when every value is given", () => {
+  it("shows no warning when every value is given", () => { // invariant
     render(<Harness />);
     start();
     expect(box().value).not.toContain("{{");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it("gives each field instance its own id, so a label focuses its own textarea", () => {
+  it("gives each field instance its own id, so a label focuses its own textarea, and links to the charter templates docs page", () => {
     render(<><Harness /><Harness /></>);
     const boxes = screen.getAllByLabelText("Charter") as HTMLTextAreaElement[];
     expect(boxes).toHaveLength(2);
@@ -102,9 +102,9 @@ describe("CharterField", () => {
     for (const label of document.querySelectorAll("label")) {
       expect(document.getElementById(label.htmlFor)?.tagName).toBe("TEXTAREA");
     }
-  });
+    cleanup();
 
-  it("links to the charter templates docs page", () => {
+    // The field links to the charter templates docs page.
     render(<Harness />);
     const link = screen.getByRole("link", { name: /charter templates/i });
     // The page is published on the release branch. A link to master returns 404 until the release is merged there.

@@ -45,43 +45,28 @@ function serve() {
 }
 
 describe("Director copy", () => {
-  it("names the Director for the waiting actor and keeps other actors", () => {
+  it("names the Director for the waiting actor and keeps other actors", () => { // invariant
     expect(waitingActorLabel("operator")).toBe("Director");
     expect(waitingActorLabel("leader")).toBe("Leader");
     expect(waitingActorLabel("owner")).toBe("owner");
   });
 
-  it("Overview, with the automation details open, uses plain words", async () => {
-    serve();
-    const { container } = renderRoute(<OverviewPage />, "/", "/");
-    await settle();
-    await settle();
-    expect(container.textContent).toContain("Overview");
-    expectPlain(container, "Overview");
-  });
-
-  it("Work uses plain words", async () => {
-    serve();
-    const { container } = renderRoute(<WorkPage />);
-    await settle();
-    await settle();
-    expect(container.textContent).toContain("Fixture issue");
-    expectPlain(container, "Work");
-  });
-
-  it("a work item uses plain words", async () => {
-    serve();
-    const { container } = renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
-    await settle();
-    await settle();
-    expectPlain(container, "Work item");
-  });
-
-  it("a repository uses plain words", async () => {
-    serve();
-    const { container } = renderRoute(<RepositoryPage />, "/repositories/1", "/repositories/:id");
-    await settle();
-    await settle();
-    expectPlain(container, "Repository");
+  it("Overview (with the automation details open), Work, a work item and a repository use plain words", async () => {
+    const pages: Array<{ name: string; contains?: string; show: () => ReturnType<typeof renderRoute> }> = [
+      { name: "Overview", contains: "Overview", show: () => renderRoute(<OverviewPage />, "/", "/") },
+      { name: "Work", contains: "Fixture issue", show: () => renderRoute(<WorkPage />) },
+      { name: "Work item", show: () => renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId") },
+      { name: "Repository", show: () => renderRoute(<RepositoryPage />, "/repositories/1", "/repositories/:id") },
+    ];
+    for (const page of pages) {
+      resetFactoryReads();
+      serve();
+      const { container } = page.show();
+      await settle();
+      await settle();
+      if (page.contains) expect(container.textContent).toContain(page.contains);
+      expectPlain(container, page.name);
+      cleanup();
+    }
   });
 });
