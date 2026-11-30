@@ -1,5 +1,6 @@
 """GitHub client + watcher service tests."""
 import asyncio
+from contextlib import asynccontextmanager
 import json
 from datetime import datetime
 from types import SimpleNamespace
@@ -110,6 +111,7 @@ async def test_campaign_client_reads_numeric_links_with_opaque_cursors():
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_campaign_client_refuses_a_different_numeric_repository():
     requests = []
 
@@ -129,26 +131,27 @@ async def test_campaign_client_refuses_a_different_numeric_repository():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("link", [
-    "https://elsewhere.example/repos/o/r/milestones?state=all&per_page=100&page=2",
-    "https://api.github.com/repos/other/r/milestones?state=all&per_page=100&page=2",
-    "https://api.github.com/repos/o/r/milestones?state=open&per_page=100&page=2",
-    "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=0",
-    "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2&unexpected=yes",
-    "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2&after=",
-    "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2&after=a&after=b",
-    "https://api.github.com:443/repos/o/r/milestones?state=all&per_page=100&page=2",
-    "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2#fragment",
-])
-async def test_campaign_client_rejects_unsafe_pagination_before_request(link):
-    requests = []
-    def handler(request):
-        requests.append(request)
-        return httpx.Response(200, json=[], headers={"Link": f'<{link}>; rel="next"'})
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
-        with pytest.raises(GithubClientResponseError):
-            await GithubClient(http=http).list_milestones("o", "r")
-    assert len(requests) == 1
+@pytest.mark.invariant
+async def test_campaign_client_rejects_unsafe_pagination_before_request():
+    for link in (
+        "https://elsewhere.example/repos/o/r/milestones?state=all&per_page=100&page=2",
+        "https://api.github.com/repos/other/r/milestones?state=all&per_page=100&page=2",
+        "https://api.github.com/repos/o/r/milestones?state=open&per_page=100&page=2",
+        "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=0",
+        "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2&unexpected=yes",
+        "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2&after=",
+        "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2&after=a&after=b",
+        "https://api.github.com:443/repos/o/r/milestones?state=all&per_page=100&page=2",
+        "https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page=2#fragment",
+    ):
+        requests = []
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(200, json=[], headers={"Link": f'<{link}>; rel="next"'})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+            with pytest.raises(GithubClientResponseError):
+                await GithubClient(http=http).list_milestones("o", "r")
+        assert len(requests) == 1
 
 
 @pytest.mark.asyncio
@@ -162,23 +165,23 @@ async def test_campaign_client_rejects_wrong_milestone_issue():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("repeat_page", "reason", "request_count"), [
-    (False, "bound exceeded", 10),
-    (True, "cycle detected", 2),
-])
-async def test_campaign_client_refuses_incomplete_traversal(repeat_page, reason, request_count):
-    requests = []
-    def handler(request):
-        requests.append(request)
-        page = int(request.url.params.get("page", "1"))
-        next_page = "02" if repeat_page and page == 2 else str(page + 1)
-        link = f"https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page={next_page}"
-        return httpx.Response(200, json=[{"number": page, "title": f"Campaign {page}"}],
-                              headers={"Link": f'<{link}>; rel="next"'})
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
-        with pytest.raises(GithubClientResponseError, match=reason):
-            await GithubClient(http=http).list_milestones("o", "r")
-    assert len(requests) == request_count
+async def test_campaign_client_refuses_incomplete_traversal():
+    for repeat_page, reason, request_count in (
+        (False, "bound exceeded", 10),
+        (True, "cycle detected", 2),
+    ):
+        requests = []
+        def handler(request):
+            requests.append(request)
+            page = int(request.url.params.get("page", "1"))
+            next_page = "02" if repeat_page and page == 2 else str(page + 1)
+            link = f"https://api.github.com/repos/o/r/milestones?state=all&per_page=100&page={next_page}"
+            return httpx.Response(200, json=[{"number": page, "title": f"Campaign {page}"}],
+                                  headers={"Link": f'<{link}>; rel="next"'})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+            with pytest.raises(GithubClientResponseError, match=reason):
+                await GithubClient(http=http).list_milestones("o", "r")
+        assert len(requests) == request_count
 
 
 @pytest.mark.asyncio
@@ -260,15 +263,23 @@ async def test_github_client_pr_check_and_merge_requests():
     assert all(request.headers["Authorization"] == "Bearer tok" for request in transport.requests)
 
 
-@pytest_asyncio.fixture
-async def db(tmp_path):
+@asynccontextmanager
+async def _database(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'watcher.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
+    try:
+        async with maker() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path):
+    async with _database(tmp_path) as session:
         yield session
-    await engine.dispose()
 
 
 class _FakeClient:
@@ -339,9 +350,17 @@ def _milestone_issue(scope, title, updated="2026-07-04T00:00:00Z"):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("prepared", [False, True])
-async def test_milestone_move_waits_for_original_owner_in_either_poll_order(db, reverse, prepared):
+@pytest.mark.invariant
+async def test_milestone_move_waits_for_original_owner_in_either_poll_order(tmp_path_factory):
+    for reverse in [False, True]:
+        for prepared in [False, True]:
+            async with _database(tmp_path_factory.mktemp("watcher")) as db:
+                await _assert_milestone_move_waits_for_original_owner_in_either_poll_order(
+                    db, reverse, prepared,
+                )
+
+
+async def _assert_milestone_move_waits_for_original_owner_in_either_poll_order(db, reverse, prepared):
     old = await _make_scope(db, preset_name="Old", milestone="V1")
     new = await _make_scope(db, preset_name="New", milestone="V2")
     fallback = await _make_scope(db, preset_name="Fallback")
@@ -389,8 +408,14 @@ async def test_milestone_move_waits_for_original_owner_in_either_poll_order(db, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("previous_admission", [False, True])
-async def test_repository_milestone_never_readmits_a_merged_issue(db, previous_admission):
+@pytest.mark.invariant
+async def test_repository_milestone_never_readmits_a_merged_issue(tmp_path_factory):
+    for previous_admission in [False, True]:
+        async with _database(tmp_path_factory.mktemp("watcher")) as db:
+            await _assert_repository_milestone_never_readmits_a_merged_issue(db, previous_admission)
+
+
+async def _assert_repository_milestone_never_readmits_a_merged_issue(db, previous_admission):
     old = await _make_scope(db, preset_name="Old", milestone="V1")
     new = await _make_scope(db, preset_name="New", milestone="V2")
     await github_watcher_service.poll_scope(db, old, _FakeClient(labeled=[_milestone_issue(old, "V1")]))
@@ -434,6 +459,7 @@ async def _prior_route(db, scope, *, status="pending"):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_terminal_source_with_lease_blocks_destination_admission(db):
     source = await _make_scope(db, preset_name="Source", milestone="V1")
     destination = await _make_scope(db, preset_name="Destination", milestone="V2")
@@ -449,6 +475,7 @@ async def test_terminal_source_with_lease_blocks_destination_admission(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_stale_foreign_poll_cannot_admit_after_deferral(db):
     source = await _make_scope(db, preset_name="Source", milestone="V1")
     destination = await _make_scope(db, preset_name="Destination", milestone="V2")
@@ -461,6 +488,7 @@ async def test_stale_foreign_poll_cannot_admit_after_deferral(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_older_same_scope_return_cannot_replace_newer_departure(db):
     home = await _make_scope(db, preset_name="Home", milestone="V1")
     other = await _make_scope(db, preset_name="Other", milestone="V2")
@@ -490,6 +518,7 @@ async def test_cancelled_item_without_milestone_deferral_stays_closed(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_leased_cancelled_deferral_cannot_be_replaced_in_its_scope(db):
     scope = await _make_scope(db, milestone="V1")
     prior = await _prior_route(db, scope)
@@ -606,9 +635,16 @@ async def test_new_wait_records_the_polled_repository(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_day", [4, 10], ids=["same-second", "older-fresh-observation"])
-@pytest.mark.parametrize("open_issue", [True, False], ids=["waiting", "cleared"])
-async def test_fresh_poll_stamps_unproven_wait_using_current_repository(db, legacy_day, open_issue):
+async def test_fresh_poll_stamps_unproven_wait_using_current_repository(tmp_path_factory):
+    for legacy_day in [4, 10]:
+        for open_issue in [True, False]:
+            async with _database(tmp_path_factory.mktemp("watcher")) as db:
+                await _assert_fresh_poll_stamps_unproven_wait_using_current_repository(
+                    db, legacy_day, open_issue,
+                )
+
+
+async def _assert_fresh_poll_stamps_unproven_wait_using_current_repository(db, legacy_day, open_issue):
     scope = await _make_scope(db, milestone="V1")
     issue = _milestone_issue(scope, "V9")
     db.add(GithubMilestoneWait(scope_id=scope.id, issue_number=issue["number"],
@@ -658,8 +694,16 @@ async def test_milestone_wait_for_moved_issue_belongs_only_to_departed_scope(db)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("destination_milestone", ["V9", None], ids=["milestone-route", "label-only"])
-async def test_milestone_wait_clears_when_team_admits_issue(db, monkeypatch, destination_milestone):
+async def test_milestone_wait_clears_when_team_admits_issue(tmp_path_factory):
+    for destination_milestone in ["V9", None]:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database(tmp_path_factory.mktemp("watcher")) as db:
+                await _assert_milestone_wait_clears_when_team_admits_issue(
+                    db, monkeypatch, destination_milestone,
+                )
+
+
+async def _assert_milestone_wait_clears_when_team_admits_issue(db, monkeypatch, destination_milestone):
     home = await _make_scope(db, milestone="V1")
     destination = await _make_scope(db, preset_name="Destination", milestone="V2")
     issue = _milestone_issue(home, "V9")
@@ -738,8 +782,13 @@ async def test_milestone_wait_clears_when_issue_is_confirmed_closed(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("same_second", [False, True], ids=["older-snapshot", "same-second"])
-async def test_milestone_wait_clears_on_confirmed_ready_label_removal(db, same_second):
+async def test_milestone_wait_clears_on_confirmed_ready_label_removal(tmp_path_factory):
+    for same_second in [False, True]:
+        async with _database(tmp_path_factory.mktemp("watcher")) as db:
+            await _assert_milestone_wait_clears_on_confirmed_ready_label_removal(db, same_second)
+
+
+async def _assert_milestone_wait_clears_on_confirmed_ready_label_removal(db, same_second):
     home = await _make_scope(db, milestone="V1")
     sibling = await _make_scope(db, preset_name="Sibling", milestone="V2")
     issue = _milestone_issue(home, "V9")
@@ -778,6 +827,7 @@ async def test_milestone_wait_confirmation_failure_preserves_wait_and_admissions
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_concurrent_label_only_polls_admit_at_most_one_owner(db):
     scopes = [await _make_scope(db, preset_name=name) for name in ("One", "Two")]
     maker = async_sessionmaker(db.bind, expire_on_commit=False)
@@ -841,6 +891,7 @@ async def test_milestone_exit_defers_or_notifies_once(db, status, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_complete_and_notify_does_not_release_workspace(db):
     scope = await _make_scope(db)
     item = GithubWorkItem(
@@ -868,7 +919,7 @@ async def test_complete_and_notify_does_not_release_workspace(db):
 
 
 @pytest.mark.asyncio
-async def test_poll_creates_pending_code_item(db):
+async def test_repeated_poll_keeps_one_pending_code_item(db):
     scope = await _make_scope(db)
     client = _FakeClient(labeled=[_issue(1, ["claude-deck-ready"])])
     await github_watcher_service.poll_scope(db, scope, client)
@@ -877,6 +928,9 @@ async def test_poll_creates_pending_code_item(db):
     assert items[0].issue_number == 1
     assert items[0].issue_type == "code"
     assert items[0].dispatch_status == "pending"
+
+    await github_watcher_service.poll_scope(db, scope, client)
+    assert (await db.scalars(select(GithubWorkItem.id))).all() == [items[0].id]
 
 
 @pytest.mark.asyncio
@@ -900,16 +954,6 @@ async def test_poll_detects_design_type(db):
     await github_watcher_service.poll_scope(db, scope, client)
     item = (await db.execute(select(GithubWorkItem))).scalars().one()
     assert item.issue_type == "design"
-
-
-@pytest.mark.asyncio
-async def test_poll_is_idempotent(db):
-    scope = await _make_scope(db)
-    client = _FakeClient(labeled=[_issue(1, ["claude-deck-ready"])])
-    await github_watcher_service.poll_scope(db, scope, client)
-    await github_watcher_service.poll_scope(db, scope, client)
-    items = (await db.execute(select(GithubWorkItem))).scalars().all()
-    assert len(items) == 1
 
 
 @pytest.mark.asyncio
@@ -946,8 +990,19 @@ async def test_escalated_item_recovers_on_updated_timestamp(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("guard", ["pr", "active_revision", "pending_approval", "deferred"])
-async def test_issue_updates_preserve_pr_and_continuation_attempts(db, guard):
+@pytest.mark.invariant
+async def test_issue_updates_preserve_pr_and_continuation_attempts(tmp_path_factory):
+    for guard in (
+        "pr",
+        "active_revision",
+        "pending_approval",
+        "deferred",
+    ):
+        async with _database(tmp_path_factory.mktemp("watcher")) as db:
+            await _assert_issue_updates_preserve_pr_and_continuation_attempts(db, guard)
+
+
+async def _assert_issue_updates_preserve_pr_and_continuation_attempts(db, guard):
     scope = await _make_scope(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -1038,6 +1093,7 @@ async def test_issue_updates_preserve_pr_and_continuation_attempts(db, guard):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_watcher_update_defers_retry_while_workspace_is_leased(db):
     scope = await _make_scope(db)
     item = GithubWorkItem(
@@ -1073,30 +1129,7 @@ async def test_watcher_update_defers_retry_while_workspace_is_leased(db):
 
 
 @pytest.mark.asyncio
-async def test_active_item_escalates_when_label_removed(db):
-    scope = await _make_scope(db)
-    item = GithubWorkItem(
-        scope_id=scope.id,
-        issue_number=7,
-        issue_title="x",
-        issue_url="u",
-        github_updated_at=datetime(2026, 7, 1),
-        dispatch_status="dispatched",
-    )
-    db.add(item)
-    await db.commit()
-    client = _FakeClient(
-        labeled=[],
-        by_number={7: _issue(7, ["some-other-label"])},
-    )
-    await github_watcher_service.poll_scope(db, scope, client)
-    await db.refresh(item)
-    assert item.dispatch_status == "escalated"
-    assert item.escalation_reason == "dispatch_label_removed"
-
-
-@pytest.mark.asyncio
-async def test_label_removed_sends_broadcast_and_owner_direct_message(db):
+async def test_ready_label_removal_escalates_and_notifies_the_owner(db):
     scope = await _make_scope(db)
     slot = AgentTeamSlot(
         preset_id=scope.preset_id,
@@ -1135,6 +1168,9 @@ async def test_label_removed_sends_broadcast_and_owner_direct_message(db):
 
     await github_watcher_service.poll_scope(db, scope, client)
 
+    await db.refresh(item)
+    assert item.dispatch_status == "escalated"
+    assert item.escalation_reason == "dispatch_label_removed"
     messages = (await db.execute(select(MailMessage))).scalars().all()
     assert any(message.kind == "broadcast" for message in messages)
     assert any(
@@ -1224,35 +1260,7 @@ async def test_watcher_completed_fires_blocker_merged_notification(db):
 
 
 @pytest.mark.asyncio
-async def test_closed_issue_reconciles_escalated_item(db):
-    scope = await _make_scope(db)
-    item = GithubWorkItem(
-        scope_id=scope.id,
-        issue_number=818,
-        issue_title="blocked work",
-        issue_url="u",
-        github_updated_at=datetime(2026, 7, 4),
-        dispatch_status="escalated",
-        escalation_reason="plan_blocked",
-    )
-    db.add(item)
-    await db.commit()
-    closed = _issue(818, ["claude-deck-ready"])
-    closed["state"] = "closed"
-
-    await github_watcher_service.poll_scope(
-        db,
-        scope,
-        _FakeClient(labeled=[], by_number={818: closed}),
-    )
-
-    await db.refresh(item)
-    assert item.dispatch_status == "completed"
-    assert item.escalation_reason is None
-
-
-@pytest.mark.asyncio
-async def test_closed_issue_reconciliation_fires_blocker_merged_notification(db):
+async def test_closed_issue_reconciles_escalated_item_and_notifies_the_leader(db):
     scope = await _make_scope(db)
     leader = AgentTeamSlot(
         preset_id=scope.preset_id,
@@ -1298,6 +1306,9 @@ async def test_closed_issue_reconciliation_fires_blocker_merged_notification(db)
         _FakeClient(labeled=[], by_number={819: closed}),
     )
 
+    await db.refresh(item)
+    assert item.dispatch_status == "completed"
+    assert item.escalation_reason is None
     messages = (await db.execute(select(MailMessage))).scalars().all()
     notifications = [
         message
@@ -1434,31 +1445,6 @@ async def test_escalated_item_with_open_labeled_issue_is_untouched(db):
 
 
 @pytest.mark.asyncio
-async def test_sweep_skips_issues_already_in_labeled_list(db):
-    scope = await _make_scope(db)
-    item = GithubWorkItem(
-        scope_id=scope.id,
-        issue_number=824,
-        issue_title="open labeled work",
-        issue_url="u",
-        github_updated_at=datetime(2026, 7, 4),
-        dispatch_status="escalated",
-        escalation_reason="plan_blocked",
-    )
-    db.add(item)
-    await db.commit()
-    open_issue = _issue(824, ["claude-deck-ready"])
-    client = _FakeClient(labeled=[open_issue], by_number={824: open_issue})
-
-    await github_watcher_service.poll_scope(db, scope, client)
-
-    requested = [number for call in client.by_number_calls for number in call]
-    assert 824 not in requested
-    await db.refresh(item)
-    assert item.dispatch_status == "escalated"
-
-
-@pytest.mark.asyncio
 async def test_sweep_fetches_only_issues_absent_from_labeled_list(db):
     scope = await _make_scope(db)
     labeled_item = GithubWorkItem(
@@ -1571,12 +1557,21 @@ async def test_sweep_makes_no_request_when_all_stalled_items_are_labeled(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("labels,expected", [
-    (["priority:1"], 1), (["priority:9999"], 9999),
-    (["priority:8", "priority:2", "priority:01"], 2),
-    ([], None), (["Priority:1", "priority:0", "priority:-1", "priority:01", "priority:10000", "priority:1x"], None),
-])
-async def test_priority_watcher_observes_labels_and_clears_removed_values(db, labels, expected):
+async def test_priority_watcher_observes_labels_and_clears_removed_values(tmp_path_factory):
+    for labels, expected in (
+        (["priority:1"], 1),
+        (["priority:9999"], 9999),
+        (["priority:8", "priority:2", "priority:01"], 2),
+        ([], None),
+        (["Priority:1", "priority:0", "priority:-1", "priority:01", "priority:10000", "priority:1x"], None),
+    ):
+        async with _database(tmp_path_factory.mktemp("watcher")) as db:
+            await _assert_priority_watcher_observes_labels_and_clears_removed_values(
+                db, labels, expected,
+            )
+
+
+async def _assert_priority_watcher_observes_labels_and_clears_removed_values(db, labels, expected):
     scope = await _make_scope(db)
     await github_watcher_service._upsert_item(db, scope, _issue(795, [scope.dispatch_label, *labels]))
     await db.commit()
@@ -1694,6 +1689,7 @@ async def _same_repository_other_case(other, scope_id):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_poll_that_began_before_the_scope_moved_writes_nothing(maker):
     state = await _poll_while(maker, _move)
     assert state.items == [] and state.waits == {}
@@ -1701,6 +1697,7 @@ async def test_a_poll_that_began_before_the_scope_moved_writes_nothing(maker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_poll_that_began_before_the_scope_was_removed_writes_nothing(maker):
     state = await _poll_while(maker, _remove)
     assert state.items == [] and state.waits == {}

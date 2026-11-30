@@ -1,5 +1,6 @@
 """Post-merge issue closure uses only committed and still-eligible work."""
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
 import httpx
@@ -14,8 +15,8 @@ from app.services.github_client import GithubClientResponseError
 from app.services.github_verification_service import github_verification_service
 
 
-@pytest_asyncio.fixture
-async def job(tmp_path, monkeypatch):
+@asynccontextmanager
+async def _closure_job(tmp_path, monkeypatch):
     from app.services import github_issue_closure_service
 
     monkeypatch.setattr(github_issue_closure_service, "hold_code", lambda: None)
@@ -42,6 +43,12 @@ async def job(tmp_path, monkeypatch):
         yield sessions, scope_id, item_id
     finally:
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def job(tmp_path, monkeypatch):
+    async with _closure_job(tmp_path, monkeypatch) as closure:
+        yield closure
 
 
 class Github:
@@ -90,8 +97,15 @@ async def poll(sessions, scope_id, client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lost_response", ["comment", "close"])
-async def test_lost_response_and_next_poll_cannot_duplicate_remote_writes(job, lost_response):
+@pytest.mark.invariant
+async def test_lost_response_and_next_poll_cannot_duplicate_remote_writes(tmp_path_factory):
+    for lost_response in ["comment", "close"]:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _closure_job(tmp_path_factory.mktemp("issue-closure"), monkeypatch) as job:
+                await _assert_lost_response_and_next_poll_cannot_duplicate_remote_writes(job, lost_response)
+
+
+async def _assert_lost_response_and_next_poll_cannot_duplicate_remote_writes(job, lost_response):
     sessions, scope_id, item_id = job
     remote = Github(lose=lost_response)
     await poll(sessions, scope_id, remote)
@@ -112,6 +126,7 @@ async def test_lost_response_and_next_poll_cannot_duplicate_remote_writes(job, l
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_repeated_merge_record_preserves_completed_closure(job):
     sessions, scope_id, item_id = job
     remote = Github()
@@ -131,6 +146,7 @@ async def test_repeated_merge_record_preserves_completed_closure(job):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_another_poll_cannot_write_while_first_poll_owns_the_claim(job):
     sessions, scope_id, _ = job
     remote = Github()
@@ -147,8 +163,22 @@ async def test_another_poll_cannot_write_while_first_poll_owns_the_claim(job):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["item", "scope", "hold", "disabled", "different_pr", "different_repository"])
-async def test_a_change_before_the_comment_blocks_writes(job, monkeypatch, changed):
+@pytest.mark.invariant
+async def test_a_change_before_the_comment_blocks_writes(tmp_path_factory):
+    for changed in (
+        "item",
+        "scope",
+        "hold",
+        "disabled",
+        "different_pr",
+        "different_repository",
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _closure_job(tmp_path_factory.mktemp("issue-closure"), monkeypatch) as job:
+                await _assert_a_change_before_the_comment_blocks_writes(job, monkeypatch, changed)
+
+
+async def _assert_a_change_before_the_comment_blocks_writes(job, monkeypatch, changed):
     from app.services import github_issue_closure_service
 
     sessions, scope_id, item_id = job
@@ -182,8 +212,15 @@ async def test_a_change_before_the_comment_blocks_writes(job, monkeypatch, chang
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["replacement", "completion"])
-async def test_existing_comment_does_not_allow_closing_after_claim_changes(job, changed):
+@pytest.mark.invariant
+async def test_existing_comment_does_not_allow_closing_after_claim_changes(tmp_path_factory):
+    for changed in ["replacement", "completion"]:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _closure_job(tmp_path_factory.mktemp("issue-closure"), monkeypatch) as job:
+                await _assert_existing_comment_does_not_allow_closing_after_claim_changes(job, changed)
+
+
+async def _assert_existing_comment_does_not_allow_closing_after_claim_changes(job, changed):
     sessions, scope_id, item_id = job
     changed_claim = False
 
@@ -212,18 +249,24 @@ async def test_existing_comment_does_not_allow_closing_after_claim_changes(job, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("evidence", [
-    {"number": 6},
-    {"base": {"repo": {"full_name": "o/other"}}},
-    {"state": "open"},
-    {"merged": False},
-    {"merged_at": None},
-    {"merged_at": "not-a-date"},
-    {"merged_at": "2026-11-26T07:00:00"},
-    {"merge_commit_sha": "not-a-commit"},
-], ids=["different-pr", "wrong-repository", "open", "unmerged", "no-merge-time",
-    "invalid-merge-time", "no-timezone", "invalid-merge-sha"])
-async def test_invalid_github_merge_evidence_prevents_remote_writes(job, evidence):
+@pytest.mark.invariant
+async def test_invalid_github_merge_evidence_prevents_remote_writes(tmp_path_factory):
+    for evidence in (
+        {"number": 6},
+        {"base": {"repo": {"full_name": "o/other"}}},
+        {"state": "open"},
+        {"merged": False},
+        {"merged_at": None},
+        {"merged_at": "not-a-date"},
+        {"merged_at": "2026-11-26T07:00:00"},
+        {"merge_commit_sha": "not-a-commit"},
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _closure_job(tmp_path_factory.mktemp("issue-closure"), monkeypatch) as job:
+                await _assert_invalid_github_merge_evidence_prevents_remote_writes(job, evidence)
+
+
+async def _assert_invalid_github_merge_evidence_prevents_remote_writes(job, evidence):
     from app.services.github_issue_closure_service import _deliver
 
     sessions, scope_id, item_id = job
@@ -243,6 +286,7 @@ async def test_invalid_github_merge_evidence_prevents_remote_writes(job, evidenc
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_incomplete_comment_history_cannot_prove_the_note_is_absent(job):
     sessions, scope_id, _ = job
     remote = Github()

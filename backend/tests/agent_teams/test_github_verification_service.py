@@ -1,6 +1,7 @@
 """GitHub PR verification and merge pipeline tests."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import asyncio
 from datetime import datetime, timedelta
 
@@ -41,15 +42,23 @@ from app.services.github_app_auth_service import (
 )
 
 
-@pytest_asyncio.fixture
-async def db():
+@asynccontextmanager
+async def _database():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
+    try:
+        async with maker() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db():
+    async with _database() as session:
         yield session
-    await engine.dispose()
 
 
 async def _scope(db, **kwargs):
@@ -296,6 +305,7 @@ async def _diagnostic_revision(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_mark_merged_does_not_release_workspace(db):
     scope = await _scope(db)
     item = await _item(db, scope)
@@ -370,12 +380,30 @@ async def test_poll_reconciles_escalated_external_merge_once_without_retry(db, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [
-    "open", "closed_unmerged", "wrong_number", "wrong_head", "wrong_base",
-    "wrong_repo", "missing_sha", "missing_base", "missing_nonce", "diagnostic", "pending_approval",
-    "paused_scope", "autonomy_off", "unavailable", "concurrent_attempt",
-])
-async def test_escalated_merge_refuses_without_mutation(db, change):
+@pytest.mark.invariant
+async def test_escalated_merge_refuses_without_mutation():
+    for change in (
+        "open",
+        "closed_unmerged",
+        "wrong_number",
+        "wrong_head",
+        "wrong_base",
+        "wrong_repo",
+        "missing_sha",
+        "missing_base",
+        "missing_nonce",
+        "diagnostic",
+        "pending_approval",
+        "paused_scope",
+        "autonomy_off",
+        "unavailable",
+        "concurrent_attempt",
+    ):
+        async with _database() as db:
+            await _assert_escalated_merge_refuses_without_mutation(db, change)
+
+
+async def _assert_escalated_merge_refuses_without_mutation(db, change):
     scope, item, workspace, client = await _escalated_merge_fixture(db)
     if change in {"open", "closed_unmerged"}:
         client.pull.update(merged=False, merged_at=None,
@@ -442,8 +470,14 @@ async def test_escalated_merge_refuses_without_mutation(db, change):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["submitted", "active", "wrong_head", "diagnostic"])
-async def test_escalated_merge_preserves_continuation_completion_guards(db, state):
+@pytest.mark.invariant
+async def test_escalated_merge_preserves_continuation_completion_guards():
+    for state in ["submitted", "active", "wrong_head", "diagnostic"]:
+        async with _database() as db:
+            await _assert_escalated_merge_preserves_continuation_completion_guards(db, state)
+
+
+async def _assert_escalated_merge_preserves_continuation_completion_guards(db, state):
     scope, item, workspace, client = await _escalated_merge_fixture(db)
     slot, owner = await _owner(db, scope)
     item.owner_slot_id = slot.id
@@ -486,8 +520,17 @@ async def test_escalated_merge_preserves_continuation_completion_guards(db, stat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("correct_author", [False, True])
-async def test_escalated_merge_checks_configured_app_author(db, monkeypatch, correct_author):
+@pytest.mark.invariant
+async def test_escalated_merge_checks_configured_app_author():
+    for correct_author in [False, True]:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _assert_escalated_merge_checks_configured_app_author(
+                    db, monkeypatch, correct_author,
+                )
+
+
+async def _assert_escalated_merge_checks_configured_app_author(db, monkeypatch, correct_author):
     scope, item, workspace, client = await _escalated_merge_fixture(db)
     scope.github_auth_mode = "app"
     monkeypatch.setattr(settings, "github_app_bot_login", "fixture-factory[bot]")
@@ -518,8 +561,16 @@ async def test_escalated_merge_poll_is_bounded_and_rotates(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rollback_source", ["claim_refusal", "notification"])
-async def test_escalated_merge_batch_continues_after_rollback(db, monkeypatch, rollback_source):
+async def test_escalated_merge_batch_continues_after_rollback():
+    for rollback_source in ["claim_refusal", "notification"]:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _assert_escalated_merge_batch_continues_after_rollback(
+                    db, monkeypatch, rollback_source,
+                )
+
+
+async def _assert_escalated_merge_batch_continues_after_rollback(db, monkeypatch, rollback_source):
     scope, first, workspace, client = await _escalated_merge_fixture(db)
     first_id = first.id
     second = await _item(
@@ -558,6 +609,7 @@ async def test_escalated_merge_batch_continues_after_rollback(db, monkeypatch, r
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_escalated_merge_rechecks_recovery_target_after_id_selection(db, monkeypatch):
     scope, item, workspace, client = await _escalated_merge_fixture(db)
     item_id = item.id
@@ -803,6 +855,7 @@ def test_pull_classifier_uses_only_state_and_merged_at(pull, expected):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_ready_creates_with_one_explicit_token_and_records_response(
     db, monkeypatch
 ):
@@ -845,6 +898,7 @@ async def test_pr_ready_creates_with_one_explicit_token_and_records_response(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_ready_uses_the_attempt_base_after_scope_configuration_changes(
     db, monkeypatch
 ):
@@ -874,6 +928,7 @@ async def test_pr_ready_uses_the_attempt_base_after_scope_configuration_changes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_ready_mint_404_preserves_persisted_app_mode(db, monkeypatch):
     monkeypatch.setattr(settings, "github_app_bot_login", "deck[bot]")
     monkeypatch.setattr(
@@ -901,6 +956,7 @@ async def test_pr_ready_mint_404_preserves_persisted_app_mode(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_ready_names_missing_app_bot_login(db, monkeypatch):
     monkeypatch.setattr(settings, "github_app_bot_login", "")
     scope, _, item = await _pr_ready_item(db)
@@ -915,6 +971,7 @@ async def test_pr_ready_names_missing_app_bot_login(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_ready_cheap_return_still_authorizes_head_and_lease(
     db, monkeypatch
 ):
@@ -1025,6 +1082,7 @@ async def test_pr_ready_deduplicates_identical_pages_but_rejects_conflicts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_ready_rejects_any_unclassifiable_result_without_writes(
     db, monkeypatch
 ):
@@ -1141,6 +1199,7 @@ async def test_pr_ready_terminal_history_uses_precedence_and_keeps_diagnostics(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_ready_serializes_same_item_creation(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "github_app_bot_login", "deck[bot]")
     monkeypatch.setattr(
@@ -1211,6 +1270,7 @@ async def test_pr_ready_serializes_same_item_creation(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_report_pr_opened_enforces_app_repo_head_and_author(
     db, monkeypatch
 ):
@@ -1259,6 +1319,7 @@ async def test_report_pr_opened_enforces_app_repo_head_and_author(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_report_pr_opened_app_mode_requires_bot_login(db, monkeypatch):
     monkeypatch.setattr(settings, "github_app_bot_login", "")
     scope = await _scope(
@@ -1276,17 +1337,18 @@ async def test_report_pr_opened_app_mode_requires_bot_login(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["ambient", "unknown"])
-async def test_report_pr_opened_non_app_modes_skip_author(db, mode):
-    scope = await _scope(db, github_auth_mode=mode)
-    item = await _item(db, scope)
+async def test_report_pr_opened_non_app_modes_skip_author():
+    for mode in ["ambient", "unknown"]:
+        async with _database() as db:
+            scope = await _scope(db, github_auth_mode=mode)
+            item = await _item(db, scope)
 
-    await github_verification_service.report_pr_opened(
-        db, item, scope, 7, _reported_client(scope, item, 7)
-    )
+            await github_verification_service.report_pr_opened(
+                db, item, scope, 7, _reported_client(scope, item, 7)
+            )
 
-    assert item.pr_number == 7
-    assert item.dispatch_status == "verifying"
+            assert item.pr_number == 7
+            assert item.dispatch_status == "verifying"
 
 
 @pytest.mark.asyncio
@@ -1399,6 +1461,7 @@ async def test_outer_http_failure_preserves_human_merge_reservation(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_polled_pr_retargeted_to_another_base_never_auto_merges(db):
     scope = await _scope(db, merge_policy="auto")
     item = await _item(
@@ -1438,17 +1501,17 @@ async def test_polled_pr_retargeted_to_another_base_never_auto_merges(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("base_ref", "expected", "default_branch", "expected_calls"),
-    [
+async def test_base_ref_normalization():
+    for base_ref, expected, default_branch, expected_calls in (
         ("origin/main", "main", "unused", 0),
         ("release/v2", "release/v2", "unused", 0),
         ("origin/HEAD", "trunk", "trunk", 1),
-    ],
-)
-async def test_base_ref_normalization(
-    db, base_ref, expected, default_branch, expected_calls
-):
+    ):
+        async with _database() as db:
+            await _assert_base_ref_normalization(db, base_ref, expected, default_branch, expected_calls)
+
+
+async def _assert_base_ref_normalization(db, base_ref, expected, default_branch, expected_calls):
     scope = await _scope(db, base_ref=base_ref)
 
     class _RepositoryClient:
@@ -1468,24 +1531,33 @@ async def test_base_ref_normalization(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("base_ref", ["HEAD", "refs/heads/main", "origin/", "bad ref"])
-async def test_base_ref_normalization_refuses_unsupported_values(db, base_ref):
-    scope = await _scope(db, base_ref=base_ref)
+async def test_base_ref_normalization_refuses_unsupported_values():
+    for base_ref in ["HEAD", "refs/heads/main", "origin/", "bad ref"]:
+        async with _database() as db:
+            scope = await _scope(db, base_ref=base_ref)
 
-    class _NoNetwork:
-        async def get_repository(self, *_args, **_kwargs):
-            raise AssertionError("invalid static refs must refuse before network")
+            class _NoNetwork:
+                async def get_repository(self, *_args, **_kwargs):
+                    raise AssertionError("invalid static refs must refuse before network")
 
-    with pytest.raises(ValueError):
-        await github_verification_service.normalize_base_ref(
-            scope, _NoNetwork(), token="app-token"
-        )
+            with pytest.raises(ValueError):
+                await github_verification_service.normalize_base_ref(
+                    scope, _NoNetwork(), token="app-token"
+                )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("issue_type", "draft"), [("code", True), ("design", False)])
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_pull_presentation_is_deterministic_and_omits_private_binding(db, issue_type, draft, legacy):
+@pytest.mark.invariant
+async def test_pull_presentation_is_deterministic_and_omits_private_binding():
+    for issue_type, draft in [("code", True), ("design", False)]:
+        for legacy in [False, True]:
+            async with _database() as db:
+                await _assert_pull_presentation_is_deterministic_and_omits_private_binding(
+                    db, issue_type, draft, legacy,
+                )
+
+
+async def _assert_pull_presentation_is_deterministic_and_omits_private_binding(db, issue_type, draft, legacy):
     scope = await _scope(db)
     owner, _ = await _owner(db, scope)
     item = await _item(
@@ -1560,6 +1632,7 @@ async def _auto_ready_item(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_auto_merge_demotes_when_head_moved(db):
     scope, item, client = await _auto_ready_item(
         db,
@@ -1574,6 +1647,7 @@ async def test_auto_merge_demotes_when_head_moved(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_auto_merge_demotes_when_head_red(db):
     scope, item, client = await _auto_ready_item(
         db,
@@ -1605,6 +1679,7 @@ async def test_auto_merge_proceeds_when_head_unchanged_and_green(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_auto_merge_rejects_head_changed_after_green_check(db):
     scope, item, client = await _auto_ready_item(
         db,
@@ -1659,20 +1734,24 @@ async def test_verifying_merged_pull_fires_blocker_merged_notification(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "auth_mode,policy,issue_type,pull_merged,issue_state,expects_closure",
-    [
+@pytest.mark.invariant
+async def test_verification_poll_closes_only_a_committed_auto_code_delivery():
+    for auth_mode, policy, issue_type, pull_merged, issue_state, expects_closure in (
         ("ambient", "auto", "code", True, "open", True),
         ("app", "auto", "code", True, "open", True),
         ("ambient", "auto", "code", True, "closed", False),
         ("ambient", "human", "code", True, "open", False),
         ("ambient", "auto", "design", True, "open", False),
         ("ambient", "auto", "code", False, "open", False),
-    ],
-)
-async def test_verification_poll_closes_only_a_committed_auto_code_delivery(
-    db, monkeypatch, auth_mode, policy, issue_type, pull_merged, issue_state, expects_closure,
-):
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _assert_verification_poll_closes_only_a_committed_auto_code_delivery(
+                    db, monkeypatch, auth_mode, policy, issue_type, pull_merged, issue_state, expects_closure,
+                )
+
+
+async def _assert_verification_poll_closes_only_a_committed_auto_code_delivery(db, monkeypatch, auth_mode, policy, issue_type, pull_merged, issue_state, expects_closure):
     monkeypatch.setattr(settings, "github_app_bot_login", "fixture-factory[bot]")
     scope = await _scope(db, merge_policy=policy, github_auth_mode=auth_mode)
     preset = await db.get(AgentTeamPreset, scope.preset_id)
@@ -1734,6 +1813,7 @@ async def test_human_merge_fires_blocker_merged_notification(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_human_merge_completes_active_revision_in_merge_transaction(db):
     scope = await _scope(db, merge_policy="human")
     slot, member = await _owner(db, scope)
@@ -1771,6 +1851,7 @@ async def test_human_merge_completes_active_revision_in_merge_transaction(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_stale_merge_claim_does_not_stop_other_items(db):
     scope = await _scope(db, merge_policy="human")
     slot, member = await _owner(db, scope)
@@ -1993,6 +2074,7 @@ async def test_verify_green_code_pr_marks_ready_for_review(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_dispatched_implementation_continuation_waits_for_completion_report(db):
     scope = await _scope(db)
     slot, member = await _owner(db, scope)
@@ -2028,6 +2110,7 @@ async def test_dispatched_implementation_continuation_waits_for_completion_repor
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_green_diagnostic_checks_are_evidence_only(db):
     scope = await _scope(db)
     slot, member = await _owner(db, scope)
@@ -2425,6 +2508,7 @@ async def test_pending_diagnostic_observation_can_turn_green_without_retry(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_diagnostic_observer_does_not_write_after_owner_handoff(db):
     scope = await _scope(db)
     slot, member = await _owner(db, scope)
@@ -2512,6 +2596,7 @@ async def test_diagnostic_observer_does_not_write_after_owner_handoff(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_submitted_continuation_head_change_requires_scope_revalidation(db):
     scope = await _scope(db)
     slot, member = await _owner(db, scope)
@@ -2629,21 +2714,19 @@ async def test_submitted_continuation_no_check_grace_uses_submission_clock(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("pull_state", "merged", "merged_at", "expected_item", "expected_revision"),
-    [
+@pytest.mark.invariant
+async def test_terminal_pull_closes_submitted_continuation_authority():
+    for pull_state, merged, merged_at, expected_item, expected_revision in (
         ("closed", True, "2026-08-29T12:00:00Z", "merged", "completed"),
         ("closed", False, None, "escalated", "superseded"),
-    ],
-)
-async def test_terminal_pull_closes_submitted_continuation_authority(
-    db,
-    pull_state,
-    merged,
-    merged_at,
-    expected_item,
-    expected_revision,
-):
+    ):
+        async with _database() as db:
+            await _assert_terminal_pull_closes_submitted_continuation_authority(
+                db, pull_state, merged, merged_at, expected_item, expected_revision,
+            )
+
+
+async def _assert_terminal_pull_closes_submitted_continuation_authority(db, pull_state, merged, merged_at, expected_item, expected_revision):
     scope = await _scope(db)
     slot, member = await _owner(db, scope)
     item = await _item(
@@ -3222,8 +3305,14 @@ async def test_failed_check_dispatched_item_with_pr_is_reverified(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dispatch_paused", [False, True])
-async def test_auto_merge_success_sets_merged_and_budget_timestamp(db, dispatch_paused):
+@pytest.mark.invariant
+async def test_auto_merge_success_sets_merged_and_budget_timestamp():
+    for dispatch_paused in [False, True]:
+        async with _database() as db:
+            await _assert_auto_merge_success_sets_merged_and_budget_timestamp(db, dispatch_paused)
+
+
+async def _assert_auto_merge_success_sets_merged_and_budget_timestamp(db, dispatch_paused):
     scope = await _scope(db, merge_policy="auto", github_auth_mode="ambient")
     preset = await db.get(AgentTeamPreset, scope.preset_id)
     preset.autonomy_enabled = True
@@ -3280,6 +3369,7 @@ async def test_auto_merge_success_sets_merged_and_budget_timestamp(db, dispatch_
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_auto_merge_without_current_approval_falls_back_stickily(db):
     scope = await _scope(db, merge_policy="auto")
     item = await _item(
@@ -3314,6 +3404,7 @@ async def test_auto_merge_without_current_approval_falls_back_stickily(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_auto_merge_cap_falls_back_to_human_review(db):
     scope = await _scope(db, merge_policy="auto", max_auto_merges_per_day=1)
     await _item(
@@ -3588,9 +3679,22 @@ async def test_fresh_dispatch_retry_clears_verification_clock(db):
     assert item.verification_started_at is None
     assert item.merge_wait_head_sha is None
     assert item.merge_wait_started_at is None
-@pytest.mark.parametrize("state", ["missing", "pending", "cancelled", "failure", "skipped", "neutral"])
 @pytest.mark.asyncio
-async def test_required_job_cannot_be_replaced_by_other_green_checks_or_status(db, state):
+@pytest.mark.invariant
+async def test_required_job_cannot_be_replaced_by_other_green_checks_or_status():
+    for state in (
+        "missing",
+        "pending",
+        "cancelled",
+        "failure",
+        "skipped",
+        "neutral",
+    ):
+        async with _database() as db:
+            await _assert_required_job_cannot_be_replaced_by_other_green_checks_or_status(db, state)
+
+
+async def _assert_required_job_cannot_be_replaced_by_other_green_checks_or_status(db, state):
     from app.models.schemas import FactoryDeliveryPolicy
 
     scope = await _scope(db)
@@ -3612,6 +3716,7 @@ async def test_required_job_cannot_be_replaced_by_other_green_checks_or_status(d
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_required_job_cannot_be_replaced_by_combined_status_only(db):
     from app.models.schemas import FactoryDeliveryPolicy
 
@@ -3629,6 +3734,7 @@ async def test_required_job_cannot_be_replaced_by_combined_status_only(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_required_jobs_succeed_on_exact_candidate_before_promotion(db):
     from app.models.schemas import FactoryDeliveryPolicy
 
@@ -3646,6 +3752,7 @@ async def test_required_jobs_succeed_on_exact_candidate_before_promotion(db):
 
 @pytest.mark.parametrize("phase", ["diagnostic", "implementation"])
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_policy_adoption_during_check_read_cannot_accept_old_requirements(db, phase):
     from app.models.schemas import FactoryDeliveryPolicy
     from app.services.factory_delivery_policy import adopt_attempt_policy, update_scope_policy
@@ -3739,6 +3846,7 @@ async def test_active_unsubmitted_revision_clears_stale_ci_on_open_head(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_old_check_error_cannot_replace_a_new_head_warning(db):
     scope = await _scope(db)
     item = await _item(db, scope, dispatch_status="verifying", pr_number=5)
@@ -3901,8 +4009,14 @@ async def test_readable_failed_check_clears_unreadable_state_without_approving_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["verifying", "ready_for_review"])
-async def test_ci_observation_error_keeps_budget_and_prevents_merge(db, state):
+@pytest.mark.invariant
+async def test_ci_observation_error_keeps_budget_and_prevents_merge():
+    for state in ["verifying", "ready_for_review"]:
+        async with _database() as db:
+            await _assert_ci_observation_error_keeps_budget_and_prevents_merge(db, state)
+
+
+async def _assert_ci_observation_error_keeps_budget_and_prevents_merge(db, state):
     scope = await _scope(db, merge_policy="auto", max_verification_retries=2)
     item = await _item(db, scope, dispatch_status=state, pr_number=5,
                        retry_count=2, last_verified_sha="sha")
@@ -3921,6 +4035,7 @@ async def test_ci_observation_error_keeps_budget_and_prevents_merge(db, state):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["diagnostic", "implementation"])
+@pytest.mark.invariant
 async def test_ci_observation_error_preserves_continuation_authority(db, phase):
     scope = await _scope(db)
     slot, member = await _owner(db, scope)
@@ -3980,10 +4095,18 @@ async def test_ci_observation_error_does_not_stop_other_items(db):
     assert client.ready_calls == 0
 
 
-@pytest.mark.parametrize("merge_state", ["unstable", "blocked", "clean"])
-@pytest.mark.parametrize("signal", ["queued", "in_progress", "status"])
 @pytest.mark.asyncio
-async def test_pending_merge_checks_preserve_retries_and_merge_when_complete(db, merge_state, signal):
+@pytest.mark.invariant
+async def test_pending_merge_checks_preserve_retries_and_merge_when_complete():
+    for merge_state in ["unstable", "blocked", "clean"]:
+        for signal in ["queued", "in_progress", "status"]:
+            async with _database() as db:
+                await _assert_pending_merge_checks_preserve_retries_and_merge_when_complete(
+                    db, merge_state, signal,
+                )
+
+
+async def _assert_pending_merge_checks_preserve_retries_and_merge_when_complete(db, merge_state, signal):
     scope = await _scope(db, merge_policy="auto", max_verification_retries=2)
     item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5,
                        last_verified_sha="sha", retry_count=1)
@@ -4023,9 +4146,14 @@ async def test_pending_merge_checks_preserve_retries_and_merge_when_complete(db,
     assert client.merge_head_shas == ["sha"]
 
 
-@pytest.mark.parametrize("merge_state", ["unstable", "blocked"])
 @pytest.mark.asyncio
-async def test_completed_merge_checks_charge_only_after_waiting(db, merge_state):
+async def test_completed_merge_checks_charge_only_after_waiting():
+    for merge_state in ["unstable", "blocked"]:
+        async with _database() as db:
+            await _assert_completed_merge_checks_charge_only_after_waiting(db, merge_state)
+
+
+async def _assert_completed_merge_checks_charge_only_after_waiting(db, merge_state):
     scope = await _scope(db, merge_policy="auto", max_verification_retries=2)
     item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5,
                        last_verified_sha="sha")
@@ -4044,10 +4172,18 @@ async def test_completed_merge_checks_charge_only_after_waiting(db, merge_state)
     assert len(await _ready_review_messages(db)) == 1
 
 
-@pytest.mark.parametrize("signal", ["check", "status"])
-@pytest.mark.parametrize("configured_wait", [None, 12])
 @pytest.mark.asyncio
-async def test_pending_merge_checks_timeout_survives_polling_and_reload(db, monkeypatch, signal, configured_wait):
+async def test_pending_merge_checks_timeout_survives_polling_and_reload():
+    for signal in ["check", "status"]:
+        for configured_wait in [None, 12]:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _assert_pending_merge_checks_timeout_survives_polling_and_reload(
+                        db, monkeypatch, signal, configured_wait,
+                    )
+
+
+async def _assert_pending_merge_checks_timeout_survives_polling_and_reload(db, monkeypatch, signal, configured_wait):
     import app.services.github_verification_service as verification_module
 
     class Clock(datetime):
@@ -4113,9 +4249,14 @@ async def test_new_merge_head_gets_a_fresh_wait_clock(db):
     assert item.merge_wait_started_at > old_start
 
 
-@pytest.mark.parametrize("status_code", [405, 409, 422, 503])
 @pytest.mark.asyncio
-async def test_merge_api_failure_waits_for_a_check_that_started_after_green_read(db, status_code):
+async def test_merge_api_failure_waits_for_a_check_that_started_after_green_read():
+    for status_code in [405, 409, 422, 503]:
+        async with _database() as db:
+            await _assert_merge_api_failure_waits_for_a_check_that_started_after_green_read(db, status_code)
+
+
+async def _assert_merge_api_failure_waits_for_a_check_that_started_after_green_read(db, status_code):
     scope = await _scope(db, merge_policy="auto")
     item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
 
@@ -4137,18 +4278,20 @@ async def test_merge_api_failure_waits_for_a_check_that_started_after_green_read
     assert client.merge_calls == 1
 
 
-@pytest.mark.parametrize("head_sha", [None, "new-head"])
 @pytest.mark.asyncio
-async def test_unverified_merge_head_never_charges_transient_budget(db, head_sha):
-    scope = await _scope(db, merge_policy="auto")
-    item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
-    client = _Client(check_runs=[{"name": "optional", "status": "in_progress", "conclusion": None}])
-    client.pull.update(draft=False, mergeable_state="unstable", head={"sha": head_sha,
-                       "ref": item.dispatch_head_ref, "repo": {"full_name": "o/r"}})
-    await github_verification_service.process_scope(db, scope, client=client)
-    assert item.retry_count == 0
-    assert item.dispatch_status == "verifying"
-    assert client.merge_calls == 0
+@pytest.mark.invariant
+async def test_unverified_merge_head_never_charges_transient_budget():
+    for head_sha in [None, "new-head"]:
+        async with _database() as db:
+            scope = await _scope(db, merge_policy="auto")
+            item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
+            client = _Client(check_runs=[{"name": "optional", "status": "in_progress", "conclusion": None}])
+            client.pull.update(draft=False, mergeable_state="unstable", head={"sha": head_sha,
+                               "ref": item.dispatch_head_ref, "repo": {"full_name": "o/r"}})
+            await github_verification_service.process_scope(db, scope, client=client)
+            assert item.retry_count == 0
+            assert item.dispatch_status == "verifying"
+            assert client.merge_calls == 0
 
 
 @pytest.mark.asyncio
@@ -4175,9 +4318,14 @@ async def test_check_started_during_green_read_keeps_bounded_merge_wait(db):
     assert client.merge_calls == 0
 
 
-@pytest.mark.parametrize("state", ["pending", "failure"])
 @pytest.mark.asyncio
-async def test_incomplete_commit_status_evidence_does_not_charge_merge_retries(db, state):
+async def test_incomplete_commit_status_evidence_does_not_charge_merge_retries():
+    for state in ["pending", "failure"]:
+        async with _database() as db:
+            await _assert_incomplete_commit_status_evidence_does_not_charge_merge_retries(db, state)
+
+
+async def _assert_incomplete_commit_status_evidence_does_not_charge_merge_retries(db, state):
     scope = await _scope(db, merge_policy="auto")
     item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
     client = _Client(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}],
@@ -4196,18 +4344,20 @@ async def test_incomplete_commit_status_evidence_does_not_charge_merge_retries(d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["verifying", "ready_for_review"])
-async def test_green_draft_stays_draft_and_never_merges(db, stage):
-    scope = await _scope(db, merge_policy="auto")
-    item = await _item(db, scope, dispatch_status=stage, pr_number=5,
-                       last_verified_sha="sha" if stage == "ready_for_review" else None)
-    client = _Client(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}])
-    client.pull["draft"] = True
-    await github_verification_service.process_scope(db, scope, client=client)
-    assert client.ready_calls == client.merge_calls == 0
-    assert client.pull["draft"] is True
-    assert "draft" in item.status_note.lower()
-    assert item.retry_count == 0
+@pytest.mark.invariant
+async def test_green_draft_stays_draft_and_never_merges():
+    for stage in ["verifying", "ready_for_review"]:
+        async with _database() as db:
+            scope = await _scope(db, merge_policy="auto")
+            item = await _item(db, scope, dispatch_status=stage, pr_number=5,
+                               last_verified_sha="sha" if stage == "ready_for_review" else None)
+            client = _Client(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}])
+            client.pull["draft"] = True
+            await github_verification_service.process_scope(db, scope, client=client)
+            assert client.ready_calls == client.merge_calls == 0
+            assert client.pull["draft"] is True
+            assert "draft" in item.status_note.lower()
+            assert item.retry_count == 0
 
 
 class _HoldClient(_Client):
@@ -4221,53 +4371,65 @@ class _HoldClient(_Client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("location", ["pull", "issue"])
-async def test_review_hold_blocks_merge_and_removal_merges_verified_head(db, location):
-    scope = await _scope(db, merge_policy="auto", review_hold_label="review-hold")
-    item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
-    client = _HoldClient(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}])
-    getattr(client, location)["labels"] = [{"name": "review-hold"}]
-    await github_verification_service.process_scope(db, scope, client=client)
-    assert client.ready_calls == client.merge_calls == 0
-    assert "held for independent review" in item.status_note.lower()
-    assert item.retry_count == 0
-    getattr(client, location)["labels"] = []
-    await github_verification_service.process_scope(db, scope, client=client)
-    assert item.dispatch_status == "merged"
-    assert client.merge_head_shas == ["sha"]
+@pytest.mark.invariant
+async def test_review_hold_blocks_merge_and_removal_merges_verified_head():
+    for location in ["pull", "issue"]:
+        async with _database() as db:
+            scope = await _scope(db, merge_policy="auto", review_hold_label="review-hold")
+            item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
+            client = _HoldClient(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}])
+            getattr(client, location)["labels"] = [{"name": "review-hold"}]
+            await github_verification_service.process_scope(db, scope, client=client)
+            assert client.ready_calls == client.merge_calls == 0
+            assert "held for independent review" in item.status_note.lower()
+            assert item.retry_count == 0
+            getattr(client, location)["labels"] = []
+            await github_verification_service.process_scope(db, scope, client=client)
+            assert item.dispatch_status == "merged"
+            assert client.merge_head_shas == ["sha"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("draft", [None, "false", 0, "missing"])
-async def test_unknown_draft_state_never_merges(db, draft):
-    scope = await _scope(db, merge_policy="auto")
-    item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
-    client = _HoldClient(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}])
-    if draft == "missing":
-        del client.pull["draft"]
-    else:
-        client.pull["draft"] = draft
-    await github_verification_service.process_scope(db, scope, client=client)
-    assert client.ready_calls == client.merge_calls == 0
-    assert "draft state" in item.status_note.lower()
+@pytest.mark.invariant
+async def test_unknown_draft_state_never_merges():
+    for draft in [None, "false", 0, "missing"]:
+        async with _database() as db:
+            scope = await _scope(db, merge_policy="auto")
+            item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
+            client = _HoldClient(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}])
+            if draft == "missing":
+                del client.pull["draft"]
+            else:
+                client.pull["draft"] = draft
+            await github_verification_service.process_scope(db, scope, client=client)
+            assert client.ready_calls == client.merge_calls == 0
+            assert "draft state" in item.status_note.lower()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("location", ["pull", "issue"])
-@pytest.mark.parametrize("labels", [None, "review-hold", [{}], [{"name": None}]])
-async def test_unreadable_hold_labels_never_merge(db, location, labels):
-    scope = await _scope(db, merge_policy="auto", review_hold_label="review-hold")
-    item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
-    client = _HoldClient(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}])
-    getattr(client, location)["labels"] = labels
-    await github_verification_service.process_scope(db, scope, client=client)
-    assert client.ready_calls == client.merge_calls == 0
-    assert item.dispatch_status != "merged"
+@pytest.mark.invariant
+async def test_unreadable_hold_labels_never_merge():
+    for location in ["pull", "issue"]:
+        for labels in [None, "review-hold", [{}], [{"name": None}]]:
+            async with _database() as db:
+                scope = await _scope(db, merge_policy="auto", review_hold_label="review-hold")
+                item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
+                client = _HoldClient(check_runs=[{"name": "ci", "status": "completed", "conclusion": "success"}])
+                getattr(client, location)["labels"] = labels
+                await github_verification_service.process_scope(db, scope, client=client)
+                assert client.ready_calls == client.merge_calls == 0
+                assert item.dispatch_status != "merged"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["draft", "pull", "issue", "head"])
-async def test_merge_boundary_rechecks_draft_labels_and_head(db, change):
+@pytest.mark.invariant
+async def test_merge_boundary_rechecks_draft_labels_and_head():
+    for change in ["draft", "pull", "issue", "head"]:
+        async with _database() as db:
+            await _assert_merge_boundary_rechecks_draft_labels_and_head(db, change)
+
+
+async def _assert_merge_boundary_rechecks_draft_labels_and_head(db, change):
     scope = await _scope(db, merge_policy="auto", review_hold_label="review-hold")
     item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
 
@@ -4289,8 +4451,14 @@ async def test_merge_boundary_rechecks_draft_labels_and_head(db, change):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["http", "missing", "wrong_issue"])
-async def test_issue_hold_observation_failure_blocks_merge_without_spending_budget(db, failure):
+@pytest.mark.invariant
+async def test_issue_hold_observation_failure_blocks_merge_without_spending_budget():
+    for failure in ["http", "missing", "wrong_issue"]:
+        async with _database() as db:
+            await _assert_issue_hold_observation_failure_blocks_merge_without_spending_budget(db, failure)
+
+
+async def _assert_issue_hold_observation_failure_blocks_merge_without_spending_budget(db, failure):
     scope = await _scope(db, merge_policy="auto", review_hold_label="review-hold")
     item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha")
 

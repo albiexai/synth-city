@@ -2,7 +2,7 @@
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -86,17 +86,20 @@ async def test_review_hold_label_api_apply_omission_and_clear(db):
     assert _scope_response(scope).review_hold_label is None
 
 
-@pytest.mark.parametrize(("field", "invalid"), [
-    ("max_approval_rounds", 0), ("max_concurrent_dispatched", 0),
-    ("max_verification_retries", -1), ("max_auto_merges_per_day", -1),
-    ("max_item_effort_minutes", 14), ("max_item_effort_minutes", 1441),
-    ("max_build_parallelism", 0),
-])
-def test_scope_create_and_patch_share_setting_bounds(field, invalid):
-    with pytest.raises(ValidationError):
-        TeamGithubScopeCreate(repo_owner="o", repo_name="r", repo_path="/tmp/r", **{field: invalid})
-    with pytest.raises(ValidationError):
-        TeamGithubScopeUpdate(**{field: invalid})
+def test_scope_create_and_patch_share_setting_bounds():
+    for field, invalid in (
+        ("max_approval_rounds", 0),
+        ("max_concurrent_dispatched", 0),
+        ("max_verification_retries", -1),
+        ("max_auto_merges_per_day", -1),
+        ("max_item_effort_minutes", 14),
+        ("max_item_effort_minutes", 1441),
+        ("max_build_parallelism", 0),
+    ):
+        with pytest.raises(ValidationError):
+            TeamGithubScopeCreate(repo_owner="o", repo_name="r", repo_path="/tmp/r", **{field: invalid})
+        with pytest.raises(ValidationError):
+            TeamGithubScopeUpdate(**{field: invalid})
 
 
 def test_continuation_policy_rejects_invalid_caps():
@@ -147,6 +150,7 @@ async def test_github_workspace_defaults(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_github_workspace_leased_item_is_unique(db):
     preset = AgentTeamPreset(name="Lease", description="", created_by="test")
     db.add(preset)
@@ -177,6 +181,7 @@ async def test_github_workspace_leased_item_is_unique(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_github_workspace_path_is_globally_unique(db):
     preset = AgentTeamPreset(name="Path", description="", created_by="test")
     db.add(preset)
@@ -257,6 +262,7 @@ async def test_new_columns_on_existing_tables(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_compat_migration_adds_new_columns_to_legacy_db():
     """Simulate a pre-existing db missing the new columns, then migrate."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -321,6 +327,7 @@ async def test_compat_migration_adds_new_columns_to_legacy_db():
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_amendment_origin_upgrade_preserves_legacy_rows_and_is_idempotent():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
