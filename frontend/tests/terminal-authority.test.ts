@@ -6,7 +6,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('terminal authority', () => {
+describe('terminal authority', () => { // invariant
   it('requests read-only grants for one target without operator credentials', async () => {
     const request = vi.fn().mockResolvedValue(new Response(JSON.stringify({ token: 'readonly-grant' }), { status: 200 }))
     vi.stubGlobal('fetch', request)

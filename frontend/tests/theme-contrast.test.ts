@@ -58,16 +58,18 @@ const pairs: [string, string][] = [
   ['destructive', 'accent'],
 ]
 
-describe('theme contrast', () => {
+describe('theme contrast', () => { // invariant
+  // One test per theme. Every pair runs, and every failing pair is named, so a failure never hides the pairs after it.
   for (const [theme, selector] of [['light', ':root'], ['dark', '\\.dark']] as const) {
-    describe(theme, () => {
+    it(`every ${theme} text and background pair is at least 4.5:1`, () => {
       const t = tokens(selector)
+      const failures: string[] = []
       for (const [text, background] of pairs) {
         if (!t[text] || !t[background]) continue
-        it(`${text} on ${background} is at least 4.5:1`, () => {
-          expect(contrast(t[text], t[background])).toBeGreaterThanOrEqual(4.5)
-        })
+        const ratio = contrast(t[text], t[background])
+        if (!(ratio >= 4.5)) failures.push(`${text} on ${background}: ${ratio.toFixed(2)}`)
       }
+      expect(failures).toEqual([])
     })
   }
 

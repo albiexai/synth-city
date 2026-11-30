@@ -82,8 +82,26 @@ function open(path: string) {
   )
 }
 
-describe.each(['abc', '999', '0', '1e3'])('/teams/%s', (id) => {
-  it('shows no team and no editable form, and the team list stays', async () => {
+describe('bad team ids', () => { // invariant
+  const badIds = ['abc', '999', '0', '1e3']
+  // Every id runs and every failing id is named, so one bad id cannot hide the next.
+  async function forEachBadId(run: (id: string) => Promise<void>) {
+    const failures: string[] = []
+    for (const id of badIds) {
+      cleanup()
+      resetFactoryReads()
+      vi.clearAllMocks()
+      paths = []
+      try {
+        await run(id)
+      } catch (error) {
+        failures.push(`/teams/${id}: ${(error as Error).message.split('\n')[0]}`)
+      }
+    }
+    expect(failures).toEqual([])
+  }
+
+  it('shows no team and no editable form, and the team list stays, for each bad id', () => forEachBadId(async (id) => {
     open(`/teams/${id}`)
     expect(await screen.findByText('This team does not exist. Select a team from the list.')).toBeInTheDocument()
     await settle()
@@ -95,9 +113,9 @@ describe.each(['abc', '999', '0', '1e3'])('/teams/%s', (id) => {
       expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
     }
     expect(screen.queryByRole('region', { name: /Team summary/ })).not.toBeInTheDocument()
-  })
+  }))
 
-  it('sends no per-team request', async () => {
+  it('sends no per-team request for each bad id', () => forEachBadId(async (id) => {
     open(`/teams/${id}`)
     await screen.findByText('This team does not exist. Select a team from the list.')
     await settle()
@@ -106,10 +124,10 @@ describe.each(['abc', '999', '0', '1e3'])('/teams/%s', (id) => {
     expect(fetchTeamGithubScopes).not.toHaveBeenCalled()
     expect(fetchGithubWorkItems).not.toHaveBeenCalled()
     expect(paths.filter((path) => /^agent-teams\/presets\/[^/]+\//.test(path))).toEqual([])
-  })
+  }))
 })
 
-describe('known and missing team ids', () => {
+describe('known and missing team ids', () => { // invariant
   it('/teams selects the first team', async () => {
     open('/teams')
     expect(await screen.findByRole('heading', { level: 2, name: 'Release crew' })).toBeInTheDocument()
@@ -125,7 +143,7 @@ describe('known and missing team ids', () => {
   })
 })
 
-describe('routing label', () => {
+describe('routing label', () => { // invariant
   // The routing block shows when the member row is expanded.
   const card = async (name: string) => {
     open('/teams/1?tab=roster')
@@ -165,7 +183,7 @@ describe('routing label', () => {
   })
 })
 
-describe('Plan launch', () => {
+describe('Plan launch', () => { // invariant
   it('states the reason in the key dialog, and the key is still required', async () => {
     const user = userEvent.setup()
     open('/teams/1?tab=roster')

@@ -60,7 +60,7 @@ const terminals = () => screen.queryAllByTestId(/^terminal-/).map((element) => e
 
 afterEach(() => { cleanup(); relays.mounted.clear(); relays.peak = 0 })
 
-describe('TeamLanesView with 8 members', () => {
+describe('TeamLanesView with 8 members', () => { // invariant
   it('shows four lanes, the label and a strip with every member', () => {
     render(<Harness />)
 
