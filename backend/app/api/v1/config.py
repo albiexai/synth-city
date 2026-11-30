@@ -15,7 +15,7 @@ from ...models.schemas import (
     PatternIssue,
 )
 from ...utils.pattern_utils import validate_permission_pattern, migrate_deprecated_pattern
-from ...utils.safe_paths import PathNotAllowed, allowed_path
+from ...utils.safe_paths import PathNotAllowed, allowed_path, real_path
 from ...database import get_db
 from .deps import registered_project_paths, require_operator_for_file_access
 
@@ -79,9 +79,11 @@ async def get_raw_file_content(path: str = Query(..., description="File path to 
     listed = [item["path"] for project in [None, *await registered_project_paths(db)]
               for item in config_service.get_all_config_files(project)]
     try:
-        path = str(allowed_path(path, files=listed))
+        allowed = allowed_path(path, files=listed)
     except PathNotAllowed:
         raise HTTPException(status_code=403, detail="path_not_allowed") from None
+    # Open the viewer's own listed path, never the request string (it is the same file, by real path).
+    path = next(item for item in listed if real_path(item) == allowed)
     try:
         content_data = config_service.get_file_content(path)
         if content_data is None:

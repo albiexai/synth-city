@@ -384,7 +384,7 @@ class CommandService:
             ValueError: If command already exists or invalid scope
         """
         if command.scope == "user":
-            base_dir = get_user_commands_dir()
+            base_dir = get_claude_user_commands_dir()
         elif command.scope == "project":
             base_dir = get_project_commands_dir(project_path)
         else:
@@ -392,6 +392,10 @@ class CommandService:
 
         # Convert name to file path
         file_path = CommandService._name_to_path(command.name, base_dir)
+        try:  # codebase audit 2026-11-30, WS-3 CRIT-1: a command name with .. must not leave the commands folder
+            allowed_path(str(file_path), roots=[base_dir], suffixes=(".md",))
+        except PathNotAllowed:
+            raise ValueError(f"Invalid command name: {command.name}") from None
 
         # Check if file already exists
         if file_path.exists():
@@ -449,6 +453,10 @@ class CommandService:
             base_dir = get_project_commands_dir(project_path)
 
         file_path = base_dir / path
+        try:  # codebase audit 2026-11-30, WS-3 CRIT-1: update only a Markdown command inside its folder
+            allowed_path(str(file_path), roots=[base_dir], suffixes=(".md",))
+        except PathNotAllowed:
+            return None
         if not file_path.exists():
             return None
 
@@ -511,6 +519,10 @@ class CommandService:
             base_dir = get_project_commands_dir(project_path)
 
         file_path = base_dir / path
+        try:  # codebase audit 2026-11-30, WS-3 CRIT-1: delete only a Markdown command inside its folder
+            allowed_path(str(file_path), roots=[base_dir], suffixes=(".md",))
+        except PathNotAllowed:
+            return False
         if not file_path.exists():
             return False
 

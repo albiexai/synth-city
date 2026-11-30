@@ -103,8 +103,18 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     (commands / "ok.md").write_text("---\ndescription: ok\n---\nBody\n")
     (homes.controller / ".claude" / "settings.json").write_text('{"secret": "value"}')
 
+    victim = homes.controller / ".claude" / "victim.md"
+    victim.write_text("keep\n")
+
     ok = await client.get(f"{API}/commands/user/ok.md")
     escape = await client.get(f"{API}/commands/user/..%2Fsettings.json")
+    update = await client.put(f"{API}/commands/user/..%2Fvictim.md", json={"content": "overwritten"})
+    delete = await client.delete(f"{API}/commands/user/..%2Fvictim.md")
+    create = await client.post(f"{API}/commands", json={"name": "..:planted", "scope": "user", "content": "x"})
 
     assert ok.status_code == 200
     assert escape.status_code == 404 and "value" not in escape.text
+    # V2 review of #1738: writes and deletes stay inside the commands folder too
+    assert [update.status_code, delete.status_code, create.status_code] == [404, 404, 400]
+    assert victim.read_text() == "keep\n"
+    assert not (homes.controller / ".claude" / "planted.md").exists()
