@@ -71,7 +71,7 @@ const operatorErrorMessages: Record<string, string> = {
   scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
 }
 
-function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {
+export function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {
   if (typeof error.detail === 'string') return operatorErrorMessages[error.detail] ?? error.detail
   if (Array.isArray(error.detail)) {
     const messages = error.detail.map((item) => item.msg).filter(Boolean)
@@ -114,35 +114,7 @@ export class ApiClient {
     endpoint: string,
     options?: RequestInit
   ): Promise<T> {
-    assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
-    const url = `${API_BASE_URL}${endpoint}`
-
-    try {
-      const response = await fetch(url, {
-        ...options,
-        headers: {
-          'Content-Type': 'application/json',
-          ...operatorWriteHeaders(options?.method),
-          ...scopeUserHeaders(),
-          ...options?.headers,
-        },
-      })
-
-      if (!response.ok) {
-        const error: ApiError = await response.json().catch(() => ({
-          message: `HTTP ${response.status}: ${response.statusText}`,
-        }))
-        throw httpError(response, error)
-      }
-
-      notifyApiWrite(options?.method)
-      return response.json()
-    } catch (error) {
-      if (error instanceof Error) {
-        throw error
-      }
-      throw new Error('An unknown error occurred', { cause: error })
-    }
+    return apiClient<T>(endpoint, options)
   }
 
   async get<T>(endpoint: string): Promise<T> {

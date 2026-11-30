@@ -25,7 +25,7 @@ import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
 import { useObservation, type ReadState } from "../reads";
-import { useOperatorKeyStored } from "../useOperatorKeyStored";
+import { useOperatorKeyStored } from "@/features/agent-teams/operatorAuth";
 import { readVerifiers, useVerifiers, type Verifier } from "../useVerifiers";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.

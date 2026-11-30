@@ -31,6 +31,7 @@ import type {
 import { BacklogCoordination } from './BacklogCoordination'
 import { hasLiveQueuedHandoff, QueuedHandoffDetails } from './QueuedHandoffDetails'
 import { workItemAttention } from './workItemAttention'
+import { isOperatorTokenRequired } from './operatorAuth'
 import { useOperatorTokenFlow } from './useOperatorTokenFlow'
 import { fetchGithubRecoveryGate, fetchGithubRecoveryGateActive } from './api'
 
@@ -118,7 +119,7 @@ export function AutonomyPanel({
     try {
       setGate(await withOperatorToken(fetchGithubRecoveryGate))
     } catch (error) {
-      if (error instanceof Error && error.message === 'The Director key is required for this action.') {
+      if (isOperatorTokenRequired(error)) {
         cancelled = true
       } else {
         setGateError(error instanceof Error ? error.message : 'Failed to read recovery gate')

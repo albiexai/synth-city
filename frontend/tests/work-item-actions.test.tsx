@@ -338,7 +338,6 @@ describe('A1 findings on the Work item page', () => { // invariant
     await settle()
     expect(calls.some((call) => call.path.endsWith('/retry') && call.key === 'test-operator')).toBe(true)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Retry loading history' }))
     await waitFor(() => expect(calls.filter((call) => call.path.endsWith('/scope-revisions'))).toHaveLength(1))
     expect(calls.find((call) => call.path.endsWith('/scope-revisions'))!.key).toBe('test-operator')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()

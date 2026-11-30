@@ -1,4 +1,4 @@
-import { ApiHttpError, apiClient, buildEndpoint, notifyApiWrite, type ApiError } from '@/lib/api'
+import { ApiHttpError, apiClient, apiErrorMessage, buildEndpoint, notifyApiWrite, type ApiError } from '@/lib/api'
 import { API_BASE_URL } from '@/lib/constants'
 import { getOperatorToken } from '@/features/agent-teams/operatorAuth'
 import type { AgentProviderId } from '@/types/providers'
@@ -19,19 +19,6 @@ import type {
 } from './types'
 
 const BASE = 'agent-bridge'
-
-function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {
-  if (error.message) return error.message
-  if (typeof error.detail === 'string') return error.detail
-  if (Array.isArray(error.detail)) {
-    const messages = error.detail.map((item) => item.msg).filter(Boolean)
-    if (messages.length > 0) return messages.join(', ')
-  }
-  if (error.detail && typeof error.detail === 'object' && 'msg' in error.detail && error.detail.msg) {
-    return error.detail.msg
-  }
-  return fallback
-}
 
 async function attachmentRequest<T>(
   endpoint: string,
