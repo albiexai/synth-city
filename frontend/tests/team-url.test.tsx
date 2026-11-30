@@ -11,6 +11,9 @@ import { resetFactoryReads } from '../src/features/factory/reads'
 import type { AgentTeamPreset } from '../src/types/agentTeams'
 import { fixtureFetch, jsonResponse, settle } from './helpers/factory'
 
+// Format any thrown value, including a string or null, so a collect-all handler cannot throw itself.
+const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error)).split('\n')[0]
+
 // #544: a team URL that names no team selects nothing and sends no per-team request.
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/features/agent-teams/api')>()
@@ -95,7 +98,7 @@ describe('bad team ids', () => { // invariant
       try {
         await run(id)
       } catch (error) {
-        failures.push(`/teams/${id}: ${(error as Error).message.split('\n')[0]}`)
+        failures.push(`/teams/${id}: ${describeError(error)}`)
       }
     }
     expect(failures).toEqual([])

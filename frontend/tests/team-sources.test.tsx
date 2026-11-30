@@ -17,6 +17,9 @@ import type { AgentTeamPreset } from '../src/types/agentTeams'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import { fixtureFetch, jsonResponse } from './helpers/factory'
 
+// Format any thrown value, including a string or null, so a collect-all handler cannot throw itself.
+const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error)).split('\n')[0]
+
 // #543: a create dialog adds only the members that the person saw and selected.
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/features/agent-teams/api')>()
@@ -261,7 +264,7 @@ describe('pure helpers', () => { // invariant
       try {
         if (isTemporaryPath(path) !== expected) failures.push(`${path}: expected ${expected}`)
       } catch (error) {
-        failures.push(`${path}: threw ${(error as Error).message.split('\n')[0]}`)
+        failures.push(`${path}: threw ${describeError(error)}`)
       }
     }
     expect(failures).toEqual([])

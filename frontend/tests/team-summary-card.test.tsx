@@ -11,6 +11,9 @@ import type { AgentTeamPreset, AgentTeamSummary } from '../src/types/agentTeams'
 import overview from './fixtures/factory/v1-p04/overview.json'
 import { fixtureFetch, jsonResponse, renderRoute, settle } from './helpers/factory'
 
+// Format any thrown value, including a string or null, so a collect-all handler cannot throw itself.
+const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error)).split('\n')[0]
+
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/features/agent-teams/api')>()
   return {
@@ -181,7 +184,7 @@ describe('team summary card', () => { // invariant
       try {
         await run(row)
       } catch (error) {
-        failures.push(`${row.name}: ${(error as Error).message.split('\n')[0]}`)
+        failures.push(`${row.name}: ${describeError(error)}`)
       } finally {
         cleanup()
         resetFactoryReads()
@@ -273,7 +276,7 @@ it('shows the complete observed queue for each repository name without promising
       const texts = screen.getByRole('article').textContent!
       expect(texts.indexOf('Priority work')).toBeLessThan(texts.indexOf('Oldest fallback'))
     } catch (error) {
-      failures.push(`${repository}: ${(error as Error).message.split('\n')[0]}`)
+      failures.push(`${repository}: ${describeError(error)}`)
     } finally {
       cleanup()
     }
