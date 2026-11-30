@@ -27,7 +27,7 @@ const ownerSummary = { ...summary, issue_numbers: [9], entries: [], autonomy_ena
 beforeEach(() => { vi.mocked(apiClient).mockReset(); vi.mocked(apiClient).mockResolvedValue(summary) })
 afterEach(() => vi.useRealTimers())
 
-describe('Leader backlog coordination', () => {
+describe('Leader backlog coordination', () => { // invariant
   it('shows capped owner debt beside a valid assessment without a human approval gate', async () => {
     vi.mocked(apiClient).mockResolvedValue(ownerSummary)
     render(<BacklogCoordination scopeId={1} withOperatorToken={withToken} />)
