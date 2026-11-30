@@ -20,36 +20,39 @@ from app.models.schemas import (
 from app.services.agent_mail_service import agent_mail_service
 from app.models.schemas import MailAgentRegisterRequest
 from app.services.agent_team_service import PlanConflictError, agent_team_service
+from tests.agent_teams.test_github_verification_service import _database as _team_database
 
 
-@pytest.mark.parametrize("url", [
-    "https://github.com/example/repo/issues/506",
-    "https://github.com/example-org/repo.name/issues/1",
-])
-def test_parent_issue_url_accepts_github_issues(url):
-    from app.models.schemas import AgentTeamPresetUpdate
-    assert AgentTeamPresetCreate(name="Linked", parent_issue_url=url).parent_issue_url == url
-    assert AgentTeamPresetUpdate(parent_issue_url=url).parent_issue_url == url
+def test_parent_issue_url_accepts_github_issues():
+    cases = (
+        'https://github.com/example/repo/issues/506',
+        'https://github.com/example-org/repo.name/issues/1',
+    )
+    for url in cases:
+        from app.models.schemas import AgentTeamPresetUpdate
+        assert AgentTeamPresetCreate(name="Linked", parent_issue_url=url).parent_issue_url == url
+        assert AgentTeamPresetUpdate(parent_issue_url=url).parent_issue_url == url
 
 
-@pytest.mark.parametrize("url", [
-    "https://example.com/example/repo/issues/1",
-    "http://github.com/example/repo/issues/1",
-    "https://github.com/example/repo/pull/1",
-    "https://github.com/example/repo/issues/0",
-    "https://github.com/example/repo/issues/1?token=secret",
-    "https://user:secret@github.com/example/repo/issues/1",
-    "https://github.com/example/repo/issues/1#private",
-    "https://github.com/example/../issues/1",
-    "https://github.com/example/./issues/1",
-    "https://github.com/example/repo/issues/1\n",
-    "",
-])
-def test_parent_issue_url_rejects_other_urls(url):
-    from app.models.schemas import AgentTeamPresetUpdate
-    for model, kwargs in [(AgentTeamPresetCreate, {"name": "Linked"}), (AgentTeamPresetUpdate, {})]:
-        with pytest.raises(ValueError):
-            model(parent_issue_url=url, **kwargs)
+def test_parent_issue_url_rejects_other_urls():
+    cases = (
+        'https://example.com/example/repo/issues/1',
+        'http://github.com/example/repo/issues/1',
+        'https://github.com/example/repo/pull/1',
+        'https://github.com/example/repo/issues/0',
+        'https://github.com/example/repo/issues/1?token=secret',
+        'https://user:secret@github.com/example/repo/issues/1',
+        'https://github.com/example/repo/issues/1#private',
+        'https://github.com/example/../issues/1',
+        'https://github.com/example/./issues/1',
+        'https://github.com/example/repo/issues/1\n',
+        '',
+    )
+    for url in cases:
+        from app.models.schemas import AgentTeamPresetUpdate
+        for model, kwargs in [(AgentTeamPresetCreate, {"name": "Linked"}), (AgentTeamPresetUpdate, {})]:
+            with pytest.raises(ValueError):
+                model(parent_issue_url=url, **kwargs)
 
 
 @pytest.mark.asyncio
@@ -71,6 +74,7 @@ async def test_parent_issue_link_is_persisted_omitted_and_clearable(db):
     assert (await agent_team_service.get_preset(db, preset.id)).parent_issue_url is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_parent_issue_startup_migration_preserves_existing_data():
     from app.database import _run_sqlite_compat_migrations
@@ -277,6 +281,7 @@ async def test_slot_ui_color_rejects_unknown_palette_value(db, tmp_path):
     assert "Unsupported ui_color: magenta" in str(exc_info.value)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_leader_cannot_be_disabled_or_deleted_after_explicit_assignment(db, tmp_path):
     repo = tmp_path / "leader-guard-repo"
@@ -305,9 +310,19 @@ async def test_leader_cannot_be_disabled_or_deleted_after_explicit_assignment(db
         await db.rollback()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mutation", ["disable", "delete"])
-async def test_leader_mutation_rechecks_assignment_after_waiting_for_sqlite_writer(
+async def test_leader_mutation_rechecks_assignment_after_waiting_for_sqlite_writer(tmp_path_factory):
+    cases = (
+        'disable',
+        'delete',
+    )
+    for mutation in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        await _check_leader_mutation_rechecks_assignment_after_waiting_for_sqlite_writer(tmp_path, mutation)
+
+
+async def _check_leader_mutation_rechecks_assignment_after_waiting_for_sqlite_writer(
     tmp_path, mutation
 ):
     engine = create_async_engine(
@@ -366,6 +381,7 @@ async def test_leader_mutation_rechecks_assignment_after_waiting_for_sqlite_writ
         await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_leader_assignment_rejects_residual_push_capability(db, tmp_path):
     repo = tmp_path / "push-capability-guard-repo"
@@ -401,7 +417,20 @@ async def test_leader_assignment_rejects_residual_push_capability(db, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_create_slot_rejects_unknown_launch_option(db, tmp_path):
+async def test_create_slot_rejects_unsupported_launch_options(tmp_path_factory):
+    for check in (
+        _check_create_slot_rejects_unknown_launch_option,
+        _check_create_slot_rejects_provider_launch_mode_mismatch,
+        _check_create_slot_rejects_opencode_reasoning_effort,
+        _check_create_slot_rejects_copilot_bedrock_options,
+        _check_create_slot_rejects_malformed_model_id,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        async with _team_database() as db:
+            await check(db, tmp_path)
+
+
+async def _check_create_slot_rejects_unknown_launch_option(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -425,8 +454,7 @@ async def test_create_slot_rejects_unknown_launch_option(db, tmp_path):
     assert "reasoning_efort" in str(exc_info.value)
 
 
-@pytest.mark.asyncio
-async def test_create_slot_rejects_provider_launch_mode_mismatch(db, tmp_path):
+async def _check_create_slot_rejects_provider_launch_mode_mismatch(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -449,8 +477,7 @@ async def test_create_slot_rejects_provider_launch_mode_mismatch(db, tmp_path):
     assert "Unsupported launch_mode for opencode-cli: fork" in str(exc_info.value)
 
 
-@pytest.mark.asyncio
-async def test_create_slot_rejects_opencode_reasoning_effort(db, tmp_path):
+async def _check_create_slot_rejects_opencode_reasoning_effort(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -473,8 +500,7 @@ async def test_create_slot_rejects_opencode_reasoning_effort(db, tmp_path):
     assert getattr(exc_info.value, "block_code", None) == "reasoning_effort_unsupported"
 
 
-@pytest.mark.asyncio
-async def test_create_slot_rejects_copilot_bedrock_options(db, tmp_path):
+async def _check_create_slot_rejects_copilot_bedrock_options(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -549,8 +575,7 @@ async def test_launch_plan_warnings_are_included_in_plan_hash(db, tmp_path, monk
     assert second_plan.plan_hash != first_plan.plan_hash
 
 
-@pytest.mark.asyncio
-async def test_create_slot_rejects_malformed_model_id(db, tmp_path):
+async def _check_create_slot_rejects_malformed_model_id(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -606,8 +631,28 @@ async def test_create_slot_warns_on_well_formed_unknown_codex_bedrock_model(db, 
     ]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_multiple_same_repo_codex_resume_last_slots_are_blocked(db, tmp_path):
+async def test_same_repo_resume_without_a_unique_identity_is_blocked(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    async with _team_database() as db:
+        await _check_multiple_same_repo_codex_resume_last_slots_are_blocked(db, tmp_path)
+
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    async with _team_database() as db:
+        await _check_multiple_same_repo_copilot_continue_slots_are_blocked(db, tmp_path)
+
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _team_database() as db:
+            await _check_stored_opencode_continue_slots_fail_closed(db, tmp_path, monkeypatch)
+
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    async with _team_database() as db:
+        await _check_create_opencode_slot_refuses_use_last(db, tmp_path)
+
+
+async def _check_multiple_same_repo_codex_resume_last_slots_are_blocked(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -646,6 +691,7 @@ async def test_multiple_same_repo_codex_resume_last_slots_are_blocked(db, tmp_pa
     assert all("resume --last cannot be used" in item.reasons[0] for item in plan.items)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_explicit_same_repo_codex_resume_sessions_are_allowed(db, tmp_path):
     repo = tmp_path / "repo"
@@ -684,8 +730,7 @@ async def test_explicit_same_repo_codex_resume_sessions_are_allowed(db, tmp_path
     assert plan.blocked_count == 0
 
 
-@pytest.mark.asyncio
-async def test_multiple_same_repo_copilot_continue_slots_are_blocked(db, tmp_path):
+async def _check_multiple_same_repo_copilot_continue_slots_are_blocked(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -724,8 +769,7 @@ async def test_multiple_same_repo_copilot_continue_slots_are_blocked(db, tmp_pat
     assert all("Copilot CLI --continue cannot be used" in item.reasons[0] for item in plan.items)
 
 
-@pytest.mark.asyncio
-async def test_stored_opencode_continue_slots_fail_closed(db, tmp_path, monkeypatch):
+async def _check_stored_opencode_continue_slots_fail_closed(db, tmp_path, monkeypatch):
     # --continue is not exact; a slot stored with use_last from before #731 is blocked, not converted.
     from app.services.providers import get_provider
 
@@ -759,8 +803,7 @@ async def test_stored_opencode_continue_slots_fail_closed(db, tmp_path, monkeypa
     assert all("exact saved session" in item.reasons[0] for item in plan.items)
 
 
-@pytest.mark.asyncio
-async def test_create_opencode_slot_refuses_use_last(db, tmp_path):
+async def _check_create_opencode_slot_refuses_use_last(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     with pytest.raises(ValueError, match="Unsupported launch_options for opencode-cli: use_last"):
@@ -770,20 +813,23 @@ async def test_create_opencode_slot_refuses_use_last(db, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("launch_mode,options,message", [
-    ("plain", {"model": "claude-sonnet-4.6"}, "provider/model"),
-    ("plain", {"model": "openai/gpt-5.5#"}, "provider/model"),
-    ("plain", {"agent": "two words"}, "agent"),
-    ("resume", {"session_id": "0b5b3c1e-4c1d-4b6f-9f0e-0d4d6d1f2a3b"}, "must start with ses"),
-    ("plain", {"platform": "bedrock", "model": "anthropic/claude-sonnet-4.6"}, "amazon-bedrock/"),
-])
-async def test_create_opencode_slot_validates_the_v2_options(db, tmp_path, launch_mode, options, message):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    with pytest.raises(ValueError, match=message):
-        await agent_team_service.create_preset(db, AgentTeamPresetCreate(name="Bad", slots=[AgentTeamSlotCreate(
-            display_name="OpenCode", provider="opencode-cli", repo_path=str(repo),
-            launch_mode=launch_mode, launch_options=options)]))
+async def test_create_opencode_slot_validates_the_v2_options(tmp_path_factory):
+    cases = (
+        ('plain', {'model': 'claude-sonnet-4.6'}, 'provider/model'),
+        ('plain', {'model': 'openai/gpt-5.5#'}, 'provider/model'),
+        ('plain', {'agent': 'two words'}, 'agent'),
+        ('resume', {'session_id': '0b5b3c1e-4c1d-4b6f-9f0e-0d4d6d1f2a3b'}, 'must start with ses'),
+        ('plain', {'platform': 'bedrock', 'model': 'anthropic/claude-sonnet-4.6'}, 'amazon-bedrock/'),
+    )
+    for launch_mode, options, message in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        async with _team_database() as db:
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            with pytest.raises(ValueError, match=message):
+                await agent_team_service.create_preset(db, AgentTeamPresetCreate(name="Bad", slots=[AgentTeamSlotCreate(
+                    display_name="OpenCode", provider="opencode-cli", repo_path=str(repo),
+                    launch_mode=launch_mode, launch_options=options)]))
 
 
 @pytest.mark.asyncio
@@ -797,7 +843,16 @@ async def test_create_opencode_slot_accepts_the_v2_options(db, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_blank_repo_path_is_rejected(db):
+async def test_create_team_rejects_invalid_repo_path():
+    for check in (
+        _check_blank_repo_path_is_rejected,
+        _check_repo_path_outside_allowed_roots_is_rejected,
+    ):
+        async with _team_database() as db:
+            await check(db)
+
+
+async def _check_blank_repo_path_is_rejected(db):
     with pytest.raises(ValueError, match="Repo path is required"):
         await agent_team_service.create_preset(
             db,
@@ -814,8 +869,7 @@ async def test_blank_repo_path_is_rejected(db):
         )
 
 
-@pytest.mark.asyncio
-async def test_repo_path_outside_allowed_roots_is_rejected(db):
+async def _check_repo_path_outside_allowed_roots_is_rejected(db):
     with pytest.raises(ValueError, match="Repo path must be under the current user's home directory"):
         await agent_team_service.create_preset(
             db,
@@ -912,8 +966,20 @@ async def test_create_from_agent_mail_uses_selected_members(db, tmp_path):
     assert member_a.id != member_b.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_create_from_agent_bridge_imports_current_bridge_sessions(db, tmp_path, monkeypatch):
+async def test_create_from_bridge_imports_distinct_sessions(tmp_path_factory):
+    for check in (
+        _check_create_from_agent_bridge_imports_current_bridge_sessions,
+        _check_create_from_agent_bridge_keeps_same_repo_sessions,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await check(db, tmp_path, monkeypatch)
+
+
+async def _check_create_from_agent_bridge_imports_current_bridge_sessions(db, tmp_path, monkeypatch):
     repo_a = tmp_path / "deck"
     repo_b = tmp_path / "music"
     repo_a.mkdir()
@@ -947,8 +1013,7 @@ async def test_create_from_agent_bridge_imports_current_bridge_sessions(db, tmp_
     assert [slot.repo_path for slot in preset.slots] == [str(repo_a), str(repo_b)]
 
 
-@pytest.mark.asyncio
-async def test_create_from_agent_bridge_keeps_same_repo_sessions(db, tmp_path, monkeypatch):
+async def _check_create_from_agent_bridge_keeps_same_repo_sessions(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.setattr(
@@ -977,8 +1042,20 @@ async def test_create_from_agent_bridge_keeps_same_repo_sessions(db, tmp_path, m
     assert [slot.display_name for slot in preset.slots] == ["repo-a", "repo-b"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_plan_launch_flags_unverifiable_same_repo_sessions(db, tmp_path, monkeypatch):
+async def test_launch_plans_cannot_reuse_unproven_sessions(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    async with _team_database() as db:
+        await _check_mcp_only_session_is_not_reused_without_bridge_observation(db, tmp_path)
+
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _team_database() as db:
+            await _check_plan_launch_flags_unverifiable_same_repo_sessions(db, tmp_path, monkeypatch)
+
+
+async def _check_plan_launch_flags_unverifiable_same_repo_sessions(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -1029,8 +1106,20 @@ async def test_plan_launch_flags_unverifiable_same_repo_sessions(db, tmp_path, m
     ]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_plan_launch_does_not_reuse_ambiguous_same_repo_sessions(db, tmp_path, monkeypatch):
+async def test_unbound_same_repo_session_cannot_supply_slot_authority(tmp_path_factory):
+    for check in (
+        _check_plan_launch_does_not_reuse_ambiguous_same_repo_sessions,
+        _check_partial_plan_does_not_reuse_a_same_repo_sibling_session,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await check(db, tmp_path, monkeypatch)
+
+
+async def _check_plan_launch_does_not_reuse_ambiguous_same_repo_sessions(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -1077,8 +1166,7 @@ async def test_plan_launch_does_not_reuse_ambiguous_same_repo_sessions(db, tmp_p
     ]
 
 
-@pytest.mark.asyncio
-async def test_partial_plan_does_not_reuse_a_same_repo_sibling_session(db, tmp_path, monkeypatch):
+async def _check_partial_plan_does_not_reuse_a_same_repo_sibling_session(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -1123,8 +1211,20 @@ async def test_partial_plan_does_not_reuse_a_same_repo_sibling_session(db, tmp_p
     assert plan.items[0].block_code == "unbound_pane_ambiguous"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_partial_plan_refuses_observed_only_slot_attachment(db, tmp_path, monkeypatch):
+async def test_observed_only_slot_attachment_is_refused(tmp_path_factory):
+    for check in (
+        _check_partial_plan_refuses_observed_only_slot_attachment,
+        _check_plan_launch_does_not_trust_observed_only_slot_attachment,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await check(db, tmp_path, monkeypatch)
+
+
+async def _check_partial_plan_refuses_observed_only_slot_attachment(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -1248,8 +1348,7 @@ async def test_plan_does_not_reuse_a_pane_bound_to_another_preset(db, tmp_path, 
     assert plan.items[0].action == "spawn"
 
 
-@pytest.mark.asyncio
-async def test_plan_launch_does_not_trust_observed_only_slot_attachment(db, tmp_path, monkeypatch):
+async def _check_plan_launch_does_not_trust_observed_only_slot_attachment(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -1332,6 +1431,7 @@ async def test_plan_launch_does_not_trust_observed_only_slot_attachment(db, tmp_
     ]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_explicitly_adopts_distinct_same_repo_sessions(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
@@ -1432,6 +1532,7 @@ async def test_operator_explicitly_adopts_distinct_same_repo_sessions(db, tmp_pa
     assert await db.get(MailTeamMember, repo_member.id) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_disabled_same_repo_slot_does_not_consume_unbound_match(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
@@ -1519,6 +1620,7 @@ async def test_reorder_rejects_duplicate_slot_ids(db, tmp_path):
         )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_launch_requires_confirmed_plan_hash_and_passes_team_env(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
@@ -1571,7 +1673,18 @@ async def test_launch_requires_confirmed_plan_hash_and_passes_team_env(db, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_launch_uses_custom_bootstrap_prompt(db, tmp_path, monkeypatch):
+async def test_launch_uses_the_selected_bootstrap_prompt(tmp_path_factory):
+    for check in (
+        _check_launch_uses_custom_bootstrap_prompt,
+        _check_launch_uses_slot_prompt_override,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await check(db, tmp_path, monkeypatch)
+
+
+async def _check_launch_uses_custom_bootstrap_prompt(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -1609,8 +1722,7 @@ async def test_launch_uses_custom_bootstrap_prompt(db, tmp_path, monkeypatch):
     assert "synth_city_retry_work_item" in calls[0][1].prompt
 
 
-@pytest.mark.asyncio
-async def test_launch_uses_slot_prompt_override(db, tmp_path, monkeypatch):
+async def _check_launch_uses_slot_prompt_override(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -1652,6 +1764,7 @@ async def test_launch_uses_slot_prompt_override(db, tmp_path, monkeypatch):
     assert "These records grant no approval" in calls[0][1].prompt
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_launch_rejects_blocked_plan_without_partial_spawn(db, tmp_path, monkeypatch):
     runnable_repo = tmp_path / "runnable"
@@ -1700,6 +1813,7 @@ async def test_launch_rejects_blocked_plan_without_partial_spawn(db, tmp_path, m
     assert calls == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_adoption_tags_only_the_matched_session(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
@@ -1772,6 +1886,7 @@ async def test_adoption_tags_only_the_matched_session(db, tmp_path, monkeypatch)
     assert selected_session.team_slot_id == slot.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_adoption_does_not_validate_spawn_only_options(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
@@ -1814,8 +1929,7 @@ async def test_adoption_does_not_validate_spawn_only_options(db, tmp_path, monke
     assert plan.items[0].action == "adopt"
 
 
-@pytest.mark.asyncio
-async def test_mcp_only_session_is_not_reused_without_bridge_observation(db, tmp_path):
+async def _check_mcp_only_session_is_not_reused_without_bridge_observation(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(
@@ -1923,6 +2037,7 @@ async def test_disabled_slots_are_excluded_from_default_plan(db, tmp_path):
     assert full_plan.items[1].status == "skipped"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_agent_mail_registration_preserves_team_slot_context(db, tmp_path):
     repo = tmp_path / "repo"
@@ -1982,8 +2097,20 @@ async def test_agent_mail_registration_preserves_team_slot_context(db, tmp_path)
     assert registered_again.team_slot_id == slot.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_deleting_slot_or_preset_clears_session_team_context(db, tmp_path):
+async def test_slot_deletion_clears_session_context(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    async with _team_database() as db:
+        await _check_deleting_slot_or_preset_clears_session_team_context(db, tmp_path)
+
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _team_database() as db:
+            await _check_deleting_slot_clears_context_when_session_cwd_cannot_resolve(db, tmp_path, monkeypatch)
+
+
+async def _check_deleting_slot_or_preset_clears_session_team_context(db, tmp_path):
     repo_a = tmp_path / "repo-a"
     repo_b = tmp_path / "repo-b"
     repo_a.mkdir()
@@ -2062,8 +2189,7 @@ async def test_deleting_slot_or_preset_clears_session_team_context(db, tmp_path)
     assert orphaned_slots == []
 
 
-@pytest.mark.asyncio
-async def test_deleting_slot_clears_context_when_session_cwd_cannot_resolve(
+async def _check_deleting_slot_clears_context_when_session_cwd_cannot_resolve(
     db,
     tmp_path,
     monkeypatch,
@@ -2111,6 +2237,7 @@ async def test_deleting_slot_clears_context_when_session_cwd_cannot_resolve(
     assert session.team_slot_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_changing_slot_identity_clears_old_session_team_context(db, tmp_path):
     repo_a = tmp_path / "repo-a"
@@ -2168,6 +2295,7 @@ async def test_changing_slot_identity_clears_old_session_team_context(db, tmp_pa
     assert session.team_slot_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_team_env_does_not_reattach_after_slot_provider_change(db, tmp_path):
     repo = tmp_path / "repo"
@@ -2219,13 +2347,22 @@ async def test_stale_team_env_does_not_reattach_after_slot_provider_change(db, t
     assert session.team_slot_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("tools_status", "warning"), [
-    (True, None),
-    (False, "The factory tools directory is missing from the launch PATH."),
-    (None, "The factory tools directory could not be verified in the launch PATH."),
-])
-async def test_launch_writes_a_pane_binding_on_the_spawn_path(db, tmp_path, monkeypatch, tools_status, warning):
+async def test_launch_writes_a_pane_binding_on_the_spawn_path(tmp_path_factory):
+    cases = (
+        (True, None),
+        (False, 'The factory tools directory is missing from the launch PATH.'),
+        (None, 'The factory tools directory could not be verified in the launch PATH.'),
+    )
+    for tools_status, warning in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await _check_launch_writes_a_pane_binding_on_the_spawn_path(db, tmp_path, monkeypatch, tools_status, warning)
+
+
+async def _check_launch_writes_a_pane_binding_on_the_spawn_path(db, tmp_path, monkeypatch, tools_status, warning):
     """Without this row every Deck-launched pane gets bind_pending forever."""
     from sqlalchemy import text
 
@@ -2289,6 +2426,7 @@ async def test_launch_writes_a_pane_binding_on_the_spawn_path(db, tmp_path, monk
     assert rows == [(4242, "120913170", preset.slots[0].id, preset.id, "repo-abcd:0.0")]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pane_binding_is_written_before_the_slot_loop_ends(db, tmp_path, monkeypatch):
     """The first row must exist while the second slot is launching."""
@@ -2354,6 +2492,7 @@ async def test_pane_binding_is_written_before_the_slot_loop_ends(db, tmp_path, m
     assert sorted(final) == [(4241,), (4242,)]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_launch_writes_a_pane_binding_on_the_adoption_path(db, tmp_path, monkeypatch):
     """Explicit adoption coerces the discovery pid and updates its binding."""
@@ -2439,6 +2578,7 @@ async def test_launch_writes_a_pane_binding_on_the_adoption_path(db, tmp_path, m
     assert second_rows == [(first_id, 4242)]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_only_live_bound_pane_is_reused_without_operator_adoption(db, tmp_path, monkeypatch):
     repo = tmp_path / "bound-repo"
@@ -2528,6 +2668,7 @@ async def test_only_live_bound_pane_is_reused_without_operator_adoption(db, tmp_
         )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_v18_leader_update_races_attempt_and_lease_creation(tmp_path):
     """V18: a protected Leader update races work and lease creation safely."""
@@ -2620,6 +2761,7 @@ async def test_v18_leader_update_races_attempt_and_lease_creation(tmp_path):
         await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_v17_leader_mutation_races_separate_approval_and_revision_acquisition(tmp_path):
     """Independent acquisition races against Leader mutation on quiescent work.
@@ -2827,8 +2969,20 @@ async def test_v17_leader_mutation_races_separate_approval_and_revision_acquisit
         await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_fresh_claude_launch_persists_identity_for_resume(db, tmp_path, monkeypatch):
+async def test_fresh_launch_persists_the_exact_resume_identity(tmp_path_factory):
+    for check in (
+        _check_fresh_claude_launch_persists_identity_for_resume,
+        _check_fresh_opencode_launch_persists_an_exact_session_for_resume,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await check(db, tmp_path, monkeypatch)
+
+
+async def _check_fresh_claude_launch_persists_identity_for_resume(db, tmp_path, monkeypatch):
     from uuid import UUID
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2851,8 +3005,7 @@ async def test_fresh_claude_launch_persists_identity_for_resume(db, tmp_path, mo
     assert agent_team_service._spawn_options_for_slot(slot, None).mode == "resume"
 
 
-@pytest.mark.asyncio
-async def test_fresh_opencode_launch_persists_an_exact_session_for_resume(db, tmp_path, monkeypatch):
+async def _check_fresh_opencode_launch_persists_an_exact_session_for_resume(db, tmp_path, monkeypatch):
     import re
 
     from app.services.providers import get_provider
@@ -2882,8 +3035,20 @@ async def test_fresh_opencode_launch_persists_an_exact_session_for_resume(db, tm
     assert (resumed.mode, resumed.session_id) == ("resume", options.session_id)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_failed_opencode_spawn_does_not_save_new_identity(db, tmp_path, monkeypatch):
+async def test_failed_spawn_does_not_save_native_identity(tmp_path_factory):
+    for check in (
+        _check_failed_opencode_spawn_does_not_save_new_identity,
+        _check_failed_claude_spawn_does_not_save_new_identity,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await check(db, tmp_path, monkeypatch)
+
+
+async def _check_failed_opencode_spawn_does_not_save_new_identity(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(db, AgentTeamPresetCreate(
@@ -2902,8 +3067,7 @@ async def test_failed_opencode_spawn_does_not_save_new_identity(db, tmp_path, mo
     assert slot.launch_mode == "plain"
 
 
-@pytest.mark.asyncio
-async def test_failed_claude_spawn_does_not_save_new_identity(db, tmp_path, monkeypatch):
+async def _check_failed_claude_spawn_does_not_save_new_identity(db, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await agent_team_service.create_preset(db, AgentTeamPresetCreate(
@@ -2921,8 +3085,19 @@ async def test_failed_claude_spawn_does_not_save_new_identity(db, tmp_path, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["plain", "resume"])
-async def test_muse_launch_sends_the_bootstrap_prompt_only_to_a_new_session(db, tmp_path, monkeypatch, mode):
+async def test_muse_launch_sends_the_bootstrap_prompt_only_to_a_new_session(tmp_path_factory):
+    cases = (
+        'plain',
+        'resume',
+    )
+    for mode in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await _check_muse_launch_sends_the_bootstrap_prompt_only_to_a_new_session(db, tmp_path, monkeypatch, mode)
+
+
+async def _check_muse_launch_sends_the_bootstrap_prompt_only_to_a_new_session(db, tmp_path, monkeypatch, mode):
     # `muse resume <uuid>` takes no prompt, so a resumed Muse slot must launch without one.
     from app.services.providers import get_provider
 
@@ -2968,8 +3143,18 @@ AGY_CONVERSATION = "6f1c2b8e-4d3a-4b7f-9c2e-1a2b3c4d5e6f"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["plain", "resume"])
-async def test_antigravity_options_send_the_bootstrap_prompt_to_new_and_resumed_conversations(db, tmp_path, mode):
+async def test_antigravity_options_send_the_bootstrap_prompt_to_new_and_resumed_conversations(tmp_path_factory):
+    cases = (
+        'plain',
+        'resume',
+    )
+    for mode in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        async with _team_database() as db:
+            await _check_antigravity_options_send_the_bootstrap_prompt_to_new_and_resumed_conversations(db, tmp_path, mode)
+
+
+async def _check_antigravity_options_send_the_bootstrap_prompt_to_new_and_resumed_conversations(db, tmp_path, mode):
     # #981: `agy --conversation <id> -i <prompt>` resumes the same conversation and delivers the
     # prompt (observed on agy 1.5.9, #952), so a resumed member keeps its bootstrap prompt.
     from app.models.database import AgentTeamSlot
@@ -2994,14 +3179,21 @@ async def test_antigravity_options_send_the_bootstrap_prompt_to_new_and_resumed_
         assert command == ["agy", "-i", "Custom team startup prompt."]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("install,reason", [
-    ({}, "Antigravity CLI Agent Mail MCP is not installed"),
-    # Installed is still blocked: a Mail tool call through agy is not proven (#736).
-    ({"antigravity_mcp_installed": True, "antigravity_hooks_missing": []},
-     "Agent Mail for Antigravity CLI is installed, but its Mail tool calls and registration are not proven yet"),
-])
-async def test_antigravity_launch_plan_stays_blocked(db, tmp_path, monkeypatch, install, reason):
+async def test_antigravity_launch_plan_stays_blocked(tmp_path_factory):
+    cases = (
+        ({}, 'Antigravity CLI Agent Mail MCP is not installed'),
+        ({'antigravity_mcp_installed': True, 'antigravity_hooks_missing': []}, 'Agent Mail for Antigravity CLI is installed, but its Mail tool calls and registration are not proven yet'),
+    )
+    for install, reason in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await _check_antigravity_launch_plan_stays_blocked(db, tmp_path, monkeypatch, install, reason)
+
+
+async def _check_antigravity_launch_plan_stays_blocked(db, tmp_path, monkeypatch, install, reason):
     async def install_status():
         return SimpleNamespace(**{**vars(_ready_install_status()), "antigravity_cli_available": True, **install})
 
@@ -3037,8 +3229,19 @@ async def _opencode_preset(db, repo, *, launch_mode="plain"):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("launch_mode", ["plain", "resume"])
-async def test_opencode_v1_is_refused_before_any_tmux_session(db, tmp_path, monkeypatch, launch_mode):
+async def test_opencode_v1_is_refused_before_any_tmux_session(tmp_path_factory):
+    cases = (
+        'plain',
+        'resume',
+    )
+    for launch_mode in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await _check_opencode_v1_is_refused_before_any_tmux_session(db, tmp_path, monkeypatch, launch_mode)
+
+
+async def _check_opencode_v1_is_refused_before_any_tmux_session(db, tmp_path, monkeypatch, launch_mode):
     from app.services import opencode_version
 
     repo = tmp_path / "repo"
@@ -3072,9 +3275,21 @@ def _opencode_pane(monkeypatch, repo):
     monkeypatch.setattr("app.services.agent_team_service.read_proc_stat", lambda pid: (1, "start-4242"))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["unsupported", "unknown"])
-async def test_opencode_pane_below_2_or_unknown_is_not_adopted(db, tmp_path, monkeypatch, state):
+async def test_opencode_pane_below_2_or_unknown_is_not_adopted(tmp_path_factory):
+    cases = (
+        'unsupported',
+        'unknown',
+    )
+    for state in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await _check_opencode_pane_below_2_or_unknown_is_not_adopted(db, tmp_path, monkeypatch, state)
+
+
+async def _check_opencode_pane_below_2_or_unknown_is_not_adopted(db, tmp_path, monkeypatch, state):
     from app.services import opencode_version
 
     repo = tmp_path / "repo"
@@ -3097,6 +3312,7 @@ async def test_opencode_pane_below_2_or_unknown_is_not_adopted(db, tmp_path, mon
     assert seen == [(4242, "start-4242")]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_opencode_pane_running_trusted_v2_is_adopted(db, tmp_path, monkeypatch):
     from app.services import opencode_version
@@ -3111,6 +3327,7 @@ async def test_opencode_pane_running_trusted_v2_is_adopted(db, tmp_path, monkeyp
     assert plan.items[0].action == "adopt"
 
 
+@pytest.mark.invariant
 def test_opencode_pane_without_identity_fails_closed():
     from app.services import opencode_version
 
@@ -3119,14 +3336,23 @@ def test_opencode_pane_without_identity_fails_closed():
     assert agent_team_service._opencode_pane_refusal({"pid": "not-a-pid", "pane_proc_start": "x"}) == opencode_version.REASON_UNKNOWN
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("request_options,blocked", [
-    ({"adopt_unbound_sessions": True}, True),
-    ({"reuse_existing": True}, True),
-    ({"adopt_unbound_sessions": True, "reuse_existing": True}, True),
-    ({"reuse_existing": False}, True),
-])
-async def test_stored_opencode_use_last_is_refused_before_adopt_or_reuse(db, tmp_path, monkeypatch, request_options, blocked):
+async def test_stored_opencode_use_last_is_refused_before_adopt_or_reuse(tmp_path_factory):
+    cases = (
+        ({'adopt_unbound_sessions': True}, True),
+        ({'reuse_existing': True}, True),
+        ({'adopt_unbound_sessions': True, 'reuse_existing': True}, True),
+        ({'reuse_existing': False}, True),
+    )
+    for request_options, blocked in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await _check_stored_opencode_use_last_is_refused_before_adopt_or_reuse(db, tmp_path, monkeypatch, request_options, blocked)
+
+
+async def _check_stored_opencode_use_last_is_refused_before_adopt_or_reuse(db, tmp_path, monkeypatch, request_options, blocked):
     # V1 F1: a slot stored with use_last before #731 never launches, adopts or reuses a pane.
     from app.services import opencode_version
     from app.services.providers import get_provider
@@ -3153,6 +3379,7 @@ async def test_stored_opencode_use_last_is_refused_before_adopt_or_reuse(db, tmp
     assert "exact saved session" in item.reasons[0]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_opencode_slot_with_a_saved_session_is_still_adopted(db, tmp_path, monkeypatch):
     # Control for F1: a valid stored resume slot keeps the existing adoption path.
@@ -3193,7 +3420,17 @@ async def _claude_preset(db, repo, name, *slots):
 
 
 @pytest.mark.asyncio
-async def test_create_slot_accepts_a_claude_model_and_effort_on_the_default_platform(db, tmp_path):
+async def test_create_claude_slot_preserves_selected_model(tmp_path_factory):
+    for check in (
+        _check_create_slot_accepts_a_claude_model_and_effort_on_the_default_platform,
+        _check_create_slot_keeps_a_bedrock_model_only_claude_slot,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        async with _team_database() as db:
+            await check(db, tmp_path)
+
+
+async def _check_create_slot_accepts_a_claude_model_and_effort_on_the_default_platform(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -3205,21 +3442,25 @@ async def test_create_slot_accepts_a_claude_model_and_effort_on_the_default_plat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("launch_options,fragment", [
-    ({"model": "opus"}, "must be a concrete provider model ID"),
-    ({"model": "Claude Opus 5.5"}, "must be a concrete provider model ID"),
-    ({"model": "claude-opus-5-5", "reasoning_effort": "extreme"}, "Unsupported reasoning_effort for claude-code"),
-])
-async def test_create_slot_rejects_an_invalid_claude_model_or_effort(db, tmp_path, launch_options, fragment):
-    repo = tmp_path / "repo"
-    repo.mkdir()
+async def test_create_slot_rejects_an_invalid_claude_model_or_effort(tmp_path_factory):
+    cases = (
+        ({'model': 'opus'}, 'must be a concrete provider model ID'),
+        ({'model': 'Claude Opus 5.5'}, 'must be a concrete provider model ID'),
+        ({'model': 'claude-opus-5-5', 'reasoning_effort': 'extreme'}, 'Unsupported reasoning_effort for claude-code'),
+    )
+    for launch_options, fragment in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        async with _team_database() as db:
+            repo = tmp_path / "repo"
+            repo.mkdir()
 
-    with pytest.raises(ValueError) as exc_info:
-        await _claude_preset(db, repo, "Bad Claude options", ("Builder", launch_options))
+            with pytest.raises(ValueError) as exc_info:
+                await _claude_preset(db, repo, "Bad Claude options", ("Builder", launch_options))
 
-    assert fragment in str(exc_info.value)
+            assert fragment in str(exc_info.value)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_create_slot_refuses_model_with_bedrock_model_on_a_bedrock_slot(db, tmp_path):
     repo = tmp_path / "repo"
@@ -3236,8 +3477,7 @@ async def test_create_slot_refuses_model_with_bedrock_model_on_a_bedrock_slot(db
     assert "bedrock_model" in str(exc_info.value)
 
 
-@pytest.mark.asyncio
-async def test_create_slot_keeps_a_bedrock_model_only_claude_slot(db, tmp_path):
+async def _check_create_slot_keeps_a_bedrock_model_only_claude_slot(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     options = {"platform": "bedrock", "aws_region": "us-east-1", "aws_profile": "prod", "bedrock_model": _CLAUDE_ARN}
@@ -3248,7 +3488,19 @@ async def test_create_slot_keeps_a_bedrock_model_only_claude_slot(db, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_launch_plan_items_show_the_claude_model_and_effort(db, tmp_path):
+async def test_launch_plan_exposes_the_optional_claude_model_fields(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    async with _team_database() as db:
+        await _check_launch_plan_items_show_the_claude_model_and_effort(db, tmp_path)
+
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    async with _team_database() as db:
+        await _check_a_disabled_slot_still_shows_its_model_in_the_launch_plan(db, tmp_path)
+
+    _check_launch_plan_item_fields_are_additive_and_default_to_null()
+
+
+async def _check_launch_plan_items_show_the_claude_model_and_effort(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await _claude_preset(
@@ -3267,8 +3519,7 @@ async def test_launch_plan_items_show_the_claude_model_and_effort(db, tmp_path):
     assert (by_name["Bedrock builder"].model, by_name["Bedrock builder"].reasoning_effort) == (_CLAUDE_ARN, "low")
 
 
-@pytest.mark.asyncio
-async def test_a_disabled_slot_still_shows_its_model_in_the_launch_plan(db, tmp_path):
+async def _check_a_disabled_slot_still_shows_its_model_in_the_launch_plan(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = await _claude_preset(db, repo, "Disabled shows model", ("Builder", {"model": _CLAUDE_OPUS}))
@@ -3280,7 +3531,7 @@ async def test_a_disabled_slot_still_shows_its_model_in_the_launch_plan(db, tmp_
     assert plan.items[0].model == _CLAUDE_OPUS
 
 
-def test_launch_plan_item_fields_are_additive_and_default_to_null():
+def _check_launch_plan_item_fields_are_additive_and_default_to_null():
     from app.models.schemas import AgentTeamLaunchPlanItem
 
     item = AgentTeamLaunchPlanItem(

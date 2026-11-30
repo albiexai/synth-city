@@ -55,6 +55,7 @@ async def test_agent_bridge_sessions_enrich_team_role_from_db(db, tmp_path):
     assert sessions[0]["team_slot_color"] == "purple"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_agent_bridge_mail_projection_matches_same_repo_panes_independently(
     db, monkeypatch
@@ -167,6 +168,7 @@ async def test_agent_bridge_mail_projection_matches_same_repo_panes_independentl
     assert "capability_token_hash" not in str(projected)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_agent_bridge_mail_projection_marks_stale_binding_without_mutation(
     db, monkeypatch
@@ -344,6 +346,7 @@ async def test_agent_bridge_projection_keeps_opencode_version_refusal(db, monkey
     assert projected[0]["agent_status"]["wake_reason"] == BLOCK_CODE
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_agent_bridge_projection_does_not_expose_wrong_context_binding(db, monkeypatch):
     from app.api.v1.agent_bridge.router import _project_mail_wake_state
@@ -397,6 +400,7 @@ async def test_agent_bridge_projection_does_not_expose_wrong_context_binding(db,
     assert projected[0]["mail_wake_target"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_agent_bridge_mail_projection_reports_ambiguous_observation_read_only(db):
     from app.api.v1.agent_bridge.router import _project_mail_wake_state
