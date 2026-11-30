@@ -83,9 +83,29 @@ def _contained_member(target: Path, member: str) -> Optional[Path]:
 RESTORABLE_FILES = frozenset({".claude.json", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md"})
 
 
-def _restorable_member(member: str) -> bool:
-    parts = Path(member).parts
-    return bool(parts) and (member in RESTORABLE_FILES or (parts[0] == ".claude" and len(parts) > 1))
+def _restorable_path(relative: Path) -> bool:
+    parts = relative.parts
+    return bool(parts) and (str(relative) in RESTORABLE_FILES or (parts[0] == ".claude" and len(parts) > 1))
+
+
+def _restore_destination(target: Path, member: str) -> Tuple[Optional[Path], str]:
+    """(destination, reason) for one archive member; destination is None when it is not restored (#1739 review).
+
+    The allowlist applies to the resolved destination relative to the real target, never to the raw name, so
+    ``.claude/../.bashrc`` or a link such as ``~/.claude/up -> ~`` cannot reach a file outside Claude configuration.
+    """
+    if ".." in Path(member.replace("\\", "/")).parts:
+        return None, "its name uses .."
+    destination = _contained_member(target, member)
+    if destination is None:
+        return None, "it would be written outside the restore target"
+    base = Path(os.path.realpath(target))
+    claude = Path(os.path.realpath(base / ".claude"))
+    if Path(member).parts[:1] == (".claude",) and claude != base / ".claude" and base not in claude.parents:
+        return None, "~/.claude is a link outside the restore target, so its files are not restored"
+    if not _restorable_path(destination.relative_to(base)):
+        return None, "only Claude configuration inside the restore target is restored"
+    return destination, ""
 
 
 CODEX_RESTORE_REFUSAL_MESSAGE = (
@@ -1031,11 +1051,10 @@ class BackupService:
 
                 # Determine the full target path. Codebase audit 2026-11-30 (WS-3 CRIT-2): a member name that is
                 # absolute or uses .. or a symlink to leave the target is skipped, never written (Zip Slip).
-                member_target = _contained_member(target_path, member) if _restorable_member(member) else None
+                member_target, why = _restore_destination(target_path, member)
                 if member_target is None:
                     result.files_skipped += 1
-                    result.manual_steps.append(
-                        f"Skipped {member!r}: only Claude configuration inside the restore target is restored.")
+                    result.manual_steps.append(f"Skipped {member!r}: {why}.")
                     continue
 
                 if options.dry_run:
