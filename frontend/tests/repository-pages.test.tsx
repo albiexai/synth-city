@@ -58,7 +58,7 @@ function serve(overrides: Record<string, () => Response> = {}) {
 }
 
 describe("Repositories list", () => {
-  it("is a compact table with the state in words, the reason and one way in", async () => {
+  it("lists watched repositories with states, reasons, branches and links", async () => {
     serve();
     renderRoute(<RepositoriesPage />, "/repositories", "/repositories");
     await settle();
@@ -71,15 +71,10 @@ describe("Repositories list", () => {
     expect(within(paused).getByRole("link", { name: "Open fixture/paused" })).toHaveAttribute("href", "/repositories/3");
     expect(screen.queryByText(/scope \d+/i)).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Add a repository" })).toHaveAttribute("href", "/repositories/new");
-  });
-
-  it("names the branch from the team's scope read", async () => {
-    serve();
-    renderRoute(<RepositoriesPage />, "/repositories", "/repositories");
-    await settle();
     expect(await screen.findAllByText("release/v3.1")).not.toHaveLength(0);
   });
 
+  // invariant
   it("warns when an automatic scope has no enabled verifier separate from its Leader", async () => {
     serve({
       "agent-teams/presets/1/github-scopes": () => jsonResponse({ scopes: [{ ...scope, merge_policy: "auto" }] }),
@@ -96,6 +91,7 @@ describe("Repositories list", () => {
     expect(within(warning).getByRole("link", { name: "Manage team" })).toHaveAttribute("href", "/teams/1");
   });
 
+  // invariant
   it("omits the warning when the team has an enabled verifier", async () => {
     serve({
       "agent-teams/presets/1/github-scopes": () => jsonResponse({ scopes: [{ ...scope, merge_policy: "auto" }] }),
@@ -122,6 +118,7 @@ function renderRepository(path = "/repositories/1") {
 }
 
 describe("Repository page", () => {
+  // invariant
   it("focuses the card and uses the Director key to read each state and waiting reason", async () => {
     const { fetch } = serve({ [readinessPath]: () => jsonResponse(readiness) });
     const user = userEvent.setup();
@@ -145,6 +142,7 @@ describe("Repository page", () => {
     expect(new Headers(request?.headers).get("X-Synth-City-Operator-Token")).toBe("fixture-director-key");
   });
 
+  // invariant
   it("reports a failed read in the card and displays empty status after a retry", async () => {
     setOperatorToken("fixture-director-key");
     let attempt = 0;
@@ -163,7 +161,7 @@ describe("Repository page", () => {
     expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("is titled by the repository, with no scope number, and links to Work", async () => {
+  it("shows repository identity, Work links and available settings actions", async () => {
     serve();
     renderRepository();
     expect(await screen.findByRole("heading", { name: "fixture/shared" })).toBeInTheDocument();
@@ -175,11 +173,7 @@ describe("Repository page", () => {
     expect(screen.getByRole("link", { name: "View in Work ›" })).toHaveAttribute("href", "/work?scope_id=1");
     expect(screen.getByText(/Branch: release\/v3\.1/)).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
-  });
 
-  it("shows the settings with an Edit button for each part", async () => {
-    serve();
-    renderRepository();
     await screen.findByRole("heading", { name: "Labels and routing" });
     for (const name of [
       "Edit labels and routing for fixture/shared",
@@ -190,6 +184,7 @@ describe("Repository page", () => {
     ]) expect(screen.getByRole("button", { name })).toBeInTheDocument();
   });
 
+  // invariant
   it("opens the edit dialog without asking for the Director key until Save", async () => {
     serve();
     const user = userEvent.setup();
@@ -199,6 +194,7 @@ describe("Repository page", () => {
     expect(screen.queryByRole("dialog", { name: "Director key" })).not.toBeInTheDocument();
   });
 
+  // invariant
   it("says plainly when the settings cannot be read, and keeps the rest", async () => {
     serve({ "agent-teams/presets/1/github-scopes": () => jsonResponse({ detail: "down" }, 500) });
     renderRepository();
@@ -207,6 +203,7 @@ describe("Repository page", () => {
     expect(screen.getByRole("link", { name: "View in Work ›" })).toBeInTheDocument();
   });
 
+  // invariant
   it("shows one plain message for a repository that does not exist", async () => {
     serve({ "factory/repositories/9": () => jsonResponse({ detail: "missing" }, 404) });
     renderRepository("/repositories/9");
