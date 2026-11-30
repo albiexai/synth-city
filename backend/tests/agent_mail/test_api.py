@@ -3352,7 +3352,7 @@ async def _run_variants(monkeypatch, case, variants):
                         arguments["auth_client"] = await stack.enter_async_context(_fresh_client(fresh, mp, auth=True))
                 try:
                     await case(**arguments)
-                except AssertionError as failure:
+                except (AssertionError, pytest.fail.Exception) as failure:   # an assert or an unmet pytest.raises
                     failure.add_note(f"variant: {variant}")
                     raise
 
