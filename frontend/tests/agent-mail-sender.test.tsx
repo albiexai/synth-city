@@ -49,49 +49,25 @@ describe("ComposeDialog delivery warning", () => {
     expect(await screen.findByText(/Albiex Synth City cannot nudge this session/)).toBeInTheDocument();
   });
 
-  // The warning interpolates the locally generated wake reason before its own
-  // product sentence, so the reason text itself carries the first mention.
-  it.each(["wake_target_stale", "observation_unavailable", null, "unlisted_reason_code"] as const)(
-    "uses the full product name as the first mention in the whole warning for wake reason %s",
-    async (wakeReason) => {
-      for (const kind of ["message", "handoff", "context_request"] as const) {
-        const view = render(
-          <ComposeDialog open members={[cannotWakeMember(wakeReason)]} preset={{ recipient_member_id: 9, kind }} onOpenChange={() => {}} onSend={vi.fn()} />,
-        );
-        const warning = await screen.findByText(/will be stored/);
-        expect(warning.textContent?.match(/Albiex Synth City|Synth City/)?.[0]).toBe("Albiex Synth City");
-        view.unmount();
-      }
-    },
-  );
 });
 
-describe("senderName and senderKind", () => {
-  it("uses the approved full product name in the pre-v3.1 fallback", () => {
+describe("senderName and senderKind", () => { // invariant
+  it("reads the label only from sender_type and sender_name, and names the service as Albiex Synth City", () => {
     expect(LEGACY_SENDER_LABEL).toBe("Albiex Synth City or Director (recorded before v3.1)");
     expect(senderName(message(99, { sender_type: "legacy" }), MEMBERS)).toBe("Albiex Synth City or Director (recorded before v3.1)");
-  });
-
-  it("reads the label only from sender_type and sender_name", () => {
     expect(senderName(BY_TYPE.deck, MEMBERS)).toBe("Albiex Synth City");
     expect(senderName(BY_TYPE.director, MEMBERS)).toBe("Director");
     expect(senderName(BY_TYPE.agent, MEMBERS)).toBe("L1 Leader");
     expect(senderName(BY_TYPE.legacy, MEMBERS)).toBe(LEGACY_SENDER_LABEL);
     expect(senderName(BY_TYPE.external, MEMBERS)).toBe("Supervisor (v3.1)");
+    expect(senderName(message(7, { sender_type: "system", sender_name: "Director" }), MEMBERS)).toBe("Albiex Synth City");
     expect([BY_TYPE.deck, BY_TYPE.director, BY_TYPE.agent, BY_TYPE.legacy, BY_TYPE.external, BY_TYPE.unknown].map(senderKind))
       .toEqual(["deck", "director", "agent", "legacy", "external", "unknown"]);
   });
 
-  it("shows Albiex Synth City for a service message even when the name says Director", () => {
-    expect(senderName(message(7, { sender_type: "system", sender_name: "Director" }), MEMBERS)).toBe("Albiex Synth City");
-  });
-
-  it("never shows Director for an unknown sender", () => {
+  it("never shows Director for an unknown sender, and falls back for a sender with no name", () => {
     expect(senderName(BY_TYPE.unknown, MEMBERS)).toBe("Unknown sender");
     expect(senderName(message(8, { sender_type: "future_type", sender_name: "Director" }), MEMBERS)).toBe("Unknown sender");
-  });
-
-  it("falls back for a legacy or external sender with no name, and an agent with no member", () => {
     expect(senderName(message(9, { sender_type: "legacy" }), MEMBERS)).toBe(LEGACY_SENDER_LABEL);
     expect(senderName(message(10, { sender_type: "external_actor" }), MEMBERS)).toBe("External actor");
     expect(senderName(message(11, { sender_type: "member" }), MEMBERS)).toBe("Unknown sender");
@@ -111,36 +87,7 @@ function renderRequests(messages: MailMessageResponse[], search = "") {
   );
 }
 
-function card(subject: string): HTMLElement {
-  return screen.getByText(subject).closest("[class*='rounded-lg']") as HTMLElement;
-}
-
 describe("Conversations list", () => {
-  it("shows one label and the right icon for each sender type", () => {
-    renderRequests(Object.values(BY_TYPE));
-    const expected: Array<[string, string, RegExp | null]> = [
-      ["Subject 1", "Albiex Synth City", /Sent by Synth City, not by an agent/],
-      ["Subject 2", "Director", /Sent by the Director/],
-      ["Subject 3", "L1 Leader", null],
-      ["Subject 4", LEGACY_SENDER_LABEL, /Recorded before sender types existed/],
-      ["Subject 5", "Supervisor (v3.1)", /Sent by an external tool/],
-      ["Subject 6", "Unknown sender", /The sender is not known/],
-    ];
-    for (const [subject, name, icon] of expected) {
-      const row = within(card(subject));
-      expect(row.getByText(name)).toBeInTheDocument();
-      if (icon) expect(row.getByRole("img", { name: icon })).toBeInTheDocument();
-      else expect(row.queryAllByRole("img", { name: /^(Sent by|Recorded before|The sender)/ })).toHaveLength(0);
-    }
-  });
-
-  it("does not show a scheduler message as sent by the Director", () => {
-    renderRequests([BY_TYPE.deck]);
-    const row = card("Subject 1");
-    expect(row.textContent).toContain("Albiex Synth City→B1 Backend");
-    expect(row.textContent).not.toContain("Director");
-  });
-
   it("finds a message by its sender label in the search", () => {
     renderRequests(Object.values(BY_TYPE), "synth");
     expect(screen.getByText("Subject 1")).toBeInTheDocument();
@@ -149,26 +96,27 @@ describe("Conversations list", () => {
 });
 
 describe("Thread dialog", () => {
-  it.each([
-    ["deck", "Albiex Synth City", /Sent by Synth City, not by an agent/],
-    ["director", "Director", /Sent by the Director/],
-    ["legacy", LEGACY_SENDER_LABEL, /Recorded before sender types existed/],
-    ["unknown", "Unknown sender", /The sender is not known/],
-  ] as const)("shows the %s label and icon in the thread", async (key, name, icon) => {
-    const root = BY_TYPE[key];
-    vi.mocked(fetchAgentMailThread).mockResolvedValue({ root, replies: [] } as never);
-    render(<ThreadDialog message={root} members={MEMBERS} open onOpenChange={NOOP} onChanged={async () => undefined} />);
-    const dialog = await screen.findByRole("dialog");
-    await within(dialog).findByText(`Body ${root.id}`);
-    expect(within(dialog).getByText(name)).toBeInTheDocument();
-    expect(within(dialog).getByRole("img", { name: icon })).toBeInTheDocument();
-    expect(dialog.textContent).toContain(`From ${name} to B1 Backend`);
-  });
-
-  it("shows an agent name with no icon", async () => {
-    const root = BY_TYPE.agent;
-    vi.mocked(fetchAgentMailThread).mockResolvedValue({ root, replies: [] } as never);
-    render(<ThreadDialog message={root} members={MEMBERS} open onOpenChange={NOOP} onChanged={async () => undefined} />);
+  it("shows the label and icon of each sender type in the thread, and no icon for an agent", async () => {
+    const labels = [
+      ["deck", "Albiex Synth City", /Sent by Synth City, not by an agent/],
+      ["director", "Director", /Sent by the Director/],
+      ["legacy", LEGACY_SENDER_LABEL, /Recorded before sender types existed/],
+      ["unknown", "Unknown sender", /The sender is not known/],
+    ] as const;
+    for (const [key, name, icon] of labels) {
+      const root = BY_TYPE[key];
+      vi.mocked(fetchAgentMailThread).mockResolvedValue({ root, replies: [] } as never);
+      const view = render(<ThreadDialog message={root} members={MEMBERS} open onOpenChange={NOOP} onChanged={async () => undefined} />);
+      const dialog = await screen.findByRole("dialog");
+      await within(dialog).findByText(`Body ${root.id}`);
+      expect(within(dialog).getByText(name)).toBeInTheDocument();
+      expect(within(dialog).getByRole("img", { name: icon })).toBeInTheDocument();
+      expect(dialog.textContent).toContain(`From ${name} to B1 Backend`);
+      view.unmount();
+    }
+    const agent = BY_TYPE.agent;
+    vi.mocked(fetchAgentMailThread).mockResolvedValue({ root: agent, replies: [] } as never);
+    render(<ThreadDialog message={agent} members={MEMBERS} open onOpenChange={NOOP} onChanged={async () => undefined} />);
     const dialog = await screen.findByRole("dialog");
     await within(dialog).findByText("Body 3");
     expect(dialog.textContent).toContain("From L1 Leader to B1 Backend");

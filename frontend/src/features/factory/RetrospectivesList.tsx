@@ -3,6 +3,7 @@ import { formatServerTime } from '@/lib/serverTime'
 import type { CampaignListResponse, CampaignMeasure, CampaignRepositoryCount, CampaignRow } from '@/types/factory'
 import { RelativeTime } from './components/RelativeTime'
 import { ReadStatus } from './components/ReadStatus'
+import { CampaignStart } from './components/campaign/CampaignStart'
 import { anchor } from './components/styles'
 import { useFactoryFilters, type FilterOption } from './filterOptions'
 import { useObservations } from './reads'
@@ -190,6 +191,8 @@ export function RetrospectivesList() {
   const first = reads.states[0]
   const last = reads.states.at(-1)
   const data = first?.data ?? null
+  const teamId = params.get('team_id')
+  const startableTeams = data?.startable_teams?.filter((team) => !teamId || String(team.id) === teamId) ?? []
   const seen = new Set<number>()
   const campaigns = reads.states.flatMap((state) => state.data?.campaigns ?? []).filter((row) => !seen.has(row.id) && seen.add(row.id))
   const next = last?.data?.has_more ? last.data.next_cursor : null
@@ -213,6 +216,8 @@ export function RetrospectivesList() {
         <Choice label="Status" value={status} onChange={(value) => update({ status: value })} options={STATUSES} />
         <Choice label="Group by" value={group} onChange={(value) => update({ group: value })} options={GROUPS} />
       </form>
+      <CampaignStart teams={startableTeams} onRefresh={() => void reads.refresh()}
+        onStarted={(id) => update({ team_id: String(id), scope_id: '', status: 'live' })} />
       {reads.states.map((state, index) => <ReadStatus key={index} state={state} />)}
       {data && <Summary data={data} shown={campaigns.length} filtered={filtered} />}
       {data && campaigns.length === 0 && (

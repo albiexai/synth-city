@@ -1,0 +1,143 @@
+import { useId, useRef, useState, type FormEvent } from 'react'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { operatorHeaders } from '@/features/agent-teams/api'
+import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
+import { ApiHttpError, apiClient } from '@/lib/api'
+import { MODAL_SIZES } from '@/lib/constants'
+import { directorFailure } from './CampaignFinish'
+
+type Team = { id: number; name: string }
+type Draft = {
+  team: Team
+  selectors: string[]
+  selector: string
+  startedAt: string
+  confirmation: string
+}
+
+function localMinute(now = new Date()) {
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+}
+
+export function CampaignStart({ teams, onStarted, onRefresh }: {
+  teams: Team[]
+  onStarted: (teamId: number) => void
+  onRefresh: () => void
+}) {
+  const { requestToken, clearStoredToken, tokenDialog } = useOperatorTokenFlow('to start a campaign')
+  const [selectedId, setSelectedId] = useState<number>()
+  const [draft, setDraft] = useState<Draft | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const working = useRef(false)
+  const optionsId = useId()
+  const team = teams.find(({ id }) => id === selectedId) ?? teams[0]
+
+  async function run(action: (token: string) => Promise<void>, write: boolean) {
+    if (working.current) return
+    working.current = true
+    setError(null)
+    setBusy(true)
+    try {
+      const token = await requestToken()
+      if (token) await action(token)
+    } catch (cause) {
+      if (cause instanceof ApiHttpError && cause.status === 409 && cause.message === 'campaign_already_active') {
+        setDraft(null)
+        setError('This team already has a live or finishing campaign.')
+        onRefresh()
+      } else {
+        setError(directorFailure(cause, { write, action: 'Start', retry: 'starting', clearStoredToken, onRefresh }))
+      }
+    } finally {
+      working.current = false
+      setBusy(false)
+    }
+  }
+
+  function open(target: Team) {
+    void run(async (token) => {
+      const { selectors } = await apiClient<{ selectors: string[] }>(`agent-teams/${target.id}/campaign/start`, {
+        headers: operatorHeaders(token),
+      })
+      setDraft({ team: target, selectors, selector: selectors.length === 1 ? selectors[0] : '',
+        startedAt: localMinute(), confirmation: '' })
+    }, false)
+  }
+
+  function submit(event: FormEvent, request: Draft) {
+    event.preventDefault()
+    if (request.confirmation !== 'START') return
+    const started = new Date(request.startedAt)
+    if (!Number.isFinite(started.getTime()) || started.getTime() > Date.now()) {
+      setError('Enter a start time at or before now.')
+      return
+    }
+    void run(async (token) => {
+      await apiClient(`agent-teams/${request.team.id}/campaign`, {
+        method: 'POST',
+        headers: operatorHeaders(token),
+        body: JSON.stringify({ selector: request.selector.trim(), started_at: started.toISOString(),
+          confirm: request.confirmation }),
+      })
+      setDraft(null)
+      onStarted(request.team.id)
+    }, true)
+  }
+
+  return (
+    <>
+      {team && (
+        <div className="flex flex-wrap items-end gap-3">
+          {teams.length > 1 && (
+            <label className="grid gap-1 text-sm">
+              Team to start
+              <select className="h-9 max-w-64 rounded-md border bg-background px-2" value={team.id} disabled={busy}
+                onChange={(event) => setSelectedId(Number(event.target.value))}>
+                {teams.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
+              </select>
+            </label>
+          )}
+          <Button variant="outline" type="button" onClick={() => open(team)} disabled={busy}>Start a campaign</Button>
+        </div>
+      )}
+      {error && !draft && <p role="alert" className="text-sm wrap-anywhere">{error}</p>}
+      <Dialog open={draft !== null} onOpenChange={(open) => { if (!open && !busy) setDraft(null) }}>
+        {draft && (
+          <DialogContent className={MODAL_SIZES.SM}>
+            <DialogHeader>
+              <DialogTitle>Start a campaign</DialogTitle>
+              <DialogDescription>Start recording for {draft.team.name} from the time you choose.</DialogDescription>
+            </DialogHeader>
+            <form className="space-y-3" onSubmit={(event) => submit(event, draft)}>
+              <label className="grid gap-1 text-sm">
+                GitHub selector
+                <Input required value={draft.selector} list={optionsId} placeholder="milestone:title or label:name"
+                  onChange={(event) => setDraft({ ...draft, selector: event.target.value })} />
+                <datalist id={optionsId}>{draft.selectors.map((selector) => <option key={selector} value={selector} />)}</datalist>
+              </label>
+              <label className="grid gap-1 text-sm">
+                Start time (local)
+                <Input required type="datetime-local" max={localMinute()} value={draft.startedAt}
+                  onChange={(event) => setDraft({ ...draft, startedAt: event.target.value })} />
+              </label>
+              <label className="grid gap-1 text-sm">
+                Type START to confirm
+                <Input autoComplete="off" value={draft.confirmation}
+                  onChange={(event) => setDraft({ ...draft, confirmation: event.target.value })} />
+              </label>
+              {error && <p role="alert" className="text-sm wrap-anywhere">{error}</p>}
+              <DialogFooter>
+                <Button type="button" variant="outline" disabled={busy} onClick={() => setDraft(null)}>Cancel</Button>
+                <Button type="submit" disabled={busy || draft.confirmation !== 'START'}>Start campaign</Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        )}
+      </Dialog>
+      {tokenDialog}
+    </>
+  )
+}

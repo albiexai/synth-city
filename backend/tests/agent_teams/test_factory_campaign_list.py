@@ -168,6 +168,7 @@ async def test_filters_by_team_status_and_repository(db, world):
     assert [row.id for row in (await _list(db, status="finished")).campaigns] == [done_b.id]
     by_repository = await _list(db, scope_id=world.scopes["a1"])
     assert [row.id for row in by_repository.campaigns] == [live_a.id]
+    assert [team.id for team in by_repository.startable_teams] == [world.other]
     # The finished campaign of team B has no known repositories, so the filter hides it and says so.
     assert by_repository.hidden_unknown_repositories == 1
     assert (await _list(db)).hidden_unknown_repositories == 0
@@ -191,6 +192,8 @@ async def test_pages_follow_the_cursor(db, world):
     assert (len(first.campaigns), first.has_more, first.next_cursor, first.total) == (2, True, "2", 3)
     last = await _list(db, limit=2, cursor=first.next_cursor)
     assert (len(last.campaigns), last.has_more, last.next_cursor) == (1, False, None)
+    assert {team.id for team in first.startable_teams} == {world.team, world.other}
+    assert last.startable_teams == first.startable_teams
 
 
 async def test_bad_arguments_are_refused(db, world):
@@ -296,7 +299,9 @@ async def test_a_finishing_campaign_follows_its_current_scopes_too(db, world):
     await db.execute(update(Campaign).where(Campaign.id == campaign.id).values(status="finishing"))
     await db.execute(delete(TeamGithubScope).where(TeamGithubScope.repo_name == "a2"))
     await db.commit()
-    assert _by_repo((await _list(db)).campaigns[0]) == {"o/a1": (2, None)}
+    data = await _list(db)
+    assert _by_repo(data.campaigns[0]) == {"o/a1": (2, None)}
+    assert [team.id for team in data.startable_teams] == [world.other]
 
 
 async def test_a_live_campaign_of_a_retired_team_keeps_its_recorded_repositories(db, world):

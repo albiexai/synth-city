@@ -1,11 +1,13 @@
 """#1243: the Director's campaign actions. Director only: the operator key over the UI or the operator API."""
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, PositiveInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import operator_write_context, require_director_action
 from app.database import get_db
-from app.models.database import Campaign
+from app.models.database import AgentTeamPreset, Campaign
 from app.models.schemas import CampaignStartUpdate
 from app.services import campaign_finish_service as finish
 from app.services import campaign_record_service as campaigns
@@ -14,8 +16,48 @@ from app.services import factory_audit_service as audit
 from app.services.github_client import github_client
 
 router = APIRouter()
-_STATUS = {"campaign_not_found": 404, "campaign_not_active": 409, "campaign_start_changed": 409,
+_STATUS = {"campaign_not_found": 404, "campaign_team_not_found": 404,
+           "campaign_not_active": 409, "campaign_start_changed": 409, "campaign_already_active": 409,
+           "campaign_selector_invalid": 422, "campaign_start_invalid": 422,
            "campaign_start_in_future": 422, "campaign_finish_deadline_invalid": 422}
+
+
+class CampaignCreateRequest(BaseModel):
+    selector: str
+    started_at: datetime | None = None
+
+
+@router.get("/{preset_id}/campaign/start", dependencies=[Depends(require_director_action())])
+async def preview_campaign_start(preset_id: int, db: AsyncSession = Depends(get_db)):
+    team = await db.get(AgentTeamPreset, preset_id) if 0 < preset_id < 2**63 else None
+    if team is None:
+        raise HTTPException(404, "campaign_team_not_found")
+    if await campaigns.current(db, preset_id) is not None:
+        raise HTTPException(409, "campaign_already_active")
+    return {"selectors": await campaigns.start_selectors(db, team, github_client)}
+
+
+@router.post("/{preset_id}/campaign", status_code=201, dependencies=[Depends(require_director_action("START"))])
+async def start_campaign(preset_id: int, request: CampaignCreateRequest,
+                         context: dict = Depends(operator_write_context),
+                         db: AsyncSession = Depends(get_db)):
+    if not 0 < preset_id < 2**63:
+        raise HTTPException(404, "campaign_team_not_found")
+    now = datetime.now(UTC)
+    started_at = request.started_at or now
+    try:
+        started = audit._naive(started_at)
+    except OverflowError:
+        raise HTTPException(422, "campaign_start_invalid") from None
+    if started > now.replace(tzinfo=None):
+        raise HTTPException(422, "campaign_start_in_future")
+    actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
+    try:
+        campaign = await campaigns.start(db, preset_id, request.selector, started_at=started_at, actor=actor)
+    except campaigns.CampaignError as error:
+        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
+    return {"campaign_id": campaign.id, "preset_id": campaign.preset_id, "selector": campaign.selector,
+            "status": campaign.status, "started_at": campaign.started_at}
 
 
 @router.patch("/{preset_id}/campaign/start", dependencies=[Depends(require_director_action())])

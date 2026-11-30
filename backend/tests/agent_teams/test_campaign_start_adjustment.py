@@ -25,11 +25,15 @@ from app.models.database import (
     GithubCheckRunHistoryCoverage,
     GithubMergeAttemptCoverage,
     GithubRateLimitHistoryCoverage,
+    GithubRateLimitWindow,
     TeamGithubScope,
 )
 from app.services import campaign_record_service as campaigns
+from app.services import campaign_snapshot_service as snapshots
 from app.services import campaign_upgrade_service as upgrade
 from app.services import factory_audit_service as audit
+from app.services.github_client import github_client
+from tests.agent_teams.test_campaign_record import FakeGithub
 from tests.test_audit_via import SESSION_TOKEN, _session
 
 pytestmark = pytest.mark.asyncio
@@ -104,6 +108,112 @@ async def _adjusted(maker):
 async def _start(maker, preset_id):
     async with maker() as db:
         return (await campaigns.current(db, preset_id)).started_at
+
+
+async def _finish_previous(db, team):
+    campaign = await campaigns.current(db, team)
+    campaign.status = "finished"
+    campaign.finished_at = T0 + timedelta(minutes=30)
+    await db.commit()
+
+
+@pytest.mark.parametrize("selector,backdate", [("milestone:v4.4", True), ("label:project:next", False)])
+async def test_the_director_can_start_the_next_campaign(client, db, team, selector, backdate, monkeypatch):
+    await _finish_previous(db, team)
+    if selector.startswith("label:"):
+        preset = await db.get(AgentTeamPreset, team)
+        preset.backlog_milestone = None
+        preset.parent_issue_url = "https://github.com/o/r/issues/1"
+        await db.commit()
+
+        async def parent_issue(owner, repo, number):
+            assert (owner, repo, number) == ("o", "r", 1)
+            return {"labels": [{"name": "project:next"}]}
+
+        monkeypatch.setattr(github_client, "get_issue", parent_issue)
+    preview = await client.get(_path(team))
+    assert preview.json() == {"selectors": [selector]}
+
+    start = T0 + timedelta(hours=1)
+    request = {"selector": selector, "confirm": "START"}
+    if backdate:
+        request["started_at"] = start.replace(tzinfo=UTC).isoformat()
+        db.add(GithubRateLimitHistoryCoverage(id=1, started_at=T0))
+        for began in (start - timedelta(minutes=10), start + timedelta(minutes=10)):
+            reset = began + timedelta(minutes=3)
+            db.add(GithubRateLimitWindow(source="test", started_at=began, window_reset_at=reset, reset_at=reset))
+        await db.commit()
+    before = datetime.now(UTC).replace(tzinfo=None)
+    response = await client.post(_path(team).removesuffix("/start"), json=request)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert (body["selector"], body["status"], body["preset_id"]) == (selector, "active", team)
+    campaign = await campaigns.current(db, team)
+    assert campaign.id == body["campaign_id"] and campaign.started_at == datetime.fromisoformat(body["started_at"])
+    if backdate:
+        github = FakeGithub(milestones={"r": [{"title": "v4.4", "number": 1}]})
+        snapshot = await snapshots.build_snapshot(db, campaign, github, as_of=before, cached=False)
+        rate_limit = next(metric for metric in snapshot.metrics if metric.name == "rate_limited_seconds")
+        assert (rate_limit.value, rate_limit.sample_count) == (180, 1)
+        assert campaign.started_at == start
+    else:
+        assert before <= campaign.started_at <= datetime.now(UTC).replace(tzinfo=None)
+    event_row = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.event_kind == "campaign_started",
+        FactoryAuditEvent.correlation_id == f"campaign:{campaign.id}",
+    ))).one()
+    assert (event_row.actor_kind, event_row.action_outcome) == ("operator", "applied")
+    assert campaign.started_at.isoformat() in event_row.sanitized_reason and selector in event_row.sanitized_reason
+
+
+async def test_start_requires_the_director_key_direct_access_and_confirmation(client, db, team, tmp_path):
+    await _finish_previous(db, team)
+    create = _path(team).removesuffix("/start")
+    request = {"selector": "label:next", "confirm": "START"}
+    no_key = {"X-Synth-City-Operator-Token": ""}
+    assert (await client.get(_path(team), headers=no_key)).status_code == 401
+    assert (await client.post(create, json=request, headers=no_key)).status_code == 401
+    refusal = await client.post(create, json={"selector": "label:next"})
+    assert refusal.status_code == 400 and refusal.json()["detail"]["code"] == "director_confirmation_required"
+    await _session(db, tmp_path)
+    refusal = await client.post(create, json=request, headers={"X-Synth-City-Session-Token": SESSION_TOKEN})
+    assert refusal.status_code == 403 and refusal.json()["detail"]["code"] == "director_action_not_via_mail"
+    assert await campaigns.current(db, team) is None
+
+
+async def test_start_refuses_future_times_invalid_selectors_and_open_campaigns(client, db, team):
+    create = _path(team).removesuffix("/start")
+    request = {"selector": "label:next", "confirm": "START"}
+    future = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    for changes, status, code in (
+        ({"started_at": future}, 422, "campaign_start_in_future"),
+        ({"selector": "label: "}, 422, "campaign_selector_invalid"),
+        ({}, 409, "campaign_already_active"),
+    ):
+        response = await client.post(create, json={**request, **changes})
+        assert (response.status_code, response.json()["detail"]) == (status, code)
+    active = await campaigns.current(db, team)
+    active.status = "finishing"
+    await db.commit()
+    response = await client.post(create, json=request)
+    assert (response.status_code, response.json()["detail"]) == (409, "campaign_already_active")
+    assert (await client.get(_path(team))).status_code == 409
+
+
+async def test_concurrent_starts_create_one_campaign(client, db, maker, team, monkeypatch):
+    await _finish_previous(db, team)
+
+    async def separate_db():
+        async with maker() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, separate_db)
+    create = _path(team).removesuffix("/start")
+    responses = await asyncio.gather(*(client.post(create, json={"selector": "label:next", "confirm": "START"})
+                                       for _ in range(2)))
+    assert sorted(response.status_code for response in responses) == [201, 409]
+    refusal, = (response for response in responses if response.status_code == 409)
+    assert refusal.json()["detail"] == "campaign_already_active"
 
 
 async def test_the_director_adjusts_the_start_with_one_audit_event(client, maker, team):

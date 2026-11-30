@@ -247,6 +247,55 @@ test('@active a refused Finish shows the server\'s reason', async ({ page, guard
     .toContainText('Finish was refused: Director actions are not available through Mail.')
 })
 
+test('@active the Director starts the next campaign from Retrospectives', async ({ page }) => {
+  const team = { id: 901, name: 'Example team' }
+  const recorded = { value: 1, coverage: 'full', reason: null }
+  const previous = { id: 1, team, selector: 'milestone:Example 1.0', status: 'finished',
+    started_at: '2026-11-01T08:00:00', finished_at: '2026-11-02T08:00:00', merged: recorded, in_scope: recorded,
+    repositories: [], repositories_unknown_reason: 'no_repositories_watched', source: null }
+  const backdated = '2026-11-03T09:30'
+  const effectiveStart = await page.evaluate((value) => new Date(value).toISOString(), backdated)
+  const live = { ...previous, id: 2, selector: 'milestone:Example 2.0', status: 'active',
+    started_at: effectiveStart, finished_at: null }
+  let posted: unknown = null
+  await page.route('**/api/v1/factory/repositories?*', (route) => route.fulfill({ json: { has_more: false,
+    repositories: [{ scope_id: 1, github: { owner: 'example-org', name: 'example-app' }, team }] } }))
+  await page.route('**/api/v1/factory/campaigns?*', (route) => {
+    const status = new URL(route.request().url()).searchParams.get('status')
+    const campaigns = [
+      ...(posted && status !== 'finished' ? [live] : []),
+      ...(status !== 'live' ? [previous] : []),
+    ]
+    return route.fulfill({ json: { campaigns, startable_teams: posted ? [] : [team], total: campaigns.length,
+      counts: { live: posted ? 1 : 0, finished: 1 }, has_more: false } })
+  })
+  await page.route('**/api/v1/agent-teams/901/campaign/start', async (route) => {
+    expect(route.request().headers()['x-synth-city-operator-token']).toBe(DIRECTOR_KEY)
+    await route.fulfill({ json: { selectors: ['milestone:Example 2.0'] } })
+  })
+  await page.route('**/api/v1/agent-teams/901/campaign', async (route) => {
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().headers()['x-synth-city-operator-token']).toBe(DIRECTOR_KEY)
+    posted = route.request().postDataJSON()
+    await route.fulfill({ status: 201, json: { campaign_id: live.id, status: 'active' } })
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/insights/retrospectives?status=finished')
+  await expect(page.getByRole('row', { name: /Example 1\.0/ })).toContainText('Finished')
+  await page.getByRole('button', { name: 'Start a campaign' }).click()
+  await enterDirectorKey(page)
+  const dialog = page.getByRole('dialog', { name: 'Start a campaign' })
+  await expect(dialog.getByLabel('GitHub selector')).toHaveValue('milestone:Example 2.0')
+  await expect(dialog.getByLabel('Start time (local)')).not.toHaveValue('')
+  await dialog.getByLabel('Start time (local)').fill(backdated)
+  await expect(dialog.getByRole('button', { name: 'Start campaign' })).toBeDisabled()
+  await dialog.getByLabel('Type START to confirm').fill('START')
+  await dialog.getByRole('button', { name: 'Start campaign' }).click()
+  await expect(page.getByRole('row', { name: /Example 2\.0/ })).toContainText('Live')
+  await expect(page.getByRole('button', { name: 'Start a campaign' })).toHaveCount(0)
+  expect(posted).toEqual({ selector: 'milestone:Example 2.0', started_at: effectiveStart, confirm: 'START' })
+})
+
 // V1 review 550: Finish addresses the whole campaign, so a failed repository view does not offer it.
 test('@active with a repository chosen whose snapshot fails, no whole-campaign Finish is offered at 390 px', async ({ page, guard }) => {
   const REPOSITORY = /\/api\/v1\/factory\/campaigns\/41\/snapshot\?.*repository=/

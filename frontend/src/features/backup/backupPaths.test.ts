@@ -12,16 +12,13 @@ describe('backup request paths', () => {
     vi.unstubAllGlobals()
   })
 
-  it('joins a bare backup endpoint onto one /api/v1/ prefix', async () => {
+  it('joins a bare backup endpoint onto one /api/v1/ prefix, and no backup screen adds the prefix a second time', async () => {
     const fetchMock = vi.fn<(url: string) => Promise<Response>>(async () =>
       new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
     )
     vi.stubGlobal('fetch', fetchMock)
     await apiClient('backup/7/plan?project_path=%2Fsrv')
     expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/backup/7/plan?project_path=%2Fsrv')
-  })
-
-  it('leaves no apiClient call in the backup screens that adds the prefix a second time', () => {
     expect(prefixedLines('BackupList.tsx')).toEqual([])
     expect(prefixedLines('RestoreWizard.tsx')).toEqual([])
     expect(prefixedLines('BackupPage.tsx').every((line) => line.includes('href'))).toBe(true)
