@@ -124,6 +124,9 @@ describe('Team tab roster', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Actions for R1 Leader' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
     expect(handlers.onEdit).toHaveBeenCalledWith(MEMBERS[0])
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for R1 Leader' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Handoff' }))
+    expect(handlers.onCompose).toHaveBeenCalledWith('handoff', MEMBERS[0])
 
     fireEvent.click(trigger)
     const keyed = screen.getAllByRole('menuitem')

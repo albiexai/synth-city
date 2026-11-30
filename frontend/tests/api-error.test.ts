@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { apiClient, ApiHttpError } from '../src/lib/api'
 
-it('preserves a structured 409 message and block code, and explains why an active repo identity cannot change', async () => {
+it('preserves a structured 409 message and block code, and explains why an active repo identity cannot change', async () => { // invariant
   const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
     detail: { message: 'Retry is blocked while a PR is preserved.', block_code: 'retry_blocked_preserved_pr' },
   }), { status: 409, headers: { 'Content-Type': 'application/json' } }))

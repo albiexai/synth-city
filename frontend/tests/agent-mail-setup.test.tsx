@@ -295,7 +295,7 @@ describe('Agent Mail page', () => {
     expect(totals.textContent).toContain('1 stale')
   })
 
-  it('asks for the Director key after a 401 instead of saying Mail is not set up', async () => {
+  it('asks for the Director key after a 401 instead of saying Mail is not set up', async () => { // invariant
     vi.mocked(fetchAgentMailTeam).mockResolvedValue({ members: [] })
     vi.mocked(fetchAgentMailMessages).mockResolvedValue([])
     vi.mocked(fetchAgentMailInstallStatus).mockRejectedValue(new ApiHttpError('Refused', 401))

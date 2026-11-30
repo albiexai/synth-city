@@ -53,7 +53,7 @@ const MEMBERS = [
   member(4, 'C1 Web', { team_preset_name: 'beta', pending_count: 1 }),
 ]
 
-describe('buildConversations', () => {
+describe('buildConversations', () => { // invariant
   it('makes one row for each thread, newest first', () => {
     const rows = buildConversations([
       message(1),
@@ -112,7 +112,7 @@ describe('buildConversations', () => {
   })
 })
 
-describe('chips and filters', () => {
+describe('chips and filters', () => { // invariant
   const rows = buildConversations([
     message(1, { kind: 'context_request', request_status: 'pending' }),
     message(2, { kind: 'handoff', request_status: 'pending' }),
@@ -143,7 +143,7 @@ describe('chips and filters', () => {
   })
 })
 
-describe('buildWaiting', () => {
+describe('buildWaiting', () => { // invariant
   it('words each item by what waits and puts warnings first', () => {
     const items = buildWaiting(MEMBERS)
     expect(items.map((item) => item.text)).toEqual([
@@ -169,7 +169,7 @@ describe('buildWaiting', () => {
 })
 
 describe('WaitingPanel', () => {
-  it('lists the items, filters to a recipient, and puts a warning item first', () => {
+  it('lists the items, filters to a recipient, puts a warning item first, and says nobody waits when nothing waits', () => {
     const onShow = vi.fn()
     render(<WaitingPanel members={MEMBERS} loading={false} recipientMemberId={null} onShowRecipient={onShow} />)
     expect(screen.getByRole('heading', { name: 'Waiting on someone (3)' })).toBeInTheDocument()
@@ -189,6 +189,11 @@ describe('WaitingPanel', () => {
     expect(rows).toHaveLength(3)
     expect(rows[0]).toHaveTextContent('1 message to Q3 is not acknowledged')
     expect(within(rows[0]).getByRole('img', { name: 'Needs attention' })).toBeInTheDocument()
+    cleanup()
+
+    render(<WaitingPanel members={[MEMBERS[0]]} loading={false} recipientMemberId={null} onShowRecipient={vi.fn()} />)
+    expect(screen.getByRole('heading', { name: 'Waiting on someone (0)' })).toBeInTheDocument()
+    expect(screen.getByText('Nobody is waiting on anyone.')).toBeInTheDocument()
   })
 
   it('shows three items, warnings first, with the full count in the heading, and the rest on request', () => {
@@ -243,7 +248,7 @@ describe('ConversationsTab', () => {
     expect(props.onChipChange).toHaveBeenCalledWith('notices')
   })
 
-  it('applies the chip, opens the newest thread on a click, and opens it from the keyboard', () => {
+  it('applies the chip, opens the newest thread on a click and from the keyboard, and says so when nothing matches or the list is full', () => {
     const { props } = renderTab({ chip: 'notices' })
     const rows = screen.getAllByTestId('conversation-row')
     expect(rows).toHaveLength(1)
@@ -256,6 +261,13 @@ describe('ConversationsTab', () => {
     button.focus()
     fireEvent.click(button)
     expect(keyboard.props.onOpenThread).toHaveBeenCalledTimes(1)
+    cleanup()
+
+    renderTab({ search: 'zzz' })
+    expect(screen.getByText('No conversations match the current filters.')).toBeInTheDocument()
+    cleanup()
+    renderTab({ messageCount: 100 })
+    expect(screen.getByText(/Synth City loads the newest 100 threads/)).toBeInTheDocument()
   })
 
   it('names the recipient filter and clears it', () => {
@@ -294,11 +306,16 @@ describe('Agent Mail page', () => {
     expect(screen.getByText(/Showing conversations for/)).toBeInTheDocument()
   })
 
-  it('moves focus to the panel when a count in the totals line is used', async () => {
+  it('moves focus to the panel when a count in the totals line is used, and opens Compose from the page action', async () => {
     load(MEMBERS, [])
     const button = await screen.findByRole('button', { name: /4 pending|5 pending|pending\. Go to/ })
     fireEvent.click(button)
     expect(screen.getByRole('region', { name: /Waiting on someone/ })).toHaveFocus()
+
+    fireEvent.click(await screen.findByRole('button', { name: /Write a message/ }))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('Compose Agent Mail')).toBeInTheDocument()
+    expect(within(dialog).getAllByRole('combobox')[0]).toHaveTextContent('Message')
   })
 
   it('opens the thread dialog from a row', async () => {

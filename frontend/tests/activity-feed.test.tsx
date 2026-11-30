@@ -53,7 +53,7 @@ function plainText(row: HTMLElement): string {
 }
 
 describe("ActivityFeed", () => {
-  it("shows one plain line per action with team, actor and subject", () => {
+  it("shows one plain line per action with team, actor and subject, and the local time with a zone", () => {
     renderFeed();
     const rows = screen.getAllByTestId("audit-feed-row");
     expect(rows).toHaveLength(4);
@@ -72,11 +72,6 @@ describe("ActivityFeed", () => {
     expect(plainText(rows[3])).toContain("Retired crew");
     expect(plainText(rows[3])).toContain("(deleted)");
     expect(within(rows[3]).queryAllByRole("link")).toHaveLength(0);
-  });
-
-  it("shows the local time with a zone, and a relative time for recent events", () => {
-    renderFeed();
-    const rows = screen.getAllByTestId("audit-feed-row");
     expect(within(rows[0]).getByText(/1 min ago/)).toBeInTheDocument();
     expect(within(rows[1]).getByText(/1 h ago/)).toBeInTheDocument();
     expect(within(rows[3]).queryByText(/ago/)).not.toBeInTheDocument();

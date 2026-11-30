@@ -86,7 +86,7 @@ describe('agentStatusView', () => { // invariant
   })
 })
 
-describe('AgentStatusBadges', () => {
+describe('AgentStatusBadges', () => { // invariant
   afterEach(() => vi.useRealTimers())
 
   it('changes to Unknown when the status expires on screen', async () => {
@@ -103,7 +103,7 @@ describe('AgentStatusBadges', () => {
   })
 })
 
-describe('Mail tools out of date (#1022a)', () => {
+describe('Mail tools out of date (#1022a)', () => { // invariant
   const TEXT = 'Mail tools out of date: restart to load'
   const REASON = 'tool catalog stale: restart in resume mode'
   const stale = (overrides: Partial<AgentStatus> = {}) => idleStatus({ tool_catalog_state: 'stale', tool_catalog_reason: REASON, ...overrides })
