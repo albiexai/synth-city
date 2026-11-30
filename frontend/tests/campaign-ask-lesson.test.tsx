@@ -79,7 +79,7 @@ afterEach(() => {
   window.history.replaceState({}, "", "/");
 });
 
-describe("where Record a lesson shows", () => {
+describe("where Record a lesson shows", () => { // invariant
   it("shows on an answered card without a lesson, also for a verifier, and not on an open card or one with a lesson", async () => {
     serve({ asks: () => [LEADER, ask(11, "supervisor:6", "Supervisor", "supervisor", { status: "open", reply: null }),
       ask(12, "member:3", "V1", "verifier", { lesson: RECORDED }), ask(13, "member:4", "V2", "verifier")] });
@@ -92,7 +92,7 @@ describe("where Record a lesson shows", () => {
     expect(within(recorded).queryByRole("button", RECORD)).not.toBeInTheDocument();
   });
 
-  it("shows on a finishing campaign, and not without a Director key", async () => {
+  it("shows on a finishing campaign, and not without a Director key", async () => { // invariant
     serve({ page: finishing });
     mount();
     expect(within(await card("Leader's view")).getByRole("button", RECORD)).toBeInTheDocument();
@@ -100,7 +100,7 @@ describe("where Record a lesson shows", () => {
     await waitFor(() => expect(screen.queryByRole("button", RECORD)).not.toBeInTheDocument());
   });
 
-  it("turns Record off, with a reason, when a fresh read freezes the campaign while the dialog is open, and posts nothing", async () => {
+  it("turns Record off, with a reason, when a fresh read freezes the campaign while the dialog is open, and posts nothing", async () => { // invariant
     let current: unknown = live;
     const fixture = serve({ page: () => current });
     mount();
@@ -112,7 +112,7 @@ describe("where Record a lesson shows", () => {
     expect(fixture.posted).toEqual([]);
   });
 
-  it("keeps a frozen page read-only, and lists the recorded lesson in its lessons", async () => {
+  it("keeps a frozen page read-only, and lists the recorded lesson in its lessons", async () => { // invariant
     serve({ page: frozen, asks: () => [{ ...LEADER, lesson: RECORDED }, ask(13, "member:4", "V2", "verifier")] });
     mount();
     const lessons = await screen.findByRole("region", { name: "Lessons" });
@@ -122,8 +122,8 @@ describe("where Record a lesson shows", () => {
   });
 });
 
-describe("recording", () => {
-  it("sends the trimmed, edited text with the Director key to the fixture's route, and the card then shows the lesson", async () => {
+describe("recording", () => { // invariant
+  it("sends the trimmed, edited text with the Director key to the fixture's route, and the card then shows the lesson", async () => { // invariant
     let list = [LEADER];
     const fixture = serve({ asks: () => list, post: () => { list = [{ ...LEADER, lesson: RECORDED }]; return jsonResponse(list[0]); } });
     mount();
@@ -159,7 +159,7 @@ describe("recording", () => {
   });
 });
 
-describe("the stale state", () => {
+describe("the stale state", () => { // invariant
   it("says that a stale ask's pinned snapshot is out of date and names the version that the lesson is recorded against", async () => {
     serve({ asks: () => [ask(10, "member:1", "L1", "leader", { stale: true, version_changed: true, current_version_id: 9 })] });
     mount();
@@ -185,7 +185,7 @@ describe("the stale state", () => {
 });
 
 // Revision review 142: the draft has an identity, and the dialog follows the current ask.
-describe("the draft and the current ask", () => {
+describe("the draft and the current ask", () => { // invariant
   const goTo = (path: string) => act(() => { window.history.pushState({}, "", path); window.dispatchEvent(new PopStateEvent("popstate")); });
 
   it("keeps the next campaign's open draft and its text when an earlier campaign's save succeeds late", async () => {
@@ -250,7 +250,7 @@ describe("the draft and the current ask", () => {
 
 // Revision review 143: Record waits for the Director key, and the campaign can freeze, or a lesson can be recorded
 // elsewhere, meanwhile. The check right before the write uses what the page shows then.
-describe("a change while Record waits for the Director key", () => {
+describe("a change while Record waits for the Director key", () => { // invariant
   async function waitForKey(change: () => void) {
     const dlg = await openDialog();
     fireEvent.change(text(dlg), { target: { value: "My edited lesson" } });
@@ -303,7 +303,7 @@ describe("a change while Record waits for the Director key", () => {
   });
 });
 
-describe("refusals and unknown outcomes", () => {
+describe("refusals and unknown outcomes", () => { // invariant
   it("shows the reason when a lesson is already recorded, and reads the asks again", async () => {
     const fixture = serve({ post: () => jsonResponse({ detail: { code: "campaign_ask_lesson_recorded", message: "A lesson is already recorded for this ask." } }, 409) });
     mount();
