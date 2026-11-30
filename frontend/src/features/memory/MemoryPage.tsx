@@ -53,6 +53,7 @@ const SCOPE_COLORS: Record<string, string> = {
 
 export function MemoryPage() {
   const { activeProject } = useProjectContext();
+  const projectPath = activeProject?.path;
   const [activeTab, setActiveTab] = useState<MemoryTab>("hierarchy");
   const [files, setFiles] = useState<MemoryHierarchyItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -64,7 +65,7 @@ export function MemoryPage() {
     setLoading(true);
     setError(null);
     try {
-      const params = { project_path: activeProject?.path };
+      const params = { project_path: projectPath };
       const response = await apiClient<MemoryHierarchyResponse>(
         buildEndpoint("memory/hierarchy", params)
       );
@@ -75,7 +76,7 @@ export function MemoryPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeProject?.path]);
+  }, [projectPath]);
 
   useEffect(() => {
     fetchHierarchy();

@@ -31,6 +31,56 @@ import type {
   SaveMemoryResponse,
 } from "@/types/memory";
 
+function getTemplate(scope: string): string {
+  switch (scope) {
+    case "user":
+      return `# User Preferences
+
+These instructions apply to all projects.
+
+## General Preferences
+
+-\x20
+
+## Code Style
+
+-\x20
+`;
+    case "project":
+      return `# Project Instructions
+
+These instructions apply to this project.
+
+## Overview
+
+Brief description of the project.
+
+## Guidelines
+
+-\x20
+
+## Important Files
+
+-\x20
+`;
+    case "local":
+      return `# Local Preferences
+
+Personal preferences for this project (not committed to git).
+
+## Notes
+
+-
+`;
+    case "auto":
+      return `# Memory Notes
+
+`;
+    default:
+      return "";
+  }
+}
+
 interface MemoryEditorProps {
   open: boolean;
   onClose: () => void;
@@ -145,56 +195,6 @@ export function MemoryEditor({
       }
     } else {
       onClose();
-    }
-  };
-
-  const getTemplate = (scope: string): string => {
-    switch (scope) {
-      case "user":
-        return `# User Preferences
-
-These instructions apply to all projects.
-
-## General Preferences
-
-- 
-
-## Code Style
-
-- 
-`;
-      case "project":
-        return `# Project Instructions
-
-These instructions apply to this project.
-
-## Overview
-
-Brief description of the project.
-
-## Guidelines
-
-- 
-
-## Important Files
-
-- 
-`;
-      case "local":
-        return `# Local Preferences
-
-Personal preferences for this project (not committed to git).
-
-## Notes
-
--
-`;
-      case "auto":
-        return `# Memory Notes
-
-`;
-      default:
-        return "";
     }
   };
 
