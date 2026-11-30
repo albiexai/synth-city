@@ -18,23 +18,26 @@ def change(filename, status="modified", previous=None):
     return row
 
 
-@pytest.mark.parametrize("files,expected", [
-    ([change("docs/plans/x/01-audit.md"), change("docs/guide/index.md")], True),
-    ([change("README.md"), change("CHANGELOG.md")], True),
-    ([change("docs/.vitepress/config.ts")], True),
-    ([change("docs/guide/index.md"), change("backend/app/main.py")], False),
-    ([change("frontend/e2e/README.md")], False),  # Markdown outside docs/ and the root can be app content
-    ([change("backend/app/old.py", status="removed")], False),
-    ([change("docs/moved.md", status="renamed", previous="backend/app/moved.md")], False),
-    ([change("docs/new.md", status="renamed", previous="docs/old.md")], True),
-    ([change(".github/workflows/e2e.yml")], False),
-    ([change("README.txt")], False),
-    ([], False),  # nothing proves docs-only
-])
-def test_docs_only_classification(files, expected):
-    assert docs_only.is_docs_only(files) is expected
+@pytest.mark.invariant
+def test_docs_only_classification():
+    cases = [
+        ([change("docs/plans/x/01-audit.md"), change("docs/guide/index.md")], True),
+        ([change("README.md"), change("CHANGELOG.md")], True),
+        ([change("docs/.vitepress/config.ts")], True),
+        ([change("docs/guide/index.md"), change("backend/app/main.py")], False),
+        ([change("frontend/e2e/README.md")], False),  # Markdown outside docs/ and the root can be app content
+        ([change("backend/app/old.py", status="removed")], False),
+        ([change("docs/moved.md", status="renamed", previous="backend/app/moved.md")], False),
+        ([change("docs/new.md", status="renamed", previous="docs/old.md")], True),
+        ([change(".github/workflows/e2e.yml")], False),
+        ([change("README.txt")], False),
+        ([], False),  # nothing proves docs-only
+    ]
+    for files, expected in cases:
+        assert docs_only.is_docs_only(files) is expected
 
 
+@pytest.mark.invariant
 def test_any_failure_runs_the_suites(tmp_path, monkeypatch):
     output = tmp_path / "out"
     event = tmp_path / "event.json"
@@ -52,6 +55,7 @@ def test_any_failure_runs_the_suites(tmp_path, monkeypatch):
     assert output.read_text() == "run_suites=true\n"
 
 
+@pytest.mark.invariant
 def test_a_push_always_runs_the_suites(tmp_path, monkeypatch):
     output = tmp_path / "out"
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
@@ -61,6 +65,7 @@ def test_a_push_always_runs_the_suites(tmp_path, monkeypatch):
     assert output.read_text() == "run_suites=true\n"
 
 
+@pytest.mark.invariant
 def test_a_docs_only_pull_request_skips_the_suites(tmp_path, monkeypatch):
     output = tmp_path / "out"
     event = tmp_path / "event.json"
@@ -75,6 +80,7 @@ def test_a_docs_only_pull_request_skips_the_suites(tmp_path, monkeypatch):
     assert output.read_text() == "run_suites=false\n"
 
 
+@pytest.mark.invariant
 def test_an_incomplete_file_list_runs_the_suites(tmp_path, monkeypatch):
     output = tmp_path / "out"
     event = tmp_path / "event.json"

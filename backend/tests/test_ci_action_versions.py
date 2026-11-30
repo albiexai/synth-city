@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
 import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
@@ -36,18 +35,18 @@ def test_the_guarded_actions_are_used_at_all():
     assert len(list(_steps())) >= 10, "the workflows lost their uploads or Python setups"
 
 
-@pytest.mark.parametrize("action", GUARDED)
-def test_every_use_is_at_the_v7_line_or_later(action):
-    behind = []
-    for name, job, uses, _ in _steps():
-        if not uses.startswith(action + "@"):
-            continue
-        reference = uses.split("@", 1)[1]
-        major = _major(reference)
-        # A full commit SHA or a branch name cannot be compared; it is not behind a version it does not name.
-        if major is not None and major < FLOOR:
-            behind.append(f"{name}:{job} uses {uses}")
-    assert not behind, "below v%d: %s" % (FLOOR, "; ".join(behind))
+def test_every_use_is_at_the_v7_line_or_later():
+    for action in GUARDED:
+        behind = []
+        for name, job, uses, _ in _steps():
+            if not uses.startswith(action + "@"):
+                continue
+            reference = uses.split("@", 1)[1]
+            major = _major(reference)
+            # A full commit SHA or a branch name cannot be compared; it is not behind a version it does not name.
+            if major is not None and major < FLOOR:
+                behind.append(f"{name}:{job} uses {uses}")
+        assert not behind, "below v%d: %s" % (FLOOR, "; ".join(behind))
 
 
 def test_no_setup_python_step_passes_the_input_that_v7_removed():

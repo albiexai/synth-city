@@ -17,6 +17,8 @@ from pathlib import Path
 
 import yaml
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "backend-tests.yml"
 
@@ -47,6 +49,7 @@ def _junit_name() -> str:
     return names[0]
 
 
+@pytest.mark.invariant
 def test_the_suite_prints_the_slowest_tests_and_writes_a_junit_file():
     flags = _reporting_flags()
     assert any(flag.startswith("--durations=") for flag in flags)
@@ -54,6 +57,7 @@ def test_the_suite_prints_the_slowest_tests_and_writes_a_junit_file():
     assert _junit_name().endswith(".xml")
 
 
+@pytest.mark.invariant
 def test_the_junit_file_is_uploaded_even_when_the_suite_fails():
     suite = _suite_step()
     uploads = [step for step in _backend_steps()
@@ -69,6 +73,7 @@ def test_the_junit_file_is_uploaded_even_when_the_suite_fails():
     assert steps.index(upload) > steps.index(suite)
 
 
+@pytest.mark.invariant
 def test_a_failing_run_still_writes_per_case_times_and_the_slowest_section(tmp_path):
     (tmp_path / "test_sample.py").write_text(
         "import time\n"

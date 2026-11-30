@@ -1,5 +1,7 @@
 """Tests for Codex TOML config parsing."""
 
+import pytest
+
 
 def test_codex_config_parses_config_toml(tmp_path):
     from app.services.codex_config_service import CodexConfigService
@@ -40,6 +42,7 @@ def test_codex_config_reports_parse_errors(tmp_path):
     assert "config" not in data
 
 
+@pytest.mark.invariant
 def test_codex_config_summary_omits_full_config_and_secrets(tmp_path):
     from app.services.codex_config_service import CodexConfigService
 
@@ -310,6 +313,7 @@ def test_codex_launch_options_uses_profile_v2_as_default_profile(tmp_path):
     ]
 
 
+@pytest.mark.invariant
 def test_codex_profile_resolution_does_not_build_paths_for_unsafe_references(tmp_path):
     from app.services.codex_config_service import CodexConfigService
 
@@ -337,6 +341,7 @@ def test_codex_profile_resolution_does_not_build_paths_for_unsafe_references(tmp
     }
 
 
+@pytest.mark.invariant
 def test_codex_raw_view_rejects_auth_and_allows_safe_files(tmp_path):
     from app.services.codex_config_service import CodexConfigService
 
@@ -361,6 +366,7 @@ def test_codex_raw_view_rejects_auth_and_allows_safe_files(tmp_path):
         raise AssertionError("Expected auth.json raw access to be rejected")
 
 
+@pytest.mark.invariant
 def test_codex_update_preserves_comments_and_creates_backup(tmp_path):
     from app.services.codex_config_service import CodexConfigService
 
@@ -411,6 +417,7 @@ def test_codex_update_creates_missing_config(tmp_path):
     assert data["summary"]["features"]["search"] is True
 
 
+@pytest.mark.invariant
 def test_codex_update_cleans_up_temp_file_on_atomic_write_failure(tmp_path, monkeypatch):
     from app.services.codex_config_service import CodexConfigService
 
@@ -439,6 +446,7 @@ def test_codex_update_cleans_up_temp_file_on_atomic_write_failure(tmp_path, monk
     assert list(tmp_path.glob("config.toml.*.bak"))
 
 
+@pytest.mark.invariant
 def test_codex_update_rejects_unsafe_fields(tmp_path):
     from app.services.codex_config_service import CodexConfigService
 
@@ -459,6 +467,7 @@ def test_codex_update_rejects_unsafe_fields(tmp_path):
         raise AssertionError("Expected unsafe feature name to be rejected")
 
 
+@pytest.mark.invariant
 def test_codex_update_rejects_traversal_config_home(tmp_path):
     from app.services.codex_config_service import CodexConfigService
 
@@ -472,6 +481,7 @@ def test_codex_update_rejects_traversal_config_home(tmp_path):
         raise AssertionError("Expected traversal config path to be rejected")
 
 
+@pytest.mark.invariant
 def test_codex_update_rejects_parse_error_without_overwriting(tmp_path):
     from app.services.codex_config_service import CodexConfigService
 

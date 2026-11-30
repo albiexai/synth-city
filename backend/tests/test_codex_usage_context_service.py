@@ -8,6 +8,7 @@ import pytest
 from app.services.codex_usage_context_service import CodexUsageContextService
 
 
+@pytest.mark.invariant
 def test_diagnostics_omit_history_text_and_raw_model_cache(tmp_path):
     prompt_sentinel = "TEXT_FIELD_SENTINEL_SHOULD_NOT_RETURN"
     etag_sentinel = "OPAQUE_ETAG_SHOULD_NOT_RETURN"
@@ -54,6 +55,7 @@ def test_diagnostics_omit_history_text_and_raw_model_cache(tmp_path):
     assert model_sentinel not in serialized
 
 
+@pytest.mark.invariant
 def test_diagnostics_detect_metric_like_keys_without_values(tmp_path):
     (tmp_path / "history.jsonl").write_text(
         json.dumps(
@@ -87,6 +89,7 @@ def test_diagnostics_detect_metric_like_keys_without_values(tmp_path):
     assert diagnostics["metric_findings"]["stable_usage_surface"] is False
 
 
+@pytest.mark.invariant
 def test_diagnostics_handle_missing_and_malformed_files(tmp_path):
     service = CodexUsageContextService(codex_home=tmp_path)
     missing = service.get_diagnostics()
@@ -104,6 +107,7 @@ def test_diagnostics_handle_missing_and_malformed_files(tmp_path):
     assert malformed["models_cache"]["parse_error"] == "invalid_json"
 
 
+@pytest.mark.invariant
 def test_diagnostics_limit_history_and_large_cache(tmp_path):
     (tmp_path / "history.jsonl").write_text(
         "\n".join(
@@ -133,6 +137,7 @@ def test_diagnostics_limit_history_and_large_cache(tmp_path):
     assert diagnostics["models_cache"]["raw_payload_omitted"] is True
 
 
+@pytest.mark.invariant
 def test_diagnostics_include_sqlite_metadata_only(tmp_path):
     (tmp_path / "logs.sqlite").write_text("opaque", encoding="utf-8")
 
@@ -143,6 +148,7 @@ def test_diagnostics_include_sqlite_metadata_only(tmp_path):
     ]
 
 
+@pytest.mark.invariant
 def test_provider_usage_context_endpoint_is_codex_only(monkeypatch):
     from app.api.v1 import providers as providers_api
 

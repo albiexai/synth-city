@@ -42,6 +42,7 @@ def test_diagnostic_lanes_are_opt_in_and_codeql_still_scans_pull_requests():
     assert set(_workflow("codeql.yml")["on"]) == {"pull_request", "push", "schedule"}
 
 
+@pytest.mark.invariant
 def test_report_waits_for_completed_runs_and_reads_the_exact_attempt():
     report = _workflow("ci-queue-times.yml")
     assert report["on"] == {"workflow_run": {
@@ -55,6 +56,7 @@ def test_report_waits_for_completed_runs_and_reads_the_exact_attempt():
     assert "/attempts/$SOURCE_ATTEMPT/jobs" in measure["run"]
 
 
+@pytest.mark.invariant
 def test_report_keeps_each_required_job_from_paginated_results():
     start = "2026-11-26T13:49:05Z"
     report = _report("Factory source checks", [
@@ -68,23 +70,27 @@ def test_report_keeps_each_required_job_from_paginated_results():
     assert "optional" not in report
 
 
-@pytest.mark.parametrize("created_at,started_at", [
-    (None, "2026-11-26T13:49:05Z"),
-    ("2026-11-26T13:49:03Z", None),
-    ("2026-11-26T13:49:06Z", "2026-11-26T13:49:05Z"),
-    ("2026-11-26T13:49:03", "2026-11-26T13:49:05Z"),
-])
-def test_report_marks_unusable_timestamps_unknown(created_at, started_at):
-    report = _report("E2E", [{"jobs": [{
-        "name": "e2e", "created_at": created_at, "started_at": started_at,
-    }]}])
-    assert "| e2e | Unknown |" in report
+@pytest.mark.invariant
+def test_report_marks_unusable_timestamps_unknown():
+    cases = [
+        (None, "2026-11-26T13:49:05Z"),
+        ("2026-11-26T13:49:03Z", None),
+        ("2026-11-26T13:49:06Z", "2026-11-26T13:49:05Z"),
+        ("2026-11-26T13:49:03", "2026-11-26T13:49:05Z"),
+    ]
+    for created_at, started_at in cases:
+        report = _report("E2E", [{"jobs": [{
+            "name": "e2e", "created_at": created_at, "started_at": started_at,
+        }]}])
+        assert "| e2e | Unknown |" in report
 
 
+@pytest.mark.invariant
 def test_report_marks_a_required_job_missing_from_this_attempt_unknown():
     assert "| Full backend regression tests | Unknown |" in _report("Backend regression tests", [])
 
 
+@pytest.mark.invariant
 def test_report_marks_duplicate_required_job_names_unknown():
     report = _report("E2E", [{"jobs": [
         {"name": "e2e", "created_at": "2026-11-26T13:49:03Z", "started_at": "2026-11-26T13:49:05Z"},
