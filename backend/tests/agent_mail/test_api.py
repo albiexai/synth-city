@@ -1,4 +1,6 @@
 """HTTP surface for team and messages."""
+import inspect
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,10 +10,10 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.sql.dml import Update
 
-from app.database import get_db
+from app.database import Base, get_db
 from app.main import app, spa_not_found_exception_handler
 from app.config import Settings, settings
 from app.models.database import (
@@ -131,6 +133,7 @@ async def test_wake_attempt_http_timestamp_names_utc_without_changing_storage(cl
     assert attempt.result == "refused"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_session_message_route_rejects_audience_spoofing(client, db):
     member = await _member(db, "audience-owner", "audience-owner")
@@ -176,6 +179,7 @@ async def test_session_message_route_rejects_audience_spoofing(client, db):
     assert (await db.execute(select(MailMessage))).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_global_broadcast_route_is_operator_only(client, db, monkeypatch):
     first = await _member(db, "global-first", "global-first")
@@ -236,6 +240,7 @@ async def test_global_broadcast_route_is_operator_only(client, db, monkeypatch):
     assert receipts == {first.id, second.id}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_wake_route_requires_identity_and_inbox_work(client, db, monkeypatch):
     member = await _member(db, "wake-one", "wake-one")
@@ -290,6 +295,7 @@ async def test_wake_route_requires_identity_and_inbox_work(client, db, monkeypat
     assert all(attempt.target_pane_id is None for attempt in attempts)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_wake_participation_is_operator_only_and_rejects_extra_fields(
     client, db, monkeypatch
@@ -357,6 +363,7 @@ async def test_wake_participation_is_operator_only_and_rejects_extra_fields(
     assert "session_key" not in response.json()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_wake_route_delivers_only_to_authenticated_bound_pane(client, db, monkeypatch):
     preset = AgentTeamPreset(name="Wake team", description="", created_by="test")
@@ -473,6 +480,7 @@ async def test_wake_route_delivers_only_to_authenticated_bound_pane(client, db, 
     assert "Unread work for this owner" not in audit.text
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_wake_binding_refuses_two_matching_panes(db, monkeypatch):
     member = await _member(db, "wake-ambiguous", "wake-ambiguous")
@@ -651,6 +659,7 @@ def _continuation_request_body(item):
     }
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["codex-cli", "pi-cli"])
 async def test_continuation_request_and_explicit_leader_decision_are_idempotent(
@@ -826,6 +835,7 @@ async def test_continuation_request_and_explicit_leader_decision_are_idempotent(
     assert receipt.acked_at is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pi_distinct_leader_and_read_but_unacked_owner_wakes_are_exact(client, db, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -871,6 +881,7 @@ async def test_pi_distinct_leader_and_read_but_unacked_owner_wakes_are_exact(cli
     assert not any(command[1] == "send-keys" for command in commands)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_checkpoint_requires_operator_release_before_decision_and_ack(
     client, db, monkeypatch
@@ -1038,6 +1049,7 @@ async def test_recovery_checkpoint_requires_operator_release_before_decision_and
     assert "lease-secret" not in opened_ack.text
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "changed",
@@ -1101,6 +1113,7 @@ async def test_recovery_checkpoint_release_refuses_stale_authority(
     assert revision.expires_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_recovery_checkpoint_release_rechecks_lease_at_conditional_write(
     client, db, monkeypatch
@@ -1165,6 +1178,7 @@ async def test_recovery_checkpoint_release_rechecks_lease_at_conditional_write(
     assert workspace.lease_token == "replacement-lease"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selector_field", ["scope", "item"])
 async def test_recovery_only_attempt_refuses_other_item_proposals(
@@ -1194,6 +1208,7 @@ async def test_recovery_only_attempt_refuses_other_item_proposals(
     ).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_decision_refuses_initial_plan_authority(
     client, db, monkeypatch
@@ -1226,6 +1241,7 @@ async def test_continuation_decision_refuses_initial_plan_authority(
     assert refused.json()["detail"] == "approval_request_not_found"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_decision_cannot_approve_expired_revision(
     client,
@@ -1275,6 +1291,7 @@ async def test_continuation_decision_cannot_approve_expired_revision(
     assert revision.delivery_message_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_requester_cancels_without_operator_impersonation(
     client, db, monkeypatch
@@ -1320,6 +1337,7 @@ async def test_continuation_requester_cancels_without_operator_impersonation(
     assert root.request_status == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_decision_guard_uses_database_current_escalation(
     client, db, monkeypatch
@@ -1367,6 +1385,7 @@ async def test_continuation_decision_guard_uses_database_current_escalation(
     assert revision.status == "proposed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_decision_guard_uses_database_current_leader(
     client, db, monkeypatch
@@ -1450,6 +1469,7 @@ async def test_continuation_decision_guard_uses_database_current_leader(
     assert revision.status == "proposed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_ack_rejects_wrong_acquisition_and_changed_head(
     client, db, monkeypatch
@@ -1519,6 +1539,7 @@ async def test_continuation_ack_rejects_wrong_acquisition_and_changed_head(
     assert workspace.lease_token == "lease-secret"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_ack_rechecks_pr_head_after_snapshot(
     client,
@@ -1586,6 +1607,7 @@ async def test_continuation_ack_rechecks_pr_head_after_snapshot(
     assert workspace.lease_token == "lease-secret"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_normalized_initial_request_is_idempotent_and_canonical(db):
     item, members, _tokens = await _dispatch_approval_fixture(db)
@@ -1613,6 +1635,7 @@ async def test_normalized_initial_request_is_idempotent_and_canonical(db):
     ).scalars().all() == [request]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_initial_request_insert_refuses_database_current_escalation(db):
     item, members, _tokens = await _dispatch_approval_fixture(db)
@@ -1635,6 +1658,7 @@ async def test_initial_request_insert_refuses_database_current_escalation(db):
     assert (await db.execute(select(GithubApprovalRequest))).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_initial_request_insert_refuses_terminal_decision_race(db, monkeypatch):
     item, members, _tokens = await _dispatch_approval_fixture(db)
@@ -1688,6 +1712,7 @@ async def test_initial_request_insert_refuses_terminal_decision_race(db, monkeyp
     assert requests[0].status == "approved"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_normalized_initial_request_refuses_conflicting_pending_payload(db):
     item, members, _tokens = await _dispatch_approval_fixture(db)
@@ -1710,6 +1735,7 @@ async def test_normalized_initial_request_refuses_conflicting_pending_payload(db
     assert len((await db.execute(select(GithubApprovalRequest))).scalars().all()) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_normalized_initial_request_supersedes_stale_attempt_identity(db):
     item, members, _tokens = await _dispatch_approval_fixture(db)
@@ -1737,6 +1763,7 @@ async def test_normalized_initial_request_supersedes_stale_attempt_identity(db):
     assert second.status == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_synchronizes_request_revision_and_mail_root(
     client, db, monkeypatch
@@ -1832,6 +1859,7 @@ async def test_cancel_synchronizes_request_revision_and_mail_root(
     assert decision.json()["detail"] == "request_not_pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_normalized_initial_request_derives_current_owner_and_leader(db):
     item, members, _tokens = await _dispatch_approval_fixture(db)
@@ -1849,6 +1877,7 @@ async def test_normalized_initial_request_derives_current_owner_and_leader(db):
     assert (await db.execute(select(GithubApprovalRequest))).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_refused_plan_limit_is_recorded_without_approval_then_cleared_on_admission(client, db, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -1905,6 +1934,7 @@ async def test_refused_plan_limit_is_recorded_without_approval_then_cleared_on_a
     assert len(kept) == MAX_REFUSALS_PER_ATTEMPT and all(row.cleared for row in kept)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("approval_status", ["pending", "approved"])
 async def test_refused_plan_limit_keeps_history_hidden_when_plan_is_already_admitted(
@@ -1964,6 +1994,7 @@ async def test_refused_plan_limit_keeps_history_hidden_when_plan_is_already_admi
     assert "plan_refusal" not in row
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_explicit_initial_approval_route_commits_authority_then_links_mail(
     client, db, monkeypatch
@@ -2004,6 +2035,7 @@ async def test_explicit_initial_approval_route_commits_authority_then_links_mail
     assert message.payload["approval_request_id"] == payload["id"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_approval_request_route_returns_stable_delivery_integrity_error(
     client, db, monkeypatch
@@ -2029,6 +2061,7 @@ async def test_approval_request_route_returns_stable_delivery_integrity_error(
     assert response.json()["detail"] == "delivery_key_conflict"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_between_request_delivery_and_link_supersedes_mail(
     client, db, monkeypatch
@@ -2077,6 +2110,7 @@ async def test_cancel_between_request_delivery_and_link_supersedes_mail(
     assert nudges == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["authority", "mail", "link"])
 async def test_explicit_initial_approval_route_repairs_durable_boundaries(
@@ -2136,6 +2170,7 @@ async def test_explicit_initial_approval_route_repairs_durable_boundaries(
     assert len((await db.execute(select(MailMessage))).scalars().all()) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_migrated_keyless_approval_root_replays_without_redelivery(
     client, db, monkeypatch
@@ -2188,6 +2223,7 @@ async def test_migrated_keyless_approval_root_replays_without_redelivery(
     assert (await db.get(MailMessage, legacy_root.id)).delivery_key is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_generic_context_request_creates_no_approval_authority(
     client, db, monkeypatch
@@ -2214,6 +2250,7 @@ async def test_generic_context_request_creates_no_approval_authority(
     assert (await db.execute(select(GithubApprovalRequest))).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_explicit_leader_decision_is_linked_to_current_round(
     client, db, monkeypatch
@@ -2275,6 +2312,7 @@ async def test_explicit_leader_decision_is_linked_to_current_round(
     assert stored.delivery_key == f"github-approval:{approval.id}:decision"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_terminal_approval_request_replay_cannot_replace_approved_evidence(
     client, db, monkeypatch
@@ -2333,6 +2371,7 @@ async def test_terminal_approval_request_replay_cannot_replace_approved_evidence
     assert [request.id for request in requests] == [original.json()["id"]]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_decision_route_returns_stable_delivery_integrity_error(
     client, db, monkeypatch
@@ -2389,6 +2428,7 @@ async def _escalated_initial_approval(client, db, monkeypatch):
     return item, headers, decision
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leased", [False, True], ids=["released", "retained_lease"])
 async def test_leader_rejects_pending_initial_approval_on_escalation_before_retry(client, db, monkeypatch, tmp_path, leased):
@@ -2434,6 +2474,7 @@ async def test_leader_rejects_pending_initial_approval_on_escalation_before_retr
         assert item.dispatch_status == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_escalated_initial_rejection_blocks_retry_until_decision_mail_is_durable(client, db, monkeypatch):
     item, (headers, _), decision = await _escalated_initial_approval(client, db, monkeypatch)
@@ -2469,6 +2510,7 @@ async def test_escalated_initial_rejection_blocks_retry_until_decision_mail_is_d
     assert retry.status_code == 200 and retry.json()["dispatch_status"] == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("change", "detail"), [
     ("hold", "hold"),
@@ -2514,6 +2556,7 @@ async def test_escalated_initial_rejection_preserves_stops_and_current_authority
     assert saved.status == "pending" and saved.decision_message_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_decision_update_refuses_database_current_escalation(
     client, db, monkeypatch
@@ -2555,6 +2598,7 @@ async def test_decision_update_refuses_database_current_escalation(
     assert approval.decision_message_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("drift", "expected_detail"),
@@ -2613,6 +2657,7 @@ async def test_decision_integration_refuses_attempt_drift_after_authority_commit
     assert approval.status == "rejected"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_identical_rejection_replay_does_not_advance_twice(
     client, db, monkeypatch
@@ -2666,6 +2711,7 @@ async def test_identical_rejection_replay_does_not_advance_twice(
     assert [message.id for message in decisions] == [first.json()["id"]]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["authority", "mail", "link"])
 async def test_decision_route_recovers_committed_authority(
@@ -2741,6 +2787,7 @@ async def test_decision_route_recovers_committed_authority(
     assert len(decisions) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_approved_decision_replay_reapplies_item_integration(
     client, db, monkeypatch
@@ -2846,6 +2893,7 @@ async def test_approved_decision_replay_reapplies_item_integration(
     ]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_rejection_opens_next_round_and_clears_old_ack(
     client, db, monkeypatch
@@ -2895,6 +2943,7 @@ async def test_rejection_opens_next_round_and_clears_old_ack(
     assert item.last_nudge_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_decision_route_requires_a_session_token(client, db, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -2916,6 +2965,7 @@ async def test_decision_route_requires_a_session_token(client, db, monkeypatch):
     ).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_decision_route_requires_stable_approval_request_id(
     client, db, monkeypatch
@@ -2940,6 +2990,7 @@ async def test_decision_route_requires_stable_approval_request_id(
     ).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_leader_token_cannot_record_a_decision(client, db, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -2980,6 +3031,7 @@ async def test_stale_leader_token_cannot_record_a_decision(client, db, monkeypat
     ).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_decision_route_refuses_the_owner_as_approver(client, db, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -3014,6 +3066,7 @@ async def test_decision_route_refuses_the_owner_as_approver(client, db, monkeypa
     ).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_decision_route_ignores_generic_context_roots(client, db, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -3106,6 +3159,7 @@ async def test_patch_unknown_member_404(client):
     assert resp.status_code == 404
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_send_and_thread_roundtrip(client, db):
     a = await _member(db, "ra", "alpha")
@@ -3190,6 +3244,7 @@ async def test_inbox_read_ack_endpoints(client, db):
     assert resp.status_code == 200
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_explicit_opt_out_inbox_refreshes_stale_mcp_session(client, db, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
@@ -3244,6 +3299,64 @@ async def auth_client(db, monkeypatch):
     app.dependency_overrides.clear()
 
 
+@asynccontextmanager
+async def _fresh_db():
+    """A database of its own, as the conftest ``db`` fixture makes one, for one variant of a folded test."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@asynccontextmanager
+async def _fresh_client(db, mp, *, auth=False):
+    """The ``client`` fixture (or, with ``auth``, ``auth_client``) for one variant, with its patches on ``mp``."""
+    mp.setattr(settings, "operator_token", "test-director-key")
+    if auth:
+        mp.setattr(settings, "mail_capability_tokens_required", True)
+        mp.setattr("app.services.agent_mail_service.discover_agent_sessions", lambda: [])
+        external_agent_mail_service._send_windows.clear()
+
+    async def override():
+        yield db
+
+    app.dependency_overrides[get_db] = override
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as fresh:
+            yield fresh
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def _run_variants(monkeypatch, case, variants):
+    """Run ``case`` once per variant. Each variant gets its own ``monkeypatch.context()`` and, exactly as the
+    original parametrized test's fixtures gave it, its own database and ``client`` or ``auth_client``."""
+    wanted = set(inspect.signature(case).parameters)
+    for variant in variants:
+        with monkeypatch.context() as mp:
+            async with AsyncExitStack() as stack:
+                arguments = dict(variant)
+                if "monkeypatch" in wanted:
+                    arguments["monkeypatch"] = mp
+                if wanted & {"db", "client", "auth_client"}:
+                    fresh = await stack.enter_async_context(_fresh_db())
+                    if "db" in wanted:
+                        arguments["db"] = fresh
+                    if "client" in wanted:
+                        arguments["client"] = await stack.enter_async_context(_fresh_client(fresh, mp))
+                    if "auth_client" in wanted:
+                        arguments["auth_client"] = await stack.enter_async_context(_fresh_client(fresh, mp, auth=True))
+                try:
+                    await case(**arguments)
+                except AssertionError as failure:
+                    failure.add_note(f"variant: {variant}")
+                    raise
+
+
 async def member(db, name):
     row = MailTeamMember(identity_key=f"repo:{name}", repo_id=name, repo_path=f"/tmp/{name}",
                          repo_name=name, display_name=name)
@@ -3278,20 +3391,29 @@ async def request_thread(db):
     return sender, recipient, outsider, root, answer
 
 
+@pytest.mark.invariant
 def test_mail_authentication_defaults_to_strict():
     assert Settings.model_fields["mail_capability_tokens_required"].default is True
     assert Settings(mail_capability_tokens_required=False).mail_capability_tokens_required is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ["team?sync=false", "messages", "messages/1/thread"])
-@pytest.mark.parametrize("headers", [{}, {"X-Synth-City-Operator-Token": "wrong"},
-                                     {"X-Synth-City-Session-Token": "wrong"}])
-async def test_mail_reads_refuse_missing_or_wrong_credentials(auth_client, endpoint, headers):
+async def test_mail_reads_refuse_missing_or_wrong_credentials(monkeypatch):
+    # Scenario: each missing or wrong credential on each read endpoint, each on its own database and client
+    # (was 9 parametrized cases).
+    await _run_variants(monkeypatch, _case_mail_reads_refuse_missing_or_wrong_credentials, [
+        {"endpoint": endpoint, "headers": headers}
+        for headers in [{}, {"X-Synth-City-Operator-Token": "wrong"}, {"X-Synth-City-Session-Token": "wrong"}]
+        for endpoint in ["team?sync=false", "messages", "messages/1/thread"]])
+
+
+async def _case_mail_reads_refuse_missing_or_wrong_credentials(auth_client, endpoint, headers):
     response = await auth_client.get(f"/api/v1/agent-mail/{endpoint}", headers=headers)
     assert response.status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_director_reads_team_messages_and_threads(auth_client, db):
     _, _, _, root, _ = await request_thread(db)
@@ -3299,6 +3421,7 @@ async def test_director_reads_team_messages_and_threads(auth_client, db):
         assert (await auth_client.get(f"/api/v1/agent-mail/{endpoint}", headers=DIRECTOR_HEADERS)).status_code == 200
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_session_reads_only_its_participant_threads(auth_client, db):
     sender, recipient, outsider, root, answer = await request_thread(db)
@@ -3318,6 +3441,7 @@ async def test_session_reads_only_its_participant_threads(auth_client, db):
         assert refused.status_code == 403
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_session_and_mixed_invalid_session_are_refused(auth_client, db):
     sender, _, _, root, _ = await request_thread(db)
@@ -3327,9 +3451,15 @@ async def test_stale_session_and_mixed_invalid_session_are_refused(auth_client, 
         assert response.status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["read", "ack"])
-async def test_receipt_mutation_requires_a_participant(auth_client, db, action):
+async def test_receipt_mutation_requires_a_participant(monkeypatch):
+    # Scenario: read, then ack, each on its own database and client (was 2 parametrized cases).
+    await _run_variants(monkeypatch, _case_receipt_mutation_requires_a_participant,
+                        [{"action": action} for action in ["read", "ack"]])
+
+
+async def _case_receipt_mutation_requires_a_participant(auth_client, db, action):
     _, recipient, outsider, root, _ = await request_thread(db)
     foreign = await session_headers(db, outsider)
     endpoint = f"/api/v1/agent-mail/messages/{root.id}/{action}"
@@ -3347,6 +3477,7 @@ async def test_receipt_mutation_requires_a_participant(auth_client, db, action):
         assert receipt.acked_at is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_explicit_session_opt_out_keeps_legacy_reads(auth_client, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
@@ -3354,6 +3485,7 @@ async def test_explicit_session_opt_out_keeps_legacy_reads(auth_client, monkeypa
     assert (await auth_client.get("/api/v1/agent-mail/messages")).status_code == 200
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_actor_creation_requires_director_key(auth_client, db):
     payload = {"actor_key": "test-actor", "display_name": "Test actor"}
@@ -3367,6 +3499,7 @@ async def test_actor_creation_requires_director_key(auth_client, db):
     assert (await auth_client.get("/api/v1/external/agent-mail/actors/me", headers=auth)).status_code == 200
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_unconfigured_director_key_allows_actor_creation(auth_client, db, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "")
@@ -3379,6 +3512,7 @@ async def test_unconfigured_director_key_allows_actor_creation(auth_client, db, 
     assert (await auth_client.get("/api/v1/external/agent-mail/actors/me", headers={"Authorization": "Bearer wrong"})).status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_actor_ack_obeys_its_thread_access_and_preserves_receipts(auth_client, db):
     _, recipient, _, root, answer = await request_thread(db)
@@ -3402,9 +3536,15 @@ async def test_actor_ack_obeys_its_thread_access_and_preserves_receipts(auth_cli
     assert receipt.acked_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("required", [True, False])
-async def test_install_status_reports_the_actual_authentication_mode(monkeypatch, required):
+async def test_install_status_reports_the_actual_authentication_mode(monkeypatch):
+    # Scenario: strict, then opt-out, each with its own patches (was 2 parametrized cases).
+    await _run_variants(monkeypatch, _case_install_status_reports_the_actual_authentication_mode,
+                        [{"required": required} for required in [True, False]])
+
+
+async def _case_install_status_reports_the_actual_authentication_mode(monkeypatch, required):
     from app.services import agent_mail_install_service as install
 
     monkeypatch.setattr(settings, "mail_capability_tokens_required", required)
@@ -3420,6 +3560,7 @@ async def test_install_status_reports_the_actual_authentication_mode(monkeypatch
     assert status.mail_capability_tokens_required is required
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_session_reads_work_without_a_configured_director_key(auth_client, db, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "")
@@ -3430,16 +3571,24 @@ async def test_session_reads_work_without_a_configured_director_key(auth_client,
         assert response.status_code == 200
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("headers", [{"X-Synth-City-Operator-Token": "wrong"}, {"X-Synth-City-Session-Token": "wrong"},
-                                     {"X-Synth-City-Operator-Token": ""}, {"X-Synth-City-Session-Token": ""}])
-async def test_opt_out_still_refuses_supplied_invalid_credentials(auth_client, monkeypatch, headers):
+async def test_opt_out_still_refuses_supplied_invalid_credentials(monkeypatch):
+    # Scenario: each supplied invalid credential, each on its own database and client (was 4 parametrized cases).
+    await _run_variants(monkeypatch, _case_opt_out_still_refuses_supplied_invalid_credentials, [
+        {"headers": headers}
+        for headers in [{"X-Synth-City-Operator-Token": "wrong"}, {"X-Synth-City-Session-Token": "wrong"},
+                        {"X-Synth-City-Operator-Token": ""}, {"X-Synth-City-Session-Token": ""}]])
+
+
+async def _case_opt_out_still_refuses_supplied_invalid_credentials(auth_client, monkeypatch, headers):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
     for endpoint in ("team?sync=false", "messages", "messages/1/thread"):
         response = await auth_client.get(f"/api/v1/agent-mail/{endpoint}", headers=headers)
         assert response.status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_broadcast_receipt_grants_thread_access_only_to_its_recipient(auth_client, db):
     recipient = await member(db, "broadcast-recipient")
@@ -3458,9 +3607,15 @@ async def test_broadcast_receipt_grants_thread_access_only_to_its_recipient(auth
     assert (await auth_client.get("/api/v1/agent-mail/messages", headers=foreign)).json() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("required", [True, False])
-async def test_member_metadata_changes_require_the_director(auth_client, db, monkeypatch, required):
+async def test_member_metadata_changes_require_the_director(monkeypatch):
+    # Scenario: strict, then opt-out, each on its own database and client (was 2 parametrized cases).
+    await _run_variants(monkeypatch, _case_member_metadata_changes_require_the_director,
+                        [{"required": required} for required in [True, False]])
+
+
+async def _case_member_metadata_changes_require_the_director(auth_client, db, monkeypatch, required):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", required)
     owner = await member(db, "metadata-owner")
     session = await session_headers(db, owner)
@@ -3475,9 +3630,16 @@ async def test_member_metadata_changes_require_the_director(auth_client, db, mon
     assert response.json()["display_name"] == "Updated owner"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["status", "snippets"])
-async def test_install_reads_use_the_director_key_in_strict_mode(auth_client, db, monkeypatch, path):
+async def test_install_reads_use_the_director_key_in_strict_mode(monkeypatch):
+    # Scenario: the status read, then the snippets read, each on its own database and client
+    # (was 2 parametrized cases).
+    await _run_variants(monkeypatch, _case_install_reads_use_the_director_key_in_strict_mode,
+                        [{"path": path} for path in ["status", "snippets"]])
+
+
+async def _case_install_reads_use_the_director_key_in_strict_mode(auth_client, db, monkeypatch, path):
     from app.models.schemas import AgentMailInstallStatus, AgentMailSnippets
     from app.services import agent_mail_install_service as install
 
@@ -3498,12 +3660,17 @@ async def test_install_reads_use_the_director_key_in_strict_mode(auth_client, db
     assert (await auth_client.get(endpoint, headers={"X-Synth-City-Operator-Token": "wrong"})).status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path,event,builder", [
-    ("session-start", "SessionStart", "build_session_start_context"),
-    ("user-prompt-submit", "UserPromptSubmit", "build_prompt_submit_context"),
-])
-async def test_content_hooks_use_the_authenticated_member_or_a_fixed_reminder(auth_client, db, monkeypatch, path, event, builder):
+async def test_content_hooks_use_the_authenticated_member_or_a_fixed_reminder(monkeypatch):
+    # Scenario: the session-start hook, then the prompt-submit hook, each on its own database and client
+    # (was 2 parametrized cases).
+    await _run_variants(monkeypatch, _case_content_hooks_use_the_authenticated_member_or_a_fixed_reminder, [
+        {"path": "session-start", "event": "SessionStart", "builder": "build_session_start_context"},
+        {"path": "user-prompt-submit", "event": "UserPromptSubmit", "builder": "build_prompt_submit_context"}])
+
+
+async def _case_content_hooks_use_the_authenticated_member_or_a_fixed_reminder(auth_client, db, monkeypatch, path, event, builder):
     _, recipient, outsider, _, _ = await request_thread(db)
     own = await session_headers(db, recipient)
     build = AsyncMock(return_value="Authenticated member context")
@@ -3522,6 +3689,7 @@ async def test_content_hooks_use_the_authenticated_member_or_a_fixed_reminder(au
     assert build.await_args.args[1] == recipient.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_actor_replies_apply_the_same_thread_gate_as_reads(auth_client, db):
     from app.models.database import AgentTeamPreset
@@ -3550,9 +3718,16 @@ async def test_actor_replies_apply_the_same_thread_gate_as_reads(auth_client, db
     assert response.json()["message"]["sender_actor_id"] == actor_id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["offline", "unbound-pane", "dead-pane"])
-async def test_opt_out_preserves_legacy_session_liveness(auth_client, db, monkeypatch, state):
+async def test_opt_out_preserves_legacy_session_liveness(monkeypatch):
+    # Scenario: an offline session, an unbound pane and a dead pane, each on its own database, client and patches
+    # (was 3 parametrized cases).
+    await _run_variants(monkeypatch, _case_opt_out_preserves_legacy_session_liveness,
+                        [{"state": state} for state in ["offline", "unbound-pane", "dead-pane"]])
+
+
+async def _case_opt_out_preserves_legacy_session_liveness(auth_client, db, monkeypatch, state):
     from app.models.database import AgentTeamPreset, AgentTeamSlot
     from app.utils import peer_process
 
@@ -3579,17 +3754,30 @@ async def test_opt_out_preserves_legacy_session_liveness(auth_client, db, monkey
     assert response.json()["member_id"] == owner.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["session-end", "post-tool-use"])
-async def test_no_content_hooks_keep_the_native_fail_soft_exception(auth_client, path):
+async def test_no_content_hooks_keep_the_native_fail_soft_exception(monkeypatch):
+    # Scenario: the session-end hook, then the post-tool-use hook, each on its own database and client
+    # (was 2 parametrized cases).
+    await _run_variants(monkeypatch, _case_no_content_hooks_keep_the_native_fail_soft_exception,
+                        [{"path": path} for path in ["session-end", "post-tool-use"]])
+
+
+async def _case_no_content_hooks_keep_the_native_fail_soft_exception(auth_client, path):
     response = await auth_client.post(f"/api/v1/agent-mail/hooks/{path}", json={})
     assert response.status_code == 200
     assert response.json() == {}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("required", [True, False])
-async def test_mail_reads_validate_every_supplied_credential(auth_client, db, monkeypatch, required):
+async def test_mail_reads_validate_every_supplied_credential(monkeypatch):
+    # Scenario: strict, then opt-out, each on its own database and client (was 2 parametrized cases).
+    await _run_variants(monkeypatch, _case_mail_reads_validate_every_supplied_credential,
+                        [{"required": required} for required in [True, False]])
+
+
+async def _case_mail_reads_validate_every_supplied_credential(auth_client, db, monkeypatch, required):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", required)
     owner = await member(db, "combined-credentials")
     session = await session_headers(db, owner)
@@ -3599,11 +3787,19 @@ async def test_mail_reads_validate_every_supplied_credential(auth_client, db, mo
         assert response.status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("required", [True, False])
-@pytest.mark.parametrize("path", ["http", "service"])
-@pytest.mark.parametrize("kind", ["message", "context_request", "handoff"])
-async def test_member_thread_writes_require_participation(auth_client, db, monkeypatch, required, path, kind):
+@pytest.mark.parametrize("kinds", [("message",), ("context_request", "handoff")], ids=["message", "request"])
+async def test_member_thread_writes_require_participation(monkeypatch, kinds):
+    # Scenario: every kind of the group through HTTP and the service, strict and opt-out, each on its own database
+    # and client. The groups stay apart: a message's participant follow-up differs from a request's
+    # (was 12 parametrized cases).
+    await _run_variants(monkeypatch, _case_member_thread_writes_require_participation, [
+        {"required": required, "path": path, "kind": kind}
+        for kind in kinds for path in ["http", "service"] for required in [True, False]])
+
+
+async def _case_member_thread_writes_require_participation(auth_client, db, monkeypatch, required, path, kind):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", required)
     sender, recipient, outsider, root, _ = await request_thread(db)
     headers = await session_headers(db, outsider)
@@ -3644,19 +3840,27 @@ async def test_member_thread_writes_require_participation(auth_client, db, monke
             MailReceipt.member_id, MailReceipt.read_at, MailReceipt.acked_at))).all() == before_receipts
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("required", [True, False])
-@pytest.mark.parametrize("harness,action,service", [
-    ("claude-code", "apply", "apply_claude_code_install"),
-    ("claude-code", "uninstall", "uninstall_claude_code"),
-    ("codex", "apply", "apply_codex_install"),
-    ("codex", "uninstall", "uninstall_codex"),
-    ("copilot", "apply", "apply_copilot_install"),
-    ("copilot", "uninstall", "uninstall_copilot"),
-    ("opencode", "apply", "apply_opencode_install"),
-    ("opencode", "uninstall", "uninstall_opencode"),
-])
-async def test_install_writes_require_a_configured_director_key(auth_client, monkeypatch, required, harness, action, service):
+async def test_install_writes_require_a_configured_director_key(monkeypatch):
+    # Scenario: every harness's apply and uninstall, strict and opt-out, each on its own database, client and patches
+    # (was 16 parametrized cases).
+    await _run_variants(monkeypatch, _case_install_writes_require_a_configured_director_key, [
+        {"required": required, "harness": harness, "action": action, "service": service}
+        for harness, action, service in [
+            ("claude-code", "apply", "apply_claude_code_install"),
+            ("claude-code", "uninstall", "uninstall_claude_code"),
+            ("codex", "apply", "apply_codex_install"),
+            ("codex", "uninstall", "uninstall_codex"),
+            ("copilot", "apply", "apply_copilot_install"),
+            ("copilot", "uninstall", "uninstall_copilot"),
+            ("opencode", "apply", "apply_opencode_install"),
+            ("opencode", "uninstall", "uninstall_opencode"),
+        ]
+        for required in [True, False]])
+
+
+async def _case_install_writes_require_a_configured_director_key(auth_client, monkeypatch, required, harness, action, service):
     from app.models.schemas import AgentMailInstallStatus
     from app.services import agent_mail_install_service as install
 
@@ -3683,6 +3887,7 @@ async def test_install_writes_require_a_configured_director_key(auth_client, mon
     mutation.assert_awaited_once()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_unconfigured_director_mode_keeps_local_reads_and_edits_available(auth_client, db, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "")
@@ -3697,6 +3902,7 @@ async def test_unconfigured_director_mode_keeps_local_reads_and_edits_available(
     assert (await auth_client.get("/api/v1/agent-mail/agent/inbox")).status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_public_authentication_status_is_one_live_boolean(auth_client, monkeypatch):
     for key in ("", "synthetic-mode-key", ""):
@@ -3708,6 +3914,7 @@ async def test_public_authentication_status_is_one_live_boolean(auth_client, mon
             assert response.json() == {"director_key_configured": bool(key)}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_required_check_watch_requires_current_member_auth_and_explicit_context(client,db,monkeypatch):
     from app.services.github_ci_watch_service import github_ci_watch_service
@@ -3738,9 +3945,16 @@ def _register_body(provider="opencode-cli"):
     return {"provider": provider, "cwd": "/tmp/opencode-version-fixture", "session_key": f"{provider}:version-fixture", "pid": 4242, "source": "mcp"}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["unsupported", "unknown"])
-async def test_register_refuses_opencode_below_2_or_unknown(client, monkeypatch, state):
+async def test_register_refuses_opencode_below_2_or_unknown(monkeypatch):
+    # Scenario: an unsupported, then an unknown OpenCode version, each on its own database, client and patches
+    # (was 2 parametrized cases).
+    await _run_variants(monkeypatch, _case_register_refuses_opencode_below_2_or_unknown,
+                        [{"state": state} for state in ["unsupported", "unknown"]])
+
+
+async def _case_register_refuses_opencode_below_2_or_unknown(client, monkeypatch, state):
     from app.services import opencode_version
 
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
@@ -3761,6 +3975,7 @@ async def test_register_refuses_opencode_below_2_or_unknown(client, monkeypatch,
     assert seen == [(None, (31, 30))]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_accepts_opencode_running_the_trusted_v2_binary(client, monkeypatch):
     from app.services import opencode_version
@@ -3774,6 +3989,7 @@ async def test_register_accepts_opencode_running_the_trusted_v2_binary(client, m
     assert response.json()["session"]["provider"] == "opencode-cli"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_gate_applies_only_to_opencode(client, monkeypatch):
     from app.services import opencode_version
@@ -3789,6 +4005,7 @@ async def test_register_gate_applies_only_to_opencode(client, monkeypatch):
     assert response.status_code == 200, response.text
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_register_gates_and_binds_the_same_resolved_pane(client, monkeypatch):
     from app.utils import peer_process
@@ -3820,6 +4037,7 @@ async def test_register_gates_and_binds_the_same_resolved_pane(client, monkeypat
     assert gated == [pane]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_dispatched_scope_categorical_safety_bounds_require_director_and_record_history(client, db, monkeypatch):
     from app.api.v1 import agent_teams
