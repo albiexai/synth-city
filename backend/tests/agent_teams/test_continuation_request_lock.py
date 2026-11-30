@@ -267,14 +267,17 @@ async def _assert_refused_without_a_notice(client, db, maker, monkeypatch, item,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_context_change_during_the_retry_wait_is_refused_before_any_notice(tmp_path_factory, subtests):
+async def test_a_context_change_during_the_retry_wait_is_refused_before_any_notice(tmp_path_factory):
     change_rows = ('nonce', 'expired', 'cancelled', 'decided')
     for change in change_rows:
-        with subtests.test(change=change):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(db, monkeypatch) as client:
                     await _check_a_context_change_during_the_retry_wait_is_refused_before_any_notice(client, db, maker, monkeypatch, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
 
 
 async def _check_a_context_change_during_the_retry_wait_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
@@ -297,14 +300,17 @@ async def _check_a_context_change_during_the_retry_wait_is_refused_before_any_no
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(tmp_path_factory, subtests):
+async def test_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(tmp_path_factory):
     change_rows = ('nonce', 'expired')
     for change in change_rows:
-        with subtests.test(change=change):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(db, monkeypatch) as client:
                     await _check_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(client, db, maker, monkeypatch, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
 
 
 async def _check_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
@@ -486,8 +492,7 @@ async def test_busy_timeout_controls_whether_the_second_writer_waits(tmp_path):
 
 # --- the log names the route; direct callers and FastAPI injection both work --------------------------------------
 
-@pytest.mark.asyncio
-async def test_get_db_names_the_route_when_fastapi_injects_the_request(caplog):
+async def _scenario_get_db_names_the_route_when_fastapi_injects_the_request(caplog):
     small = FastAPI()
 
     @small.post("/lock-me")
@@ -503,8 +508,7 @@ async def test_get_db_names_the_route_when_fastapi_injects_the_request(caplog):
     assert warning and "route=/lock-me" in warning[0] and "sqlite_code=5" in warning[0]
 
 
-@pytest.mark.asyncio
-async def test_get_db_still_works_when_called_directly_without_a_request(caplog):
+async def _scenario_get_db_still_works_when_called_directly_without_a_request(caplog):
     generator = get_db()
     session = await generator.__anext__()
     assert isinstance(session, AsyncSession)
@@ -513,3 +517,17 @@ async def test_get_db_still_works_when_called_directly_without_a_request(caplog)
             await generator.athrow(_busy())
     warning = [r.getMessage() for r in caplog.records if "database_operation_failed" in r.getMessage()]
     assert warning and "route=unknown" in warning[0]
+
+
+@pytest.mark.asyncio
+async def test_get_db_logs_the_route_label_after_a_busy_error(caplog):
+    for check_route_label in (
+        _scenario_get_db_names_the_route_when_fastapi_injects_the_request,
+        _scenario_get_db_still_works_when_called_directly_without_a_request,
+    ):
+        try:
+            caplog.clear()
+            await check_route_label(caplog)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Request scenario: {check_route_label.__name__}")
+            raise

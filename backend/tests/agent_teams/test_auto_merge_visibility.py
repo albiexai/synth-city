@@ -212,13 +212,16 @@ async def test_an_eligible_settled_diagnostic_escalation_merges_the_accepted_hea
     ), id="eligible_bound_attempt"),
     pytest.param(('pending_approval',), id="pending_scope_decision"),
 ])
-async def test_every_other_case_stays_escalated_and_silent(subtests, case_rows):
+async def test_every_other_case_stays_escalated_and_silent(case_rows):
     for case in case_rows:
-        with subtests.test(case=case):
+        try:
             with pytest.MonkeyPatch.context() as monkeypatch:
                 gate = _accepted_gate(monkeypatch)
                 async with _database() as db:
                     await _check_every_other_case_stays_escalated_and_silent(db, gate, case)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}")
+            raise
 
 
 async def _check_every_other_case_stays_escalated_and_silent(db, gate, case):
@@ -319,12 +322,15 @@ async def test_cap_reached_on_an_eligible_escalated_item_records_it_once_and_sta
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_change_while_github_is_read_stops_the_transition(subtests):
+async def test_a_change_while_github_is_read_stops_the_transition():
     change_rows = ('retry_count', 'last_verified_sha', 'pending_approval', 'nonce')
     for change in change_rows:
-        with subtests.test(change=change):
+        try:
             async with _database() as db:
                 await _check_a_change_while_github_is_read_stops_the_transition(db, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
 
 
 async def _check_a_change_while_github_is_read_stops_the_transition(db, change):
@@ -408,10 +414,10 @@ async def _note(db, item_id):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_bound_supervisor_sees_exactly_one_notice_and_nobody_else_does(subtests):
+async def test_the_bound_supervisor_sees_exactly_one_notice_and_nobody_else_does():
     state_rows = ('escalated', 'ready')
     for state in state_rows:
-        with subtests.test(state=state):
+        try:
             async with _database() as db:
                 scope, item, client = await _not_fired_state(db, state)
                 await _poll(db, scope, client, times=3)
@@ -425,14 +431,17 @@ async def test_the_bound_supervisor_sees_exactly_one_notice_and_nobody_else_does
                 db.add(other)
                 await db.commit()
                 assert await supervisor_inbox(db, SimpleNamespace(id=7)) == []  # another team's Supervisor sees nothing of it
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {state=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_leader_receives_the_notice_once_and_never_the_operator_row(subtests):
+async def test_the_leader_receives_the_notice_once_and_never_the_operator_row():
     state_rows = ('escalated', 'ready')
     for state in state_rows:
-        with subtests.test(state=state):
+        try:
             async with _database() as db:
                 scope, _item, client = await _not_fired_state(db, state)
                 await _poll(db, scope, client, times=3)
@@ -440,6 +449,9 @@ async def test_the_leader_receives_the_notice_once_and_never_the_operator_row(su
                 assert await _leader_receipts(db, scope, with_payload_key="notice") == []  # the operator row has no member receipts
                 operator = _to_operator(await _notices(db))
                 assert len(operator) == 1 and (await db.execute(select(MailReceipt).where(MailReceipt.message_id == operator[0].id))).first() is None
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {state=}")
+            raise
 
 
 def _row(**overrides):
@@ -483,13 +495,16 @@ class _Boom(RuntimeError):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["operator_row", "before_leader_send", "after_leader_commit"])
-async def test_a_failure_at_any_boundary_leaves_nothing_half_done_and_the_next_poll_completes_it(boundary, subtests):
+async def test_a_failure_at_any_boundary_leaves_nothing_half_done_and_the_next_poll_completes_it(boundary):
     state_rows = ('escalated', 'ready')
     for state in state_rows:
-        with subtests.test(state=state):
+        try:
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db:
                     await _check_a_failure_at_any_boundary_leaves_nothing_half_done_and_the_next_poll_completes_it(db, monkeypatch, state, boundary)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {state=}")
+            raise
 
 
 async def _check_a_failure_at_any_boundary_leaves_nothing_half_done_and_the_next_poll_completes_it(db, monkeypatch, state, boundary):
@@ -690,13 +705,16 @@ async def test_a_stalled_item_with_a_pending_commit_status_stays_with_a_human(db
     pytest.param(('failure', 'error'), id="negative_commit_status"),
     pytest.param(('success',), id="successful_commit_status"),
 ])
-async def test_a_stalled_item_is_offered_again_only_when_its_commit_statuses_succeeded(subtests, state_rows):
+async def test_a_stalled_item_is_offered_again_only_when_its_commit_statuses_succeeded(state_rows):
     for state in state_rows:
-        with subtests.test(state=state):
+        try:
             with pytest.MonkeyPatch.context() as monkeypatch:
                 clock = _frozen_clock(monkeypatch)
                 async with _database() as db:
                     await _check_a_stalled_item_is_offered_again_only_when_its_commit_statuses_succeeded(db, clock, state)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {state=}")
+            raise
 
 
 async def _check_a_stalled_item_is_offered_again_only_when_its_commit_statuses_succeeded(db, clock, state):
@@ -718,10 +736,10 @@ async def _check_a_stalled_item_is_offered_again_only_when_its_commit_statuses_s
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_stalled_item_whose_head_moved_is_not_offered_again(subtests):
+async def test_a_stalled_item_whose_head_moved_is_not_offered_again():
     moved_rows = ('pull', 'verified')
     for moved in moved_rows:
-        with subtests.test(moved=moved):
+        try:
             with pytest.MonkeyPatch.context() as monkeypatch:
                 clock = _frozen_clock(monkeypatch)
                 async with _database() as db:
@@ -735,11 +753,14 @@ async def test_a_stalled_item_whose_head_moved_is_not_offered_again(subtests):
                     await _poll(db, scope, client)
                     await db.refresh(item)
                     assert item.status_note == note and client.merge_calls == 0
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {moved=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_other_human_merge_fallbacks_stay_with_a_human(subtests):
+async def test_other_human_merge_fallbacks_stay_with_a_human():
     note_rows = (
         'Auto-merge blocked: distinct current-round leader approval is required (approval is missing).',
         'Auto-merge blocked by repository policy; requires human merge.',
@@ -747,7 +768,7 @@ async def test_other_human_merge_fallbacks_stay_with_a_human(subtests):
         'Auto-merge retry budget exhausted after transient merge failure: mergeable_state=blocked',
     )
     for note in note_rows:
-        with subtests.test(note=note):
+        try:
             async with _database() as db:
                 scope, item, client = await _ready(db)
                 item.status_note = note
@@ -756,3 +777,6 @@ async def test_other_human_merge_fallbacks_stay_with_a_human(subtests):
                 await db.refresh(item)
                 assert item.status_note == note and client.merge_calls == 0
                 assert await _ready_messages(db) == []
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {note=}")
+            raise

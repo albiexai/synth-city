@@ -15,7 +15,7 @@ def test_directory_scope_canonicalization_keeps_the_trailing_slash():
 
 
 @pytest.mark.invariant
-def test_directory_scope_refuses_noncanonical_paths(subtests):
+def test_directory_scope_refuses_noncanonical_paths():
     path_rows = (
         '/',
         './',
@@ -28,9 +28,12 @@ def test_directory_scope_refuses_noncanonical_paths(subtests):
         'docs\\images/',
     )
     for path in path_rows:
-        with subtests.test(path=path):
+        try:
             with pytest.raises(GithubApprovalError, match="allowed_paths_invalid"):
                 github_approval_service._canonical_paths([path])
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {path=}")
+            raise
 
 
 @pytest.mark.invariant
@@ -47,15 +50,16 @@ def test_directory_scope_refuses_noncanonical_paths(subtests):
         ('README.md', 'docs/', False),
         ('docs/index.md', 'docs', False),
     ), id="outside_or_implicit_subtree"),
-    pytest.param((
-        ('docs/index.md', 'docs/index.md', True),
-        ('docs/index.md/child', 'docs/index.md', False),
-    ), id="exact_file_scope"),
+    pytest.param((('docs/index.md', 'docs/index.md', True),), id="exact_file_match"),
+    pytest.param((('docs/index.md/child', 'docs/index.md', False),), id="exact_file_descendant_denied"),
 ])
-def test_exact_files_and_explicit_subtrees_have_distinct_authority(subtests, rows):
+def test_exact_files_and_explicit_subtrees_have_distinct_authority(rows):
     for path, scope, allowed in rows:
-        with subtests.test(path=path, scope=scope, allowed=allowed):
+        try:
             assert github_approval_service.path_is_allowed(path, [scope]) is allowed
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {path=}, {scope=}, {allowed=}")
+            raise
 
 
 @pytest.mark.invariant

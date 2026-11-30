@@ -117,14 +117,17 @@ async def monitor(db, attempt, minutes, service=github_dispatch_service):
         ('disabled_scope', 'dispatch_paused'),
     ), id="dispatch_paused"),
 ])
-async def test_plan_decision_reroutes_with_atomic_authority(tmp_path_factory, subtests, rows):
+async def test_plan_decision_reroutes_with_atomic_authority(tmp_path_factory, rows):
     for scenario, detail in rows:
-        with subtests.test(scenario=scenario, detail=detail):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db:
                     timed_attempt = await _make_timed_attempt(db, monkeypatch, tmp_path)
                     await _check_plan_decision_reroutes_with_atomic_authority(db, timed_attempt, monkeypatch, scenario, detail)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {scenario=}, {detail=}")
+            raise
 
 
 async def _check_plan_decision_reroutes_with_atomic_authority(db, timed_attempt, monkeypatch, scenario, detail):
@@ -278,15 +281,18 @@ async def _check_plan_decision_reroutes_with_atomic_authority(db, timed_attempt,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_existing_handoff_refuses_ineligible_roles_on_offer_and_acceptance(tmp_path_factory, subtests):
+async def test_existing_handoff_refuses_ineligible_roles_on_offer_and_acceptance(tmp_path_factory):
     role_rows = ('leader', 'coordinator')
     for role in role_rows:
-        with subtests.test(role=role):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db:
                     timed_attempt = await _make_timed_attempt(db, monkeypatch, tmp_path)
                     await _check_existing_handoff_refuses_ineligible_roles_on_offer_and_acceptance(db, timed_attempt, monkeypatch, role)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {role=}")
+            raise
 
 
 async def _check_existing_handoff_refuses_ineligible_roles_on_offer_and_acceptance(db, timed_attempt, monkeypatch, role):
@@ -431,7 +437,7 @@ async def test_team_ack_override_controls_initial_and_maximum_waits(db, timed_at
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_soft_wait_refuses_changes_during_activity_read(tmp_path_factory, subtests):
+async def test_soft_wait_refuses_changes_during_activity_read(tmp_path_factory):
     drift_rows = (
         'nonce',
         'round',
@@ -445,12 +451,15 @@ async def test_soft_wait_refuses_changes_during_activity_read(tmp_path_factory, 
         'leader_session',
     )
     for drift in drift_rows:
-        with subtests.test(drift=drift):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db:
                     timed_attempt = await _make_timed_attempt(db, monkeypatch, tmp_path)
                     await _check_soft_wait_refuses_changes_during_activity_read(db, timed_attempt, monkeypatch, drift)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {drift=}")
+            raise
 
 
 async def _check_soft_wait_refuses_changes_during_activity_read(db, timed_attempt, monkeypatch, drift):
@@ -522,17 +531,20 @@ async def test_soft_wait_notice_and_claim_roll_back_together(db, timed_attempt, 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_ack_monitor_has_no_effect_when_paused_before_snapshot(tmp_path_factory, subtests):
+async def test_ack_monitor_has_no_effect_when_paused_before_snapshot(tmp_path_factory):
     pause_rows = ('team', 'scope')
     minutes_rows = (5, 31)
     for pause in pause_rows:
         for minutes in minutes_rows:
-            with subtests.test(pause=pause, minutes=minutes):
+            try:
                 tmp_path = tmp_path_factory.mktemp("case")
                 with pytest.MonkeyPatch.context() as monkeypatch:
                     async with _database() as db:
                         timed_attempt = await _make_timed_attempt(db, monkeypatch, tmp_path)
                         await _check_ack_monitor_has_no_effect_when_paused_before_snapshot(db, timed_attempt, monkeypatch, pause, minutes)
+            except (Exception, pytest.fail.Exception) as error:
+                error.add_note(f"Case parameters {pause=}, {minutes=}")
+                raise
 
 
 async def _check_ack_monitor_has_no_effect_when_paused_before_snapshot(db, timed_attempt, monkeypatch, pause, minutes):
@@ -564,15 +576,18 @@ async def _check_ack_monitor_has_no_effect_when_paused_before_snapshot(db, timed
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_ack_monitor_write_fence_refuses_pause_after_refresh(tmp_path_factory, subtests):
+async def test_ack_monitor_write_fence_refuses_pause_after_refresh(tmp_path_factory):
     pause_rows = ('team', 'scope')
     for pause in pause_rows:
-        with subtests.test(pause=pause):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db:
                     timed_attempt = await _make_timed_attempt(db, monkeypatch, tmp_path)
                     await _check_ack_monitor_write_fence_refuses_pause_after_refresh(db, timed_attempt, monkeypatch, pause)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {pause=}")
+            raise
 
 
 async def _check_ack_monitor_write_fence_refuses_pause_after_refresh(db, timed_attempt, monkeypatch, pause):
@@ -672,15 +687,18 @@ async def test_nudge_before_plan_does_not_consume_new_request_grace(db, timed_at
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_timeout_keeps_unbound_requests_pending(tmp_path_factory, subtests):
+async def test_timeout_keeps_unbound_requests_pending(tmp_path_factory):
     binding_rows = ('nonce', 'round', 'owner', 'leader', 'continuation', 'other_item')
     for binding in binding_rows:
-        with subtests.test(binding=binding):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db:
                     timed_attempt = await _make_timed_attempt(db, monkeypatch, tmp_path)
                     await _check_timeout_keeps_unbound_requests_pending(db, timed_attempt, binding)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {binding=}")
+            raise
 
 
 async def _check_timeout_keeps_unbound_requests_pending(db, timed_attempt, binding):
@@ -744,15 +762,18 @@ async def _check_timeout_keeps_unbound_requests_pending(db, timed_attempt, bindi
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_timeout_refuses_database_changes_after_request_read(tmp_path_factory, subtests):
+async def test_timeout_refuses_database_changes_after_request_read(tmp_path_factory):
     drift_rows = ('nonce', 'round', 'owner', 'ack', 'nudge', 'pr', 'scope', 'request_time')
     for drift in drift_rows:
-        with subtests.test(drift=drift):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db:
                     timed_attempt = await _make_timed_attempt(db, monkeypatch, tmp_path)
                     await _check_timeout_refuses_database_changes_after_request_read(db, timed_attempt, monkeypatch, drift)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {drift=}")
+            raise
 
 
 async def _check_timeout_refuses_database_changes_after_request_read(db, timed_attempt, monkeypatch, drift):

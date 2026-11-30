@@ -655,13 +655,16 @@ async def test_cancel_refuses_when_pr_head_moves_during_write(
     pytest.param(('github_response_error', 'http_error'), id="read_failed"),
     pytest.param(('app_installation_missing',), id="installation_unavailable"),
 ])
-async def test_cancel_refuses_unverifiable_pr_head(tmp_path_factory, subtests, case_rows):
+async def test_cancel_refuses_unverifiable_pr_head(tmp_path_factory, case_rows):
     for case in case_rows:
-        with subtests.test(case=case):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db, _cancellation_client(db) as client:
                     await _check_cancel_refuses_unverifiable_pr_head(client, db, tmp_path, monkeypatch, case)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}")
+            raise
 
 
 async def _check_cancel_refuses_unverifiable_pr_head(client, db, tmp_path, monkeypatch, case):
@@ -828,12 +831,15 @@ async def test_operator_cancels_current_submitted_revision_and_preserves_budgets
         ('lease_token', 'workspace_lease_changed'),
     ), id="workspace_lease_changed"),
 ])
-async def test_owner_handoff_or_workspace_change_refuses_before_mutation(tmp_path_factory, subtests, rows):
+async def test_owner_handoff_or_workspace_change_refuses_before_mutation(tmp_path_factory, rows):
     for mutation, expected_detail in rows:
-        with subtests.test(mutation=mutation, expected_detail=expected_detail):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             async with _database() as db, _cancellation_client(db) as client:
                 await _check_owner_handoff_or_workspace_change_refuses_before_mutation(client, db, tmp_path, mutation, expected_detail)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {mutation=}, {expected_detail=}")
+            raise
 
 
 async def _check_owner_handoff_or_workspace_change_refuses_before_mutation(client, db, tmp_path, mutation, expected_detail):
@@ -1166,14 +1172,17 @@ async def _counters(db, item, revision, workspace):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_operator_cancels_an_active_revision_on_a_plan_blocked_item_without_a_head_charge(tmp_path_factory, subtests):
+async def test_operator_cancels_an_active_revision_on_a_plan_blocked_item_without_a_head_charge(tmp_path_factory):
     pushed_head_rows = (False, True)
     for pushed_head in pushed_head_rows:
-        with subtests.test(pushed_head=pushed_head):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db, _cancellation_client(db) as client:
                     await _check_operator_cancels_an_active_revision_on_a_plan_blocked_item_without_a_head_charge(client, db, tmp_path, monkeypatch, pushed_head)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {pushed_head=}")
+            raise
 
 
 async def _check_operator_cancels_an_active_revision_on_a_plan_blocked_item_without_a_head_charge(client, db, tmp_path, monkeypatch, pushed_head):
@@ -1264,13 +1273,16 @@ async def test_a_plan_blocked_item_takes_a_new_bounded_proposal_after_the_cancel
         ('hold', 409, 'amendment_context_unavailable'),
     ), id="paused_or_held"),
 ])
-async def test_active_revision_on_an_escalated_item_keeps_every_other_refusal(tmp_path_factory, subtests, rows):
+async def test_active_revision_on_an_escalated_item_keeps_every_other_refusal(tmp_path_factory, rows):
     for case, status_code, detail in rows:
-        with subtests.test(case=case, status_code=status_code, detail=detail):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db, _cancellation_client(db) as client:
                     await _check_active_revision_on_an_escalated_item_keeps_every_other_refusal(client, db, tmp_path, monkeypatch, case, status_code, detail)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}, {status_code=}, {detail=}")
+            raise
 
 
 async def _check_active_revision_on_an_escalated_item_keeps_every_other_refusal(client, db, tmp_path, monkeypatch, case, status_code, detail):
@@ -1325,10 +1337,10 @@ async def test_a_wrong_nonce_is_refused_for_an_escalated_active_revision(client,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_an_accepted_handoff_is_a_settled_owner_binding_for_the_cancellation(tmp_path_factory, subtests):
+async def test_an_accepted_handoff_is_a_settled_owner_binding_for_the_cancellation(tmp_path_factory):
     item_status_rows = ('dispatched', 'escalated')
     for item_status in item_status_rows:
-        with subtests.test(item_status=item_status):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             async with _database() as db, _cancellation_client(db) as client:
                 _preset, _slots, _scope, item, workspace, revision, _approval, _owner = await _active_continuation(db, tmp_path)
@@ -1342,6 +1354,9 @@ async def test_an_accepted_handoff_is_a_settled_owner_binding_for_the_cancellati
                 await db.refresh(revision)
                 assert revision.status == "superseded" and item.active_scope_revision == 0
                 assert item.handoff_state == "accepted"
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {item_status=}")
+            raise
 
 
 @pytest.mark.invariant
@@ -1360,14 +1375,17 @@ async def test_the_item_stays_plan_blocked_even_when_the_revision_started_from_a
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["before_context", "head_read", "final_write"])
-async def test_a_late_escalation_reason_change_refuses_the_cancellation_before_any_mutation(boundary, tmp_path_factory, subtests):
+async def test_a_late_escalation_reason_change_refuses_the_cancellation_before_any_mutation(boundary, tmp_path_factory):
     changed_reason_rows = ('owner_idle_timeout', None)
     for changed_reason in changed_reason_rows:
-        with subtests.test(changed_reason=changed_reason):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db, _cancellation_client(db) as client:
                     await _check_a_late_escalation_reason_change_refuses_the_cancellation_before_any_mutation(client, db, tmp_path, monkeypatch, boundary, changed_reason)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {changed_reason=}")
+            raise
 
 
 async def _check_a_late_escalation_reason_change_refuses_the_cancellation_before_any_mutation(client, db, tmp_path, monkeypatch, boundary, changed_reason):

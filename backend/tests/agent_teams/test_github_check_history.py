@@ -151,13 +151,16 @@ async def test_partial_read_defers_actions_until_metadata_can_be_recorded(db, mo
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_existing_poll_paths_record_history(subtests):
+async def test_existing_poll_paths_record_history():
     stage_rows = ('diagnostic', 'human_review', 'merge_wait', 'stall_fallback')
     for stage in stage_rows:
-        with subtests.test(stage=stage):
+        try:
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _database() as db:
                     await _check_existing_poll_paths_record_history(db, monkeypatch, stage)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {stage=}")
+            raise
 
 
 async def _check_existing_poll_paths_record_history(db, monkeypatch, stage):

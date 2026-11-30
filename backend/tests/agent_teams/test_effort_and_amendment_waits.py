@@ -77,22 +77,15 @@ async def test_a_later_limit_after_an_extension_is_a_new_wait(fx):
     assert kinds == [waits.EFFORT_STARTED, waits.EFFORT_ENDED, waits.EFFORT_STARTED]
 
 
-@pytest.mark.invariant
-async def test_an_ended_item_ends_its_wait_unattributed(tmp_path_factory, subtests):
-    status_rows = ('merged', 'cancelled')
-    for status in status_rows:
-        with subtests.test(status=status):
-            tmp_path = tmp_path_factory.mktemp("case")
-            with pytest.MonkeyPatch.context() as monkeypatch:
-                async with _effort_fixture(tmp_path, monkeypatch) as fx:
-                    await _at_limit(fx)
-                    await _set(fx, dispatch_status=status)
-                    seen = (await _leader_notice(fx))[0].created_at + timedelta(minutes=3)  # observed after the notice: kept
-                    await _tick(fx, seen)
-                    await _tick(fx, seen + timedelta(minutes=1))  # once
-                    _start, end = await _effort_events(fx)
-                    assert end.after_values["wait_outcome"] == "item_ended" and end.after_values["answered_by_member_id"] is None
-                    assert end.fact_time == seen
+async def _scenario_an_ended_item_ends_its_wait_unattributed(fx, status):
+    await _at_limit(fx)
+    await _set(fx, dispatch_status=status)
+    seen = (await _leader_notice(fx))[0].created_at + timedelta(minutes=3)  # observed after the notice: kept
+    await _tick(fx, seen)
+    await _tick(fx, seen + timedelta(minutes=1))  # once
+    _start, end = await _effort_events(fx)
+    assert end.after_values["wait_outcome"] == "item_ended" and end.after_values["answered_by_member_id"] is None
+    assert end.fact_time == seen
 
 
 @pytest.mark.invariant
@@ -134,8 +127,7 @@ async def test_an_extension_after_an_interrupted_start_records_the_whole_episode
     assert len(await _effort_events(fx)) == 2
 
 
-@pytest.mark.invariant
-async def test_an_item_end_after_an_interrupted_start_records_the_whole_episode(fx, monkeypatch):
+async def _scenario_an_item_end_after_an_interrupted_start_records_the_whole_episode(fx, monkeypatch):
     await _interrupted_at_limit(fx, monkeypatch)
     await _set(fx, dispatch_status="merged")
     await _tick(fx, T0 + timedelta(minutes=3))
@@ -144,14 +136,33 @@ async def test_an_item_end_after_an_interrupted_start_records_the_whole_episode(
 
 
 @pytest.mark.invariant
-async def test_a_notice_the_extension_did_not_answer_ends_unattributed(tmp_path_factory, subtests):
+async def test_item_termination_records_an_unattributed_effort_wait_end(tmp_path_factory):
+    for scenario in ("merged", "cancelled", "merged_after_interrupted_start"):
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                    if scenario == "merged_after_interrupted_start":
+                        await _scenario_an_item_end_after_an_interrupted_start_records_the_whole_episode(fx, monkeypatch)
+                    else:
+                        await _scenario_an_ended_item_ends_its_wait_unattributed(fx, scenario)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Item end scenario: {scenario}")
+            raise
+
+
+@pytest.mark.invariant
+async def test_a_notice_the_extension_did_not_answer_ends_unattributed(tmp_path_factory):
     found_by_rows = ('a later extension', 'reconciliation')
     for found_by in found_by_rows:
-        with subtests.test(found_by=found_by):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _effort_fixture(tmp_path, monkeypatch) as fx:
                     await _check_a_notice_the_extension_did_not_answer_ends_unattributed(fx, monkeypatch, found_by)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {found_by=}")
+            raise
 
 
 async def _check_a_notice_the_extension_did_not_answer_ends_unattributed(fx, monkeypatch, found_by):
@@ -206,17 +217,6 @@ async def test_a_redispatch_before_recovery_keeps_the_episode_to_the_items_end(f
     assert (end.after_values["wait_outcome"], end.after_values["answered_by_member_id"]) == ("item_ended", None)
 
 
-@pytest.mark.invariant
-async def test_a_recovered_start_names_the_owner_notified_at_the_time(tmp_path_factory, subtests):
-    owner_notice_rows = (True, False)
-    for owner_notice in owner_notice_rows:
-        with subtests.test(owner_notice=owner_notice):
-            tmp_path = tmp_path_factory.mktemp("case")
-            with pytest.MonkeyPatch.context() as monkeypatch:
-                async with _effort_fixture(tmp_path, monkeypatch) as fx:
-                    await _check_a_recovered_start_names_the_owner_notified_at_the_time(fx, monkeypatch, owner_notice)
-
-
 async def _check_a_recovered_start_names_the_owner_notified_at_the_time(fx, monkeypatch, owner_notice):
     """V1 review 6068009562 (2): never the current assignment; unknown without the owner's notice."""
     from app.services.github_effort_limit_service import effort_limit_service
@@ -264,8 +264,7 @@ async def test_a_reused_mail_id_still_starts_and_reads_another_items_wait(fx):
         assert await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1)) == []
 
 
-@pytest.mark.invariant
-async def test_rebuilding_after_an_owner_change_keeps_the_recorded_start(fx):
+async def _scenario_rebuilding_after_an_owner_change_keeps_the_recorded_start(fx):
     from app.services.github_effort_limit_service import effort_limit_service
     await _at_limit(fx)
     await _set(fx, owner_slot_id=None)
@@ -274,6 +273,24 @@ async def test_rebuilding_after_an_owner_change_keeps_the_recorded_start(fx):
         await session.commit()
     (start,) = await _effort_events(fx)
     assert start.after_values["owner_member_id"] == fx.owner
+
+
+@pytest.mark.invariant
+async def test_reconciliation_preserves_the_historical_owner_of_the_wait(tmp_path_factory):
+    for scenario in ("owner_notified", "leader_notified", "start_already_recorded"):
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                    if scenario == "start_already_recorded":
+                        await _scenario_rebuilding_after_an_owner_change_keeps_the_recorded_start(fx)
+                    else:
+                        await _check_a_recovered_start_names_the_owner_notified_at_the_time(
+                            fx, monkeypatch, owner_notice=scenario == "owner_notified",
+                        )
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Historical owner scenario: {scenario}")
+            raise
 
 
 @pytest.mark.invariant
@@ -294,8 +311,7 @@ async def test_an_unanswered_effort_wait_stays_open_with_its_age(fx):
     assert wait.awaited_member_id == fx.leader
 
 
-@pytest.mark.invariant
-async def test_a_deleted_items_effort_wait_is_unknown(fx):
+async def _scenario_a_deleted_items_effort_wait_is_unknown(fx):
     await _at_limit(fx)
     async with fx.maker() as session:
         await session.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": fx.item_id})
@@ -304,8 +320,7 @@ async def test_a_deleted_items_effort_wait_is_unknown(fx):
     assert (wait.wait_kind, wait.state, wait.reason) == ("effort", "unknown", "work item deleted")
 
 
-@pytest.mark.invariant
-async def test_ending_a_reused_items_wait_leaves_the_deleted_items_wait_unknown(fx):
+async def _scenario_ending_a_reused_items_wait_leaves_the_deleted_items_wait_unknown(fx):
     from app.services import factory_audit_service as audit
     await _at_limit(fx)
     async with fx.maker() as session:
@@ -324,6 +339,22 @@ async def test_ending_a_reused_items_wait_leaves_the_deleted_items_wait_unknown(
         assert await _events(session, (waits.EFFORT_ENDED,)) == []
         (wait,) = await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1))
     assert (wait.wait_kind, wait.state) == ("effort", "unknown")
+
+
+@pytest.mark.invariant
+async def test_deleted_item_wait_remains_unknown_across_id_reuse(tmp_path_factory):
+    for check_history in (
+        _scenario_a_deleted_items_effort_wait_is_unknown,
+        _scenario_ending_a_reused_items_wait_leaves_the_deleted_items_wait_unknown,
+    ):
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                    await check_history(fx)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Deleted wait scenario: {check_history.__name__}")
+            raise
 
 
 @pytest.mark.invariant
@@ -349,15 +380,18 @@ async def test_the_effort_wait_and_the_owners_mail_request_are_both_recorded(fx)
 
 # Scope amendments
 @pytest.mark.invariant
-async def test_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(tmp_path_factory, subtests):
+async def test_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(tmp_path_factory):
     decision_rows = ('approved', 'rejected')
     for decision in decision_rows:
-        with subtests.test(decision=decision):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _amendment_database(tmp_path) as db:
                     healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
                     await _check_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(db, healthy_attempt, decision)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {decision=}")
+            raise
 
 
 async def _check_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(db, healthy_attempt, decision):

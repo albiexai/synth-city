@@ -138,10 +138,10 @@ async def test_lookup_failure_is_not_ambient(tmp_path):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_lookup_http_failures_are_explicit(tmp_path_factory, subtests):
+async def test_lookup_http_failures_are_explicit(tmp_path_factory):
     status_rows = (401, 403, 500)
     for status in status_rows:
-        with subtests.test(status=status):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             private_path, _ = _key_pair(tmp_path)
 
@@ -155,6 +155,9 @@ async def test_lookup_http_failures_are_explicit(tmp_path_factory, subtests):
                 with pytest.raises(GithubAppLookupError) as exc_info:
                     await service.resolve_installation("owner", "repo")
             assert exc_info.value.code == "app_installation_lookup_failed"
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {status=}")
+            raise
 
 
 @pytest.mark.invariant

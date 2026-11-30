@@ -44,11 +44,14 @@ async def test_a_superseded_revision_settles_when_its_pr_merged_at_an_accepted_h
     pytest.param(('other_head', 'other_nonce', 'other_pr'), id="wrong_acceptance_binding"),
     pytest.param(('closed_unmerged', 'not_implementation'), id="no_merged_implementation"),
 ])
-async def test_a_superseded_revision_needs_an_active_exact_acceptance_of_a_merged_head(subtests, case_rows):
+async def test_a_superseded_revision_needs_an_active_exact_acceptance_of_a_merged_head(case_rows):
     for case in case_rows:
-        with subtests.test(case=case):
+        try:
             async with _database() as db:
                 await _check_a_superseded_revision_needs_an_active_exact_acceptance_of_a_merged_head(db, case)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}")
+            raise
 
 
 async def _check_a_superseded_revision_needs_an_active_exact_acceptance_of_a_merged_head(db, case):

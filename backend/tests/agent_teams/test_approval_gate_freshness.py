@@ -58,9 +58,9 @@ async def test_an_unchanged_approval_still_merges_across_two_connections(twin, m
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_an_approval_change_committed_before_the_poll_stops_the_merge(tmp_path_factory, subtests):
+async def test_an_approval_change_committed_before_the_poll_stops_the_merge(tmp_path_factory):
     for kind in CHANGES:
-        with subtests.test(kind=kind):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _twin_database(tmp_path) as twin:
@@ -71,17 +71,23 @@ async def test_an_approval_change_committed_before_the_poll_stops_the_merge(tmp_
                     await case.tick()
                     assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
                     assert "distinct current-round leader approval" in case.item.status_note
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {kind=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_an_approval_change_that_lands_during_the_check_read_stops_the_merge_boundary(tmp_path_factory, subtests):
+async def test_an_approval_change_that_lands_during_the_check_read_stops_the_merge_boundary(tmp_path_factory):
     for kind in CHANGES:
-        with subtests.test(kind=kind):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _twin_database(tmp_path) as twin:
                     await _check_an_approval_change_that_lands_during_the_check_read_stops_the_merge_boundary(twin, monkeypatch, kind)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {kind=}")
+            raise
 
 
 async def _check_an_approval_change_that_lands_during_the_check_read_stops_the_merge_boundary(twin, monkeypatch, kind):
@@ -112,9 +118,9 @@ async def _check_an_approval_change_that_lands_during_the_check_read_stops_the_m
         ((5, 'other', None), 'changed during verification'),
     ), id="stale_operation"),
 ])
-async def test_the_approval_gate_is_bound_to_the_operation_identity(tmp_path_factory, subtests, rows):
+async def test_the_approval_gate_is_bound_to_the_operation_identity(tmp_path_factory, rows):
     for identity, note in rows:
-        with subtests.test(identity=identity, note=note):
+        try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
                 async with _twin_database(tmp_path) as twin:
@@ -128,3 +134,6 @@ async def test_the_approval_gate_is_bound_to_the_operation_identity(tmp_path_fac
                         assert note in (reason or "").lower()
                     wrong_scope = await github_verification_service._approval_gate_reason(db, case.scope, case.item, (5, "nonce-1", case.scope.id + 1))
                     assert "changed during verification" in (wrong_scope or "").lower()
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {identity=}, {note=}")
+            raise
