@@ -380,21 +380,37 @@ describe('the supervisor binding editor', () => {
 
   // invariant
   it('keeps an edited draft stale across version change and typing until the operator resets it', async () => {
-    const { user, view, refresh } = await openEditor()
-    await retype(user, grace(), '900')
-    view.rerender(<Harness observation={{ ...none, binding_version: 5 }} refresh={refresh} />)
-    await flush()
-    expect(screen.getByText('The binding changed while you edited. Review the current binding.')).toBeInTheDocument()
-    expect(save()).toBeDisabled()
-    await user.type(grace(), '5')
-    expect(screen.getByText('The binding changed while you edited. Review the current binding.')).toBeInTheDocument()
-    expect(save()).toBeDisabled()
-    await user.click(screen.getByRole('button', { name: 'Review the current binding' }))
-    expect(screen.queryByText('The binding changed while you edited. Review the current binding.')).not.toBeInTheDocument()
-    expect(screen.getByText('No supervisor is bound.')).toBeInTheDocument()
-    expect(actor()).toHaveValue(''); expect(save()).toBeEnabled()
-    await retype(user, actor(), '12'); await user.click(save())
-    await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 12, expected_binding_version: 5, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+    await runVariants([
+      ['bound actor removed and draft reset', async () => {
+        const { user, view, refresh } = await openEditor()
+        await retype(user, grace(), '900')
+        view.rerender(<Harness observation={{ ...none, binding_version: 5 }} refresh={refresh} />)
+        await flush()
+        expect(screen.getByText('The binding changed while you edited. Review the current binding.')).toBeInTheDocument()
+        expect(save()).toBeDisabled()
+        await user.type(grace(), '5')
+        expect(screen.getByText('The binding changed while you edited. Review the current binding.')).toBeInTheDocument()
+        expect(save()).toBeDisabled()
+        await user.click(screen.getByRole('button', { name: 'Review the current binding' }))
+        expect(screen.queryByText('The binding changed while you edited. Review the current binding.')).not.toBeInTheDocument()
+        expect(screen.getByText('No supervisor is bound.')).toBeInTheDocument()
+        expect(actor()).toHaveValue(''); expect(save()).toBeEnabled()
+        await retype(user, actor(), '12'); await user.click(save())
+        await waitFor(() => expect(updateTeamSupervisor).toHaveBeenCalledWith(1, { actor_id: 12, expected_binding_version: 5, expected_team_context_key: 'team:1:k7' }, 'director-key'))
+      }],
+      ['version changes while the same actor stays bound', async () => {
+        const { user, view, refresh } = await openEditor()
+        await retype(user, grace(), '900')
+        view.rerender(<Harness observation={{ ...bound, binding_version: 5 }} refresh={refresh} />)
+        await flush()
+        expect(screen.getByText('The binding changed while you edited. Review the current binding.')).toBeInTheDocument()
+        expect(save()).toBeDisabled()
+        await user.type(grace(), '5')
+        expect(grace()).toHaveValue('9005')
+        expect(screen.getByText('The binding changed while you edited. Review the current binding.')).toBeInTheDocument()
+        expect(save()).toBeDisabled()
+      }],
+    ])
   })
 
   // invariant

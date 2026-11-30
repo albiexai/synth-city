@@ -318,31 +318,37 @@ describe('the history', () => {
 
 describe('answers that arrive late or out of order (V1 review 106)', () => {
   // invariant
-  it('keeps the confirmed policy across an older repository read and reopen', async () => {
-    vi.mocked(updateTeamGithubDeliveryPolicy).mockResolvedValue({ scope_id: 2, revision: 5, policy: policy([check('Unit tests')]) })
-    const { user, refresh, rerender } = await openEditor() // revision 4: Unit tests, Lint
-    await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
-    await type(user, reason(), 'Drop lint')
-    await user.click(save())
-    await waitFor(() => expect(refresh).toHaveBeenCalled())
-    // the refresh answered with the old scope, so the dialog still gets revision 4 and the removed check
-    expect(name(1)).toHaveValue('Unit tests')
-    expect(screen.queryByLabelText('Check 2 name')).not.toBeInTheDocument()
-    await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit required checks for example/project' }))
-    await screen.findByText('History')
-    await flush()
-    expect(screen.queryByLabelText('Check 2 name')).not.toBeInTheDocument()
-    // the next edit starts from the confirmed revision, not from the old one
-    await user.click(screen.getByRole('button', { name: 'Add a check' }))
-    await type(user, name(2), 'End-to-end tests')
-    await type(user, reason(), 'Add e2e')
-    await user.click(save())
-    await waitFor(() => expect(updateTeamGithubDeliveryPolicy).toHaveBeenCalledTimes(2))
-    expect(vi.mocked(updateTeamGithubDeliveryPolicy).mock.calls[1][1].expected_revision).toBe(5)
-    // when the repository read catches up, the repository's own policy is used again
-    rerender({ delivery_policy: policy([check('Unit tests'), check('End-to-end tests')]), delivery_policy_revision: 6 })
-    expect(name(2)).toHaveValue('End-to-end tests')
+  it('uses the confirmed revision for the next save while the repository read is stale', async () => {
+    const variants = [
+      { label: 'same open dialog', reopen: false },
+      { label: 'close and reopen', reopen: true },
+    ]
+    await runVariants(variants.map(({ label, reopen }) => [label, async () => {
+      vi.mocked(updateTeamGithubDeliveryPolicy).mockResolvedValue({ scope_id: 2, revision: 5, policy: policy([check('Unit tests')]) })
+      const { user, refresh, rerender } = await openEditor() // revision 4: Unit tests, Lint
+      await user.click(screen.getByRole('button', { name: 'Remove check 2' }))
+      await type(user, reason(), 'Drop lint')
+      await user.click(save())
+      await waitFor(() => expect(refresh).toHaveBeenCalled())
+      // The repository still reports revision 4 and the removed check.
+      expect(name(1)).toHaveValue('Unit tests')
+      expect(screen.queryByLabelText('Check 2 name')).not.toBeInTheDocument()
+      if (reopen) {
+        await user.keyboard('{Escape}')
+        await user.click(screen.getByRole('button', { name: 'Edit required checks for example/project' }))
+        await screen.findByText('History')
+        await flush()
+        expect(screen.queryByLabelText('Check 2 name')).not.toBeInTheDocument()
+      }
+      await user.click(screen.getByRole('button', { name: 'Add a check' }))
+      await type(user, name(2), 'End-to-end tests')
+      await type(user, reason(), 'Add e2e')
+      await user.click(save())
+      await waitFor(() => expect(updateTeamGithubDeliveryPolicy).toHaveBeenCalledTimes(2))
+      expect(vi.mocked(updateTeamGithubDeliveryPolicy).mock.calls[1][1].expected_revision).toBe(5)
+      rerender({ delivery_policy: policy([check('Unit tests'), check('End-to-end tests')]), delivery_policy_revision: 6 })
+      expect(name(2)).toHaveValue('End-to-end tests')
+    }]))
   })
 
   // invariant
@@ -354,6 +360,7 @@ describe('answers that arrive late or out of order (V1 review 106)', () => {
     await user.click(save())
     expect(await screen.findByText(/The server refused the save because the policy changed/)).toBeInTheDocument()
     await waitFor(() => expect(refresh).toHaveBeenCalled())
+    expect(name(1)).toBeDisabled()
     expect(save()).toBeDisabled()
     expect(screen.queryByLabelText('Check 2 name')).not.toBeInTheDocument() // the draft is still there
     expect(screen.getByText(/the policy changed on the server, so nothing was saved/i)).toBeInTheDocument()
