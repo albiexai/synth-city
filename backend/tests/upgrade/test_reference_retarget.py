@@ -9,6 +9,9 @@ from .reference_startup_harness import (
 )
 
 
+pytestmark = pytest.mark.invariant
+
+
 def test_t_d7_shared_partition_union_follows_exact_collision_allocations(tmp_path):
     home = tmp_path / 'home'
     first = reference(home)
@@ -69,8 +72,17 @@ def test_t_d8_expired_storage_only_and_exact_prompt_boundaries(tmp_path):
     assert (expired['storage_path'], expired['agent_path'], expired['prompt_text']) == (new, old, 'Expired ' + old)
 
 
-@pytest.mark.parametrize('mismatch', ['digest', 'move'])
-def test_stamp_identity_mismatch_retains_all_records_without_rewrite(tmp_path, mismatch):
+def test_stamp_identity_mismatch_retains_all_records_without_rewrite(tmp_path_factory):
+    for mismatch in ('digest', 'move'):
+        tmp_path = tmp_path_factory.mktemp('stamp_identity_mismatch_retain')
+        try:
+            _check_stamp_identity_mismatch_retains_all_records_without_rewrite(tmp_path, mismatch)
+        except Exception as error:
+            error.add_note(f"Scenario {mismatch=}")
+            raise
+
+
+def _check_stamp_identity_mismatch_retains_all_records_without_rewrite(tmp_path, mismatch):
     home = tmp_path / 'home'
     record = reference(home)
     path = create_database(tmp_path / 'db', [record])
@@ -86,11 +98,20 @@ def test_stamp_identity_mismatch_retains_all_records_without_rewrite(tmp_path, m
     assert journal(home, record).exists()
 
 
-@pytest.mark.parametrize('template', [
+def test_t_d8_unresolved_live_prompt_rolls_back_resource_and_keeps_shared_records(tmp_path_factory):
+    for template in [
     'No verifiable attachment path here', 'prefix{path}', '{path}.other',
     'Inspect {path}; also {path}#unresolved',
-])
-def test_t_d8_unresolved_live_prompt_rolls_back_resource_and_keeps_shared_records(tmp_path, template):
+]:
+        tmp_path = tmp_path_factory.mktemp('t_d8_unresolved_live_prompt_ro')
+        try:
+            _check_t_d8_unresolved_live_prompt_rolls_back_resource_and_keeps_shared_records(tmp_path, template)
+        except Exception as error:
+            error.add_note(f"Scenario {template=}")
+            raise
+
+
+def _check_t_d8_unresolved_live_prompt_rolls_back_resource_and_keeps_shared_records(tmp_path, template):
     home = tmp_path / 'home'
     first = reference(home)
     second = reference(home, move=first['move_journal_id'], suffix='b')

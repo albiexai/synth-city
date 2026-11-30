@@ -11,6 +11,9 @@ import pytest
 from .v31_fixture import V31_SOURCE_SHA, SemanticSnapshot, copy_database_set
 
 
+pytestmark = pytest.mark.invariant
+
+
 def test_fixture_executes_pinned_v31_code_and_keeps_committed_wal(v31_install, tmp_path):
     install = v31_install
     assert install.manifest["source_sha"] == V31_SOURCE_SHA
@@ -117,8 +120,16 @@ def test_snapshot_reads_do_not_checkpoint_or_modify_the_fixture(v31_install):
     assert [path.read_bytes() for path in paths] == before
 
 
-@pytest.mark.parametrize("mutation", ["delete", "field", "path", "label", "file"])
-def test_semantic_comparison_rejects_lost_or_changed_preexisting_data(v31_install, mutation):
+def test_semantic_comparison_rejects_lost_or_changed_preexisting_data(v31_install):
+    for mutation in ("delete", "field", "path", "label", "file"):
+        try:
+            _check_semantic_comparison_rejects_lost_or_changed_preexisting_data(v31_install, mutation)
+        except Exception as error:
+            error.add_note(f"Scenario {mutation=}")
+            raise
+
+
+def _check_semantic_comparison_rejects_lost_or_changed_preexisting_data(v31_install, mutation):
     before = v31_install.before
     after = copy.deepcopy(before)
     table = "agent_team_presets"

@@ -9,8 +9,20 @@ import pytest
 from .provider_upgrade_harness import OLD, NEW, entries, provision, run_startup, customize
 
 
-@pytest.mark.parametrize("provider", ["claude-code", "muse-cli", "codex-cli", "copilot-cli", "opencode-cli"])
-def test_t_i1_pinned_v31_ordinary_start_rewrites_registration(tmp_path, provider):
+pytestmark = pytest.mark.invariant
+
+
+def test_t_i1_pinned_v31_ordinary_start_rewrites_registration(tmp_path_factory):
+    for provider in ("claude-code", "muse-cli", "codex-cli", "copilot-cli", "opencode-cli"):
+        tmp_path = tmp_path_factory.mktemp('t_i1_pinned_v31_ordinary_start')
+        try:
+            _check_t_i1_pinned_v31_ordinary_start_rewrites_registration(tmp_path, provider)
+        except Exception as error:
+            error.add_note(f"Scenario {provider=}")
+            raise
+
+
+def _check_t_i1_pinned_v31_ordinary_start_rewrites_registration(tmp_path, provider):
     install = provision(tmp_path / "install")
     custom_url = customize(install, provider)
     before = entries(install, provider)[OLD]
@@ -56,13 +68,22 @@ def test_t_i2_unowned_registration_remains_byte_identical_and_needs_attention(tm
     assert status["providers"]["claude-code"]["state"] == "needs_attention"
 
 
-@pytest.mark.parametrize("conflicting_transport", [
+def test_t_i2_remote_transport_with_residual_shim_is_preserved_at_startup(tmp_path_factory):
+    for conflicting_transport in [
     {"type": "remote", "url": "https://unrelated.invalid/mcp"},
     {"type": "remote"},
     {"url": "https://unrelated.invalid/mcp"},
     {"transport": "http"},
-])
-def test_t_i2_remote_transport_with_residual_shim_is_preserved_at_startup(tmp_path, conflicting_transport):
+]:
+        tmp_path = tmp_path_factory.mktemp('t_i2_remote_transport_with_res')
+        try:
+            _check_t_i2_remote_transport_with_residual_shim_is_preserved_at_startup(tmp_path, conflicting_transport)
+        except Exception as error:
+            error.add_note(f"Scenario {conflicting_transport=}")
+            raise
+
+
+def _check_t_i2_remote_transport_with_residual_shim_is_preserved_at_startup(tmp_path, conflicting_transport):
     install = provision(tmp_path / "install")
     config = install.home / ".config/opencode/opencode.json"
     doc = json.loads(config.read_text())
@@ -88,8 +109,17 @@ def test_t_i2_remote_transport_with_residual_shim_is_preserved_at_startup(tmp_pa
     assert not (install.root / "network-attempts").exists()
 
 
-@pytest.mark.parametrize("operation", ["remove", "add"])
-def test_t_i3_cli_failure_is_incomplete_and_normal_restart_finishes(tmp_path, operation):
+def test_t_i3_cli_failure_is_incomplete_and_normal_restart_finishes(tmp_path_factory):
+    for operation in ("remove", "add"):
+        tmp_path = tmp_path_factory.mktemp('t_i3_cli_failure_is_incomplete')
+        try:
+            _check_t_i3_cli_failure_is_incomplete_and_normal_restart_finishes(tmp_path, operation)
+        except Exception as error:
+            error.add_note(f"Scenario {operation=}")
+            raise
+
+
+def _check_t_i3_cli_failure_is_incomplete_and_normal_restart_finishes(tmp_path, operation):
     install = provision(tmp_path / "install")
     before = entries(install, "codex-cli")[OLD]
     first = run_startup(install, environment={"PROVIDER_TEST_CLI_FAIL": operation})
