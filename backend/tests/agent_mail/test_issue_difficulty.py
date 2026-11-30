@@ -85,6 +85,7 @@ async def write(client, path, headers, difficulty):
     return await client.put(path, headers=headers, json={"difficulty": difficulty})
 
 
+@pytest.mark.invariant
 async def test_leader_write_is_audited_and_visible(client, db, difficulty_world):
     w = difficulty_world
     denied = await write(client, w.mail_path, w.owner_headers, "high")
@@ -107,6 +108,7 @@ async def test_leader_write_is_audited_and_visible(client, db, difficulty_world)
 
 
 @pytest.mark.parametrize("source", ["director", "supervisor"])
+@pytest.mark.invariant
 async def test_privileged_override_wins_even_at_a_lower_tier(client, db, difficulty_world, source):
     w = difficulty_world
     assert (await write(client, w.mail_path, w.leader_headers, "high")).status_code == 200
@@ -131,6 +133,7 @@ async def test_privileged_override_wins_even_at_a_lower_tier(client, db, difficu
     assert w.writes == before
 
 
+@pytest.mark.invariant
 async def test_supervisor_revocation_during_label_read_prevents_the_write(client, db, difficulty_world, monkeypatch):
     w = difficulty_world
     token, actor = await _actor_token(client, "difficulty-revoked", "Supervisor")
@@ -153,6 +156,7 @@ async def test_supervisor_revocation_during_label_read_prevents_the_write(client
     assert w.writes == []
 
 
+@pytest.mark.invariant
 async def test_external_label_is_protected_without_claiming_an_author(client, db, difficulty_world):
     w = difficulty_world
     w.labels.add("difficulty:high")
@@ -181,6 +185,7 @@ async def test_partial_github_write_clears_applied_provenance(client, db, diffic
         FactoryAuditEvent.event_kind == "issue_difficulty_changed").order_by(FactoryAuditEvent.id))).all()
     assert outcomes == ["applied", "uncertain"]
 
+@pytest.mark.invariant
 async def test_same_issue_concurrent_external_label_is_preserved(client, db, difficulty_world):
     w = difficulty_world
     w.remote.concurrent_label = "difficulty:high"
@@ -193,6 +198,7 @@ async def test_same_issue_concurrent_external_label_is_preserved(client, db, dif
     assert refused.status_code == 409 and refused.json()["detail"] == "difficulty_override_protected"
 
 
+@pytest.mark.invariant
 async def test_uses_installation_token_for_the_scoped_repository(client, db, difficulty_world, monkeypatch):
     w = difficulty_world
     w.scope.github_auth_mode = "app"
@@ -205,6 +211,7 @@ async def test_uses_installation_token_for_the_scoped_repository(client, db, dif
     mint.assert_awaited_once_with(101, "o", "approval", purpose="issue_difficulty")
     assert w.remote.authorization == ["Bearer test-installation-token"] * 3
 
+@pytest.mark.invariant
 async def test_rejects_stale_leader_and_wrong_issue_before_github_access(client, db, difficulty_world, monkeypatch):
     w = difficulty_world
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: False)
@@ -218,6 +225,7 @@ async def test_rejects_stale_leader_and_wrong_issue_before_github_access(client,
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_rotation_between_session_authentication_and_repository_lock_is_refused(
     client, difficulty_world, monkeypatch,
 ):
@@ -238,6 +246,7 @@ async def test_rotation_between_session_authentication_and_repository_lock_is_re
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_leader_route_checks_session_after_authentication(client, difficulty_world, monkeypatch):
     w = difficulty_world
     # The dependency accepts the token and pane. The route then sees that the pane has ended.
@@ -249,6 +258,7 @@ async def test_leader_route_checks_session_after_authentication(client, difficul
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_hold_refuses_before_reading_github(client, difficulty_world, monkeypatch):
     w = difficulty_world
     monkeypatch.setattr(difficulty_service, "hold_code", lambda: "operator_hold")
@@ -258,6 +268,7 @@ async def test_hold_refuses_before_reading_github(client, difficulty_world, monk
 
 
 @pytest.mark.parametrize(("resource", "flag"), [("team", "autonomy_enabled"), ("scope", "enabled")])
+@pytest.mark.invariant
 async def test_disabled_difficulty_scope_refuses_before_github(client, db, difficulty_world, resource, flag):
     w = difficulty_world
     setattr(getattr(w, resource), flag, False)
@@ -267,6 +278,7 @@ async def test_disabled_difficulty_scope_refuses_before_github(client, db, diffi
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_dispatch_pause_refuses_before_github(client, db, difficulty_world):
     w = difficulty_world
     w.team.dispatch_paused = True
@@ -282,6 +294,7 @@ async def test_dispatch_pause_refuses_before_github(client, db, difficulty_world
     ("pr_number", 17),
     ("milestone_replaced_at", datetime(2026, 11, 27)),
 ])
+@pytest.mark.invariant
 async def test_past_triage_states_refuse_before_github(client, db, difficulty_world, field, value):
     w = difficulty_world
     setattr(w.item, field, value)
@@ -295,6 +308,7 @@ async def test_past_triage_states_refuse_before_github(client, db, difficulty_wo
     ("session_ended", "leader_unavailable"),
     ("hold_placed", "operator_hold"),
 ])
+@pytest.mark.invariant
 async def test_difficulty_rechecks_authority_and_hold_after_github_read(
     client, difficulty_world, monkeypatch, change_after_read, error,
 ):
@@ -317,6 +331,7 @@ async def test_difficulty_rechecks_authority_and_hold_after_github_read(
     assert w.labels == {"bug", "ready"}
 
 
+@pytest.mark.invariant
 async def test_changed_target_after_repository_lock_is_refused(client, difficulty_world, monkeypatch):
     w = difficulty_world
     work_item_id = w.item.id

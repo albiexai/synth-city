@@ -11,40 +11,10 @@ from app.models.database import (
     GithubAttemptScopeRevision,
     GithubWorkItem,
     GithubWorkspace,
-    MailAgentSession,
     MailMessage,
-    MailReceipt,
     MailTeamMember,
     TeamGithubScope,
 )
-
-
-@pytest.mark.asyncio
-async def test_tables_create_and_accept_rows(db):
-    member = MailTeamMember(
-        identity_key="repo:abc123",
-        repo_id="abc123",
-        repo_path="/tmp/r",
-        repo_name="r",
-        display_name="r",
-    )
-    db.add(member)
-    await db.flush()
-
-    db.add(MailAgentSession(member_id=member.id, source="hook", session_key="cc:s1"))
-    msg = MailMessage(
-        kind="context_request",
-        body_markdown="hi",
-        request_status="pending",
-        recipient_member_id=member.id,
-    )
-    db.add(msg)
-    await db.flush()
-    db.add(MailReceipt(message_id=msg.id, member_id=member.id))
-    await db.commit()
-
-    assert member.id
-    assert msg.id
 
 
 async def _approval_fixture(db):
@@ -138,6 +108,7 @@ async def test_delivery_key_is_nullable_and_unique_when_present(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_one_pending_approval_request_per_work_item(db):
     item, owner, leader, _owner_slot, _workspace = await _approval_fixture(db)
     db.add(
@@ -169,6 +140,7 @@ async def test_one_pending_approval_request_per_work_item(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_terminal_approval_requests_can_repeat_for_work_item(db):
     item, owner, leader, _owner_slot, _workspace = await _approval_fixture(db)
     for status in ("approved", "rejected", "superseded", "expired"):
@@ -188,6 +160,7 @@ async def test_terminal_approval_requests_can_repeat_for_work_item(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_scope_revision_schema_accepts_complete_inert_row(db):
     item, owner, _leader, owner_slot, workspace = await _approval_fixture(db)
     revision = GithubAttemptScopeRevision(

@@ -159,6 +159,7 @@ def _denied(response):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unread_stop_refuses_edit_then_allows_after_read(client, world):
     message_id = await world.mail()
     denial = _denied(await client.post(ROUTE, json=world.event("Edit")))
@@ -178,6 +179,7 @@ async def test_unread_stop_refuses_edit_then_allows_after_read(client, world):
     MAIL + "synth_city_send_message", MAIL + "synth_city_report_dispatch_status",
     MAIL + "synth_city_request_work_item_approval",
 ])
+@pytest.mark.invariant
 async def test_edit_and_state_changing_tools_are_refused(client, world, tool):
     await world.mail()
     assert _denied(await client.post(ROUTE, json=world.event(tool))) is not None
@@ -191,6 +193,7 @@ async def test_edit_and_state_changing_tools_are_refused(client, world, tool):
     MAIL + "synth_city_render_github_summary", MAIL + "synth_city_prepare_work_remaining_summary",
     None,
 ])
+@pytest.mark.invariant
 async def test_read_only_tools_are_never_refused(client, world, tool):
     await world.mail()
     event = world.event(tool or "Read")
@@ -200,6 +203,7 @@ async def test_read_only_tools_are_never_refused(client, world, tool):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_reason_never_carries_subject_or_body(client, world):
     await world.mail(subject="STOP: very private subject", body="very private body")
     reason = _denied(await client.post(ROUTE, json=world.event()))["permissionDecisionReason"]
@@ -208,6 +212,7 @@ async def test_reason_never_carries_subject_or_body(client, world):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("subject", ["Status update", "Review finished", "Question about the plan"])
+@pytest.mark.invariant
 async def test_plain_authority_chat_does_not_block(client, world, subject):
     await world.mail(subject=subject)
     assert _denied(await client.post(ROUTE, json=world.event())) is None
@@ -215,24 +220,28 @@ async def test_plain_authority_chat_does_not_block(client, world, subject):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("subject", ["HOLD", "Please pause", "Halt now", "Approval revoked", "Work cancelled"])
+@pytest.mark.invariant
 async def test_stop_hold_keywords_from_the_leader_block(client, world, subject):
     await world.mail(subject=subject)
     assert _denied(await client.post(ROUTE, json=world.event())) is not None
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_stop_message_from_a_peer_does_not_block(client, world):
     await world.mail(sender="peer", subject="STOP")
     assert _denied(await client.post(ROUTE, json=world.event())) is None
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_bound_supervisor_stop_blocks(client, world):
     await world.mail(sender="supervisor", subject="STOP: #564 deferred")
     assert _denied(await client.post(ROUTE, json=world.event())) is not None
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_stop_from_a_supervisor_bound_to_another_team_does_not_block(client, db, world):
     stranger = MailExternalActor(actor_key="other", display_name="Other", kind="supervisor", token_hash="y")
     db.add(stranger)
@@ -250,6 +259,7 @@ async def test_a_stop_from_a_supervisor_bound_to_another_team_does_not_block(cli
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_routine_system_notice_does_not_block(client, world):
     await world.mail(sender="system", subject="Dispatch label removed")
     await world.mail(sender="system", subject="Release needed: issue #564")
@@ -261,12 +271,14 @@ async def test_routine_system_notice_does_not_block(client, world):
     {"subject": "STOP: operator hold"},
     {"subject": "Dispatch label removed", "payload": {"block_edits": True}},
 ])
+@pytest.mark.invariant
 async def test_system_notice_that_says_stop_or_flags_it_blocks(client, world, kwargs):
     await world.mail(sender="system", **kwargs)
     assert _denied(await client.post(ROUTE, json=world.event())) is not None
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_members_own_stop_never_blocks_itself(client, db, world, monkeypatch):
     leader_pane = PeerPane(pane_pid=4000, pane_proc_start="222", tmux_target="team:0.2", peer_pid=4001)
     db.add(AgentPaneBinding(
@@ -292,6 +304,7 @@ async def test_a_members_own_stop_never_blocks_itself(client, db, world, monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_guard_binds_to_the_verified_pane_not_to_a_session_key(client, world):
     await world.mail()
     # Native `cc:<id>`, MCP `mcp:<random>` or no registration at all: the key plays no part.
@@ -301,6 +314,7 @@ async def test_guard_binds_to_the_verified_pane_not_to_a_session_key(client, wor
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_slot_claim_that_the_pane_does_not_confirm_is_unavailable(client, world):
     await world.mail()
     other = world.event(team_slot_id=world.builder_slot.id + 1)
@@ -308,6 +322,7 @@ async def test_a_slot_claim_that_the_pane_does_not_confirm_is_unavailable(client
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unresolvable_pane_or_unbound_pane_is_unavailable(client, db, world, monkeypatch):
     await world.mail()
     monkeypatch.setattr(agent_mail_routes, "resolve_request_pane", lambda http_request: None)
@@ -318,6 +333,7 @@ async def test_unresolvable_pane_or_unbound_pane_is_unavailable(client, db, worl
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_non_team_and_unguarded_events_allow_explicitly(client, world):
     await world.mail()
     anonymous = world.event()
@@ -328,6 +344,7 @@ async def test_non_team_and_unguarded_events_allow_explicitly(client, world):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_member_that_has_not_registered_yet_is_allowed(client, db, world):
     await db.execute(update(MailTeamMember).values(team_slot_id=None))
     await db.commit()
@@ -335,6 +352,7 @@ async def test_a_member_that_has_not_registered_yet_is_allowed(client, db, world
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_installed_path_register_stop_deny_read_allow_with_capability_tokens(client, db, monkeypatch, tmp_path):
     """Real registration, native hook payloads and the inbox read, in capability-token mode."""
     from app.utils.repo_utils import derive_repo_identity
@@ -404,6 +422,7 @@ async def test_installed_path_register_stop_deny_read_allow_with_capability_toke
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_lookup_failure_reports_unavailable(client, world, monkeypatch):
     from app.services.agent_mail_service import agent_mail_service
 
@@ -485,6 +504,7 @@ DENY = {"hookSpecificOutput": {
 }}
 
 
+@pytest.mark.invariant
 def test_shim_passes_a_denial_through(tmp_path):
     with _Backend(body=DENY) as backend:
         result = _run_shim(tmp_path, "Edit", backend.url)
@@ -495,6 +515,7 @@ def test_shim_passes_a_denial_through(tmp_path):
     assert sent["tool_name"] == "Edit" and sent["team_slot_id"] == 23 and sent["provider"] == "claude-code"
 
 
+@pytest.mark.invariant
 def test_shim_allows_silently_when_the_backend_allows(tmp_path):
     with _Backend(body=ALLOW) as backend:
         result = _run_shim(tmp_path, "Write", backend.url)
@@ -505,6 +526,7 @@ def test_shim_allows_silently_when_the_backend_allows(tmp_path):
 
 
 @pytest.mark.parametrize("tool", ["Read", "Grep", "Bash", MAIL + "synth_city_check_inbox", MAIL + "synth_city_get_work_item_context"])
+@pytest.mark.invariant
 def test_shim_never_asks_for_read_only_tools(tmp_path, tool):
     with _Backend(body=DENY) as backend:
         result = _run_shim(tmp_path, tool, backend.url)
@@ -514,6 +536,7 @@ def test_shim_never_asks_for_read_only_tools(tmp_path, tool):
 
 
 @pytest.mark.parametrize("team", [None, "", "0", "bad"])
+@pytest.mark.invariant
 def test_shim_ignores_non_team_sessions(tmp_path, team):
     with _Backend(body=DENY) as backend:
         result = _run_shim(tmp_path, "Edit", backend.url, team=team)
@@ -530,10 +553,12 @@ def _assert_fail_open_with_warning(result):
     assert "not checked" in output["systemMessage"].lower()
 
 
+@pytest.mark.invariant
 def test_shim_fails_open_with_a_warning_when_the_backend_is_down(tmp_path):
     _assert_fail_open_with_warning(_run_shim(tmp_path, "Edit", _closed_port_url()))
 
 
+@pytest.mark.invariant
 def test_shim_fails_open_with_a_warning_on_a_server_error(tmp_path):
     with _Backend(status=500, body={"detail": "boom"}) as backend:
         _assert_fail_open_with_warning(_run_shim(tmp_path, "Edit", backend.url))
@@ -557,6 +582,7 @@ def test_shim_fails_open_with_a_warning_on_a_server_error(tmp_path):
                             "permissionDecisionReason": 7}},
     {"hookSpecificOutput": "deny"},
 ])
+@pytest.mark.invariant
 def test_shim_turns_every_unrecognised_answer_into_the_fixed_warning(tmp_path, answer):
     with _Backend(body=answer) as backend:
         result = _run_shim(tmp_path, "Edit", backend.url)
@@ -565,6 +591,7 @@ def test_shim_turns_every_unrecognised_answer_into_the_fixed_warning(tmp_path, a
     assert "internal error" not in result.stdout
 
 
+@pytest.mark.invariant
 def test_shim_prints_only_the_validated_denial_and_never_other_server_text(tmp_path):
     answer = {**DENY, "systemMessage": "backend wrote this text", "decision": "block"}
     with _Backend(body=answer) as backend:
@@ -573,23 +600,27 @@ def test_shim_prints_only_the_validated_denial_and_never_other_server_text(tmp_p
     assert "backend wrote" not in result.stdout
 
 
+@pytest.mark.invariant
 def test_shim_fails_open_with_a_warning_on_a_bad_response(tmp_path):
     with _Backend(status=200, body=["not", "an", "object"]) as backend:
         _assert_fail_open_with_warning(_run_shim(tmp_path, "Edit", backend.url))
 
 
+@pytest.mark.invariant
 def test_shim_fails_open_with_a_warning_on_a_timeout(tmp_path):
     with _Backend(body=DENY, delay=2.0) as backend:
         result = _run_shim(tmp_path, "Edit", backend.url)
     _assert_fail_open_with_warning(result)
 
 
+@pytest.mark.invariant
 def test_shim_uses_the_environment_url_when_no_argument_is_given(tmp_path):
     with _Backend(body=DENY) as backend:
         result = _run_shim(tmp_path, "Edit", None, extra_env={"SYNTH_CITY_URL": backend.url})
     assert json.loads(result.stdout) == DENY
 
 
+@pytest.mark.invariant
 def test_shim_still_refuses_the_question_tool_without_the_backend(tmp_path):
     result = _run_shim(tmp_path, "AskUserQuestion", _closed_port_url())
     output = json.loads(result.stdout)["hookSpecificOutput"]
