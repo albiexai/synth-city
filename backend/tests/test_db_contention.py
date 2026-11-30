@@ -30,6 +30,7 @@ async def maker(tmp_path):
     await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_status_projection_never_records_input_waits(maker, monkeypatch):
     # GET /agent-bridge/sessions and Mail status reads reach observe_team through agent_status_service.
@@ -48,6 +49,7 @@ async def test_the_status_projection_never_records_input_waits(maker, monkeypatc
     assert calls and all(call.get("record_input_waits") is False for call in calls)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("record", [True, False])
 async def test_observe_team_records_input_waits_only_when_asked(maker, monkeypatch, record):
@@ -70,6 +72,7 @@ async def test_observe_team_records_input_waits_only_when_asked(maker, monkeypat
     assert bool(recorded) is record
 
 
+@pytest.mark.invariant
 def test_the_busy_timeout_is_fifteen_seconds(tmp_path):
     from app.database import configure_sqlite_connection
 
@@ -79,6 +82,7 @@ def test_the_busy_timeout_is_fifteen_seconds(tmp_path):
     connection.close()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_write_that_outlasts_the_busy_timeout_answers_503(tmp_path):
     from app.main import app as product_app
@@ -145,6 +149,7 @@ def _handler_app(engine):
     return app
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_shared_cache_table_lock_answers_503_too():
     # V1 on #1163: SQLITE_LOCKED_SHAREDCACHE (262, "database table is locked") is a lock as well.
@@ -167,6 +172,7 @@ async def test_a_shared_cache_table_lock_answers_503_too():
         holder.close()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_database_error_that_is_not_a_lock_still_answers_500(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'plain.db'}")
@@ -189,6 +195,7 @@ def _source(path, rows=600):
     connection.close()
 
 
+@pytest.mark.invariant
 def test_the_stepwise_backup_lets_a_writer_commit_between_steps(tmp_path):
     from app.services.maintenance_operations import _stepwise_backup
 
@@ -213,6 +220,7 @@ def test_the_stepwise_backup_lets_a_writer_commit_between_steps(tmp_path):
     copy.close()
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("statement", [
     "INSERT INTO t VALUES (randomblob(4000))",  # the remaining count grows with the database
     "UPDATE t SET x = randomblob(4000) WHERE rowid = 1",  # the remaining count does not grow (Leader's case)
@@ -234,6 +242,7 @@ def test_continuous_writes_stop_the_backup_and_leave_no_partial_copy(tmp_path, s
     assert not destination.exists()
 
 
+@pytest.mark.invariant
 def test_the_checkpoint_backup_uses_the_stepwise_copy():
     import ast
     import inspect

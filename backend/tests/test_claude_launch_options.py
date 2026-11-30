@@ -59,16 +59,18 @@ def test_model_becomes_the_model_flag():
     assert build(model=OPUS) == ["claude", "--model", OPUS]
 
 
-@pytest.mark.parametrize("level", EFFORTS)
-def test_every_effort_level_becomes_the_effort_flag(level):
-    assert build(reasoning_effort=level) == ["claude", "--effort", level]
+def test_every_effort_level_becomes_the_effort_flag():
+    for level in EFFORTS:
+        assert build(reasoning_effort=level) == ["claude", "--effort", level]
 
 
+@pytest.mark.invariant
 def test_model_effort_permissions_and_prompt_keep_a_fixed_order():
     assert build(model=SONNET, reasoning_effort="high", skip_permissions=True, prompt="Hello") == [
         "claude", "--model", SONNET, "--effort", "high", "--dangerously-skip-permissions", "Hello"]
 
 
+@pytest.mark.invariant
 def test_model_and_effort_follow_the_mode_flags():
     assert build(mode="resume", session_id=SID, model=OPUS, reasoning_effort="low") == [
         "claude", "--resume", SID, "--model", OPUS, "--effort", "low"]
@@ -76,19 +78,33 @@ def test_model_and_effort_follow_the_mode_flags():
         "claude", "--worktree", "w1", "--session-id", SID, "--model", OPUS]
 
 
-@pytest.mark.parametrize("model", ["", "   ", "opus", "sonnet", "claude opus", "--dangerously-skip-permissions",
-                                   "-m", "claude-opus-5-5\n--effort", "claude\x00opus", "Claude Opus 5.5"])
-def test_an_invalid_or_display_name_model_is_refused(model):
-    with pytest.raises(ProviderLaunchError) as raised:
-        build(model=model)
-    assert raised.value.block_code == "invalid_model"
+@pytest.mark.invariant
+def test_an_invalid_or_display_name_model_is_refused():
+    model_cases = [
+        "",
+        "   ",
+        "opus",
+        "sonnet",
+        "claude opus",
+        "--dangerously-skip-permissions",
+        "-m",
+        "claude-opus-5-5\n--effort",
+        "claude\x00opus",
+        "Claude Opus 5.5",
+    ]
+    for model in model_cases:
+        with pytest.raises(ProviderLaunchError) as raised:
+            build(model=model)
+        assert raised.value.block_code == "invalid_model"
 
 
-@pytest.mark.parametrize("effort", ["extreme", "HIGH", "High", "none", "off", "ultra", "minimal"])
-def test_an_unsupported_effort_is_refused(effort):
-    with pytest.raises(ProviderLaunchError) as raised:
-        build(reasoning_effort=effort)
-    assert raised.value.block_code == "invalid_reasoning_effort"
+@pytest.mark.invariant
+def test_an_unsupported_effort_is_refused():
+    effort_cases = ["extreme", "HIGH", "High", "none", "off", "ultra", "minimal"]
+    for effort in effort_cases:
+        with pytest.raises(ProviderLaunchError) as raised:
+            build(reasoning_effort=effort)
+        assert raised.value.block_code == "invalid_reasoning_effort"
 
 
 def test_a_model_on_the_bedrock_platform_is_passed_as_the_model_flag():
@@ -105,6 +121,7 @@ def test_a_bedrock_slot_with_only_bedrock_model_is_unchanged():
     }
 
 
+@pytest.mark.invariant
 def test_setting_model_and_bedrock_model_together_on_bedrock_is_refused():
     with pytest.raises(ProviderLaunchError) as raised:
         build(platform="bedrock", model=OPUS, bedrock_model=ARN)
@@ -112,6 +129,7 @@ def test_setting_model_and_bedrock_model_together_on_bedrock_is_refused():
     assert "model" in str(raised.value) and "bedrock_model" in str(raised.value)
 
 
+@pytest.mark.invariant
 def test_a_stale_bedrock_model_on_the_default_platform_is_ignored():
     assert build(platform="anthropic", model=OPUS, bedrock_model=ARN) == ["claude", "--model", OPUS]
     assert build(platform="anthropic", bedrock_model=ARN) == ["claude"]

@@ -32,23 +32,27 @@ def good():
     return {"shard 1": shard(FULL[:3]), "shard 2": shard(FULL[3:])}
 
 
+@pytest.mark.invariant
 def test_an_exact_partition_passes_and_reports_its_counts():
     problems, summary = ident.check(FULL, good())
     assert problems == [] and summary["full"] == 6 and summary["executed"] == 6 and summary["shards"] == 2
 
 
+@pytest.mark.invariant
 def test_a_dropped_test_fails():
     shards = {"shard 1": shard(FULL[:3]), "shard 2": shard(FULL[3:5])}
     problems, _ = ident.check(FULL, shards)
     assert any("test_f" in problem for problem in problems)
 
 
+@pytest.mark.invariant
 def test_a_duplicated_test_fails():
     shards = {"shard 1": shard(FULL[:3] + [FULL[0]]), "shard 2": shard(FULL[3:])}
     problems, _ = ident.check(FULL, shards)
     assert any("more frequent" in problem and "test_a" in problem for problem in problems)
 
 
+@pytest.mark.invariant
 def test_a_dropped_and_a_duplicated_test_with_equal_totals_still_fails():
     shards = {"shard 1": shard(FULL[:3]), "shard 2": shard(FULL[3:5] + [FULL[0]])}   # f dropped, a twice: 6 = 6
     problems, summary = ident.check(FULL, shards)
@@ -56,35 +60,41 @@ def test_a_dropped_and_a_duplicated_test_with_equal_totals_still_fails():
     assert any("test_f" in problem for problem in problems) and any("test_a" in problem for problem in problems)
 
 
+@pytest.mark.invariant
 def test_a_test_that_is_not_in_the_full_collection_fails():
     shards = {"shard 1": shard(FULL[:3] + ["tests/a/test_one.py::test_extra"]), "shard 2": shard(FULL[3:])}
     problems, _ = ident.check(FULL, shards)
     assert any("test_extra" in problem for problem in problems)
 
 
+@pytest.mark.invariant
 def test_a_test_collected_but_not_executed_fails_even_when_the_totals_match():
     shards = {"shard 1": shard(FULL[:3], executed=FULL[:2] + [FULL[3]]), "shard 2": shard(FULL[3:])}
     assert ident.check(FULL, shards)[0]
 
 
+@pytest.mark.invariant
 def test_a_failed_or_errored_test_fails_the_check():
     for outcome in ("failed", "error"):
         shards = {"shard 1": shard(FULL[:3], outcome=outcome), "shard 2": shard(FULL[3:])}
         assert any(outcome in problem for problem in ident.check(FULL, shards)[0])
 
 
+@pytest.mark.invariant
 def test_skipped_xfailed_and_xpassed_are_allowed_and_skips_are_counted():
     shards = {"shard 1": shard(FULL[:3], outcome="skipped"), "shard 2": shard(FULL[3:], outcome="xfailed")}
     problems, summary = ident.check(FULL, shards)
     assert problems == [] and summary["skipped"] == 3
 
 
+@pytest.mark.invariant
 def test_a_test_that_ran_twice_fails():
     shards = good()
     shards["shard 1"]["executed"][0]["runs"] = 2
     assert any("ran 2 times" in problem for problem in ident.check(FULL, shards)[0])
 
 
+@pytest.mark.invariant
 def test_the_junit_total_must_equal_the_collected_count():
     shards = {"shard 1": shard(FULL[:3], junit=2), "shard 2": shard(FULL[3:])}
     assert any("JUnit" in problem for problem in ident.check(FULL, shards)[0])
@@ -92,6 +102,7 @@ def test_the_junit_total_must_equal_the_collected_count():
     assert any("JUnit" in problem for problem in ident.check(FULL, shards)[0])
 
 
+@pytest.mark.invariant
 def test_uuid_parameter_ids_match_across_separate_collections():
     one = "tests/a/test_two.py::test_x[sessionId-11111111-2222-3333-4444-555555555555]"
     two = "tests/a/test_two.py::test_x[sessionId-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee]"
@@ -99,12 +110,14 @@ def test_uuid_parameter_ids_match_across_separate_collections():
     assert ident.check([one], shards)[0] == []
 
 
+@pytest.mark.invariant
 def test_two_distinct_tests_that_normalise_to_one_key_are_reported():
     ids = ["t.py::test_x[11111111-2222-3333-4444-555555555555]", "t.py::test_x[aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee]"]
     problems, _ = ident.check(ids, {"shard 1": shard(ids)})
     assert any("collision" in problem for problem in problems)
 
 
+@pytest.mark.invariant
 def test_an_empty_shard_or_an_empty_full_collection_fails():
     assert any("no collected" in problem for problem in ident.check(FULL, {"shard 1": shard([])})[0])
     assert any("full collection is empty" in problem for problem in ident.check([], good())[0])
@@ -154,52 +167,59 @@ def _run(root, full_ids=FULL, shards=2, *, registry=None):
     return subprocess.run(command, capture_output=True, text=True, timeout=60)
 
 
-@pytest.mark.parametrize(("outcome", "signature", "update", "expected"), [
-    ("failed", SIGNATURE, {}, 0),
-    ("failed", "TimeoutError: different operation failed", {}, 1),
-    ("failed", SIGNATURE + " (different condition)", {}, 1),
-    ("failed", None, {}, 1),
-    ("failed", SIGNATURE, {"test_id": FULL[1]}, 1),
-    ("failed", SIGNATURE, {"expires_on": "2000-01-01"}, 1),
-    ("error", SIGNATURE, {}, 1),
-])
-def test_only_the_exact_unexpired_call_failure_is_tolerated(tmp_path, outcome, signature, update, expected):
-    art = tmp_path / "art"
-    art.mkdir()
-    _write_artifact(art, 1, attempt=1, outcome=outcome, signature=signature)
-    _write_artifact(art, 2, attempt=1)
-    done = _run(tmp_path, registry=[FLAKE | update])
-    assert done.returncode == expected, done.stdout + done.stderr
-    if expected == 0:
-        assert "tolerated known failures 1" in done.stdout
-    elif "expires_on" in update:
-        assert "expired" in done.stderr
-    else:
-        assert f"ended as {outcome}" in done.stdout
+@pytest.mark.invariant
+def test_only_the_exact_unexpired_call_failure_is_tolerated(tmp_path_factory):
+    cases = [
+        ("failed", SIGNATURE, {}, 0),
+        ("failed", "TimeoutError: different operation failed", {}, 1),
+        ("failed", SIGNATURE + " (different condition)", {}, 1),
+        ("failed", None, {}, 1),
+        ("failed", SIGNATURE, {"test_id": FULL[1]}, 1),
+        ("failed", SIGNATURE, {"expires_on": "2000-01-01"}, 1),
+        ("error", SIGNATURE, {}, 1),
+    ]
+    for outcome, signature, update, expected in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        art = tmp_path / "art"
+        art.mkdir()
+        _write_artifact(art, 1, attempt=1, outcome=outcome, signature=signature)
+        _write_artifact(art, 2, attempt=1)
+        done = _run(tmp_path, registry=[FLAKE | update])
+        assert done.returncode == expected, done.stdout + done.stderr
+        if expected == 0:
+            assert "tolerated known failures 1" in done.stdout
+        elif "expires_on" in update:
+            assert "expired" in done.stderr
+        else:
+            assert f"ended as {outcome}" in done.stdout
 
 
-@pytest.mark.parametrize(("file", "contents", "problem"), [
-    ("backend-shard-1-pytest-exit.txt", None, "pytest exit status"),
-    ("backend-shard-1-pytest-exit.txt", "0\n", "pytest exit status"),
-    ("backend-shard-1-pytest-exit.txt", "3\n", "pytest exit status"),
-    ("backend-junit-1.xml", '<testsuite tests="3" failures="1" errors="1"/>', "JUnit"),
-    ("backend-junit-1.xml", '<testsuite tests="3" failures="0" errors="0"/>', "JUnit"),
-    ("backend-junit-1.xml", '<testsuite tests="3" failures="bogus" errors="0"/>', "JUnit"),
-])
-def test_a_known_failure_requires_consistent_run_evidence(tmp_path, file, contents, problem):
-    art = tmp_path / "art"
-    art.mkdir()
-    _write_artifact(art, 1, attempt=1, outcome="failed", signature=SIGNATURE)
-    _write_artifact(art, 2, attempt=1)
-    path = art / "backend-test-timings-1-attempt-1" / file
-    if contents is None:
-        path.unlink()
-    else:
-        path.write_text(contents, encoding="utf-8")
-    done = _run(tmp_path, registry=[FLAKE])
-    assert done.returncode == 1 and problem in done.stdout
+@pytest.mark.invariant
+def test_a_known_failure_requires_consistent_run_evidence(tmp_path_factory):
+    cases = [
+        ("backend-shard-1-pytest-exit.txt", None, "pytest exit status"),
+        ("backend-shard-1-pytest-exit.txt", "0\n", "pytest exit status"),
+        ("backend-shard-1-pytest-exit.txt", "3\n", "pytest exit status"),
+        ("backend-junit-1.xml", '<testsuite tests="3" failures="1" errors="1"/>', "JUnit"),
+        ("backend-junit-1.xml", '<testsuite tests="3" failures="0" errors="0"/>', "JUnit"),
+        ("backend-junit-1.xml", '<testsuite tests="3" failures="bogus" errors="0"/>', "JUnit"),
+    ]
+    for file, contents, problem in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        art = tmp_path / "art"
+        art.mkdir()
+        _write_artifact(art, 1, attempt=1, outcome="failed", signature=SIGNATURE)
+        _write_artifact(art, 2, attempt=1)
+        path = art / "backend-test-timings-1-attempt-1" / file
+        if contents is None:
+            path.unlink()
+        else:
+            path.write_text(contents, encoding="utf-8")
+        done = _run(tmp_path, registry=[FLAKE])
+        assert done.returncode == 1 and problem in done.stdout
 
 
+@pytest.mark.invariant
 def test_a_known_failure_cannot_cover_a_missing_identity(tmp_path):
     art = tmp_path / "art"
     art.mkdir()
@@ -209,6 +229,7 @@ def test_a_known_failure_cannot_cover_a_missing_identity(tmp_path):
     assert done.returncode == 1 and "missing or fewer" in done.stdout
 
 
+@pytest.mark.invariant
 def test_a_newer_mismatch_cannot_use_an_older_matching_result(tmp_path):
     art = tmp_path / "art"
     art.mkdir()
@@ -221,6 +242,7 @@ def test_a_newer_mismatch_cannot_use_an_older_matching_result(tmp_path):
     assert f"{FULL[0]} ended as failed" in done.stdout
 
 
+@pytest.mark.invariant
 def test_actual_pytest_failure_evidence_matches_the_registry(tmp_path):
     test = tmp_path / "test_sample.py"
     test.write_text("def test_known():\n    raise TimeoutError('operation did not respond')\n", encoding="utf-8")
@@ -243,6 +265,7 @@ def test_actual_pytest_failure_evidence_matches_the_registry(tmp_path):
     assert gate.returncode == 0, gate.stdout + gate.stderr
 
 
+@pytest.mark.invariant
 def test_the_command_passes_a_complete_set_of_artifacts(tmp_path):
     (tmp_path / "art").mkdir()
     _write_artifacts(tmp_path / "art")
@@ -251,24 +274,28 @@ def test_the_command_passes_a_complete_set_of_artifacts(tmp_path):
     assert "executed 6" in done.stdout
 
 
-@pytest.mark.parametrize(("original", "rerun", "expected"), [
-    ("failed", "passed", 0),
-    ("failed", "failed", 1),
-    ("passed", "failed", 1),
-])
-def test_the_gate_uses_the_newest_artifact_per_shard_for_a_partial_rerun(tmp_path, original, rerun, expected):
-    art = tmp_path / "art"
-    art.mkdir()
-    _write_artifact(art, 1, attempt=1, outcome=original)
-    _write_artifact(art, 2, attempt=1)
-    _write_artifact(art, 1, attempt=2, outcome=rerun)
-    done = _run(tmp_path)
-    assert done.returncode == expected, done.stdout + done.stderr
-    assert "shard 1: backend-test-timings-1-attempt-2" in done.stdout
-    assert "shard 2: backend-test-timings-2-attempt-1" in done.stdout
-    assert ("ended as failed" in done.stdout) == (expected == 1)
+@pytest.mark.invariant
+def test_the_gate_uses_the_newest_artifact_per_shard_for_a_partial_rerun(tmp_path_factory):
+    cases = [
+        ("failed", "passed", 0),
+        ("failed", "failed", 1),
+        ("passed", "failed", 1),
+    ]
+    for original, rerun, expected in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        art = tmp_path / "art"
+        art.mkdir()
+        _write_artifact(art, 1, attempt=1, outcome=original)
+        _write_artifact(art, 2, attempt=1)
+        _write_artifact(art, 1, attempt=2, outcome=rerun)
+        done = _run(tmp_path)
+        assert done.returncode == expected, done.stdout + done.stderr
+        assert "shard 1: backend-test-timings-1-attempt-2" in done.stdout
+        assert "shard 2: backend-test-timings-2-attempt-1" in done.stdout
+        assert ("ended as failed" in done.stdout) == (expected == 1)
 
 
+@pytest.mark.invariant
 def test_the_gate_orders_attempts_numerically(tmp_path):
     art = tmp_path / "art"
     art.mkdir()
@@ -280,6 +307,7 @@ def test_the_gate_orders_attempts_numerically(tmp_path):
     assert "shard 1: backend-test-timings-1-attempt-10" in done.stdout
 
 
+@pytest.mark.invariant
 def test_the_gate_refuses_a_newer_incomplete_artifact_even_with_an_older_success(tmp_path):
     art = tmp_path / "art"
     art.mkdir()
@@ -292,25 +320,29 @@ def test_the_gate_refuses_a_newer_incomplete_artifact_even_with_an_older_success
     assert "shard 1: backend-shard-1-executed.jsonl is missing or empty" in done.stdout
 
 
-@pytest.mark.parametrize("folder", [
-    "backend-test-timings-1-attempt-0",
-    "backend-test-timings-1-attempt-last",
-    "backend-test-timings-1-attempt-02",
-    "backend-test-timings-3-attempt-1",
-])
-def test_the_gate_refuses_invalid_attempt_or_shard_names(tmp_path, folder):
-    art = tmp_path / "art"
-    art.mkdir()
-    _write_artifact(art, 1, attempt=1)
-    _write_artifact(art, 2, attempt=1)
-    (art / folder).mkdir()
-    done = _run(tmp_path)
-    assert done.returncode == 1
-    assert [line for line in done.stdout.splitlines() if line.startswith("PROBLEM:")] == [
-        f"PROBLEM: unexpected artifact {folder}",
+@pytest.mark.invariant
+def test_the_gate_refuses_invalid_attempt_or_shard_names(tmp_path_factory):
+    folder_cases = [
+        "backend-test-timings-1-attempt-0",
+        "backend-test-timings-1-attempt-last",
+        "backend-test-timings-1-attempt-02",
+        "backend-test-timings-3-attempt-1",
     ]
+    for folder in folder_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        art = tmp_path / "art"
+        art.mkdir()
+        _write_artifact(art, 1, attempt=1)
+        _write_artifact(art, 2, attempt=1)
+        (art / folder).mkdir()
+        done = _run(tmp_path)
+        assert done.returncode == 1
+        assert [line for line in done.stdout.splitlines() if line.startswith("PROBLEM:")] == [
+            f"PROBLEM: unexpected artifact {folder}",
+        ]
 
 
+@pytest.mark.invariant
 def test_the_gate_refuses_mixed_legacy_and_attempt_artifacts(tmp_path):
     art = tmp_path / "art"
     art.mkdir()
@@ -321,14 +353,18 @@ def test_the_gate_refuses_mixed_legacy_and_attempt_artifacts(tmp_path):
     assert "cannot mix legacy and attempt-named artifacts" in done.stdout
 
 
-@pytest.mark.parametrize("skip", ["backend-shard-2-collected.txt", "backend-shard-2-executed.jsonl", "backend-junit-2.xml"])
-def test_the_command_fails_when_an_artifact_file_is_missing(tmp_path, skip):
-    (tmp_path / "art").mkdir()
-    _write_artifacts(tmp_path / "art", skip=(skip,))
-    done = _run(tmp_path)
-    assert done.returncode != 0 and "missing or empty" in done.stdout
+@pytest.mark.invariant
+def test_the_command_fails_when_an_artifact_file_is_missing(tmp_path_factory):
+    skip_cases = ["backend-shard-2-collected.txt", "backend-shard-2-executed.jsonl", "backend-junit-2.xml"]
+    for skip in skip_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        (tmp_path / "art").mkdir()
+        _write_artifacts(tmp_path / "art", skip=(skip,))
+        done = _run(tmp_path)
+        assert done.returncode != 0 and "missing or empty" in done.stdout
 
 
+@pytest.mark.invariant
 def test_the_command_fails_for_a_missing_extra_or_wrong_number_of_artifacts(tmp_path):
     (tmp_path / "art").mkdir()
     _write_artifacts(tmp_path / "art")
@@ -337,6 +373,7 @@ def test_the_command_fails_for_a_missing_extra_or_wrong_number_of_artifacts(tmp_
     assert "unexpected artifact" in _run(tmp_path).stdout
 
 
+@pytest.mark.invariant
 def test_the_command_fails_when_a_test_is_dropped_and_another_duplicated(tmp_path):
     (tmp_path / "art").mkdir()
     _write_artifacts(tmp_path / "art")
@@ -344,6 +381,7 @@ def test_the_command_fails_when_a_test_is_dropped_and_another_duplicated(tmp_pat
     assert done.returncode != 0
 
 
+@pytest.mark.invariant
 def test_the_plugin_records_one_final_outcome_per_test(tmp_path):
     (tmp_path / "test_sample.py").write_text(
         "import pytest\n"
@@ -382,6 +420,7 @@ def test_the_plugin_records_one_final_outcome_per_test(tmp_path):
     assert "failure_signature" not in rows["test_sample.py::test_passed"]
 
 
+@pytest.mark.invariant
 def test_the_plugin_writes_nothing_without_the_option(tmp_path):
     (tmp_path / "test_sample.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
     env = {"PYTHONPATH": str(ROOT / "backend"), "PATH": __import__("os").environ["PATH"]}
@@ -390,6 +429,7 @@ def test_the_plugin_writes_nothing_without_the_option(tmp_path):
     assert done.returncode == 0 and list(tmp_path.glob("*.jsonl")) == []
 
 
+@pytest.mark.invariant
 def test_a_uuid_in_the_file_name_or_the_test_name_is_never_normalised():
     one = "tests/a/test_11111111-2222-3333-4444-555555555555.py::test_x[case]"
     two = "tests/a/test_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.py::test_x[case]"
@@ -399,12 +439,14 @@ def test_a_uuid_in_the_file_name_or_the_test_name_is_never_normalised():
     assert ident.normalise("t.py::test_x[a-11111111-2222-3333-4444-555555555555]") == "t.py::test_x[a-<uuid>]"
 
 
+@pytest.mark.invariant
 def test_an_unknown_outcome_is_refused():
     for outcome in ("unknown", "", "PASSED"):
         problems = ident.check(FULL, {"shard 1": shard(FULL[:3], outcome=outcome), "shard 2": shard(FULL[3:])})[0]
         assert any("outcome" in problem for problem in problems), outcome
 
 
+@pytest.mark.invariant
 def test_a_missing_or_non_integer_run_count_is_refused_not_defaulted():
     rows = ['{"id": "t.py::a", "outcome": "passed"}', '{"id": "t.py::b", "outcome": "passed", "runs": "1"}',
             '{"id": "t.py::c", "outcome": "passed", "runs": true}', "not json", "[1]",
@@ -415,12 +457,14 @@ def test_a_missing_or_non_integer_run_count_is_refused_not_defaulted():
     assert none == [] and len(ok) == 1
 
 
+@pytest.mark.invariant
 def test_a_run_count_other_than_one_in_a_parsed_row_is_a_problem():
     shards = good()
     shards["shard 1"]["executed"][0].pop("runs")
     assert any("ran None" in problem for problem in ident.check(FULL, shards)[0])
 
 
+@pytest.mark.invariant
 def test_the_command_reports_malformed_executed_lines(tmp_path):
     (tmp_path / "art").mkdir()
     _write_artifacts(tmp_path / "art")
