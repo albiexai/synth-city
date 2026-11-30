@@ -78,6 +78,16 @@ def _contained_member(target: Path, member: str) -> Optional[Path]:
     return destination
 
 
+# The files a backup creates: Claude configuration only (#1739 review, V2 note 1). A restore writes nothing else, so a
+# crafted or hand-copied backup cannot plant ~/.bashrc, ~/.ssh/authorized_keys or a project's .git/hooks.
+RESTORABLE_FILES = frozenset({".claude.json", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md"})
+
+
+def _restorable_member(member: str) -> bool:
+    parts = Path(member).parts
+    return bool(parts) and (member in RESTORABLE_FILES or (parts[0] == ".claude" and len(parts) > 1))
+
+
 CODEX_RESTORE_REFUSAL_MESSAGE = (
     "Codex backups are export-only; automatic restore is not supported because "
     "exports intentionally exclude auth, history, cache, and local SQLite state."
@@ -981,8 +991,14 @@ class BackupService:
                 success=False, message=f"Backup file not found: {archive_path}"
             )
 
-        # Determine restore target
-        if backup.scope == "project" and project_path:
+        # Determine restore target. A project backup restores only into a chosen project, never into the home
+        # directory (#1739 review); the route accepts only a registered project.
+        if backup.scope == "project":
+            if not project_path:
+                return RestoreResult(
+                    success=False,
+                    message="project_path_required: choose the registered project to restore this project backup into",
+                )
             target_path = Path(project_path)
         else:
             target_path = get_user_home()
@@ -1015,10 +1031,11 @@ class BackupService:
 
                 # Determine the full target path. Codebase audit 2026-11-30 (WS-3 CRIT-2): a member name that is
                 # absolute or uses .. or a symlink to leave the target is skipped, never written (Zip Slip).
-                member_target = _contained_member(target_path, member)
+                member_target = _contained_member(target_path, member) if _restorable_member(member) else None
                 if member_target is None:
                     result.files_skipped += 1
-                    result.manual_steps.append(f"Skipped {member!r}: it would be written outside the restore target.")
+                    result.manual_steps.append(
+                        f"Skipped {member!r}: only Claude configuration inside the restore target is restored.")
                     continue
 
                 if options.dry_run:
@@ -1051,9 +1068,12 @@ class BackupService:
         if manifest:
             for skill in manifest.contents.skills:
                 if skill.has_install_script:
-                    result.manual_steps.append(
-                        f"Run: cd ~/.claude/skills/{skill.name} && ./install.sh"
-                    )
+                    # #1739 review: a name from the manifest never becomes part of a suggested shell command unless it
+                    # is a plain skill folder name.
+                    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", skill.name or "") and skill.name not in (".", ".."):
+                        result.manual_steps.append(f"Run: cd ~/.claude/skills/{skill.name} && ./install.sh")
+                    else:
+                        result.manual_steps.append("A skill in this backup has an invalid name; its install script was skipped")
 
         result.message = (
             f"{'Would restore' if options.dry_run else 'Restored'} "
@@ -1062,6 +1082,19 @@ class BackupService:
         )
 
         return result
+
+    @staticmethod
+    def _skill_dir(skills_dir: Path, name: str) -> Optional[Path]:
+        """The skill's own folder, directly inside the skills folder, or None (#1739 review).
+
+        A manifest is untrusted input: the name must be one plain path component, and the resolved folder must sit
+        directly in the real skills folder, so no installer ever runs elsewhere.
+        """
+        if not name or name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+            return None
+        root = Path(os.path.realpath(skills_dir))
+        folder = Path(os.path.realpath(skills_dir / name))
+        return folder if folder.parent == root and folder.is_dir() else None
 
     async def install_dependencies(
         self, backup_id: int, request: DependencyInstallRequest
@@ -1099,14 +1132,14 @@ class BackupService:
                 if request.skill_names and skill_info.name not in request.skill_names:
                     continue
 
-                skill_path = skills_dir / skill_info.name
-                if not skill_path.exists():
+                skill_path = self._skill_dir(skills_dir, skill_info.name)
+                if skill_path is None:
                     result.failed.append(
                         DependencyInstallStatus(
                             name=skill_info.name,
                             kind="skill",
                             success=False,
-                            message=f"Skill directory not found: {skill_path}",
+                            message="Skill folder not found, or the name is not a single skill folder name",
                         )
                     )
                     continue

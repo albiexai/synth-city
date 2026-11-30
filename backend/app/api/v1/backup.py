@@ -8,6 +8,7 @@ from pathlib import Path
 from app.models.api_model import utc_response_values
 
 from app.database import get_db
+from app.api.v1.deps import registered_project
 from app.models.schemas import (
     BackupCreate,
     BackupManifest,
@@ -222,7 +223,7 @@ async def get_backup_manifest(
 @router.get("/{backup_id}/plan", response_model=RestorePlan)
 async def get_restore_plan(
     backup_id: int,
-    project_path: Optional[str] = None,
+    project_path: Optional[str] = Depends(registered_project),  # #1739 review: a registered project only
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -306,7 +307,7 @@ async def download_backup(
 async def restore_backup(
     backup_id: int,
     options: Optional[RestoreOptions] = None,
-    project_path: Optional[str] = None,
+    project_path: Optional[str] = Depends(registered_project),  # #1739 review: a registered project only
     db: AsyncSession = Depends(get_db)
 ):
     """
