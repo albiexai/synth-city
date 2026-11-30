@@ -64,29 +64,52 @@ async def test_the_config_viewer_reads_only_the_files_it_lists(client, homes):
     settings_file.parent.mkdir(parents=True, exist_ok=True)
     settings_file.write_text('{"model": "x"}')
     (homes.controller / "backend.env").write_text("OPERATOR_TOKEN=secret\n")
+    (homes.controller / "outside.json").write_text('{"leaked": 1}')
+    linked = settings_file.parent / "settings.local.json"  # listed, but a link out of ~/.claude (V1 review)
+    linked.symlink_to(homes.controller / "outside.json")
 
     listed = await client.get(f"{API}/config/raw", params={"path": str(settings_file)})
+    via_link = await client.get(f"{API}/config/raw", params={"path": str(linked)})
     secret = await client.get(f"{API}/config/raw", params={"path": str(homes.controller / "backend.env")})
     system = await client.get(f"{API}/config/raw", params={"path": "/etc/passwd"})
 
     assert listed.status_code == 200 and '"model"' in listed.json()["content"]
-    assert [secret.status_code, system.status_code] == [403, 403]
-    assert "secret" not in secret.text
+    assert [secret.status_code, system.status_code, via_link.status_code] == [403, 403, 403]
+    assert "secret" not in secret.text and "leaked" not in via_link.text
 
 
 @pytest.mark.asyncio
-async def test_memory_routes_stay_inside_memory_files(client, homes, tmp_path):
+async def test_memory_routes_stay_inside_memory_files(client, homes, tmp_path, monkeypatch):
+    from app.services.memory_service import MemoryService
+
     memory = homes.controller / ".claude" / "CLAUDE.md"
     memory.parent.mkdir(parents=True, exist_ok=True)
     outside = tmp_path / "private.md"
     outside.write_text("private notes\n")
     memory.write_text(f"# memory\n@{outside}\n")
+    managed = homes.controller / ".claude" / "managed" / "CLAUDE.md"
+    managed.parent.mkdir()
+    managed.write_text("policy\n")
+    monkeypatch.setattr(MemoryService, "_get_managed_claude_md", staticmethod(lambda: managed))
+    (memory.parent / "policy-link.md").symlink_to(managed)
+    project = homes.controller / "project"
+    rules = project / ".claude" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "escape.md").symlink_to(outside)
+    await client.post(f"{API}/projects", json={"name": "p", "path": str(project)})
 
     read = await client.get(f"{API}/memory/file", params={"file_path": str(memory)})
     escape = await client.get(f"{API}/memory/file", params={"file_path": str(outside)})
     write = await client.put(f"{API}/memory/file", params={"file_path": str(tmp_path / "planted.md")},
                              json={"content": "x"})
     tree = await client.get(f"{API}/memory/imports", params={"file_path": str(memory)})
+    # V1 review: the managed file stays read-only by identity, and rules stay inside a registered project's folder
+    policy = [await client.put(f"{API}/memory/file", params={"file_path": str(path)}, json={"content": "x"})
+              for path in (memory.parent / "policy-link.md", managed.parent / ".." / "managed" / "CLAUDE.md")]
+    unregistered = await client.get(f"{API}/memory/rules", params={"project_path": str(tmp_path)})
+    listed = await client.get(f"{API}/memory/rules", params={"project_path": str(project)})
+    planted = await client.post(f"{API}/memory/rules", params={"project_path": str(project)},
+                                json={"name": "../../planted", "content": "x"})
 
     assert read.status_code == 200 and read.json()["content"].startswith("# memory")
     assert [escape.status_code, write.status_code] == [403, 403]
@@ -94,6 +117,13 @@ async def test_memory_routes_stay_inside_memory_files(client, homes, tmp_path):
     assert tree.status_code == 200
     assert tree.json()["tree"]["imports"][0]["error"] == "path_not_allowed"
     assert "private notes" not in tree.text
+    assert [r.status_code for r in policy] == [400, 400] and managed.read_text() == "policy\n"
+    # the service compares identities too, for callers that do not pass a real path
+    assert not MemoryService.save_memory_file(str(memory.parent / "policy-link.md"), "x")["success"]
+    assert not MemoryService.delete_memory_file(str(memory.parent / "policy-link.md"))["success"] and managed.exists()
+    assert unregistered.status_code == 403
+    assert listed.status_code == 200 and listed.json()["rules"] == [] and "private notes" not in listed.text
+    assert planted.status_code == 400 and not (project / "planted.md").exists()
 
 
 @pytest.mark.asyncio
@@ -101,18 +131,26 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     commands = homes.controller / ".claude" / "commands"
     commands.mkdir(parents=True, exist_ok=True)
     (commands / "ok.md").write_text("---\ndescription: ok\n---\nBody\n")
+    (homes.controller / "elsewhere.md").write_text("elsewhere body\n")
+    (commands / "link.md").symlink_to(homes.controller / "elsewhere.md")
     (homes.controller / ".claude" / "settings.json").write_text('{"secret": "value"}')
 
     victim = homes.controller / ".claude" / "victim.md"
     victim.write_text("keep\n")
 
     ok = await client.get(f"{API}/commands/user/ok.md")
+    listing = await client.get(f"{API}/commands")
+    via_link = await client.get(f"{API}/commands/user/link.md")
+    unregistered = await client.get(f"{API}/commands", params={"project_path": str(homes.controller)})
     escape = await client.get(f"{API}/commands/user/..%2Fsettings.json")
     update = await client.put(f"{API}/commands/user/..%2Fvictim.md", json={"content": "overwritten"})
     delete = await client.delete(f"{API}/commands/user/..%2Fvictim.md")
     create = await client.post(f"{API}/commands", json={"name": "..:planted", "scope": "user", "content": "x"})
 
     assert ok.status_code == 200
+    # V1 review: a symlink out of the folder is neither listed nor read, and a project must be registered
+    assert "elsewhere body" not in listing.text and via_link.status_code == 404
+    assert unregistered.status_code == 403
     assert escape.status_code == 404 and "value" not in escape.text
     # V2 review of #1738: writes and deletes stay inside the commands folder too
     assert [update.status_code, delete.status_code, create.status_code] == [404, 404, 400]

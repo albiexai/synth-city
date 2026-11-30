@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
+from app.utils.safe_paths import PathNotAllowed, allowed_path, real_path
 
 from app.utils.path_utils import (
     convert_path_to_folder_name,
@@ -53,6 +54,17 @@ class MemoryService:
         if project_path:
             return Path(project_path) / "CLAUDE.local.md"
         return Path.cwd() / "CLAUDE.local.md"
+
+    @classmethod
+    def _is_managed(cls, path: Path) -> bool:
+        """The managed policy file by canonical identity, so a symlink or `..` cannot reach it (#1738 review)."""
+        return real_path(path) == real_path(cls._get_managed_claude_md())
+
+    @staticmethod
+    def _rule_files(rules_dir: Path) -> List[Path]:
+        """Rule files whose real path stays inside the rules folder; a symlink out of it is skipped (#1738 review)."""
+        root = real_path(rules_dir)
+        return [f for f in sorted(rules_dir.rglob("*.md")) if real_path(f).is_relative_to(root)]
 
     @staticmethod
     def _get_rules_dir(project_path: Optional[str]) -> Path:
@@ -198,7 +210,7 @@ class MemoryService:
         # Rules directory
         rules_dir = cls._get_rules_dir(project_path)
         if rules_dir.exists():
-            for rule_file in sorted(rules_dir.rglob("*.md")):
+            for rule_file in cls._rule_files(rules_dir):
                 rel_path = rule_file.relative_to(rules_dir)
                 files.append(
                     {
@@ -273,7 +285,7 @@ class MemoryService:
         path = Path(file_path).expanduser()
 
         # Don't allow writing to managed path
-        if str(path) == str(cls._get_managed_claude_md()):
+        if cls._is_managed(path):
             return {
                 "success": False,
                 "error": "Cannot modify managed policy file",
@@ -310,7 +322,7 @@ class MemoryService:
         path = Path(file_path).expanduser()
 
         # Don't allow deleting managed path
-        if str(path) == str(cls._get_managed_claude_md()):
+        if cls._is_managed(path):
             return {
                 "success": False,
                 "error": "Cannot delete managed policy file",
@@ -356,7 +368,7 @@ class MemoryService:
         if not rules_dir.exists():
             return rules
 
-        for rule_file in sorted(rules_dir.rglob("*.md")):
+        for rule_file in cls._rule_files(rules_dir):
             rel_path = rule_file.relative_to(rules_dir)
             content = rule_file.read_text(encoding="utf-8")
             frontmatter, body = cls._parse_rule_frontmatter(content)
@@ -408,7 +420,10 @@ class MemoryService:
         rules_dir = cls._get_rules_dir(project_path)
         rules_dir.mkdir(parents=True, exist_ok=True)
 
-        rule_path = rules_dir / f"{name}.md"
+        try:
+            rule_path = allowed_path(str(rules_dir / f"{name}.md"), roots=[rules_dir], suffixes=(".md",))
+        except PathNotAllowed:
+            return {"success": False, "error": "path_not_allowed", "path": ""}
 
         # Build frontmatter if we have metadata
         frontmatter_parts = []

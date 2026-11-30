@@ -1,7 +1,7 @@
 """API endpoints for slash command management."""
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.models.schemas import (
     SlashCommand,
@@ -9,6 +9,7 @@ from app.models.schemas import (
     SlashCommandListResponse,
     SlashCommandUpdate,
 )
+from app.api.v1.deps import registered_project
 from app.services.command_service import CommandService
 
 router = APIRouter(prefix="/commands", tags=["Commands"])
@@ -16,7 +17,7 @@ router = APIRouter(prefix="/commands", tags=["Commands"])
 
 @router.get("", response_model=SlashCommandListResponse)
 async def list_commands(
-    project_path: Optional[str] = Query(None, description="Project path for project-scoped commands")
+    project_path: Optional[str] = Depends(registered_project)
 ):
     """
     List all commands from user and project scopes.
@@ -38,7 +39,7 @@ async def list_commands(
 async def get_command(
     scope: str,
     path: str,
-    project_path: Optional[str] = Query(None, description="Project path for project-scoped commands")
+    project_path: Optional[str] = Depends(registered_project)
 ):
     """
     Get a specific command by scope and path.
@@ -72,7 +73,7 @@ async def get_command(
 @router.post("", response_model=SlashCommand, status_code=201)
 async def create_command(
     command: SlashCommandCreate,
-    project_path: Optional[str] = Query(None, description="Project path for project-scoped commands")
+    project_path: Optional[str] = Depends(registered_project)
 ):
     """
     Create a new command.
@@ -107,7 +108,7 @@ async def update_command(
     scope: str,
     path: str,
     command: SlashCommandUpdate,
-    project_path: Optional[str] = Query(None, description="Project path for project-scoped commands")
+    project_path: Optional[str] = Depends(registered_project)
 ):
     """
     Update an existing command.
@@ -142,7 +143,7 @@ async def update_command(
 async def delete_command(
     scope: str,
     path: str,
-    project_path: Optional[str] = Query(None, description="Project path for project-scoped commands")
+    project_path: Optional[str] = Depends(registered_project)
 ):
     """
     Delete a command.

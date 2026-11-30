@@ -17,6 +17,7 @@ from ...models.schemas import (
 from ...utils.pattern_utils import validate_permission_pattern, migrate_deprecated_pattern
 from ...utils.safe_paths import PathNotAllowed, allowed_path, real_path
 from ...database import get_db
+from ...utils.path_utils import get_user_home
 from .deps import registered_project_paths, require_operator_for_file_access
 
 router = APIRouter(prefix="/config", tags=["config"])
@@ -76,10 +77,16 @@ async def get_raw_file_content(path: str = Query(..., description="File path to 
     """
     # Codebase audit 2026-11-30, WS-3 CRIT-1: only the configuration files this viewer lists (user and registered
     # projects), never an arbitrary path.
-    listed = [item["path"] for project in [None, *await registered_project_paths(db)]
+    projects = await registered_project_paths(db)
+    listed = [item["path"] for project in [None, *projects]
               for item in config_service.get_all_config_files(project)]
+    # A listed entry may be a symlink, so its target must also be a .json or .md file inside ~/.claude or a
+    # registered project; ~/.claude.json counts only as itself, never through a link (#1738 review).
+    claude_json = get_user_home() / ".claude.json"
     try:
         allowed = allowed_path(path, files=listed)
+        allowed_path(str(allowed), files=[] if claude_json.is_symlink() else [claude_json],
+                     roots=[get_user_home() / ".claude", *projects], suffixes=(".json", ".md"))
     except PathNotAllowed:
         raise HTTPException(status_code=403, detail="path_not_allowed") from None
     # Open the viewer's own listed path, never the request string (it is the same file, by real path).

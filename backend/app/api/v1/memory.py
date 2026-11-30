@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import registered_project_paths, require_operator_for_file_access
+from app.api.v1.deps import registered_project, registered_project_paths, require_operator_for_file_access
 from app.database import get_db
 from app.services.memory_service import MemoryService
 from app.utils.path_utils import get_user_home
@@ -142,7 +142,7 @@ class ImportTreeResponse(BaseModel):
 
 @router.get("/hierarchy", response_model=MemoryHierarchyResponse)
 async def get_memory_hierarchy(
-    project_path: Optional[str] = Query(None, description="Project path"),
+    project_path: Optional[str] = Depends(registered_project),
 ):
     """
     Get the memory file hierarchy.
@@ -209,7 +209,7 @@ async def delete_memory_file(
 
 @router.get("/rules", response_model=RulesListResponse)
 async def list_rules(
-    project_path: Optional[str] = Query(None, description="Project path"),
+    project_path: Optional[str] = Depends(registered_project),
 ):
     """
     List all rules in the .claude/rules/ directory.
@@ -225,7 +225,7 @@ async def list_rules(
 
 @router.post("/rules", response_model=SaveMemoryResponse)
 async def create_rule(
-    project_path: Optional[str] = Query(None, description="Project path"),
+    project_path: Optional[str] = Depends(registered_project),
     request: CreateRuleRequest = ...,
 ):
     """
@@ -249,13 +249,15 @@ async def create_rule(
 
 @router.get("/auto-memory", response_model=AutoMemoryListResponse)
 async def list_auto_memory(
-    project_path: str = Query(..., description="Absolute project path"),
+    project_path: Optional[str] = Depends(registered_project),
 ):
     """
     List auto-memory files for a project.
 
     Returns .md files from ~/.claude/projects/<encoded-path>/memory/.
     """
+    if not project_path:
+        raise HTTPException(status_code=422, detail="project_path is required")
     result = MemoryService.list_auto_memory(project_path)
     return AutoMemoryListResponse(**result)
 

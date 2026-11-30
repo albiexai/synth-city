@@ -13,7 +13,7 @@ from app.utils.path_utils import (
     get_claude_user_plugins_dir,
 )
 from app.utils.file_utils import read_json_file
-from app.utils.safe_paths import PathNotAllowed, allowed_path
+from app.utils.safe_paths import PathNotAllowed, allowed_path, real_path
 
 
 class CommandService:
@@ -212,7 +212,10 @@ class CommandService:
         commands = []
 
         # Recursively find all .md files
+        root = real_path(base_dir)
         for md_file in base_dir.rglob("*.md"):
+            if not real_path(md_file).is_relative_to(root):
+                continue  # a symlink out of the commands folder is not a command (#1738 review)
             try:
                 content = md_file.read_text(encoding="utf-8")
                 metadata, markdown_content = CommandService._parse_frontmatter(
