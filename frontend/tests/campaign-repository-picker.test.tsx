@@ -78,7 +78,7 @@ afterEach(() => {
 });
 
 describe("the picker", () => {
-  it("lists the campaign's repositories after All, from the campaign-wide read", async () => {
+  it("lists the campaign's repositories after All, from the campaign-wide read, and adds no Ask, Finish or other new control", async () => { // invariant
     serve();
     mount();
     const select = await picker();
@@ -86,9 +86,11 @@ describe("the picker", () => {
       ["All repositories in this campaign (2)", "o/a1", "o/a2"]);
     expect(select).toHaveValue("");
     await waitFor(() => expect(merged()).toHaveTextContent("41"));
+    // The picker adds no Ask, Finish or other new control.
+    expect(screen.queryByRole("button", { name: /ask|finish/i })).not.toBeInTheDocument();
   });
 
-  it("is not shown for a campaign of one repository, and no repository is requested", async () => {
+  it("is not shown for a campaign of one repository, and no repository is requested", async () => { // invariant
     const one = { ...whole, snapshot: snapshot(41, 63, [repoRow("o/a1", 63)]) };
     const fixture = serve(() => undefined, one);
     mount();
@@ -97,16 +99,10 @@ describe("the picker", () => {
     expect(fixture.requests.some((r) => r.query.has("repository"))).toBe(false);
   });
 
-  it("has no Ask, Finish or other new control", async () => {
-    serve();
-    mount();
-    await picker();
-    expect(screen.queryByRole("button", { name: /ask|finish/i })).not.toBeInTheDocument();
-  });
 });
 
 describe("selecting and clearing", () => {
-  it("selecting a repository keeps it in the URL, reads that repository and changes every section", async () => {
+  it("selecting a repository keeps it in the URL, reads that repository and changes every section", async () => { // invariant
     const fixture = serve();
     mount();
     fireEvent.change(await picker(), { target: { value: "o/a1" } });
@@ -119,7 +115,7 @@ describe("selecting and clearing", () => {
     expect(screen.getByRole("combobox", { name: "Repository" })).toHaveValue("o/a1");
   });
 
-  it("switching to another repository shows that repository's numbers", async () => {
+  it("switching to another repository shows that repository's numbers", async () => { // invariant
     serve();
     mount();
     const select = await picker();
@@ -130,7 +126,7 @@ describe("selecting and clearing", () => {
     expect(search()).toBe("?repository=o%2Fa2");
   });
 
-  it("clearing returns to the campaign, removes the parameter and keeps other parameters", async () => {
+  it("clearing returns to the campaign, removes the parameter and keeps other parameters", async () => { // invariant
     serve(() => undefined, whole, "/insights/retrospectives/41?x=1&repository=o/a1");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("30"));
@@ -140,7 +136,7 @@ describe("selecting and clearing", () => {
     expect(screen.getByRole("combobox", { name: "Repository" })).toHaveValue("");
   });
 
-  it("says that it is recalculating, and shows no other view's number, while the repository read is pending", async () => {
+  it("says that it is recalculating, and shows no other view's number, while the repository read is pending", async () => { // invariant
     let release: (response: Response) => void = () => undefined;
     const pending = new Promise<Response>((resolve) => { release = resolve; });
     serve((path, query) => (path === SNAPSHOT && query.get("repository") === "o/a1" ? pending : undefined));
@@ -156,14 +152,14 @@ describe("selecting and clearing", () => {
 });
 
 describe("a URL that names a repository", () => {
-  it("selects it on arrival, whatever its case", async () => {
+  it("selects it on arrival, whatever its case", async () => { // invariant
     serve(() => undefined, whole, "/insights/retrospectives/41?repository=O/A2");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("11"));
     expect(screen.getByRole("combobox", { name: "Repository" })).toHaveValue("o/a2");
   });
 
-  it("ignores a malformed value with a visible note, sends no repository request and shows the campaign", async () => {
+  it("ignores a malformed value with a visible note, sends no repository request and shows the campaign", async () => { // invariant
     const fixture = serve(() => undefined, whole, "/insights/retrospectives/41?repository=not-a-repository");
     mount();
     expect(await screen.findByText(/The repository in the address is not valid/)).toBeInTheDocument();
@@ -172,7 +168,7 @@ describe("a URL that names a repository", () => {
     expect(screen.getByRole("combobox", { name: "Repository" })).toHaveValue("");
   });
 
-  it("says when the campaign does not include the repository, and shows the whole campaign", async () => {
+  it("says when the campaign does not include the repository, and shows the whole campaign", async () => { // invariant
     serve(() => undefined, whole, "/insights/retrospectives/41?repository=o/zzz");
     mount();
     expect(await screen.findByText(/This campaign does not include o\/zzz\. Showing the whole campaign\./)).toBeInTheDocument();
@@ -182,7 +178,7 @@ describe("a URL that names a repository", () => {
 });
 
 describe("arriving from a repository filter", () => {
-  it("resolves the scope to its repository, selects it and replaces the address", async () => {
+  it("resolves the scope to its repository, selects it and replaces the address", async () => { // invariant
     const fixture = serve(() => undefined, whole, "/insights/retrospectives/41?scope_id=7");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("30"));
@@ -191,7 +187,7 @@ describe("arriving from a repository filter", () => {
     expect(fixture.requests.filter((r) => r.path === "factory/repositories/7")).toHaveLength(1);
   });
 
-  it("shows the whole campaign with a note when the scope cannot be resolved", async () => {
+  it("shows the whole campaign with a note when the scope cannot be resolved", async () => { // invariant
     serve((path) => (path === "factory/repositories/8" ? jsonResponse({ detail: "resource_not_found" }, 404) : undefined),
       whole, "/insights/retrospectives/41?scope_id=8");
     mount();
@@ -199,7 +195,7 @@ describe("arriving from a repository filter", () => {
     await waitFor(() => expect(merged()).toHaveTextContent("41"));
   });
 
-  it("does not read the repository detail when no filter named one", async () => {
+  it("does not read the repository detail when no filter named one", async () => { // invariant
     const fixture = serve();
     mount();
     await picker();
@@ -209,7 +205,7 @@ describe("arriving from a repository filter", () => {
 
 // Review 543 on 0562b6aa: a pending filter arrival, a transient outage against a membership refusal, and a picker whose
 // campaign-wide list is unavailable.
-describe("review 543: what the page shows while the repository is not yet known", () => {
+describe("review 543: what the page shows while the repository is not yet known", () => { // invariant
   it("a filtered arrival shows a resolving state, never the campaign-wide totals, until the repository is read", async () => {
     let release: (response: Response) => void = () => undefined;
     const pending = new Promise<Response>((resolve) => { release = resolve; });
@@ -300,7 +296,7 @@ describe("review 544: the snapshot time and the refresh of the filter lookup", (
     return path === SNAPSHOT && repo ? jsonResponse(later(repo)) : undefined;
   }, whole, url);
 
-  it("shows the time of the snapshot that supplied the figures, when selecting and when clearing", async () => {
+  it("shows the time of the snapshot that supplied the figures, when selecting and when clearing", async () => { // invariant
     serveLater("/insights/retrospectives/41");
     mount();
     const select = await picker();
@@ -313,14 +309,14 @@ describe("review 544: the snapshot time and the refresh of the filter lookup", (
     expect(shownAt()).toBe(AS_OF);
   });
 
-  it("shows the repository snapshot's time on arrival, although the campaign-wide read is older", async () => {
+  it("shows the repository snapshot's time on arrival, although the campaign-wide read is older", async () => { // invariant
     serveLater("/insights/retrospectives/41?repository=o/a1");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("30"));
     expect(shownAt()).toBe(AT_REPO);
   });
 
-  it("shows no snapshot time while the repository read is pending", async () => {
+  it("shows no snapshot time while the repository read is pending", async () => { // invariant
     serve((path, query) => (path === SNAPSHOT && query.get("repository") === "o/a1" ? new Promise<Response>(() => undefined) : undefined),
       whole, "/insights/retrospectives/41?repository=o/a1");
     mount();
@@ -328,7 +324,7 @@ describe("review 544: the snapshot time and the refresh of the filter lookup", (
     expect(shownAt()).toBeNull();
   });
 
-  it("a filter that resolves to a repository the campaign does not include says so and shows the whole campaign, with its own time", async () => {
+  it("a filter that resolves to a repository the campaign does not include says so and shows the whole campaign, with its own time", async () => { // invariant
     serve((path) => (path === "factory/repositories/9" ? jsonResponse(detail("o", "zzz", 9)) : undefined), whole,
       "/insights/retrospectives/41?scope_id=9");
     mount();
@@ -338,7 +334,7 @@ describe("review 544: the snapshot time and the refresh of the filter lookup", (
     expect(screen.getByRole("combobox", { name: "Repository" })).toHaveValue("");
   });
 
-  it("Refresh reads the filter lookup again, and shows the scoped figures before the automatic retry", async () => {
+  it("Refresh reads the filter lookup again, and shows the scoped figures before the automatic retry", async () => { // invariant
     let failing = true;
     const fixture = serve((path) => (path === "factory/repositories/7" && failing ? jsonResponse({ detail: "unavailable" }, 503) : undefined),
       whole, "/insights/retrospectives/41?scope_id=7");
@@ -353,17 +349,18 @@ describe("review 544: the snapshot time and the refresh of the filter lookup", (
   });
 });
 
-describe("team-wide fields", () => {
-  it("marks cost as team-wide for a repository, and says why", async () => {
+describe("team-wide fields", () => { // invariant
+  it("marks cost as team-wide for a repository and says why, and shows no team-wide tag and no note for the whole campaign", async () => {
     serve(() => undefined, whole, "/insights/retrospectives/41?repository=o/a1");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("30"));
     const cost = within(tiles()).getByText("Cost so far (API-equivalent)").closest("div")!;
     expect(cost).toHaveTextContent(/team-wide, not split by repository/);
     expect(screen.getByText(/Cost and Agent Mail stay team-wide: they belong to members, not repositories/)).toBeInTheDocument();
-  });
+    cleanup();
+    resetFactoryReads();
 
-  it("shows no team-wide tag and no note for the whole campaign", async () => {
+    // The whole campaign shows no team-wide tag and no note.
     serve();
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("41"));
@@ -372,7 +369,7 @@ describe("team-wide fields", () => {
   });
 });
 
-describe("a finished campaign", () => {
+describe("a finished campaign", () => { // invariant
   it("says that the repository view is not stored and still lets the Director clear the choice", async () => {
     const finished = { ...whole, source: "frozen", campaign: { ...header, status: "finished", finished_at: "2026-11-27T09:00:00" } };
     const unavailable = { schema_version: 1, source: "unavailable", frozen_at: null, snapshot: null, reason: "repository_view_not_stored",
@@ -389,7 +386,7 @@ describe("a finished campaign", () => {
 });
 
 describe("reads", () => {
-  it("Refresh reads the campaign and the repository again", async () => {
+  it("Refresh reads the campaign and the repository again", async () => { // invariant
     const fixture = serve(() => undefined, whole, "/insights/retrospectives/41?repository=o/a1");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("30"));
@@ -399,7 +396,7 @@ describe("reads", () => {
     await waitFor(() => expect([count(true), count(false)]).toEqual([before[0] + 1, before[1] + 1]));
   });
 
-  it("reads the repository snapshot every 15 seconds, like the campaign snapshot, not every 5", async () => {
+  it("reads the repository snapshot every 15 seconds, like the campaign snapshot, not every 5", async () => { // invariant
     vi.useFakeTimers();
     const fixture = serve(() => undefined, whole, "/insights/retrospectives/41?repository=o/a1");
     mount();

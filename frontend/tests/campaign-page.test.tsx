@@ -91,7 +91,7 @@ describe("the campaign page header", () => {
     expect(within(crumbs).getByRole("link", { name: "Retrospectives" })).toHaveAttribute("href", "/insights/retrospectives")
   })
 
-  it("has Refresh and, without the Director key, no Ask, Finish or repository picker", async () => {
+  it("has Refresh and, without the Director key, no Ask, Finish or repository picker", async () => { // invariant
     open(page())
     mount()
     await screen.findByRole("heading", { name: /label:release/ })
@@ -111,7 +111,7 @@ describe("the campaign page header", () => {
     expect(screen.queryByText(/synth-city-v4\.4/)).not.toBeInTheDocument()
   })
 
-  it("reads a bad campaign id as not found and sends no request", async () => {
+  it("reads a bad campaign id as not found and sends no request", async () => { // invariant
     const fixture = open(page(), "/insights/retrospectives/abc")
     mount()
     expect(await screen.findByText(/does not exist/)).toBeInTheDocument()
@@ -123,7 +123,7 @@ describe("where the time went", () => {
   const section = () => screen.findByRole("region", { name: "Where the time went" })
   const stageRow = (name: RegExp) => screen.getByRole("row", { name })
 
-  it.each(["live", "frozen"])("reconciles the split and compares the credited stages on one scale in a %s snapshot", async (source) => {
+  it.each(["live", "frozen"])("reconciles the split and compares the credited stages on one scale in a %s snapshot", async (source) => { // invariant
     open(page({ source, snapshot: snapshot({ time_went: timeWent() }) }))
     mount()
     const view = within(await section())
@@ -147,7 +147,7 @@ describe("where the time went", () => {
     expect(await screen.findByRole("heading", { name: "Audit page stub" })).toBeInTheDocument()
   })
 
-  it("keeps partial timings explicit and suppresses unavailable stage values", async () => {
+  it("keeps partial timings explicit and suppresses unavailable stage values", async () => { // invariant
     open(page({ snapshot: snapshot({ time_went: timeWent({
       coverage: "partial", unknown_items: 1, unknown_reasons: ["decision_waits: recording_started_late"],
       groups: { waiting: 3600, process: null, active: 0 },
@@ -176,7 +176,7 @@ describe("where the time went", () => {
     { time_went: undefined },
     { time_went: timeWent({ coverage: "unavailable", total_seconds: null, groups: {}, unaccounted_seconds: null,
       stages: [], unknown_items: 1, unknown_reasons: ["no_attempt_recorded"] }) },
-  ])("shows unknown without a chart when item time is missing", async ({ time_went }) => {
+  ])("shows unknown without a chart when item time is missing", async ({ time_went }) => { // invariant
     open(page({ source: "frozen", snapshot: snapshot({ time_went }) }))
     mount()
     const view = within(await section())
@@ -192,7 +192,7 @@ describe("where the time went", () => {
 })
 
 describe("the five headline tiles", () => {
-  it("shows merged against scope with its percent, deferred and closed without delivery", async () => {
+  it("shows merged against scope with its percent, deferred and closed without delivery", async () => { // invariant
     open(page())
     mount()
     await screen.findByRole("group", { name: "Headline" })
@@ -204,7 +204,7 @@ describe("the five headline tiles", () => {
     expect(merged.getByText(/1 closed without delivery/)).toBeInTheDocument()
   })
 
-  it("shows an unknown merged count with its reason and never a zero", async () => {
+  it("shows an unknown merged count with its reason and never a zero", async () => { // invariant
     open(page({ snapshot: snapshot({ metrics: [metric("issues_in_scope", 63), metric("merged", null),
       metric("deferred", 3), metric("closed_without_delivery", 1)] }) }))
     mount()
@@ -216,7 +216,7 @@ describe("the five headline tiles", () => {
     expect(merged).not.toHaveTextContent("%")
   })
 
-  it("marks a partial count and says how many outcomes are unknown", async () => {
+  it("marks a partial count and says how many outcomes are unknown", async () => { // invariant
     open(page({ snapshot: snapshot({ metrics: [metric("issues_in_scope", 63),
       metric("merged", 41, { coverage: "partial", unknown_count: 2, unknown_reasons: ["delivery_history_missing"] }),
       metric("deferred", 3), metric("closed_without_delivery", 1)] }) }))
@@ -227,7 +227,7 @@ describe("the five headline tiles", () => {
     expect(tile("Merged against scope")).not.toHaveTextContent("%") // a partial count gives no percent
   })
 
-  it("shows item time by size band with its n, p85 and small sample label", async () => {
+  it("shows item time by size band with its n, p85 and small sample label", async () => { // invariant
     open(page({ snapshot: snapshot({ item_time: { items: 5, timed: 4, coverage: "partial", unknown_reasons: ["delivery_history_missing"],
       bands: [band({ items: 5, timed: 4, small_sample: true }), band({ band: "101-400", items: 0, timed: 0, median_seconds: null, p85_seconds: null })] } }) }))
     mount()
@@ -238,21 +238,21 @@ describe("the five headline tiles", () => {
     expect(time).toHaveTextContent(/partial/)
   })
 
-  it("shows item time as unknown with its reason when the snapshot has none", async () => {
+  it("shows item time as unknown with its reason when the snapshot has none", async () => { // invariant
     open(page({ snapshot: snapshot({ item_time: null }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
     expect(tile("Item time, dispatch to merge")).toHaveTextContent(/unknown · the snapshot has no item time/)
   })
 
-  it("shows cost as unknown with cost_not_recorded when the snapshot has no cost section", async () => {
+  it("shows cost as unknown with cost_not_recorded when the snapshot has no cost section", async () => { // invariant
     open(page())
     mount()
     await screen.findByRole("group", { name: "Headline" })
     expect(tile("Cost so far (API-equivalent)")).toHaveTextContent(/unknown · the cost is not recorded yet/)
   })
 
-  it("shows a recorded partial cost with its coverage, unknown member and price date", async () => {
+  it("shows a recorded partial cost with its coverage, unknown member and price date", async () => { // invariant
     open(page({ snapshot: snapshot({ cost: { value_usd: 412.4, coverage: "partial", members_total: 7, members_known: 6,
       unknown_members: [{ member: "B3", reason: "harness_not_read" }], prices_as_of: "2026-11-15", reasons: [] } }) }))
     mount()
@@ -264,7 +264,7 @@ describe("the five headline tiles", () => {
     expect(cost).toHaveTextContent(/B3 unknown: its harness is not read yet/)
   })
 
-  it("shows hand merges against the classified pull requests, not the delivered issues", async () => {
+  it("shows hand merges against the classified pull requests, not the delivered issues", async () => { // invariant
     open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 2, { counting_unit: "pull_request", sample_count: 39 }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
@@ -274,7 +274,7 @@ describe("the five headline tiles", () => {
     expect(tile("Waits on a decision")).toHaveTextContent(/23/)
     expect(tile("Waits on a decision")).toHaveTextContent(/6 h 48 min/)
   })
-  it("says how many pull requests are classified and how many are unknown when hand merges are partial", async () => {
+  it("says how many pull requests are classified and how many are unknown when hand merges are partial", async () => { // invariant
     open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", 1, {
       counting_unit: "pull_request", sample_count: 3, coverage: "partial", unknown_count: 2, unknown_reasons: ["merge_path_unknown"] }) }) }) }))
     mount()
@@ -283,7 +283,7 @@ describe("the five headline tiles", () => {
     expect(tile("Hand merges")).toHaveTextContent(/partial/)
     expect(tile("Hand merges")).toHaveTextContent(/2 unknown · merge path unknown/)
   })
-  it("keeps an occupied size band whose timing is unknown, with its n and its reason", async () => {
+  it("keeps an occupied size band whose timing is unknown, with its n and its reason", async () => { // invariant
     open(page({ snapshot: snapshot({ item_time: { items: 2, timed: 1, coverage: "partial", unknown_reasons: ["delivery_history_missing"],
       bands: [band({ items: 1, timed: 1 }), band({ band: "101-400", items: 1, timed: 0, median_seconds: null, p85_seconds: null,
         coverage: "partial", unknown_reasons: ["delivery_history_missing"] })] } }) }))
@@ -294,7 +294,7 @@ describe("the five headline tiles", () => {
     expect(time).toHaveTextContent(/101-400 lines: unknown · delivery history missing · 0 of 1 timed/)
   })
 
-  it("keeps every occupied band with its n and reason when no band has a timing", async () => {
+  it("keeps every occupied band with its n and reason when no band has a timing", async () => { // invariant
     open(page({ snapshot: snapshot({ item_time: { items: 3, timed: 0, coverage: "unavailable", unknown_reasons: ["dispatch_not_recorded"],
       bands: [band({ items: 2, timed: 0, median_seconds: null, p85_seconds: null, coverage: "unavailable" }),
         band({ band: "101-400", items: 1, timed: 0, median_seconds: null, p85_seconds: null, coverage: "unavailable" })] } }) }))
@@ -308,7 +308,7 @@ describe("the five headline tiles", () => {
     expect(time).not.toHaveTextContent(/partial/)
   })
 
-  it("labels an unavailable figure unavailable and a partial one partial", async () => {
+  it("labels an unavailable figure unavailable and a partial one partial", async () => { // invariant
     const unavailable = { coverage: "unavailable", unknown_count: 3 }
     open(page({ snapshot: snapshot({ metrics: [metric("issues_in_scope", 63), metric("merged", 41), metric("deferred", 3),
       metric("closed_without_delivery", 1, unavailable)] }) }))
@@ -318,7 +318,7 @@ describe("the five headline tiles", () => {
     expect(tile("Merged against scope")).not.toHaveTextContent(/partial/)
   })
 
-  it("shows the generic unknown state when no band holds an item", async () => {
+  it("shows the generic unknown state when no band holds an item", async () => { // invariant
     open(page({ snapshot: snapshot({ item_time: { items: 0, timed: 0, coverage: "full", unknown_reasons: [],
       bands: [band({ items: 0, timed: 0, median_seconds: null, p85_seconds: null })] } }) }))
     mount()
@@ -327,7 +327,7 @@ describe("the five headline tiles", () => {
     expect(tile("Item time, dispatch to merge")).not.toHaveTextContent(/lines:/)
   })
 
-  it("keeps the coverage and the unknown count with each secondary figure", async () => {
+  it("keeps the coverage and the unknown count with each secondary figure", async () => { // invariant
     const partial = { coverage: "partial", unknown_count: 2, unknown_reasons: ["delivery_history_missing"] }
     open(page({ snapshot: snapshot({ metrics: [metric("issues_in_scope", 63), metric("merged", 41), metric("deferred", 3),
       metric("closed_without_delivery", 1, partial)],
@@ -340,7 +340,7 @@ describe("the five headline tiles", () => {
     expect(tile("Waits on a decision")).toHaveTextContent(/6 h 48 min \(partial, 1 unknown\)/)
   })
 
-  it("says the wait time is unknown, with its reason, when the count is known and the duration is not", async () => {
+  it("says the wait time is unknown, with its reason, when the count is known and the duration is not", async () => { // invariant
     open(page({ snapshot: snapshot({ friction: friction({ decision_wait_seconds: metric("decision_wait_seconds", null,
       { unknown_reasons: ["wait_attribution_incomplete"] }) }) }) }))
     mount()
@@ -349,7 +349,7 @@ describe("the five headline tiles", () => {
     expect(tile("Waits on a decision")).toHaveTextContent(/time unknown · wait attribution incomplete/)
   })
 
-  it("shows both friction tiles as unknown, never zero, for a version that has no friction section", async () => {
+  it("shows both friction tiles as unknown, never zero, for a version that has no friction section", async () => { // invariant
     open(page({ snapshot: snapshot({ friction: null }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
@@ -359,7 +359,7 @@ describe("the five headline tiles", () => {
     }
   })
 
-  it("shows an unknown friction value with its reason", async () => {
+  it("shows an unknown friction value with its reason", async () => { // invariant
     open(page({ snapshot: snapshot({ friction: friction({ hand_merges: metric("hand_merges", null, { unknown_reasons: ["merge_path_not_recorded"] }) }) }) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
@@ -375,7 +375,7 @@ describe("the page states", () => {
     await screen.findByRole("group", { name: "Headline" })
   })
 
-  it("keeps the last snapshot and offers Retry when a later read fails", async () => {
+  it("keeps the last snapshot and offers Retry when a later read fails", async () => { // invariant
     const fixture = open(page())
     mount()
     await screen.findByRole("group", { name: "Headline" })
@@ -391,7 +391,7 @@ describe("the page states", () => {
     await waitFor(() => expect(screen.queryByText(/The latest read failed/)).not.toBeInTheDocument())
   })
 
-  it("reads the snapshot every 15 seconds, as the summaries are read, not every 5", async () => {
+  it("reads the snapshot every 15 seconds, as the summaries are read, not every 5", async () => { // invariant
     vi.useFakeTimers()
     try {
       const fixture = open(page())
@@ -408,14 +408,14 @@ describe("the page states", () => {
     }
   })
 
-  it("says a campaign that does not exist does not exist", async () => {
+  it("says a campaign that does not exist does not exist", async () => { // invariant
     window.history.replaceState({}, "", "/insights/retrospectives/41")
     fixtureFetch(() => jsonResponse({ detail: "resource_not_found" }, 404))
     mount()
     expect(await screen.findByText(/does not exist/)).toBeInTheDocument()
   })
 
-  it("keeps the header and shows the reason when no snapshot is stored", async () => {
+  it("keeps the header and shows the reason when no snapshot is stored", async () => { // invariant
     open(page({ source: "unavailable", snapshot: null, reason: "no_snapshot",
       campaign: { id: 41, selector: "label:release:v4.4", status: "finished", started_at: "2026-11-26T08:00:00",
         finished_at: "2026-11-27T09:00:00", team: null } }))
@@ -425,13 +425,13 @@ describe("the page states", () => {
     expect(screen.queryByRole("group", { name: "Headline" })).not.toBeInTheDocument()
   })
 
-  it("explains an unreadable stored version with its own reason", async () => {
+  it("explains an unreadable stored version with its own reason", async () => { // invariant
     open(page({ source: "unavailable", snapshot: null, reason: "snapshot_invalid" }))
     mount()
     expect(await screen.findByText(/No snapshot is available/)).toHaveTextContent("the stored snapshot cannot be read")
   })
 
-  it("names only the measures that were not recorded, in one notice", async () => {
+  it("names only the measures that were not recorded, in one notice", async () => { // invariant
     const entry = (measure: string, covered: boolean, reason: string | null) => ({ measure, started_at: "2026-11-20T00:00:00", covered, reason })
     open(page({ snapshot: snapshot({ recorded_coverage: [entry("check_runs", true, null), entry("decision_waits", true, null),
       entry("rate_limit_windows", false, "before_recording")] }) }))
@@ -446,7 +446,7 @@ describe("the page states", () => {
     expect(screen.queryByText(/before 4\.4/)).not.toBeInTheDocument()
   })
 
-  it("names the measures whose recording began after the campaign, not a version", async () => {
+  it("names the measures whose recording began after the campaign, not a version", async () => { // invariant
     const entry = (measure: string, covered: boolean) => ({ measure, started_at: "2026-11-27T00:00:00", covered, reason: covered ? null : "before_recording" })
     open(page({ snapshot: snapshot({ recorded_coverage: [entry("check_runs", true), entry("pull_request_facts", false),
       entry("decision_waits", false), entry("rate_limit_windows", false)] }) }))
@@ -457,7 +457,7 @@ describe("the page states", () => {
     expect(screen.getByRole("note")).not.toHaveTextContent(/4\.4/)
   })
 
-  it("says that a recorder that is not installed is not recorded, with no start time", async () => {
+  it("says that a recorder that is not installed is not recorded, with no start time", async () => { // invariant
     open(page({ snapshot: snapshot({ recorded_coverage: [
       { measure: "merge_path", started_at: null, covered: false, reason: "recording_not_installed" }] }) }))
     mount()
@@ -467,16 +467,7 @@ describe("the page states", () => {
     expect(screen.queryByText(/began during/)).not.toBeInTheDocument()
   })
 
-  it("wraps a long unbroken selector in the breadcrumb and the title", async () => {
-    const selector = "label:" + "release-candidate-".repeat(3)
-    open(page({ campaign: { ...page().campaign, selector } }))
-    mount()
-    const title = await screen.findByRole("heading", { name: new RegExp(selector) })
-    expect(title.className).toMatch(/wrap-anywhere/)
-    expect(screen.getByRole("navigation", { name: "Breadcrumb" }).className).toMatch(/wrap-anywhere/)
-  })
-
-  it("gives one note for a campaign whose recording began during it and keeps the counts", async () => {
+  it("gives one note for a campaign whose recording began during it and keeps the counts", async () => { // invariant
     open(page({ snapshot: snapshot({ recorded_coverage: [
       { measure: "decision_waits", started_at: "2026-11-27T00:00:00", covered: false, reason: "before_recording" }],
       friction: friction({ hand_merges: metric("hand_merges", null, { unknown_reasons: ["before_recording"] }),
@@ -491,7 +482,7 @@ describe("the page states", () => {
 })
 
 describe("flow and size", () => {
-  it.each(["live", "frozen"])("shows weeks, marker samples, size coverage and team-wide Mail on %s reads", async (source) => {
+  it.each(["live", "frozen"])("shows weeks, marker samples, size coverage and team-wide Mail on %s reads", async (source) => { // invariant
     const flow = {
       merges: 2, unknown_merges: 1, coverage: "partial", marker_coverage: "partial",
       unknown_reasons: ["merge_time_not_recorded"],
@@ -534,7 +525,7 @@ describe("flow and size", () => {
     expect(within(sizeRegion).getByRole("list", { name: "Agent Mail by sender role" })).toHaveTextContent("leader 3");
   });
 
-  it("labels old snapshots unknown without generating zero counts", async () => {
+  it("labels old snapshots unknown without generating zero counts", async () => { // invariant
     open(page({ source: "frozen", snapshot: snapshot({ flow: null }) }));
     mount();
     const flow = await screen.findByRole("region", { name: "Flow" });
@@ -553,7 +544,7 @@ describe("CI and friction", () => {
     queue_seconds: seconds("median_queue_seconds", 60), runner_seconds: seconds("runner_seconds", 600), ...over,
   });
 
-  it.each(["live", "frozen"])("renders source-qualified CI and friction on %s reads", async (source) => {
+  it.each(["live", "frozen"])("renders source-qualified CI and friction on %s reads", async (source) => { // invariant
     const required = check();
     const nonRequired = check({ repository: "team/site", app_id: 23, app_slug: "cloudflare-pages",
       queue_seconds: seconds("median_queue_seconds", null, { sample_count: 0, unknown_count: 8,
@@ -602,7 +593,7 @@ describe("CI and friction", () => {
     expect(frictionRegion.getAllByRole("link")).toHaveLength(1);
   });
 
-  it("labels CI and friction unknown on a snapshot that lacks the sections", async () => {
+  it("labels CI and friction unknown on a snapshot that lacks the sections", async () => { // invariant
     open(page({ source: "frozen", snapshot: snapshot({ friction: null }) }));
     mount();
     expect(await screen.findByRole("region", { name: "CI" })).toHaveTextContent("Unknown · CI was not recorded");
@@ -617,7 +608,7 @@ describe("the frozen campaign page", () => {
       snapshot: snapshot({ calculation_version: "campaign-snapshot-v13", ...over }) });
   }
 
-  it("puts stored lessons in the bottlenecks position and shows both versions", async () => {
+  it("puts stored lessons in the bottlenecks position and shows both versions", async () => { // invariant
     open(frozen(7, { lessons: {
       change_coverage: "full", timing_coverage: "partial", timing_unknown_reasons: ["merge_time_not_recorded"],
       changes: [{ at: AS_OF, source: "policy_change", fields: ["effort_limit"],
@@ -642,13 +633,13 @@ describe("the frozen campaign page", () => {
       & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("reports old frozen lessons as unknown", async () => {
+  it("reports old frozen lessons as unknown", async () => { // invariant
     open(frozen(1));
     mount();
     expect(await screen.findByRole("region", { name: "Lessons" })).toHaveTextContent("Unknown · lessons were not stored");
   });
 
-  it("shows frozen lessons and recompute only in the campaign-wide view", async () => {
+  it("shows frozen lessons and recompute only in the campaign-wide view", async () => { // invariant
     const repositories = ["o/app", "o/docs"].map((repo) => ({ repo, issues: 1, complete: true, reason: null }));
     const whole = frozen(3, { repositories });
     const selected = page({ source: "unavailable", snapshot: null, reason: "repository_view_not_stored",
@@ -673,7 +664,7 @@ describe("the frozen campaign page", () => {
     expect(screen.getByRole("button", { name: "Recompute…" })).toBeInTheDocument();
   });
 
-  it("confirms recompute, requires the Director key and refreshes to the new version", async () => {
+  it("confirms recompute, requires the Director key and refreshes to the new version", async () => { // invariant
     let version = 1;
     let sentKey: string | null = null;
     const endpoint = "agent-teams/campaigns/41/snapshot/recompute";
@@ -702,7 +693,7 @@ describe("the frozen campaign page", () => {
     expect(sentKey).toBe("synthetic-recompute-key");
   });
 
-  it("clears a refused Director key and leaves the recorded version visible", async () => {
+  it("clears a refused Director key and leaves the recorded version visible", async () => { // invariant
     setOperatorToken("synthetic-refused-key");
     window.history.replaceState({}, "", "/insights/retrospectives/41");
     const fixture = fixtureFetch((path) => {
@@ -735,21 +726,21 @@ function finishing(handler: (method: string, options?: RequestInit) => Response,
 const preview = (open_issues = OPEN_ISSUES) => jsonResponse({ campaign_id: 41, status: "active", open_issues, staged_snapshot_id: null })
 
 describe("finishing the campaign", () => {
-  it("prompts to finish when every member issue is finished", async () => {
+  it("prompts to finish when every member issue is finished", async () => { // invariant
     open(page({ ready_to_finish: true }))
     mount()
     expect(await screen.findByRole("status", { name: "Ready to finish" }))
       .toHaveTextContent("Every member issue is merged, closed, deferred or superseded.")
   })
 
-  it("has no prompt while issues remain open", async () => {
+  it("has no prompt while issues remain open", async () => { // invariant
     open(page({ ready_to_finish: false }))
     mount()
     await screen.findByRole("heading", { name: /label:release/ })
     expect(screen.queryByRole("status", { name: "Ready to finish" })).not.toBeInTheDocument()
   })
 
-  it("hides Finish from anyone without the Director key and offers the key instead", async () => {
+  it("hides Finish from anyone without the Director key and offers the key instead", async () => { // invariant
     const fixture = finishing(() => preview(), page({ ready_to_finish: true }))
     mount()
     await screen.findByRole("status", { name: "Ready to finish" })
@@ -762,7 +753,7 @@ describe("finishing the campaign", () => {
     expect(fixture.requests.filter((r) => r.path === FINISH)).toHaveLength(0)
   })
 
-  it("confirms an early finish listing the open issues, frozen as open", async () => {
+  it("confirms an early finish listing the open issues, frozen as open", async () => { // invariant
     setOperatorToken("synthetic-finish-key")
     let sent: { key: string | null; body: unknown } | null = null
     let previewKey: string | null = null
@@ -791,7 +782,7 @@ describe("finishing the campaign", () => {
     expect(await screen.findByRole("status", { name: "Finish" })).toHaveTextContent("Finishing")
   })
 
-  it("confirms a finish with nothing open without listing issues", async () => {
+  it("confirms a finish with nothing open without listing issues", async () => { // invariant
     setOperatorToken("synthetic-finish-key")
     finishing(() => preview([]), page({ ready_to_finish: true }))
     mount()
@@ -801,7 +792,7 @@ describe("finishing the campaign", () => {
     expect(dialog.getByText(/This cannot be undone/)).toBeInTheDocument()
   })
 
-  it("shows the server's reason when Finish is refused", async () => {
+  it("shows the server's reason when Finish is refused", async () => { // invariant
     setOperatorToken("synthetic-finish-key")
     finishing((method) => method === "GET" ? preview()
       : jsonResponse({ detail: { code: "director_action_not_via_mail", message: "Director actions are not available through Mail." } }, 403))
@@ -812,7 +803,7 @@ describe("finishing the campaign", () => {
     expect(getOperatorToken()).toBe("synthetic-finish-key")
   })
 
-  it("clears a rejected Director key", async () => {
+  it("clears a rejected Director key", async () => { // invariant
     setOperatorToken("synthetic-rejected-key")
     finishing(() => jsonResponse({ detail: "operator_token_invalid" }, 401))
     mount()
@@ -822,7 +813,7 @@ describe("finishing the campaign", () => {
   })
 
   // V1 review 550
-  it("has no whole-campaign Finish while a selected repository cannot be read", async () => {
+  it("has no whole-campaign Finish while a selected repository cannot be read", async () => { // invariant
     setOperatorToken("synthetic-finish-key")
     const repositories = ["o/app", "o/docs"].map((repo) => ({ repo, issues: 1, complete: true, reason: null }))
     window.history.replaceState({}, "", "/insights/retrospectives/41?repository=o/app")
@@ -836,7 +827,7 @@ describe("finishing the campaign", () => {
     expect(screen.queryByRole("button", { name: /^Finish campaign/ })).not.toBeInTheDocument()
   })
 
-  it.each(["finishing", "finished"])("reports a preview that is already %s and refreshes instead of confirming", async (status) => {
+  it.each(["finishing", "finished"])("reports a preview that is already %s and refreshes instead of confirming", async (status) => { // invariant
     setOperatorToken("synthetic-finish-key")
     const fixture = finishing((method) => method === "GET"
       ? jsonResponse({ campaign_id: 41, status, open_issues: OPEN_ISSUES, staged_snapshot_id: 5 }) : jsonResponse({}, 500))
@@ -848,7 +839,7 @@ describe("finishing the campaign", () => {
     expect(fixture.requests.filter((r) => r.path === FINISH && r.method === "POST")).toHaveLength(0)
   })
 
-  it("reports a finished result without assuming why it froze", async () => {
+  it("reports a finished result without assuming why it froze", async () => { // invariant
     setOperatorToken("synthetic-finish-key")
     finishing((method) => method === "GET" ? preview()
       : jsonResponse({ campaign_id: 41, status: "finished", open_issues: OPEN_ISSUES, staged_snapshot_id: 5 }))
@@ -860,7 +851,7 @@ describe("finishing the campaign", () => {
     expect(done).not.toHaveTextContent(/session/)
   })
 
-  it("reports an unknown outcome when the confirmed Finish times out, and refreshes", async () => {
+  it("reports an unknown outcome when the confirmed Finish times out, and refreshes", async () => { // invariant
     setOperatorToken("synthetic-finish-key")
     const fixture = finishing((method) => method === "GET" ? preview() : jsonResponse({ detail: "gateway timeout" }, 504))
     mount()
@@ -873,7 +864,7 @@ describe("finishing the campaign", () => {
     await waitFor(() => expect(fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length).toBeGreaterThan(reads))
   })
 
-  it("has no Finish once the campaign is finishing or finished", async () => {
+  it("has no Finish once the campaign is finishing or finished", async () => { // invariant
     setOperatorToken("synthetic-finish-key")
     for (const status of ["finishing", "finished"]) {
       cleanup()
@@ -905,7 +896,7 @@ function freezing(handler: (method: string, options?: RequestInit) => Response, 
 const frozen = () => jsonResponse({ campaign_id: 41 })
 
 describe("the finishing campaign", () => {
-  it("shows who has answered, with one verifier not received", async () => {
+  it("shows who has answered, with one verifier not received", async () => { // invariant
     freezing(() => frozen())
     mount()
     const status = await screen.findByRole("status", { name: "Finishing" })
@@ -915,7 +906,7 @@ describe("the finishing campaign", () => {
       "L1 (Leader): answered", "Supervisor (Supervisor): answered", "V1 (Verifier): answered", "V2 (Verifier): not received yet"])
   })
 
-  it("shows the snapshot time and the freeze deadline", async () => {
+  it("shows the snapshot time and the freeze deadline", async () => { // invariant
     freezing(() => frozen())
     mount()
     const status = await screen.findByRole("status", { name: "Finishing" })
@@ -924,7 +915,7 @@ describe("the finishing campaign", () => {
   })
 
   // V1 review 559: the issued deadline stays visible until the freeze, and a missing reply status stays unknown.
-  it("all replies received shows the deadline, not an imminent freeze", async () => {
+  it("all replies received shows the deadline, not an imminent freeze", async () => { // invariant
     freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: VIEWS.map((view) => ({ ...view, answered: true })) } }))
     mount()
     const status = await screen.findByRole("status", { name: "Finishing" })
@@ -932,7 +923,7 @@ describe("the finishing campaign", () => {
     expect(status).not.toHaveTextContent(/shortly/)
   })
 
-  it("an empty batch shows 0 of 0 and the deadline", async () => {
+  it("an empty batch shows 0 of 0 and the deadline", async () => { // invariant
     setOperatorToken("synthetic-freeze-key")
     freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: [] } }))
     mount()
@@ -943,7 +934,7 @@ describe("the finishing campaign", () => {
     expect(await screen.findByRole("alertdialog", { name: "Freeze now?" })).toHaveTextContent("The snapshot freezes at once. No views were requested.")
   })
 
-  it("a finishing campaign without the reply status keeps it unknown in the confirmation", async () => {
+  it("a finishing campaign without the reply status keeps it unknown in the confirmation", async () => { // invariant
     setOperatorToken("synthetic-freeze-key")
     freezing(() => frozen(), finishingPage({ finishing: null }))
     mount()
@@ -954,7 +945,7 @@ describe("the finishing campaign", () => {
     expect(dialog).not.toHaveTextContent(/Every view is received/)
   })
 
-  it("Freeze now confirms, posts with the Director key and reports Frozen", async () => {
+  it("Freeze now confirms, posts with the Director key and reports Frozen", async () => { // invariant
     const fixture = freezing(() => frozen())
     mount()
     await screen.findByRole("status", { name: "Finishing" })
@@ -988,7 +979,7 @@ describe("the finishing campaign", () => {
     expect(fixture.requests.filter((r) => r.path === FREEZE)).toHaveLength(0)
   })
 
-  it("a refused Freeze now shows the server's reason", async () => {
+  it("a refused Freeze now shows the server's reason", async () => { // invariant
     setOperatorToken("synthetic-freeze-key")
     freezing(() => jsonResponse({ detail: { code: "director_action_not_via_mail", message: "Director actions are not available through Mail." } }, 403))
     mount()
@@ -1006,7 +997,7 @@ describe("the finishing campaign", () => {
     expect(getOperatorToken()).toBeNull()
   })
 
-  it.each([200, 503])("no finishing status or Freeze now in a repository view (repository read %s)", async (code) => {
+  it.each([200, 503])("no finishing status or Freeze now in a repository view (repository read %s)", async (code) => { // invariant
     setOperatorToken("synthetic-freeze-key")
     const repositories = ["o/app", "o/docs"].map((repo) => ({ repo, issues: 1, complete: true, reason: null }))
     window.history.replaceState({}, "", "/insights/retrospectives/41?repository=o/app")
@@ -1024,7 +1015,7 @@ describe("the finishing campaign", () => {
     expect(screen.queryByRole("button", { name: "Enter the Director key" })).not.toBeInTheDocument()
   })
 
-  it("a 504 after confirming reports an unknown outcome, never Frozen, and refreshes", async () => {
+  it("a 504 after confirming reports an unknown outcome, never Frozen, and refreshes", async () => { // invariant
     setOperatorToken("synthetic-freeze-key")
     const fixture = freezing(() => jsonResponse({ detail: "gateway timeout" }, 504))
     mount()

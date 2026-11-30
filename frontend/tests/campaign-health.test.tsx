@@ -68,13 +68,13 @@ function show(state: ReadState<CampaignHealthResponse> | null) {
 }
 
 describe('the Overview campaign health block (#1256)', () => {
-  it('keeps the card as it was when there is no live campaign to read', () => {
+  it('keeps the card as it was when there is no live campaign to read', () => { // invariant
     expect(show(null)).toBeNull()
     expect(screen.getByRole('article')).toHaveTextContent('3')
     expect(screen.getByRole('article')).toHaveTextContent('Your decisions ahead')
   })
 
-  it('shows item time with its n, the unknown cost with its reason, and the labelled window', () => {
+  it('shows item time with its n, the unknown cost with its reason, and the labelled window', () => { // invariant
     const block = within(show(read(health()))!)
     expect(block.getByText('38 min')).toBeInTheDocument()
     expect(block.getByText(/0-100 lines · p85 1 h 11 min · n = 41/)).toBeInTheDocument()
@@ -100,7 +100,7 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(hrefOf(/Progress: The other team/)).toBe('/insights/retrospectives/52')
   })
 
-  it('shows a recorded partial cost with its coverage and the members that are unknown', () => {
+  it('shows a recorded partial cost with its coverage and the members that are unknown', () => { // invariant
     const cost = { value_usd: 412.4, coverage: 'partial' as const, members_total: 7, members_known: 6,
       unknown_members: [{ member: 'B3', reason: 'harness_not_read' }], prices_as_of: '2026-11-15', reasons: ['current_session_only'],
       unattributed: { events: 3, value_usd: 1.25, reasons: ['native_log_unlisted'] } }
@@ -113,7 +113,7 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(block.getByText(/unattributed.*\$1\.25.*3 usage records/i)).toBeInTheDocument()
   })
 
-  it('never shows a missing number as zero', () => {
+  it('never shows a missing number as zero', () => { // invariant
     const block = within(show(read(health({
       item_time: null, item_time_reason: 'snapshot_without_item_time',
       bottleneck: null, bottleneck_reason: 'no_snapshot',
@@ -123,7 +123,7 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(block.queryByText(/^0\b/)).toBeNull()
   })
 
-  it('says none above the thresholds and names the largest stage when nothing qualifies', () => {
+  it('says none above the thresholds and names the largest stage when nothing qualifies', () => { // invariant
     const largest = stage({ group: 'process', stage: 'required_check', actor: 'e2e', share: 0.08, items: 3,
       small_sample: true })
     const block = within(show(read(health({
@@ -134,7 +134,7 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(block.getByText(/8% of waiting and process time · 3 items · small sample/)).toBeInTheDocument()
   })
 
-  it('does not say "none above the thresholds" when the ranking is unknown (V1 review 489)', () => {
+  it('does not say "none above the thresholds" when the ranking is unknown (V1 review 489)', () => { // invariant
     const largest = stage({ group: 'process', stage: 'required_check', actor: 'e2e', share: 0.3, items: 1, small_sample: true })
     const block = within(show(read(health({
       bottleneck: window({ state: 'unknown', coverage: 'partial', unknown_reasons: ['actor_unavailable'], stages: [],
@@ -152,7 +152,7 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(control.getByText('None above the thresholds')).toBeInTheDocument()
   })
 
-  it('keeps the recorded member coverage next to an unknown dollar total (V1 review 489)', () => {
+  it('keeps the recorded member coverage next to an unknown dollar total (V1 review 489)', () => { // invariant
     const cost = { value_usd: null, coverage: 'unavailable' as const, members_total: 2, members_known: 0,
       unknown_members: [{ member: 'B3', reason: 'harness_not_read' }, { member: 'B4', reason: 'binding_unverified' }],
       prices_as_of: '2026-11-15', reasons: ['member_unknown'] }
@@ -164,7 +164,7 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(block.queryByText(/≈/)).toBeNull()  // the amount stays unknown
   })
 
-  it('labels a small sample and a partial window', () => {
+  it('labels a small sample and a partial window', () => { // invariant
     const state = read(health({
       item_time: { items: 3, timed: 3, coverage: 'partial', unknown_reasons: ['delivery_history_missing'], bands: [
         { band: 'over-400', items: 3, timed: 3, median_seconds: 3840, p85_seconds: 5000, small_sample: true,
@@ -176,7 +176,7 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(block.getByText(/Last 4 hours · partial · the actor is not known/)).toBeInTheDocument()
   })
 
-  it('says it is reading, and says unknown (not zero) when the read failed', () => {
+  it('says it is reading, and says unknown (not zero) when the read failed', () => { // invariant
     expect(within(show(read(null))!).getByText(/Reading the campaign.s health/)).toBeInTheDocument()
     cleanup()
     const failed = within(show(read(null, new Error('down')))!)
@@ -184,14 +184,14 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(failed.getByRole('note')).toHaveTextContent('unknown, not zero')
   })
 
-  it('says a frozen version is frozen, and that a failed refresh may leave old numbers', () => {
+  it('says a frozen version is frozen, and that a failed refresh may leave old numbers', () => { // invariant
     const block = within(show(read(health({ source: 'frozen' }), new Error('late')))!)
     expect(block.getByText(/Frozen version up to/)).toHaveTextContent('the last read failed')
   })
 })
 
 describe('member actor names on the Overview (#1565 item 11)', () => {
-  it('names a member actor by the snapshot label, or by its number without one', () => {
+  it('names a member actor by the snapshot label, or by its number without one', () => { // invariant
     const review = stage({ group: 'process', stage: 'review', actor: 'member:57' })
     const block = within(show(read(health({ bottleneck: window({ stages: [review] }),
       actor_labels: { 'member:57': 'V1 GPT-6.2 Astra reviewer' } })))!)

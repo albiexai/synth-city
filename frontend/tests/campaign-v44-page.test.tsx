@@ -53,7 +53,7 @@ afterEach(() => {
 });
 
 describe("before and after each change (#1565 item 8)", () => {
-  it("lists the v4.4 pauses as paused spans, not as changes, and marks them on the chart", async () => {
+  it("lists the v4.4 pauses as paused spans, not as changes, and marks them on the chart", async () => { // invariant
     open(page());
     mount();
     const flow = await region("Flow");
@@ -68,7 +68,7 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(flow.queryByText(/autonomy enabled/)).not.toBeInTheDocument();
   });
 
-  it("shows each change's recorded before and after values in plain words", async () => {
+  it("shows each change's recorded before and after values in plain words", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [
         marker("2026-11-26T01:32:31", { fields: ["max_concurrent_dispatched", "review_hold_label", "wake_followup_enabled"],
@@ -89,7 +89,7 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(changes[1]).toHaveTextContent("Build command hint: value not recorded");
   });
 
-  it("says no item was dispatched since a change instead of an unknown after with n = 0", async () => {
+  it("says no item was dispatched since a change instead of an unknown after with n = 0", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [marker("2026-11-29T08:53:00", { before: side(140), after: side(0) })];
     }));
@@ -102,7 +102,7 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(item).not.toHaveTextContent("Unknown");
   });
 
-  it("keeps the list short: a change with a small sample on either side is behind Show all", async () => {
+  it("keeps the list short: a change with a small sample on either side is behind Show all", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [
         marker("2026-11-26T01:00:00"),
@@ -122,7 +122,7 @@ describe("before and after each change (#1565 item 8)", () => {
   });
 });
 
-describe("throughput by the campaign's length (#1565 item 9)", () => {
+describe("throughput by the campaign's length (#1565 item 9)", () => { // invariant
   const days = [["2026-11-25", 3, true], ["2026-11-26", 40, false], ["2026-11-27", 38, false], ["2026-11-28", 41, false],
     ["2026-11-29", 22, true]].map(([day, merges, partial]) => ({ day, merges, partial }));
 
@@ -161,7 +161,7 @@ describe("reviewer and actor names (#1565 item 11)", () => {
   const labels = { "member:57": "V1 GPT-6.2 Astra reviewer", "member:58": "V2 Claude Opus 5.5 reviewer",
     "member:60": "B4 Claude Sonnet 5.5 builder (UI)" };
 
-  it("names member actors by their slot in the stages, the bottlenecks and the copied evidence", async () => {
+  it("names member actors by their slot in the stages, the bottlenecks and the copied evidence", async () => { // invariant
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     open(page((snapshot) => { snapshot.actor_labels = labels; }));
@@ -178,7 +178,7 @@ describe("reviewer and actor names (#1565 item 11)", () => {
     expect(writeText.mock.calls[0][0]).not.toMatch(/member:\d/);
   });
 
-  it("falls back to the member number, never the raw actor key, for a snapshot without names", async () => {
+  it("falls back to the member number, never the raw actor key, for a snapshot without names", async () => { // invariant
     open(page());
     mount();
     const went = await region("Where the time went");
@@ -188,7 +188,7 @@ describe("reviewer and actor names (#1565 item 11)", () => {
   });
 });
 
-describe("the cost tile (#1565 item 13)", () => {
+describe("the cost tile (#1565 item 13)", () => { // invariant
   const tile = async () => {
     const tiles = within(await screen.findByRole("group", { name: "Headline" }));
     return tiles.getByText("Cost so far (API-equivalent)").closest("div")!;
@@ -242,7 +242,7 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
     }
   };
 
-  it("shows one row per workflow with its jobs' runner time, expandable to the jobs", async () => {
+  it("shows one row per workflow with its jobs' runner time, expandable to the jobs", async () => { // invariant
     open(page(withPaths));
     mount();
     const ci = await region("CI");
@@ -259,7 +259,7 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
     expect(rows.find((row) => row.textContent?.includes("Hosted real-sudo attach"))).toHaveTextContent("1 h 53 min");
   });
 
-  it("reads a workflow total as unknown when one of its jobs' runner time is unknown, never as a smaller sum", async () => {
+  it("reads a workflow total as unknown when one of its jobs' runner time is unknown, never as a smaller sum", async () => { // invariant
     open(page((snapshot) => {
       withPaths(snapshot);
       const shard = (snapshot.ci as { non_required_checks: Json[] }).non_required_checks
@@ -276,7 +276,7 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
     expect(total.textContent!.match(/before recording/g)).toHaveLength(1); // each reason once
   });
 
-  it("never shows an unexpanded workflow expression in a check name", async () => {
+  it("never shows an unexpanded workflow expression in a check name", async () => { // invariant
     open(page((snapshot) => {
       const ci = snapshot.ci as { non_required_checks: Json[]; check_outcomes: Json[] };
       ci.non_required_checks[0].check_name = "E2E shard ${{ matrix.shard }} of ${{ strategy.job-total }}";
@@ -289,7 +289,7 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
   });
 });
 
-describe("plain notes and friction (#1565 item 15)", () => {
+describe("plain notes and friction (#1565 item 15)", () => { // invariant
   it("names each unknown reason once, also from a snapshot that repeats one", async () => {
     open(page()); // hand merges: before_recording twice (two recorders), delivery_history_missing
     mount();
@@ -302,7 +302,7 @@ describe("plain notes and friction (#1565 item 15)", () => {
   });
 });
 
-describe("the recording notice (#1565 item 15)", () => {
+describe("the recording notice (#1565 item 15)", () => { // invariant
   it("says in one sentence when each recorder began and which measures it affects", async () => {
     open(page());
     mount();
@@ -316,7 +316,7 @@ describe("the recording notice (#1565 item 15)", () => {
   });
 });
 
-describe("the recording notice for a recorder that began after the snapshot (V2 review, PR #1566)", () => {
+describe("the recording notice for a recorder that began after the snapshot (V2 review, PR #1566)", () => { // invariant
   it("says the measure is not recorded instead of 'began during this campaign'", async () => {
     open(page((snapshot) => {
       const coverage = snapshot.recorded_coverage as Json[];
@@ -332,7 +332,7 @@ describe("waits on a decision (#1565 item 15)", () => {
   const wait = (name: string, value: number | null) => ({ name, counting_unit: "second", value, sample_count: value === null ? 0 : 666,
     unknown_count: 0, unknown_reasons: ["before_recording", "wait_attribution_incomplete"], coverage: value === null ? "unavailable" : "partial" });
 
-  it("adds the median and the longest wait to the tile and to Friction", async () => {
+  it("adds the median and the longest wait to the tile and to Friction", async () => { // invariant
     open(page((snapshot) => Object.assign(snapshot.friction as Json, {
       decision_wait_median_seconds: wait("decision_wait_median_seconds", 540),
       decision_wait_longest_seconds: wait("decision_wait_longest_seconds", 6480),
@@ -348,14 +348,14 @@ describe("waits on a decision (#1565 item 15)", () => {
     expect(friction.getByText("Longest decision wait").closest("div")).toHaveTextContent("n = 666 · partial coverage");
   });
 
-  it("says nothing of a median or a longest wait that the snapshot does not have", async () => {
+  it("says nothing of a median or a longest wait that the snapshot does not have", async () => { // invariant
     open(page());
     mount();
     const tiles = within(await screen.findByRole("group", { name: "Headline" }));
     expect(tiles.getByText("Waits on a decision").closest("div")).not.toHaveTextContent(/median|longest/);
   });
 
-  it("reads an unknown median as unknown, never as zero", async () => {
+  it("reads an unknown median as unknown, never as zero", async () => { // invariant
     open(page((snapshot) => Object.assign(snapshot.friction as Json, {
       decision_wait_median_seconds: wait("decision_wait_median_seconds", null),
       decision_wait_longest_seconds: wait("decision_wait_longest_seconds", null),
@@ -367,21 +367,21 @@ describe("waits on a decision (#1565 item 15)", () => {
 });
 
 describe("changes required where review is shown (#1565 item 15)", () => {
-  it("says how often review asked for changes in the v4.4 attempts", async () => {
+  it("says how often review asked for changes in the v4.4 attempts", async () => { // invariant
     open(page());
     mount();
     expect((await region("Where the time went")).getByText("Review asked for changes 181 times in 148 attempts."))
       .toBeInTheDocument();
   });
 
-  it("says a counted zero as zero", async () => {
+  it("says a counted zero as zero", async () => { // invariant
     open(page((snapshot) => { (snapshot.time_went as Json).changes_required = 0; }));
     mount();
     expect((await region("Where the time went")).getByText("Review asked for changes 0 times in 148 attempts."))
       .toBeInTheDocument();
   });
 
-  it("reads a snapshot that did not count them as unknown, never zero", async () => {
+  it("reads a snapshot that did not count them as unknown, never zero", async () => { // invariant
     open(page((snapshot) => { delete (snapshot.time_went as Json).changes_required; }));
     mount();
     expect((await region("Where the time went")).getByText("Changes required in review: unknown, not counted in this snapshot."))
