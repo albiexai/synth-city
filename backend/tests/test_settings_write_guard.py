@@ -8,6 +8,7 @@ configured key (a single-user install), they stay open as before.
 """
 import importlib
 import re
+from contextlib import asynccontextmanager
 
 import httpx
 import pytest
@@ -59,13 +60,19 @@ MAIL_INSTALL_WRITES = [
 WRITES = _routes(write=True) + MAIL_INSTALL_WRITES
 
 
+@asynccontextmanager
+async def _isolated_client(home, monkeypatch):
+    # A guard check must not read the developer's installed MCP servers.
+    monkeypatch.setenv("HOME", str(home))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+
 @pytest_asyncio.fixture
 async def client(tmp_path, monkeypatch):
-    # A guard check must not read the developer's installed MCP servers.
-    monkeypatch.setenv("HOME", str(tmp_path))
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        yield c
+    async with _isolated_client(tmp_path, monkeypatch) as client:
+        yield client
 
 
 def test_the_guarded_routers_have_writes():
@@ -75,15 +82,21 @@ def test_the_guarded_routers_have_writes():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method,path", WRITES)
-async def test_a_write_without_the_key_is_refused(client, monkeypatch, method, path):
-    monkeypatch.setattr(settings, "operator_token", KEY)
+@pytest.mark.parametrize(
+    "headers,detail",
+    [
+        pytest.param(None, "operator_token_required", id="missing"),
+        pytest.param({"X-Synth-City-Operator-Token": "wrong"}, "operator_token_invalid", id="invalid"),
+    ],
+)
+async def test_a_write_without_the_key_is_refused(tmp_path_factory, monkeypatch, headers, detail):
+    for method, path in WRITES:
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, "operator_token", KEY)
+            async with _isolated_client(tmp_path_factory.mktemp("guard-home"), patch) as client:
+                response = await client.request(method, path, headers=headers)
 
-    missing = await client.request(method, path)
-    wrong = await client.request(method, path, headers={"X-Synth-City-Operator-Token": "wrong"})
-
-    assert (missing.status_code, missing.json()["detail"]) == (401, "operator_token_required")
-    assert (wrong.status_code, wrong.json()["detail"]) == (401, "operator_token_invalid")
+        assert (response.status_code, response.json()["detail"]) == (401, detail), (method, path)
 
 
 @pytest.mark.asyncio

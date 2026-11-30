@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import warnings
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -82,16 +83,29 @@ class Fake:
         self.server.server_close()
 
 
+def _start_fake(answers=None, **changes):
+    merged = {path: (200, body) for path, body in healthy().items()}
+    merged.update({ROUTES[name]: value if isinstance(value, tuple) else (200, value)
+                   for name, value in changes.items()})
+    merged.update(answers or {})
+    return Fake(merged)
+
+
+@contextmanager
+def _serving(**changes):
+    fake = _start_fake(**changes)
+    try:
+        yield fake
+    finally:
+        fake.close()
+
+
 @pytest.fixture
 def serve():
     started = []
 
     def start(answers=None, **changes):
-        merged = {path: (200, body) for path, body in healthy().items()}
-        merged.update({ROUTES[name]: value if isinstance(value, tuple) else (200, value)
-                       for name, value in changes.items()})
-        merged.update(answers or {})
-        fake = Fake(merged)
+        fake = _start_fake(answers, **changes)
         started.append(fake)
         return fake
 
@@ -411,17 +425,18 @@ def test_every_emitted_line_is_printable_whatever_the_server_sends(serve, token_
     assert all(line.startswith(("ok ", "attention ", "error ", "skip ", "  ", "highest ")) for line in out.splitlines())
 
 
-def _one_field_cases():
-    """Each case starts from one complete valid answer and changes exactly one field, so the case can only fail on it."""
+def _one_field_cases() -> list[tuple[str, object, str]]:
+    """Each variant starts with a valid answer and introduces one error."""
     complete = {name: healthy()[ROUTES[name]] for name in ("health", "summary", "activity", "overview")}
     cases = []
 
     def missing(step, key):
-        cases.append(pytest.param(step, {k: v for k, v in complete[step].items() if k != key}, id=f"{step}-without-{key}"))
+        cases.append((step, {k: v for k, v in complete[step].items() if k != key}, f"{step}-without-{key}"))
 
     def wrong(step, key, value, label):
-        cases.append(pytest.param(step, {**complete[step], key: value}, id=f"{step}-{key}-{label}"))
+        cases.append((step, {**complete[step], key: value}, f"{step}-{key}-{label}"))
 
+    value: object
     for key in ("status", "health", "reasons", "open_findings"):
         missing("health", key)
     for key, value, label in (("status", 5, "number"), ("health", 5, "number"), ("reasons", "none", "text"),
@@ -447,7 +462,7 @@ def _one_field_cases():
                          ({"total": -1, "attention": 0}, "negative"), ([], "list")):
         wrong("overview", "counts", value, label)
     for step in complete:
-        cases.append(pytest.param(step, [], id=f"{step}-not-an-object"))
+        cases.append((step, [], f"{step}-not-an-object"))
     return cases
 
 
@@ -458,12 +473,16 @@ def test_the_complete_answers_used_for_the_one_field_cases_are_a_success(serve):
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("name,answer", _one_field_cases())
-def test_an_incomplete_answer_is_an_error_and_never_a_success(serve, name, answer):
-    code, out, _ = run(serve(**{name: answer}))
-    assert code == 2 and f"error {name}: the answer has no valid" in out
-    for other in {"health", "summary", "activity", "overview"} - {name}:
-        assert f"ok {other}" in out
+@pytest.mark.parametrize("name", ["health", "summary", "activity", "overview"])
+def test_an_incomplete_answer_is_an_error_and_never_a_success(name):
+    for step, answer, label in _one_field_cases():
+        if step != name:
+            continue
+        with _serving(**{name: answer}) as fake:
+            code, out, _ = run(fake)
+        assert code == 2 and f"error {name}: the answer has no valid" in out, label
+        for other in {"health", "summary", "activity", "overview"} - {name}:
+            assert f"ok {other}" in out, label
 
 
 @pytest.mark.invariant
@@ -541,12 +560,15 @@ def summary_with(*actions, coverage=True):
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("state", ["waiting_for_prerequisites", "context_pending", "pr_unavailable",
-                                   "pr_identity_unavailable", "head_changed", "surprise_state"])
-def test_a_blocked_human_action_is_reported_with_its_issue_and_state(serve, state):
-    action = {"kind": "merge_pr", "issue_number": 7, "state": state}
-    code, out, _ = run(serve(summary=summary_with(action)))
-    assert code == 1 and f"blocked: merge_pr #7 {state}" in out and "act now" not in out
+def test_a_blocked_human_action_is_reported_with_its_issue_and_state():
+    for state in (
+        "waiting_for_prerequisites", "context_pending", "pr_unavailable",
+        "pr_identity_unavailable", "head_changed", "surprise_state",
+    ):
+        action = {"kind": "merge_pr", "issue_number": 7, "state": state}
+        with _serving(summary=summary_with(action)) as fake:
+            code, out, _ = run(fake)
+        assert code == 1 and f"blocked: merge_pr #7 {state}" in out and "act now" not in out, state
 
 
 @pytest.mark.invariant
