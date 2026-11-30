@@ -47,6 +47,7 @@ async def merge_case(db, monkeypatch):
     return case, {"leader": await leader_slot_id(db, case), "other": other_slot.id}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_unchanged_approval_still_merges_across_two_connections(twin, monkeypatch):
     db, maker = twin
@@ -55,6 +56,7 @@ async def test_an_unchanged_approval_still_merges_across_two_connections(twin, m
     assert case.item.dispatch_status == "merged" and case.client.merge_calls == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", CHANGES)
 async def test_an_approval_change_committed_before_the_poll_stops_the_merge(twin, monkeypatch, kind):
@@ -67,6 +69,7 @@ async def test_an_approval_change_committed_before_the_poll_stops_the_merge(twin
     assert "distinct current-round leader approval" in case.item.status_note
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", CHANGES)
 async def test_an_approval_change_that_lands_during_the_check_read_stops_the_merge_boundary(twin, monkeypatch, kind):
@@ -88,6 +91,7 @@ async def test_an_approval_change_that_lands_during_the_check_read_stops_the_mer
     assert "distinct current-round leader approval" in case.item.status_note
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identity,note", [((5, "nonce-1", None), None), ((6, "nonce-1", None), "changed during verification"),
                                            ((5, "other", None), "changed during verification")])

@@ -262,6 +262,7 @@ def _cancel_body(item, reason="The approved revision cannot complete"):
     }
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_cancels_active_revision_without_destroying_attempt_state(
     client, db, tmp_path
@@ -369,6 +370,7 @@ async def test_operator_cancels_active_revision_without_destroying_attempt_state
     assert listed_revision["cancellation_reason"] == _cancel_body(item)["reason"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_exact_cancel_replay_is_idempotent_but_a_changed_reason_is_not(
     client, db, tmp_path
@@ -408,6 +410,7 @@ async def test_exact_cancel_replay_is_idempotent_but_a_changed_reason_is_not(
     ) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_charges_unclassified_pushed_head_once(
     client, db, tmp_path, monkeypatch
@@ -471,6 +474,7 @@ async def test_cancel_charges_unclassified_pushed_head_once(
     assert exc_info.value.detail == "continuation_reason_not_allowed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_does_not_recharge_a_counted_head(
     client, db, tmp_path, monkeypatch
@@ -504,6 +508,7 @@ async def test_cancel_does_not_recharge_a_counted_head(
     assert item.retry_count == 3
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_reads_app_authenticated_pull(
     client, db, tmp_path, monkeypatch
@@ -545,6 +550,7 @@ async def test_cancel_reads_app_authenticated_pull(
     assert revision.failed_head_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_refuses_to_charge_diagnostic_head_as_product_failure(
     client, db, tmp_path, monkeypatch
@@ -590,6 +596,7 @@ async def test_cancel_refuses_to_charge_diagnostic_head_as_product_failure(
     assert (item.retry_count, item.diagnostic_retry_count, revision.failed_head_count) == counters
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_refuses_when_pr_head_moves_during_write(
     client, db, tmp_path, monkeypatch
@@ -626,6 +633,7 @@ async def test_cancel_refuses_when_pr_head_moves_during_write(
     assert revision.failed_head_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
@@ -697,6 +705,7 @@ async def test_cancel_refuses_unverifiable_pr_head(
     assert workspace.leased_item_id == item.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_selects_the_revision_from_the_current_attempt(
     client, db, tmp_path
@@ -742,6 +751,7 @@ async def test_cancel_selects_the_revision_from_the_current_attempt(
     assert revision.status == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_or_missing_active_cancel_refuses_before_mutation(client, db, tmp_path):
     _preset, _slots, _scope, item, workspace, revision, approval, _owner = await _active_continuation(db, tmp_path)
@@ -762,6 +772,7 @@ async def test_stale_or_missing_active_cancel_refuses_before_mutation(client, db
     assert (workspace.leased_item_id, workspace.lease_token) == original_lease
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_cancels_current_submitted_revision_and_preserves_budgets(client, db, tmp_path):
     from app.models.database import FactoryAuditEvent
@@ -790,6 +801,7 @@ async def test_operator_cancels_current_submitted_revision_and_preserves_budgets
     assert facts[0].after_values["status"] == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mutation", "expected_detail"),
@@ -846,6 +858,7 @@ async def test_owner_handoff_or_workspace_change_refuses_before_mutation(
     ) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_cas_refuses_a_revision_submitted_after_admission(
     db, tmp_path, monkeypatch
@@ -927,6 +940,7 @@ async def test_cancel_cas_refuses_a_revision_submitted_after_admission(
     ) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_cas_refuses_a_reacquired_lease_after_admission(
     db, tmp_path, monkeypatch
@@ -990,6 +1004,7 @@ async def test_cancel_cas_refuses_a_reacquired_lease_after_admission(
     ) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancelled_revision_allows_the_next_monotonic_proposal(
     client, db, tmp_path, monkeypatch
@@ -1056,6 +1071,7 @@ async def test_cancelled_revision_allows_the_next_monotonic_proposal(
     assert next_revision.status == "proposed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_monitor_repairs_post_commit_cancellation_notice_before_new_proposal(
     db, tmp_path, monkeypatch
@@ -1126,6 +1142,7 @@ async def _counters(db, item, revision, workspace):
             workspace.leased_item_id, workspace.lease_token, workspace.leased_at)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pushed_head", [False, True])
 async def test_operator_cancels_an_active_revision_on_a_plan_blocked_item_without_a_head_charge(
@@ -1160,6 +1177,7 @@ async def test_operator_cancels_an_active_revision_on_a_plan_blocked_item_withou
     assert len(facts) == 1 and facts[0].before_values["status"] == "active"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_plan_blocked_item_takes_a_new_bounded_proposal_after_the_cancellation(
     client, db, tmp_path, monkeypatch
@@ -1197,6 +1215,7 @@ async def test_a_plan_blocked_item_takes_a_new_bounded_proposal_after_the_cancel
     assert await _counters(db, item, revision, workspace) == before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("case", "status_code", "detail"), [
     ("other_reason", 409, "active_continuation_not_cancellable"),
@@ -1250,6 +1269,7 @@ async def test_active_revision_on_an_escalated_item_keeps_every_other_refusal(
     assert revision.status == "active" and revision.cancelled_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_wrong_nonce_is_refused_for_an_escalated_active_revision(client, db, tmp_path):
     _preset, _slots, _scope, item, _workspace, revision, _approval, _owner = await _active_continuation(db, tmp_path)
@@ -1261,6 +1281,7 @@ async def test_a_wrong_nonce_is_refused_for_an_escalated_active_revision(client,
     assert revision.status == "active"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("item_status", ["dispatched", "escalated"])
 async def test_an_accepted_handoff_is_a_settled_owner_binding_for_the_cancellation(
@@ -1279,6 +1300,7 @@ async def test_an_accepted_handoff_is_a_settled_owner_binding_for_the_cancellati
     assert item.handoff_state == "accepted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_item_stays_plan_blocked_even_when_the_revision_started_from_another_reason(client, db, tmp_path):
     _preset, _slots, _scope, item, _workspace, revision, _approval, _owner = await _active_continuation(db, tmp_path)
@@ -1291,6 +1313,7 @@ async def test_the_item_stays_plan_blocked_even_when_the_revision_started_from_a
     assert item.dispatch_status == "escalated" and item.escalation_reason == "plan_blocked"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["before_context", "head_read", "final_write"])
 @pytest.mark.parametrize("changed_reason", ["owner_idle_timeout", None])

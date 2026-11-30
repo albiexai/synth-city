@@ -47,6 +47,7 @@ def _settings(private_path, **overrides):
     return Settings(**values)
 
 
+@pytest.mark.invariant
 def test_github_app_settings_defaults():
     assert Settings.model_fields["github_app_id"].default == ""
     assert Settings.model_fields["github_app_private_key_path"].default == ""
@@ -88,6 +89,7 @@ def test_github_app_dependencies_are_direct():
     assert locked_dependencies["cryptography"]["specifier"] == ">=44.0.0"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_lookup_signs_short_lived_jwt_and_distinguishes_404(tmp_path):
     private_path, public_key = _key_pair(tmp_path)
@@ -118,6 +120,7 @@ async def test_lookup_signs_short_lived_jwt_and_distinguishes_404(tmp_path):
     assert payload["exp"] - payload["iat"] <= 600
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_lookup_failure_is_not_ambient(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -133,6 +136,7 @@ async def test_lookup_failure_is_not_ambient(tmp_path):
             await service.resolve_installation("owner", "repo")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [401, 403, 500])
 async def test_lookup_http_failures_are_explicit(tmp_path, status):
@@ -150,6 +154,7 @@ async def test_lookup_http_failures_are_explicit(tmp_path, status):
     assert exc_info.value.code == "app_installation_lookup_failed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_mint_http_rejection_is_distinct_from_unknown_transport_outcome(
     tmp_path,
@@ -175,6 +180,7 @@ async def test_mint_http_rejection_is_distinct_from_unknown_transport_outcome(
     assert exc_info.value.code == "app_token_mint_failed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_mint_server_failure_keeps_an_ambiguous_outcome(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -199,6 +205,7 @@ async def test_mint_server_failure_keeps_an_ambiguous_outcome(tmp_path):
     assert exc_info.value.code == "app_token_mint_failed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_lookup_transport_failure_is_explicit(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -214,6 +221,7 @@ async def test_lookup_transport_failure_is_explicit(tmp_path):
             await service.resolve_installation("owner", "repo")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_token_is_repository_narrowed_cached_and_refreshed(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -251,6 +259,7 @@ async def test_token_is_repository_narrowed_cached_and_refreshed(tmp_path):
     )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_push_and_pr_tokens_have_distinct_permissions_and_cache_keys(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -313,6 +322,7 @@ async def test_push_and_pr_tokens_have_distinct_permissions_and_cache_keys(tmp_p
         }
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_token_revocation_has_a_distinct_failure_contract(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -352,6 +362,7 @@ async def test_token_revocation_has_a_distinct_failure_contract(tmp_path):
     assert exc_info.value.code == "app_token_revoke_failed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancelled_revocation_quarantines_the_unknown_token(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -411,6 +422,7 @@ async def test_cancelled_revocation_quarantines_the_unknown_token(tmp_path):
         ) == "push-2"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_token_refreshes_inside_margin(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -442,6 +454,7 @@ async def test_token_refreshes_inside_margin(tmp_path):
         assert methods == ["POST", "POST"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_push_refresh_revokes_every_generation_when_the_lease_ends(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -485,6 +498,7 @@ async def test_push_refresh_revokes_every_generation_when_the_lease_ends(tmp_pat
     assert revoked == ["Bearer push-1", "Bearer push-2"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_concurrent_same_key_mints_once(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -518,6 +532,7 @@ async def test_concurrent_same_key_mints_once(tmp_path):
     assert calls == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_mint_404_is_not_installed_and_names_no_secret(tmp_path):
     private_path, _ = _key_pair(tmp_path)
@@ -535,12 +550,14 @@ async def test_mint_404_is_not_installed_and_names_no_secret(tmp_path):
     assert "77" in str(exc_info.value)
 
 
+@pytest.mark.invariant
 def test_missing_or_unreadable_configuration_refuses(tmp_path):
     service = GithubAppAuthService(config=Settings())
     with pytest.raises(GithubAppUnconfigured):
         service.require_configuration(require_bot_login=True)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_secrets_do_not_enter_logs_or_errors(tmp_path, caplog):
     private_path, _ = _key_pair(tmp_path)

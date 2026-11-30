@@ -42,6 +42,7 @@ async def _leader_notice(fx):
 
 
 # Effort extensions
+@pytest.mark.invariant
 async def test_the_limit_notice_starts_one_wait_on_the_leader_keyed_by_its_message_id(fx):
     await _at_limit(fx)
     await _tick(fx, T0 + timedelta(seconds=62))  # still over the limit at the same total
@@ -54,6 +55,7 @@ async def test_the_limit_notice_starts_one_wait_on_the_leader_keyed_by_its_messa
                                   "awaited_role": "leader"}
 
 
+@pytest.mark.invariant
 async def test_an_extension_ends_the_wait_answered_by_the_leader(fx):
     await _at_limit(fx)
     await _extend(fx, 3)
@@ -65,6 +67,7 @@ async def test_an_extension_ends_the_wait_answered_by_the_leader(fx):
     assert end.fact_time == max(T0, start.fact_time) and end.actor_member_id == fx.leader
 
 
+@pytest.mark.invariant
 async def test_a_later_limit_after_an_extension_is_a_new_wait(fx):
     await _at_limit(fx)
     await _extend(fx, 3)
@@ -74,6 +77,7 @@ async def test_a_later_limit_after_an_extension_is_a_new_wait(fx):
     assert kinds == [waits.EFFORT_STARTED, waits.EFFORT_ENDED, waits.EFFORT_STARTED]
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("status", ["merged", "cancelled"])
 async def test_an_ended_item_ends_its_wait_unattributed(fx, status):
     await _at_limit(fx)
@@ -86,6 +90,7 @@ async def test_an_ended_item_ends_its_wait_unattributed(fx, status):
     assert end.fact_time == seen
 
 
+@pytest.mark.invariant
 async def test_an_escalated_item_keeps_its_wait_open(fx):
     await _at_limit(fx)
     await _set(fx, dispatch_status="escalated")
@@ -107,6 +112,7 @@ async def _interrupted_at_limit(fx, monkeypatch):
     assert len(await _leader_notice(fx)) == 1 and await _effort_events(fx) == []
 
 
+@pytest.mark.invariant
 async def test_an_extension_after_an_interrupted_start_records_the_whole_episode(fx, monkeypatch):
     await _interrupted_at_limit(fx, monkeypatch)
     await _extend(fx, 3)  # also the concurrent case: the extension sees the notice before the start
@@ -123,6 +129,7 @@ async def test_an_extension_after_an_interrupted_start_records_the_whole_episode
     assert len(await _effort_events(fx)) == 2
 
 
+@pytest.mark.invariant
 async def test_an_item_end_after_an_interrupted_start_records_the_whole_episode(fx, monkeypatch):
     await _interrupted_at_limit(fx, monkeypatch)
     await _set(fx, dispatch_status="merged")
@@ -131,6 +138,7 @@ async def test_an_item_end_after_an_interrupted_start_records_the_whole_episode(
     assert start.event_kind == waits.EFFORT_STARTED and end.after_values["wait_outcome"] == "item_ended"
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("found_by", ["a later extension", "reconciliation"])
 async def test_a_notice_the_extension_did_not_answer_ends_unattributed(fx, monkeypatch, found_by):
     from app.services import github_effort_limit_service as effort
@@ -161,6 +169,7 @@ async def test_a_notice_the_extension_did_not_answer_ends_unattributed(fx, monke
         assert [(w.wait_kind, w.request_id) for w in open_waits] == [("effort", later.id)]
 
 
+@pytest.mark.invariant
 async def test_another_attempts_notice_is_not_ended_by_this_attempts_extension(fx):
     from app.services.github_effort_limit_service import effort_limit_service
     await _at_limit(fx)
@@ -171,6 +180,7 @@ async def test_another_attempts_notice_is_not_ended_by_this_attempts_extension(f
     assert [e.event_kind for e in await _effort_events(fx)] == [waits.EFFORT_STARTED]
 
 
+@pytest.mark.invariant
 async def test_a_redispatch_before_recovery_keeps_the_episode_to_the_items_end(fx, monkeypatch):
     """V1 review 6068009562 (1): the earlier attempt's notice is recovered within the item lifetime."""
     await _interrupted_at_limit(fx, monkeypatch)
@@ -182,6 +192,7 @@ async def test_a_redispatch_before_recovery_keeps_the_episode_to_the_items_end(f
     assert (end.after_values["wait_outcome"], end.after_values["answered_by_member_id"]) == ("item_ended", None)
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("owner_notice", [True, False])
 async def test_a_recovered_start_names_the_owner_notified_at_the_time(fx, monkeypatch, owner_notice):
     """V1 review 6068009562 (2): never the current assignment; unknown without the owner's notice."""
@@ -200,6 +211,7 @@ async def test_a_recovered_start_names_the_owner_notified_at_the_time(fx, monkey
     assert start.after_values["owner_member_id"] == (fx.owner if owner_notice else None)
 
 
+@pytest.mark.invariant
 async def test_a_reused_mail_id_still_starts_and_reads_another_items_wait(fx):
     """V1 review 6068009562 (3): the once-guards and the open-wait reader are bound to the item lifetime."""
     async with fx.maker() as session:
@@ -229,6 +241,7 @@ async def test_a_reused_mail_id_still_starts_and_reads_another_items_wait(fx):
         assert await waits.unended_decision_waits(session, now=T0 + timedelta(hours=1)) == []
 
 
+@pytest.mark.invariant
 async def test_rebuilding_after_an_owner_change_keeps_the_recorded_start(fx):
     from app.services.github_effort_limit_service import effort_limit_service
     await _at_limit(fx)
@@ -240,6 +253,7 @@ async def test_rebuilding_after_an_owner_change_keeps_the_recorded_start(fx):
     assert start.after_values["owner_member_id"] == fx.owner
 
 
+@pytest.mark.invariant
 async def test_the_next_tick_at_the_limit_writes_an_interrupted_start(fx, monkeypatch):
     await _interrupted_at_limit(fx, monkeypatch)
     await _tick(fx, T0 + timedelta(seconds=62))
@@ -247,6 +261,7 @@ async def test_the_next_tick_at_the_limit_writes_an_interrupted_start(fx, monkey
     assert start.after_values["wait_message_id"] == (await _leader_notice(fx))[0].id
 
 
+@pytest.mark.invariant
 async def test_an_unanswered_effort_wait_stays_open_with_its_age(fx):
     await _at_limit(fx)
     (notice,) = await _leader_notice(fx)
@@ -256,6 +271,7 @@ async def test_an_unanswered_effort_wait_stays_open_with_its_age(fx):
     assert wait.awaited_member_id == fx.leader
 
 
+@pytest.mark.invariant
 async def test_a_deleted_items_effort_wait_is_unknown(fx):
     await _at_limit(fx)
     async with fx.maker() as session:
@@ -265,6 +281,7 @@ async def test_a_deleted_items_effort_wait_is_unknown(fx):
     assert (wait.wait_kind, wait.state, wait.reason) == ("effort", "unknown", "work item deleted")
 
 
+@pytest.mark.invariant
 async def test_ending_a_reused_items_wait_leaves_the_deleted_items_wait_unknown(fx):
     from app.services import factory_audit_service as audit
     await _at_limit(fx)
@@ -286,6 +303,7 @@ async def test_ending_a_reused_items_wait_leaves_the_deleted_items_wait_unknown(
     assert (wait.wait_kind, wait.state) == ("effort", "unknown")
 
 
+@pytest.mark.invariant
 async def test_the_effort_wait_and_the_owners_mail_request_are_both_recorded(fx):
     """Supervisor, 2026-11-26 (02:10Z): nothing is suppressed; #1245 counts the overlapping time once."""
     await _at_limit(fx)
@@ -307,6 +325,7 @@ async def test_the_effort_wait_and_the_owners_mail_request_are_both_recorded(fx)
 
 
 # Scope amendments
+@pytest.mark.invariant
 @pytest.mark.parametrize("decision", ["approved", "rejected"])
 async def test_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(db, healthy_attempt, decision):
     a = healthy_attempt
@@ -326,6 +345,7 @@ async def test_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(db, h
     assert await _events(db, (waits.MAIL_STARTED,)) == []  # its Mail root is the structured request's
 
 
+@pytest.mark.invariant
 async def test_an_expired_scope_amendment_ends_its_wait_unattributed(db, healthy_attempt):
     from datetime import datetime
     a = healthy_attempt
@@ -338,6 +358,7 @@ async def test_an_expired_scope_amendment_ends_its_wait_unattributed(db, healthy
     assert end.after_values["wait_outcome"] == "expired" and end.after_values["answered_by_member_id"] is None
 
 
+@pytest.mark.invariant
 async def test_a_rolled_back_amendment_leaves_no_wait(db, healthy_attempt, monkeypatch):
     a = healthy_attempt
 

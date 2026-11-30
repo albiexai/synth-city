@@ -48,6 +48,7 @@ async def tracked_client(db, monkeypatch, http, repo="repo", required=("CI", "gi
     return scope, item, client
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pr_poll_keeps_each_raw_completed_run_once_with_exact_job_metadata(db, monkeypatch):
     external = check(200, app=23)
@@ -106,6 +107,7 @@ async def test_pr_poll_keeps_each_raw_completed_run_once_with_exact_job_metadata
         assert item.status_note == "PR #5 is draft. The owner must mark it ready."
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_external_required_check_is_classified_per_repository(db, monkeypatch):
     api = API([check(100, app=23, name="Build elsewhere")])
@@ -119,6 +121,7 @@ async def test_external_required_check_is_classified_per_repository(db, monkeypa
     assert rows.all() == [("owner/repoa", 100, 1), ("owner/repob", 100, 0)]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("foreign_head", [False, True])
 async def test_partial_read_defers_actions_until_metadata_can_be_recorded(db, monkeypatch, foreign_head):
@@ -145,6 +148,7 @@ async def test_partial_read_defers_actions_until_metadata_can_be_recorded(db, mo
     assert (row["run_attempt"], row["workflow_name"], row["workflow_path"]) == (1, "Feature", WORKFLOW)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["diagnostic", "human_review", "merge_wait", "stall_fallback"])
 async def test_existing_poll_paths_record_history(db, monkeypatch, stage):
@@ -172,6 +176,7 @@ async def test_existing_poll_paths_record_history(db, monkeypatch, stage):
     assert set(await history(db)) == {200}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_history_write_failure_does_not_change_verification(db, monkeypatch, caplog):
     api = API([check()], [run()], jobs={10: [job()]})
@@ -183,6 +188,7 @@ async def test_history_write_failure_does_not_change_verification(db, monkeypatc
     assert item.last_verified_sha == SHA
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_installation_sets_check_history_coverage_before_any_poll(db, monkeypatch):
     monkeypatch.setattr(database, "engine", db.bind)

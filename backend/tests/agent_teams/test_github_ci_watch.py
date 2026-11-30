@@ -105,6 +105,7 @@ async def bind(svc, db, item, members, **kwargs):
         actor_member_id=members[0].id, **kwargs)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_green_wakes_explicit_reviewer_and_leader_once_across_restart(db, monkeypatch):
     _, scope, item, members, policy = await seed(db)
@@ -120,6 +121,7 @@ async def test_green_wakes_explicit_reviewer_and_leader_once_across_restart(db, 
     assert all(HEAD in m.body_markdown and 'e2e: success' in m.body_markdown for m in mail)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_failure_names_check_and_notifies_owner_leader_without_duplicate(db,monkeypatch):
     _,scope,item,members,policy=await seed(db)
@@ -132,6 +134,7 @@ async def test_failure_names_check_and_notifies_owner_leader_without_duplicate(d
     assert sorted(wakes)==[members[0].id,members[1].id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change',['wrong_head','wrong_app','missing','ambiguous'])
 async def test_incomplete_or_mismatched_required_evidence_does_not_emit(db,monkeypatch,change):
@@ -146,6 +149,7 @@ async def test_incomplete_or_mismatched_required_evidence_does_not_emit(db,monke
     assert wakes==[] and (await db.execute(select(MailMessage))).scalars().all()==[]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('invalid',['owner','nonleader','disabled','nonce','revision','head','hold'])
 async def test_registration_rejects_wrong_identity_attempt_or_head(db,monkeypatch,invalid):
@@ -164,6 +168,7 @@ async def test_registration_rejects_wrong_identity_attempt_or_head(db,monkeypatc
     assert (await db.execute(select(MailMessage))).scalars().all()==[]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("settled_head", [HEAD, OTHER])
 async def test_registration_requires_new_amendment_for_changed_settled_head(db, monkeypatch, settled_head):
@@ -188,6 +193,7 @@ async def test_registration_requires_new_amendment_for_changed_settled_head(db, 
             await bind(svc, db, item, members)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change',['owner','nonce','head','off','reviewer','pause'])
 async def test_registration_rechecks_after_remote_head_await(db,monkeypatch,change):
@@ -208,6 +214,7 @@ async def test_registration_rechecks_after_remote_head_await(db,monkeypatch,chan
     assert (await db.execute(select(MailMessage))).scalars().all()==[]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_late_reviewer_receives_existing_completion_once_and_clear_stops_assignment(db,monkeypatch):
     _,scope,item,members,policy=await seed(db);wakes=[];svc=service(monkeypatch,wakes)
@@ -221,6 +228,7 @@ async def test_late_reviewer_receives_existing_completion_once_and_clear_stops_a
     assert len((await db.execute(select(MailMessage))).scalars().all())==2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_wake_crash_is_unconfirmed_after_new_service_and_session(db,monkeypatch):
     from app.models.database import GithubRequiredCheckRecipient
@@ -249,6 +257,7 @@ async def test_wake_crash_is_unconfirmed_after_new_service_and_session(db,monkey
     assert view['state']=='no_next_actor'
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_concurrent_poll_sessions_share_one_recipient_claim(db,monkeypatch):
     import asyncio
@@ -265,6 +274,7 @@ async def test_concurrent_poll_sessions_share_one_recipient_claim(db,monkeypatch
     assert len((await db.execute(select(MailMessage))).scalars().all())==2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_same_head_rerun_updates_view_without_new_completion_event(db,monkeypatch):
     _,scope,item,members,policy=await seed(db);wakes=[];svc=service(monkeypatch,wakes)
@@ -277,6 +287,7 @@ async def test_same_head_rerun_updates_view_without_new_completion_event(db,monk
     assert len((await db.execute(select(MailMessage))).scalars().all())==2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_hold_during_mail_bundle_rolls_back_before_commit(db,monkeypatch):
     from app.services.agent_mail_service import agent_mail_service
@@ -293,6 +304,7 @@ async def test_hold_during_mail_bundle_rolls_back_before_commit(db,monkeypatch):
     assert wakes==[]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_monitor_failure_accounts_retry_once_and_uses_single_owner_notice(db,monkeypatch):
     from app.services.github_verification_service import GithubVerificationService
@@ -311,6 +323,7 @@ async def test_monitor_failure_accounts_retry_once_and_uses_single_owner_notice(
     assert sorted(wakes)==[members[0].id,members[1].id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_changed_head_binding_hides_old_success_and_old_reviewer(db,monkeypatch):
     _,scope,item,members,policy=await seed(db);wakes=[];svc=service(monkeypatch,wakes)
@@ -326,6 +339,7 @@ async def test_changed_head_binding_hides_old_success_and_old_reviewer(db,monkey
     assert (await svc.view(db,item))['head_sha']==OTHER
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_green_monitor_promotion_does_not_repeat_reviewer_or_leader_wake(db,monkeypatch):
     from app.models.database import MailReceipt
@@ -346,6 +360,7 @@ async def test_green_monitor_promotion_does_not_repeat_reviewer_or_leader_wake(d
         assert len(rows)==1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_reviewer_unbound_during_mail_preparation_rolls_back_bundle(db,monkeypatch):
     from app.services.agent_mail_service import agent_mail_service
@@ -363,6 +378,7 @@ async def test_reviewer_unbound_during_mail_preparation_rolls_back_bundle(db,mon
     assert wakes==[]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('wake_confirmed',[True,False])
 async def test_work_progress_exposes_counts_and_finished_actor_confirmation(db,monkeypatch,wake_confirmed):
@@ -391,6 +407,7 @@ async def test_work_progress_exposes_counts_and_finished_actor_confirmation(db,m
     assert result.required_checks.completed==2 and result.required_checks.head_sha==HEAD
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('clear_at_claim', [False, True])
 async def test_v1_cleared_reviewer_after_durable_claim_is_not_woken(db,monkeypatch,clear_at_claim):
@@ -415,6 +432,7 @@ async def test_v1_cleared_reviewer_after_durable_claim_is_not_woken(db,monkeypat
     assert wakes == ([leader_id] if clear_at_claim else [leader_id,reviewer_id]), wakes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('hold_during_sync', [False, True])
 async def test_v1_hold_during_actual_mail_wake_prevents_transport(db,monkeypatch,hold_during_sync):
@@ -440,6 +458,7 @@ async def test_v1_hold_during_actual_mail_wake_prevents_transport(db,monkeypatch
     assert sent == ([] if hold_during_sync else [(False,False),(True,False)]*2), sent
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stale_during_read', [False, True])
 async def test_v1_registration_revalidates_leader_session_after_pull_read(db,monkeypatch,stale_during_read):
@@ -467,6 +486,7 @@ async def test_v1_registration_revalidates_leader_session_after_pull_read(db,mon
     assert rejected is stale_during_read
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('head_changes', [False,True])
 async def test_v1_monitor_rechecks_remote_head_before_completion_notice(db,monkeypatch,head_changes):
@@ -487,6 +507,7 @@ async def test_v1_monitor_rechecks_remote_head_before_completion_notice(db,monke
     assert review_wakes == ([] if head_changes else [members[0].id,members[2].id]), wakes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path',['human_review','merge_wait'])
 @pytest.mark.parametrize('head_changes',[False,True])
@@ -514,6 +535,7 @@ async def test_remote_head_fence_also_covers_review_and_merge_wait(db,monkeypatc
     assert wakes==([] if head_changes else [members[0].id,members[2].id])
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stage',['after_lookup','after_literal'])
 @pytest.mark.parametrize('change',['none','hold','reviewer','nonce','lease','policy','session'])
@@ -572,6 +594,7 @@ async def roll_back(db):
     await db.rollback()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_capture_after_a_rollback_reads_no_expired_attribute_lazily(db, monkeypatch):
     # Live: capture read scope.preset_id after a rollback had expired the poll's scope, a synchronous lazy load in
@@ -584,6 +607,7 @@ async def test_capture_after_a_rollback_reads_no_expired_attribute_lazily(db, mo
     assert (scope.repo_owner, item.pr_number) == ('example', 874)  # loaded again, so plain reads work
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_capture_reloads_only_expired_attributes_and_keeps_pending_changes(db, monkeypatch):
     _, scope, item, members, policy = await seed(db)
@@ -596,6 +620,7 @@ async def test_capture_reloads_only_expired_attributes_and_keeps_pending_changes
     assert item.status_note == 'unflushed note'
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_capture_refuses_a_detached_expired_object_instead_of_loading_it(db, monkeypatch):
     _, scope, item, members, policy = await seed(db)
