@@ -101,6 +101,7 @@ def _weeks(snapshot):
 
 
 # Merges per week
+@pytest.mark.invariant
 async def test_merges_are_counted_per_utc_iso_week_with_the_edge_weeks_partial(db, world):
     """T0 is Friday 2026-11-20 09:00 and the cutoff Monday 2026-11-30 09:00: three weeks, the first and last cut."""
     snapshot = await _flow(db, world, [(10, 0, 60, True), (11, 0, 4 * DAY, True), (12, 0, 5 * DAY, True),
@@ -111,6 +112,7 @@ async def test_merges_are_counted_per_utc_iso_week_with_the_edge_weeks_partial(d
     assert (snapshot.flow.marker_coverage, snapshot.flow.unknown_reasons) == ("full", [])
 
 
+@pytest.mark.invariant
 async def test_merges_are_also_counted_per_utc_day_with_the_edge_days_partial(db, world):
     """#1565 audit F1: a four-day campaign is one weekly bar. The flow also counts merges per UTC day, so the page can
     choose its bucket by the campaign's length: T0 is 2026-11-20 09:00 and the cutoff four days later at 09:00."""
@@ -122,18 +124,21 @@ async def test_merges_are_also_counted_per_utc_day_with_the_edge_days_partial(db
         (date(2026, 11, 23), 0, False), (date(2026, 11, 24), 1, True)]
 
 
+@pytest.mark.invariant
 async def test_a_stored_snapshot_without_daily_counts_reads_back_with_none(db, world):
     payload = (await _flow(db, world, [(10, 0, 60, True)])).model_dump(mode="json")
     payload["flow"].pop("days")
     assert snapshots.Snapshot.model_validate(payload).flow.days == []
 
 
+@pytest.mark.invariant
 async def test_a_member_merged_twice_counts_once_in_its_first_merge_week(db, world):
     snapshot = await _flow(db, world, [(10, 0, (60, 4 * DAY), True)])
     assert _weeks(snapshot) == [(date(2026, 11, 16), 1, True), (date(2026, 11, 23), 0, False),
                                 (date(2026, 11, 30), 0, True)]
 
 
+@pytest.mark.invariant
 async def test_a_merge_github_gave_no_time_is_unknown_not_placed_in_a_week(db, world, recorded_before_as_of):
     snapshot = await _flow(db, world, [(10, 0, 60, True), (11, 0, 120, False)])
     assert (snapshot.flow.merges, snapshot.flow.unknown_merges) == (1, 1)
@@ -141,12 +146,14 @@ async def test_a_merge_github_gave_no_time_is_unknown_not_placed_in_a_week(db, w
     assert (snapshot.flow.coverage, snapshot.flow.unknown_reasons) == ("partial", ["merge_time_not_recorded"])
 
 
+@pytest.mark.invariant
 async def test_a_merge_outside_the_campaign_is_not_throughput(db, world):
     snapshot = await _flow(db, world, [(10, None, -60, True), (11, 0, 60, True)])
     assert snapshot.flow.merges == 1
 
 
 @pytest.mark.parametrize(("broken", "coverage"), [({"a2"}, "partial"), ({"a1", "a2"}, "unavailable")])
+@pytest.mark.invariant
 async def test_a_membership_read_gap_makes_throughput_partial_or_unavailable(db, world, broken, coverage):
     await _flow(db, world, [(10, 0, 60, True)])
     snapshot = await snapshots.build_snapshot(db, await campaigns.current(db, world.team),
@@ -157,12 +164,14 @@ async def test_a_membership_read_gap_makes_throughput_partial_or_unavailable(db,
 
 
 # V2 review 473: unknown inputs are never complete
+@pytest.mark.invariant
 async def test_an_item_time_unknown_start_makes_the_flow_partial_with_its_reason(db, world):
     await _policy(db, world, 1000)
     flow = (await _flow(db, world, [(10, 0, 60, True), (11, None, 1300, True)])).flow
     assert (flow.coverage, flow.unknown_reasons, flow.markers[0].unknown) == ("partial", ["dispatch_not_recorded"], 1)
 
 
+@pytest.mark.invariant
 async def test_without_the_coverage_marker_the_markers_are_partial(db, world):
     """Changes before audit recording began are unknown, so an empty or short marker list is not complete."""
     await _policy(db, world, 1000)
@@ -171,6 +180,7 @@ async def test_without_the_coverage_marker_the_markers_are_partial(db, world):
     assert "no_forward_coverage_marker" in flow.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_coverage_marker_after_the_campaign_start_leaves_the_markers_partial(db, world):
     flow = (await _flow(db, world, [(10, 0, 60, True)], marker=_m(10))).flow
     assert (flow.marker_coverage, flow.coverage) == ("partial", "partial")
@@ -181,6 +191,7 @@ async def test_a_coverage_marker_after_the_campaign_start_leaves_the_markers_par
 @pytest.mark.parametrize("source", ["agent_teams.update_github_scope",
                                     "agent_teams.update_github_scope_continuation_policy",
                                     "agent_team_service.update_preset", SETTINGS])
+@pytest.mark.invariant
 async def test_each_configuration_source_is_a_marker_with_its_changed_field_names(db, world, source):
     changed = ["max_scope_amendments"] if source == "agent_teams.update_github_scope" else None
     await _policy(db, world, 600, source=source, changed=changed)
@@ -191,6 +202,7 @@ async def test_each_configuration_source_is_a_marker_with_its_changed_field_name
 
 @pytest.mark.parametrize("source", ["agent_team_supervisor.clock", "agent_team_supervisor.registration",
                                     "agent_team_service.set_dispatch_pause"])
+@pytest.mark.invariant
 async def test_supervisor_transitions_and_the_dispatch_pause_are_not_markers(db, world, source):
     await _policy(db, world, 600, source=source)
     assert (await _flow(db, world, [(10, 0, 60, True)])).flow.markers == []
@@ -198,6 +210,7 @@ async def test_supervisor_transitions_and_the_dispatch_pause_are_not_markers(db,
 
 @pytest.mark.parametrize("case", ["rejected", "another_team", "after_the_cutoff", "before_the_campaign", "no_change",
                                   "scope_no_change"])
+@pytest.mark.invariant
 async def test_only_an_applied_change_of_this_team_in_the_campaign_is_a_marker(db, world, case):
     if case == "rejected":
         await _policy(db, world, 600, outcome="rejected")
@@ -214,6 +227,7 @@ async def test_only_an_applied_change_of_this_team_in_the_campaign_is_a_marker(d
     assert (await _flow(db, world, [(10, 0, 60, True)])).flow.markers == []
 
 
+@pytest.mark.invariant
 async def test_a_marker_carries_each_changed_fields_recorded_before_and_after_values(db, world):
     """#1565 audit F3 (v4.4.1): a marker shows what changed, "autonomy on -> off", not only the field's name. The ledger
     keeps allowlisted values only (``factory_audit_service.SAFE_VALUE_FIELDS``), so a value the ledger did not keep is
@@ -229,6 +243,7 @@ async def test_a_marker_carries_each_changed_fields_recorded_before_and_after_va
         ("build_command_hint", None, None, False)]
 
 
+@pytest.mark.invariant
 async def test_changes_saved_less_than_a_second_apart_are_one_marker(db, world):
     """#1565 audit F2: one operation writes a scope save and a settings save milliseconds apart; they are one change.
     Saves a second or more apart stay separate. A field changed twice in one entry goes from the first value to the
@@ -247,6 +262,7 @@ async def test_changes_saved_less_than_a_second_apart_are_one_marker(db, world):
         ("github_nudge_grace_seconds", 60, 120), ("max_scope_amendments", 1, 2)]
 
 
+@pytest.mark.invariant
 async def test_pause_and_resume_are_paused_spans_not_configuration_changes(db, world):
     """#1565 (the Director's decision, audit C-3, F3, F6): turning autonomy off and on, or the dispatch limit to 0 and
     back, is an operator pause, shown as a span without a before and an after. A real change stays a marker, and so
@@ -269,6 +285,7 @@ async def test_pause_and_resume_are_paused_spans_not_configuration_changes(db, w
         ("autonomy_enabled", PRESET, _m(30), _m(90)), ("max_concurrent_dispatched", SCOPE, _m(40), _m(85))]
 
 
+@pytest.mark.invariant
 async def test_a_pause_open_at_the_cutoff_or_begun_before_the_campaign_is_a_span_to_its_edge(db, world):
     await _policy(db, world, 30, source=PRESET, before={"autonomy_enabled": False}, after={"autonomy_enabled": True})
     await _policy(db, world, 600, source=PRESET, before={"autonomy_enabled": True}, after={"autonomy_enabled": False})
@@ -277,6 +294,7 @@ async def test_a_pause_open_at_the_cutoff_or_begun_before_the_campaign_is_a_span
     assert [(p.start, p.end) for p in flow.paused] == [(T0, _m(30)), (_m(600), None)]
 
 
+@pytest.mark.invariant
 async def test_a_stored_snapshot_without_paused_spans_reads_back_with_none(db, world):
     payload = (await _flow(db, world, [(10, 0, 60, True)])).model_dump(mode="json")
     payload["flow"].pop("paused")
@@ -284,6 +302,7 @@ async def test_a_stored_snapshot_without_paused_spans_reads_back_with_none(db, w
 
 
 # Before and after
+@pytest.mark.invariant
 async def test_only_items_wholly_on_one_side_are_compared(db, world):
     """Marker at 1000: two before, two straddling (one merged exactly at it), two after (one dispatched exactly at
     it), one start unknown."""
@@ -298,6 +317,7 @@ async def test_only_items_wholly_on_one_side_are_compared(db, world):
 
 
 @pytest.mark.parametrize(("n", "small"), [(4, True), (5, False)])
+@pytest.mark.invariant
 async def test_a_side_under_five_items_is_labelled_a_small_sample_not_hidden(db, world, n, small):
     await _policy(db, world, 1000)
     flow = (await _flow(db, world, [(10 + i, 0, 100 + i, True) for i in range(n)])).flow
@@ -326,6 +346,7 @@ async def test_a_new_marker_misses_the_cache(db, world):
 
 
 # Frozen snapshots
+@pytest.mark.invariant
 async def test_a_stored_v5_snapshot_without_the_section_reads_back_unchanged(db, world):
     snapshot = await _flow(db, world, [(10, 0, 100, True)])
     old = snapshot.model_dump(mode="json")
@@ -340,6 +361,7 @@ async def test_a_stored_v5_snapshot_without_the_section_reads_back_unchanged(db,
     assert (await snapshots.latest(db, campaign.id)).payload == old
 
 
+@pytest.mark.invariant
 async def test_a_new_freeze_stores_the_current_version_with_the_section(db, world):
     await _flow(db, world, [(10, 0, 100, True)])
     campaign = await campaigns.current(db, world.team)
