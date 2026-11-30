@@ -129,6 +129,7 @@ async def test_the_agent_user_is_the_default_scope_of_the_four_routers(data, cli
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_header_switches_users_on_all_four_routers_and_nothing_leaks_between_requests(data, client):
     controller = path_utils.controller_user_name()
     for user, expected in ((AGENT, AGENT_EXPECTED), (controller, CONTROLLER), (AGENT, AGENT_EXPECTED),
@@ -143,12 +144,13 @@ async def test_a_single_user_install_reads_the_controllers_home_unchanged(data, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/sessions/projects", "/usage/summary", "/context/active", "/plans",
-                                   "/plans?provider=codex-cli"])
-async def test_a_user_outside_the_allowed_list_is_refused_on_each_route(data, client, route):
-    response = await client.get(API + route, headers={HEADER: "somebody-else"})
+@pytest.mark.invariant
+async def test_a_user_outside_the_allowed_list_is_refused_on_each_route(data, client):
+    for route in ("/sessions/projects", "/usage/summary", "/context/active",
+                  "/plans", "/plans?provider=codex-cli"):
+        response = await client.get(API + route, headers={HEADER: "somebody-else"})
 
-    assert response.status_code == 400, response.text
+        assert response.status_code == 400, response.text
 
 
 # ---- a cached session row is used only for the file it was built from (V1's review of #1110) ------------------------
@@ -161,6 +163,7 @@ async def total_messages(client, user) -> int:
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_statistics_never_use_another_homes_cached_row_for_the_same_session_id(homes, client, monkeypatch):
     """The same folder and session id in two homes, with different transcripts: one cache row, never the wrong home's."""
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
@@ -188,6 +191,7 @@ async def test_a_session_that_grew_since_it_was_cached_is_counted_with_its_curre
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("same_key", [True, False])
+@pytest.mark.invariant
 async def test_a_row_overwritten_by_another_request_mid_refresh_cannot_reach_the_statistics(
         homes, client, monkeypatch, same_key):
     """The cache row is shared by every home. Another request may replace it between my save and my count."""
@@ -244,23 +248,25 @@ async def test_an_unchanged_session_is_not_scanned_again_by_the_statistics(homes
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/plans", "/plans/stats", "/plans/search?q=agt", "/plans/agt-one.md"])
-async def test_an_unreadable_plans_folder_answers_403_and_names_it(data, client, route):
+@pytest.mark.invariant
+async def test_an_unreadable_plans_folder_answers_403_and_names_it(data, client):
     if os.geteuid() == 0:
         pytest.skip("root can read everywhere")
     plans = data.agent / ".claude" / "plans"
     plans.chmod(0o000)
     try:
-        response = await client.get(API + route, headers={HEADER: AGENT})
-        assert response.status_code == 403, (route, response.status_code, response.text)
-        detail = response.json()["detail"]
-        assert detail.startswith("The controller cannot read ") and detail.endswith(f"It belongs to {AGENT}."), detail
-        assert str(plans) in detail
+        for route in ("/plans", "/plans/stats", "/plans/search?q=agt", "/plans/agt-one.md"):
+            response = await client.get(API + route, headers={HEADER: AGENT})
+            assert response.status_code == 403, (route, response.status_code, response.text)
+            detail = response.json()["detail"]
+            assert detail.startswith("The controller cannot read ") and detail.endswith(f"It belongs to {AGENT}."), detail
+            assert str(plans) in detail
     finally:
         plans.chmod(0o755)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_only_the_homes_own_plans_folder_is_opened_never_a_configured_one(data, client, tmp_path):
     """A plansDirectory setting points at a folder the request's settings chose. It is read as before, not probed."""
     if os.geteuid() == 0:
@@ -303,6 +309,7 @@ async def test_the_controllers_own_unreadable_plans_folder_behaves_as_before(dat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_usage_write_still_needs_the_director_key_and_the_reads_stay_open(data, client, monkeypatch):
     """The scope adds no authorization to Sessions, Context and Plans, and Usage keeps the key it had for writes."""
     monkeypatch.setattr(settings, "operator_token", "director-key")
@@ -321,6 +328,7 @@ async def test_a_usage_write_still_needs_the_director_key_and_the_reads_stay_ope
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_session_statistics_count_only_the_chosen_homes_cached_sessions(data, client):
     controller = path_utils.controller_user_name()
     await snapshot(client, {HEADER: AGENT})            # caches the agent user's three summaries
@@ -333,6 +341,7 @@ async def test_the_session_statistics_count_only_the_chosen_homes_cached_session
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_usage_answer_cached_for_one_home_is_not_served_for_another(data, client):
     controller = path_utils.controller_user_name()
     seen = []
@@ -344,6 +353,7 @@ async def test_a_usage_answer_cached_for_one_home_is_not_served_for_another(data
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_usage_cache_key_has_the_home_only_for_another_users_home(data):
     from app.services.usage_service import UsageService
 
@@ -391,26 +401,28 @@ def test_the_codex_plan_home_follows_a_non_controller_scope_and_nothing_else(dat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/sessions/projects", "/sessions", "/sessions/dashboard/stats", "/usage/summary",
-                                   "/context/active", "/plans"])
-async def test_a_home_the_controller_cannot_read_answers_403_and_names_it(data, client, route):
+@pytest.mark.invariant
+async def test_a_home_the_controller_cannot_read_answers_403_and_names_it(data, client):
     if os.geteuid() == 0:
         pytest.skip("root can read everywhere")
     claude = data.agent / ".claude"
     claude.chmod(0o000)
     try:
-        response = await client.get(API + route, headers={HEADER: AGENT})
-        assert response.status_code == 403, (route, response.status_code, response.text)
-        detail = response.json()["detail"]
-        assert detail.startswith("The controller cannot read ") and detail.endswith(f"It belongs to {AGENT}."), detail
-        assert str(data.agent) in detail
-        # The controller's own home still works, and so does the same route for it.
-        assert (await client.get(API + route, headers={HEADER: path_utils.controller_user_name()})).status_code == 200
+        for route in ("/sessions/projects", "/sessions", "/sessions/dashboard/stats",
+                      "/usage/summary", "/context/active", "/plans"):
+            response = await client.get(API + route, headers={HEADER: AGENT})
+            assert response.status_code == 403, (route, response.status_code, response.text)
+            detail = response.json()["detail"]
+            assert detail.startswith("The controller cannot read ") and detail.endswith(f"It belongs to {AGENT}."), detail
+            assert str(data.agent) in detail
+            # The controller's own home still works, and so does the same route for it.
+            assert (await client.get(API + route, headers={HEADER: path_utils.controller_user_name()})).status_code == 200
     finally:
         claude.chmod(0o755)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_codex_plans_of_a_home_the_controller_cannot_read_answer_403_too(data, client):
     if os.geteuid() == 0:
         pytest.skip("root can read everywhere")

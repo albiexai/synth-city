@@ -21,7 +21,7 @@ from app.services.github_coordination_service import CoordinationError, github_c
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_verification_service import github_verification_service
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
 
 async def _migrated_store():
@@ -458,43 +458,48 @@ async def test_v17_dispatch_brief_names_reordered_designated_leader(monkeypatch)
         await engine.dispose()
 
 
-@pytest.mark.parametrize(("stored", "expected", "matches"), [
-    ("2026-10-08 11:00:00", "2026-10-08 11:00:00.000000", True),
-    ("2026-10-08 11:00:00.000000", "2026-10-08 11:00:00", True),
-    ("2026-10-08 11:00:00.000001", "2026-10-08 11:00:00", False),
-    ("2026-10-08 11:00:00", "2026-10-08 11:00:00.000001", False),
-    ("2026-10-08 11:00:00.123456", "2026-10-08 11:00:00.123456", True),
-    ("2026-10-08 11:00:01", "2026-10-08 11:00:00", False),
+@pytest.mark.parametrize(("matches", "cases"), [
+    pytest.param(True, (
+        ("2026-10-08 11:00:00", "2026-10-08 11:00:00.000000"),
+        ("2026-10-08 11:00:00.000000", "2026-10-08 11:00:00"),
+        ("2026-10-08 11:00:00.123456", "2026-10-08 11:00:00.123456"),
+    ), id="same-instant"),
+    pytest.param(False, (
+        ("2026-10-08 11:00:00.000001", "2026-10-08 11:00:00"),
+        ("2026-10-08 11:00:00", "2026-10-08 11:00:00.000001"),
+        ("2026-10-08 11:00:01", "2026-10-08 11:00:00"),
+    ), id="different-instant"),
 ])
-async def test_v17_start_identity_preserves_legacy_timestamp_precision(stored, expected, matches):
+async def test_v17_start_identity_preserves_legacy_timestamp_precision(matches, cases):
     from app.services.github_dispatch_service import _identity_value_clause
 
-    engine = await _migrated_store()
-    try:
-        maker = async_sessionmaker(engine, expire_on_commit=False)
-        async with maker() as session:
-            await session.execute(text(
-                "UPDATE github_work_items SET created_at = :stamp, dispatched_at = :stamp WHERE id = 1"
-            ), {"stamp": stored})
-            workspace = GithubWorkspace(scope_id=1, path="/tmp/v17-time-lease", kind="worktree")
-            session.add(workspace)
-            await session.flush()
-            await session.execute(text(
-                "UPDATE github_workspaces SET leased_at = :stamp WHERE id = :id"
-            ), {"stamp": stored, "id": workspace.id})
-            await session.commit()
-            for model, column, row_id in (
-                (GithubWorkItem, GithubWorkItem.created_at, 1),
-                (GithubWorkItem, GithubWorkItem.dispatched_at, 1),
-                (GithubWorkspace, GithubWorkspace.leased_at, workspace.id),
-            ):
-                found = await session.scalar(select(model.id).where(
-                    model.id == row_id,
-                    _identity_value_clause(column, datetime.fromisoformat(expected)),
-                ))
-                assert (found is not None) == matches
-    finally:
-        await engine.dispose()
+    for stored, expected in cases:
+        engine = await _migrated_store()
+        try:
+            maker = async_sessionmaker(engine, expire_on_commit=False)
+            async with maker() as session:
+                await session.execute(text(
+                    "UPDATE github_work_items SET created_at = :stamp, dispatched_at = :stamp WHERE id = 1"
+                ), {"stamp": stored})
+                workspace = GithubWorkspace(scope_id=1, path="/tmp/v17-time-lease", kind="worktree")
+                session.add(workspace)
+                await session.flush()
+                await session.execute(text(
+                    "UPDATE github_workspaces SET leased_at = :stamp WHERE id = :id"
+                ), {"stamp": stored, "id": workspace.id})
+                await session.commit()
+                for model, column, row_id in (
+                    (GithubWorkItem, GithubWorkItem.created_at, 1),
+                    (GithubWorkItem, GithubWorkItem.dispatched_at, 1),
+                    (GithubWorkspace, GithubWorkspace.leased_at, workspace.id),
+                ):
+                    found = await session.scalar(select(model.id).where(
+                        model.id == row_id,
+                        _identity_value_clause(column, datetime.fromisoformat(expected)),
+                    ))
+                    assert (found is not None) == matches
+        finally:
+            await engine.dispose()
 
 
 async def test_v17_cold_start_monitor_selection_preserves_authority_on_invalid_assignment():
