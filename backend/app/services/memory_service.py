@@ -501,6 +501,7 @@ class MemoryService:
         Args:
             file_path: Path to the memory file
             visited: Set of already-visited paths (for cycle detection)
+            allow: Optional check that returns a file's checked real path, or None when it may not be read
 
         Returns:
             Dict with import tree structure
@@ -522,21 +523,26 @@ class MemoryService:
         visited.add(path_str)
 
         # Codebase audit 2026-11-30, WS-3 CRIT-1: an import outside the allowed memory files is listed, never read.
-        if allow is not None and not allow(path):
-            return {"path": str(path), "exists": False, "cycle": False, "imports": [], "error": "path_not_allowed"}
+        # ``allow`` returns the checked real path, and that is the file read and the base of relative imports, so the
+        # file opened is the file checked (#1738 review). The tree still shows the import as written.
+        checked = path
+        if allow is not None:
+            checked = allow(path)
+            if checked is None:
+                return {"path": str(path), "exists": False, "cycle": False, "imports": [], "error": "path_not_allowed"}
 
         result = {
             "path": str(path),
-            "exists": path.exists(),
+            "exists": checked.exists(),
             "cycle": False,
             "imports": [],
         }
 
-        if not path.exists():
+        if not checked.exists():
             return result
 
         try:
-            content = path.read_text(encoding="utf-8")
+            content = checked.read_text(encoding="utf-8")
             imports = cls._extract_imports(content)
 
             for imp in imports:
@@ -544,7 +550,7 @@ class MemoryService:
                 if imp.startswith("~/"):
                     imp_path = Path(imp).expanduser()
                 elif imp.startswith("./") or imp.startswith("../"):
-                    imp_path = (path.parent / imp).resolve()
+                    imp_path = (checked.parent / imp).resolve()
                 else:
                     imp_path = Path(imp)
 

@@ -142,6 +142,7 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     (commands / "ok.md").write_text("---\ndescription: ok\n---\nBody\n")
     (homes.controller / "elsewhere.md").write_text("elsewhere body\n")
     (commands / "link.md").symlink_to(homes.controller / "elsewhere.md")
+    (commands / "alias.md").symlink_to(commands / "ok.md")  # a link inside the folder: deleting it keeps ok.md
     plugin = homes.controller / ".claude" / "plugins" / "cache" / "p"
     (plugin / "commands").mkdir(parents=True)
     (plugin / "commands" / "fine.md").write_text("plugin body\n")
@@ -170,6 +171,7 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     update = await client.put(f"{API}/commands/user/..%2Fvictim.md", json={"content": "overwritten"})
     delete = await client.delete(f"{API}/commands/user/..%2Fvictim.md")
     create = await client.post(f"{API}/commands", json={"name": "..:planted", "scope": "user", "content": "x"})
+    drop_alias = await client.delete(f"{API}/commands/user/alias.md")
 
     assert ok.status_code == 200
     # V1 review: a symlink out of the folder is neither listed nor read, and a project must be registered
@@ -182,4 +184,7 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     # V2 review of #1738: writes and deletes stay inside the commands folder too
     assert [update.status_code, delete.status_code, create.status_code] == [404, 404, 400]
     assert victim.read_text() == "keep\n"
+    # third review: a delete removes the command's own entry, so deleting a link never deletes its target
+    assert drop_alias.status_code in (200, 204) and not (commands / "alias.md").is_symlink()
+    assert (commands / "ok.md").read_text().endswith("Body\n")
     assert not (homes.controller / ".claude" / "planted.md").exists()

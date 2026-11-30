@@ -275,12 +275,11 @@ async def resolve_imports(
     projects = await registered_project_paths(db)
     root = await _memory_path(file_path, db)
 
-    def allow(path) -> bool:
+    def allow(path):
         try:
-            _memory_allowed(str(path), projects)
-            return True
+            return _memory_allowed(str(path), projects)
         except PathNotAllowed:
-            return False
+            return None
 
     tree = MemoryService.resolve_imports(root, allow=allow)
     return ImportTreeResponse(tree=ImportTreeNode(**tree))
