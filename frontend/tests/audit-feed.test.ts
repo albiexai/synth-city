@@ -24,7 +24,7 @@ function event(kind: string, secondsAgo: number, overrides: Partial<AuditEventRe
   };
 }
 
-describe("buildFeed rows", () => {
+describe("buildFeed rows", () => { // invariant
   it("names the actor, the action, the subject and the team in plain words", () => {
     const { rows } = buildFeed([
       event("delivery_evidence", 10),
@@ -46,25 +46,21 @@ describe("buildFeed rows", () => {
     expect(rows[0].team).toMatchObject({ name: "Release crew", deleted: false, href: "/teams/1" });
   });
 
-  it("falls back for an unknown kind and never shows the kind code", () => {
-    const { rows } = buildFeed([event("brand_new_kind", 5)], CTX);
-    expect(rows[0].action).toBe("did something that Synth City does not describe on");
-    expect(JSON.stringify([rows[0].actor, rows[0].action, rows[0].subject, rows[0].reason])).not.toContain("brand_new_kind");
-  });
+  it("never shows a kind code, a member id or a slot name credited to the operator", () => {
+    const unknown = buildFeed([event("brand_new_kind", 5)], CTX).rows;
+    expect(unknown[0].action).toBe("did something that Synth City does not describe on");
+    expect(JSON.stringify([unknown[0].actor, unknown[0].action, unknown[0].subject, unknown[0].reason])).not.toContain("brand_new_kind");
 
-  it("reads \"An agent\" when Agent Mail gives no name, never \"member <id>\"", () => {
-    const { rows } = buildFeed([event("handoff_acceptance", 5, { actor_kind: "member", actor_reference: "member:9" })], CTX);
-    expect(rows[0].actor).toBe("An agent");
-    expect(JSON.stringify(rows)).not.toMatch(/member \d/);
-  });
+    const anonymous = buildFeed([event("handoff_acceptance", 5, { actor_kind: "member", actor_reference: "member:9" })], CTX).rows;
+    expect(anonymous[0].actor).toBe("An agent");
+    expect(JSON.stringify(anonymous)).not.toMatch(/member \d/);
 
-  it("does not credit a slot name from the snapshot to the operator", () => {
-    const { rows } = buildFeed([event("scope_policy_change", 5, {
+    const slot = buildFeed([event("scope_policy_change", 5, {
       actor_kind: "operator", actor_reference: "shared-operator-credential",
       context_snapshot: { slot_display_name: "R1 Sonnet 5.5 Leader", repo_name: "claude-deck" },
-    })], CTX);
-    expect(rows[0].actor).toBe("Director");
-    expect(JSON.stringify(rows[0].subject)).not.toContain("Leader");
+    })], CTX).rows;
+    expect(slot[0].actor).toBe("Director");
+    expect(JSON.stringify(slot[0].subject)).not.toContain("Leader");
   });
 
   it("shows a refused request with its plain reason", () => {
@@ -77,66 +73,53 @@ describe("buildFeed rows", () => {
   });
 });
 
-describe("teams", () => {
-  it("labels an event with no team as Factory-wide", () => {
-    const { rows } = buildFeed([event("work_lifecycle", 5, {
+describe("teams", () => { // invariant
+  it("labels no team as Factory-wide, marks a deleted team without a link, shows the current and the stored name, and keeps one stable badge class per team with a muted fallback", () => {
+    const factoryWide = buildFeed([event("work_lifecycle", 5, {
       team_preset_id: null, team_context_key: null, scope_id: null, item_id: null, context_snapshot: {},
-    })], CTX);
-    expect(rows[0].team).toMatchObject({ name: "Factory-wide", factoryWide: true, href: null });
-  });
+    })], CTX).rows;
+    expect(factoryWide[0].team).toMatchObject({ name: "Factory-wide", factoryWide: true, href: null });
 
-  it("marks a deleted team and does not link it", () => {
-    const { rows } = buildFeed([event("team_delete", 5, {
+    const deleted = buildFeed([event("team_delete", 5, {
       team_preset_id: null, team_context_key: "gone", actor_kind: "operator", actor_reference: "shared-operator-credential",
       context_snapshot: { team_display_name: "Retired crew" },
-    })], CTX);
-    expect(rows[0].team).toMatchObject({ name: "Retired crew", deleted: true, href: null });
-    expect(rows[0].subject).toEqual({ text: "team Retired crew", href: null });
-  });
+    })], CTX).rows;
+    expect(deleted[0].team).toMatchObject({ name: "Retired crew", deleted: true, href: null });
+    expect(deleted[0].subject).toEqual({ text: "team Retired crew", href: null });
 
-  it("shows the current name and the stored name when they differ", () => {
-    const { rows } = buildFeed([event("delivery_evidence", 5, { context_snapshot: { team_display_name: "Old name", repo_name: "x", issue_number: 1 } })], CTX);
-    expect(rows[0].team).toMatchObject({ name: "Release crew", formerly: "Old name" });
-  });
+    const renamed = buildFeed([event("delivery_evidence", 5, { context_snapshot: { team_display_name: "Old name", repo_name: "x", issue_number: 1 } })], CTX).rows;
+    expect(renamed[0].team).toMatchObject({ name: "Release crew", formerly: "Old name" });
 
-  it("gives one team one stable badge class", () => {
     expect(teamBadgeClass("team-key-1")).toBe(teamBadgeClass("team-key-1"));
     expect(teamBadgeClass(null)).toContain("bg-muted");
   });
 });
 
-describe("folding and grouping", () => {
-  it("folds a notification into its parent action", () => {
-    const feed = buildFeed([
+describe("folding and grouping", () => { // invariant
+  it("folds a notification into its parent action, and hides and counts one with no parent or another item", () => {
+    const folded = buildFeed([
       event("continuation_request_notification", 4),
       event("continuation_request", 5, { actor_kind: "member", actor_reference: "member:2" }),
     ], CTX);
-    expect(feed.rows).toHaveLength(1);
-    expect(feed.rows[0].notified).toEqual(["Leader notified"]);
-    expect(feed.hiddenNotifications).toBe(0);
-  });
+    expect(folded.rows).toHaveLength(1);
+    expect(folded.rows[0].notified).toEqual(["Leader notified"]);
+    expect(folded.hiddenNotifications).toBe(0);
 
-  it("hides a notification with no parent and counts it", () => {
-    const feed = buildFeed([event("approval_decision_notification", 4), event("delivery_evidence", 1000)], CTX);
-    expect(feed.rows).toHaveLength(1);
-    expect(feed.hiddenNotifications).toBe(1);
-  });
+    const orphan = buildFeed([event("approval_decision_notification", 4), event("delivery_evidence", 1000)], CTX);
+    expect(orphan.rows).toHaveLength(1);
+    expect(orphan.hiddenNotifications).toBe(1);
 
-  it("does not fold a notification of another item", () => {
-    const feed = buildFeed([
+    const other = buildFeed([
       event("continuation_request_notification", 4, { item_id: 8 }),
       event("continuation_request", 5, { item_id: 7 }),
     ], CTX);
-    expect(feed.hiddenNotifications).toBe(1);
-    expect(feed.rows[0].notified).toEqual([]);
+    expect(other.hiddenNotifications).toBe(1);
+    expect(other.rows[0].notified).toEqual([]);
   });
 
-  it("groups the same action recorded within one second", () => {
+  it("groups the same action recorded within one second, and not a different reason or change", () => {
     const feed = buildFeed([event("delivery_evidence", 10), event("delivery_evidence", 10.5), event("delivery_evidence", 30)], CTX);
     expect(feed.rows.map((row) => row.count)).toEqual([2, 1]);
-  });
-
-  it("does not group a different reason or a different change", () => {
     const refused = (reason: string, secondsAgo: number) =>
       event("continuation_request", secondsAgo, { action_outcome: "rejected", sanitized_reason: reason });
     expect(buildFeed([refused("allowed_paths_invalid", 10), refused("allowed_actions_invalid", 10)], CTX).rows).toHaveLength(2);
@@ -155,16 +138,13 @@ describe("folding and grouping", () => {
   });
 });
 
-describe("helpers", () => {
-  it("lists only the changed settings and treats a missing value as not set", () => {
+describe("helpers", () => { // invariant
+  it("lists only the changed settings, treats a missing value as not set, and formats relative time inside one day only", () => {
     expect(changedFields({ a: 1, b: true, c: "x" }, { a: 1, b: false, c: "y", d: null })).toEqual([
       "b: on → off",
       "c: x → y",
     ]);
     expect(changedFields({}, { max_open: 3 })).toEqual(["max open: not set → 3"]);
-  });
-
-  it("formats relative time inside one day only", () => {
     expect(relativeTime(new Date(BASE - 20_000).toISOString(), BASE)).toBe("just now");
     expect(relativeTime(new Date(BASE - 12 * 60_000).toISOString(), BASE)).toBe("12 min ago");
     expect(relativeTime(new Date(BASE - 3 * 3600_000).toISOString(), BASE)).toBe("3 h ago");

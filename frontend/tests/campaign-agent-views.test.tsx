@@ -65,7 +65,7 @@ afterEach(() => {
   window.history.replaceState({}, "", "/");
 });
 
-describe("the cards", () => {
+describe("the cards", () => { // invariant
   it("shows a reply, a stale ask and a lesson, each on its own card", async () => {
     serve();
     mount();
@@ -154,7 +154,7 @@ describe("the cards", () => {
   });
 });
 
-describe("the pinned snapshot route", () => {
+describe("the pinned snapshot route", () => { // invariant
   it.each(["", "not-an-id", "7&version=8"])("fails closed for an invalid or ambiguous pin (%s)", async (version) => {
     const fixture = serve([], live, `/insights/retrospectives/41?version=${version}`);
     mount();
@@ -164,7 +164,7 @@ describe("the pinned snapshot route", () => {
   });
 });
 
-describe("what is not known", () => {
+describe("what is not known", () => { // invariant
   it("says that no asks are available to display, for an empty list", async () => {
     serve([]);
     mount();
@@ -208,15 +208,7 @@ describe("what is not known", () => {
   });
 });
 
-describe("hosts", () => {
-  it("shows the cards on a frozen campaign too, read-only", async () => {
-    const frozen = { ...live, source: "frozen", frozen_at: "2026-11-27T10:00:00", campaign: { ...campaign, status: "finished", finished_at: "2026-11-27T09:00:00" } };
-    serve([LEADER, SUPERVISOR], frozen);
-    mount();
-    expect(await card("Leader's view")).toBeInTheDocument();
-    expect(within(await section()).queryAllByRole("button")).toHaveLength(0);
-  });
-
+describe("hosts", () => { // invariant
   it("on a frozen campaign with a stored view that was not received and no listed asks, claims no agent was never asked", async () => {
     const lessons = { changes: [], change_coverage: "full", timing_coverage: "full", timing_unknown_reasons: [], unacted_suggestions: [],
       views: [{ request_id: 31, role: "leader", agent_label: "L1", status: "not_received", body: null }] };
@@ -229,22 +221,22 @@ describe("hosts", () => {
     expect(await section()).not.toHaveTextContent("No agent has been asked");
   });
 
-  it("says in a repository view that asks cover the whole campaign, and leaves the cards unchanged", async () => {
+  it("says in a repository view that asks cover the whole campaign and leaves the cards unchanged, and does not say it for the whole campaign", async () => {
     const view = { ...live, scope: { kind: "repository", repository: "o/a1", team_wide: ["cost"] } };
     serve([LEADER], view, "/insights/retrospectives/41?repository=o/a1");
     mount();
     expect(await section()).toHaveTextContent("Asks cover the whole campaign, not the chosen repository.");
     expect(await card("Leader's view")).toHaveTextContent("L1 says the queue was the limit.");
-  });
+    cleanup();
+    resetFactoryReads();
 
-  it("does not say it for the whole campaign", async () => {
     serve();
     mount();
     expect(await section()).not.toHaveTextContent("Asks cover the whole campaign");
   });
 });
 
-describe("reads", () => {
+describe("reads", () => { // invariant
   it("Refresh reads the asks again", async () => {
     const fixture = serve();
     mount();

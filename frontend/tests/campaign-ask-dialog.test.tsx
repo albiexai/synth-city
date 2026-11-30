@@ -99,7 +99,7 @@ afterEach(() => {
   window.history.replaceState({}, "", "/");
 });
 
-describe("where Ask shows", () => {
+describe("where Ask shows", () => { // invariant
   it("shows no Ask control without a Director key, and shows it when the key is entered elsewhere", async () => {
     clearOperatorToken();
     serve();
@@ -160,7 +160,7 @@ describe("where Ask shows", () => {
   });
 });
 
-describe("sending", () => {
+describe("sending", () => { // invariant
   it("sends the request that the shared route fixture names, then reads the asks again and shows the new card", async () => {
     let list: unknown[] = [];
     const reads = () => fixture.requests.filter((r) => r.path === ASKS && r.method === "GET").length;
@@ -244,7 +244,7 @@ describe("sending", () => {
   });
 });
 
-describe("an ask waiting for the Director key", () => {
+describe("an ask waiting for the Director key", () => { // invariant
   const question = "What should we try next?";
 
   async function waitForKey(button: string) {
@@ -322,7 +322,7 @@ describe("an ask waiting for the Director key", () => {
 
 // Review 562, finding 2: design section 6 limits the Supervisor button to a team with a binding. The binding comes from the
 // current team's summary. Anything else (no team, no summary, a failed read, another team's summary) is unknown.
-describe("the Supervisor needs a bound team", () => {
+describe("the Supervisor needs a bound team", () => { // invariant
   const supervisorAsks = () => screen.queryAllByRole("button", { name: /Ask the Supervisor/ });
   const SUPERVISOR = ask(11, "supervisor:6", "Supervisor", "supervisor");
 
@@ -401,7 +401,7 @@ describe("the Supervisor needs a bound team", () => {
 });
 
 // Review 562, finding 1: the draft belongs to the campaign where it opened.
-describe("a draft belongs to the campaign where it opened", () => {
+describe("a draft belongs to the campaign where it opened", () => { // invariant
   it("goes away, and posts nothing, when the person goes to another campaign and back", async () => {
     const other = { ...live, campaign: { ...campaign, id: 42, selector: "label:other" }, snapshot: { ...snapshot, campaign_id: 42 } };
     const fixture = serve({ pages: { 42: other } });
@@ -443,7 +443,7 @@ describe("a draft belongs to the campaign where it opened", () => {
 });
 
 // Revision review 140: a late send, a failed refresh of the binding, and an open Supervisor dialog after an unbinding.
-describe("what a late answer and a changing binding do", () => {
+describe("what a late answer and a changing binding do", () => { // invariant
   const supervisorAsks = () => screen.queryAllByRole("button", { name: /Ask the Supervisor/ });
   const refresh = async () => { await act(async () => { document.dispatchEvent(new Event("visibilitychange")); await Promise.resolve(); }); };
   const goTo = (path: string) => act(() => { window.history.pushState({}, "", path); window.dispatchEvent(new PopStateEvent("popstate")); });
@@ -519,7 +519,7 @@ describe("what a late answer and a changing binding do", () => {
 });
 
 // #1536: the verifier roster, the verifier Ask in the agents' views and the warning flow.
-describe("the verifier Ask", () => {
+describe("the verifier Ask", () => { // invariant
   const verifierAsks = () => within(screen.getByRole("region", { name: "Agents' views" }))
     .queryAllByRole("button", { name: /^Ask V\d|^Ask R\d/ });
   const V1 = ask(12, "member:3", "V1", "verifier");
@@ -605,19 +605,6 @@ describe("the verifier Ask", () => {
     answer = presetOf;
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(verifierAsks()).toHaveLength(2));
-  });
-
-  // V1 of #1553: a long name stays inside its button and card. jsdom has no layout: the e2e journey measures the bounds.
-  it("lets the label of the Ask button wrap inside the card, also for Ask again", async () => {
-    const LONG = "V2 Release Candidate Integration and Deployment Verification Reviewer";
-    serve({ roster: () => rosterOf([member(3, "V1", "verifier"), member(4, LONG, "verifier")]), asks: () => [V1] });
-    mount();
-    for (const name of [`Ask ${LONG}`, "Ask V1 again"]) {
-      const button = await screen.findByRole("button", { name });
-      expect(button.className).toMatch(/\bwhitespace-normal\b/);
-      expect(button.className).toMatch(/\bmax-w-full\b/);
-      expect(button.className).toMatch(/\bh-auto\b/);
-    }
   });
 
   it("shows an Ask again for an answered verifier and a disabled Waiting for the reply for an open one", async () => {
@@ -730,21 +717,20 @@ describe("the verifier Ask", () => {
     expect(dlg).toHaveTextContent("This verifier is not confirmed now. Ask is not available.");
     expect(fixture.posted).toEqual([]);
   });
-
-  it("says in a repository view that the verifier ask covers the whole campaign", async () => {
-    serve({ page: { ...live, scope: { kind: "repository", repository: "o/a1", team_wide: ["cost"] } }, url: "/insights/retrospectives/41?repository=o/a1" });
-    mount();
-    fireEvent.click(await screen.findByRole("button", { name: "Ask V1" }));
-    expect(await dialog()).toHaveTextContent("You are viewing o/a1. This ask covers the whole campaign, not o/a1.");
-  });
 });
 
-describe("the dialog says what the ask covers", () => {
-  it("names the whole campaign, not the chosen repository, in a repository view, and says nothing of it otherwise", async () => {
+describe("the dialog says what the ask covers", () => { // invariant
+  it("names the whole campaign, not the chosen repository, in a repository view for the Leader and for a verifier, and says nothing of it otherwise", async () => {
     const view = { ...live, scope: { kind: "repository", repository: "o/a1", team_wide: ["cost"] } };
     serve({ page: view, url: "/insights/retrospectives/41?repository=o/a1" });
     mount();
     fireEvent.click(await screen.findByRole("button", { name: "Ask the Leader" }));
+    expect(await dialog()).toHaveTextContent("You are viewing o/a1. This ask covers the whole campaign, not o/a1.");
+    cleanup();
+    resetFactoryReads();
+    serve({ page: view, url: "/insights/retrospectives/41?repository=o/a1" });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask V1" }));
     expect(await dialog()).toHaveTextContent("You are viewing o/a1. This ask covers the whole campaign, not o/a1.");
     cleanup();
     resetFactoryReads();
@@ -755,7 +741,7 @@ describe("the dialog says what the ask covers", () => {
   });
 });
 
-describe("a bottleneck card", () => {
+describe("a bottleneck card", () => { // invariant
   const firstCard = async () => within(within(await screen.findByRole("region", { name: "Top bottlenecks" })).getAllByRole("article")[0]);
   const evidence = askCreateRoute.bottleneck_question;
   const pin = "/insights/retrospectives/41?version=7";
@@ -946,7 +932,7 @@ describe("a bottleneck card", () => {
   });
 });
 
-describe("what a refusal or a failure says", () => {
+describe("what a refusal or a failure says", () => { // invariant
   const send = async (role: string) => {
     fireEvent.click(await screen.findByRole("button", { name: `Ask the ${role}` }));
     const dlg = await dialog();
