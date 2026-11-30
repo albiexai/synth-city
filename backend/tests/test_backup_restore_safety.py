@@ -72,3 +72,35 @@ def test_restore_runs_a_plugin_install_as_argv_and_never_a_crafted_command(monke
     assert (ok, refused) == (True, False)
     assert len(calls) == 1
     assert calls[0][0][0] == ["claude", "plugin", "install", "p"] and not calls[0][1].get("shell")
+
+
+@pytest.mark.asyncio
+async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(tmp_path, monkeypatch):
+    import zipfile
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.models.database import Backup, Base
+    from app.services.backup_service import BackupService
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    archive = tmp_path / "crafted.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("manifest.json", "{}")
+        zf.writestr("CLAUDE.md", "# ok\n")
+        zf.writestr("../planted.txt", "escaped\n")
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+        db.add(Backup(name="b", file_path=str(archive), scope="user", size_bytes=archive.stat().st_size))
+        await db.commit()
+        backup_id = (await db.scalars(__import__("sqlalchemy").select(Backup.id))).one()
+        result = await BackupService(db).restore_backup(backup_id)
+    await engine.dispose()
+
+    assert (home / "CLAUDE.md").read_text() == "# ok\n"
+    assert not (tmp_path / "planted.txt").exists()
+    assert result.files_skipped >= 1 and any("planted.txt" in step for step in result.manual_steps)
