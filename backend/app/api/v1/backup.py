@@ -19,8 +19,6 @@ from app.models.schemas import (
     RestoreOptions,
     RestorePlan,
     RestoreResult,
-    ExportRequest,
-    ExportResponse,
 )
 from app.services.backup_service import BackupService
 
@@ -395,35 +393,3 @@ async def delete_backup(
         raise HTTPException(status_code=404, detail="Backup not found")
     return None
 
-
-@router.post("/export", response_model=ExportResponse, status_code=201)
-async def export_config(
-    request: ExportRequest,
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Export specific configuration files.
-
-    Args:
-        request: Export request with paths and optional name
-
-    Returns:
-        Export file info
-    """
-    try:
-        service = BackupService(db)
-        archive_path, size_bytes = await service.export_config(
-            paths=request.paths,
-            name=request.name or "export"
-        )
-        return ExportResponse(
-            file_path=str(archive_path),
-            size_bytes=size_bytes
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to export config: {str(e)}"
-        )

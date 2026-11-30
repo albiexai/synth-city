@@ -3,6 +3,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import subprocess
 import zipfile
 from datetime import datetime
@@ -46,6 +47,35 @@ from app.utils.path_utils import (
 from app.services.cli_executor import ProviderCLIExecutor
 from app.services.providers import get_provider
 from app.services.providers.codex_cli import get_codex_home
+
+
+# Codebase audit 2026-11-30 (WS-3 CRIT-2): a backup is untrusted input. Its plugin install command used to run through a
+# shell, and its member names were joined to the restore target without containment.
+_PLUGIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._/-]{0,199}$")
+
+
+def _plugin_install_argv(command: str) -> Optional[List[str]]:
+    """The argv for a plain ``[claude] plugin install <name>``, or None for anything else (it is not run)."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if tokens[:2] == ["plugin", "install"]:
+        tokens = ["claude", *tokens]
+    if len(tokens) != 4 or tokens[:3] != ["claude", "plugin", "install"] or not _PLUGIN_NAME.match(tokens[3]):
+        return None
+    return tokens
+
+
+def _contained_member(target: Path, member: str) -> Optional[Path]:
+    """The path that ``member`` restores to, or None when it would land outside ``target``."""
+    if not member or "\x00" in member or os.path.isabs(member) or member.startswith(("/", "\\")):
+        return None
+    base = Path(os.path.realpath(target))
+    destination = Path(os.path.realpath(base / member))
+    if destination == base or base not in destination.parents:
+        return None
+    return destination
 
 
 CODEX_RESTORE_REFUSAL_MESSAGE = (
@@ -895,11 +925,14 @@ class BackupService:
         """
         if not plugin_info.install_command:
             return False, f"No install command for plugin {plugin_info.name}"
+        argv = _plugin_install_argv(plugin_info.install_command)
+        if argv is None:
+            return False, (f"Not run: the install command for {plugin_info.name} is not a plain "
+                           "'claude plugin install <name>'. Install the plugin by hand.")
 
         try:
             result = subprocess.run(
-                plugin_info.install_command,
-                shell=True,
+                argv,
                 capture_output=True,
                 text=True,
                 timeout=300,
@@ -980,8 +1013,13 @@ class BackupService:
                     result.files_skipped += 1
                     continue
 
-                # Determine the full target path
-                member_target = target_path / member
+                # Determine the full target path. Codebase audit 2026-11-30 (WS-3 CRIT-2): a member name that is
+                # absolute or uses .. or a symlink to leave the target is skipped, never written (Zip Slip).
+                member_target = _contained_member(target_path, member)
+                if member_target is None:
+                    result.files_skipped += 1
+                    result.manual_steps.append(f"Skipped {member!r}: it would be written outside the restore target.")
+                    continue
 
                 if options.dry_run:
                     result.files_restored += 1
