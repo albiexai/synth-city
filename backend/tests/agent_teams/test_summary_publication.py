@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -77,11 +78,22 @@ def test_the_same_facts_render_the_same_text_and_a_new_head_changes_the_digest()
     assert OTHER in render_comment(facts(head_sha=OTHER)) and HEAD not in render_comment(facts(head_sha=OTHER))
 
 
-@pytest.mark.parametrize("change", [
-    dict(checks=(("Full backend", "failure"), ("e2e", "success"))), dict(review=None), dict(draft=True),
-    dict(hold_present=True), dict(state="merged", merge_sha=OTHER), dict(plan=None), dict(effort=None)])
-def test_each_recorded_fact_changes_the_blocks(change):
-    assert render_digest(facts(**change)) != render_digest(facts())
+@pytest.mark.parametrize("scenarios", [
+    pytest.param((
+        dict(checks=(("Full backend", "failure"), ("e2e", "success"))),
+        dict(review=None),
+    ), id="review_and_check_facts"),
+    pytest.param((
+        dict(draft=True),
+        dict(hold_present=True),
+        dict(state="merged", merge_sha=OTHER),
+        dict(plan=None),
+        dict(effort=None),
+    ), id="status_and_effort_facts"),
+])
+def test_each_recorded_fact_changes_the_blocks(scenarios):
+    for change in scenarios:
+        assert render_digest(facts(**change)) != render_digest(facts())
 
 
 def test_the_estimate_is_unknown_and_the_limit_is_never_an_estimate_of_remaining_work():
@@ -114,12 +126,18 @@ def test_a_standalone_pull_marks_what_does_not_exist_as_not_recorded_and_invents
     assert "- **Head review:** not recorded." in text
 
 
-@pytest.mark.parametrize("secret", ["ghp_" + "a" * 36, "github_pat_" + "b" * 30, "lease_token=abc"])
-def test_a_private_value_in_a_fact_is_refused_not_published(secret):
-    with pytest.raises(module.SummaryRenderError):
-        render_comment(facts(pull_url=f"https://example.test/{secret}"))
+@pytest.mark.invariant
+def test_a_private_value_in_a_fact_is_refused_not_published():
+    for secret in (
+        "ghp_" + "a" * 36,
+        "github_pat_" + "b" * 30,
+        "lease_token=abc",
+    ):
+        with pytest.raises(module.SummaryRenderError):
+            render_comment(facts(pull_url=f"https://example.test/{secret}"))
 
 
+@pytest.mark.invariant
 def test_the_output_never_contains_a_nonce_a_lease_or_a_token_shape():
     text = render_comment(facts())
     assert not re.search(r"[a-f0-9]{16,}", text.replace(HEAD, "").replace(OTHER, ""))
@@ -129,6 +147,7 @@ def test_the_output_never_contains_a_nonce_a_lease_or_a_token_shape():
 # --- the client has no body write ---------------------------------------------------------------------------------
 
 
+@pytest.mark.invariant
 def test_the_github_client_has_no_call_that_edits_a_pull_request_or_issue_body():
     names = [name for name in dir(GithubClient) if not name.startswith("__")]
     assert not [name for name in names if "body" in name.lower()], names
@@ -204,6 +223,12 @@ class FakeGithub:
 
 @pytest_asyncio.fixture
 async def fx(tmp_path, monkeypatch):
+    async with _summary_fixture(tmp_path, monkeypatch) as data:
+        yield data
+
+
+@asynccontextmanager
+async def _summary_fixture(tmp_path, monkeypatch):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'summary.db'}", connect_args={"timeout": 5})
     async with engine.begin() as conn:
         await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
@@ -228,8 +253,18 @@ async def fx(tmp_path, monkeypatch):
                                 verdict="accepted", summary="Reviewed", evidence_url=EVIDENCE))
         await db.commit()
         data = SimpleNamespace(maker=maker, item_id=item.id, scope_id=item.scope_id, nonce=item.dispatch_nonce)
-    yield data
-    await engine.dispose()
+    try:
+        yield data
+    finally:
+        await engine.dispose()
+
+
+@asynccontextmanager
+async def _isolated_summary_case(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        path = tmp_path_factory.mktemp("summary-case")
+        async with _summary_fixture(path, monkeypatch) as data:
+            yield data, monkeypatch
 
 
 async def _publish(fx, client):
@@ -260,14 +295,7 @@ async def test_the_facts_come_from_the_records_and_the_comment_matches_them(fx):
     assert item.summary_published_digest and item.summary_comment_author == BOT
 
 
-@pytest.mark.asyncio
-async def test_the_same_head_and_facts_write_nothing_the_second_time(fx):
-    client = FakeGithub()
-    await _publish(fx, client)
-    assert await _publish(fx, client) == "unchanged"
-    assert len(client.writes()) == 1
-
-
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_new_head_edits_the_same_comment_by_id_and_no_second_comment_appears(fx):
     client = FakeGithub()
@@ -283,6 +311,7 @@ async def test_a_new_head_edits_the_same_comment_by_id_and_no_second_comment_app
     assert "- **Head review:** none recorded for this head." in client.comments[comment_id]["body"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_pr_body_is_never_read_for_a_write_and_never_changed(fx):
     client = FakeGithub(body="<!-- b1:human-review-summary:start -->\nlegacy\n<!-- b1:human-review-summary:end -->\n")
@@ -293,6 +322,7 @@ async def test_the_pr_body_is_never_read_for_a_write_and_never_changed(fx):
                for call in client.calls)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_unrelated_comment_and_a_marker_comment_by_another_author_are_never_edited(fx):
     client = FakeGithub()
@@ -303,6 +333,7 @@ async def test_an_unrelated_comment_and_a_marker_comment_by_another_author_are_n
     assert len(client.comments) == 3 and [call for call in client.writes() if call[0] == "update_comment"] == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_recorded_comment_whose_author_changed_is_not_edited_a_new_one_is_created(fx):
     client = FakeGithub()
@@ -330,6 +361,7 @@ async def test_a_lost_comment_id_creates_a_new_comment(fx):
     assert await _publish(fx, client) == "created"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_crash_between_create_and_record_adopts_the_existing_comment_instead_of_a_duplicate(fx):
     client = FakeGithub()
@@ -343,6 +375,7 @@ async def test_a_crash_between_create_and_record_adopts_the_existing_comment_ins
     assert len(client.comments) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_two_concurrent_publishes_write_once(fx):
     client = FakeGithub()
@@ -351,6 +384,7 @@ async def test_two_concurrent_publishes_write_once(fx):
     assert len(client.comments) == 1 and len(client.writes()) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failed_write_changes_nothing_and_never_raises(fx):
     client = FakeGithub()
@@ -396,22 +430,35 @@ async def test_summary_publication_honors_both_boolean_values_and_the_live_defau
         assert len(client.writes()) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,expected", [("dispatched", 0), ("verifying", 0), ("ready_for_review", 1),
-                                              ("awaiting_human_review", 1), ("merged", 1)])
-async def test_the_scope_pass_publishes_only_at_ready_and_at_merge(fx, status, expected):
-    client = FakeGithub(**({"state": "closed", "merged": True, "merge_commit_sha": OTHER}
-                           if status == "merged" else {}))
-    async with fx.maker() as db:
-        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id).values(dispatch_status=status))
-        await db.commit()
-        scope = await db.get(TeamGithubScope, fx.scope_id)
-        await service.publish_scope(db, scope, client)
-    assert len(client.comments) == expected
-    if status == "merged":
-        assert f"merged as `{OTHER}`" in next(iter(client.comments.values()))["body"]
+@pytest.mark.parametrize("scenarios", [
+    pytest.param((
+        ("dispatched", 0),
+        ("verifying", 0),
+    ), id="before_ready"),
+    pytest.param((
+        ("ready_for_review", 1),
+        ("awaiting_human_review", 1),
+        ("merged", 1),
+    ), id="publishable"),
+])
+async def test_the_scope_pass_publishes_only_at_ready_and_at_merge(tmp_path_factory, scenarios):
+    for status, expected in scenarios:
+        async with _isolated_summary_case(tmp_path_factory) as (fx, _):
+            client = FakeGithub(**({"state": "closed", "merged": True, "merge_commit_sha": OTHER}
+                                   if status == "merged" else {}))
+            async with fx.maker() as db:
+                await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id).values(dispatch_status=status))
+                await db.commit()
+                scope = await db.get(TeamGithubScope, fx.scope_id)
+                await service.publish_scope(db, scope, client)
+            assert len(client.comments) == expected
+            if status == "merged":
+                assert f"merged as `{OTHER}`" in next(iter(client.comments.values()))["body"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_pull_whose_head_moved_since_the_facts_is_not_published(fx):
     client = FakeGithub()
@@ -430,6 +477,7 @@ async def test_a_pull_whose_head_moved_since_the_facts_is_not_published(fx):
     assert client.comments == {}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pull", [{"state": "closed"}, {"base": {"ref": "master"}}])
 async def test_a_closed_unmerged_pull_or_a_wrong_base_is_not_published(fx, pull):
@@ -441,6 +489,7 @@ async def test_a_closed_unmerged_pull_or_a_wrong_base_is_not_published(fx, pull)
 # --- publication never touches a gate -----------------------------------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_publication_changes_no_status_no_note_and_no_gate_input(fx):
     before = await _item(fx)
@@ -451,34 +500,28 @@ async def test_publication_changes_no_status_no_note_and_no_gate_input(fx):
         assert getattr(after, name) == getattr(before, name), name
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_acceptance_is_identical_with_and_without_any_summary_block_in_the_body(fx):
-    from app.services import github_head_acceptance_service as acceptance
-
-    async with fx.maker() as db:
-        scope = await db.get(TeamGithubScope, fx.scope_id)
-        item = await db.get(GithubWorkItem, fx.item_id)
-        plain = await acceptance.gate_note(db, scope, item, HEAD)
-    await _publish(fx, FakeGithub(body="no blocks at all\n"))
-    async with fx.maker() as db:
-        scope = await db.get(TeamGithubScope, fx.scope_id)
-        item = await db.get(GithubWorkItem, fx.item_id)
-        with_comment = await acceptance.gate_note(db, scope, item, HEAD)
-    assert plain == with_comment
-
-
-@pytest.mark.asyncio
-async def test_a_head_with_an_accepted_review_passes_acceptance_when_the_body_has_no_blocks(fx):
     from app.services import github_head_acceptance_service as acceptance
 
     client = FakeGithub(body="")
     async with fx.maker() as db:
         scope = await db.get(TeamGithubScope, fx.scope_id)
         item = await db.get(GithubWorkItem, fx.item_id)
-        assert await acceptance.gate_note(db, scope, item, HEAD) is None
+        plain = await acceptance.gate_note(db, scope, item, HEAD)
+    assert plain is None
+
+    await _publish(fx, client)
+    async with fx.maker() as db:
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        item = await db.get(GithubWorkItem, fx.item_id)
+        with_comment = await acceptance.gate_note(db, scope, item, HEAD)
+    assert plain == with_comment
     assert client.pull["body"] == ""
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_status_commit_is_written_before_the_comment_in_the_scope_pass(fx):
     order = []
@@ -513,6 +556,7 @@ async def test_a_standalone_pull_is_rendered_from_github_facts_only(fx):
     assert client.writes() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_rendering_a_pull_writes_nothing_even_when_every_write_would_raise(fx):
     client = FakeGithub()
@@ -535,6 +579,7 @@ async def test_a_standalone_pull_is_published_as_one_comment_found_again_by_mark
     assert len(client.comments) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_standalone_publish_without_a_configured_bot_login_is_refused(fx, monkeypatch):
     monkeypatch.setattr(settings, "github_app_bot_login", "")
@@ -545,6 +590,7 @@ async def test_a_standalone_publish_without_a_configured_bot_login_is_refused(fx
     assert client.comments == {}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_routes_split_reading_from_publishing_and_publishing_is_leader_only(fx, monkeypatch):
     from fastapi import HTTPException
@@ -576,6 +622,7 @@ async def test_the_routes_split_reading_from_publishing_and_publishing_is_leader
 # --- migration and defaults ---------------------------------------------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_old_database_without_the_new_nullable_columns_is_migrated(tmp_path):
     from sqlalchemy import text
@@ -606,6 +653,7 @@ def test_publication_is_off_by_default():
     assert Settings().github_publish_summaries_enabled is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_approved_plan_and_the_recorded_effort_come_from_the_records(fx):
     async with fx.maker() as db:
@@ -626,6 +674,7 @@ async def test_the_approved_plan_and_the_recorded_effort_come_from_the_records(f
     assert "- **Estimate:** Unknown." in body
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raises", [False, True])
 async def test_the_verification_poll_runs_the_summary_pass_last_and_a_failure_never_reaches_it(fx, monkeypatch, raises):
@@ -647,6 +696,7 @@ async def test_the_verification_poll_runs_the_summary_pass_last_and_a_failure_ne
     assert calls == [fx.scope_id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_comment_by_the_bot_without_the_marker_is_never_adopted_or_edited(fx):
     client = FakeGithub()
@@ -656,6 +706,7 @@ async def test_a_comment_by_the_bot_without_the_marker_is_never_adopted_or_edite
     assert client.comments[1]["body"] == "a bot note without the marker" and len(client.comments) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_fresh_publish_claim_blocks_a_second_writer_and_a_stale_claim_does_not(fx):
     from datetime import datetime, timedelta
@@ -674,15 +725,19 @@ async def test_a_fresh_publish_claim_blocks_a_second_writer_and_a_stale_claim_do
     assert (await _item(fx)).summary_publish_claim_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_unchanged_head_makes_no_comment_call_at_all_on_the_second_publish(fx):
     client = FakeGithub()
     await _publish(fx, client)
+    assert len(client.writes()) == 1
     client.calls.clear()
     assert await _publish(fx, client) == "unchanged"
     assert not [call for call in client.calls if "comment" in call[0]], client.calls
+    assert len(client.comments) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_merged_item_already_published_as_merged_is_not_touched_again_by_the_scope_pass(fx):
     client = FakeGithub(state="closed", merged=True, merge_commit_sha=OTHER)
@@ -700,32 +755,44 @@ async def test_a_merged_item_already_published_as_merged_is_not_touched_again_by
 # --- V1 review 5917176293: the five findings --------------------------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("evidence", [
-    "https://github.com/o/r/pull/12#pullrequestreview-77?access_token=opaquevalue",
-    "https://github.com/o/r/pull/12?access_token=opaquevalue#pullrequestreview-77",
-    "https://user:password@github.com/o/r/pull/12#pullrequestreview-77",
-    "https://github.com/o/r/pull/12%23pullrequestreview-77",
-    "https://github.com/o/r/pull/12#pullrequestreview-77&x_api_key=opaquevalue",
-    "https://evil.example/o/r/pull/12#pullrequestreview-77",
-    "https://github.com/o/r/pull/13#pullrequestreview-77",
-    "https://github.com/other/r/pull/12#pullrequestreview-77",
-    "https://github.com/o/r/pull/12#pullrequestreview-77/extra",
-    "http://github.com/o/r/pull/12#pullrequestreview-77",
+@pytest.mark.parametrize("scenarios", [
+    pytest.param((
+        "https://github.com/o/r/pull/12#pullrequestreview-77?access_token=opaquevalue",
+        "https://github.com/o/r/pull/12?access_token=opaquevalue#pullrequestreview-77",
+        "https://user:password@github.com/o/r/pull/12#pullrequestreview-77",
+        "https://github.com/o/r/pull/12#pullrequestreview-77&x_api_key=opaquevalue",
+    ), id="credential_bearing"),
+    pytest.param((
+        "https://github.com/o/r/pull/12%23pullrequestreview-77",
+        "https://github.com/o/r/pull/12#pullrequestreview-77/extra",
+    ), id="noncanonical_review"),
+    pytest.param((
+        "https://evil.example/o/r/pull/12#pullrequestreview-77",
+        "https://github.com/o/r/pull/13#pullrequestreview-77",
+        "https://github.com/other/r/pull/12#pullrequestreview-77",
+    ), id="different_target"),
+    pytest.param((
+        "http://github.com/o/r/pull/12#pullrequestreview-77",
+    ), id="insecure_scheme"),
 ])
-async def test_a_noncanonical_or_credential_bearing_evidence_link_is_withheld_never_published(fx, evidence):
-    async with fx.maker() as db:
-        await db.execute(update(GithubHeadReview).where(GithubHeadReview.work_item_id == fx.item_id)
-                         .values(evidence_url=evidence))
-        await db.commit()
-    client = FakeGithub()
-    assert await _publish(fx, client) == "created"
-    body = next(iter(client.comments.values()))["body"]
-    assert "- **Head review:** accepted at this exact head (evidence link withheld)." in body
-    for piece in ("opaquevalue", "password", "evil.example", "access_token", "api_key", "%23", "/extra"):
-        assert piece not in body
+async def test_a_noncanonical_or_credential_bearing_evidence_link_is_withheld_never_published(tmp_path_factory, scenarios):
+    for evidence in scenarios:
+        async with _isolated_summary_case(tmp_path_factory) as (fx, _):
+            async with fx.maker() as db:
+                await db.execute(update(GithubHeadReview).where(GithubHeadReview.work_item_id == fx.item_id)
+                                 .values(evidence_url=evidence))
+                await db.commit()
+            client = FakeGithub()
+            assert await _publish(fx, client) == "created"
+            body = next(iter(client.comments.values()))["body"]
+            assert "- **Head review:** accepted at this exact head (evidence link withheld)." in body
+            for piece in ("opaquevalue", "password", "evil.example", "access_token", "api_key", "%23", "/extra"):
+                assert piece not in body
 
 
+@pytest.mark.invariant
 def test_the_guard_recognises_a_credential_name_after_an_underscore_or_hyphen_but_not_inside_a_word():
     for text in ("access_token=abc", "x-api-token: abc", "client_secret=abc", "?key_password=abc"):
         with pytest.raises(module.SummaryRenderError):
@@ -733,6 +800,7 @@ def test_the_guard_recognises_a_credential_name_after_an_underscore_or_hyphen_bu
     render_comment(facts(base="release/v4.2"))  # 'release' contains 'lease': allowed
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_pull_url_and_merge_sha_come_from_the_repository_and_number_not_from_a_response_field(fx):
     client = FakeGithub(html_url="https://evil.example/steal?access_token=zzz", merged=True, state="closed",
@@ -745,6 +813,7 @@ async def test_the_pull_url_and_merge_sha_come_from_the_repository_and_number_no
     assert "https://github.com/o/r/pull/12 into" in body and "evil.example" not in body and "not-a-sha" not in body
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_app_mode_scope_passes_its_pull_request_token_to_every_read_and_write(fx, monkeypatch):
     from app.services.github_approval_service import github_approval_service
@@ -765,6 +834,7 @@ async def test_an_app_mode_scope_passes_its_pull_request_token_to_every_read_and
     assert set(client.tokens) == {"app-token-value"}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failed_token_mint_is_unavailable_never_a_fallback_and_never_a_raise(fx, monkeypatch):
     from app.services.github_approval_service import github_approval_service
@@ -782,6 +852,7 @@ async def test_a_failed_token_mint_is_unavailable_never_a_fallback_and_never_a_r
     assert client.calls == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_real_client_sends_the_authorization_header_on_the_comment_get_and_post(fx, monkeypatch):
     import httpx
@@ -844,28 +915,34 @@ async def test_a_fresh_publication_is_not_re_read_by_the_scope_pass_within_five_
     assert client.calls == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["review_withdrawn", "hold_added", "check_failed"])
-async def test_the_scope_pass_refreshes_same_head_facts_after_the_throttle(fx, change):
-    client = FakeGithub()
-    await _scope_pass(fx, client)
-    comment = next(iter(client.comments.values()))
-    assert "accepted at this exact head" in comment["body"]
-    async with fx.maker() as db:
-        if change == "review_withdrawn":
-            await db.execute(update(GithubHeadReview).where(GithubHeadReview.work_item_id == fx.item_id)
-                             .values(status="ended"))
-        await db.commit()
-    if change == "hold_added":
-        client.pull["labels"] = [{"name": "synth-city-v42-review-hold"}]
-    if change == "check_failed":
-        client.checks = [dict(row, conclusion="failure") for row in client.checks]
-    await _age_the_publication(fx, 6)
-    await _scope_pass(fx, client)
-    body = next(iter(client.comments.values()))["body"]
-    assert {"review_withdrawn": "none recorded for this head", "hold_added": "hold label:** present",
-            "check_failed": "ci: failure"}[change] in body
-    assert len(client.comments) == 1
+async def test_the_scope_pass_refreshes_same_head_facts_after_the_throttle(tmp_path_factory):
+    for change in (
+        "review_withdrawn",
+        "hold_added",
+        "check_failed",
+    ):
+        async with _isolated_summary_case(tmp_path_factory) as (fx, _):
+            client = FakeGithub()
+            await _scope_pass(fx, client)
+            comment = next(iter(client.comments.values()))
+            assert "accepted at this exact head" in comment["body"]
+            async with fx.maker() as db:
+                if change == "review_withdrawn":
+                    await db.execute(update(GithubHeadReview).where(GithubHeadReview.work_item_id == fx.item_id)
+                                     .values(status="ended"))
+                await db.commit()
+            if change == "hold_added":
+                client.pull["labels"] = [{"name": "synth-city-v42-review-hold"}]
+            if change == "check_failed":
+                client.checks = [dict(row, conclusion="failure") for row in client.checks]
+            await _age_the_publication(fx, 6)
+            await _scope_pass(fx, client)
+            body = next(iter(client.comments.values()))["body"]
+            assert {"review_withdrawn": "none recorded for this head", "hold_added": "hold label:** present",
+                    "check_failed": "ci: failure"}[change] in body
+            assert len(client.comments) == 1
 
 
 @pytest.mark.asyncio
@@ -878,6 +955,7 @@ async def test_unchanged_facts_after_the_throttle_write_nothing(fx):
     assert client.writes() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_retained_comment_id_of_another_pull_is_never_edited_and_the_current_pull_gets_its_own(fx):
     client = FakeGithub()
@@ -896,6 +974,7 @@ async def test_a_retained_comment_id_of_another_pull_is_never_edited_and_the_cur
     assert "pull/13" in other[0]["body"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_comment_whose_issue_url_names_another_repository_is_not_adopted(fx):
     client = FakeGithub()
@@ -908,6 +987,7 @@ async def test_a_comment_whose_issue_url_names_another_repository_is_not_adopted
 MARKER_COMMENT = "<!-- deck:summary-comment -->\nanother repository's"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["head", "closed"])
 async def test_a_standalone_pull_is_rechecked_right_before_the_write(fx, change):
@@ -940,46 +1020,58 @@ async def test_an_unchanged_re_read_restarts_the_throttle_so_the_next_pass_makes
     assert client.calls == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["tracked", "standalone"])
-@pytest.mark.parametrize("change", ["open_to_merged", "draft_to_ready", "ready_to_draft"])
-async def test_a_state_or_draft_change_during_the_lookup_writes_nothing_in_both_paths(fx, path, change):
-    number = 12 if path == "tracked" else 77
-    client = FakeGithub(number=number, draft=(change == "draft_to_ready"))
-    original = client.list_issue_comments
+async def test_a_state_or_draft_change_during_the_lookup_writes_nothing_in_both_paths(path, tmp_path_factory):
+    for change in (
+        "open_to_merged",
+        "draft_to_ready",
+        "ready_to_draft",
+    ):
+        async with _isolated_summary_case(tmp_path_factory) as (fx, _):
+            number = 12 if path == "tracked" else 77
+            client = FakeGithub(number=number, draft=(change == "draft_to_ready"))
+            original = client.list_issue_comments
 
-    async def changing(owner, repo, n, *, token=None):
-        rows = await original(owner, repo, n, token=token)
-        if change == "open_to_merged":
-            client.pull.update(state="closed", merged=True, merge_commit_sha=OTHER)
-        elif change == "draft_to_ready":
-            client.pull["draft"] = False
-        else:
-            client.pull["draft"] = True
-        return rows
+            async def changing(owner, repo, n, *, token=None):
+                rows = await original(owner, repo, n, token=token)
+                if change == "open_to_merged":
+                    client.pull.update(state="closed", merged=True, merge_commit_sha=OTHER)
+                elif change == "draft_to_ready":
+                    client.pull["draft"] = False
+                else:
+                    client.pull["draft"] = True
+                return rows
 
-    client.list_issue_comments = changing
-    async with fx.maker() as db:
-        scope = await db.get(TeamGithubScope, fx.scope_id)
-        assert await service.publish_pull(db, scope, number, client) == "skipped"
-    assert client.writes() == [] and client.comments == {}
+            client.list_issue_comments = changing
+            async with fx.maker() as db:
+                scope = await db.get(TeamGithubScope, fx.scope_id)
+                assert await service.publish_pull(db, scope, number, client) == "skipped"
+            assert client.writes() == [] and client.comments == {}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["tracked", "standalone"])
-async def test_a_pull_that_is_already_merged_when_rendered_is_still_published_as_merged(fx, path):
-    number = 12 if path == "tracked" else 77
-    client = FakeGithub(number=number, state="closed", merged=True, merge_commit_sha=OTHER)
-    async with fx.maker() as db:
-        scope = await db.get(TeamGithubScope, fx.scope_id)
-        if path == "tracked":
-            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id).values(
-                dispatch_status="merged"))
-            await db.commit()
-        assert await service.publish_pull(db, scope, number, client) == "created"
-    assert f"merged as `{OTHER}`" in next(iter(client.comments.values()))["body"]
+async def test_a_pull_that_is_already_merged_when_rendered_is_still_published_as_merged(tmp_path_factory):
+    for path in (
+        "tracked",
+        "standalone",
+    ):
+        async with _isolated_summary_case(tmp_path_factory) as (fx, _):
+            number = 12 if path == "tracked" else 77
+            client = FakeGithub(number=number, state="closed", merged=True, merge_commit_sha=OTHER)
+            async with fx.maker() as db:
+                scope = await db.get(TeamGithubScope, fx.scope_id)
+                if path == "tracked":
+                    await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id).values(
+                        dispatch_status="merged"))
+                    await db.commit()
+                assert await service.publish_pull(db, scope, number, client) == "created"
+            assert f"merged as `{OTHER}`" in next(iter(client.comments.values()))["body"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_released_merged_item_is_published_without_any_workspace_row(fx):
     """#976: the comment publisher reads recorded facts and GitHub only, so a released item (no workspace) publishes."""
