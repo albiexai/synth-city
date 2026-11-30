@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from app.config import settings
 from app.utils import path_utils
@@ -30,14 +31,21 @@ def backend_cwd(tmp_path, monkeypatch):
     return directory
 
 
-@pytest.fixture
-def project(tmp_path):
-    """A project the user chose, with its own memory and one rule."""
-    directory = tmp_path / "chosen-project"
+async def register(client, directory: Path) -> None:
+    """Memory reads only a registered project (#1738), so a chosen project is one the user added."""
+    response = await client.post(API + "/projects", json={"name": directory.name, "path": str(directory)})
+    assert response.status_code == 200, response.text
+
+
+@pytest_asyncio.fixture
+async def project(homes, client):  # noqa: F811
+    """A project the user chose and registered, with its own memory and one rule."""
+    directory = homes.controller / "chosen-project"
     (directory / ".claude" / "rules").mkdir(parents=True)
     (directory / "CLAUDE.md").write_text("# chosen project memory\n", encoding="utf-8")
     (directory / "CLAUDE.local.md").write_text("# chosen project local memory\n", encoding="utf-8")
     (directory / ".claude" / "rules" / "project-rule.md").write_text("# project rule\n", encoding="utf-8")
+    await register(client, directory)
     return directory
 
 
@@ -116,7 +124,8 @@ async def test_a_chosen_projects_rules_are_listed_and_a_new_one_goes_to_that_pro
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_chosen_project_that_does_not_exist_yet_still_gets_its_preferred_location(homes, client, backend_cwd, tmp_path):  # noqa: F811
-    missing = tmp_path / "not-created-yet"
+    missing = homes.controller / "not-created-yet"
+    await register(client, missing)
     files = (await client.get(API + "/memory/hierarchy", params={"project_path": str(missing)})).json()["files"]
 
     project_entry = next(f for f in files if f["scope"] == "project")

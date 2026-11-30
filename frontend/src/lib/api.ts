@@ -17,12 +17,22 @@ export function notifyApiWrite(method?: string) {
   writeListeners.forEach((listener) => listener())
 }
 
+// Codebase audit 2026-11-30 (WS-3 CRIT-1): these reads return the content of a file the caller names, so the backend
+// asks for the Director key on them too when one is configured.
+const FILE_CONTENT_READS = ['config/raw', 'codex-config/file', 'codex-config/raw', 'memory/file', 'memory/imports']
+
+function isFileContentRead(endpoint?: string): boolean {
+  if (!endpoint) return false
+  const path = endpoint.replace(/^\/+/, '').replace(/^api\/v1\//, '').split('?')[0]
+  return FILE_CONTENT_READS.includes(path)
+}
+
 /**
- * The stored Director key for a write request, so settings writes pass the
- * backend's guard when a key is configured. Reads never carry it.
+ * The stored Director key for a write request, so settings writes pass the backend's guard when a key is
+ * configured. Reads carry it only for the file-content reads above.
  */
-export function operatorWriteHeaders(method = 'GET'): Record<string, string> {
-  if (READ_METHODS.has(method.toUpperCase())) return {}
+export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<string, string> {
+  if (READ_METHODS.has(method.toUpperCase()) && !isFileContentRead(endpoint)) return {}
   const token = getOperatorToken()
   return token ? { 'X-Synth-City-Operator-Token': token } : {}
 }
@@ -152,7 +162,7 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
       ...options,
       headers: {
         'Content-Type': 'application/json',
-        ...operatorWriteHeaders(options?.method),
+        ...operatorWriteHeaders(options?.method, endpoint),
           ...scopeUserHeaders(),
         ...options?.headers,
       },
