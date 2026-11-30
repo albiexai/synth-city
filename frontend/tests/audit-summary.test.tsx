@@ -141,7 +141,7 @@ describe("technical table helpers", () => { // invariant
 
 });
 
-describe("AuditSummary", () => {
+describe("AuditSummary", () => { // invariant
   it("shows the coverage sentence first, then every headline", () => {
     render(<AuditSummary metrics={metricsWindow({}, FULL)} />);
     const region = screen.getByRole("region", { name: "Delivery in this window" });

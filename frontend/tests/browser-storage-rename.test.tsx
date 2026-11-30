@@ -16,7 +16,7 @@ const keys = {
 beforeEach(() => { vi.resetModules(); localStorage.clear(); sessionStorage.clear() })
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
-it('T-G2: a downgrade needs both pre-upgrade namespaces, not a files-only or one-namespace restore', async () => {
+it('T-G2: a downgrade needs both pre-upgrade namespaces, not a files-only or one-namespace restore', async () => { // invariant
   localStorage.setItem(keys.provider[0], 'pi-cli')
   sessionStorage.setItem(keys.operator[0], 'synthetic-upgrade-operator')
   const snapshot = () => ({ localStorage: { ...localStorage }, sessionStorage: { ...sessionStorage } })

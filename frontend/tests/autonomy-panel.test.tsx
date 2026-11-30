@@ -185,7 +185,7 @@ describe('AutonomyPanel', () => { // invariant
   })
 })
 
-describe('OperatorTokenDialog', () => {
+describe('OperatorTokenDialog', () => { // invariant
   const noop = () => undefined
 
   it('asks for one thing, states the reason and hides the setup steps, and omits the reason line when there is none', () => {
@@ -205,7 +205,7 @@ describe('OperatorTokenDialog', () => {
 
 
 
-it('sends a reason for dispatch pause through the Director key flow', async () => {
+it('sends a reason for dispatch pause through the Director key flow', async () => { // invariant
   const user = userEvent.setup()
   setOperatorToken('fixture-operator-key')
   try {

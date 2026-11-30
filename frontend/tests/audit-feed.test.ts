@@ -5,6 +5,7 @@ import {
   changedFields,
   relativeTime,
   rowMatches,
+  teamBadgeClass,
   type FeedContext,
 } from "../src/features/factory/auditFeed";
 
@@ -73,7 +74,7 @@ describe("buildFeed rows", () => { // invariant
 });
 
 describe("teams", () => { // invariant
-  it("labels no team as Factory-wide, marks a deleted team without a link, and shows the current and the stored name", () => {
+  it("labels no team as Factory-wide, marks a deleted team without a link, shows the current and the stored name, and keeps one stable badge class per team with a muted fallback", () => {
     const factoryWide = buildFeed([event("work_lifecycle", 5, {
       team_preset_id: null, team_context_key: null, scope_id: null, item_id: null, context_snapshot: {},
     })], CTX).rows;
@@ -88,6 +89,9 @@ describe("teams", () => { // invariant
 
     const renamed = buildFeed([event("delivery_evidence", 5, { context_snapshot: { team_display_name: "Old name", repo_name: "x", issue_number: 1 } })], CTX).rows;
     expect(renamed[0].team).toMatchObject({ name: "Release crew", formerly: "Old name" });
+
+    expect(teamBadgeClass("team-key-1")).toBe(teamBadgeClass("team-key-1"));
+    expect(teamBadgeClass(null)).toContain("bg-muted");
   });
 });
 
