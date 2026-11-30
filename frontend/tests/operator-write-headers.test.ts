@@ -12,6 +12,12 @@ describe('operatorWriteHeaders', () => { // invariant
     }
     for (const method of ['GET', 'HEAD', 'OPTIONS', undefined]) {
       expect(operatorWriteHeaders(method)).toEqual({})
+      expect(operatorWriteHeaders(method, 'config/files')).toEqual({})
+    }
+    // Codebase audit 2026-11-30 (WS-3 CRIT-1): reads that return a named file's content carry the key too.
+    for (const endpoint of ['config/raw?path=a', '/codex-config/file?path=a', 'memory/file?file_path=a',
+      'memory/imports?file_path=a', 'codex-config/raw?path=a']) {
+      expect(operatorWriteHeaders('GET', endpoint)).toEqual({ 'X-Synth-City-Operator-Token': 'director-key' })
     }
   })
 
