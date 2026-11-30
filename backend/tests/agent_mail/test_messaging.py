@@ -42,6 +42,7 @@ async def _member(db, repo_id, name, *, team_preset_id=None, identity_key=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_direct_message_lands_in_recipient_inbox_only(db, svc):
     a = await _member(db, "ra", "alpha")
     b = await _member(db, "rb", "beta")
@@ -94,6 +95,7 @@ async def test_broadcast_targets_everyone_except_sender(db, svc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_human_director_message_has_director_sender_name(db, svc):
     b = await _member(db, "rb", "beta")
     await svc.send_message(
@@ -108,6 +110,7 @@ async def test_human_director_message_has_director_sender_name(db, svc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_service_and_director_messages_have_distinct_senders(db, svc):
     recipient = await _member(db, "recipient", "Recipient")
     system = await svc.send_direct_message(
@@ -128,6 +131,7 @@ async def test_service_and_director_messages_have_distinct_senders(db, svc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_system_broadcast_and_directly_created_notice_show_deck(db, svc):
     preset = AgentTeamPreset(name="System sender team")
     db.add(preset)
@@ -181,6 +185,7 @@ async def test_legacy_senderless_rows_use_reliable_or_uncertain_attribution(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_dispatch_brief_is_attributed_to_deck(db, svc, monkeypatch):
     from app.services.agent_mail_service import agent_mail_service
     from app.services.github_dispatch_service import github_dispatch_service
@@ -581,6 +586,7 @@ def _broadcast(audience_type, audience_id, *, sender_member_id=None, body="broad
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_repository_broadcast_uses_exact_repo_id(db, svc):
     sender = await _member(db, "repo-a", "sender")
     same_repo = await _member(
@@ -595,6 +601,7 @@ async def test_repository_broadcast_uses_exact_repo_id(db, svc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_team_preset_broadcast_only_targets_preset_members(db, svc):
     preset = AgentTeamPreset(name="mail audience")
     other_preset = AgentTeamPreset(name="other audience")
@@ -611,6 +618,7 @@ async def test_team_preset_broadcast_only_targets_preset_members(db, svc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_work_item_broadcast_restricts_preset_and_configured_repo(db, svc):
     preset = AgentTeamPreset(name="work item team")
     outsider_preset = AgentTeamPreset(name="other team")
@@ -660,6 +668,7 @@ async def test_work_item_broadcast_restricts_preset_and_configured_repo(db, svc)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_work_item_broadcast_fails_closed_without_unambiguous_repo(db, svc):
     preset = AgentTeamPreset(name="ambiguous team")
     db.add(preset)
@@ -720,6 +729,7 @@ async def test_missing_or_invalid_audience_rejected(db, svc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_keyed_replay_preserves_receipts_after_membership_changes(db, svc):
     first_member = await _member(db, "repo-a", "first")
     request = _broadcast("repository", "repo-a")
@@ -739,6 +749,7 @@ async def test_keyed_replay_preserves_receipts_after_membership_changes(db, svc)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_keyed_replay_rejects_conflicting_audience(db, svc):
     await _member(db, "repo-a", "alpha")
     await _member(db, "repo-b", "beta")
@@ -753,6 +764,7 @@ async def test_keyed_replay_rejects_conflicting_audience(db, svc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_legacy_direct_keyed_replay_keeps_original_receipt(db, svc):
     recipient = await _member(db, "repo-a", "recipient")
     request = MailMessageCreate(recipient_member_id=recipient.id, body_markdown="legacy")
@@ -827,6 +839,7 @@ async def test_legacy_global_broadcast_cannot_replay_as_scoped(db, svc):
     assert await svc.recipient_ids_for_message(db, historical.id) == {first.id, second.id}
 
 
+@pytest.mark.invariant
 def test_delivery_key_is_not_agent_authored_schema():
     assert "delivery_key" not in MailMessageCreate.model_fields
 
@@ -948,6 +961,7 @@ async def test_stored_thread_root_is_canonical_and_get_thread_lists_every_reply(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_missing_ancestor_cycle_and_33_hops_refuse_without_rows(db, svc):
     first, second, root = await _pair(db, svc, "refuse")
     # A missing ancestor two hops up (the one-hop check still passes, the resolver refuses).
@@ -997,6 +1011,7 @@ async def test_reply_reaching_nobody_refuses_without_rows(db, svc, commit):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_explicit_recipient_in_the_canonical_set_is_normalized(db, svc):
     first, second, root = await _pair(db, svc, "explicit")
     reply = await _reply(svc, db, first, root.id, recipient_member_id=second.id)
@@ -1054,6 +1069,7 @@ async def test_an_outsider_gets_the_authorization_refusal_before_the_request_ref
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_self_and_stranger_recipients_are_refused_but_the_other_participant_is_accepted(db, svc):
     first, second, root = await _pair(db, svc, "selfaddr")
     stranger = await _member(db, "selfaddr-x", "selfaddr-x")
@@ -1266,6 +1282,7 @@ async def test_a_truncated_thread_holds_the_smallest_ids_by_depth_and_id_and_dis
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_chain_deeper_than_the_limit_stops_at_depth_thirty_three(db, svc):
     first, second, root = await _pair(db, svc, "chain40")
     parent = root.id
@@ -1314,6 +1331,7 @@ async def _answer(svc, db, sender, thread, **kwargs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_nested_answer_is_delivered_to_the_canonical_roots_participants_not_the_requester(db, svc):
     a, b, c, root, nested = await _canonical_fixture(db, svc, "canon-pos")
     answer = await _answer(svc, db, b, nested.id)
@@ -1353,6 +1371,7 @@ async def test_a_same_key_replay_with_the_same_exact_target_is_idempotent(db, sv
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_same_key_replay_through_another_target_conflicts_and_resolves_nothing(db, svc):
     a, b, c, root, nested = await _canonical_fixture(db, svc, "replay-conflict")
     other = await _raw_row(db, c, b, root.id, kind="context_request", status="pending", holders=(c, b))

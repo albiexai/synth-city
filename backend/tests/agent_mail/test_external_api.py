@@ -379,6 +379,7 @@ async def test_external_broadcast_requires_scoped_audience(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_context_request_preserves_sender_attribution(client, db):
     recipient = await _member(db, "repo-beta", "beta")
     token, _ = await _actor_token(client)
@@ -665,6 +666,7 @@ async def test_external_request_status_wait_and_ack_lifecycle(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_actor_reply_in_own_thread_is_stored_under_the_canonical_root(client, db):
     # Scenario: reply by the root id (was test_external_actor_can_reply_in_own_thread)
     recipient = await _member(db, "repo-beta", "beta")

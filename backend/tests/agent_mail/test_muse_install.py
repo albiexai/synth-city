@@ -18,6 +18,7 @@ def settings_file(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_install_keeps_existing_servers_and_hooks_and_creates_a_versioned_file(
         settings_file, tmp_path, monkeypatch):
     # Scenario: install keeps existing servers and hooks (was test_install_keeps_existing_servers_and_hooks)

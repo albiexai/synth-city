@@ -1120,6 +1120,7 @@ def test_codex_hook_shim_emits_backend_json(monkeypatch, capsys):
     ]
 
 
+@pytest.mark.invariant
 def test_hook_shim_copilot_additional_context_and_codex_empty_response(monkeypatch, capsys):
     import mcp_shim.agent_mail_hook as hook
 
@@ -1502,6 +1503,7 @@ async def test_shim_does_not_resolve_a_legacy_nested_pending_request(db, monkeyp
     assert (await db.get(MailMessage, nested.id)).request_status == "pending"
 
 
+@pytest.mark.invariant
 def test_preflight_tool_posts_one_read_only_check_and_passes_a_refusal_through(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     # Scenario: one read-only POST returns its answer

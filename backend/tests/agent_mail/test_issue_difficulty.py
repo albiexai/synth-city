@@ -258,6 +258,7 @@ async def test_leader_route_checks_session_after_authentication(client, difficul
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_hold_refuses_before_reading_github(client, difficulty_world, monkeypatch):
     w = difficulty_world
     monkeypatch.setattr(difficulty_service, "hold_code", lambda: "operator_hold")
@@ -267,6 +268,7 @@ async def test_hold_refuses_before_reading_github(client, difficulty_world, monk
 
 
 @pytest.mark.parametrize(("resource", "flag"), [("team", "autonomy_enabled"), ("scope", "enabled")])
+@pytest.mark.invariant
 async def test_disabled_difficulty_scope_refuses_before_github(client, db, difficulty_world, resource, flag):
     w = difficulty_world
     setattr(getattr(w, resource), flag, False)
@@ -276,6 +278,7 @@ async def test_disabled_difficulty_scope_refuses_before_github(client, db, diffi
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_dispatch_pause_refuses_before_github(client, db, difficulty_world):
     w = difficulty_world
     w.team.dispatch_paused = True
@@ -291,6 +294,7 @@ async def test_dispatch_pause_refuses_before_github(client, db, difficulty_world
     ("pr_number", 17),
     ("milestone_replaced_at", datetime(2026, 11, 27)),
 ])
+@pytest.mark.invariant
 async def test_past_triage_states_refuse_before_github(client, db, difficulty_world, field, value):
     w = difficulty_world
     setattr(w.item, field, value)

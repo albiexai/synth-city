@@ -193,6 +193,7 @@ async def test_get_status_reports_missing_and_stale_hooks(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_claude_code_apply_adds_user_scope_hooks_and_mcp(monkeypatch, db):
     added_hooks = []
     added_servers = []
@@ -371,6 +372,7 @@ async def test_copilot_apply_uses_provider_executor_and_writes_hooks_json(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_opencode_uninstall_removes_managed_mcp_and_plugin(monkeypatch, db, tmp_path):
     config_path = tmp_path / "opencode.json"
     plugin_path = tmp_path / "plugins" / "albiex-synth-city-agent-mail.js"
@@ -403,6 +405,7 @@ async def test_opencode_uninstall_removes_managed_mcp_and_plugin(monkeypatch, db
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_codex_uninstall_prunes_only_agent_mail_hooks(monkeypatch, db, tmp_path):
     hooks_path = tmp_path / "hooks.json"
     hooks_path.write_text(
@@ -475,6 +478,7 @@ async def test_codex_uninstall_prunes_only_agent_mail_hooks(monkeypatch, db, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_install_endpoints_require_confirmation(client, monkeypatch):
     status = AgentMailInstallStatus(
         claude_code_hooks=[],
@@ -534,6 +538,7 @@ def test_question_hook_blocks_only_team_sessions(tmp_path, marker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_question_hook_install_status_and_remove_preserve_user_hooks(monkeypatch, db, tmp_path):
     from app.services import hook_service
 
@@ -574,6 +579,7 @@ async def test_question_hook_install_status_and_remove_preserve_user_hooks(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_install_upgrades_an_old_question_hook_to_the_edit_guard(monkeypatch, db, tmp_path):
     import shlex
     import sys
@@ -603,6 +609,7 @@ async def test_install_upgrades_an_old_question_hook_to_the_edit_guard(monkeypat
     assert (await install.get_install_status()).claude_code_prompt_block_installed is True
 
 
+@pytest.mark.invariant
 def test_question_hook_command_carries_the_synth_city_url(monkeypatch):
     monkeypatch.setattr(install, "synth_city_base_url", lambda: "http://127.0.0.1:8123")
     command = install.hook_command("team-question")
@@ -612,6 +619,7 @@ def test_question_hook_command_carries_the_synth_city_url(monkeypatch):
     assert not install._managed_question_command(command.replace("--synth-city-url", "--other"))
 
 
+@pytest.mark.invariant
 def test_question_hook_marker_does_not_own_unrelated_commands(monkeypatch):
     user_hook = SimpleNamespace(type="command", command="echo /custom/team_question_hook.py")
     monkeypatch.setattr(install.hook_service, "list_hooks", lambda: [user_hook])
@@ -671,6 +679,7 @@ def _flat_v1_entry():
     }
 
 
+@pytest.mark.invariant
 def test_v2_plugin_contract_is_recognized_and_v1_needs_update(oc):
     oc.plugin.parent.mkdir(parents=True)
     oc.plugin.write_text(install._opencode_plugin_content(), encoding="utf-8")
@@ -855,6 +864,7 @@ async def test_jsonc_takes_precedence_and_is_the_written_file(oc, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_status_reports_v2_events_update_need_and_question_deny(oc, monkeypatch):
     monkeypatch.undo()
     # Re-apply only the path fixtures; get_install_status itself is under test.
@@ -955,6 +965,7 @@ def _run_plugin(tmp_path, steps, env=None):
     return json.loads(result.stdout)
 
 
+@pytest.mark.invariant
 def test_plugin_reports_one_wait_per_member_with_one_generation(tmp_path):
     out = _run_plugin(tmp_path, [
         {"event": _form("form.created", "A", 1_000)},

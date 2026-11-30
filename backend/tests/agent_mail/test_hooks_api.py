@@ -115,6 +115,7 @@ def _opencode_gate(monkeypatch, state):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_opencode_hook_registers_with_opencode_session_key(client, db, tmp_path, monkeypatch):
     cwd = tmp_path / "myrepo"
     cwd.mkdir()
@@ -166,6 +167,7 @@ async def test_opencode_hook_registration_is_refused_below_2(client, db, tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_hook_gate_applies_only_to_opencode(client, db, tmp_path, monkeypatch):
     from app.services import opencode_version
 
