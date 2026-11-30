@@ -24,6 +24,8 @@ from app.services.github_dispatch_service import (
 )
 from app.services.github_verification_service import github_verification_service
 
+from tests.agent_teams.test_github_verification_service import _database as _test_database
+
 APP_ROOT = Path(__file__).resolve().parents[2] / "app"
 EXPECTED_DISPATCH_STATUSES = frozenset(
     {
@@ -617,25 +619,28 @@ def test_whole_tree_writers_stay_inside_declared_namespaces():
     assert PENDING_REASONS <= pending_literals
 
 
-@pytest.mark.parametrize(("original", "replacement"), [
-    ('dispatch_status="failed" if failed else "dispatched"',
-     'dispatch_status="invented" if failed else "dispatched"'),
-    ('dispatch_status="failed" if failed else "dispatched"',
-     'dispatch_status=dynamic_status'),
-    ('pending_reason="queued_low_memory"', 'pending_reason="invented"'),
-    ('values["dispatched_at"] = datetime.utcnow()',
-     'values["dispatch_status"] = dynamic_status'),
-    ('values["dispatched_at"] = datetime.utcnow()',
-     'values.update(dynamic_values)'),
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('dispatch_status="failed" if failed else "dispatched"', 'dispatch_status="invented" if failed else "dispatched"'),
+        ('pending_reason="queued_low_memory"', 'pending_reason="invented"'),
+    ), id="undeclared-literal"),
+    pytest.param((
+        ('dispatch_status="failed" if failed else "dispatched"', 'dispatch_status=dynamic_status'),
+        ('values["dispatched_at"] = datetime.utcnow()', 'values["dispatch_status"] = dynamic_status'),
+        ('values["dispatched_at"] = datetime.utcnow()', 'values.update(dynamic_values)'),
+    ), id="unverifiable-write"),
 ])
-def test_guarded_payload_audit_rejects_unknown_states_and_mappings(original, replacement):
-    source = (APP_ROOT / "services/github_dispatch_service.py").read_text()
-    changed = source.replace(original, replacement)
-    assert changed != source
-    with pytest.raises(AssertionError):
-        _guarded_dispatch_write_lines(changed)
+def test_guarded_payload_audit_rejects_unknown_states_and_mappings(cases):
+    for original, replacement in cases:
+        source = (APP_ROOT / "services/github_dispatch_service.py").read_text()
+        changed = source.replace(original, replacement)
+        assert changed != source
+        with pytest.raises(AssertionError):
+            _guarded_dispatch_write_lines(changed)
 
 
+@pytest.mark.invariant
 def test_apply_escalation_rejects_an_undeclared_reason():
     item = GithubWorkItem(dispatch_status="dispatched")
 
@@ -748,25 +753,42 @@ class _BehaviorClient:
         return dict(self.created or self.pull)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("case", "expected_status", "expected_escalation"),
-    [
-        ("pr_ready_open", "verifying", None),
-        ("pr_ready_merged", "merged", None),
-        ("pr_ready_closed", "escalated", "pr_closed_unmerged"),
-        ("pr_ready_no_match", "verifying", None),
-        ("pr_ready_two_open", "dispatched", None),
-        ("pr_ready_unclassifiable", "dispatched", None),
-        ("pr_opened_open", "verifying", None),
-        ("pr_opened_merged", "merged", None),
-        ("pr_opened_closed", "escalated", "pr_closed_unmerged"),
-        ("verifier_closed", "escalated", "pr_closed_unmerged"),
-        ("auth_mode_refusal", "dispatched", None),
-        ("no_workspace_refusal", "dispatched", None),
-    ],
-)
-async def test_pr2_behavioral_writers_stay_in_declared_namespaces(
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('pr_ready_open', 'verifying', None),
+        ('pr_ready_no_match', 'verifying', None),
+        ('pr_opened_open', 'verifying', None),
+    ), id="verifying"),
+    pytest.param((
+        ('pr_ready_merged', 'merged', None),
+        ('pr_opened_merged', 'merged', None),
+    ), id="merged"),
+    pytest.param((
+        ('pr_ready_closed', 'escalated', 'pr_closed_unmerged'),
+        ('pr_opened_closed', 'escalated', 'pr_closed_unmerged'),
+        ('verifier_closed', 'escalated', 'pr_closed_unmerged'),
+    ), id="closed-unmerged"),
+    pytest.param((
+        ('pr_ready_two_open', 'dispatched', None),
+        ('pr_ready_unclassifiable', 'dispatched', None),
+    ), id="ambiguous-or-unrecognized-pr"),
+    pytest.param((
+        ('auth_mode_refusal', 'dispatched', None),
+    ), id="wrong-auth-mode"),
+    pytest.param((
+        ('no_workspace_refusal', 'dispatched', None),
+    ), id="no-workspace"),
+])
+async def test_pr2_behavioral_writers_stay_in_declared_namespaces(cases):
+    for case, expected_status, expected_escalation in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _test_database() as db:
+                await _check_pr2_behavioral_writers_stay_in_declared_namespaces(db, monkeypatch, case, expected_status, expected_escalation)
+
+
+async def _check_pr2_behavioral_writers_stay_in_declared_namespaces(
     db, monkeypatch, case, expected_status, expected_escalation
 ):
     auth_mode = "app" if case.startswith("pr_ready_") or case == "no_workspace_refusal" else "ambient"

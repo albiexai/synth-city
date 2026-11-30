@@ -250,20 +250,28 @@ def test_preflight_counts_one_physical_agent_not_mcp_and_hook_rows(tmp_path: Pat
     }
 
 
-@pytest.mark.parametrize("wake_state", ["opted_out", "unbound", "ambiguous"])
-def test_preflight_refuses_non_wakeable_owner_pane(tmp_path: Path, wake_state: str) -> None:
-    _, team = _fixtures(tmp_path / "source")
-    bridge_sessions = _bridge_sessions()
-    bridge_sessions["sessions"][1]["mail_wake_state"] = wake_state
-    # Shared display facts cannot authorize recovery or replace the delivery guard.
-    assert bridge_sessions["sessions"][1]["agent_status"]["wake_state"] == "can_wake"
+@pytest.mark.invariant
+def test_preflight_refuses_non_wakeable_owner_pane(tmp_path_factory):
+    cases = (
+        'opted_out',
+        'unbound',
+        'ambiguous',
+    )
+    for wake_state in cases:
+        tmp_path = tmp_path_factory.mktemp("preflight_refuses_non_wakeable_owner_pane")
+        _, team = _fixtures(tmp_path / "source")
+        bridge_sessions = _bridge_sessions()
+        bridge_sessions["sessions"][1]["mail_wake_state"] = wake_state
+        # Shared display facts cannot authorize recovery or replace the delivery guard.
+        assert bridge_sessions["sessions"][1]["agent_status"]["wake_state"] == "can_wake"
 
-    result = _run_preflight(tmp_path / "run", team, bridge_sessions)
+        result = _run_preflight(tmp_path / "run", team, bridge_sessions)
 
-    assert result.returncode == 1
-    assert result.stderr.strip() == "owner slot Agent Bridge pane is not exactly wakeable"
+        assert result.returncode == 1
+        assert result.stderr.strip() == "owner slot Agent Bridge pane is not exactly wakeable"
 
 
+@pytest.mark.invariant
 def test_preflight_refuses_disabled_wake_participation(tmp_path: Path) -> None:
     _, team = _fixtures(tmp_path / "source")
     bridge_sessions = _bridge_sessions()
@@ -275,6 +283,7 @@ def test_preflight_refuses_disabled_wake_participation(tmp_path: Path) -> None:
     assert result.stderr.strip() == "owner slot Agent Bridge pane is not exactly wakeable"
 
 
+@pytest.mark.invariant
 def test_preflight_refuses_inexact_wake_target(tmp_path: Path) -> None:
     _, team = _fixtures(tmp_path / "source")
     bridge_sessions = _bridge_sessions()
@@ -286,6 +295,7 @@ def test_preflight_refuses_inexact_wake_target(tmp_path: Path) -> None:
     assert result.stderr.strip() == "owner slot Agent Bridge pane is not exactly wakeable"
 
 
+@pytest.mark.invariant
 def test_preflight_refuses_duplicate_bridge_pane_rows(tmp_path: Path) -> None:
     _, team = _fixtures(tmp_path / "source")
     bridge_sessions = _bridge_sessions()
@@ -297,6 +307,7 @@ def test_preflight_refuses_duplicate_bridge_pane_rows(tmp_path: Path) -> None:
     assert result.stderr.strip() == "owner slot must have exactly one matching Agent Bridge pane"
 
 
+@pytest.mark.invariant
 def test_preflight_refuses_bridge_pane_from_another_slot(tmp_path: Path) -> None:
     _, team = _fixtures(tmp_path / "source")
     bridge_sessions = _bridge_sessions()
@@ -308,6 +319,7 @@ def test_preflight_refuses_bridge_pane_from_another_slot(tmp_path: Path) -> None
     assert result.stderr.strip() == "owner slot must have exactly one matching Agent Bridge pane"
 
 
+@pytest.mark.invariant
 def test_preflight_refuses_duplicate_observed_owner_panes(tmp_path: Path) -> None:
     _, team = _fixtures(tmp_path / "source")
     owner = next(member for member in team["members"] if member["display_name"] == "Specialist")
@@ -321,6 +333,7 @@ def test_preflight_refuses_duplicate_observed_owner_panes(tmp_path: Path) -> Non
     assert result.stderr.strip() == "owner slot must have exactly one observed tmux pane"
 
 
+@pytest.mark.invariant
 def test_preflight_refuses_hook_without_fresh_authenticated_mcp(tmp_path: Path) -> None:
     _, team = _fixtures(tmp_path / "source")
     leader = next(member for member in team["members"] if member["display_name"] == "Leader")
