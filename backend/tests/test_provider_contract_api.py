@@ -54,6 +54,7 @@ def test_provider_launch_options_supports_non_codex_provider():
     assert response["bedrock_supported"] is True
 
 
+@pytest.mark.invariant
 def test_provider_launch_options_excludes_copilot_bedrock_options():
     from app.api.v1 import providers as providers_api
 
@@ -88,6 +89,7 @@ def test_provider_launch_options_uses_codex_config_service(monkeypatch):
     assert response["reasoning_effort_options"][-1]["value"] == "xhigh"
 
 
+@pytest.mark.invariant
 def test_provider_cli_disallowed_command_returns_contract_error(monkeypatch):
     from app.api.v1 import providers as providers_api
     from app.models.schemas import CLIExecuteRequest

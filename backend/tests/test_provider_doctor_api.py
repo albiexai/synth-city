@@ -1,6 +1,8 @@
 """Tests for provider doctor API."""
 from types import SimpleNamespace
 
+import pytest
+
 
 def test_provider_doctor_returns_parsed_codex_report(monkeypatch):
     from app.api.v1 import providers as providers_api
@@ -27,6 +29,7 @@ def test_provider_doctor_returns_parsed_codex_report(monkeypatch):
     assert response["report"]["overallStatus"] == "ok"
 
 
+@pytest.mark.invariant
 def test_provider_doctor_redacts_report_and_stderr(monkeypatch):
     from app.api.v1 import providers as providers_api
 

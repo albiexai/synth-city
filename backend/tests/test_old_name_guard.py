@@ -8,6 +8,9 @@ import sys
 import pytest
 import yaml
 
+pytestmark = pytest.mark.invariant
+
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/ci/old_names.py"
 
@@ -28,56 +31,62 @@ def scan(tmp_path, files, exceptions=(), exclusions=(), executable=()):
                            "--policy", str(policy)], capture_output=True, text=True)
 
 
-@pytest.mark.parametrize("name, executable, prefix", [
-    ("docs/package.json", False, ""),
-    ("docs/package-lock.json", False, ""),
-    ("docs/.vitepress/config.ts", False, ""),
-    ("docs/.vitepress/theme/custom.css", False, ""),
-    ("docs/public/favicon.svg", False, ""),
-    (".gitignore", False, ""),
-    (".config/service/settings.toml", False, ""),
-    ("future-config/.env.production", False, ""),
-    ("future-config/.babelrc", False, ""),
-    ("future-config/Dockerfile.release", False, ""),
-    ("future-machine.yml", False, ""),
-    ("future-source.py", False, ""),
-    ("future-config/Dockerfile", False, ""),
-    ("CLAUDE.md", False, ""),
-    ("future-agent/AGENTS.md", False, ""),
-    ("skills/example/SKILL.md", False, ""),
-    ("future-bin/runner", True, ""),
-    ("future-bin/script", False, "#!/bin/sh\n"),
-])
-def test_t_g1_tracked_machine_inputs_reject_old_names(tmp_path, name, executable, prefix):
-    result = scan(tmp_path, {name: prefix + "value = 'Claude Deck'\n"},
-                  executable=(name,) if executable else ())
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert name + ":" in result.stdout
+def test_t_g1_tracked_machine_inputs_reject_old_names(tmp_path_factory):
+    cases = [
+        ("docs/package.json", False, ""),
+        ("docs/package-lock.json", False, ""),
+        ("docs/.vitepress/config.ts", False, ""),
+        ("docs/.vitepress/theme/custom.css", False, ""),
+        ("docs/public/favicon.svg", False, ""),
+        (".gitignore", False, ""),
+        (".config/service/settings.toml", False, ""),
+        ("future-config/.env.production", False, ""),
+        ("future-config/.babelrc", False, ""),
+        ("future-config/Dockerfile.release", False, ""),
+        ("future-machine.yml", False, ""),
+        ("future-source.py", False, ""),
+        ("future-config/Dockerfile", False, ""),
+        ("CLAUDE.md", False, ""),
+        ("future-agent/AGENTS.md", False, ""),
+        ("skills/example/SKILL.md", False, ""),
+        ("future-bin/runner", True, ""),
+        ("future-bin/script", False, "#!/bin/sh\n"),
+    ]
+    for name, executable, prefix in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        result = scan(tmp_path, {name: prefix + "value = 'Claude Deck'\n"},
+                      executable=(name,) if executable else ())
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert name + ":" in result.stdout
 
 
-@pytest.mark.parametrize("name, executable, content", [
-    ("docs/package.json", False, '{"name": "albiex-synth-city"}\n'),
-    (".gitignore", False, "~/.albiex-synth-city/\n"),
-    ("future-bin/runner", True, "echo ready\n"),
-    ("future-bin/script", False, "#!/bin/sh\necho ready\n"),
-    ("future-agent/AGENTS.md", False, "Use Synth City.\n"),
-])
-def test_t_g1_selected_inputs_allow_clean_content(tmp_path, name, executable, content):
-    result = scan(tmp_path, {name: content}, executable=(name,) if executable else ())
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_t_g1_selected_inputs_allow_clean_content(tmp_path_factory):
+    cases = [
+        ("docs/package.json", False, '{"name": "albiex-synth-city"}\n'),
+        (".gitignore", False, "~/.albiex-synth-city/\n"),
+        ("future-bin/runner", True, "echo ready\n"),
+        ("future-bin/script", False, "#!/bin/sh\necho ready\n"),
+        ("future-agent/AGENTS.md", False, "Use Synth City.\n"),
+    ]
+    for name, executable, content in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        result = scan(tmp_path, {name: content}, executable=(name,) if executable else ())
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("content, expected", [
-    ("~/.claude-registry/\n", 0),
-    ("~/.claude-registry/\n~/.claude-registry/\n", 1),
-    ("", 1),
-    ("~/.claude-registry/\nCLAUDE_DECK_URL=old\n", 1),
-])
-def test_t_g1_old_home_deny_line_is_exact_and_counted(tmp_path, content, expected):
-    rule = {"path": ".gitignore", "line": "~/.claude-registry/", "count": 1,
-            "category": "deny_only", "reason": "Do not commit old installation data."}
-    result = scan(tmp_path, {".gitignore": content}, [rule])
-    assert result.returncode == expected, result.stdout + result.stderr
+def test_t_g1_old_home_deny_line_is_exact_and_counted(tmp_path_factory):
+    cases = [
+        ("~/.claude-registry/\n", 0),
+        ("~/.claude-registry/\n~/.claude-registry/\n", 1),
+        ("", 1),
+        ("~/.claude-registry/\nCLAUDE_DECK_URL=old\n", 1),
+    ]
+    for content, expected in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        rule = {"path": ".gitignore", "line": "~/.claude-registry/", "count": 1,
+                "category": "deny_only", "reason": "Do not commit old installation data."}
+        result = scan(tmp_path, {".gitignore": content}, [rule])
+        assert result.returncode == expected, result.stdout + result.stderr
 
 
 def test_t_g1_gitignore_excludes_new_home_data_not_other_paths(tmp_path):
@@ -90,13 +99,22 @@ def test_t_g1_gitignore_excludes_new_home_data_not_other_paths(tmp_path):
     assert check(".albiex-synth-city/backups/example").returncode == 0
 
 
-@pytest.mark.parametrize("old", ["Claude Deck", "CLAUDE_DECK_URL", "claude_registry.db",
-                                  ".claude-registry", "claude-deck-mail", "Check your Deck inbox.",
-                                  "deck_check_inbox", "X-Deck-Operator-Token"])
-def test_t_g1_new_runtime_old_name_always_fails(tmp_path, old):
-    result = scan(tmp_path, {"backend/app/new_consumer.py": f"value = {old!r}\n"})
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "backend/app/new_consumer.py:1" in result.stdout
+def test_t_g1_new_runtime_old_name_always_fails(tmp_path_factory):
+    old_cases = [
+        "Claude Deck",
+        "CLAUDE_DECK_URL",
+        "claude_registry.db",
+        ".claude-registry",
+        "claude-deck-mail",
+        "Check your Deck inbox.",
+        "deck_check_inbox",
+        "X-Deck-Operator-Token",
+    ]
+    for old in old_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        result = scan(tmp_path, {"backend/app/new_consumer.py": f"value = {old!r}\n"})
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "backend/app/new_consumer.py:1" in result.stdout
 
 
 def test_t_g1_clean_runtime_is_allowed(tmp_path):
@@ -135,11 +153,13 @@ def test_t_g1_exact_conversion_literal_is_allowed_but_not_an_ongoing_reader(tmp_
     assert path + ":2" in result.stdout
 
 
-@pytest.mark.parametrize("text", ["", "OLD = 'claude-deck-mail'\nOLD = 'claude-deck-mail'\n"])
-def test_t_g1_stale_or_repeated_exception_fails(tmp_path, text):
-    result = scan(tmp_path, {exception()["path"]: text}, [exception()])
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "exception count" in result.stdout.lower()
+def test_t_g1_stale_or_repeated_exception_fails(tmp_path_factory):
+    text_cases = ["", "OLD = 'claude-deck-mail'\nOLD = 'claude-deck-mail'\n"]
+    for text in text_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        result = scan(tmp_path, {exception()["path"]: text}, [exception()])
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "exception count" in result.stdout.lower()
 
 
 def test_t_g1_policy_cannot_hide_a_production_tree(tmp_path):
