@@ -45,7 +45,7 @@ function serve() {
 }
 
 describe("Director copy", () => {
-  it("names the Director for the waiting actor and keeps other actors", () => {
+  it("names the Director for the waiting actor and keeps other actors", () => { // invariant
     expect(waitingActorLabel("operator")).toBe("Director");
     expect(waitingActorLabel("leader")).toBe("Leader");
     expect(waitingActorLabel("owner")).toBe("owner");

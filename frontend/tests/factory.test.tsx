@@ -94,7 +94,7 @@ describe("delivery read authority and filters", () => {
     expect(requests).toHaveLength(2);
   });
 
-  it("does not inherit native preferences and links complete-set counts with URL filters", async () => {
+  it("does not inherit native preferences and links complete-set counts with URL filters", async () => { // invariant
     localStorage.setItem("albiex-synth-city:selected-provider", "pi-cli");
     localStorage.setItem("claude-deck:active-project", "/native/project");
     const { requests } = fixtureFetch((path) => standard(path));
@@ -174,7 +174,7 @@ describe("delivery read authority and filters", () => {
       first.items.length,
     );
   });
-  it("shows recovery-only/stopped observations without treating configuration as intake", async () => {
+  it("shows recovery-only/stopped observations without treating configuration as intake", async () => { // invariant
     fixtureFetch((path) =>
       path === "factory/overview"
         ? jsonResponse(overview.recovery_only.response)
@@ -189,7 +189,7 @@ describe("delivery read authority and filters", () => {
       screen.getByText(/Intake: 0 ready · 3 blocked/),
     ).toBeInTheDocument();
   });
-  it("keeps configuration-only empty factories useful", async () => {
+  it("keeps configuration-only empty factories useful", async () => { // invariant
     const empty = structuredClone(overview.normal.response);
     Object.keys(empty.counts).forEach((k) => {
       empty.counts[k as keyof typeof empty.counts] = 0;
@@ -228,7 +228,7 @@ describe("delivery read authority and filters", () => {
 });
 
 describe("cursor browsing V26/V27", () => {
-  it("clears older-page browsing on a filter change, including return to a previous URL", async () => {
+  it("clears older-page browsing on a filter change, including return to a previous URL", async () => { // invariant
     fixtureFetch((path, query) =>
       path === "factory/repositories"
         ? jsonResponse(repositories.normal.response)
@@ -465,7 +465,7 @@ describe("work details and protected controls", () => {
     expect(screen.queryByRole("region", { name: "First-plan path comparison" })).not.toBeInTheDocument();
   });
 
-  it("does not prompt for safe detail, distinguishes completed and preserves offline actor slot links", async () => {
+  it("does not prompt for safe detail, distinguishes completed and preserves offline actor slot links", async () => { // invariant
     const record = detail.completed.response.work_item.item;
     const { requests } = fixtureFetch((path) =>
       path === `agent-teams/presets/${detail.completed.response.work_item.team.id}/github-work-items`
@@ -807,7 +807,7 @@ describe("name filters", () => {
   const sent = (requests: { query: URLSearchParams }[], key: string) =>
     requests.map((r) => r.query.get(key)).filter((v) => v !== null);
 
-  it("filters by team and repository name, with no ID inputs", async () => {
+  it("filters by team and repository name, with no ID inputs", async () => { // invariant
     const { requests } = fixtureFetch(withNames);
     renderRoute(<WorkPage />, "/work");
     await settle();
@@ -834,7 +834,7 @@ describe("name filters", () => {
     expect(sent(requests, "scope_id")).toContain("3");
   });
 
-  it("hides a select that has one option, and shows Reset only while a filter is active", async () => {
+  it("hides a select that has one option, and shows Reset only while a filter is active", async () => { // invariant
     fixtureFetch((path, query) =>
       path === "factory/repositories" && query.get("limit") === "100"
         ? jsonResponse(repositories.last_page.response)
@@ -933,7 +933,7 @@ describe("name filters", () => {
 describe("work item page", () => {
   const itemFor = (response: unknown) => fixtureFetch(() => jsonResponse(response));
 
-  it("shows the default effort limit on Work and on the work detail", async () => {
+  it("shows the default effort limit on Work and on the work detail", async () => { // invariant
     const response = structuredClone(first);
     Object.assign(response.items[0].item, { scope_default_effort_limit_minutes: 75 });
     fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
@@ -951,7 +951,7 @@ describe("work item page", () => {
     expect(screen.getByText("Limit: scope ceiling (no estimate) · 75 min")).toBeInTheDocument();
   });
 
-  it("shows the accepted estimate and the plan limit on Work and on the work detail", async () => {
+  it("shows the accepted estimate and the plan limit on Work and on the work detail", async () => { // invariant
     const response = structuredClone(first);
     Object.assign(response.items[0].item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
     fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
@@ -969,7 +969,7 @@ describe("work item page", () => {
     expect(screen.getByText("Plan estimate: 40 min · plan limit: 45 min")).toBeInTheDocument();
   });
 
-  it("shows no plan line without an accepted estimate", async () => {
+  it("shows no plan line without an accepted estimate", async () => { // invariant
     itemFor(detail.completed.response);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
     await settle();
@@ -1070,7 +1070,7 @@ describe("work item page", () => {
     ["abc", 422, "invalid_filter"],
     ["99999", 404, "resource_not_found"],
   ] as const) {
-    it(`/work/${id} shows one plain message and a link back, with no ID in the heading`, async () => {
+    it(`/work/${id} shows one plain message and a link back, with no ID in the heading`, async () => { // invariant
       fixtureFetch(() => jsonResponse({ detail: { code, message: "Select valid compatible filters." } }, status));
       renderRoute(<WorkDetailPage />, `/work/${id}`, "/work/:workItemId");
       await settle();
@@ -1080,7 +1080,7 @@ describe("work item page", () => {
       expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(/^Work item$/);
     });
 
-    it(`/repositories/${id} shows one plain message and a link back, with no ID in the heading`, async () => {
+    it(`/repositories/${id} shows one plain message and a link back, with no ID in the heading`, async () => { // invariant
       fixtureFetch(() => jsonResponse({ detail: { code, message: "Select valid compatible filters." } }, status));
       renderRoute(<RepositoryPage />, `/repositories/${id}`, "/repositories/:scopeId");
       await settle();

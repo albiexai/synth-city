@@ -51,7 +51,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); resetProviderOperations(); vi.restoreAllMocks() })
 
 describe('compact harness list', () => {
-  it('shows status, version, page count and the number of teams on one card per harness', async () => {
+  it('shows status, version, page count and the number of teams on one card per harness', async () => { // invariant
     open(); await settle()
 
     // One card per harness, Antigravity CLI included (#738).
@@ -84,7 +84,7 @@ describe('compact harness list', () => {
     expect(within(copilot).getByRole('link', { name: /How to install/ })).toHaveAttribute('href', '/harnesses/copilot-cli')
   })
 
-  it('shows the split-user search and distinguishes a launcher from an installed CLI', async () => {
+  it('shows the split-user search and distinguishes a launcher from an installed CLI', async () => { // invariant
     open({ 'copilot-cli': { installed: false, unavailable_code: 'launcher_cli_missing' },
       'opencode-cli': { installed: false } }); await settle()
 
@@ -100,7 +100,7 @@ describe('compact harness list', () => {
     expect(screen.getByText(/Installed for another account/)).toHaveTextContent("Install it for the factory's users, or put it on their PATH.")
   })
 
-  it('shows Needs setup in amber with the reason in one line', async () => {
+  it('shows Needs setup in amber with the reason in one line', async () => { // invariant
     const scenarios = fixture.scenarios as unknown as Record<string, ProviderOperations>
     open({}, id => (id === 'codex-cli' ? scenarios.mail_not_positively_configured : catalogs[id as AgentProviderId])); await settle()
 
@@ -111,7 +111,7 @@ describe('compact harness list', () => {
     expect(within(codex).getByText(/Codex Agent Mail MCP is not installed/)).toBeInTheDocument()
   })
 
-  it('opens the harness page when the whole card is clicked, with Enter and Space on the focused card, and once for the inner link', async () => {
+  it('opens the harness page when the whole card is clicked, with Enter and Space on the focused card, and once for the inner link', async () => { // invariant
     open(); await settle()
 
     fireEvent.click(within(card('Codex CLI')).getByText(/settings pages/))

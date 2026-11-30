@@ -56,7 +56,7 @@ describe('surface catalog', () => {
 })
 
 describe('harness page', () => {
-  it('groups the native pages with plain names, a one-line purpose and counts', async () => {
+  it('groups the native pages with plain names, a one-line purpose and counts', async () => { // invariant
     await open('claude-code')
 
     for (const group of ['Settings', 'Extensions', 'History & usage', 'Safety']) expect(screen.getByRole('heading', { name: group })).toBeInTheDocument()
@@ -78,7 +78,7 @@ describe('harness page', () => {
     expect(screen.getByText('Technical details')).toBeInTheDocument()
   })
 
-  it('marks a read-only page with a lock and "View only", not with an access code', async () => {
+  it('marks a read-only page with a lock and "View only", not with an access code', async () => { // invariant
     await open('claude-code')
 
     const sessions = screen.getByRole('link', { name: 'Sessions' }).closest('li') as HTMLElement
@@ -87,7 +87,7 @@ describe('harness page', () => {
     expect(within(mcp).queryByText('View only')).toBeNull()
   })
 
-  it('says in one sentence that a harness has no settings pages and links to Teams and Live sessions', async () => {
+  it('says in one sentence that a harness has no settings pages and links to Teams and Live sessions', async () => { // invariant
     await open('pi-cli')
 
     expect(screen.getByText(/has no settings pages in Synth City/)).toBeInTheDocument()
