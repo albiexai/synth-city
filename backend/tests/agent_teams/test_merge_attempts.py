@@ -27,7 +27,8 @@ from app.services.github_verification_service import github_verification_service
 from tests.agent_teams.test_github_verification_service import _HoldClient, _item, _scope, db  # noqa: F401
 from tests.agent_teams.test_head_acceptance import twin  # noqa: F401
 from tests.agent_teams.test_superseded_revision_promotion import HEAD, superseded_case
-from tests.factory.test_factory_audit_metrics import _install_marker, _seed_team, _seed_work, store  # noqa: F401
+from tests.agent_teams.test_github_workspace_service import _row_overrides, _workspace_database
+from tests.factory.test_factory_audit_metrics import _audit_store, _install_marker, _seed_team, _seed_work, store  # noqa: F401
 from tests.factory.test_pull_request_facts import _Client as _FactsClient
 from tests.factory.test_pull_request_facts import _facts, _merge, _poll, _pull
 
@@ -39,8 +40,7 @@ async def _attempts(session):
     return (await session.scalars(select(GithubMergeAttempt).order_by(GithubMergeAttempt.id))).all()
 
 
-@pytest.fixture
-def ordinary(monkeypatch):
+def _enable_ordinary_merge(monkeypatch):
     """As test_github_verification_service runs the other merge gates: the reviewer-acceptance gate open (it is
     covered by test_head_acceptance)."""
     from unittest.mock import AsyncMock
@@ -50,6 +50,11 @@ def ordinary(monkeypatch):
 
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(acceptance, "gate_note", AsyncMock(return_value=None))
+
+
+@pytest.fixture
+def ordinary(monkeypatch):
+    _enable_ordinary_merge(monkeypatch)
 
 
 async def _ordinary(db, error=None):
@@ -62,6 +67,7 @@ async def _ordinary(db, error=None):
 
 
 # Outcomes on the ordinary path
+@pytest.mark.invariant
 async def test_a_confirmed_merge_records_one_merged_attempt(db, ordinary):
     scope, item, client = await _ordinary(db)
     await service.process_scope(db, scope, client=client)
@@ -77,32 +83,41 @@ def _status_error(code):
     return httpx.HTTPStatusError("refused", request=request, response=httpx.Response(code, request=request))
 
 
-@pytest.mark.parametrize("error,status,reason", [
-    (_status_error(409), "refused", "github_409"),
-    (_status_error(403), "refused", "github_403"),
-    (_status_error(502), "uncertain", "github_502"),
-])
-async def test_a_failed_call_records_its_outcome_and_keeps_its_handling(db, ordinary, error, status, reason):
-    scope, item, client = await _ordinary(db, error)
-    await service.process_scope(db, scope, client=client)
-    assert client.merge_calls == 1 and item.dispatch_status != "merged"
-    (attempt,) = await _attempts(db)
-    assert (attempt.status, attempt.reason) == (status, reason) and attempt.finished_at is not None
+@pytest.mark.invariant
+async def test_a_failed_call_records_its_outcome_and_keeps_its_handling():
+    for error, status, reason in (
+        (_status_error(409), 'refused', 'github_409'),
+        (_status_error(403), 'refused', 'github_403'),
+        (_status_error(502), 'uncertain', 'github_502'),
+    ):
+        with _row_overrides() as monkeypatch:
+            _enable_ordinary_merge(monkeypatch)
+            async with _workspace_database() as db:
+                scope, item, client = await _ordinary(db, error)
+                await service.process_scope(db, scope, client=client)
+                assert client.merge_calls == 1 and item.dispatch_status != "merged"
+                (attempt,) = await _attempts(db)
+                assert (attempt.status, attempt.reason) == (status, reason) and attempt.finished_at is not None
 
 
-@pytest.mark.parametrize("error,status,reason", [
-    (httpx.ReadTimeout("slow"), "uncertain", "ReadTimeout"),
-    (httpx.RemoteProtocolError("dropped"), "uncertain", "RemoteProtocolError"),
-    (httpx.ConnectError("no route"), "refused", "ConnectError"),
-    (httpx.ConnectTimeout("no route"), "refused", "ConnectTimeout"),
-])
-async def test_a_transport_failure_is_uncertain_once_sent_and_refused_before(db, ordinary, error, status, reason):
-    scope, _item_row, client = await _ordinary(db, error)
-    await service.process_scope(db, scope, client=client)
-    (attempt,) = await _attempts(db)
-    assert (attempt.status, attempt.reason) == (status, reason)
+@pytest.mark.invariant
+async def test_a_transport_failure_is_uncertain_once_sent_and_refused_before():
+    for error, status, reason in (
+        (httpx.ReadTimeout('slow'), 'uncertain', 'ReadTimeout'),
+        (httpx.RemoteProtocolError('dropped'), 'uncertain', 'RemoteProtocolError'),
+        (httpx.ConnectError('no route'), 'refused', 'ConnectError'),
+        (httpx.ConnectTimeout('no route'), 'refused', 'ConnectTimeout'),
+    ):
+        with _row_overrides() as monkeypatch:
+            _enable_ordinary_merge(monkeypatch)
+            async with _workspace_database() as db:
+                scope, _item_row, client = await _ordinary(db, error)
+                await service.process_scope(db, scope, client=client)
+                (attempt,) = await _attempts(db)
+                assert (attempt.status, attempt.reason) == (status, reason)
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("error,status", [
     (GithubRateLimited(datetime.utcnow() + timedelta(minutes=5),
                        httpx.Request("PUT", "https://api.github.com/repos/o/r/pulls/5/merge")), "refused"),
@@ -117,6 +132,7 @@ async def test_a_propagating_failure_is_recorded_before_it_propagates(db, ordina
     assert attempt.status == status
 
 
+@pytest.mark.invariant
 async def test_a_crash_during_the_call_leaves_an_unfinished_attempt(db, ordinary):
     scope, _item_row, client = await _ordinary(db)
 
@@ -144,6 +160,7 @@ def superseded(monkeypatch):
     monkeypatch.setattr(github_approval_service, "github_read_token", AsyncMock(return_value=None))
 
 
+@pytest.mark.invariant
 async def test_the_attempt_is_committed_before_the_call(twin, superseded):
     db, maker = twin
     case = await superseded_case(db)
@@ -161,6 +178,7 @@ async def test_the_attempt_is_committed_before_the_call(twin, superseded):
     assert [row.status for row in await _attempts(db)] == ["merged"]
 
 
+@pytest.mark.invariant
 async def test_a_hold_at_the_last_read_refuses_the_recorded_attempt(twin, superseded, monkeypatch):
     """The HOLD read follows the record: a HOLD there leaves a refused attempt and no merge."""
     db, _maker = twin
@@ -171,6 +189,7 @@ async def test_a_hold_at_the_last_read_refuses_the_recorded_attempt(twin, supers
     assert [(row.status, row.reason) for row in await _attempts(db)] == [("refused", "hold")]
 
 
+@pytest.mark.invariant
 async def test_withdrawn_authority_at_the_fence_refuses_the_recorded_attempt(twin, superseded, monkeypatch):
     """The authority fence follows the record: a change committed after the last awaited check refuses it."""
     db, maker = twin
@@ -191,6 +210,7 @@ async def test_withdrawn_authority_at_the_fence_refuses_the_recorded_attempt(twi
     assert [(row.status, row.reason) for row in await _attempts(db)] == [("refused", "authority_changed")]
 
 
+@pytest.mark.invariant
 async def test_nothing_is_recorded_when_an_earlier_gate_stops_the_merge(db, ordinary):
     scope, _item_row, client = await _ordinary(db)
     client.pull["labels"] = [{"name": "review-hold"}]
@@ -199,6 +219,7 @@ async def test_nothing_is_recorded_when_an_earlier_gate_stops_the_merge(db, ordi
 
 
 # Coverage
+@pytest.mark.invariant
 async def test_installation_sets_the_coverage_start_once(db, monkeypatch):
     monkeypatch.setattr(database, "engine", db.bind)
     await database.init_db()
@@ -227,15 +248,23 @@ async def _attempt(store, item_id, number, status):
         await session.commit()
 
 
-@pytest.mark.parametrize("recorded,path", [
-    (["merged"], "automatic"),
-    (["refused", "merged"], "automatic"),
-    (["refused"], "outside"),
-    ([], "outside"),
-    (["uncertain"], "unknown"),
-    (["refused", "attempted"], "unknown"),
-])
-async def test_each_merged_pull_is_classified_by_its_attempts(store, recorded, path):
+@pytest.mark.invariant
+async def test_each_merged_pull_is_classified_by_its_attempts(tmp_path_factory):
+    for recorded, path in (
+        (['merged'], 'automatic'),
+        (['refused', 'merged'], 'automatic'),
+        (['refused'], 'outside'),
+        ([], 'outside'),
+        (['uncertain'], 'unknown'),
+        (['refused', 'attempted'], 'unknown'),
+    ):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with _row_overrides() as monkeypatch:
+            async with _audit_store(tmp_path / "audit.db", monkeypatch) as store:
+                await _assert_each_merged_pull_is_classified_by_its_attempts(store, recorded, path)
+
+
+async def _assert_each_merged_pull_is_classified_by_its_attempts(store, recorded, path):
     await _install_marker(store)
     await _seed_team(store)
     await _coverage(store, datetime(2026, 10, 1))  # before the pull's merge (2026-10-07)
@@ -248,18 +277,23 @@ async def test_each_merged_pull_is_classified_by_its_attempts(store, recorded, p
     assert (fact["after"]["merge_path"], fact["after"]["merged_by"]) == (path, "shared-account")
 
 
-@pytest.mark.parametrize("coverage", [None, datetime(2026, 10, 8)])
-async def test_a_pull_merged_before_the_recording_started_stays_unknown(store, coverage):
-    await _install_marker(store)
-    await _seed_team(store)
-    if coverage is not None:
-        await _coverage(store, coverage)  # after the pull's merge
-    await _merge(store, 302, 91)
-    await _poll(store, _FactsClient())
-    (fact,) = await _facts(store)
-    assert fact["after"]["merge_path"] == "unknown"
+@pytest.mark.invariant
+async def test_a_pull_merged_before_the_recording_started_stays_unknown(tmp_path_factory):
+    for coverage in [None, datetime(2026, 10, 8)]:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with _row_overrides() as monkeypatch:
+            async with _audit_store(tmp_path / "audit.db", monkeypatch) as store:
+                await _install_marker(store)
+                await _seed_team(store)
+                if coverage is not None:
+                    await _coverage(store, coverage)  # after the pull's merge
+                await _merge(store, 302, 91)
+                await _poll(store, _FactsClient())
+                (fact,) = await _facts(store)
+                assert fact["after"]["merge_path"] == "unknown"
 
 
+@pytest.mark.invariant
 async def test_another_pulls_attempt_classifies_nothing(store):
     await _install_marker(store)
     await _seed_team(store)
@@ -273,6 +307,7 @@ async def test_another_pulls_attempt_classifies_nothing(store):
 
 
 
+@pytest.mark.invariant
 async def test_an_attempt_keeps_its_first_outcome(db, ordinary):
     scope, item, _client = await _ordinary(db)
     attempt_id = await attempts.begin(db, scope_id=scope.id, item_id=item.id, pr_number=5, head_sha="sha",
@@ -285,6 +320,7 @@ async def test_an_attempt_keeps_its_first_outcome(db, ordinary):
 
 
 # V1 review 6074761059: an attempt belongs to its repository and pull request, whichever scope observes the merge
+@pytest.mark.invariant
 async def test_a_scope_moved_to_another_repository_does_not_borrow_its_old_attempts(store):
     await _install_marker(store)
     await _seed_team(store)
@@ -302,6 +338,7 @@ async def test_a_scope_moved_to_another_repository_does_not_borrow_its_old_attem
     assert fact["after"]["merge_path"] == "outside"
 
 
+@pytest.mark.invariant
 async def test_a_second_team_watching_the_repository_sees_the_first_teams_confirmed_merge(store):
     await _install_marker(store)
     await _seed_team(store)
@@ -324,6 +361,7 @@ async def test_a_second_team_watching_the_repository_sees_the_first_teams_confir
 
 
 # V1 review 6074761059: the ordinary path's final authority checks follow the durable attempt
+@pytest.mark.invariant
 @pytest.mark.parametrize("kind,reason", [("settlement", "settlement_changed"), ("acceptance", "acceptance_changed")])
 async def test_authority_withdrawn_after_the_attempt_refuses_it_on_the_ordinary_path(twin, superseded, monkeypatch,
                                                                                     kind, reason):
@@ -356,6 +394,7 @@ async def test_authority_withdrawn_after_the_attempt_refuses_it_on_the_ordinary_
     assert [(row.status, row.reason) for row in await _attempts(db)] == [("refused", reason)]
 
 
+@pytest.mark.invariant
 async def test_with_nothing_withdrawn_the_ordinary_settled_path_still_merges(twin, superseded):
     from tests.agent_teams.test_settled_revision_promotion import settled_case
 
@@ -366,6 +405,7 @@ async def test_with_nothing_withdrawn_the_ordinary_settled_path_still_merges(twi
     assert [(row.status, row.repository) for row in await _attempts(db)] == [("merged", "o/r")]
 
 
+@pytest.mark.invariant
 async def test_a_repository_spelled_with_capitals_still_matches_its_attempt(store):
     """GitHub owner and repository names are case-insensitive, as #1238's facts treat them."""
     await _install_marker(store)
@@ -417,8 +457,18 @@ async def _settlements(store):
     return [dict(row, after=json.loads(row["after_values"]), before=json.loads(row["before_values"])) for row in rows]
 
 
-@pytest.mark.parametrize("status,path", [("merged", "automatic"), ("refused", "outside")])
-async def test_the_attempts_outcome_settles_a_second_teams_earlier_observation(store, status, path):
+@pytest.mark.invariant
+async def test_the_attempts_outcome_settles_a_second_teams_earlier_observation(tmp_path_factory):
+    for status, path in [('merged', 'automatic'), ('refused', 'outside')]:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with _row_overrides() as monkeypatch:
+            async with _audit_store(tmp_path / "audit.db", monkeypatch) as store:
+                await _assert_the_attempts_outcome_settles_a_second_teams_earlier_observation(
+                    store, status, path,
+                )
+
+
+async def _assert_the_attempts_outcome_settles_a_second_teams_earlier_observation(store, status, path):
     attempt_id = await _two_teams(store)
     async with store() as session:
         await attempts.finish(session, attempt_id, status, "test")
@@ -437,6 +487,7 @@ async def test_the_attempts_outcome_settles_a_second_teams_earlier_observation(s
     assert settled["correlation_id"] == original["operation_id"]
 
 
+@pytest.mark.invariant
 async def test_an_uncertain_outcome_leaves_the_observation_unknown(store):
     attempt_id = await _two_teams(store)
     async with store() as session:
@@ -446,6 +497,7 @@ async def test_an_uncertain_outcome_leaves_the_observation_unknown(store):
     assert await _settlements(store) == []
 
 
+@pytest.mark.invariant
 async def test_a_settlement_is_written_once(store):
     attempt_id = await _two_teams(store)
     async with store() as session:
@@ -496,21 +548,26 @@ async def _observer_then_finish(store, monkeypatch, status):
     assert calls == ["unknown"]  # the observer read the open attempt
 
 
-@pytest.mark.parametrize("status,path", [("merged", "automatic"), ("refused", "outside")])
-async def test_an_outcome_committed_between_classification_and_fact_write_still_settles(
-        store, monkeypatch, status, path):
-    await _observer_then_finish(store, monkeypatch, status)
-    (original,) = await _facts(store)
-    assert original["after"]["merge_path"] == "unknown"  # kept as observed
-    (settled,) = await _settlements(store)
-    assert (settled["after"], settled["correlation_id"]) == ({"merge_path": path}, original["operation_id"])
+@pytest.mark.invariant
+async def test_an_outcome_committed_between_classification_and_fact_write_still_settles(tmp_path_factory):
+    for status, path in [('merged', 'automatic'), ('refused', 'outside')]:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with _row_overrides() as monkeypatch:
+            async with _audit_store(tmp_path / "audit.db", monkeypatch) as store:
+                await _observer_then_finish(store, monkeypatch, status)
+                (original,) = await _facts(store)
+                assert original["after"]["merge_path"] == "unknown"  # kept as observed
+                (settled,) = await _settlements(store)
+                assert (settled["after"], settled["correlation_id"]) == ({"merge_path": path}, original["operation_id"])
 
 
+@pytest.mark.invariant
 async def test_an_uncertain_outcome_in_the_same_gap_stays_unknown(store, monkeypatch):
     await _observer_then_finish(store, monkeypatch, "uncertain")
     assert await _settlements(store) == []
 
 
+@pytest.mark.invariant
 async def test_a_finish_waiting_on_the_observers_write_lock_settles_after_it(store, monkeypatch):
     """The other order: team A's finish blocks on SQLite's write lock while team B's fact is written, then settles."""
     await _install_marker(store)

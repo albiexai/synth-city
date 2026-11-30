@@ -1,4 +1,5 @@
 """HTTP contract tests for GitHub workspace operations."""
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -51,6 +52,8 @@ from app.services.github_workspace_service import (
     github_workspace_service,
 )
 from app.utils.peer_process import PeerPane, PeerPaneResolution
+from tests.agent_teams.test_github_workspace_service import _row_overrides, _workspace_database
+
 
 OPERATOR_TOKEN = "test-operator-token-for-workspace-api"
 
@@ -64,16 +67,34 @@ def operator_token(monkeypatch):
 OPERATOR_HEADERS = {"X-Synth-City-Operator-Token": OPERATOR_TOKEN}
 
 
-@pytest_asyncio.fixture
-async def client(db):
+@asynccontextmanager
+async def _workspace_client(db):
     async def _override():
         yield db
 
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+    previous = app.dependency_overrides.copy()
+    try:
+        app.dependency_overrides[get_db] = _override
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            yield http
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous)
+
+
+@pytest_asyncio.fixture
+async def client(db):
+    async with _workspace_client(db) as http:
         yield http
-    app.dependency_overrides.clear()
+
+
+@asynccontextmanager
+async def _workspace_case(tmp_path_factory):
+    path = tmp_path_factory.mktemp("workspace-api")
+    with _row_overrides() as monkeypatch:
+        async with _workspace_database() as db, _workspace_client(db) as client:
+            yield client, db, path, monkeypatch
 
 
 async def _scope(db, repo_path: Path):
@@ -93,6 +114,7 @@ async def _scope(db, repo_path: Path):
     return preset, scope
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_workspace_readiness_is_operator_only_and_scope_local(client, db, tmp_path):
     preset, scope = await _scope(db, tmp_path / "repo")
@@ -172,6 +194,7 @@ async def test_workspace_readiness_is_operator_only_and_scope_local(client, db, 
     }
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_policy_is_operator_only_and_updates_all_fields(
     client, db, tmp_path
@@ -207,6 +230,7 @@ async def test_continuation_policy_is_operator_only_and_updates_all_fields(
     assert scope.continuation_enabled is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_generic_scope_patch_cannot_enable_continuation(client, db, tmp_path):
     _, scope = await _scope(db, tmp_path / "generic-policy-repo")
@@ -362,6 +386,7 @@ async def test_plan_estimate_setting_validates_the_ceiling_and_records_history(c
     assert created.json()["max_plan_estimate_minutes"] == 45
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_settings_history_records_private_fields_without_values(client, db, tmp_path):
     _, scope = await _scope(db, tmp_path / "private-settings-repo")
@@ -383,6 +408,7 @@ async def test_scope_settings_history_records_private_fields_without_values(clie
     assert "build_command_hint" not in event.after_values
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_patch_rolls_back_settings_and_history_on_audit_error(client, db, tmp_path, monkeypatch):
     from app.services import factory_audit_service as audit
@@ -410,12 +436,19 @@ async def test_scope_patch_rolls_back_settings_and_history_on_audit_error(client
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("field", "default", "minimum", "maximum", "custom"), [
-    ("merge_check_wait_minutes", 60, 1, 1440, 12),
-    ("effort_extension_cap_minutes", 30, 0, 1440, 7),
-    ("effort_extension_cap_percent", 25, 0, 100, 10),
-])
-async def test_scope_timing_settings_validate_and_record_history(
+async def test_scope_timing_settings_validate_and_record_history(tmp_path_factory):
+    for field, default, minimum, maximum, custom in (
+        ('merge_check_wait_minutes', 60, 1, 1440, 12),
+        ('effort_extension_cap_minutes', 30, 0, 1440, 7),
+        ('effort_extension_cap_percent', 25, 0, 100, 10),
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, _):
+            await _assert_scope_timing_settings_validate_and_record_history(
+                client, db, tmp_path, field, default, minimum, maximum, custom,
+            )
+
+
+async def _assert_scope_timing_settings_validate_and_record_history(
     client, db, tmp_path, field, default, minimum, maximum, custom,
 ):
     preset, scope = await _scope(db, tmp_path / "timing-settings")
@@ -445,12 +478,22 @@ async def test_scope_timing_settings_validate_and_record_history(
     assert getattr(scope, field) == custom
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field,default,maximum", [
-    ("max_scope_amendments", 3, 32), ("max_scope_amendment_requests", 8, 128),
-    ("max_amendment_added_paths", 16, 256), ("max_companion_paths", 32, 128),
-])
-async def test_scope_safety_bound_only_requires_confirmation_for_increase(client, db, tmp_path, field, default, maximum):
+async def test_scope_safety_bound_only_requires_confirmation_for_increase(tmp_path_factory):
+    for field, default, maximum in (
+        ('max_scope_amendments', 3, 32),
+        ('max_scope_amendment_requests', 8, 128),
+        ('max_amendment_added_paths', 16, 256),
+        ('max_companion_paths', 32, 128),
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, _):
+            await _assert_scope_safety_bound_only_requires_confirmation_for_increase(
+                client, db, tmp_path, field, default, maximum,
+            )
+
+
+async def _assert_scope_safety_bound_only_requires_confirmation_for_increase(client, db, tmp_path, field, default, maximum):
     _, scope = await _scope(db, tmp_path / "safety-bounds")
     path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
     settings_path = f"{path}/settings"
@@ -481,6 +524,7 @@ async def test_scope_safety_bound_only_requires_confirmation_for_increase(client
     assert all(event["via"] == "api" and event["actor_kind"] == "operator" for event in history)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_safety_bound_refuses_mail_even_with_operator_token(client, db, tmp_path, monkeypatch):
     from app.utils import peer_process
@@ -677,6 +721,7 @@ def _stub_continuation_github(monkeypatch):
     monkeypatch.setattr(github_client, "get_recursive_tree", get_recursive_tree)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_proposal_persists_canonical_server_authority(
     db, tmp_path, monkeypatch
@@ -737,15 +782,22 @@ async def test_continuation_proposal_persists_canonical_server_authority(
     ) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "allowed_actions",
-    [
-        ["edit_production", "request_verification"],
-        ["edit_production", "push_pr_head"],
-    ],
-)
-async def test_implementation_proposal_requires_completion_actions_before_authority(
+async def test_implementation_proposal_requires_completion_actions_before_authority(tmp_path_factory):
+    for allowed_actions in (
+        ['edit_production', 'request_verification'],
+        ['edit_production', 'push_pr_head'],
+    ):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with _row_overrides() as monkeypatch:
+            async with _workspace_database() as db:
+                await _assert_implementation_proposal_requires_completion_actions_before_authority(
+                    db, tmp_path, monkeypatch, allowed_actions,
+                )
+
+
+async def _assert_implementation_proposal_requires_completion_actions_before_authority(
     db,
     tmp_path,
     monkeypatch,
@@ -779,6 +831,7 @@ async def test_implementation_proposal_requires_completion_actions_before_author
     assert await db.scalar(select(func.count()).select_from(MailMessage)) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_expired_approved_revision_allows_identical_fresh_proposal(
     db,
@@ -822,16 +875,23 @@ async def test_expired_approved_revision_allows_identical_fresh_proposal(
     assert second_approval.status == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("override", "detail"),
-    [
-        ({"allowed_paths": ["src/**"]}, "allowed_paths_invalid"),
-        ({"allowed_actions": ["run_anything"]}, "allowed_actions_invalid"),
-        ({"lease_token": "wrong"}, "lease_token_mismatch"),
-    ],
-)
-async def test_continuation_proposal_rejects_unbounded_or_stale_authority(
+async def test_continuation_proposal_rejects_unbounded_or_stale_authority(tmp_path_factory):
+    for override, detail in (
+        ({'allowed_paths': ['src/**']}, 'allowed_paths_invalid'),
+        ({'allowed_actions': ['run_anything']}, 'allowed_actions_invalid'),
+        ({'lease_token': 'wrong'}, 'lease_token_mismatch'),
+    ):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with _row_overrides() as monkeypatch:
+            async with _workspace_database() as db:
+                await _assert_continuation_proposal_rejects_unbounded_or_stale_authority(
+                    db, tmp_path, monkeypatch, override, detail,
+                )
+
+
+async def _assert_continuation_proposal_rejects_unbounded_or_stale_authority(
     db, tmp_path, monkeypatch, override, detail
 ):
     scope, item, _workspace, owner_slot, owner = await _continuation_proposal_context(
@@ -855,6 +915,7 @@ async def test_continuation_proposal_rejects_unbounded_or_stale_authority(
     ) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_proposal_persists_closed_hosted_policy(
     db, tmp_path, monkeypatch
@@ -903,35 +964,24 @@ async def test_diagnostic_proposal_persists_closed_hosted_policy(
     assert item.dispatch_status == "escalated"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("override", "detail"),
-    [
-        ({"allowed_actions": ["collect_hosted_logs"]}, "diagnostic_revert_required"),
-        (
-            {"allowed_commands": ["cmake -S . -B build"]},
-            "hosted_diagnostic_local_build_forbidden",
-        ),
-        (
-            {"tool_fallbacks": {}},
-            "hosted_tool_fallback_required",
-        ),
-        (
-            {
-                "tool_fallbacks": {
-                    "gdb": {
-                        "target": "hosted_ci",
-                        "if_missing": "install_temporarily",
-                        "package": "gdb",
-                        "revert_required": False,
-                    }
-                }
-            },
-            "tool_fallbacks_invalid",
-        ),
-    ],
-)
-async def test_diagnostic_proposal_rejects_unsafe_policy(
+async def test_diagnostic_proposal_rejects_unsafe_policy(tmp_path_factory):
+    for override, detail in (
+        ({'allowed_actions': ['collect_hosted_logs']}, 'diagnostic_revert_required'),
+        ({'allowed_commands': ['cmake -S . -B build']}, 'hosted_diagnostic_local_build_forbidden'),
+        ({'tool_fallbacks': {}}, 'hosted_tool_fallback_required'),
+        ({'tool_fallbacks': {'gdb': {'target': 'hosted_ci', 'if_missing': 'install_temporarily', 'package': 'gdb', 'revert_required': False}}}, 'tool_fallbacks_invalid'),
+    ):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with _row_overrides() as monkeypatch:
+            async with _workspace_database() as db:
+                await _assert_diagnostic_proposal_rejects_unsafe_policy(
+                    db, tmp_path, monkeypatch, override, detail,
+                )
+
+
+async def _assert_diagnostic_proposal_rejects_unsafe_policy(
     db, tmp_path, monkeypatch, override, detail
 ):
     scope, item, _workspace, owner_slot, owner = await _continuation_proposal_context(
@@ -972,6 +1022,7 @@ async def test_diagnostic_proposal_rejects_unsafe_policy(
     ) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_proposal_requires_scope_rollout_gate(
     db, tmp_path, monkeypatch
@@ -997,6 +1048,7 @@ async def test_diagnostic_proposal_requires_scope_rollout_gate(
         )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_proposal_guard_rejects_database_current_non_escalated_item(
     db, tmp_path, monkeypatch
@@ -1033,6 +1085,7 @@ async def test_continuation_proposal_guard_rejects_database_current_non_escalate
     ) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_lists_and_cancels_continuation_without_secret_projection(
     client, db, tmp_path, monkeypatch
@@ -1097,6 +1150,7 @@ async def test_operator_lists_and_cancels_continuation_without_secret_projection
     assert root.request_status == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_work_item_feed_bulk_projects_normalized_continuation_authority(
     client, db, tmp_path, monkeypatch
@@ -1194,6 +1248,7 @@ async def test_work_item_feed_bulk_projects_normalized_continuation_authority(
     assert abandoned_item["retry_block_code"] == "active_continuation"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_retry_blocks_pending_approval_and_active_revision(
     client, db, tmp_path, monkeypatch
@@ -1280,6 +1335,7 @@ def _credential_resolution(start="proc-start"):
     return PeerPaneResolution(pane, (5000, 4321), "resolved", 16)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_mints_only_for_kernel_derived_owner(
     client, db, tmp_path, monkeypatch
@@ -1339,17 +1395,22 @@ async def test_git_credential_mints_only_for_kernel_derived_owner(
     assert workspace.push_token_expires_at > datetime.utcnow()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("updates", "status", "detail"),
-    [
-        ({"path": None}, 400, "credential_path_required"),
-        ({"protocol": "ssh"}, 403, "credential_target_refused"),
-        ({"host": "example.com"}, 403, "credential_target_refused"),
-        ({"workspace_token": "stale"}, 403, "workspace_lease_not_current"),
-    ],
-)
-async def test_git_credential_refuses_invalid_target_before_mint(
+async def test_git_credential_refuses_invalid_target_before_mint(tmp_path_factory):
+    for updates, status, detail in (
+        ({'path': None}, 400, 'credential_path_required'),
+        ({'protocol': 'ssh'}, 403, 'credential_target_refused'),
+        ({'host': 'example.com'}, 403, 'credential_target_refused'),
+        ({'workspace_token': 'stale'}, 403, 'workspace_lease_not_current'),
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_git_credential_refuses_invalid_target_before_mint(
+                client, db, tmp_path, monkeypatch, updates, status, detail,
+            )
+
+
+async def _assert_git_credential_refuses_invalid_target_before_mint(
     client, db, tmp_path, monkeypatch, updates, status, detail
 ):
     _, scope, _, _, _ = await _credential_context(db, tmp_path)
@@ -1414,6 +1475,7 @@ async def test_git_credential_repo_mismatch_names_both_repositories(
     assert f"owner/{scope.repo_name}" in detail["message"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_missing_token_refuses_before_pane_walk(
     client, db, tmp_path, monkeypatch
@@ -1443,6 +1505,7 @@ async def test_git_credential_missing_token_refuses_before_pane_walk(
     assert called is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_non_loopback_refuses_before_database_or_mint(
     db, tmp_path, monkeypatch
@@ -1482,6 +1545,7 @@ async def test_git_credential_non_loopback_refuses_before_database_or_mint(
     assert calls == ["db"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_requires_full_pane_identity(
     client, db, tmp_path, monkeypatch
@@ -1511,6 +1575,7 @@ async def test_git_credential_requires_full_pane_identity(
     assert response.json()["detail"] == "not_item_owner"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_rechecks_owner_after_mint(
     client, db, tmp_path, monkeypatch
@@ -1550,6 +1615,7 @@ async def test_git_credential_rechecks_owner_after_mint(
     assert "must-not-escape" not in response.text
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_distinguishes_stale_app_and_missing_config(
     client, db, tmp_path, monkeypatch
@@ -1605,6 +1671,7 @@ async def test_git_credential_distinguishes_stale_app_and_missing_config(
     assert await github_workspace_service.release(db, item.id) is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_failed_credential_refresh_preserves_an_existing_token_quarantine(
     client, db, tmp_path, monkeypatch
@@ -1706,8 +1773,15 @@ async def test_definitive_mint_rejection_does_not_quarantine_a_first_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("with_previous_token", [False, True])
-async def test_ambiguous_mint_failure_keeps_the_workspace_quarantined(
+async def test_ambiguous_mint_failure_keeps_the_workspace_quarantined(tmp_path_factory):
+    for with_previous_token in [False, True]:
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_ambiguous_mint_failure_keeps_the_workspace_quarantined(
+                client, db, tmp_path, monkeypatch, with_previous_token,
+            )
+
+
+async def _assert_ambiguous_mint_failure_keeps_the_workspace_quarantined(
     client, db, tmp_path, monkeypatch, with_previous_token
 ):
     _, scope, _, item, workspace = await _credential_context(db, tmp_path)
@@ -1760,6 +1834,7 @@ async def test_ambiguous_mint_failure_keeps_the_workspace_quarantined(
         await github_workspace_service.release(db, item.id)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_resume_prepared_attempt_requires_operator_and_preserves_identity(
     client, db, tmp_path
@@ -1819,6 +1894,7 @@ async def test_resume_prepared_attempt_requires_operator_and_preserves_identity(
     assert workspace.lease_token == "lease-kept"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_resume_reassignment_refuses_unknown_previous_owner_liveness(
     client, db, tmp_path
@@ -1868,6 +1944,7 @@ async def test_resume_reassignment_refuses_unknown_previous_owner_liveness(
     assert item.owner_slot_id == owner.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_owner_claims_persisted_continuation_with_no_store(
     client, db, tmp_path, monkeypatch
@@ -1964,6 +2041,7 @@ async def test_owner_claims_persisted_continuation_with_no_store(
     assert workspace.lease_last_owner_contact_at is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_same_slot_member_cannot_claim_continuation_lease(
     client, db, tmp_path, monkeypatch
@@ -2018,6 +2096,7 @@ async def test_stale_same_slot_member_cannot_claim_continuation_lease(
     assert workspace.leased_owner_proc_start is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_claim_continuation_does_not_overwrite_handoff_owner_binding(
     client, db, tmp_path, monkeypatch
@@ -2089,6 +2168,7 @@ async def test_claim_continuation_does_not_overwrite_handoff_owner_binding(
     assert workspace.leased_owner_proc_start == "target-start"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_restarted_owner_reads_the_same_active_continuation_scope(
     client, db, tmp_path, monkeypatch
@@ -2304,6 +2384,7 @@ def _completion_report(item):
     }
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_completion_submits_exact_tree_diff_for_verification(
     client, db, tmp_path, monkeypatch
@@ -2341,18 +2422,23 @@ async def test_continuation_completion_submits_exact_tree_diff_for_verification(
     assert workspace.lease_token == "lease-secret"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("allowed_paths", "extra_path", "expected"),
-    [
-        (["src/"], "src/nested/example.py", 200),
-        (["src/", "README.md"], "README.md", 200),
-        (["src"], "src/nested/example.py", 409),
-        (["src/"], "src-other/example.py", 409),
-        (["src/example.py"], "src/example.py/child", 409),
-    ],
-)
-async def test_continuation_completion_requires_explicit_directory_authority(
+async def test_continuation_completion_requires_explicit_directory_authority(tmp_path_factory):
+    for allowed_paths, extra_path, expected in (
+        (['src/'], 'src/nested/example.py', 200),
+        (['src/', 'README.md'], 'README.md', 200),
+        (['src'], 'src/nested/example.py', 409),
+        (['src/'], 'src-other/example.py', 409),
+        (['src/example.py'], 'src/example.py/child', 409),
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_continuation_completion_requires_explicit_directory_authority(
+                client, db, tmp_path, monkeypatch, allowed_paths, extra_path, expected,
+            )
+
+
+async def _assert_continuation_completion_requires_explicit_directory_authority(
     client, db, tmp_path, monkeypatch, allowed_paths, extra_path, expected
 ):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -2432,16 +2518,24 @@ def _stub_base_merge_github(monkeypatch, case):
     return calls
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("case", "expected"), [
-    ("base_merge", None),  # files the base merge brought in are not scope growth
-    ("own_outside_edit", "continuation_paths_out_of_scope"),
-    ("revert_outside", "continuation_paths_out_of_scope"),
-    ("unreadable", "continuation_diff_inconclusive"),
-    ("missing_base", "continuation_diff_inconclusive"),
-    ("foreign_base", "continuation_diff_inconclusive"),
-])
-async def test_continuation_completion_does_not_count_a_base_merge_as_scope(
+async def test_continuation_completion_does_not_count_a_base_merge_as_scope(tmp_path_factory):
+    for case, expected in (
+        ('base_merge', None),
+        ('own_outside_edit', 'continuation_paths_out_of_scope'),
+        ('revert_outside', 'continuation_paths_out_of_scope'),
+        ('unreadable', 'continuation_diff_inconclusive'),
+        ('missing_base', 'continuation_diff_inconclusive'),
+        ('foreign_base', 'continuation_diff_inconclusive'),
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_continuation_completion_does_not_count_a_base_merge_as_scope(
+                client, db, tmp_path, monkeypatch, case, expected,
+            )
+
+
+async def _assert_continuation_completion_does_not_count_a_base_merge_as_scope(
     client, db, tmp_path, monkeypatch, case, expected
 ):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -2468,16 +2562,21 @@ async def test_continuation_completion_does_not_count_a_base_merge_as_scope(
         assert item.dispatch_status == "dispatched" and revision.status == "active"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "detail"),
-    [
-        ("missing_actions", "continuation_actions_missing"),
-        ("out_of_scope_mode", "continuation_paths_out_of_scope"),
-        ("inconclusive", "continuation_diff_inconclusive"),
-    ],
-)
-async def test_continuation_completion_fails_closed_before_mutation(
+async def test_continuation_completion_fails_closed_before_mutation(tmp_path_factory):
+    for failure, detail in (
+        ('missing_actions', 'continuation_actions_missing'),
+        ('out_of_scope_mode', 'continuation_paths_out_of_scope'),
+        ('inconclusive', 'continuation_diff_inconclusive'),
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_continuation_completion_fails_closed_before_mutation(
+                client, db, tmp_path, monkeypatch, failure, detail,
+            )
+
+
+async def _assert_continuation_completion_fails_closed_before_mutation(
     client, db, tmp_path, monkeypatch, failure, detail
 ):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -2532,6 +2631,7 @@ def _diagnostic_completion_report(item):
     }
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_completion_requires_exact_restored_tree_and_preserves_history(
     client, db, tmp_path, monkeypatch
@@ -2603,6 +2703,7 @@ async def test_diagnostic_completion_requires_exact_restored_tree_and_preserves_
     assert workspace.lease_token == "lease-secret"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_exhausted_diagnostic_can_complete_mandatory_exact_restoration(
     client, db, tmp_path, monkeypatch
@@ -2700,12 +2801,17 @@ async def test_exhausted_diagnostic_can_complete_mandatory_exact_restoration(
     assert len(notices) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "invalid_state",
-    ["wrong_reason", "not_current", "wrong_item_status"],
-)
-async def test_exhausted_diagnostic_completion_rejects_non_budget_contexts(
+async def test_exhausted_diagnostic_completion_rejects_non_budget_contexts(tmp_path_factory):
+    for invalid_state in ['wrong_reason', 'not_current', 'wrong_item_status']:
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_exhausted_diagnostic_completion_rejects_non_budget_contexts(
+                client, db, tmp_path, monkeypatch, invalid_state,
+            )
+
+
+async def _assert_exhausted_diagnostic_completion_rejects_non_budget_contexts(
     client, db, tmp_path, monkeypatch, invalid_state
 ):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -2754,6 +2860,7 @@ async def test_exhausted_diagnostic_completion_rejects_non_budget_contexts(
     assert workspace.lease_token == "lease-secret"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_completion_rejects_tree_mismatch_and_missing_evidence(
     client, db, tmp_path, monkeypatch
@@ -2803,6 +2910,7 @@ async def test_diagnostic_completion_rejects_tree_mismatch_and_missing_evidence(
     assert revision.completed_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_completion_rechecks_pr_head_after_tree_snapshot(
     client,
@@ -2854,6 +2962,7 @@ async def test_diagnostic_completion_rechecks_pr_head_after_tree_snapshot(
     assert workspace.lease_token == "lease-secret"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_completion_does_not_overwrite_owner_handoff(
     client,
@@ -3002,6 +3111,7 @@ async def test_list_workspaces_derives_all_lease_states(client, db, tmp_path):
     assert missing.status_code == 404
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_force_release_with_matching_acquisition(client, db, tmp_path, monkeypatch):
     repo_path = tmp_path / "repo"
@@ -3030,6 +3140,7 @@ async def test_force_release_with_matching_acquisition(client, db, tmp_path, mon
     assert workspace.leased_item_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_force_release_reports_config_failure_without_clearing_lease(
     client, db, tmp_path, monkeypatch
@@ -3062,6 +3173,7 @@ async def test_force_release_reports_config_failure_without_clearing_lease(
     assert workspace.leased_item_id is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_force_release_missing_worktree_clears_lease(client, db, tmp_path):
     repo_path = tmp_path / "repo"
@@ -3086,6 +3198,7 @@ async def test_force_release_missing_worktree_clears_lease(client, db, tmp_path)
     assert workspace.leased_item_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_force_release_refusal_names_no_lease_token(
     client, db, tmp_path, monkeypatch
@@ -3115,6 +3228,7 @@ async def test_force_release_refusal_names_no_lease_token(
     assert workspace.leased_item_id == item_id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_force_release_reports_dirty_paths_and_proceeds(
     client, db, tmp_path, monkeypatch
@@ -3143,6 +3257,7 @@ async def test_force_release_reports_dirty_paths_and_proceeds(
     assert workspace.leased_item_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_force_release_rejects_unleased_workspace(client, db, tmp_path):
     _, scope = await _scope(db, tmp_path / "repo")
@@ -3165,6 +3280,7 @@ async def test_force_release_rejects_unleased_workspace(client, db, tmp_path):
     assert response.json()["detail"]["block_code"] == "workspace_not_leased"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_force_release_reports_clean_unpushed_commits(
     client, db, tmp_path, monkeypatch
@@ -3194,16 +3310,20 @@ async def test_force_release_reports_clean_unpushed_commits(
     assert workspace.leased_item_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "body",
-    [
-        {"force": True, "expected_leased_at": "2026-08-08T12:00:00"},
-        {"force": True, "reason": "missing the acquisition"},
-    ],
-    ids=["no_reason", "no_expected_leased_at"],
-)
-async def test_force_release_requires_reason_and_acquisition(client, db, tmp_path, body):
+async def test_force_release_requires_reason_and_acquisition(tmp_path_factory):
+    for body in (
+        {'force': True, 'expected_leased_at': '2026-08-08T12:00:00'},
+        {'force': True, 'reason': 'missing the acquisition'},
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, _):
+            await _assert_force_release_requires_reason_and_acquisition(
+                client, db, tmp_path, body,
+            )
+
+
+async def _assert_force_release_requires_reason_and_acquisition(client, db, tmp_path, body):
     _, scope = await _scope(db, tmp_path / "repo")
     _, workspace, _ = await _leased_workspace(db, scope, tmp_path / "ws")
 
@@ -3248,6 +3368,7 @@ async def test_create_workspace_provisions_and_honors_explicit_flags(
     ] in runner.calls
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_create_primary_defaults_non_dispatchable_and_never_mutates_git(
     client, db, tmp_path, monkeypatch, no_live_sessions
@@ -3302,6 +3423,7 @@ async def test_create_workspace_rejects_invalid_kind(client, db, tmp_path):
     assert response.status_code == 400
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_create_workspace_rejects_path_outside_scope_checkout_parent(
     client, db, tmp_path, monkeypatch
@@ -3346,15 +3468,19 @@ async def test_create_workspace_failure_persists_no_row(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("block_code", "path_kind", "dispatchable"),
-    [
-        ("workspace_is_primary", "primary", True),
-        ("workspace_dirty", "linked", True),
-        ("workspace_occupied", "linked", True),
-    ],
-)
-async def test_create_workspace_conflicts_include_machine_code(
+async def test_create_workspace_conflicts_include_machine_code(tmp_path_factory):
+    for block_code, path_kind, dispatchable in (
+        ('workspace_is_primary', 'primary', True),
+        ('workspace_dirty', 'linked', True),
+        ('workspace_occupied', 'linked', True),
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_create_workspace_conflicts_include_machine_code(
+                client, db, tmp_path, monkeypatch, block_code, path_kind, dispatchable,
+            )
+
+
+async def _assert_create_workspace_conflicts_include_machine_code(
     client,
     db,
     tmp_path,
@@ -3455,8 +3581,15 @@ async def test_reprobe_failure_stays_disabled_with_block_code(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("guard", ["leased", "primary"])
-async def test_reprobe_guard_runs_before_reset(client, db, tmp_path, monkeypatch, guard):
+async def test_reprobe_guard_runs_before_reset(tmp_path_factory):
+    for guard in ['leased', 'primary']:
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_reprobe_guard_runs_before_reset(
+                client, db, tmp_path, monkeypatch, guard,
+            )
+
+
+async def _assert_reprobe_guard_runs_before_reset(client, db, tmp_path, monkeypatch, guard):
     _, scope = await _scope(db, tmp_path / "repo")
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -3655,6 +3788,7 @@ async def _accepted_import_context(db, tmp_path, monkeypatch):
     return scope, item, workspace, revision, session, request
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_import_preserves_authority_and_allows_normal_completion(client, db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -3689,9 +3823,17 @@ async def test_operator_import_preserves_authority_and_allows_normal_completion(
     assert await db.scalar(select(func.count(GithubAcceptedSourceImport.id))) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["blob", "mode", "deleted", "foreign_merge", "unregistered"])
-async def test_import_never_allows_changed_or_unregistered_outside_file(client, db, tmp_path, monkeypatch, change):
+async def test_import_never_allows_changed_or_unregistered_outside_file(tmp_path_factory):
+    for change in ['blob', 'mode', 'deleted', 'foreign_merge', 'unregistered']:
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_import_never_allows_changed_or_unregistered_outside_file(
+                client, db, tmp_path, monkeypatch, change,
+            )
+
+
+async def _assert_import_never_allows_changed_or_unregistered_outside_file(client, db, tmp_path, monkeypatch, change):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, _workspace, revision, session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"
@@ -3721,9 +3863,25 @@ async def test_import_never_allows_changed_or_unregistered_outside_file(client, 
     assert item.retry_count == 3 and revision.failed_head_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("problem", ["unauthenticated", "nonce", "baseline", "paths", "CI", "ancestry", "replay"])
-async def test_source_import_registration_refuses_without_proof_or_current_authority(client, db, tmp_path, monkeypatch, problem):
+async def test_source_import_registration_refuses_without_proof_or_current_authority(tmp_path_factory):
+    for problem in (
+        'unauthenticated',
+        'nonce',
+        'baseline',
+        'paths',
+        'CI',
+        'ancestry',
+        'replay',
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_source_import_registration_refuses_without_proof_or_current_authority(
+                client, db, tmp_path, monkeypatch, problem,
+            )
+
+
+async def _assert_source_import_registration_refuses_without_proof_or_current_authority(client, db, tmp_path, monkeypatch, problem):
     scope, item, _workspace, revision, _session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"
     if problem == "nonce": request["expected_dispatch_nonce"] = "stale-nonce"
@@ -3747,13 +3905,29 @@ async def test_source_import_registration_refuses_without_proof_or_current_autho
     assert await db.scalar(select(func.count(GithubAcceptedSourceImport.id))) == (1 if problem == "replay" else 0)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("problem", [
-    "accepted_base", "accepted_repo", "accepted_source", "accepted_unmerged",
-    "accepted_null_head", "accepted_null_repo", "current_number", "current_null_base",
-    "tree_incomplete", "confirmed_head", "CI_pending",
-])
-async def test_source_import_refuses_foreign_malformed_or_incomplete_evidence(client, db, tmp_path, monkeypatch, problem):
+async def test_source_import_refuses_foreign_malformed_or_incomplete_evidence(tmp_path_factory):
+    for problem in (
+        'accepted_base',
+        'accepted_repo',
+        'accepted_source',
+        'accepted_unmerged',
+        'accepted_null_head',
+        'accepted_null_repo',
+        'current_number',
+        'current_null_base',
+        'tree_incomplete',
+        'confirmed_head',
+        'CI_pending',
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_source_import_refuses_foreign_malformed_or_incomplete_evidence(
+                client, db, tmp_path, monkeypatch, problem,
+            )
+
+
+async def _assert_source_import_refuses_foreign_malformed_or_incomplete_evidence(client, db, tmp_path, monkeypatch, problem):
     scope, item, _workspace, revision, _session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     original = github_client.get_pull
     count = 0
@@ -3792,9 +3966,26 @@ async def test_source_import_refuses_foreign_malformed_or_incomplete_evidence(cl
     assert await db.scalar(select(func.count(GithubAcceptedSourceImport.id))) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["nonce", "policy", "scope", "workspace", "revision", "approval", "ACK", "capacity"])
-async def test_source_import_registration_refuses_late_authority_change(client, db, tmp_path, monkeypatch, change):
+async def test_source_import_registration_refuses_late_authority_change(tmp_path_factory):
+    for change in (
+        'nonce',
+        'policy',
+        'scope',
+        'workspace',
+        'revision',
+        'approval',
+        'ACK',
+        'capacity',
+    ):
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_source_import_registration_refuses_late_authority_change(
+                client, db, tmp_path, monkeypatch, change,
+            )
+
+
+async def _assert_source_import_registration_refuses_late_authority_change(client, db, tmp_path, monkeypatch, change):
     scope, item, workspace, revision, _session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     original = github_client.get_pull
     count = 0
@@ -3833,9 +4024,17 @@ async def test_source_import_registration_refuses_late_authority_change(client, 
     assert await db.scalar(select(func.count(GithubAcceptedSourceImport.id))) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("problem", ["stale_context", "late_scope", "inconclusive"])
-async def test_source_import_completion_keeps_context_and_ancestry_guards(client, db, tmp_path, monkeypatch, problem):
+async def test_source_import_completion_keeps_context_and_ancestry_guards(tmp_path_factory):
+    for problem in ['stale_context', 'late_scope', 'inconclusive']:
+        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+            await _assert_source_import_completion_keeps_context_and_ancestry_guards(
+                client, db, tmp_path, monkeypatch, problem,
+            )
+
+
+async def _assert_source_import_completion_keeps_context_and_ancestry_guards(client, db, tmp_path, monkeypatch, problem):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, _workspace, revision, session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"

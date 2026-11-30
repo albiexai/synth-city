@@ -1,4 +1,5 @@
 """Independent review regressions using disposable, file-backed SQLite."""
+from contextlib import asynccontextmanager
 import asyncio
 import sqlite3
 from datetime import datetime
@@ -26,26 +27,34 @@ from tests.agent_mail.test_api import _dispatch_approval_fixture
 
 
 
+@asynccontextmanager
+async def _approval_database(tmp_path, monkeypatch):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'review.db'}", connect_args={"timeout": .02})
+    try:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+            await conn.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+        monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+        monkeypatch.setattr(settings, "operator_token", "review-operator")
+        monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
+        async def no_wake(*_args, **_kwargs):
+            pass
+        monkeypatch.setattr(agent_mail_service, "auto_nudge_members", no_wake)
+        async with maker() as db:
+            item, members, tokens = await _dispatch_approval_fixture(db)
+            owner_session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == members[1].id))
+            fixture = SimpleNamespace(maker=maker, item_id=item.id, nonce=item.dispatch_nonce, owner_id=members[1].id,
+                                      leader_id=members[0].id, session_id=owner_session.id, tokens=tokens, scope_id=item.scope_id)
+        yield fixture
+    finally:
+        await engine.dispose()
+
+
 @pytest_asyncio.fixture
 async def review_db(tmp_path, monkeypatch):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'review.db'}", connect_args={"timeout": .02})
-    async with engine.begin() as conn:
-        await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
-        await conn.run_sync(Base.metadata.create_all)
-    maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    monkeypatch.setattr(settings, "operator_token", "review-operator")
-    monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
-    async def no_wake(*_args, **_kwargs):
-        pass
-    monkeypatch.setattr(agent_mail_service, "auto_nudge_members", no_wake)
-    async with maker() as db:
-        item, members, tokens = await _dispatch_approval_fixture(db)
-        owner_session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == members[1].id))
-        fixture = SimpleNamespace(maker=maker, item_id=item.id, nonce=item.dispatch_nonce, owner_id=members[1].id,
-                                  leader_id=members[0].id, session_id=owner_session.id, tokens=tokens, scope_id=item.scope_id)
-    yield fixture
-    await engine.dispose()
+    async with _approval_database(tmp_path, monkeypatch) as approval:
+        yield approval
 
 
 
@@ -92,10 +101,20 @@ async def stranded(f, delivery="missing"):
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("boundary", ["before_mail", "after_mail", "commit"])
-async def test_file_transaction_failure_leaves_no_partial_delivery(review_db, monkeypatch, legacy, boundary):
+async def test_file_transaction_failure_leaves_no_partial_delivery(tmp_path_factory):
+    for legacy in [False, True]:
+        for boundary in ['before_mail', 'after_mail', 'commit']:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _approval_database(tmp_path, monkeypatch) as review_db:
+                    await _assert_file_transaction_failure_leaves_no_partial_delivery(
+                        review_db, monkeypatch, legacy, boundary,
+                    )
+
+
+async def _assert_file_transaction_failure_leaves_no_partial_delivery(review_db, monkeypatch, legacy, boundary):
     f = review_db
     if legacy:
         async with f.maker() as db:
@@ -122,6 +141,7 @@ async def test_file_transaction_failure_leaves_no_partial_delivery(review_db, mo
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("summaries", [("bounded", "bounded"), ("bounded", "different")])
 async def test_file_concurrent_replays_converge(review_db, monkeypatch, summaries):
@@ -176,9 +196,17 @@ async def test_file_concurrent_replays_converge(review_db, monkeypatch, summarie
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["busy_once", "busy_twice", "not_busy", "wake"])
-async def test_retry_and_wake_boundaries(review_db, monkeypatch, failure):
+async def test_retry_and_wake_boundaries(tmp_path_factory):
+    for failure in ['busy_once', 'busy_twice', 'not_busy', 'wake']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _approval_database(tmp_path, monkeypatch) as review_db:
+                await _assert_retry_and_wake_boundaries(review_db, monkeypatch, failure)
+
+
+async def _assert_retry_and_wake_boundaries(review_db, monkeypatch, failure):
     calls = 0
     original = agent_mail_service.send_message
     async def send(db, request, **kwargs):
@@ -213,9 +241,17 @@ async def test_retry_and_wake_boundaries(review_db, monkeypatch, failure):
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("drift", ["closed_session", "nonce", "owner"])
-async def test_busy_retry_rechecks_authority(review_db, monkeypatch, drift):
+async def test_busy_retry_rechecks_authority(tmp_path_factory):
+    for drift in ['closed_session', 'nonce', 'owner']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _approval_database(tmp_path, monkeypatch) as review_db:
+                await _assert_busy_retry_rechecks_authority(review_db, monkeypatch, drift)
+
+
+async def _assert_busy_retry_rechecks_authority(review_db, monkeypatch, drift):
     f = review_db
     calls = 0
     async def failed_send(*_args, **_kwargs):
@@ -240,6 +276,7 @@ async def test_busy_retry_rechecks_authority(review_db, monkeypatch, drift):
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_real_sqlite_writer_lock_retries_after_rollback(review_db, monkeypatch):
     f = review_db
