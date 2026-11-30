@@ -49,6 +49,7 @@ def load_shim(monkeypatch, provider):
 
 
 @pytest.mark.parametrize("provider", ["codex-cli", "pi-cli"])
+@pytest.mark.invariant
 def test_t_t1_exact_public_and_pi_private_surface(monkeypatch, provider):
     shim = load_shim(monkeypatch, provider)
     tools = asyncio.run(shim.mcp.list_tools())
@@ -61,6 +62,7 @@ def test_t_t1_exact_public_and_pi_private_surface(monkeypatch, provider):
 
 
 @pytest.mark.parametrize("provider", ["codex-cli", "pi-cli"])
+@pytest.mark.invariant
 def test_t_t1_old_names_and_historical_non_tools_are_unknown(monkeypatch, provider):
     shim = load_shim(monkeypatch, provider)
     refused = {"deck_" + suffix for suffix in PUBLIC_SUFFIXES}
@@ -77,6 +79,7 @@ def test_t_t1_old_names_and_historical_non_tools_are_unknown(monkeypatch, provid
     asyncio.run(check())
 
 
+@pytest.mark.invariant
 def test_t_t1_new_name_dispatches_through_real_mcp_server(monkeypatch):
     shim = load_shim(monkeypatch, "codex-cli")
     monkeypatch.setattr(shim, "_guard", lambda: None)
@@ -115,6 +118,7 @@ def test_url_helper_and_status_field_are_paired():
 
 
 @pytest.mark.parametrize("old_flag", [False, True])
+@pytest.mark.invariant
 def test_hook_url_flag_has_no_legacy_alias(monkeypatch, old_flag):
     from mcp_shim import agent_mail_hook as hook
 
@@ -138,6 +142,7 @@ def test_hook_url_flag_has_no_legacy_alias(monkeypatch, old_flag):
 
 
 @pytest.mark.parametrize("old_flag", [False, True])
+@pytest.mark.invariant
 def test_credential_url_flag_has_no_legacy_alias(monkeypatch, old_flag):
     from mcp_shim import git_credential_helper as helper
 

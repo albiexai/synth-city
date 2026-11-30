@@ -60,6 +60,7 @@ async def final_for(db, campaign):
     return await snapshots.latest(db, campaign.id)
 
 
+@pytest.mark.invariant
 async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team, client, github, live_member):
     campaign = team.campaign
     prior = await _ask(db, team, client=github)
@@ -91,6 +92,7 @@ async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team,
     assert (await final_for(db, campaign)).id == final.id
 
 
+@pytest.mark.invariant
 async def test_frozen_lessons_keep_changes_recorded_suggestions_and_the_sealed_finish_views(
         db, team, client, github, live_member, monkeypatch):
     campaign = team.campaign
@@ -153,6 +155,7 @@ async def test_frozen_lessons_keep_changes_recorded_suggestions_and_the_sealed_f
     assert (await client.get(snapshot_url)).json()["snapshot"]["lessons"] == lessons
 
 
+@pytest.mark.invariant
 async def test_frozen_lessons_leave_unrecorded_changes_unknown(db, team, client, monkeypatch):
     monkeypatch.setattr(snapshots, "_flow", AsyncMock(return_value=None))
     assert (await start(client, team.campaign)).json()["status"] == "finished"
@@ -163,6 +166,7 @@ async def test_frozen_lessons_leave_unrecorded_changes_unknown(db, team, client,
 
 
 @pytest.mark.parametrize("duration", [None, 60])
+@pytest.mark.invariant
 async def test_deadline_freezes_at_default_or_director_duration(db, team, client, live_member, duration):
     campaign = team.campaign
     response = await start(client, campaign)
@@ -179,6 +183,7 @@ async def test_deadline_freezes_at_default_or_director_duration(db, team, client
     assert (await run_for(db, campaign)).reply_ids == [None] * 4
 
 
+@pytest.mark.invariant
 async def test_known_absence_of_live_sessions_freezes_during_confirmation(db, team, client):
     response = await start(client, team.campaign)
     assert response.status_code == 200 and response.json()["status"] == "finished"
@@ -187,6 +192,7 @@ async def test_known_absence_of_live_sessions_freezes_during_confirmation(db, te
 
 
 @pytest.mark.parametrize("read_error", [None, TimeoutError, OSError])
+@pytest.mark.invariant
 async def test_unproven_native_liveness_does_not_freeze(db, team, client, monkeypatch, read_error):
     async def unknown(*args, **kwargs):
         if read_error is not None:
@@ -201,6 +207,7 @@ async def test_unproven_native_liveness_does_not_freeze(db, team, client, monkey
     assert await snapshots.latest(db, campaign_id) is None
 
 
+@pytest.mark.invariant
 async def test_director_only_controls_and_repeat_freeze(db, team, client, tmp_path, live_member):
     campaign = team.campaign
     assert (await start(client, campaign)).status_code == 200
@@ -219,6 +226,7 @@ async def test_director_only_controls_and_repeat_freeze(db, team, client, tmp_pa
     assert (await final_for(db, campaign)).version == 1
 
 
+@pytest.mark.invariant
 async def test_extension_fences_a_previously_due_timeout(db, team, client, live_member, monkeypatch):
     campaign = team.campaign
     assert (await start(client, campaign)).status_code == 200
@@ -234,6 +242,7 @@ async def test_extension_fences_a_previously_due_timeout(db, team, client, live_
     assert await snapshots.latest(db, campaign.id) is None
 
 
+@pytest.mark.invariant
 async def test_the_poller_enrolls_a_pre_upgrade_finish_once(db, team, client, live_member, tmp_path):
     campaign = team.campaign
     assert (await start(client, campaign)).json()["status"] == "finishing"
@@ -277,6 +286,7 @@ async def test_running_app_starts_and_cancels_the_finish_poller(monkeypatch, sta
     assert cancelled.is_set()
 
 
+@pytest.mark.invariant
 async def test_freeze_seals_missing_asks_and_allows_a_fresh_ask(db, team, client, github):
     campaign = team.campaign
     assert (await start(client, campaign)).json()["status"] == "finished"
@@ -293,6 +303,7 @@ async def test_freeze_seals_missing_asks_and_allows_a_fresh_ask(db, team, client
 
 
 @pytest.mark.parametrize("sender_type,delivery_prefix", [("member", ""), ("system", "other:")])
+@pytest.mark.invariant
 async def test_only_owned_campaign_ask_roots_are_listed_or_superseded(db, team, client, github, live_member,
                                                                     sender_type, delivery_prefix):
     campaign = team.campaign
@@ -327,6 +338,7 @@ async def page(client, github, monkeypatch):
     return read
 
 
+@pytest.mark.invariant
 async def test_finishing_page_shows_one_unanswered_view_and_the_run_deadline(db, team, client, page, live_member):
     campaign = team.campaign
     assert (await start(client, campaign)).status_code == 200
@@ -375,6 +387,7 @@ async def test_finishing_page_status_is_null_for_active_and_repository_reads(db,
     assert (await page(campaign))["finishing"] is not None
 
 
+@pytest.mark.invariant
 async def test_finishing_page_read_writes_and_seals_nothing(db, team, client, page, live_member):
     campaign = team.campaign
     assert (await start(client, campaign)).status_code == 200
