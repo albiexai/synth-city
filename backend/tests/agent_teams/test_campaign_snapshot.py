@@ -447,7 +447,25 @@ async def test_a_superseded_issue_is_not_deferred(db, world):
 
 
 @pytest.mark.invariant
-async def test_another_teams_delivery_of_the_same_issue_is_not_merged_here(db, world):
+@pytest.mark.parametrize("boundary", ["another_team_attribution", "replacement_team_race"])
+async def test_another_teams_fact_never_counts_here(tmp_path, monkeypatch, boundary):
+    # Scenario: [another_team_attribution] another team's delivery of the same issue, and a fact naming another team
+    # read through a live item; [replacement_team_race] a replacement team during the read with a legacy auto-merge or a
+    # keyless row. Each variant on its own database and patches (was
+    # test_another_teams_delivery_of_the_same_issue_is_not_merged_here,
+    # test_a_fact_that_names_another_team_never_counts_here_through_a_live_item and
+    # test_a_replacement_team_during_the_read_never_adds_to_the_old_campaign[2 cases]).
+    await _run_cases(tmp_path, monkeypatch, {
+        "another_team_attribution": [
+            (_case_another_teams_delivery_of_the_same_issue_is_not_merged_here, {}),
+            (_case_a_fact_that_names_another_team_never_counts_here_through_a_live_item, {})],
+        "replacement_team_race": [
+            (_case_a_replacement_team_during_the_read_never_adds_to_the_old_campaign, {"evidence": evidence})
+            for evidence in ["legacy_auto_merge", "keyless_row"]],
+    }[boundary])
+
+
+async def _case_another_teams_delivery_of_the_same_issue_is_not_merged_here(db, world):
     """Team B watches o/a2 too and delivered #3 there; for team A's campaign, a2#3 stays closed without delivery."""
     from app.models.database import TeamGithubScope
 
@@ -717,8 +735,25 @@ async def _delete_item(db, item_id):
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("scope_link", [True, False], ids=["scope_kept", "scope_link_gone"])
-async def test_a_deleted_items_recorded_merge_still_counts_as_merged(db, world, scope_link):
+async def test_a_degraded_merge_link_is_still_placed(tmp_path, monkeypatch):
+    # Scenario: a deleted item's recorded merge with its scope kept or its scope link gone, an upgraded row without its
+    # identity read through its live item, an upgraded row whose item is gone placed by its live scope, a repository
+    # owner in another capitalization, and a deleted scope's merge placed by its surviving team reference, each on its
+    # own database (was test_a_deleted_items_recorded_merge_still_counts_as_merged[2 cases],
+    # test_an_upgraded_delivery_row_without_its_identity_is_read_through_its_live_item,
+    # test_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope,
+    # test_a_repository_owner_is_matched_whatever_its_capitalization and
+    # test_a_deleted_scopes_merge_is_placed_by_its_surviving_team_reference).
+    await _run_cases(tmp_path, monkeypatch, [
+        *[(_case_a_deleted_items_recorded_merge_still_counts_as_merged, {"scope_link": scope_link})
+          for scope_link in [True, False]],
+        (_case_an_upgraded_delivery_row_without_its_identity_is_read_through_its_live_item, {}),
+        (_case_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope, {}),
+        (_case_a_repository_owner_is_matched_whatever_its_capitalization, {}),
+        (_case_a_deleted_scopes_merge_is_placed_by_its_surviving_team_reference, {})])
+
+
+async def _case_a_deleted_items_recorded_merge_still_counts_as_merged(db, world, scope_link):
     campaign = await _campaign(db, world)
     await _delete_item(db, world.items[("a1", 2)])
     if not scope_link:  # the team key alone places it
@@ -743,7 +778,27 @@ async def _case_a_legacy_auto_merge_without_a_delivery_row_counts_as_merged(db, 
 
 
 @pytest.mark.invariant
-async def test_a_closed_issue_without_any_evidence_is_unknown_not_undelivered(db, world):
+@pytest.mark.parametrize("boundary", ["known_zero_non_delivery", "known_merge_kept"])
+async def test_an_issue_without_usable_evidence_is_one_unknown(tmp_path, monkeypatch, boundary):
+    # Scenario: [known_zero_non_delivery] a closed issue without any evidence, and an outcome that is not a
+    # non-delivery, each leaving one unknown beside a known zero; [known_merge_kept] a non-delivery that cannot be
+    # placed beside a merge, and a reopened issue's known merge beside an unknown closed issue. Each variant on its own
+    # database (was
+    # test_a_closed_issue_without_any_evidence_is_unknown_not_undelivered,
+    # test_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown,
+    # test_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges and
+    # test_a_reopened_issues_known_merge_is_kept_beside_an_unknown_closed_issue).
+    await _run_cases(tmp_path, monkeypatch, {
+        "known_zero_non_delivery": [
+            (_case_a_closed_issue_without_any_evidence_is_unknown_not_undelivered, {}),
+            (_case_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown, {})],
+        "known_merge_kept": [
+            (_case_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges, {}),
+            (_case_a_reopened_issues_known_merge_is_kept_beside_an_unknown_closed_issue, {})],
+    }[boundary])
+
+
+async def _case_a_closed_issue_without_any_evidence_is_unknown_not_undelivered(db, world):
     campaign = await _campaign(db, world, undelivered=False)
     by_name = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False))
     for name, known in (("merged", 1), ("closed_without_delivery", 0)):
@@ -780,8 +835,7 @@ def _strip(*fields):
                 + ", ".join(f"'$.{field}'" for field in fields) + ") WHERE event_kind = 'delivery_evidence'")
 
 
-@pytest.mark.invariant
-async def test_an_upgraded_delivery_row_without_its_identity_is_read_through_its_live_item(db, world):
+async def _case_an_upgraded_delivery_row_without_its_identity_is_read_through_its_live_item(db, world):
     campaign = await _campaign(db, world)
     await db.execute(_strip("issue_number", "repo_owner", "repo_name"))
     await db.execute(text("UPDATE factory_audit_events SET team_context_key = NULL, scope_id = NULL, "
@@ -805,8 +859,7 @@ async def test_an_upgraded_delivery_row_whose_item_is_gone_leaves_the_closed_iss
         assert by_name[name].unknown_reasons == ["delivery_identity_unknown"]
 
 
-@pytest.mark.invariant
-async def test_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown(db, world):
+async def _case_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown(db, world):
     campaign = await _campaign(db, world, undelivered=False)
     await audit.record_delivery_fact(
         db, item_id=world.items[("a2", 3)], delivery_outcome="unknown", completion_kind="unknown",
@@ -818,8 +871,7 @@ async def test_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown(db
     assert (sample.value, sample.unknown_count, sample.unknown_reasons) == (0, 1, ["delivery_history_missing"])
 
 
-@pytest.mark.invariant
-async def test_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges(db, world):
+async def _case_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges(db, world):
     """Only an unplaced merge could be any closed issue's; an unplaced non-delivery leaves just that issue unknown."""
     campaign = await _campaign(db, world)
     await db.execute(text("UPDATE factory_audit_events SET context_snapshot = json_remove(context_snapshot, "
@@ -833,8 +885,7 @@ async def test_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges(db,
 
 
 # V1 review 6085711218
-@pytest.mark.invariant
-async def test_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope(db, world):
+async def _case_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope(db, world):
     """No team key, the item deleted, but the row's scope is the team's own and its snapshot names the issue."""
     campaign = await _campaign(db, world)
     await _close_undelivered(db, world.items[("a1", 2)], T0 + timedelta(hours=12))  # before its merge
@@ -847,8 +898,7 @@ async def test_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope(db
     assert by_name["merged"].unknown_count == 0
 
 
-@pytest.mark.invariant
-async def test_a_repository_owner_is_matched_whatever_its_capitalization(db, world):
+async def _case_a_repository_owner_is_matched_whatever_its_capitalization(db, world):
     from app.models.database import TeamGithubScope
 
     campaign = await _campaign(db, world)  # a1#2's merge is recorded under owner "o"
@@ -861,8 +911,7 @@ async def test_a_repository_owner_is_matched_whatever_its_capitalization(db, wor
     assert by_name["merged"].unknown_count == 0
 
 
-@pytest.mark.invariant
-async def test_a_reopened_issues_known_merge_is_kept_beside_an_unknown_closed_issue(db, world):
+async def _case_a_reopened_issues_known_merge_is_kept_beside_an_unknown_closed_issue(db, world):
     campaign = await _campaign(db, world, undelivered=False)
     reopened = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 2)], "a2": [_issue("a2", 3, state="closed")]})
     by_name = _measures(await snapshots.build_snapshot(db, campaign, reopened, as_of=AS_OF, cached=False))
@@ -881,8 +930,7 @@ async def _case_a_legacy_merge_time_set_later_misses_the_cache(db, world):
 
 
 # V1 review 6086115646
-@pytest.mark.invariant
-async def test_a_deleted_scopes_merge_is_placed_by_its_surviving_team_reference(db, world):
+async def _case_a_deleted_scopes_merge_is_placed_by_its_surviving_team_reference(db, world):
     """No team key, the scope deleted with its items, and the team watching the repository again."""
     from app.models.database import TeamGithubScope
 
@@ -914,8 +962,7 @@ async def test_one_repository_watched_under_two_spellings_counts_each_issue_once
         3, 1, 1)
 
 
-@pytest.mark.invariant
-async def test_a_fact_that_names_another_team_never_counts_here_through_a_live_item(db, world):
+async def _case_a_fact_that_names_another_team_never_counts_here_through_a_live_item(db, world):
     """The reconciliation writer keeps the original attempt's team key; the item and scope are this team's now."""
     campaign = await _campaign(db, world)
     other = await audit.context_key_for(db, "team", world.other)
@@ -930,9 +977,7 @@ async def test_a_fact_that_names_another_team_never_counts_here_through_a_live_i
 
 
 # V1 review 6086713296
-@pytest.mark.invariant
-@pytest.mark.parametrize("evidence", ["legacy_auto_merge", "keyless_row"])
-async def test_a_replacement_team_during_the_read_never_adds_to_the_old_campaign(db, world, monkeypatch, evidence):
+async def _case_a_replacement_team_during_the_read_never_adds_to_the_old_campaign(db, world, monkeypatch, evidence):
     """The team is retired and replaced under the same preset id after its membership was read: the replacement's
     merge of a2#3 (closed without delivery for the old team) must not count for the old campaign."""
     from app.models.database import FactoryContextKey
