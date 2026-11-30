@@ -4,6 +4,7 @@ import type { CampaignListResponse, CampaignMeasure, CampaignRepositoryCount, Ca
 import { RelativeTime } from './components/RelativeTime'
 import { ReadStatus } from './components/ReadStatus'
 import { CampaignStart } from './components/campaign/CampaignStart'
+import { reasonText, reasonsText, Unknown } from './components/campaign/campaignReasons'
 import { anchor } from './components/styles'
 import { useFactoryFilters, type FilterOption } from './filterOptions'
 import { useObservations } from './reads'
@@ -13,29 +14,8 @@ const STATUSES = [['all', 'Live and finished'], ['live', 'Live'], ['finished', '
 const GROUPS = [['team', 'Team'], ['repository', 'Repository'], ['none', 'No grouping']] as const
 const select = 'h-9 max-w-64 rounded-md border bg-background px-2'
 
-// What the server's reason codes mean to a person. Unknown is never shown as zero.
-const REASONS: Record<string, string> = {
-  not_read_yet: 'not read yet',
-  no_snapshot: 'no snapshot recorded',
-  before_recording: 'ran before recording began',
-  snapshot_without_repository_counts: 'the snapshot has no repository counts',
-  incomplete_read: 'could not be read',
-  repository_added_after_snapshot: 'added after the last count',
-  no_repositories_watched: 'the team watched no repositories',
-  membership_read_after_cutoff: 'read after the cutoff',
-  departure_after_cutoff: 'a departure after the cutoff',
-  delivery_after_cutoff: 'a delivery after the cutoff',
-  delivery_history_missing: 'delivery history missing',
-  delivery_identity_unknown: 'delivery identity unknown',
-}
-const reasonText = (reason: string | null) => (reason ? REASONS[reason] ?? reason.replaceAll('_', ' ') : 'not recorded')
-
 /** A repository once, whatever the spelling of its owner and name (GitHub names are not case-sensitive). */
 const once = (items: CampaignRepositoryCount[]) => [...new Map(items.map((item) => [item.repo.toLowerCase(), item])).values()]
-
-function Unknown({ reason }: { reason: string | null }) {
-  return <span className="text-muted-foreground"><em>unknown</em> · {reasonText(reason)}</span>
-}
 
 function Choice({ label, value, options, onChange }: {
   label: string
@@ -64,7 +44,7 @@ function nameOf(selector: string) {
 /** What a measure adds to its value: a partial number says how many outcomes are unknown and why. An unknown one says why. */
 function Note({ label, measure }: { label: string; measure: CampaignMeasure }) {
   const unknown = measure.unknown_count ?? 0
-  const reasons = measure.reasons?.length ? measure.reasons.map(reasonText).join(', ') : reasonText(measure.reason)
+  const reasons = reasonsText(measure.reasons?.length ? measure.reasons : measure.reason ? [measure.reason] : [])
   if (measure.value === null) return <span className="block text-xs text-muted-foreground">{label}: unknown · {reasons}{unknown > 0 ? ` · ${unknown} unknown` : ''}</span>
   if (measure.coverage !== 'partial' && unknown === 0) return null
   return <span className="block text-xs text-muted-foreground">{label}: partial{unknown > 0 ? ` · ${unknown} unknown` : ''}{measure.reasons?.length ? ` · ${reasons}` : ''}</span>
@@ -77,7 +57,7 @@ function Merged({ merged, scope }: { merged: CampaignMeasure; scope: CampaignMea
     && (merged.unknown_count ?? 0) === (scope.unknown_count ?? 0) && merged.reasons?.join() === scope.reasons?.join()
   if (same) {
     // One line, with everything that the two measures share: all reasons, the coverage and the unknown count.
-    const shared = [merged.reasons?.length ? merged.reasons.map(reasonText).join(', ') : reasonText(merged.reason),
+    const shared = [reasonsText(merged.reasons?.length ? merged.reasons : merged.reason ? [merged.reason] : []),
       merged.coverage === 'partial' ? 'partial' : null, (merged.unknown_count ?? 0) > 0 ? `${merged.unknown_count} unknown` : null]
     return <span className="text-muted-foreground"><em>unknown</em> · {shared.filter(Boolean).join(' · ')}</span>
   }
@@ -89,12 +69,12 @@ function Repositories({ row }: { row: CampaignRow }) {
     <>
       {row.repositories.length === 0 ? (row.repositories_unknown_reason === 'no_repositories_watched'
         ? <span className="text-muted-foreground">None · {reasonText('no_repositories_watched')}</span>
-        : <Unknown reason={row.repositories_unknown_reason} />) : (
+        : <Unknown reasons={row.repositories_unknown_reason ? [row.repositories_unknown_reason] : []} />) : (
         <ul>
           {once(row.repositories).map((item) => (
             <li key={item.repo} className="break-words">
               {item.repo} (
-              {item.issues === null ? <Unknown reason={item.reason} /> : item.issues}
+              {item.issues === null ? <Unknown reasons={item.reason ? [item.reason] : []} /> : item.issues}
               )
             </li>
           ))}

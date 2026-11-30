@@ -10,36 +10,11 @@ import { formatDuration } from "../../auditSummary";
 import type { ReadState } from "../../reads";
 import { RelativeTime } from "../RelativeTime";
 import { anchor } from "../styles";
+import { reasonText, reasonsText, Unknown } from "../campaign/campaignReasons";
 
 /** Where "Live retrospective" goes: the live page of the campaign that this block reads (#1494). */
 function campaignLiveLink(campaignId: number) {
   return `/insights/retrospectives/${campaignId}`;
-}
-
-// What a reason code means to a person. Unknown is never shown as zero.
-const REASONS: Record<string, string> = {
-  cost_not_recorded: "the cost is not recorded yet",
-  cost_section_invalid: "the recorded cost could not be read",
-  no_snapshot: "no snapshot recorded",
-  snapshot_without_item_time: "the snapshot has no item time",
-  snapshot_without_bottlenecks: "the snapshot has no ranking",
-  no_attempts_in_window: "no work in the window",
-  actor_unavailable: "the actor is not known",
-  harness_not_read: "its harness is not read yet",
-  current_session_only: "current sessions only",
-  agent_user_unavailable: "the agents' OS account is unavailable",
-  unattributed_workspace_shared: "another team shares the workspace",
-  before_recording: "ran before recording began",
-};
-const reasonText = (reason: string) => REASONS[reason] ?? reason.replaceAll("_", " ");
-const reasonsText = (reasons: string[]) => (reasons.length ? reasons.map(reasonText).join(", ") : "not recorded");
-
-function Unknown({ reasons }: { reasons: string[] }) {
-  return (
-    <span className="text-muted-foreground">
-      <em>unknown</em> · {reasonsText(reasons)}
-    </span>
-  );
 }
 
 function band(row: HealthItemTimeBand) {

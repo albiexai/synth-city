@@ -1,29 +1,9 @@
 import type { CampaignCost, CampaignSnapshot, SnapshotMetric } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
+import { reasonText, reasonsText, Unknown } from "./campaignReasons";
 
 // #1491 (#1253 piece 2): the five headline tiles of the live campaign page (design section 8). The page only shows
 // what the snapshot records. A number that is not recorded reads "unknown" with its reason, never zero.
-
-const REASONS: Record<string, string> = {
-  cost_not_recorded: "the cost is not recorded yet",
-  harness_not_read: "its harness is not read yet",
-  snapshot_without_item_time: "the snapshot has no item time",
-  snapshot_without_friction: "the snapshot has no friction measures",
-  no_timed_items: "no item has a recorded time",
-  before_recording: "ran before recording began",
-  recording_not_installed: "recording is not installed",
-};
-const reasonText = (reason: string) => REASONS[reason] ?? reason.replaceAll("_", " ");
-// #1565: each reason once; a snapshot from before 4.4.1 can repeat one that two recorders both report
-const reasonsText = (reasons: string[]) => (reasons.length ? [...new Set(reasons.map(reasonText))].join(", ") : "not recorded");
-
-function Unknown({ reasons }: { reasons: string[] }) {
-  return (
-    <span className="text-muted-foreground">
-      <em>unknown</em> · {reasonsText(reasons)}
-    </span>
-  );
-}
 
 /** The recorded coverage, in its own word: partial or unavailable. Never "partial" for an unavailable figure. */
 const Coverage = ({ coverage }: { coverage: string }) => (
