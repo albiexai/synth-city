@@ -81,8 +81,24 @@ async def observe(api):
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize('scenario',['queued_replacement','queued_rerun','current_failure','external_success','incomplete'])
-def test_maintenance_uses_current_generation_reader_and_external_application(monkeypatch,tmp_path,scenario):
+@pytest.mark.parametrize("scenario_rows", [
+    pytest.param(('queued_replacement', 'queued_rerun'), id="queued_current_generation"),
+    pytest.param(('current_failure',), id="current_failure"),
+    pytest.param(('external_success',), id="external_success"),
+    pytest.param(('incomplete',), id="incomplete"),
+])
+def test_maintenance_uses_current_generation_reader_and_external_application(tmp_path_factory, scenario_rows):
+    for scenario in scenario_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                _check_maintenance_uses_current_generation_reader_and_external_application(monkeypatch, tmp_path, scenario)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {scenario=}")
+            raise
+
+
+def _check_maintenance_uses_current_generation_reader_and_external_application(monkeypatch, tmp_path, scenario):
     import json
     from app.services.maintenance_operations import AcceptedPull,InstallationProfile,Maintenance
     api=API([check()], [run()], {10:[job()]})
@@ -137,13 +153,18 @@ async def test_replacement_result_excludes_old_failure(conclusion):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("difference", ["workflow_id", "event", "head_branch"])
-async def test_unrelated_execution_cannot_replace_a_failure(difference):
-    newer = run(11)
-    newer[difference] = {"workflow_id": 2, "event": "workflow_dispatch", "head_branch": "other"}[difference]
-    api = API([check(conclusion="failure"), check(101, suite=11)], [run(conclusion="failure"), newer], {10: [job(conclusion="failure")], 11: [job(101, execution=11)]})
-    result = await observe(api)
-    assert any(row.get("id") == 100 and row["conclusion"] == "failure" for row in result)
+async def test_unrelated_execution_cannot_replace_a_failure():
+    difference_rows = ('workflow_id', 'event', 'head_branch')
+    for difference in difference_rows:
+        try:
+            newer = run(11)
+            newer[difference] = {"workflow_id": 2, "event": "workflow_dispatch", "head_branch": "other"}[difference]
+            api = API([check(conclusion="failure"), check(101, suite=11)], [run(conclusion="failure"), newer], {10: [job(conclusion="failure")], 11: [job(101, execution=11)]})
+            result = await observe(api)
+            assert any(row.get("id") == 100 and row["conclusion"] == "failure" for row in result)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {difference=}")
+            raise
 
 
 @pytest.mark.invariant
@@ -222,47 +243,67 @@ async def test_ambiguous_pr_context_is_unavailable():
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mutation", ["run_attempt", "new_run", "status", "new_external_check"])
-async def test_change_during_observation_is_unavailable(mutation):
-    api = API([check()], [run()], {10: [job()]})
-    def mutate(api):
-        if mutation == "run_attempt":
-            api.runs[0]["run_attempt"] = 2
-        elif mutation == "new_run":
-            api.runs.append(run(11, status="queued", conclusion=None))
-        elif mutation == "status":
-            api.runs[0].update(status="in_progress", conclusion=None)
-        else:
-            api.checks.append(check(101, app=2, conclusion="failure"))
-        api.after_jobs = None
-    api.after_jobs = mutate
-    with pytest.raises(GithubCheckObservationError, match="observation_changed"):
-        await observe(api)
+async def test_change_during_observation_is_unavailable():
+    mutation_rows = ('run_attempt', 'new_run', 'status', 'new_external_check')
+    for mutation in mutation_rows:
+        try:
+            api = API([check()], [run()], {10: [job()]})
+            def mutate(api):
+                if mutation == "run_attempt":
+                    api.runs[0]["run_attempt"] = 2
+                elif mutation == "new_run":
+                    api.runs.append(run(11, status="queued", conclusion=None))
+                elif mutation == "status":
+                    api.runs[0].update(status="in_progress", conclusion=None)
+                else:
+                    api.checks.append(check(101, app=2, conclusion="failure"))
+                api.after_jobs = None
+            api.after_jobs = mutate
+            with pytest.raises(GithubCheckObservationError, match="observation_changed"):
+                await observe(api)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {mutation=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mutation", ["missing_suite", "wrong_head", "wrong_repo", "orphan_check", "missing_jobs", "missing_job_check", "wrong_attempt", "duplicate_id", "unknown_check_in_current_suite", "invalid_status"])
-async def test_incomplete_identity_is_unavailable(mutation):
-    api = API([check()], [run()], {10: [job()]})
-    if mutation == "missing_suite": api.runs[0].pop("check_suite_id")
-    elif mutation == "wrong_head": api.runs[0]["head_sha"] = "b" * 40
-    elif mutation == "wrong_repo": api.runs[0]["repository"]["full_name"] = "other/repo"
-    elif mutation == "orphan_check": api.checks[0]["check_suite"]["id"] = 999
-    elif mutation == "missing_jobs": api.jobs = {}
-    elif mutation == "missing_job_check": api.jobs[10][0]["check_run_url"] = f"https://evil.test{PREFIX}/check-runs/100"
-    elif mutation == "wrong_attempt": api.jobs[10][0]["run_attempt"] = 2
-    elif mutation == "duplicate_id": api.checks.append(deepcopy(api.checks[0]))
-    elif mutation == "unknown_check_in_current_suite": api.checks.append(check(101))
-    else: api.runs[0]["status"] = ["completed"]
-    with pytest.raises(GithubCheckObservationError):
-        await observe(api)
+@pytest.mark.parametrize("mutation_rows", [
+    pytest.param((
+        'missing_suite',
+        'orphan_check',
+        'missing_jobs',
+        'missing_job_check',
+    ), id="incomplete_links"),
+    pytest.param(('wrong_head', 'wrong_repo', 'wrong_attempt'), id="wrong_execution_identity"),
+    pytest.param((
+        'duplicate_id',
+        'unknown_check_in_current_suite',
+        'invalid_status',
+    ), id="invalid_execution_evidence"),
+])
+async def test_incomplete_identity_is_unavailable(mutation_rows):
+    for mutation in mutation_rows:
+        try:
+            api = API([check()], [run()], {10: [job()]})
+            if mutation == "missing_suite": api.runs[0].pop("check_suite_id")
+            elif mutation == "wrong_head": api.runs[0]["head_sha"] = "b" * 40
+            elif mutation == "wrong_repo": api.runs[0]["repository"]["full_name"] = "other/repo"
+            elif mutation == "orphan_check": api.checks[0]["check_suite"]["id"] = 999
+            elif mutation == "missing_jobs": api.jobs = {}
+            elif mutation == "missing_job_check": api.jobs[10][0]["check_run_url"] = f"https://evil.test{PREFIX}/check-runs/100"
+            elif mutation == "wrong_attempt": api.jobs[10][0]["run_attempt"] = 2
+            elif mutation == "duplicate_id": api.checks.append(deepcopy(api.checks[0]))
+            elif mutation == "unknown_check_in_current_suite": api.checks.append(check(101))
+            else: api.runs[0]["status"] = ["completed"]
+            with pytest.raises(GithubCheckObservationError):
+                await observe(api)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {mutation=}")
+            raise
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", [403, 404, 500])
-async def test_actions_read_failure_is_sanitized(status):
+async def _scenario_actions_read_failure_is_sanitized(status):
     api = API()
     def handler(request):
         if request.url.path.endswith("/actions/runs"):
@@ -272,13 +313,25 @@ async def test_actions_read_failure_is_sanitized(status):
         await observe(handler)
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_timeout_is_sanitized():
+async def _scenario_timeout_is_sanitized():
     def handler(request):
         raise httpx.ReadTimeout("secret transport", request=request)
     with pytest.raises(GithubCheckObservationError, match="^github_checks_unavailable$"):
         await observe(handler)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_check_read_failures_hide_provider_details():
+    for failure in (403, 404, 500, "read_timeout"):
+        try:
+            if failure == "read_timeout":
+                await _scenario_timeout_is_sanitized()
+            else:
+                await _scenario_actions_read_failure_is_sanitized(failure)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Check read failure: {failure}")
+            raise
 
 
 @pytest.mark.invariant
@@ -299,15 +352,23 @@ async def test_pagination_reads_later_external_failure():
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["cap", "missing_page", "unsafe_link"])
-async def test_incomplete_pagination_is_unavailable(case):
-    def handler(request):
-        count = 501 if case == "cap" else 101
-        rows = [check(i + 1, app=2) for i in range(100)]
-        headers = {"Link": '<https://evil.test/next>; rel="next"'} if case == "unsafe_link" else {}
-        return httpx.Response(200, request=request, headers=headers, json={"total_count": count, "check_runs": rows})
-    with pytest.raises(GithubCheckObservationError):
-        await observe(handler)
+@pytest.mark.parametrize("cases", [
+    pytest.param(("cap", "missing_page"), id="incomplete_page_count"),
+    pytest.param(("unsafe_link",), id="unsafe_pagination_link"),
+])
+async def test_incomplete_pagination_is_unavailable(cases):
+    for case in cases:
+        try:
+            def handler(request):
+                count = 501 if case == "cap" else 101
+                rows = [check(i + 1, app=2) for i in range(100)]
+                headers = {"Link": '<https://evil.test/next>; rel="next"'} if case == "unsafe_link" else {}
+                return httpx.Response(200, request=request, headers=headers, json={"total_count": count, "check_runs": rows})
+            with pytest.raises(GithubCheckObservationError):
+                await observe(handler)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Pagination scenario: {case}")
+            raise
 
 
 # --- #1125: a superseded attempt's inconsistent row -----------------------------------------------------------------
@@ -325,46 +386,63 @@ async def _refusal(api):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", sorted(INCONSISTENT))
-async def test_a_superseded_attempts_inconsistent_row_does_not_block_its_green_rerun(shape):
-    # Live on #1121: attempt 1 of "Changed Python undefined names" kept in_progress/success after its workflow
-    # completed; the rerun (attempt 2, the same suite) is completed/success and the job history proves 100 old.
-    status, conclusion = INCONSISTENT[shape]
-    stale, rerun = check(status=status, conclusion=conclusion), check(101)
-    api = API([stale, rerun], [run(attempt=2)], {10: [job(101, attempt=2)]},
-              {10: [job(status=status, conclusion=conclusion), job(101, attempt=2)]}, latest=[rerun])
-    result = await observe(api)
-    assert {row.get("id") for row in result} == {101, None}  # the rerun's job check and the workflow row
-    assert all(row["status"] == "completed" and row["conclusion"] == "success" for row in result)
+async def test_a_superseded_attempts_inconsistent_row_does_not_block_its_green_rerun():
+    for shape in sorted(INCONSISTENT):
+        try:
+            # Live on #1121: attempt 1 of "Changed Python undefined names" kept in_progress/success after its workflow
+            # completed; the rerun (attempt 2, the same suite) is completed/success and the job history proves 100 old.
+            status, conclusion = INCONSISTENT[shape]
+            stale, rerun = check(status=status, conclusion=conclusion), check(101)
+            api = API([stale, rerun], [run(attempt=2)], {10: [job(101, attempt=2)]},
+                      {10: [job(status=status, conclusion=conclusion), job(101, attempt=2)]}, latest=[rerun])
+            result = await observe(api)
+            assert {row.get("id") for row in result} == {101, None}  # the rerun's job check and the workflow row
+            assert all(row["status"] == "completed" and row["conclusion"] == "success" for row in result)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {shape=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", sorted(INCONSISTENT))
-async def test_a_latest_attempt_that_is_itself_inconsistent_is_still_refused(shape):
-    status, conclusion = INCONSISTENT[shape]
-    current = check(101, status=status, conclusion=conclusion)
-    api = API([check(), current], [run(attempt=2)], {10: [job(101, attempt=2, status=status, conclusion=conclusion)]},
-              {10: [job(), job(101, attempt=2, status=status, conclusion=conclusion)]}, latest=[current])
-    assert await _refusal(api) == "invalid_execution_state"  # #1007 stays strict for the current run
+async def test_a_latest_attempt_that_is_itself_inconsistent_is_still_refused():
+    for shape in sorted(INCONSISTENT):
+        try:
+            status, conclusion = INCONSISTENT[shape]
+            current = check(101, status=status, conclusion=conclusion)
+            api = API([check(), current], [run(attempt=2)], {10: [job(101, attempt=2, status=status, conclusion=conclusion)]},
+                      {10: [job(), job(101, attempt=2, status=status, conclusion=conclusion)]}, latest=[current])
+            assert await _refusal(api) == "invalid_execution_state"  # #1007 stays strict for the current run
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {shape=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("attempt", [1, 2])
-async def test_an_inconsistent_row_not_proven_to_be_superseded_is_still_refused(attempt):
-    # The row is left out of the current jobs, but nothing proves it belongs to an older attempt.
-    api = API([check(status="in_progress", conclusion="success"), check(101)], [run(attempt=attempt)],
-              {10: [job(101, attempt=attempt)]}, {10: [job(101, attempt=attempt)]})
-    assert await _refusal(api) == "unresolved_current_checks"
+async def test_an_inconsistent_row_not_proven_to_be_superseded_is_still_refused():
+    attempt_rows = (1, 2)
+    for attempt in attempt_rows:
+        try:
+            # The row is left out of the current jobs, but nothing proves it belongs to an older attempt.
+            api = API([check(status="in_progress", conclusion="success"), check(101)], [run(attempt=attempt)],
+                      {10: [job(101, attempt=attempt)]}, {10: [job(101, attempt=attempt)]})
+            assert await _refusal(api) == "unresolved_current_checks"
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {attempt=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", sorted(INCONSISTENT))
-async def test_an_external_superseded_inconsistent_row_is_ignored_and_a_latest_one_refused(shape):
-    status, conclusion = INCONSISTENT[shape]
-    current = check(101, app=2)
-    assert await observe(API([check(app=2, status=status, conclusion=conclusion), current], latest=[current])) == [current]
-    bad = check(101, app=2, status=status, conclusion=conclusion)
-    assert await _refusal(API([check(app=2), bad], latest=[bad])) == "invalid_execution_state"
+async def test_an_external_superseded_inconsistent_row_is_ignored_and_a_latest_one_refused():
+    for shape in sorted(INCONSISTENT):
+        try:
+            status, conclusion = INCONSISTENT[shape]
+            current = check(101, app=2)
+            assert await observe(API([check(app=2, status=status, conclusion=conclusion), current], latest=[current])) == [current]
+            bad = check(101, app=2, status=status, conclusion=conclusion)
+            assert await _refusal(API([check(app=2), bad], latest=[bad])) == "invalid_execution_state"
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {shape=}")
+            raise
