@@ -13,6 +13,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "e2e_shard_identities.py"
+PROOF_STEP_NAME = "Prove that every active journey ran exactly once"
 COMMAND = ["--no-install", "playwright", "test", "--list", "--grep", "@active", "--reporter=json"]
 
 
@@ -328,12 +329,19 @@ def test_workflow_uses_the_same_shard_count_and_attempt_artifacts():
     download = next(step for step in gate["steps"] if step.get("uses", "").startswith("actions/download-artifact@"))
     assert download["with"]["pattern"] == "e2e-journeys-*-attempt-*"
     assert download["with"]["merge-multiple"] is False
-    proof = gate["steps"][-1]
-    registry = next(step for step in gate["steps"] if step.get("name") == "Validate the known-flakes registry")
-    for step in gate["steps"][gate["steps"].index(registry) + 1:]:
+    steps = gate["steps"]
+    proof = next(step for step in steps if step.get("name") == PROOF_STEP_NAME)
+    registry = next(step for step in steps if step.get("name") == "Validate the known-flakes registry")
+    for step in steps[steps.index(registry) + 1:]:
         assert step["if"] == "needs.e2e-scope.outputs.run_suites == 'true'"
     assert "--shards 4" in proof["run"] and '--artifacts "$RUNNER_TEMP/e2e-journey-artifacts"' in proof["run"]
     assert "--registry .workflow-ci/.github/known-flakes.json" in proof["run"]
+    feature_check = next(step for step in steps if step.get("name") == "Validate the end-to-end feature map")
+    manifest = '"$RUNNER_TEMP/e2e-manifest.json"'
+    assert steps.index(proof) < steps.index(feature_check)
+    assert f"--output {manifest}" in proof["run"]
+    assert feature_check["working-directory"] == "candidate"
+    assert f"node ../.workflow-ci/scripts/ci/check_e2e_feature_map.mjs frontend {manifest}" in feature_check["run"]
 
 
 def _prepare_producer_workflow(tmp_path):
@@ -582,8 +590,9 @@ def test_workflow_gate_uses_its_checker_on_an_older_candidate_branch(collect, tm
         artifact(runner_temp / "e2e-journey-artifacts", shard, 1, report(entry, executions=("passed",)))
     (tmp_path / "reports.json").write_text(json.dumps(expected), encoding="utf-8")
     monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    proof = next(step for step in gate["steps"] if step.get("name") == PROOF_STEP_NAME)
     result = subprocess.run(
-        ["bash", "-eu", "-c", gate["steps"][-1]["run"]], cwd=tmp_path,
+        ["bash", "-eu", "-c", proof["run"]], cwd=tmp_path,
         text=True, capture_output=True, check=False,
     )
     assert result.returncode == 0, result.stderr

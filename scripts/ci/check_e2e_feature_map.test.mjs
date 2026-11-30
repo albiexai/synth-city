@@ -28,17 +28,19 @@ function validate(map) {
 test('inventories route patterns including nested and index routes and native surfaces', () => {
   const routes = collectRoutes(ts, parse(`
     import { Route as R } from 'react-router-dom';
+    import * as Router from 'react-router-dom';
     const tree = <Routes>
       <R index />
       <R path="items/">
         <R index />
         <R><R path=":itemId" /></R>
         <R path={'/items/create'} />
+        <Router.Route path="details" />
       </R>
       <R path="*" />
     </Routes>;
   `));
-  assert.deepEqual([...routes], ['/', '/items', '/items/:itemId', '/items/create', '/*']);
+  assert.deepEqual([...routes], ['/', '/items', '/items/:itemId', '/items/create', '/items/details', '/*']);
   assert.deepEqual([...collectNativeSurfaces(ts, parse('export type NativeSurface = "history" | "settings";'))],
     ['history', 'settings']);
   assert.throws(() => collectRoutes(ts, parse(`

@@ -5,27 +5,38 @@ import { pathToFileURL } from 'node:url';
 
 const sections = ['features', 'routes', 'nativeSurfaces'];
 
-function routeImportNames(ts, source) {
-  const names = new Set();
+function routeImports(ts, source) {
+  const named = new Set();
+  const namespaces = new Set();
   for (const node of source.statements) {
     if (!ts.isImportDeclaration(node) || node.moduleSpecifier.text !== 'react-router-dom') continue;
     const bindings = node.importClause?.namedBindings;
-    if (!bindings || !ts.isNamedImports(bindings)) continue;
+    if (!bindings) continue;
+    if (ts.isNamespaceImport(bindings)) {
+      namespaces.add(bindings.name.text);
+      continue;
+    }
     for (const element of bindings.elements) {
-      if ((element.propertyName ?? element.name).text === 'Route') names.add(element.name.text);
+      if ((element.propertyName ?? element.name).text === 'Route') named.add(element.name.text);
     }
   }
-  return names;
+  return { named, namespaces };
 }
 
 export function collectRoutes(ts, source) {
-  const routeNames = routeImportNames(ts, source);
+  const { named, namespaces } = routeImports(ts, source);
   const routes = new Set();
+
+  function isRouteTag(tagName) {
+    if (ts.isIdentifier(tagName)) return named.has(tagName.text);
+    return ts.isPropertyAccessExpression(tagName) && ts.isIdentifier(tagName.expression) &&
+      namespaces.has(tagName.expression.text) && tagName.name.text === 'Route';
+  }
 
   function visit(node, parentPath) {
     const tag = ts.isJsxElement(node) ? node.openingElement : node;
     if ((ts.isJsxOpeningElement(tag) || ts.isJsxSelfClosingElement(tag)) &&
-        ts.isIdentifier(tag.tagName) && routeNames.has(tag.tagName.text)) {
+        isRouteTag(tag.tagName)) {
       const attributes = tag.attributes.properties;
       if (attributes.some(ts.isJsxSpreadAttribute)) throw new Error('Route attributes must be explicit');
       const attribute = name => attributes.find(item => ts.isJsxAttribute(item) && item.name.getText(source) === name);
