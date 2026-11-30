@@ -157,6 +157,7 @@ def test_host_provides_what_the_kit_needs():
         assert shutil.which(tool), f"{tool} is required by the isolated runtime kit"
 
 
+@pytest.mark.invariant
 def test_namespace_capability_is_reported():
     _needs_namespaces()  # opt-in first; the probe it runs is reported, not asserted
     print("namespace capability: available")
@@ -175,6 +176,7 @@ def _teardown_kit(root):
         _kit("down", "--root", str(root), timeout=60)
 
 
+@pytest.mark.invariant
 def test_fake_provider_runs_through_the_kit_end_to_end(kit_root):
     _needs_namespaces()
     up = _kit("up", "--root", str(kit_root), "--provider", "claude-code", "--cli", str(FAKE_CLI),
@@ -224,14 +226,18 @@ def test_fake_provider_runs_through_the_kit_end_to_end(kit_root):
     assert not _root_users(kit_root)
 
 
-@pytest.mark.parametrize("variable", ["SYNTH_CITY_URL", "SYNTH_CITY_SESSION_TOKEN"])
-def test_kit_refuses_a_foreign_synth_city_or_mail_credential(tmp_path, variable):
-    result = _kit("up", "--root", str(tmp_path / "kit"), "--provider", "claude-code", "--cli", str(FAKE_CLI),
-                  env=_env(**{variable: "http://127.0.0.1:8011" if variable.endswith("URL") else "x"}))
-    assert result.returncode == 2 and "refused" in result.stderr
-    assert not (tmp_path / "kit" / "state").exists()
+@pytest.mark.invariant
+def test_kit_refuses_a_foreign_synth_city_or_mail_credential(tmp_path_factory):
+    variable_cases = ["SYNTH_CITY_URL", "SYNTH_CITY_SESSION_TOKEN"]
+    for variable in variable_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        result = _kit("up", "--root", str(tmp_path / "kit"), "--provider", "claude-code", "--cli", str(FAKE_CLI),
+                      env=_env(**{variable: "http://127.0.0.1:8011" if variable.endswith("URL") else "x"}))
+        assert result.returncode == 2 and "refused" in result.stderr
+        assert not (tmp_path / "kit" / "state").exists()
 
 
+@pytest.mark.invariant
 def test_kit_refuses_a_root_it_does_not_own(tmp_path):
     root = tmp_path / "kit"
     root.mkdir()
@@ -241,6 +247,7 @@ def test_kit_refuses_a_root_it_does_not_own(tmp_path):
     assert (root / "someone-else").exists()
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("fault", ["uid_mismatch", "join_mismatch"])
 def test_kit_preflight_fails_closed_before_the_backend_starts(kit_root, fault):
     _needs_namespaces()
@@ -252,6 +259,7 @@ def test_kit_preflight_fails_closed_before_the_backend_starts(kit_root, fault):
     assert not _root_users(kit_root)
 
 
+@pytest.mark.invariant
 def test_kit_refuses_to_enter_or_signal_a_reused_pid(kit_root):
     _needs_namespaces()
     up = _kit("up", "--root", str(kit_root), "--provider", "claude-code", "--cli", str(FAKE_CLI))
@@ -270,6 +278,7 @@ def test_kit_refuses_to_enter_or_signal_a_reused_pid(kit_root):
     state.write_text(json.dumps(processes))
 
 
+@pytest.mark.invariant
 def test_kit_up_has_a_finite_deadline(kit_root):
     _needs_namespaces()
     started = time.monotonic()
@@ -289,6 +298,7 @@ def _up(root, **env):
     return json.loads(up.stdout.strip().splitlines()[-1])
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("state", ["no_instance", "copied_instance", "host_namespace", "forged_namespace"])
 def test_down_never_signals_or_deletes_outside_its_own_instance(tmp_path, state):
     _needs_namespaces()
@@ -326,6 +336,7 @@ def test_down_never_signals_or_deletes_outside_its_own_instance(tmp_path, state)
         victim.wait()
 
 
+@pytest.mark.invariant
 def test_down_refuses_a_process_in_the_kit_network_but_outside_its_pid_namespace(kit_root):
     _needs_namespaces()
     summary = _up(kit_root)
@@ -361,6 +372,7 @@ def test_down_refuses_a_process_in_the_kit_network_but_outside_its_pid_namespace
     assert not kit_root.exists() and not [pid for pid in summary["pids"].values() if _alive(pid)]
 
 
+@pytest.mark.invariant
 def test_down_stops_unrecorded_members_of_the_cli_group_and_nothing_outside(kit_root):
     """The kit also stops ordinary child and grandchild processes in the pane's process group."""
     _needs_namespaces()
@@ -393,6 +405,7 @@ def test_down_stops_unrecorded_members_of_the_cli_group_and_nothing_outside(kit_
             victim.wait(timeout=10)
 
 
+@pytest.mark.invariant
 def test_down_stops_fake_cli_daemon_in_its_own_session(kit_root):
     _needs_namespaces()
     summary = _up(kit_root, RUNTIME_KIT_TEST_FAULT="cli_separate_session")
@@ -432,6 +445,7 @@ def test_down_stops_fake_cli_daemon_in_its_own_session(kit_root):
             _teardown_kit(kit_root)
 
 
+@pytest.mark.invariant
 def test_up_refuses_a_retained_root_before_starting_anything(kit_root):
     _needs_namespaces()
     _up(kit_root)
@@ -443,6 +457,7 @@ def test_up_refuses_a_retained_root_before_starting_anything(kit_root):
     assert set(_root_users(kit_root)) <= before
 
 
+@pytest.mark.invariant
 def test_an_interrupted_preflight_leaves_no_process(kit_root):
     _needs_namespaces()
     result = _kit("up", "--root", str(kit_root), "--provider", "claude-code", "--cli", str(FAKE_CLI),
@@ -452,6 +467,7 @@ def test_an_interrupted_preflight_leaves_no_process(kit_root):
     assert not _root_users(kit_root)
 
 
+@pytest.mark.invariant
 def test_no_credential_ever_appears_in_a_process_argv(kit_root):
     _needs_namespaces()
     import threading
@@ -482,6 +498,7 @@ def test_no_credential_ever_appears_in_a_process_argv(kit_root):
         assert secret and not [argv for argv in seen if secret in argv], name
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("fault", ["dead_backend", "unhealthy_backend", "dead_cli", "reused_cli", "missing_registration"])
 def test_status_fails_when_its_proof_is_incomplete(kit_root, fault):
     _needs_namespaces()
@@ -511,6 +528,7 @@ def test_status_fails_when_its_proof_is_incomplete(kit_root, fault):
         state.write_text(json.dumps(processes))
 
 
+@pytest.mark.invariant
 def test_down_kills_a_recorded_child_that_ignores_term(kit_root):
     _needs_namespaces()
     summary = _up(kit_root, RUNTIME_KIT_TEST_FAULT="stub_ignores_term")
@@ -587,6 +605,7 @@ def _bind(module, world, procs, inst):
     return module
 
 
+@pytest.mark.invariant
 def test_model_plan_proves_every_role_and_orders_children_first():
     world, procs, inst = _model()
     module = _bind(_helper_module(), world, procs, inst)
@@ -607,6 +626,7 @@ def _pid_namespace_model():
     return module, world, procs, inst
 
 
+@pytest.mark.invariant
 def test_pid_namespace_plan_targets_only_its_proved_init():
     module, world, _, inst = _pid_namespace_model()
     world[107] = {
@@ -616,37 +636,42 @@ def test_pid_namespace_plan_targets_only_its_proved_init():
     assert module["plan"](ROOT_MODEL) == {"targets": ["outer"], "members": [], "problems": []}
 
 
-@pytest.mark.parametrize("fault", ["host_pid", "foreign_pid", "wrong_local_pid", "recycled_init", "unreadable"])
-def test_pid_namespace_plan_refuses_unproved_membership_or_init(fault):
-    module, world, procs, inst = _pid_namespace_model()
-    if fault == "wrong_local_pid":
-        procs["outer"]["local_pid"] = 2
-    elif fault == "recycled_init":
-        world[101]["start"] = "recycled"
-    elif fault == "unreadable":
-        world[106]["unreadable"] = True
-    else:
-        world[107] = {
-            "ppid": 1, "start": "1107", "argv": [b"outside"],
-            "net": inst["net"], "pid": "pid:[1]" if fault == "host_pid" else "pid:[90]",
-        }
-    result = module["plan"](ROOT_MODEL)
-    assert result["problems"] and not result["members"]
-    if fault in ("wrong_local_pid", "recycled_init"):
-        assert "outer" not in result["targets"]
+@pytest.mark.invariant
+def test_pid_namespace_plan_refuses_unproved_membership_or_init():
+    fault_cases = ["host_pid", "foreign_pid", "wrong_local_pid", "recycled_init", "unreadable"]
+    for fault in fault_cases:
+        module, world, procs, inst = _pid_namespace_model()
+        if fault == "wrong_local_pid":
+            procs["outer"]["local_pid"] = 2
+        elif fault == "recycled_init":
+            world[101]["start"] = "recycled"
+        elif fault == "unreadable":
+            world[106]["unreadable"] = True
+        else:
+            world[107] = {
+                "ppid": 1, "start": "1107", "argv": [b"outside"],
+                "net": inst["net"], "pid": "pid:[1]" if fault == "host_pid" else "pid:[90]",
+            }
+        result = module["plan"](ROOT_MODEL)
+        assert result["problems"] and not result["members"]
+        if fault in ("wrong_local_pid", "recycled_init"):
+            assert "outer" not in result["targets"]
 
 
-@pytest.mark.parametrize("role", ["outer", "inner", "tmux", "stub", "backend", "cli"])
-def test_model_every_role_needs_its_recorded_parent_role(role):
-    world, procs, inst = _model()
-    procs[role]["ppid"], procs[role]["pstart"] = 999, "1999"  # a valid-looking but foreign parent
-    world[999] = {"ppid": 1, "start": "1999", "net": "net:[1]", "user": "user:[1]", "argv": [b"x"]}
-    world[procs[role]["pid"]]["ppid"] = 999
-    module = _bind(_helper_module(), world, procs, inst)
-    result = module["plan"](ROOT_MODEL)
-    assert role not in result["targets"] and result["problems"]
+@pytest.mark.invariant
+def test_model_every_role_needs_its_recorded_parent_role():
+    role_cases = ["outer", "inner", "tmux", "stub", "backend", "cli"]
+    for role in role_cases:
+        world, procs, inst = _model()
+        procs[role]["ppid"], procs[role]["pstart"] = 999, "1999"  # a valid-looking but foreign parent
+        world[999] = {"ppid": 1, "start": "1999", "net": "net:[1]", "user": "user:[1]", "argv": [b"x"]}
+        world[procs[role]["pid"]]["ppid"] = 999
+        module = _bind(_helper_module(), world, procs, inst)
+        result = module["plan"](ROOT_MODEL)
+        assert role not in result["targets"] and result["problems"]
 
 
+@pytest.mark.invariant
 def test_model_a_host_namespace_anchor_never_qualifies_even_with_a_valid_chain():
     world, procs, inst = _model(preflight=True)
     world[101]["net"] = world[102]["net"] = "net:[1]"
@@ -655,12 +680,14 @@ def test_model_a_host_namespace_anchor_never_qualifies_even_with_a_valid_chain()
     assert result["targets"] == [] and any("host namespace" in p for p in result["problems"])
 
 
+@pytest.mark.invariant
 def test_model_preflight_anchors_in_their_own_namespaces_qualify():
     world, procs, inst = _model(preflight=True)
     module = _bind(_helper_module(), world, procs, inst)
     assert module["plan"](ROOT_MODEL) == {"targets": ["inner", "outer"], "members": [], "problems": []}
 
 
+@pytest.mark.invariant
 def test_model_a_foreign_anchor_with_a_wrong_command_is_refused():
     world, procs, inst = _model()
     world[101]["argv"] = [b"bash", b"/x/scripts/isolated-runtime-kit.sh", b"_outer", b"/other/root",
@@ -670,6 +697,7 @@ def test_model_a_foreign_anchor_with_a_wrong_command_is_refused():
     assert "outer" not in result["targets"] and result["problems"]
 
 
+@pytest.mark.invariant
 def test_model_a_stale_record_never_hides_a_live_process():
     world, procs, inst = _model()
     procs["stub"]["start"] = "7"  # recorded stub exited; pid 104 now names another process in the namespace
@@ -678,6 +706,7 @@ def test_model_a_stale_record_never_hides_a_live_process():
     assert "stub" not in result["targets"] and any("104" in p for p in result["problems"])
 
 
+@pytest.mark.invariant
 def test_model_an_unknown_role_record_is_a_problem():
     world, procs, inst = _model()
     procs["helper"] = dict(procs["stub"])
@@ -685,6 +714,7 @@ def test_model_an_unknown_role_record_is_a_problem():
     assert any("unknown role" in p for p in module["plan"](ROOT_MODEL)["problems"])
 
 
+@pytest.mark.invariant
 def test_model_an_unreadable_process_refuses_the_plan():
     world, procs, inst = _model()
     world[200] = {"ppid": 1, "start": "1200", "net": "net:[50]", "user": "user:[52]", "argv": [b"x"], "unreadable": True}
@@ -701,6 +731,7 @@ def _cli_group(world, *pids, **fields):
         parent = pid
 
 
+@pytest.mark.invariant
 def test_model_unrecorded_members_of_the_cli_group_are_targets_before_any_role():
     world, procs, inst = _model()
     _cli_group(world, 107, 108)  # a child and a grandchild of the cli
@@ -713,74 +744,97 @@ def test_model_unrecorded_members_of_the_cli_group_are_targets_before_any_role()
     ]
 
 
-@pytest.mark.parametrize("where", ["host_net", "other_net", "foreign_uid"])
-def test_model_a_process_outside_the_kit_is_never_a_member_even_in_the_cli_group(where):
-    world, procs, inst = _model()
-    fields = {"host_net": {"net": "net:[1]"}, "other_net": {"net": "net:[77]"}, "foreign_uid": {"foreign": True}}[where]
-    _cli_group(world, 107, **fields)
-    module = _bind(_helper_module(), world, procs, inst)
-    result = module["plan"](ROOT_MODEL)
-    assert result["members"] == [] and not any("107" in p for p in result["problems"])
-    assert result["targets"] == ["cli", "stub", "backend", "tmux", "inner", "outer"]
+@pytest.mark.invariant
+def test_model_a_process_outside_the_kit_is_never_a_member_even_in_the_cli_group():
+    where_cases = ["host_net", "other_net", "foreign_uid"]
+    for where in where_cases:
+        world, procs, inst = _model()
+        fields = {"host_net": {"net": "net:[1]"}, "other_net": {"net": "net:[77]"}, "foreign_uid": {"foreign": True}}[where]
+        _cli_group(world, 107, **fields)
+        module = _bind(_helper_module(), world, procs, inst)
+        result = module["plan"](ROOT_MODEL)
+        assert result["members"] == [] and not any("107" in p for p in result["problems"])
+        assert result["targets"] == ["cli", "stub", "backend", "tmux", "inner", "outer"]
 
 
-@pytest.mark.parametrize("case", ["own_session", "anchor_group", "launcher_group", "leader_unproved",
-                                  "leader_not_a_group_leader", "leader_gone"])
-def test_model_an_unrecorded_process_outside_a_proved_service_group_still_refuses(case):
-    world, procs, inst = _model()
-    _cli_group(world, 107)
-    if case == "own_session":
-        world[107]["pgid"] = 107  # it left the group with setsid
-    elif case == "anchor_group":
-        world[107]["pgid"] = 102  # the inner anchor never leads a teardown group
-    elif case == "launcher_group":
-        world[107]["pgid"] = 100
-    elif case == "leader_unproved":
-        procs["cli"]["argv"] = "another"
-    elif case == "leader_not_a_group_leader":
-        world[106]["pgid"] = 100
-    else:
-        del world[106]
-    module = _bind(_helper_module(), world, procs, inst)
-    result = module["plan"](ROOT_MODEL)
-    assert result["members"] == [] and any("unrecorded" in p and "107" in p for p in result["problems"])
+@pytest.mark.invariant
+def test_model_an_unrecorded_process_outside_a_proved_service_group_still_refuses():
+    case_cases = [
+        "own_session",
+        "anchor_group",
+        "launcher_group",
+        "leader_unproved",
+        "leader_not_a_group_leader",
+        "leader_gone",
+    ]
+    for case in case_cases:
+        world, procs, inst = _model()
+        _cli_group(world, 107)
+        if case == "own_session":
+            world[107]["pgid"] = 107  # it left the group with setsid
+        elif case == "anchor_group":
+            world[107]["pgid"] = 102  # the inner anchor never leads a teardown group
+        elif case == "launcher_group":
+            world[107]["pgid"] = 100
+        elif case == "leader_unproved":
+            procs["cli"]["argv"] = "another"
+        elif case == "leader_not_a_group_leader":
+            world[106]["pgid"] = 100
+        else:
+            del world[106]
+        module = _bind(_helper_module(), world, procs, inst)
+        result = module["plan"](ROOT_MODEL)
+        assert result["members"] == [] and any("unrecorded" in p and "107" in p for p in result["problems"])
 
 
-@pytest.mark.parametrize("change", ["start", "argv", "pgid", "net", "foreign", "leader_gone", "leader_regrouped",
-                                    "leader_unproved", "now_a_role", "leader_not_a_service"])
-def test_model_a_member_is_proved_again_before_its_signal(change):
-    world, procs, inst = _model()
-    _cli_group(world, 107)
-    module = _bind(_helper_module(), world, procs, inst)
-    member = module["plan"](ROOT_MODEL)["members"][0]
-    assert module["member_check"](inst, procs, ROOT_MODEL, member) == "ok"
-    if change == "start":
-        world[107]["start"] = "9999"  # the pid now names another process
-    elif change == "argv":
-        member = {**member, "argv": "other"}
-    elif change == "pgid":
-        world[107]["pgid"] = 107
-    elif change == "net":
-        world[107]["net"] = "net:[1]"
-    elif change == "foreign":
-        world[107]["foreign"] = True
-    elif change == "leader_gone":
-        del world[106]
-    elif change == "leader_regrouped":
-        world[106]["pgid"] = 100
-    elif change == "leader_unproved":
-        procs["cli"]["argv"] = "another"  # alive and still leading its group, but no longer the recorded cli
-    elif change == "now_a_role":
-        procs["stub"] = {**procs["stub"], "pid": 107}
-    else:
-        # Even an anchor that leads its own group, with the process in that group, is never a member's leader.
-        world[102]["pgid"] = world[107]["pgid"] = 102
-        member = {**member, "leader": "inner", "pgid": 102}
-    expected = "gone" if change == "start" else None
-    result = module["member_check"](inst, procs, ROOT_MODEL, member)
-    assert result == expected if expected else result not in ("ok", "gone")
+@pytest.mark.invariant
+def test_model_a_member_is_proved_again_before_its_signal():
+    change_cases = [
+        "start",
+        "argv",
+        "pgid",
+        "net",
+        "foreign",
+        "leader_gone",
+        "leader_regrouped",
+        "leader_unproved",
+        "now_a_role",
+        "leader_not_a_service",
+    ]
+    for change in change_cases:
+        world, procs, inst = _model()
+        _cli_group(world, 107)
+        module = _bind(_helper_module(), world, procs, inst)
+        member = module["plan"](ROOT_MODEL)["members"][0]
+        assert module["member_check"](inst, procs, ROOT_MODEL, member) == "ok"
+        if change == "start":
+            world[107]["start"] = "9999"  # the pid now names another process
+        elif change == "argv":
+            member = {**member, "argv": "other"}
+        elif change == "pgid":
+            world[107]["pgid"] = 107
+        elif change == "net":
+            world[107]["net"] = "net:[1]"
+        elif change == "foreign":
+            world[107]["foreign"] = True
+        elif change == "leader_gone":
+            del world[106]
+        elif change == "leader_regrouped":
+            world[106]["pgid"] = 100
+        elif change == "leader_unproved":
+            procs["cli"]["argv"] = "another"  # alive and still leading its group, but no longer the recorded cli
+        elif change == "now_a_role":
+            procs["stub"] = {**procs["stub"], "pid": 107}
+        else:
+            # Even an anchor that leads its own group, with the process in that group, is never a member's leader.
+            world[102]["pgid"] = world[107]["pgid"] = 102
+            member = {**member, "leader": "inner", "pgid": 102}
+        expected = "gone" if change == "start" else None
+        result = module["member_check"](inst, procs, ROOT_MODEL, member)
+        assert result == expected if expected else result not in ("ok", "gone")
 
 
+@pytest.mark.invariant
 def test_model_group_leaders_are_only_proved_services_that_lead_their_own_group():
     world, procs, inst = _model()
     world[102]["pgid"] = 102  # the inner anchor leads a group of its own: still never a leader
@@ -792,6 +846,7 @@ def test_model_group_leaders_are_only_proved_services_that_lead_their_own_group(
     assert module["group_leaders"](inst, procs, ROOT_MODEL) == {106: "cli"}
 
 
+@pytest.mark.invariant
 def test_model_the_plan_proves_each_candidate_again_before_it_is_a_member():
     world, procs, inst = _model()
     _cli_group(world, 107)
@@ -801,62 +856,71 @@ def test_model_the_plan_proves_each_candidate_again_before_it_is_a_member():
     assert result["members"] == [] and any("unrecorded" in p and "107" in p for p in result["problems"])
 
 
-@pytest.mark.parametrize("bad", [None, [], {"pid": "107"}, {"pid": 107}])
-def test_model_a_malformed_member_spec_is_refused(bad):
-    world, procs, inst = _model()
-    _cli_group(world, 107)
-    module = _bind(_helper_module(), world, procs, inst)
-    assert module["member_check"](inst, procs, ROOT_MODEL, bad) not in ("ok", "gone")
+@pytest.mark.invariant
+def test_model_a_malformed_member_spec_is_refused():
+    bad_cases: list[object] = [None, [], {"pid": "107"}, {"pid": 107}]
+    for bad in bad_cases:
+        world, procs, inst = _model()
+        _cli_group(world, 107)
+        module = _bind(_helper_module(), world, procs, inst)
+        assert module["member_check"](inst, procs, ROOT_MODEL, bad) not in ("ok", "gone")
 
 
-@pytest.mark.parametrize("change", ["argv_only", "replacement_pid", "new_parent"])
-def test_model_refresh_changes_only_the_command_line(tmp_path, change):
-    world, procs, inst = _model()
-    (tmp_path / "state").mkdir()
-    module = _bind(_helper_module(), world, procs, inst)
-    if change == "argv_only":
-        module["argv_hash"] = lambda pid: "after-exec" if int(pid) == 105 else f"h{pid}"
-    elif change == "replacement_pid":
-        world[105]["start"] = "9999"
-    else:
-        world[105]["ppid"] = 103
-    if change == "argv_only":
-        module["refresh"](str(tmp_path), "backend")
-        assert json.loads((tmp_path / "state" / "processes.json").read_text())["backend"]["argv"] == "after-exec"
-        assert procs["backend"]["start"] == "1105" and procs["backend"]["ppid"] == 102
-    else:
-        with pytest.raises(SystemExit) as refused:
+@pytest.mark.invariant
+def test_model_refresh_changes_only_the_command_line(tmp_path_factory):
+    change_cases = ["argv_only", "replacement_pid", "new_parent"]
+    for change in change_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        world, procs, inst = _model()
+        (tmp_path / "state").mkdir()
+        module = _bind(_helper_module(), world, procs, inst)
+        if change == "argv_only":
+            module["argv_hash"] = lambda pid: "after-exec" if int(pid) == 105 else f"h{pid}"
+        elif change == "replacement_pid":
+            world[105]["start"] = "9999"
+        else:
+            world[105]["ppid"] = 103
+        if change == "argv_only":
             module["refresh"](str(tmp_path), "backend")
-        assert refused.value.code == 2 and not (tmp_path / "state" / "processes.json").exists()
+            assert json.loads((tmp_path / "state" / "processes.json").read_text())["backend"]["argv"] == "after-exec"
+            assert procs["backend"]["start"] == "1105" and procs["backend"]["ppid"] == 102
+        else:
+            with pytest.raises(SystemExit) as refused:
+                module["refresh"](str(tmp_path), "backend")
+            assert refused.value.code == 2 and not (tmp_path / "state" / "processes.json").exists()
 
 
-@pytest.mark.parametrize("fault", ["start", "argv", "parent", "no_pidfd", "launcher"])
-def test_model_signal_check_refuses_before_any_signal(monkeypatch, fault):
-    world, procs, inst = _model()
-    name = "stub"
-    if fault == "start":
-        procs["stub"]["start"] = "1104" + "0"
-    elif fault == "argv":
-        procs["stub"]["argv"] = "0" * 64
-    elif fault == "parent":
-        world[104]["ppid"] = 103
-    elif fault == "no_pidfd":
-        monkeypatch.setenv("RUNTIME_KIT_TEST_NO_PIDFD", "1")
-    else:
-        name = "launcher"
-    module = _bind(_helper_module(), world, procs, inst)
-    module["os"] = type("NoPidfd", (), {"environ": os.environ, "getpid": os.getpid, "getppid": os.getppid,
-                                         "getuid": os.getuid, "getgid": os.getgid,
-                                         # the pidfd is opened first, by design; only signalling must never happen
-                                         "pidfd_open": staticmethod(lambda pid: -7),
-                                         "close": staticmethod(lambda fd: None)})
-    module["signal"] = type("NoSignal", (), {"pidfd_send_signal": staticmethod(
-        lambda fd, sig: (_ for _ in ()).throw(AssertionError("signalled")))})
-    with pytest.raises(SystemExit) as refused:
-        module["send"](ROOT_MODEL, name, "TERM", dry=False)
-    assert refused.value.code in (2, 3, 4)
+@pytest.mark.invariant
+def test_model_signal_check_refuses_before_any_signal(monkeypatch):
+    fault_cases = ["start", "argv", "parent", "no_pidfd", "launcher"]
+    for fault in fault_cases:
+        with monkeypatch.context() as patch:
+            world, procs, inst = _model()
+            name = "stub"
+            if fault == "start":
+                procs["stub"]["start"] = "1104" + "0"
+            elif fault == "argv":
+                procs["stub"]["argv"] = "0" * 64
+            elif fault == "parent":
+                world[104]["ppid"] = 103
+            elif fault == "no_pidfd":
+                patch.setenv("RUNTIME_KIT_TEST_NO_PIDFD", "1")
+            else:
+                name = "launcher"
+            module = _bind(_helper_module(), world, procs, inst)
+            module["os"] = type("NoPidfd", (), {"environ": os.environ, "getpid": os.getpid, "getppid": os.getppid,
+                                                 "getuid": os.getuid, "getgid": os.getgid,
+                                                 # the pidfd is opened first, by design; only signalling must never happen
+                                                 "pidfd_open": staticmethod(lambda pid: -7),
+                                                 "close": staticmethod(lambda fd: None)})
+            module["signal"] = type("NoSignal", (), {"pidfd_send_signal": staticmethod(
+                lambda fd, sig: (_ for _ in ()).throw(AssertionError("signalled")))})
+            with pytest.raises(SystemExit) as refused:
+                module["send"](ROOT_MODEL, name, "TERM", dry=False)
+            assert refused.value.code in (2, 3, 4)
 
 
+@pytest.mark.invariant
 def test_status_on_an_invalid_root_writes_nothing(tmp_path):
     root = tmp_path / "kit"
     (root / "evidence").mkdir(parents=True)
@@ -870,6 +934,7 @@ def test_status_on_an_invalid_root_writes_nothing(tmp_path):
     assert tree() == before
 
 
+@pytest.mark.invariant
 def test_status_publishes_nothing_when_its_summary_fails(kit_root):
     _needs_namespaces()
     _up(kit_root)
@@ -884,6 +949,7 @@ def test_status_publishes_nothing_when_its_summary_fails(kit_root):
     assert sorted(p.name for p in (kit_root / "evidence.d").iterdir()) == [link.split("/")[-1]]
 
 
+@pytest.mark.invariant
 def test_model_capability_skip_gate():
     assert _namespace_skip_reason(1) == "capability unavailable: uid_map"
     assert _namespace_skip_reason(0) is None
@@ -914,6 +980,7 @@ def _publish(module, root, attempt="1111111111111111"):
     return 0
 
 
+@pytest.mark.invariant
 def test_publish_commits_by_link_swap_and_keeps_previous_attempts(tmp_path, capsys):
     root, old, new = _publication(tmp_path)
     assert _publish(_helper_module(), root) == 0
@@ -922,53 +989,63 @@ def test_publish_commits_by_link_swap_and_keeps_previous_attempts(tmp_path, caps
     assert '"new"' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("target", ["relative_traversal", "absolute"])
-def test_publish_never_deletes_through_a_published_link(tmp_path, target):
-    canary = tmp_path / "canary"
-    canary.mkdir()
-    (canary / "keep").write_text("keep")
-    link = "evidence.d/../../canary" if target == "relative_traversal" else str(canary)
-    root, old, new = _publication(tmp_path, old_target=link)
-    assert _publish(_helper_module(), root) == 0
-    assert (canary / "keep").read_text() == "keep" and old.is_dir() and new.is_dir()
+@pytest.mark.invariant
+def test_publish_never_deletes_through_a_published_link(tmp_path_factory):
+    target_cases = ["relative_traversal", "absolute"]
+    for target in target_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        canary = tmp_path / "canary"
+        canary.mkdir()
+        (canary / "keep").write_text("keep")
+        link = "evidence.d/../../canary" if target == "relative_traversal" else str(canary)
+        root, old, new = _publication(tmp_path, old_target=link)
+        assert _publish(_helper_module(), root) == 0
+        assert (canary / "keep").read_text() == "keep" and old.is_dir() and new.is_dir()
 
 
-@pytest.mark.parametrize("stage", ["symlink", "replace"])
-def test_publish_failure_before_commit_removes_only_this_run(tmp_path, stage):
-    root, old, new = _publication(tmp_path)
-    other = root / "evidence.d" / "2222222222222222"
-    other.mkdir()
-    module = _helper_module()
-    def broken(*args, **kwargs):
-        raise OSError("injected")
-    module["_symlink" if stage == "symlink" else "_replace"] = broken
-    assert _publish(module, root) == 1
-    assert os.readlink(root / "evidence") == "evidence.d/0000000000000000"
-    assert (old / "MANIFEST.sha256").read_text() == "old manifest\n"
-    assert not new.exists() and other.is_dir()
-    assert not [p for p in root.iterdir() if p.name.startswith(".evidence-")]
+@pytest.mark.invariant
+def test_publish_failure_before_commit_removes_only_this_run(tmp_path_factory):
+    stage_cases = ["symlink", "replace"]
+    for stage in stage_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        root, old, new = _publication(tmp_path)
+        other = root / "evidence.d" / "2222222222222222"
+        other.mkdir()
+        module = _helper_module()
+        def broken(*args, **kwargs):
+            raise OSError("injected")
+        module["_symlink" if stage == "symlink" else "_replace"] = broken
+        assert _publish(module, root) == 1
+        assert os.readlink(root / "evidence") == "evidence.d/0000000000000000"
+        assert (old / "MANIFEST.sha256").read_text() == "old manifest\n"
+        assert not new.exists() and other.is_dir()
+        assert not [p for p in root.iterdir() if p.name.startswith(".evidence-")]
 
 
-@pytest.mark.parametrize("which", ["evidence_dir", "attempt"])
-def test_publish_refuses_symlinked_paths_and_deletes_nothing(tmp_path, which):
-    root, old, new = _publication(tmp_path)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "keep").write_text("keep")
-    if which == "attempt":
-        target = root / "evidence.d" / "3333333333333333"
-        target.symlink_to(elsewhere)
-        attempt = "3333333333333333"
-    else:
-        moved = tmp_path / "real-evidence.d"
-        (root / "evidence.d").rename(moved)
-        (root / "evidence.d").symlink_to(moved)
-        attempt = "1111111111111111"
-    assert _publish(_helper_module(), root, attempt) == 2
-    assert (elsewhere / "keep").read_text() == "keep"
-    assert os.readlink(root / "evidence") == "evidence.d/0000000000000000"
+@pytest.mark.invariant
+def test_publish_refuses_symlinked_paths_and_deletes_nothing(tmp_path_factory):
+    which_cases = ["evidence_dir", "attempt"]
+    for which in which_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        root, old, new = _publication(tmp_path)
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "keep").write_text("keep")
+        if which == "attempt":
+            target = root / "evidence.d" / "3333333333333333"
+            target.symlink_to(elsewhere)
+            attempt = "3333333333333333"
+        else:
+            moved = tmp_path / "real-evidence.d"
+            (root / "evidence.d").rename(moved)
+            (root / "evidence.d").symlink_to(moved)
+            attempt = "1111111111111111"
+        assert _publish(_helper_module(), root, attempt) == 2
+        assert (elsewhere / "keep").read_text() == "keep"
+        assert os.readlink(root / "evidence") == "evidence.d/0000000000000000"
 
 
+@pytest.mark.invariant
 def test_publish_output_failure_after_commit_keeps_both_and_says_so(tmp_path, capsys):
     root, old, new = _publication(tmp_path)
     module = _helper_module()
@@ -1021,6 +1098,7 @@ def _opencode(module, command, root, url=STUB_URL):
     return 0
 
 
+@pytest.mark.invariant
 def test_opencode_config_is_stub_only_and_keeps_the_install(tmp_path, capsys):
     root, path = _opencode_home(tmp_path)
     module = _helper_module()
@@ -1042,6 +1120,7 @@ def test_opencode_config_is_stub_only_and_keeps_the_install(tmp_path, capsys):
     assert _opencode(module, "opencode_check", root) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("case", ["no_config", "jsonc", "no_mail_entry", "no_deny_rule", "foreign_provider",
                                   "not_an_object", "remote_stub", "unwritable", "mail_empty", "mail_disabled",
                                   "mail_remote", "mail_no_command", "mail_codemode", "mail_other_backend",
@@ -1112,6 +1191,7 @@ def test_opencode_config_refuses_unsafe_merges(tmp_path, case):
     assert not [p for p in path.parent.iterdir() if p.name.startswith(".opencode")]
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("tamper", ["extra_provider", "enabled_widened", "enabled_missing", "remote_base_url",
                                     "model_elsewhere", "mail_entry_removed", "deny_rule_removed",
                                     "mail_emptied", "mail_disabled", "mail_codemode", "adapter_changed",
@@ -1162,6 +1242,7 @@ def _opencode_control(tmp_path, monkeypatch, old, new):
 
 
 # In-memory removal controls: each mutation of the helper must make a test above fail.
+@pytest.mark.invariant
 @pytest.mark.parametrize("control", ["no_enabled_providers", "no_validation", "overwrite_not_merge"])
 def test_opencode_controls_are_caught(tmp_path, monkeypatch, control):
     if control == "no_enabled_providers":
@@ -1193,6 +1274,7 @@ class _NullCapsys:
         return Out()
 
 
+@pytest.mark.invariant
 def test_opencode_member_launch_is_pinned_to_the_stub(tmp_path):
     """End to end with the fake CLI: the stub-only config is proved before launch, and the
     slot launches with the stub model, so the product's own per-member config pins it too.
@@ -1222,6 +1304,7 @@ def test_opencode_member_launch_is_pinned_to_the_stub(tmp_path):
     assert not root.exists()
 
 
+@pytest.mark.invariant
 def test_status_provider_proof_cannot_be_bypassed_by_the_marker(tmp_path):
     """V1 review 5899008490 finding 2, end to end: another provider keeps its normal status;
     a missing or changed provider marker is refused before anything is written."""
@@ -1251,6 +1334,7 @@ def test_status_provider_proof_cannot_be_bypassed_by_the_marker(tmp_path):
 
 
 # V1 review 5899008490 finding 1: no path component of the config may lead out of the kit.
+@pytest.mark.invariant
 @pytest.mark.parametrize("component", ["home", ".config", "opencode"])
 def test_opencode_config_refuses_a_symlinked_directory_and_writes_nothing_outside(tmp_path, component):
     root, path = _opencode_home(tmp_path)
@@ -1284,6 +1368,7 @@ def _kit_db(root, slot_provider, session_provider, state_provider):
 
 # V1 review 5899008490 finding 2: the provider that decides the OpenCode proof is bound to
 # the launched slot and the registered session; a missing or different marker is refused.
+@pytest.mark.invariant
 @pytest.mark.parametrize("slot, session, marker, expected", [
     ("opencode-cli", "opencode-cli", "opencode-cli", "opencode-cli"),
     ("claude-code", "claude-code", "claude-code", "claude-code"),
@@ -1309,6 +1394,7 @@ def test_kit_provider_is_bound_to_the_launch_and_registration(tmp_path, capsys, 
 
 # V1 review 5899008490 finding 4: the config is proved again at the end of capture and must
 # match the captured proof exactly; a change during capture publishes nothing.
+@pytest.mark.invariant
 def test_opencode_final_check_refuses_a_config_changed_during_capture(tmp_path, capsys):
     root, path = _opencode_home(tmp_path)
     _kit_db(root, "opencode-cli", "opencode-cli", "opencode-cli")
@@ -1334,6 +1420,7 @@ def test_opencode_final_check_refuses_a_config_changed_during_capture(tmp_path, 
 
 
 # In-memory removal controls for the V1 5899008490 batch: each must make a test above fail.
+@pytest.mark.invariant
 @pytest.mark.parametrize("control", ["no_ancestor_check", "marker_only", "mail_presence_only", "final_skipped"])
 def test_opencode_correction_controls_are_caught(tmp_path, monkeypatch, capsys, control):
     if control == "no_ancestor_check":
@@ -1359,6 +1446,7 @@ def test_opencode_correction_controls_are_caught(tmp_path, monkeypatch, capsys, 
 
 # V1 review 5899105931 findings 1 and 2: the proof file is confined and replaced safely, and a
 # refusal before launch leaves both the config and the proof exactly as they were.
+@pytest.mark.invariant
 @pytest.mark.parametrize("case", ["state_symlink", "digest_hardlink", "digest_symlink", "digest_directory",
                                   "digest_replace_fails"])
 def test_opencode_proof_file_is_confined_and_a_refusal_changes_nothing(tmp_path, case):
@@ -1401,6 +1489,7 @@ def test_opencode_proof_file_is_confined_and_a_refusal_changes_nothing(tmp_path,
             assert not digest.exists()
 
 
+@pytest.mark.invariant
 def test_opencode_config_rename_failure_restores_the_earlier_proof(tmp_path):
     root, path = _opencode_home(tmp_path)
     module = _helper_module()
@@ -1425,6 +1514,7 @@ def test_opencode_config_rename_failure_restores_the_earlier_proof(tmp_path):
 
 
 # In-memory removal controls for the V1 5899105931 batch.
+@pytest.mark.invariant
 @pytest.mark.parametrize("control", ["state_unchecked", "command_unchecked", "no_proof_restore"])
 def test_opencode_proof_controls_are_caught(tmp_path, monkeypatch, control):
     if control == "state_unchecked":
@@ -1458,6 +1548,7 @@ REFUSAL_ONLY = {  # run everywhere: each is refused by argument or root checks b
 }
 
 
+@pytest.mark.invariant
 def test_kit_runtime_tests_are_opt_in(monkeypatch):
     def no_probe(*args, **kwargs):
         raise AssertionError("the namespace probe ran without the opt-in flag")
@@ -1471,6 +1562,7 @@ def test_kit_runtime_tests_are_opt_in(monkeypatch):
             _needs_namespaces()
 
 
+@pytest.mark.invariant
 def test_every_runtime_test_reaches_the_opt_in_gate_first():
     import ast
     tree = ast.parse(Path(__file__).read_text())
@@ -1513,6 +1605,7 @@ def test_every_runtime_test_reaches_the_opt_in_gate_first():
     assert ungated == REFUSAL_ONLY
 
 
+@pytest.mark.invariant
 def test_kit_fixture_teardown_runs_nothing_without_the_opt_in(tmp_path, monkeypatch):
     root = tmp_path / "kit"
     root.mkdir()
@@ -1527,6 +1620,7 @@ def test_kit_fixture_teardown_runs_nothing_without_the_opt_in(tmp_path, monkeypa
     assert calls == [("down", "--root", str(root))]
 
 
+@pytest.mark.invariant
 def test_opt_in_gate_control_is_caught(monkeypatch):
     # In-memory control: without the gate, the opt-in test fails (the probe would run).
     monkeypatch.setitem(globals(), "_kit_runtime_skip_reason", lambda: None)
@@ -1537,6 +1631,7 @@ def test_opt_in_gate_control_is_caught(monkeypatch):
 
 # V1 review 5899246315 findings 1 and 2: a failed restore is incomplete, never an unchanged
 # refusal; a partial staging write leaves no temporary file.
+@pytest.mark.invariant
 def test_opencode_failed_restore_is_incomplete_and_leaves_no_temporary_file(tmp_path):
     root, path = _opencode_home(tmp_path)
     module = _helper_module()
@@ -1559,35 +1654,39 @@ def test_opencode_failed_restore_is_incomplete_and_leaves_no_temporary_file(tmp_
         assert not [p for p in directory.iterdir() if p.name.startswith(".opencode")]
 
 
-@pytest.mark.parametrize("which", [0, 1])
-def test_opencode_partial_staging_write_leaves_no_temporary_file(tmp_path, which):
-    root, path = _opencode_home(tmp_path)
-    module = _helper_module()
-    config_before = path.read_bytes()
-    real = module["_fdopen"]
-    count = []
-    class Broken:
-        def __init__(self, handle):
-            self.handle = handle
-        def __enter__(self):
-            return self
-        def __exit__(self, *exc):
-            self.handle.close()
-        def write(self, text):
-            self.handle.write(text[:5])
-            raise OSError("injected partial write")
-    def fdopen(fd, mode):
-        count.append(fd)
-        handle = real(fd, mode)
-        return Broken(handle) if len(count) - 1 == which else handle
-    module["_fdopen"] = fdopen
-    assert _opencode(module, "opencode_config", root) == 2
-    assert path.read_bytes() == config_before
-    assert not (root / "state" / "opencode-config.sha256").exists()
-    for directory in (path.parent, root / "state"):
-        assert not [p for p in directory.iterdir() if p.name.startswith(".opencode")]
+@pytest.mark.invariant
+def test_opencode_partial_staging_write_leaves_no_temporary_file(tmp_path_factory):
+    which_cases = [0, 1]
+    for which in which_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        root, path = _opencode_home(tmp_path)
+        module = _helper_module()
+        config_before = path.read_bytes()
+        real = module["_fdopen"]
+        count = []
+        class Broken:
+            def __init__(self, handle):
+                self.handle = handle
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                self.handle.close()
+            def write(self, text):
+                self.handle.write(text[:5])
+                raise OSError("injected partial write")
+        def fdopen(fd, mode):
+            count.append(fd)
+            handle = real(fd, mode)
+            return Broken(handle) if len(count) - 1 == which else handle
+        module["_fdopen"] = fdopen
+        assert _opencode(module, "opencode_config", root) == 2
+        assert path.read_bytes() == config_before
+        assert not (root / "state" / "opencode-config.sha256").exists()
+        for directory in (path.parent, root / "state"):
+            assert not [p for p in directory.iterdir() if p.name.startswith(".opencode")]
 
 
+@pytest.mark.invariant
 def test_opencode_partial_restore_write_is_incomplete_and_leaves_no_temporary_file(tmp_path):
     """The restore stage itself fails part-way: exit 1, the config unchanged, no temporary file."""
     root, path = _opencode_home(tmp_path)
@@ -1628,6 +1727,7 @@ def test_opencode_partial_restore_write_is_incomplete_and_leaves_no_temporary_fi
 # Leader 13723: an unset flag must prevent runtime even if a refusal regresses. Without the
 # flag, every kit command runs behind a PATH boundary whose setsid, unshare and nsenter only
 # record the attempt and fail, so no anchor, namespace, backend or CLI can start.
+@pytest.mark.invariant
 def test_kit_without_the_opt_in_runs_behind_a_boundary_that_cannot_launch(tmp_path, monkeypatch):
     seen = []
     def fake_run(argv, **kwargs):
@@ -1650,6 +1750,7 @@ def test_kit_without_the_opt_in_runs_behind_a_boundary_that_cannot_launch(tmp_pa
     assert seen[-1]["PATH"] == os.environ["PATH"]
 
 
+@pytest.mark.invariant
 def test_kit_starts_every_namespace_through_path_resolved_tools():
     """The boundary works only if the kit reaches setsid, unshare and nsenter through PATH:
     no absolute path to them, and setsid (resolved from the caller's PATH) starts the outer anchor."""
@@ -1660,6 +1761,7 @@ def test_kit_starts_every_namespace_through_path_resolved_tools():
     assert re.search(r"\n\s*setsid env -i [^\n]*\\\n\s*unshare --user --map-root-user --net", code)
 
 
+@pytest.mark.invariant
 def test_launch_guard_control_is_caught(tmp_path, monkeypatch):
     # In-memory control: a guard that doesn't refuse makes the boundary test fail.
     empty = tmp_path / "no-guard"
@@ -1685,6 +1787,7 @@ def _kept(directory):
     return sorted(p.name for p in directory.iterdir() if p.name.startswith(".opencode-"))
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("stage", [0, 1])
 def test_opencode_partial_write_with_failed_cleanup_is_incomplete_and_names_the_file(tmp_path, monkeypatch,
                                                                                     capsys, stage):
@@ -1717,6 +1820,7 @@ def test_opencode_partial_write_with_failed_cleanup_is_incomplete_and_names_the_
     assert path.read_bytes() == config_before
 
 
+@pytest.mark.invariant
 def test_opencode_failed_restore_with_failed_cleanup_is_incomplete_and_names_the_file(tmp_path, monkeypatch, capsys):
     root, path = _opencode_home(tmp_path)
     module = _helper_module()
@@ -1743,6 +1847,7 @@ def test_opencode_failed_restore_with_failed_cleanup_is_incomplete_and_names_the
     assert path.read_bytes() == config_before
 
 
+@pytest.mark.invariant
 def test_hidden_cleanup_failure_control_is_caught(tmp_path, monkeypatch, capsys):
     # In-memory control: ignoring kept files would report an unchanged refusal again.
     _opencode_control(tmp_path, monkeypatch, "        if config_changed or not restored or kept:\n",
@@ -1773,6 +1878,7 @@ def _opencode_setup_step(helper_code: int) -> subprocess.CompletedProcess:
                           env={"PATH": "/usr/bin:/bin"})
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("helper, code, prefix", [(0, 0, None), (1, 1, "incomplete:"), (2, 2, "refused:")])
 def test_up_keeps_the_opencode_helper_outcome(helper, code, prefix):
     result = _opencode_setup_step(helper)
@@ -1784,6 +1890,7 @@ def test_up_keeps_the_opencode_helper_outcome(helper, code, prefix):
         assert f"isolated-runtime-kit: {prefix}" in result.stderr and "helper: details" in result.stderr
 
 
+@pytest.mark.invariant
 def test_opencode_outcome_control_is_caught(tmp_path, monkeypatch):
     # In-memory control: routing the helper's incomplete outcome to refuse again is caught.
     _opencode_control(tmp_path, monkeypatch, '      1) incomplete "the OpenCode config setup did not finish cleanly',
@@ -1909,6 +2016,7 @@ def test_stub_script_serves_text_and_tool_call_turns_as_sse(tmp_path):
     _with_stub(_stub_module(), tmp_path, STUB_SCRIPT, _check_sse_turns)
 
 
+@pytest.mark.invariant
 def test_stub_script_log_keeps_turn_and_kind_but_no_text(tmp_path):
     _with_stub(_stub_module(), tmp_path, STUB_SCRIPT, _check_log)
 
@@ -1961,18 +2069,21 @@ def _bad_scripts():
     }
 
 
-@pytest.mark.parametrize("case", sorted(_bad_scripts()))
-def test_stub_script_refuses_a_malformed_script_before_serving(tmp_path, case, capsys):
-    module = _stub_module()
-    path = tmp_path / "stub-script.json"
-    content = _bad_scripts()[case]
-    path.write_bytes(content if isinstance(content, bytes) else content.encode())
-    with pytest.raises(module.ScriptError):
-        module.load_script(path)
-    bound = []
-    module.make_server = lambda *args: bound.append(args)  # main must refuse before it binds
-    assert module.main(["--port", "0", "--log", str(tmp_path / "log.jsonl"), "--script", str(path)]) == 2
-    assert bound == [] and "refused" in capsys.readouterr().err
+@pytest.mark.invariant
+def test_stub_script_refuses_a_malformed_script_before_serving(tmp_path_factory, capsys):
+    for case in sorted(_bad_scripts()):
+        tmp_path = tmp_path_factory.mktemp("case")
+        capsys.readouterr()
+        module = _stub_module()
+        path = tmp_path / "stub-script.json"
+        content = _bad_scripts()[case]
+        path.write_bytes(content if isinstance(content, bytes) else content.encode())
+        with pytest.raises(module.ScriptError):
+            module.load_script(path)
+        bound = []
+        module.make_server = lambda *args: bound.append(args)  # main must refuse before it binds
+        assert module.main(["--port", "0", "--log", str(tmp_path / "log.jsonl"), "--script", str(path)]) == 2
+        assert bound == [] and "refused" in capsys.readouterr().err
 
 
 def test_stub_script_accepts_the_limits(tmp_path):
@@ -1992,6 +2103,7 @@ _STUB_CONTROLS = {
 }
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("control", sorted(_STUB_CONTROLS))
 def test_stub_script_controls_are_caught(tmp_path, control):
     old, new = _STUB_CONTROLS[control]
@@ -2070,6 +2182,7 @@ SOURCE_REFUSALS = ["missing", "symlink", "directory", "fifo", "oversized", "nan"
                    "deep_nesting"]
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("case", SOURCE_REFUSALS)
 def test_stub_script_source_is_refused_without_blocking(tmp_path, monkeypatch, case):
     import threading
@@ -2089,11 +2202,13 @@ def test_stub_script_source_is_refused_without_blocking(tmp_path, monkeypatch, c
     assert result == [2]
 
 
+@pytest.mark.invariant
 def test_stub_script_source_accepts_a_valid_script(tmp_path, monkeypatch):
     module, _root = _stub_kit(tmp_path, monkeypatch)
     assert _helper_call(module, "stub_script_check_source", _stub_source(tmp_path, "valid")) == 0
 
 
+@pytest.mark.invariant
 def test_stub_script_copy_is_private_and_recorded(tmp_path, monkeypatch, capsys):
     import hashlib
     module, root = _stub_kit(tmp_path, monkeypatch)
@@ -2109,45 +2224,55 @@ def test_stub_script_copy_is_private_and_recorded(tmp_path, monkeypatch, capsys)
     assert capsys.readouterr().out.strip() == expected
 
 
-@pytest.mark.parametrize("case", ["existing_copy", "existing_digest", "state_symlink", "no_state", "nan"])
-def test_stub_script_copy_refusals_keep_what_is_there(tmp_path, monkeypatch, case):
-    module, root = _stub_kit(tmp_path, monkeypatch)
-    source = _stub_source(tmp_path, "nan" if case == "nan" else "valid")
-    state = root / "state"
-    if case == "existing_copy":
-        (state / "stub-script.json").write_text("other")
-    elif case == "existing_digest":
-        (state / "stub-script.sha256").write_text("other")
-    elif case in ("state_symlink", "no_state"):
-        state.rmdir()
-        if case == "state_symlink":
-            (tmp_path / "elsewhere").mkdir()
-            state.symlink_to(tmp_path / "elsewhere")
-    before = {p.name: p.read_bytes() for p in state.iterdir()} if state.is_dir() else None
-    assert _helper_call(module, "stub_script", root, source) == 2
-    after = {p.name: p.read_bytes() for p in state.iterdir()} if state.is_dir() else None
-    assert after == before
-    if case == "state_symlink":
-        assert list((tmp_path / "elsewhere").iterdir()) == []
+@pytest.mark.invariant
+def test_stub_script_copy_refusals_keep_what_is_there(tmp_path_factory, monkeypatch):
+    case_cases = ["existing_copy", "existing_digest", "state_symlink", "no_state", "nan"]
+    for case in case_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with monkeypatch.context() as patch:
+            module, root = _stub_kit(tmp_path, patch)
+            source = _stub_source(tmp_path, "nan" if case == "nan" else "valid")
+            state = root / "state"
+            if case == "existing_copy":
+                (state / "stub-script.json").write_text("other")
+            elif case == "existing_digest":
+                (state / "stub-script.sha256").write_text("other")
+            elif case in ("state_symlink", "no_state"):
+                state.rmdir()
+                if case == "state_symlink":
+                    (tmp_path / "elsewhere").mkdir()
+                    state.symlink_to(tmp_path / "elsewhere")
+            before = {p.name: p.read_bytes() for p in state.iterdir()} if state.is_dir() else None
+            assert _helper_call(module, "stub_script", root, source) == 2
+            after = {p.name: p.read_bytes() for p in state.iterdir()} if state.is_dir() else None
+            assert after == before
+            if case == "state_symlink":
+                assert list((tmp_path / "elsewhere").iterdir()) == []
 
 
-@pytest.mark.parametrize("failing", [1, 2])  # the copy write, or the digest write after the copy
-def test_stub_script_failed_write_removes_only_its_own_files(tmp_path, monkeypatch, capsys, failing):
-    module, root = _stub_kit(tmp_path, monkeypatch)
-    calls = []
+@pytest.mark.invariant
+def test_stub_script_failed_write_removes_only_its_own_files(tmp_path_factory, monkeypatch, capsys):
+    failing_cases = [1, 2]
+    for failing in failing_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        capsys.readouterr()
+        with monkeypatch.context() as patch:
+            module, root = _stub_kit(tmp_path, patch)
+            calls = []
 
-    def write(fd, data):
-        calls.append(fd)
-        if len(calls) == failing:
-            raise OSError(28, "No space left on device")
-        return os.write(fd, data)
-    module["_write"] = write
-    assert _helper_call(module, "stub_script", root, _stub_source(tmp_path, "valid")) == 2
-    assert list((root / "state").iterdir()) == []
-    err = capsys.readouterr().err
-    assert "nothing was kept" in err and "incomplete" not in err
+            def write(fd, data):
+                calls.append(fd)
+                if len(calls) == failing:
+                    raise OSError(28, "No space left on device")
+                return os.write(fd, data)
+            module["_write"] = write
+            assert _helper_call(module, "stub_script", root, _stub_source(tmp_path, "valid")) == 2
+            assert list((root / "state").iterdir()) == []
+            err = capsys.readouterr().err
+            assert "nothing was kept" in err and "incomplete" not in err
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("change", ["replaced_file", "replaced_symlink", "uncertain"])
 def test_stub_script_failed_write_keeps_a_replaced_or_uncertain_file(tmp_path, monkeypatch, capsys, change):
     module, root = _stub_kit(tmp_path, monkeypatch)
@@ -2177,6 +2302,7 @@ def test_stub_script_failed_write_keeps_a_replaced_or_uncertain_file(tmp_path, m
         assert copy.read_text() == "someone else"
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("tamper", ["changed_copy", "copy_symlink", "digest_missing", "copy_missing",
                                     "digest_symlink"])
 def test_stub_script_verify_refuses_an_unproved_copy(tmp_path, monkeypatch, tamper):
@@ -2198,6 +2324,7 @@ def test_stub_script_verify_refuses_an_unproved_copy(tmp_path, monkeypatch, tamp
     assert _helper_call(module, "stub_script_verify", root) == 2
 
 
+@pytest.mark.invariant
 def test_stub_script_verify_without_a_script_passes_and_prints_nothing(tmp_path, monkeypatch, capsys):
     module, root = _stub_kit(tmp_path, monkeypatch)
     assert _helper_call(module, "stub_script_verify", root) == 0
@@ -2216,19 +2343,26 @@ def _kit_step(start: str, end: str, body: list[str]) -> subprocess.CompletedProc
                           env={"PATH": "/usr/bin:/bin"})
 
 
-@pytest.mark.parametrize("helper, code, prefix", [(0, 0, None), (1, 1, "incomplete:"), (2, 2, "refused:"),
-                                                  (7, 1, "failed:")])
-def test_stub_script_up_copy_step_keeps_the_helper_outcome(helper, code, prefix):
-    result = _kit_step("  if [[ -n \"$STUB_SCRIPT\" ]]; then  # #912: the stub serves only this private",
-                       "\n  fi\n", [f"kitpy() {{ echo 'helper: details' >&2; return {helper}; }}",
-                                    "ROOT=/nonexistent/kit STUB_SCRIPT=/nonexistent/script.json", "  fi"])
-    assert result.returncode == code, result.stderr
-    if prefix is None:
-        assert result.stdout.strip() == "continued"
-    else:
-        assert "continued" not in result.stdout and f"isolated-runtime-kit: {prefix}" in result.stderr
+@pytest.mark.invariant
+def test_stub_script_up_copy_step_keeps_the_helper_outcome():
+    cases = [
+        (0, 0, None),
+        (1, 1, "incomplete:"),
+        (2, 2, "refused:"),
+        (7, 1, "failed:"),
+    ]
+    for helper, code, prefix in cases:
+        result = _kit_step("  if [[ -n \"$STUB_SCRIPT\" ]]; then  # #912: the stub serves only this private",
+                           "\n  fi\n", [f"kitpy() {{ echo 'helper: details' >&2; return {helper}; }}",
+                                        "ROOT=/nonexistent/kit STUB_SCRIPT=/nonexistent/script.json", "  fi"])
+        assert result.returncode == code, result.stderr
+        if prefix is None:
+            assert result.stdout.strip() == "continued"
+        else:
+            assert "continued" not in result.stdout and f"isolated-runtime-kit: {prefix}" in result.stderr
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("with_copy", [True, False])
 def test_stub_script_spawn_passes_the_copy_only_when_it_exists(tmp_path, with_copy):
     root = tmp_path / "kit"
@@ -2241,6 +2375,7 @@ def test_stub_script_spawn_passes_the_copy_only_when_it_exists(tmp_path, with_co
     assert result.returncode == 0 and result.stdout.splitlines()[0] == expected, result.stderr
 
 
+@pytest.mark.invariant
 def test_stub_script_kit_up_refuses_a_malformed_script_before_creating_anything(tmp_path):
     source = _stub_source(tmp_path, "nan")
     result = _kit("up", "--root", str(tmp_path / "kit"), "--provider", "claude-code", "--cli", str(FAKE_CLI),
@@ -2250,6 +2385,7 @@ def test_stub_script_kit_up_refuses_a_malformed_script_before_creating_anything(
     assert not (tmp_path / "kit").exists()
 
 
+@pytest.mark.invariant
 def test_stub_script_kit_status_refuses_the_option(tmp_path):
     root = tmp_path / "kit"
     root.mkdir()
@@ -2269,6 +2405,7 @@ _KIT_STUB_CONTROLS = {
 }
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("control", sorted(_KIT_STUB_CONTROLS))
 def test_stub_script_kit_controls_are_caught(tmp_path, monkeypatch, capsys, control):
     import hashlib
@@ -2343,6 +2480,7 @@ def _capture_root(tmp_path, monkeypatch, case):
     return root
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("case", ["absent_to_invalid", "valid_to_tampered"])
 def test_stub_script_change_during_capture_publishes_nothing(tmp_path, monkeypatch, case):
     root = _capture_root(tmp_path, monkeypatch, case)
@@ -2354,20 +2492,24 @@ def test_stub_script_change_during_capture_publishes_nothing(tmp_path, monkeypat
     assert sorted(p.name for p in (root / "evidence.d").iterdir()) == ["0" * 16]  # the new attempt is removed
 
 
-@pytest.mark.parametrize("case", ["absent", "valid"])
-def test_stub_script_capture_publishes_truthful_evidence(tmp_path, monkeypatch, case):
-    root = _capture_root(tmp_path, monkeypatch, case)
-    result = _capture_harness(root, case)
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    published = root / "evidence"
-    assert os.readlink(published) != "evidence.d/" + "0" * 16
-    manifest = (published / "MANIFEST.sha256").read_text()
-    if case == "absent":
-        assert not (published / "stub-script.sha256").exists() and "stub-script.sha256" not in manifest
-    else:
-        recorded = (root / "state" / "stub-script.sha256").read_text()
-        assert (published / "stub-script.sha256").read_text() == recorded
-        assert "stub-script.sha256" in manifest
+@pytest.mark.invariant
+def test_stub_script_capture_publishes_truthful_evidence(tmp_path_factory, monkeypatch):
+    case_cases = ["absent", "valid"]
+    for case in case_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with monkeypatch.context() as patch:
+            root = _capture_root(tmp_path, patch, case)
+            result = _capture_harness(root, case)
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            published = root / "evidence"
+            assert os.readlink(published) != "evidence.d/" + "0" * 16
+            manifest = (published / "MANIFEST.sha256").read_text()
+            if case == "absent":
+                assert not (published / "stub-script.sha256").exists() and "stub-script.sha256" not in manifest
+            else:
+                recorded = (root / "state" / "stub-script.sha256").read_text()
+                assert (published / "stub-script.sha256").read_text() == recorded
+                assert "stub-script.sha256" in manifest
 
 
 def _final_check_step() -> subprocess.CompletedProcess:
@@ -2384,6 +2526,7 @@ def _final_check_step() -> subprocess.CompletedProcess:
                           env={"PATH": "/usr/bin:/bin", "ROOT": "/nonexistent/kit"})
 
 
+@pytest.mark.invariant
 def test_stub_script_final_check_keeps_the_verifier_status():
     # A refusing verifier must stop capture before its manifest, even when no script was in
     # use (an empty expected digest).
@@ -2391,6 +2534,7 @@ def test_stub_script_final_check_keeps_the_verifier_status():
     assert result.stdout.split() == ["step-failed"], result.stdout
 
 
+@pytest.mark.invariant
 def test_stub_script_capture_status_control_is_caught(tmp_path, monkeypatch):
     # In-memory control: restoring the comparison that discards the verifier status is caught.
     import hashlib
@@ -2436,6 +2580,7 @@ def _crash_model(tmp_path, *, readable=True, lookup=None):
     return module, procs, events
 
 
+@pytest.mark.invariant
 def test_model_crash_kills_the_proved_cli_then_records_the_proved_exit(tmp_path):
     module, procs, events = _crash_model(tmp_path)
     module["crash"](str(tmp_path), "cli")
@@ -2445,34 +2590,42 @@ def test_model_crash_kills_the_proved_cli_then_records_the_proved_exit(tmp_path)
     assert stat.S_IMODE(marker.stat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize("role", ["stub", "backend", "tmux", "inner", "outer", "launcher", "helper"])
-def test_model_crash_is_only_for_the_cli_role(tmp_path, role):
-    module, _procs, events = _crash_model(tmp_path)
-    with pytest.raises(SystemExit) as refused:
-        module["crash"](str(tmp_path), role)
-    assert refused.value.code == 2 and events == [] and not (tmp_path / "state" / "crash.json").exists()
+@pytest.mark.invariant
+def test_model_crash_is_only_for_the_cli_role(tmp_path_factory):
+    role_cases = ["stub", "backend", "tmux", "inner", "outer", "launcher", "helper"]
+    for role in role_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        module, _procs, events = _crash_model(tmp_path)
+        with pytest.raises(SystemExit) as refused:
+            module["crash"](str(tmp_path), role)
+        assert refused.value.code == 2 and events == [] and not (tmp_path / "state" / "crash.json").exists()
 
 
-@pytest.mark.parametrize("fault", ["start", "argv", "parent", "no_pidfd", "gone_at_open", "unrecorded"])
-def test_model_crash_refuses_before_any_signal(tmp_path, monkeypatch, fault):
-    module, procs, events = _crash_model(tmp_path, lookup=ProcessLookupError() if fault == "gone_at_open" else None)
-    if fault == "start":
-        procs["cli"]["start"] = "1106" + "0"
-    elif fault == "argv":
-        procs["cli"]["argv"] = "0" * 64
-    elif fault == "parent":
-        procs["cli"]["ppid"] = 104
-    elif fault == "no_pidfd":
-        monkeypatch.setenv("RUNTIME_KIT_TEST_NO_PIDFD", "1")
-    elif fault == "unrecorded":
-        del procs["cli"]
-    with pytest.raises(SystemExit) as refused:
-        module["crash"](str(tmp_path), "cli")
-    assert refused.value.code in (2, 3, 4)
-    assert not any(event[0] == "signal" for event in events)
-    assert not (tmp_path / "state" / "crash.json").exists()
+@pytest.mark.invariant
+def test_model_crash_refuses_before_any_signal(tmp_path_factory, monkeypatch):
+    fault_cases = ["start", "argv", "parent", "no_pidfd", "gone_at_open", "unrecorded"]
+    for fault in fault_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with monkeypatch.context() as patch:
+            module, procs, events = _crash_model(tmp_path, lookup=ProcessLookupError() if fault == "gone_at_open" else None)
+            if fault == "start":
+                procs["cli"]["start"] = "1106" + "0"
+            elif fault == "argv":
+                procs["cli"]["argv"] = "0" * 64
+            elif fault == "parent":
+                procs["cli"]["ppid"] = 104
+            elif fault == "no_pidfd":
+                patch.setenv("RUNTIME_KIT_TEST_NO_PIDFD", "1")
+            elif fault == "unrecorded":
+                del procs["cli"]
+            with pytest.raises(SystemExit) as refused:
+                module["crash"](str(tmp_path), "cli")
+            assert refused.value.code in (2, 3, 4)
+            assert not any(event[0] == "signal" for event in events)
+            assert not (tmp_path / "state" / "crash.json").exists()
 
 
+@pytest.mark.invariant
 def test_model_crash_without_a_proved_exit_records_nothing(tmp_path):
     module, _procs, events = _crash_model(tmp_path, readable=False)
     with pytest.raises(SystemExit) as incomplete:
@@ -2482,20 +2635,24 @@ def test_model_crash_without_a_proved_exit_records_nothing(tmp_path):
     assert not (tmp_path / "state" / "crash.json").exists()
 
 
-@pytest.mark.parametrize("existing", ["file", "symlink"])
-def test_model_crash_refuses_while_a_crash_is_recorded(tmp_path, existing):
-    module, _procs, events = _crash_model(tmp_path)
-    marker = tmp_path / "state" / "crash.json"
-    if existing == "file":
-        marker.write_text("{}")
-    else:
-        marker.symlink_to(tmp_path / "elsewhere")
-    with pytest.raises(SystemExit) as refused:
-        module["crash"](str(tmp_path), "cli")
-    assert refused.value.code == 2 and events == []
-    assert not (tmp_path / "elsewhere").exists()
+@pytest.mark.invariant
+def test_model_crash_refuses_while_a_crash_is_recorded(tmp_path_factory):
+    existing_cases = ["file", "symlink"]
+    for existing in existing_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        module, _procs, events = _crash_model(tmp_path)
+        marker = tmp_path / "state" / "crash.json"
+        if existing == "file":
+            marker.write_text("{}")
+        else:
+            marker.symlink_to(tmp_path / "elsewhere")
+        with pytest.raises(SystemExit) as refused:
+            module["crash"](str(tmp_path), "cli")
+        assert refused.value.code == 2 and events == []
+        assert not (tmp_path / "elsewhere").exists()
 
 
+@pytest.mark.invariant
 def test_model_crash_exit_wait_uses_the_pidfd(tmp_path):
     module = _helper_module()
     read, write = os.pipe()
@@ -2508,11 +2665,13 @@ def test_model_crash_exit_wait_uses_the_pidfd(tmp_path):
         os.close(write)
 
 
+@pytest.mark.invariant
 def test_crash_kit_refuses_without_a_kit_root(tmp_path):
     result = _kit("crash", "--root", str(tmp_path / "kit"), "--role", "cli")
     assert result.returncode == 2 and "not a kit root" in result.stderr
 
 
+@pytest.mark.invariant
 def test_crash_kit_refuses_another_role_and_role_elsewhere(tmp_path):
     root = tmp_path / "kit"
     root.mkdir()
@@ -2545,45 +2704,60 @@ def _relaunch_db(tmp_path, *, mode="resume", options=None, provider="opencode-cl
     return root
 
 
+@pytest.mark.invariant
 def test_model_saved_session_is_the_exact_resumable_opencode_session(tmp_path, capsys):
     root = _relaunch_db(tmp_path)
     _helper_module()["saved_session"](str(root))
     assert capsys.readouterr().out.strip() == SAVED_SES
 
 
-@pytest.mark.parametrize("case", ["plain_mode", "no_id", "short_id", "uuid", "other_provider", "no_slot", "string_options"])
-def test_model_saved_session_refuses_anything_else(tmp_path, case):
-    kwargs = {"plain_mode": {"mode": "plain"}, "no_id": {"options": {}}, "short_id": {"options": {"session_id": "ses_abc"}},
-              "uuid": {"options": {"session_id": "6f1c2b8e-4d3a-4b7f-9c2e-1a2b3c4d5e6f"}},
-              "other_provider": {"provider": "claude-code"}, "no_slot": {"slot": 8},
-              "string_options": {"options": "ses_x"}}[case]
-    root = _relaunch_db(tmp_path, **kwargs)
-    with pytest.raises(SystemExit) as refused:
-        _helper_module()["saved_session"](str(root))
-    assert refused.value.code == 2
-
-
-@pytest.mark.parametrize("state", ["file", "symlink", "missing", "directory"])
-def test_model_crash_clear_removes_only_its_own_marker(tmp_path, state):
-    (tmp_path / "state").mkdir()
-    marker = tmp_path / "state" / "crash.json"
-    target = tmp_path / "elsewhere"
-    target.write_text("keep")
-    if state == "file":
-        marker.write_text("{}")
-    elif state == "symlink":
-        marker.symlink_to(target)
-    elif state == "directory":
-        marker.mkdir()
-    module = _helper_module()
-    if state == "file":
-        module["crash_clear"](str(tmp_path))
-        assert not marker.exists()
-    else:
+@pytest.mark.invariant
+def test_model_saved_session_refuses_anything_else(tmp_path_factory):
+    case_cases = [
+        "plain_mode",
+        "no_id",
+        "short_id",
+        "uuid",
+        "other_provider",
+        "no_slot",
+        "string_options",
+    ]
+    for case in case_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        kwargs = {"plain_mode": {"mode": "plain"}, "no_id": {"options": {}}, "short_id": {"options": {"session_id": "ses_abc"}},
+                  "uuid": {"options": {"session_id": "6f1c2b8e-4d3a-4b7f-9c2e-1a2b3c4d5e6f"}},
+                  "other_provider": {"provider": "claude-code"}, "no_slot": {"slot": 8},
+                  "string_options": {"options": "ses_x"}}[case]
+        root = _relaunch_db(tmp_path, **kwargs)
         with pytest.raises(SystemExit) as refused:
-            module["crash_clear"](str(tmp_path))
+            _helper_module()["saved_session"](str(root))
         assert refused.value.code == 2
-        assert target.read_text() == "keep" and (state == "missing" or os.path.lexists(marker))
+
+
+@pytest.mark.invariant
+def test_model_crash_clear_removes_only_its_own_marker(tmp_path_factory):
+    state_cases = ["file", "symlink", "missing", "directory"]
+    for state in state_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        (tmp_path / "state").mkdir()
+        marker = tmp_path / "state" / "crash.json"
+        target = tmp_path / "elsewhere"
+        target.write_text("keep")
+        if state == "file":
+            marker.write_text("{}")
+        elif state == "symlink":
+            marker.symlink_to(target)
+        elif state == "directory":
+            marker.mkdir()
+        module = _helper_module()
+        if state == "file":
+            module["crash_clear"](str(tmp_path))
+            assert not marker.exists()
+        else:
+            with pytest.raises(SystemExit) as refused:
+                module["crash_clear"](str(tmp_path))
+            assert refused.value.code == 2
+            assert target.read_text() == "keep" and (state == "missing" or os.path.lexists(marker))
 
 
 def _relaunch_step(tmp_path, *, marker=True, gone=0, saved=(SAVED_SES, SAVED_SES), launch=0, registration=0, clear=0):
@@ -2618,6 +2792,7 @@ await_registration() {{ call await_registration; return {registration}; }}
     return result, calls
 
 
+@pytest.mark.invariant
 def test_relaunch_consumes_the_marker_only_after_every_proof(tmp_path):
     result, calls = _relaunch_step(tmp_path)
     assert result.returncode == 0 and "continued" in result.stdout, result.stderr
@@ -2625,20 +2800,29 @@ def test_relaunch_consumes_the_marker_only_after_every_proof(tmp_path):
                      "relaunch_slot", "record_cli_pane", "await_registration", "slot_session", "kitpy crash-clear"]
 
 
-@pytest.mark.parametrize("case, code, last", [
-    ("no_marker", 2, None), ("cli_running", 2, "kitpy gone"), ("no_saved", 2, "slot_session"),
-    ("launch_failed", 1, "relaunch_slot"), ("registration_failed", 1, "await_registration"),
-    ("other_session", 2, "slot_session"), ("clear_failed", 1, "kitpy crash-clear")])
-def test_relaunch_stops_before_consuming_the_marker(tmp_path, case, code, last):
-    kwargs = {"no_marker": {"marker": False}, "cli_running": {"gone": 1}, "no_saved": {"saved": ("",)},
-              "launch_failed": {"launch": 1}, "registration_failed": {"registration": 1},
-              "other_session": {"saved": (SAVED_SES, "ses_" + "Z" * 26)}, "clear_failed": {"clear": 1}}[case]
-    result, calls = _relaunch_step(tmp_path, **kwargs)
-    assert result.returncode == code and "continued" not in result.stdout, result.stderr
-    assert (calls[-1] if calls else None) == last
-    assert case == "clear_failed" or "kitpy crash-clear" not in calls
+@pytest.mark.invariant
+def test_relaunch_stops_before_consuming_the_marker(tmp_path_factory):
+    cases = [
+        ("no_marker", 2, None),
+        ("cli_running", 2, "kitpy gone"),
+        ("no_saved", 2, "slot_session"),
+        ("launch_failed", 1, "relaunch_slot"),
+        ("registration_failed", 1, "await_registration"),
+        ("other_session", 2, "slot_session"),
+        ("clear_failed", 1, "kitpy crash-clear"),
+    ]
+    for case, code, last in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        kwargs = {"no_marker": {"marker": False}, "cli_running": {"gone": 1}, "no_saved": {"saved": ("",)},
+                  "launch_failed": {"launch": 1}, "registration_failed": {"registration": 1},
+                  "other_session": {"saved": (SAVED_SES, "ses_" + "Z" * 26)}, "clear_failed": {"clear": 1}}[case]
+        result, calls = _relaunch_step(tmp_path, **kwargs)
+        assert result.returncode == code and "continued" not in result.stdout, result.stderr
+        assert (calls[-1] if calls else None) == last
+        assert case == "clear_failed" or "kitpy crash-clear" not in calls
 
 
+@pytest.mark.invariant
 def test_up_keeps_the_private_tmux_server_when_its_sessions_end():
     up = KIT.read_text()
     up = up[up.index("\nup() {"):]
@@ -2646,6 +2830,7 @@ def test_up_keeps_the_private_tmux_server_when_its_sessions_end():
     assert keep < up.index("kill-session -t '=kit-probe'")
 
 
+@pytest.mark.invariant
 def test_relaunch_kit_refuses_without_a_crash(tmp_path):
     missing = _kit("relaunch", "--root", str(tmp_path / "kit"))
     assert missing.returncode == 2 and "not a kit root" in missing.stderr
@@ -2698,39 +2883,58 @@ def _registration_proof(tmp_path):
     return 0
 
 
+@pytest.mark.invariant
 def test_registration_proof_accepts_the_current_connected_mcp_member(tmp_path, capsys):
     _registration_db(tmp_path, rows=[{}])
     assert _registration_proof(tmp_path) == 0
     assert json.loads(capsys.readouterr().out)["bound_pane_pid"] == 206
 
 
-@pytest.mark.parametrize("case", [
-    "no_rows", "old_start", "old_pid_pair", "disconnected", "not_mcp", "other_provider", "other_slot", "closed",
-    "binding_other_start", "binding_other_slot", "binding_other_pid", "no_binding"])
-def test_registration_proof_waits_for_anything_but_the_current_member(tmp_path, case):
-    # old_start is V1's stale pair: the session and its binding both carry the old start of the same pid.
-    rows = {"no_rows": [], "old_start": [{"start": "OLD"}], "old_pid_pair": [{"pid": 106, "start": "OLD"}],
-            "disconnected": [{"status": "disconnected"}], "not_mcp": [{"source": "terminal"}],
-            "other_provider": [{"provider": "claude-code"}], "other_slot": [{"slot": 8}],
-            "closed": [{"closed": "2026-11-16 02:00:00"}]}.get(case, [{}])
-    bindings = {"old_start": [{"start": "OLD"}], "old_pid_pair": [{"pid": 106, "start": "OLD"}],
-                "binding_other_start": [{"start": "OLD"}], "binding_other_slot": [{"slot": 8}],
-                "binding_other_pid": [{"pid": 106}], "no_binding": []}.get(case)
-    _registration_db(tmp_path, rows=rows, bindings=bindings)
-    assert _registration_proof(tmp_path) == 1
+@pytest.mark.invariant
+def test_registration_proof_waits_for_anything_but_the_current_member(tmp_path_factory):
+    case_cases = [
+        "no_rows",
+        "old_start",
+        "old_pid_pair",
+        "disconnected",
+        "not_mcp",
+        "other_provider",
+        "other_slot",
+        "closed",
+        "binding_other_start",
+        "binding_other_slot",
+        "binding_other_pid",
+        "no_binding",
+    ]
+    for case in case_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        # old_start is V1's stale pair: the session and its binding both carry the old start of the same pid.
+        rows = {"no_rows": [], "old_start": [{"start": "OLD"}], "old_pid_pair": [{"pid": 106, "start": "OLD"}],
+                "disconnected": [{"status": "disconnected"}], "not_mcp": [{"source": "terminal"}],
+                "other_provider": [{"provider": "claude-code"}], "other_slot": [{"slot": 8}],
+                "closed": [{"closed": "2026-11-16 02:00:00"}]}.get(case, [{}])
+        bindings = {"old_start": [{"start": "OLD"}], "old_pid_pair": [{"pid": 106, "start": "OLD"}],
+                    "binding_other_start": [{"start": "OLD"}], "binding_other_slot": [{"slot": 8}],
+                    "binding_other_pid": [{"pid": 106}], "no_binding": []}.get(case)
+        _registration_db(tmp_path, rows=rows, bindings=bindings)
+        assert _registration_proof(tmp_path) == 1
 
 
+@pytest.mark.invariant
 def test_registration_proof_ignores_an_old_pane_row_beside_the_current_one(tmp_path):
     _registration_db(tmp_path, rows=[{"pid": 106, "start": "OLD"}, {}],
                      bindings=[{"pid": 106, "start": "OLD"}, {}])
     assert _registration_proof(tmp_path) == 0
 
 
-@pytest.mark.parametrize("case", ["no_processes", "no_cli_record", "bad_launch", "no_provider"])
-def test_registration_proof_refuses_malformed_state(tmp_path, case):
-    _registration_db(tmp_path, rows=[{}], processes=case != "no_processes", cli=None if case == "no_cli_record" else ("206", "NEW"),
-                     launch="{" if case == "bad_launch" else None, provider=None if case == "no_provider" else "opencode-cli")
-    assert _registration_proof(tmp_path) == 2
+@pytest.mark.invariant
+def test_registration_proof_refuses_malformed_state(tmp_path_factory):
+    case_cases = ["no_processes", "no_cli_record", "bad_launch", "no_provider"]
+    for case in case_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        _registration_db(tmp_path, rows=[{}], processes=case != "no_processes", cli=None if case == "no_cli_record" else ("206", "NEW"),
+                         launch="{" if case == "bad_launch" else None, provider=None if case == "no_provider" else "opencode-cli")
+        assert _registration_proof(tmp_path) == 2
 
 
 def _await_step(tmp_path, proofs, deadline=4):
@@ -2765,18 +2969,21 @@ registration_row() {{ echo "registration_row must not decide the proof" >&2; ret
     return result, (calls.read_text().split() if calls.exists() else [])
 
 
+@pytest.mark.invariant
 def test_await_registration_keeps_polling_past_old_rows_until_the_current_proof(tmp_path):
     result, calls = _await_step(tmp_path, [1, 1, 0])
     assert result.returncode == 0 and "PROVED" in result.stdout, result.stderr
     assert calls == ["registration-proof", "registration-proof", "registration-proof", "refresh"]
 
 
+@pytest.mark.invariant
 def test_await_registration_fails_when_the_current_member_never_registers(tmp_path):
     result, calls = _await_step(tmp_path, [1], deadline=1)
     assert result.returncode == 1 and "PROVED" not in result.stdout
     assert "did not register" in result.stderr and "refresh" not in calls
 
 
+@pytest.mark.invariant
 def test_await_registration_refuses_malformed_state(tmp_path):
     result, calls = _await_step(tmp_path, [2])
     assert result.returncode == 2 and "PROVED" not in result.stdout and calls == ["registration-proof"]
