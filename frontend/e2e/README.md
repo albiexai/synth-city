@@ -12,6 +12,14 @@ The E2E journeys drive the built Deck UI in Chromium against one isolated Deck i
 | `@pending` | A journey under development. Run the optional `pending` lane to see its results. |
 | Instance | The backend and the built UI that `scripts/e2e-instance.sh` starts. |
 
+## Feature map
+
+Update [`feature-map.json`](feature-map.json) when a feature directory, route pattern in `src/App.tsx`, or `NativeSurface` changes. Use the full route pattern, including parent paths for nested routes. An index route uses its parent's pattern. Name specs relative to `frontend/e2e`, for example `lane-a/work-list.spec.ts`.
+
+Use `gap` to describe missing coverage tracked under #1579. An entry may include active specs and a gap when those specs cover only part of the flow. A redirect or navigation test can cover a route without covering the destination's main action.
+
+The required `e2e` job checks the map against the candidate source and the active journey manifest. It rejects missing or stale entries and specs absent from the active collection.
+
 ## The isolated instance
 
 `scripts/e2e-instance.sh` does these steps:
