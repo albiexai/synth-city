@@ -85,16 +85,18 @@ async def get_raw_file_content(path: str = Query(..., description="File path to 
     claude_json = get_user_home() / ".claude.json"
     try:
         allowed = allowed_path(path, files=listed)
-        allowed_path(str(allowed), files=[] if claude_json.is_symlink() else [claude_json],
-                     roots=[get_user_home() / ".claude", *projects], suffixes=(".json", ".md"))
+        checked = allowed_path(str(allowed), files=[] if claude_json.is_symlink() else [claude_json],
+                               roots=[get_user_home() / ".claude", *projects], suffixes=(".json", ".md"))
     except PathNotAllowed:
         raise HTTPException(status_code=403, detail="path_not_allowed") from None
-    # Open the viewer's own listed path, never the request string (it is the same file, by real path).
-    path = next(item for item in listed if real_path(item) == allowed)
+    # The viewer shows its own listed name, never the request string, and opens the checked file itself, so the file
+    # opened is the file authorized (#1738 review).
+    listed_name = next(item for item in listed if real_path(item) == allowed)
     try:
-        content_data = config_service.get_file_content(path)
+        content_data = config_service.get_file_content(str(checked))
         if content_data is None:
             raise HTTPException(status_code=404, detail="File not found")
+        content_data["path"] = listed_name
         return RawFileContent(**content_data)
     except HTTPException:
         raise

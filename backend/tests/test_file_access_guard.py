@@ -110,6 +110,13 @@ async def test_memory_routes_stay_inside_memory_files(client, homes, tmp_path, m
     listed = await client.get(f"{API}/memory/rules", params={"project_path": str(project)})
     planted = await client.post(f"{API}/memory/rules", params={"project_path": str(project)},
                                 json={"name": "../../planted", "content": "x"})
+    linked_project = homes.controller / "linked-project"
+    (linked_project / ".claude").mkdir(parents=True)
+    (linked_project / ".claude" / "rules").symlink_to(tmp_path)  # second review: the folder itself must stay inside
+    await client.post(f"{API}/projects", json={"name": "q", "path": str(linked_project)})
+    linked = await client.get(f"{API}/memory/rules", params={"project_path": str(linked_project)})
+    into_link = await client.post(f"{API}/memory/rules", params={"project_path": str(linked_project)},
+                                  json={"name": "planted2", "content": "x"})
 
     assert read.status_code == 200 and read.json()["content"].startswith("# memory")
     assert [escape.status_code, write.status_code] == [403, 403]
@@ -124,6 +131,8 @@ async def test_memory_routes_stay_inside_memory_files(client, homes, tmp_path, m
     assert unregistered.status_code == 403
     assert listed.status_code == 200 and listed.json()["rules"] == [] and "private notes" not in listed.text
     assert planted.status_code == 400 and not (project / "planted.md").exists()
+    assert linked.json()["rules"] == [] and "private notes" not in linked.text
+    assert into_link.status_code == 400 and not (tmp_path / "planted2.md").exists()
 
 
 @pytest.mark.asyncio
@@ -133,7 +142,20 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     (commands / "ok.md").write_text("---\ndescription: ok\n---\nBody\n")
     (homes.controller / "elsewhere.md").write_text("elsewhere body\n")
     (commands / "link.md").symlink_to(homes.controller / "elsewhere.md")
-    (homes.controller / ".claude" / "settings.json").write_text('{"secret": "value"}')
+    plugin = homes.controller / ".claude" / "plugins" / "cache" / "p"
+    (plugin / "commands").mkdir(parents=True)
+    (plugin / "commands" / "fine.md").write_text("plugin body\n")
+    (plugin / "commands" / "leak.md").symlink_to(homes.controller / "elsewhere.md")
+    (plugin.parent.parent / "installed_plugins.json").write_text(
+        '{"plugins": {"p@m": [{"installPath": "%s"}]}}' % plugin)
+    (homes.controller / ".claude" / "settings.json").write_text('{"secret": "value", "enabledPlugins": {"p@m": true}}')
+    outside_commands = homes.controller / "outside-commands"
+    outside_commands.mkdir()
+    (outside_commands / "x.md").write_text("outside folder body\n")
+    project = homes.controller / "project"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude" / "commands").symlink_to(outside_commands)  # the folder itself leaves the project
+    await client.post(f"{API}/projects", json={"name": "p", "path": str(project)})
 
     victim = homes.controller / ".claude" / "victim.md"
     victim.write_text("keep\n")
@@ -141,6 +163,8 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     ok = await client.get(f"{API}/commands/user/ok.md")
     listing = await client.get(f"{API}/commands")
     via_link = await client.get(f"{API}/commands/user/link.md")
+    plugin_link = await client.get(f"{API}/commands/plugin:p/commands%2Fleak.md")
+    in_project = await client.get(f"{API}/commands", params={"project_path": str(project)})
     unregistered = await client.get(f"{API}/commands", params={"project_path": str(homes.controller)})
     escape = await client.get(f"{API}/commands/user/..%2Fsettings.json")
     update = await client.put(f"{API}/commands/user/..%2Fvictim.md", json={"content": "overwritten"})
@@ -150,6 +174,9 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     assert ok.status_code == 200
     # V1 review: a symlink out of the folder is neither listed nor read, and a project must be registered
     assert "elsewhere body" not in listing.text and via_link.status_code == 404
+    # second review: plugins follow the same policy, and a commands folder must itself stay inside its owner
+    assert "plugin body" in listing.text and plugin_link.status_code == 404
+    assert in_project.status_code == 200 and "outside folder body" not in in_project.text
     assert unregistered.status_code == 403
     assert escape.status_code == 404 and "value" not in escape.text
     # V2 review of #1738: writes and deletes stay inside the commands folder too

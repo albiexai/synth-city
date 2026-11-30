@@ -60,11 +60,28 @@ class MemoryService:
         """The managed policy file by canonical identity, so a symlink or `..` cannot reach it (#1738 review)."""
         return real_path(path) == real_path(cls._get_managed_claude_md())
 
+    @classmethod
+    def _checked_rules_dir(cls, project_path: str) -> Optional[Path]:
+        """The real rules folder when it lies inside the project, else None (#1738 review)."""
+        try:
+            return allowed_path(str(cls._get_rules_dir(project_path)), roots=[project_path])
+        except PathNotAllowed:
+            return None
+
     @staticmethod
-    def _rule_files(rules_dir: Path) -> List[Path]:
-        """Rule files whose real path stays inside the rules folder; a symlink out of it is skipped (#1738 review)."""
-        root = real_path(rules_dir)
-        return [f for f in sorted(rules_dir.rglob("*.md")) if real_path(f).is_relative_to(root)]
+    def _rule_files(rules_dir: Path) -> List[Tuple[Path, Path]]:
+        """(listed path, real path) of each rule: Markdown inside the rules folder, never a credential file.
+
+        ``rules_dir`` is the checked real folder. A link out of it is skipped, and callers read the real path, so the
+        file opened is the file checked (#1738 review).
+        """
+        files = []
+        for rule_file in sorted(rules_dir.rglob("*.md")):
+            try:
+                files.append((rule_file, allowed_path(str(rule_file), roots=[rules_dir], suffixes=(".md",))))
+            except PathNotAllowed:
+                continue
+        return files
 
     @staticmethod
     def _get_rules_dir(project_path: Optional[str]) -> Path:
@@ -208,9 +225,9 @@ class MemoryService:
         )
 
         # Rules directory
-        rules_dir = cls._get_rules_dir(project_path)
-        if rules_dir.exists():
-            for rule_file in cls._rule_files(rules_dir):
+        rules_dir = cls._checked_rules_dir(project_path) if project_path else None
+        if rules_dir is not None and rules_dir.exists():
+            for rule_file, _ in cls._rule_files(rules_dir):
                 rel_path = rule_file.relative_to(rules_dir)
                 files.append(
                     {
@@ -362,15 +379,15 @@ class MemoryService:
         if not project_path:
             return []  # no project chosen: not the backend's working directory (#1068)
 
-        rules_dir = cls._get_rules_dir(project_path)
+        rules_dir = cls._checked_rules_dir(project_path)
         rules = []
 
-        if not rules_dir.exists():
+        if rules_dir is None or not rules_dir.exists():
             return rules
 
-        for rule_file in cls._rule_files(rules_dir):
+        for rule_file, checked in cls._rule_files(rules_dir):
             rel_path = rule_file.relative_to(rules_dir)
-            content = rule_file.read_text(encoding="utf-8")
+            content = checked.read_text(encoding="utf-8")
             frontmatter, body = cls._parse_rule_frontmatter(content)
 
             # Get paths from frontmatter (for path-scoped rules)
@@ -417,9 +434,9 @@ class MemoryService:
             # Nothing to create a rule in. Never create one in the backend's working directory (#1068).
             return {"success": False, "error": "Choose a project first: there is no project to add a rule to.", "path": ""}
 
-        rules_dir = cls._get_rules_dir(project_path)
-        rules_dir.mkdir(parents=True, exist_ok=True)
-
+        rules_dir = cls._checked_rules_dir(project_path)
+        if rules_dir is None:
+            return {"success": False, "error": "path_not_allowed", "path": ""}
         try:
             rule_path = allowed_path(str(rules_dir / f"{name}.md"), roots=[rules_dir], suffixes=(".md",))
         except PathNotAllowed:

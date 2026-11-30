@@ -10,10 +10,11 @@ from app.utils.path_utils import (
     ensure_directory_exists,
     get_project_commands_dir,
     get_claude_user_commands_dir,
+    get_claude_user_config_dir,
     get_claude_user_plugins_dir,
 )
 from app.utils.file_utils import read_json_file
-from app.utils.safe_paths import PathNotAllowed, allowed_path, real_path
+from app.utils.safe_paths import PathNotAllowed, allowed_path
 
 
 class CommandService:
@@ -106,7 +107,7 @@ class CommandService:
         user_commands_dir = get_claude_user_commands_dir()
         if user_commands_dir.exists():
             commands.extend(
-                CommandService._scan_commands_dir(user_commands_dir, "user")
+                CommandService._scan_commands_dir(user_commands_dir, "user", owner=get_claude_user_config_dir())
             )
 
         # Project commands
@@ -115,7 +116,7 @@ class CommandService:
             if project_commands_dir.exists():
                 commands.extend(
                     CommandService._scan_commands_dir(
-                        project_commands_dir, "project"
+                        project_commands_dir, "project", owner=Path(project_path)
                     )
                 )
 
@@ -169,8 +170,11 @@ class CommandService:
                 scope = f"plugin:{plugin_name}"
 
                 for md_file in commands_dir.glob("*.md"):
+                    checked = CommandService._command_file(get_claude_user_plugins_dir(), commands_dir, md_file)
+                    if checked is None:
+                        continue  # #1738 review: the same file policy as user and project commands
                     try:
-                        content = md_file.read_text(encoding="utf-8")
+                        content = checked.read_text(encoding="utf-8")
                         metadata, markdown_content = CommandService._parse_frontmatter(content)
 
                         command_name = md_file.stem  # filename without .md
@@ -198,7 +202,28 @@ class CommandService:
         return commands
 
     @staticmethod
-    def _scan_commands_dir(base_dir: Path, scope: str) -> List[SlashCommand]:
+    def _commands_owner(scope: str, project_path: Optional[str]) -> Optional[Path]:
+        """The trusted folder a scope's commands folder must lie in: ~/.claude, or the registered project."""
+        if scope == "user":
+            return get_claude_user_config_dir()
+        return Path(project_path) if project_path else None
+
+    @staticmethod
+    def _command_file(owner: Path, commands_dir: Path, candidate: Path) -> Optional[Path]:
+        """The real path of a command file, or None (#1738 review: one file policy for every list and detail read).
+
+        The commands folder must itself lie inside its trusted owner (~/.claude, the registered project, or the plugins
+        folder), and the file must be Markdown inside that folder and never a credential file. Callers read the
+        returned path, so the file opened is the file checked.
+        """
+        try:
+            folder = allowed_path(str(commands_dir), roots=[owner])
+            return allowed_path(str(candidate), roots=[folder], suffixes=(".md",))
+        except PathNotAllowed:
+            return None
+
+    @staticmethod
+    def _scan_commands_dir(base_dir: Path, scope: str, *, owner: Path) -> List[SlashCommand]:
         """
         Scan a commands directory for .md files.
 
@@ -212,12 +237,12 @@ class CommandService:
         commands = []
 
         # Recursively find all .md files
-        root = real_path(base_dir)
         for md_file in base_dir.rglob("*.md"):
-            if not real_path(md_file).is_relative_to(root):
-                continue  # a symlink out of the commands folder is not a command (#1738 review)
+            checked = CommandService._command_file(owner, base_dir, md_file)
+            if checked is None:
+                continue  # a link out of the commands folder is not a command (#1738 review)
             try:
-                content = md_file.read_text(encoding="utf-8")
+                content = checked.read_text(encoding="utf-8")
                 metadata, markdown_content = CommandService._parse_frontmatter(
                     content
                 )
@@ -256,10 +281,12 @@ class CommandService:
             SlashCommand object or None if not found
         """
         if scope == "user":
-            base_dir = get_claude_user_commands_dir()
+            base_dir, owner = get_claude_user_commands_dir(), get_claude_user_config_dir()
             file_path = base_dir / path
         elif scope == "project":
-            base_dir = get_project_commands_dir(project_path)
+            if not project_path:
+                return None
+            base_dir, owner = get_project_commands_dir(project_path), Path(project_path)
             file_path = base_dir / path
         elif scope.startswith("plugin:"):
             # Handle plugin commands
@@ -270,16 +297,12 @@ class CommandService:
 
         # Codebase audit 2026-11-30, WS-3 CRIT-1: a command is a Markdown file inside its commands folder. A path with
         # .. or a symlink that leaves the folder is not a command.
-        try:
-            allowed_path(str(file_path), roots=[base_dir], suffixes=(".md",))
-        except PathNotAllowed:
-            return None
-
-        if not file_path.exists():
+        checked = CommandService._command_file(owner, base_dir, file_path)
+        if checked is None or not checked.exists():
             return None
 
         try:
-            content = file_path.read_text(encoding="utf-8")
+            content = checked.read_text(encoding="utf-8")
             metadata, markdown_content = CommandService._parse_frontmatter(content)
 
             command_name = CommandService._path_to_name(file_path, base_dir)
@@ -336,16 +359,14 @@ class CommandService:
 
             plugin_dir = Path(install_path)
             file_path = plugin_dir / path
-            try:  # codebase audit 2026-11-30, WS-3 CRIT-1: only Markdown inside the plugin's own folder
-                allowed_path(str(file_path), roots=[plugin_dir], suffixes=(".md",))
-            except PathNotAllowed:
-                return None
-
-            if not file_path.exists():
+            # Codebase audit 2026-11-30, WS-3 CRIT-1, and #1738 review: only Markdown in the plugin's commands folder,
+            # the same policy as the listing.
+            checked = CommandService._command_file(get_claude_user_plugins_dir(), plugin_dir / "commands", file_path)
+            if checked is None or not checked.exists():
                 return None
 
             try:
-                content = file_path.read_text(encoding="utf-8")
+                content = checked.read_text(encoding="utf-8")
                 metadata, markdown_content = CommandService._parse_frontmatter(content)
 
                 command_name = file_path.stem
@@ -395,10 +416,10 @@ class CommandService:
 
         # Convert name to file path
         file_path = CommandService._name_to_path(command.name, base_dir)
-        try:  # codebase audit 2026-11-30, WS-3 CRIT-1: a command name with .. must not leave the commands folder
-            allowed_path(str(file_path), roots=[base_dir], suffixes=(".md",))
-        except PathNotAllowed:
-            raise ValueError(f"Invalid command name: {command.name}") from None
+        # Codebase audit 2026-11-30, WS-3 CRIT-1, and #1738 review: a name with .. must not leave the commands folder.
+        owner = CommandService._commands_owner(command.scope, project_path)
+        if owner is None or CommandService._command_file(owner, base_dir, file_path) is None:
+            raise ValueError(f"Invalid command name: {command.name}")
 
         # Check if file already exists
         if file_path.exists():
@@ -456,9 +477,8 @@ class CommandService:
             base_dir = get_project_commands_dir(project_path)
 
         file_path = base_dir / path
-        try:  # codebase audit 2026-11-30, WS-3 CRIT-1: update only a Markdown command inside its folder
-            allowed_path(str(file_path), roots=[base_dir], suffixes=(".md",))
-        except PathNotAllowed:
+        owner = CommandService._commands_owner(scope, project_path)  # #1738 review: the same file policy as reads
+        if owner is None or CommandService._command_file(owner, base_dir, file_path) is None:
             return None
         if not file_path.exists():
             return None
@@ -522,9 +542,8 @@ class CommandService:
             base_dir = get_project_commands_dir(project_path)
 
         file_path = base_dir / path
-        try:  # codebase audit 2026-11-30, WS-3 CRIT-1: delete only a Markdown command inside its folder
-            allowed_path(str(file_path), roots=[base_dir], suffixes=(".md",))
-        except PathNotAllowed:
+        owner = CommandService._commands_owner(scope, project_path)  # #1738 review: the same file policy as reads
+        if owner is None or CommandService._command_file(owner, base_dir, file_path) is None:
             return False
         if not file_path.exists():
             return False
