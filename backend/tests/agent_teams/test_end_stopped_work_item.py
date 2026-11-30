@@ -19,6 +19,7 @@ from app.services.github_coordination_service import github_coordination_service
 from app.services.github_operator_attention_service import github_operator_attention_service
 from app.services.github_workspace_service import github_workspace_service
 from tests.agent_teams.test_scope_amendments import db  # noqa: F401
+from tests.agent_teams.test_scope_amendments import _amendment_database
 
 
 async def _stopped(db, tmp_path):
@@ -75,10 +76,20 @@ def _git_base(path):
     _git(path, "update-ref", "refs/remotes/origin/release/test", "HEAD")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["deferred", "superseded"])
-async def test_ending_stopped_work_resolves_attention_and_releases_its_lease(
-        db, tmp_path, monkeypatch, outcome):
+async def test_ending_stopped_work_resolves_attention_and_releases_its_lease(tmp_path_factory):
+    cases = ('deferred', 'superseded')
+    for outcome in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                await _check_ending_stopped_work_resolves_attention_and_releases_its_lease(
+                    db, tmp_path, monkeypatch, outcome,
+                )
+
+
+async def _check_ending_stopped_work_resolves_attention_and_releases_its_lease(db, tmp_path, monkeypatch, outcome):
     preset, scope, item, workspace = await _stopped(db, tmp_path)
     url = f"/presets/{preset.id}/work-items/{item.id}/end-stopped"
     body = _body(item.id, outcome)
@@ -109,6 +120,7 @@ async def test_ending_stopped_work_resolves_attention_and_releases_its_lease(
     assert event.sanitized_reason == body["reason"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ending_refuses_unauthorized_stale_and_unpublished_work(db, tmp_path, monkeypatch):
     preset, _, item, workspace = await _stopped(db, tmp_path)
@@ -130,6 +142,7 @@ async def test_ending_refuses_unauthorized_stale_and_unpublished_work(db, tmp_pa
     assert workspace.leased_item_id == item.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ending_preserves_a_real_unpublished_commit(db, tmp_path, monkeypatch):
     _git_base(tmp_path)
@@ -146,6 +159,7 @@ async def test_ending_preserves_a_real_unpublished_commit(db, tmp_path, monkeypa
     assert _git(tmp_path, "rev-parse", "HEAD") == unpublished
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_rechecks_unpublished_work_under_the_release_lock(db, tmp_path, monkeypatch):
     _git_base(tmp_path)
@@ -172,6 +186,7 @@ async def test_release_rechecks_unpublished_work_under_the_release_lock(db, tmp_
     assert item.dispatch_status == "escalated" and workspace.leased_item_id == item.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_end_without_a_lease_retires_an_old_leader_human_action(db, tmp_path, monkeypatch):
     preset, _, item, workspace = await _stopped(db, tmp_path)
@@ -194,6 +209,7 @@ async def test_end_without_a_lease_retires_an_old_leader_human_action(db, tmp_pa
     assert summary["actions"] == [] and summary["coverage_complete"] is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_superseded_refuses_a_pr_on_another_target(db, tmp_path, monkeypatch):
     preset, _, item, workspace = await _stopped(db, tmp_path)
@@ -209,6 +225,7 @@ async def test_superseded_refuses_a_pr_on_another_target(db, tmp_path, monkeypat
     assert item.dispatch_status == "escalated" and workspace.leased_item_id == item.id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ending_preserves_the_lease_if_retry_wins_during_inspection(db, tmp_path, monkeypatch):
     preset, _, item, workspace = await _stopped(db, tmp_path)

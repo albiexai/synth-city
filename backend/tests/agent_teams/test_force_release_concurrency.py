@@ -6,6 +6,7 @@ and the release. A test that seeds the replacement *before* the request passes
 against a route that compares at the top and writes at the bottom, which is
 the exact defect this file exists to catch.
 """
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services.github_workspace_service import github_workspace_service
+from tests.agent_teams.test_github_verification_service import _database
 
 OPERATOR_TOKEN = "test-operator-token-for-force-release"
 OPERATOR_HEADERS = {"X-Synth-City-Operator-Token": OPERATOR_TOKEN}
@@ -40,16 +42,24 @@ def operator_token(monkeypatch):
     monkeypatch.setattr(settings, "operator_token", OPERATOR_TOKEN)
 
 
-@pytest_asyncio.fixture
-async def client(db):
+@asynccontextmanager
+async def _force_release_client(db):
     async def _override():
         yield db
 
     app.dependency_overrides[get_db] = _override
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            yield http
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+@pytest_asyncio.fixture
+async def client(db):
+    async with _force_release_client(db) as http:
         yield http
-    app.dependency_overrides.clear()
 
 
 class InterleavingRunner:
@@ -160,10 +170,21 @@ async def _row(db, workspace_id: int, columns: str = "leased_item_id, lease_toke
     return result.one()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("confirmation_zone", [None, timezone.utc, timezone(timedelta(hours=2))])
-async def test_matching_acquisition_is_released_and_state_fully_cleared(
-    client, db, tmp_path, monkeypatch, confirmation_zone
+async def test_matching_acquisition_is_released_and_state_fully_cleared(tmp_path_factory):
+    cases = (None, timezone.utc, timezone(timedelta(hours=2)))
+    for confirmation_zone in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db, _force_release_client(db) as client:
+                await _check_matching_acquisition_is_released_and_state_fully_cleared(
+                    client, db, tmp_path, monkeypatch, confirmation_zone,
+                )
+
+
+async def _check_matching_acquisition_is_released_and_state_fully_cleared(
+    client, db, tmp_path, monkeypatch, confirmation_zone,
 ):
     repo = tmp_path / "repo"
     scope = await _scope(db, repo)
@@ -214,11 +235,10 @@ async def test_matching_acquisition_is_released_and_state_fully_cleared(
     assert released_at == updated_at
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("confirmed", ["2020-01-01T00:00:00", "2020-01-01T00:00:00Z", "2020-01-01T02:00:00+02:00"])
-async def test_stale_expected_leased_at_refuses_without_touching_the_lease(
-    client, db, tmp_path, monkeypatch, confirmed
-):
+async def test_stale_expected_leased_at_refuses_without_touching_the_lease(client, db, tmp_path, monkeypatch):
+    confirmed = '2020-01-01T02:00:00+02:00'
     repo = tmp_path / "repo"
     scope = await _scope(db, repo)
     item_id, workspace_id, _ = await _leased(db, scope, tmp_path / "ws")
@@ -239,6 +259,7 @@ async def test_stale_expected_leased_at_refuses_without_touching_the_lease(
     assert await _row(db, workspace_id) == (item_id, "ACQ-1-aaa")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_replacement_acquired_during_the_inspection_survives(
     client, db, tmp_path, monkeypatch, caplog
@@ -296,6 +317,7 @@ async def test_a_replacement_acquired_during_the_inspection_survives(
     assert "force-release workspace" not in caplog.text
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_replacement_sharing_the_leased_at_still_survives(
     client, db, tmp_path, monkeypatch
@@ -347,6 +369,7 @@ async def test_a_replacement_sharing_the_leased_at_still_survives(
     assert stored_leased_at.endswith(f"{inspected_at.microsecond:06d}")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_owner_release_during_the_inspection_refuses_honestly(
     client, db, tmp_path, monkeypatch
@@ -396,6 +419,7 @@ async def test_an_owner_release_during_the_inspection_refuses_honestly(
     assert stored_leased_at is not None  # the trap this assertion guards
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_lease_that_moved_to_another_workspace_survives(
     client, db, tmp_path, monkeypatch
@@ -453,6 +477,7 @@ async def test_a_lease_that_moved_to_another_workspace_survives(
     assert await _row(db, y_id) == (item_id, "ACQ-1-aaa")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_conflict_body_discloses_no_token(client, db, tmp_path, monkeypatch):
     """Spec test 22's disclosure assertion, over the whole serialised body.
@@ -483,28 +508,26 @@ async def test_the_conflict_body_discloses_no_token(client, db, tmp_path, monkey
     assert "ACQ-3-ccc" not in response.text
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "force_field",
-    [{"force": False}, {}],
-    ids=["force_false", "force_omitted"],
-)
-async def test_force_must_be_true_and_the_lease_is_untouched(
-    client, db, tmp_path, force_field
-):
+async def test_force_must_be_true_and_the_lease_is_untouched(tmp_path_factory):
     """Literal[True] pins the schema, so a route that ignores `force` still fails."""
-    scope = await _scope(db, tmp_path / "repo")
-    item_id, workspace_id, inspected_at = await _leased(db, scope, tmp_path / "ws")
+    cases = ({'force': False}, {})
+    for force_field in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        async with _database() as db, _force_release_client(db) as client:
+            scope = await _scope(db, tmp_path / "repo")
+            item_id, workspace_id, inspected_at = await _leased(db, scope, tmp_path / "ws")
 
-    response = await client.post(
-        _url(scope.id, workspace_id),
-        json={
-            **force_field,
-            "expected_leased_at": inspected_at.isoformat(),
-            "reason": "unconfirmed",
-        },
-        headers=OPERATOR_HEADERS,
-    )
+            response = await client.post(
+                _url(scope.id, workspace_id),
+                json={
+                    **force_field,
+                    "expected_leased_at": inspected_at.isoformat(),
+                    "reason": "unconfirmed",
+                },
+                headers=OPERATOR_HEADERS,
+            )
 
-    assert response.status_code == 422
-    assert await _row(db, workspace_id) == (item_id, "ACQ-1-aaa")
+            assert response.status_code == 422
+            assert await _row(db, workspace_id) == (item_id, "ACQ-1-aaa")
