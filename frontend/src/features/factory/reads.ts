@@ -11,16 +11,26 @@ export interface ReadState<T> {
   // A permanent error: polling stopped until a manual refresh.
   stopped: boolean;
 }
-const POLL_MS = 5000;
-// #1173: a team summary changes slowly and can take about 2 s to build, so it is read less often.
-const SUMMARY_POLL_MS = 15000;
-const SUMMARY_ENDPOINT = /^agent-teams\/presets\/\d+\/summary(\?|$)/;
-// #1256: a campaign's health builds on a snapshot with a short cache, so it is read as slowly as a summary.
+// #1648: three read cadences, and no read at all while the tab is hidden. What the Director must see first (what
+// needs them and the operations findings) is read every 15 s. Any other live read is read every 30 s. What changes
+// rarely (the repositories and the teams) is read every 60 s.
+const NEEDS_YOU_MS = 15000;
+const LIVE_MS = 30000;
+const SLOW_MS = 60000;
+const SUMMARY_ENDPOINT = /^agent-teams\/presets\/(\d+)\/summary(\?|$)/;
+const FINDINGS_ENDPOINT = /^health\/findings(\?|$)/;
+const SLOW_ENDPOINT = /^(factory\/repositories|agent-teams\/presets)(\?|$)/;
+// #1256: a campaign's health builds on a snapshot with a short cache, so it is not read more often than a live read.
 const HEALTH_ENDPOINT = /^factory\/campaigns\/\d+\/(health|snapshot(\?repository=[^&]*)?)$/;
 // Ask staleness is computed against the campaign snapshot, so use its polling cadence.
 const CAMPAIGN_ASKS_ENDPOINT = /^agent-teams\/campaigns\/\d+\/asks$/;
-function isSummaryEndpoint(endpoint: string) {
-  return SUMMARY_ENDPOINT.test(endpoint) || HEALTH_ENDPOINT.test(endpoint) || CAMPAIGN_ASKS_ENDPOINT.test(endpoint);
+function isCampaignReadEndpoint(endpoint: string) {
+  return HEALTH_ENDPOINT.test(endpoint) || CAMPAIGN_ASKS_ENDPOINT.test(endpoint);
+}
+function cadenceFor(endpoint: string) {
+  if (SUMMARY_ENDPOINT.test(endpoint) || FINDINGS_ENDPOINT.test(endpoint)) return NEEDS_YOU_MS;
+  if (SLOW_ENDPOINT.test(endpoint)) return SLOW_MS;
+  return LIVE_MS;
 }
 const RETRY_MS = [5000, 10000, 30000, 60000];
 // The request will fail again until the URL or the server data changes.
@@ -50,7 +60,7 @@ class Observation<T> {
   stale = false;
   constructor(endpoint: string) {
     this.endpoint = endpoint;
-    this.pollMs = isSummaryEndpoint(endpoint) ? SUMMARY_POLL_MS : POLL_MS;
+    this.pollMs = cadenceFor(endpoint);
   }
   publish(state: ReadState<T>) {
     this.state = state;
@@ -148,11 +158,42 @@ class Observation<T> {
   snapshot = () => this.state;
 }
 const observations = new Map<string, Observation<unknown>>();
-// #1173: after a write the user made, every summary that is on screen is read again from the server at once.
-onApiWrite(() => {
+// #1173, #1648: after a write the user made, what the write touched is read again at once: the lists on screen, the
+// campaign reads, and the summary of the team that the write names (a URL agent-teams/presets/{id}/...). A write
+// that names no team refreshes no summary: no team is guessed. Writes in a burst are combined: the first one reads
+// at once, and the writes in the next second make one more read.
+const BURST_MS = 1000;
+let burstTimer: ReturnType<typeof setTimeout> | null = null;
+let trailing: Set<number> | null = null;
+function writtenTeam(endpoint?: string) {
+  const match = endpoint?.match(/^agent-teams\/presets\/(\d+)(\/|\?|$)/);
+  return match ? Number(match[1]) : null;
+}
+function refreshAfterWrite(teams: Set<number>) {
   observations.forEach((observation) => {
-    if (isSummaryEndpoint(observation.endpoint) && observation.listeners.size) void observation.refreshNow();
+    if (!observation.listeners.size) return;
+    const summary = observation.endpoint.match(SUMMARY_ENDPOINT);
+    if (isCampaignReadEndpoint(observation.endpoint) || (summary && teams.has(Number(summary[1])))) void observation.refreshNow();
   });
+  lists.forEach((list) => list.refreshNow());
+}
+function endBurst() {
+  burstTimer = null;
+  if (!trailing) return;
+  const teams = trailing;
+  trailing = null;
+  refreshAfterWrite(teams);
+  burstTimer = setTimeout(endBurst, BURST_MS);
+}
+onApiWrite((endpoint) => {
+  const team = writtenTeam(endpoint);
+  if (burstTimer) {
+    trailing ??= new Set();
+    if (team !== null) trailing.add(team);
+    return;
+  }
+  refreshAfterWrite(team === null ? new Set() : new Set([team]));
+  burstTimer = setTimeout(endBurst, BURST_MS);
 });
 // A null endpoint holds the read until the caller can build a valid URL.
 const IDLE: ReadState<never> = {
@@ -304,7 +345,7 @@ class CursorList<T> {
       });
       if (!cursor) {
         this.failures = 0;
-        this.schedule(POLL_MS);
+        this.schedule(LIVE_MS);
       }
     } catch (error) {
       if (
@@ -343,11 +384,24 @@ class CursorList<T> {
       this.state.refreshing ||
       document.visibilityState !== "visible"
     ) {
-      this.schedule(POLL_MS);
+      this.schedule(LIVE_MS);
       return;
     }
     this.publish({ ...this.state, refreshing: true });
     void this.fetchPage(null, this.generation, ++this.firstRequest);
+  };
+  // #1648: a write the user made. A list that the user paged into only says that it is old, as for the work lists.
+  // Any other list drops a first page in flight (it may hold data from before the write) and reads again. A hidden
+  // tab makes no request: it reads once when the tab shows again.
+  refreshNow = () => {
+    if (!this.listeners.size || this.state.stopped) return;
+    if (this.state.paused) {
+      this.markDirty();
+      return;
+    }
+    this.firstRequest++;
+    if (this.state.refreshing) this.publish({ ...this.state, refreshing: false });
+    this.poll();
   };
   more = () => {
     const cursor = this.state.data?.next_cursor;
@@ -442,4 +496,7 @@ export function markWorkListsDirty() {
 export function resetFactoryReads() {
   observations.clear();
   lists.clear();
+  if (burstTimer) clearTimeout(burstTimer);
+  burstTimer = null;
+  trailing = null;
 }

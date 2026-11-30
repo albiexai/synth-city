@@ -6,15 +6,16 @@ const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 // #1173: pages that show server data read it again at once after a write the user made. A write that succeeds
 // calls notifyApiWrite. The shared reads register one listener. Every fetch that writes outside this file calls it too.
-const writeListeners = new Set<() => void>()
-export function onApiWrite(listener: () => void) {
+// The endpoint is given when the writer knows it, so a reader can find what the write touched.
+const writeListeners = new Set<(endpoint?: string) => void>()
+export function onApiWrite(listener: (endpoint?: string) => void) {
   writeListeners.add(listener)
   return () => { writeListeners.delete(listener) }
 }
 /** Call after a write request succeeded. A read (GET, HEAD, OPTIONS) does nothing. */
-export function notifyApiWrite(method?: string) {
+export function notifyApiWrite(method?: string, endpoint?: string) {
   if (READ_METHODS.has((method ?? 'GET').toUpperCase())) return
-  writeListeners.forEach((listener) => listener())
+  writeListeners.forEach((listener) => listener(endpoint))
 }
 
 /**
@@ -158,7 +159,7 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
       },
     })
 
-    if (response.ok) notifyApiWrite(options?.method)
+    if (response.ok) notifyApiWrite(options?.method, endpoint)
 
     // Handle 204 No Content responses
     if (response.status === 204) {

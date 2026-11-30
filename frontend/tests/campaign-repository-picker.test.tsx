@@ -396,16 +396,16 @@ describe("reads", () => {
     await waitFor(() => expect([count(true), count(false)]).toEqual([before[0] + 1, before[1] + 1]));
   });
 
-  it("reads the repository snapshot every 15 seconds, like the campaign snapshot, not every 5", async () => { // invariant
+  it("reads the repository snapshot every 30 seconds, like the campaign snapshot, not every 15", async () => { // invariant
     vi.useFakeTimers();
     const fixture = serve(() => undefined, whole, "/insights/retrospectives/41?repository=o/a1");
     mount();
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });
     const reads = () => fixture.requests.filter((r) => r.path === SNAPSHOT && r.query.get("repository") === "o/a1").length;
     expect(reads()).toBe(1);
-    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(16000); });
     expect(reads()).toBe(1);
-    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
     expect(reads()).toBe(2);
   });
 });
