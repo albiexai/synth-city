@@ -11,6 +11,7 @@ SCREENS = Path(__file__).resolve().parents[1] / "fixtures/native_screens"
 @pytest.mark.parametrize("provider,screens", [
     pytest.param("claude-code", (
         ("claude-question-form.ansi", "question"),
+        ("claude-question-form-two-questions.txt", "question"),
         ("claude-trust-prompt-with-permissions.txt", "trust"),
         ("claude-idle-after-declined-question.txt", "clear"),
     ), id="claude"),
@@ -32,7 +33,12 @@ def test_captured_native_input_screens(provider, screens):
 @pytest.mark.invariant
 def test_one_harness_screen_is_not_another_harness_wait():
     from app.services.agent_activity_service import recognize_native_input_wait
-    assert recognize_native_input_wait("muse-cli", (SCREENS / "claude-question-form.txt").read_text()) is None
+    for provider, name in (
+        ("muse-cli", "claude-question-form.txt"),
+        ("muse-cli", "codex-idle-prompt.txt"),
+        ("codex-cli", "muse-idle-prompt.txt"),
+    ):
+        assert recognize_native_input_wait(provider, (SCREENS / name).read_text()) is None, (provider, name)
 
 
 def test_unknown_native_screen_has_no_wait_claim():

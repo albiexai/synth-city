@@ -164,8 +164,6 @@ def test_pi_native_boundaries(isolated_case, scenarios):
             result = native["observe"]()
             assert (result.state, result.reason) == (state, reason)
             assert result.observed_at is not None
-            assert set(result.model_dump()) == {"slot_id", "state", "reason", "observed_at", "waiting_input"}
-            assert str(native["cwd"]) not in result.model_dump_json()
 
 
 @pytest.mark.invariant
@@ -173,7 +171,10 @@ def test_pi_first_pending_turn_uses_exact_sdk_header(native):
     native["log"].unlink()
     native["value"]["session_persisted"] = False
     native["write"]()
-    assert native["observe"]().state == "working"
+    result = native["observe"]()
+    assert result.state == "working"
+    assert set(result.model_dump()) == {"slot_id", "state", "reason", "observed_at", "waiting_input"}
+    assert str(native["cwd"]) not in result.model_dump_json()
 
 
 @pytest.mark.invariant
@@ -727,6 +728,7 @@ def test_codex_rollout_capture_refuses_invalid_evidence(isolated_case, scenarios
             assert "discovered_session_id" not in provenance
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_codex_first_launch_is_observed_after_saving_its_resume_id(db, codex_first_launch):
     launch_options = None
@@ -754,6 +756,7 @@ async def test_codex_first_launch_is_observed_after_saving_its_resume_id(db, cod
     result = await activity.observe_team(db, preset.id)
     await db.refresh(slot)
     assert result.slots[0].state == "unknown"
+    assert f["session_id"] not in result.model_dump_json()
     assert slot.launch_options["session_id"] == f["session_id"]
     assert slot.launch_mode == "resume"
 
