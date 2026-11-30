@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 
 import httpx
 from sqlalchemy import and_, func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.models.database import (
     AgentTeamPreset,
@@ -92,17 +93,54 @@ async def current(db, preset_id: int) -> Campaign | None:
 async def start(db, preset_id: int, selector: str, *, started_at: datetime, actor: dict) -> Campaign:
     """Start the team's campaign. A second active or finishing one is refused (the database refuses it too)."""
     parse_selector(selector)
-    # Before any key, campaign or event (V1 review 6072435444): a later team with this id must not inherit it.
-    if await db.get(AgentTeamPreset, preset_id) is None:
-        raise CampaignError("campaign_team_not_found")
-    if await current(db, preset_id) is not None:
-        raise CampaignError("campaign_already_active")
-    key = await audit.current_context_key(db, "team", preset_id) or await audit.context_key_for(db, "team", preset_id)
-    campaign = await insert(db, preset_id, key, selector, started_at=started_at, actor=actor,
-                            source="campaign_record_service.start")
+    try:
+        async with db.begin_nested():
+            # Lock the existing preset before reading its lifetime and open campaign. A concurrent start or team
+            # deletion must settle before we decide, including on SQLite where SELECT FOR UPDATE is unavailable.
+            team = await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == preset_id)
+                                    .values(updated_at=AgentTeamPreset.updated_at))
+            if team.rowcount != 1:
+                raise CampaignError("campaign_team_not_found")
+            if await current(db, preset_id) is not None:
+                raise CampaignError("campaign_already_active")
+            key = await audit.context_key_for(db, "team", preset_id)
+            campaign = await insert(db, preset_id, key, selector, started_at=started_at, actor=actor,
+                                    source="campaign_record_service.start")
+    except IntegrityError:
+        # The upgrade path also writes this table. The unique index protects against that concurrent writer.
+        if await current(db, preset_id) is not None:
+            raise CampaignError("campaign_already_active") from None
+        raise
     await db.commit()
     await db.refresh(campaign)
     return campaign
+
+
+async def start_selectors(db, team: AgentTeamPreset, client) -> list[str]:
+    """Suggest the backlog milestone or the labels on the team's watched parent issue."""
+    if team.backlog_milestone and team.backlog_milestone.strip():
+        return [f"milestone:{team.backlog_milestone}"]
+    from app.services.agent_team_campaign_service import _parent
+
+    parent = _parent(team.parent_issue_url)
+    if parent is None:
+        return []
+    owner, repo, number = parent
+    watched = await db.scalar(select(TeamGithubScope.id).where(
+        TeamGithubScope.preset_id == team.id, func.lower(TeamGithubScope.repo_owner) == owner.lower(),
+        func.lower(TeamGithubScope.repo_name) == repo.lower()).limit(1))
+    if watched is None:
+        return []
+    try:
+        issue = await client.get_issue(owner, repo, number)
+    except (GithubClientResponseError, httpx.HTTPError):
+        return []
+    labels = issue.get("labels") if issue else None
+    if not isinstance(labels, list):
+        return []
+    names = {label["name"] for label in labels if isinstance(label, dict)
+             and isinstance(label.get("name"), str) and label["name"].strip()}
+    return [f"label:{name}" for name in sorted(names)]
 
 
 async def insert(db, preset_id: int, key: str, selector: str, *, started_at: datetime, actor: dict,
@@ -115,7 +153,8 @@ async def insert(db, preset_id: int, key: str, selector: str, *, started_at: dat
     await audit.record_event(
         db, event_kind="campaign_started", source=source, occurred_at=datetime.now(UTC),
         actor=actor, team_preset_id=preset_id, team_context_key=key, after_values={"status": "active"},
-        action_outcome="applied", sanitized_reason=f"campaign started: {selector}",
+        action_outcome="applied",
+        sanitized_reason=f"campaign started at {campaign.started_at.isoformat()}Z for {selector}",
         operation_id=f"campaign_started:{campaign.id}", correlation_id=f"campaign:{campaign.id}")
     return campaign
 
