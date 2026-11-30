@@ -24,6 +24,7 @@ vi.mock('../src/hooks/useProviders', () => ({
   fetchProviderLaunchOptions: vi.fn().mockResolvedValue({ provider: 'claude-code', bedrock_supported: false, fields: [] }),
 }))
 vi.mock('../src/contexts/ProviderContext', () => ({
+  useOptionalProviderContext: () => undefined,
   useProviderContext: () => ({
     selectedProviderId: 'claude-code',
     providers: [{ id: 'claude-code', display_name: 'Claude Code', installed: true }, { id: 'codex-cli', display_name: 'Codex CLI', installed: true }, { id: 'muse-cli', display_name: 'Muse Code', installed: true }, { id: 'antigravity-cli', display_name: 'Antigravity CLI', installed: true }, { id: 'opencode-cli', display_name: 'OpenCode CLI', installed: true }],

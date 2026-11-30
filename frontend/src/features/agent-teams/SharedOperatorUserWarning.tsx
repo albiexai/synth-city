@@ -1,7 +1,7 @@
-import { useProviderContext } from '@/contexts/ProviderContext'
+import { useOptionalProviderContext } from '@/contexts/ProviderContext'
 
 export function SharedOperatorUserWarning() {
-  const context = useProviderContext(false)
+  const context = useOptionalProviderContext()
   const installation = context?.installationSearch
   if (context?.loading) return null
   if (context?.error || !installation?.controller_user || installation.agent_user === undefined) {
