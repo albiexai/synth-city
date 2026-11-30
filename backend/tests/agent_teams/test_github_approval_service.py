@@ -80,6 +80,7 @@ async def monitor(db, attempt, minutes, service=github_dispatch_service):
     await db.refresh(attempt.item)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("scenario", "detail"), [
     ("eligible", None), ("busy", None), ("audit_failure", None),
@@ -244,6 +245,7 @@ async def test_plan_decision_reroutes_with_atomic_authority(db, timed_attempt, m
     assert attempt.item.owner_slot_id == target_id and attempt.workspace.leased_owner_pid == 202
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["leader", "coordinator"])
 async def test_existing_handoff_refuses_ineligible_roles_on_offer_and_acceptance(db, timed_attempt, monkeypatch, role):
@@ -281,6 +283,7 @@ async def test_existing_handoff_refuses_ineligible_roles_on_offer_and_acceptance
     assert item.handoff_state == "pending" and item.owner_slot_id == owner_id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_busy_leader_soft_wait_survives_restart_and_approves_at_minute_twelve(db, timed_attempt, monkeypatch):
     from app.services.agent_team_supervisor_service import supervisor_inbox
@@ -329,6 +332,7 @@ async def test_busy_leader_soft_wait_survives_restart_and_approves_at_minute_twe
     assert attempt.item.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_busy_leader_wait_has_a_finite_maximum(db, timed_attempt, monkeypatch):
     attempt = timed_attempt
@@ -343,6 +347,7 @@ async def test_busy_leader_wait_has_a_finite_maximum(db, timed_attempt, monkeypa
     assert approval.status == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_inactive_leader_soft_notice_preserves_lease_until_grace_expires(db, timed_attempt, monkeypatch):
     attempt = timed_attempt
@@ -362,6 +367,7 @@ async def test_inactive_leader_soft_notice_preserves_lease_until_grace_expires(d
     assert approval.status == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_team_ack_override_controls_initial_and_maximum_waits(db, timed_attempt, monkeypatch):
     attempt = timed_attempt
@@ -382,6 +388,7 @@ async def test_team_ack_override_controls_initial_and_maximum_waits(db, timed_at
     assert attempt.item.escalation_reason == "leader_ack_timeout" and approval.status == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drift", ["nonce", "round", "lease", "supervisor", "autonomy", "scope", "approval", "hold", "leader_disabled", "leader_session"])
 async def test_soft_wait_refuses_changes_during_activity_read(db, timed_attempt, monkeypatch, drift):
@@ -431,6 +438,7 @@ async def test_soft_wait_refuses_changes_during_activity_read(db, timed_attempt,
         MailMessage.subject.in_(["Leader approval waiting", f"Ack needed: issue #{attempt.item.issue_number}"])))).all()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_soft_wait_notice_and_claim_roll_back_together(db, timed_attempt, monkeypatch):
     attempt = timed_attempt
@@ -450,6 +458,7 @@ async def test_soft_wait_notice_and_claim_roll_back_together(db, timed_attempt, 
         MailMessage.subject == f"Ack needed: issue #{attempt.item.issue_number}"))).all()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pause", ["team", "scope"])
 @pytest.mark.parametrize("minutes", [5, 31])
@@ -480,6 +489,7 @@ async def test_ack_monitor_has_no_effect_when_paused_before_snapshot(db, timed_a
     active.assert_not_awaited()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pause", ["team", "scope"])
 async def test_ack_monitor_write_fence_refuses_pause_after_refresh(db, timed_attempt, monkeypatch, pause):
@@ -507,6 +517,7 @@ async def test_ack_monitor_write_fence_refuses_pause_after_refresh(db, timed_att
     assert approval.status == "pending" and attempt.item.last_nudge_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_plan_after_six_minutes_leaves_four_minutes_for_leader(db, timed_attempt):
     attempt = timed_attempt
@@ -523,6 +534,7 @@ async def test_plan_after_six_minutes_leaves_four_minutes_for_leader(db, timed_a
     assert attempt.item.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_no_plan_after_ten_minutes_does_not_time_out_leader(db, timed_attempt):
     attempt = timed_attempt
@@ -534,6 +546,7 @@ async def test_no_plan_after_ten_minutes_does_not_time_out_leader(db, timed_atte
     assert await github_approval_service.current_pending(db, attempt.item.id) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_real_leader_timeout_supersedes_initial_request_and_allows_retry(db, timed_attempt):
     attempt = timed_attempt
@@ -558,6 +571,7 @@ async def test_real_leader_timeout_supersedes_initial_request_and_allows_retry(d
     assert attempt.item.retry_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_nudge_before_plan_does_not_consume_new_request_grace(db, timed_attempt):
     attempt = timed_attempt
@@ -573,6 +587,7 @@ async def test_nudge_before_plan_does_not_consume_new_request_grace(db, timed_at
     assert approval.status == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("binding", ["nonce", "round", "owner", "leader", "continuation", "other_item"])
 async def test_timeout_keeps_unbound_requests_pending(db, timed_attempt, binding):
@@ -634,6 +649,7 @@ async def test_timeout_keeps_unbound_requests_pending(db, timed_attempt, binding
         assert revision.status == "proposed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drift", ["nonce", "round", "owner", "ack", "nudge", "pr", "scope", "request_time"])
 async def test_timeout_refuses_database_changes_after_request_read(db, timed_attempt, monkeypatch, drift):
@@ -669,6 +685,7 @@ async def test_timeout_refuses_database_changes_after_request_read(db, timed_att
     assert approval.status == "pending"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_leader_decision_before_timeout_write_remains_approved(db, timed_attempt, monkeypatch):
     attempt = timed_attempt
@@ -691,6 +708,7 @@ async def test_leader_decision_before_timeout_write_remains_approved(db, timed_a
     assert approval.superseded_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_failed_timeout_commit_keeps_item_and_request_unchanged(db, timed_attempt, monkeypatch):
     attempt = timed_attempt
@@ -714,6 +732,7 @@ async def test_failed_timeout_commit_keeps_item_and_request_unchanged(db, timed_
     broadcast.assert_not_awaited()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_notice_failure_keeps_timeout_and_supersession_committed(db, timed_attempt, monkeypatch):
     attempt = timed_attempt
@@ -731,6 +750,7 @@ async def test_notice_failure_keeps_timeout_and_supersession_committed(db, timed
     assert root.request_status == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_timeout_accepts_legacy_whole_second_dispatch_timestamp(db, timed_attempt):
     attempt = timed_attempt

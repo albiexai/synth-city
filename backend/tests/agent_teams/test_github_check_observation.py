@@ -80,6 +80,7 @@ async def observe(api):
         return await GithubClient(http=http, token="polling-token").list_check_runs_for_ref("owner", "repo", SHA)
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize('scenario',['queued_replacement','queued_rerun','current_failure','external_success','incomplete'])
 def test_maintenance_uses_current_generation_reader_and_external_application(monkeypatch,tmp_path,scenario):
     import json
@@ -109,6 +110,7 @@ def test_maintenance_uses_current_generation_reader_and_external_application(mon
         with pytest.raises((ValueError,GithubCheckObservationError)): Service(profile).accepted(pull)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_old_cancelled_failure_and_jobless_replacement_are_pending():
     api = API([check(conclusion="failure")], [run(conclusion="cancelled"), run(11, status="queued", conclusion=None)])
@@ -119,6 +121,7 @@ async def test_old_cancelled_failure_and_jobless_replacement_are_pending():
     assert "id" not in result[0]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conclusion", ["success", "failure"])
 async def test_replacement_result_excludes_old_failure(conclusion):
@@ -132,6 +135,7 @@ async def test_replacement_result_excludes_old_failure(conclusion):
     assert {row["conclusion"] for row in result} == {conclusion}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("difference", ["workflow_id", "event", "head_branch"])
 async def test_unrelated_execution_cannot_replace_a_failure(difference):
@@ -142,6 +146,7 @@ async def test_unrelated_execution_cannot_replace_a_failure(difference):
     assert any(row.get("id") == 100 and row["conclusion"] == "failure" for row in result)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_duplicate_names_external_failure_and_allowed_job_failure_remain():
     api = API([check(conclusion="failure"), check(101, app=2, conclusion="failure"), check(102, suite=12)], [run(), run(12, workflow=2)], {10: [job(conclusion="failure")], 12: [job(102, execution=12)]})
@@ -149,6 +154,7 @@ async def test_duplicate_names_external_failure_and_allowed_job_failure_remain()
     assert {row.get("id") for row in result if row["conclusion"] == "failure"} == {100, 101}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_external_rerun_keeps_github_latest_selection():
     current = check(101, app=2)
@@ -157,6 +163,7 @@ async def test_external_rerun_keeps_github_latest_selection():
     assert result == [current]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_external_current_failure_is_retained_after_rerun():
     current = check(101, app=2, conclusion="failure")
@@ -164,6 +171,7 @@ async def test_external_current_failure_is_retained_after_rerun():
     assert await observe(api) == [current]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_same_suite_rerun_uses_check_ids_and_retains_prior_success():
     api = API(
@@ -177,6 +185,7 @@ async def test_same_suite_rerun_uses_check_ids_and_retains_prior_success():
     assert all(row["conclusion"] == "success" for row in result)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_same_suite_pending_rerun_ignores_proven_old_checks():
     api = API([check(conclusion="failure")], [run(attempt=2, status="queued", conclusion=None)], history={10: [job(conclusion="failure")]})
@@ -184,6 +193,7 @@ async def test_same_suite_pending_rerun_ignores_proven_old_checks():
     assert len(result) == 1 and result[0]["status"] == "queued"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_current_failed_job_remains_failed_while_workflow_runs():
     api = API([check(conclusion="failure")], [run(status="in_progress", conclusion=None)], {10: [job(conclusion="failure")]})
@@ -192,6 +202,7 @@ async def test_current_failed_job_remains_failed_while_workflow_runs():
     assert result[1]["status"] == "in_progress"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_empty_pr_metadata_resolves_unique_actual_pull():
     pull = {"id": 700, "number": 7, "head": {"sha": SHA, "ref": "work", "repo": {"id": 1}}, "base": {"repo": {"id": 1}}}
@@ -200,6 +211,7 @@ async def test_empty_pr_metadata_resolves_unique_actual_pull():
     assert sum(r.url.path.endswith("/pulls") for r in api.requests) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_ambiguous_pr_context_is_unavailable():
     pull = {"id": 700, "number": 7, "head": {"sha": SHA, "ref": "work", "repo": {"id": 1}}, "base": {"repo": {"id": 1}}}
@@ -208,6 +220,7 @@ async def test_ambiguous_pr_context_is_unavailable():
         await observe(api)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["run_attempt", "new_run", "status", "new_external_check"])
 async def test_change_during_observation_is_unavailable(mutation):
@@ -227,6 +240,7 @@ async def test_change_during_observation_is_unavailable(mutation):
         await observe(api)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["missing_suite", "wrong_head", "wrong_repo", "orphan_check", "missing_jobs", "missing_job_check", "wrong_attempt", "duplicate_id", "unknown_check_in_current_suite", "invalid_status"])
 async def test_incomplete_identity_is_unavailable(mutation):
@@ -245,6 +259,7 @@ async def test_incomplete_identity_is_unavailable(mutation):
         await observe(api)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [403, 404, 500])
 async def test_actions_read_failure_is_sanitized(status):
@@ -257,6 +272,7 @@ async def test_actions_read_failure_is_sanitized(status):
         await observe(handler)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_timeout_is_sanitized():
     def handler(request):
@@ -265,6 +281,7 @@ async def test_timeout_is_sanitized():
         await observe(handler)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pagination_reads_later_external_failure():
     api = API()
@@ -280,6 +297,7 @@ async def test_pagination_reads_later_external_failure():
     assert len(result) == 101 and result[-1]["conclusion"] == "failure"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["cap", "missing_page", "unsafe_link"])
 async def test_incomplete_pagination_is_unavailable(case):
@@ -305,6 +323,7 @@ async def _refusal(api):
     return str(caught.value)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", sorted(INCONSISTENT))
 async def test_a_superseded_attempts_inconsistent_row_does_not_block_its_green_rerun(shape):
@@ -319,6 +338,7 @@ async def test_a_superseded_attempts_inconsistent_row_does_not_block_its_green_r
     assert all(row["status"] == "completed" and row["conclusion"] == "success" for row in result)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", sorted(INCONSISTENT))
 async def test_a_latest_attempt_that_is_itself_inconsistent_is_still_refused(shape):
@@ -329,6 +349,7 @@ async def test_a_latest_attempt_that_is_itself_inconsistent_is_still_refused(sha
     assert await _refusal(api) == "invalid_execution_state"  # #1007 stays strict for the current run
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attempt", [1, 2])
 async def test_an_inconsistent_row_not_proven_to_be_superseded_is_still_refused(attempt):
@@ -338,6 +359,7 @@ async def test_an_inconsistent_row_not_proven_to_be_superseded_is_still_refused(
     assert await _refusal(api) == "unresolved_current_checks"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", sorted(INCONSISTENT))
 async def test_an_external_superseded_inconsistent_row_is_ignored_and_a_latest_one_refused(shape):

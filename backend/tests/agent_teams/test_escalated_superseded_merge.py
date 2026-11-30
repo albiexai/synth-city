@@ -17,6 +17,7 @@ from tests.agent_teams.test_merged_item_settlement import HEAD, _escalated_with,
 OTHER = "c" * 40
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_superseded_revision_settles_when_its_pr_merged_at_an_accepted_head(db):
     scope, item, revision, client = await _escalated_with(db, "superseded", submitted=None, accepted=HEAD)
@@ -31,6 +32,7 @@ async def test_a_superseded_revision_settles_when_its_pr_merged_at_an_accepted_h
     assert len(await _settlements(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     "no_acceptance", "submitted_head_only", "other_head", "inactive", "other_nonce", "other_pr", "rejected",
