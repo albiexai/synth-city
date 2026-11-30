@@ -1,9 +1,10 @@
 """Codex configuration API."""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from app.api.v1.deps import require_operator_for_file_access
 from app.services.codex_config_service import CodexConfigService
 
 router = APIRouter()
@@ -26,7 +27,7 @@ def list_codex_config_files():
     return {"files": files, "count": len(files)}
 
 
-@router.get("/codex-config/file")
+@router.get("/codex-config/file", dependencies=[Depends(require_operator_for_file_access)])
 def get_codex_config_file(path: str):
     try:
         return CodexConfigService().get_file_content(path)
@@ -34,7 +35,7 @@ def get_codex_config_file(path: str):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@router.get("/codex-config/raw")
+@router.get("/codex-config/raw", dependencies=[Depends(require_operator_for_file_access)])
 def get_codex_config_raw(path: str):
     return get_codex_config_file(path)
 

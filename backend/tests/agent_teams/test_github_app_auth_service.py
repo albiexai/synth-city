@@ -138,20 +138,26 @@ async def test_lookup_failure_is_not_ambient(tmp_path):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 403, 500])
-async def test_lookup_http_failures_are_explicit(tmp_path, status):
-    private_path, _ = _key_pair(tmp_path)
+async def test_lookup_http_failures_are_explicit(tmp_path_factory):
+    status_rows = (401, 403, 500)
+    for status in status_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            private_path, _ = _key_pair(tmp_path)
 
-    def handler(request: httpx.Request):
-        return httpx.Response(status, request=request)
+            def handler(request: httpx.Request):
+                return httpx.Response(status, request=request)
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="https://api.github.com"
-    ) as http:
-        service = GithubAppAuthService(http, config=_settings(private_path))
-        with pytest.raises(GithubAppLookupError) as exc_info:
-            await service.resolve_installation("owner", "repo")
-    assert exc_info.value.code == "app_installation_lookup_failed"
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), base_url="https://api.github.com"
+            ) as http:
+                service = GithubAppAuthService(http, config=_settings(private_path))
+                with pytest.raises(GithubAppLookupError) as exc_info:
+                    await service.resolve_installation("owner", "repo")
+            assert exc_info.value.code == "app_installation_lookup_failed"
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {status=}")
+            raise
 
 
 @pytest.mark.invariant

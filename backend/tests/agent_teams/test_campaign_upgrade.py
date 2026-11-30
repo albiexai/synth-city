@@ -8,6 +8,8 @@ recording reads unknown for every recorded-only measure.
 from __future__ import annotations
 
 import asyncio
+import inspect
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -45,11 +47,11 @@ def _pragmas(connection, _record):
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA busy_timeout=5000")
 
-
-@pytest_asyncio.fixture
-async def maker(tmp_path):
-    """A pre-4.4 database: the current schema without the campaign tables."""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'upgrade.db'}")
+@asynccontextmanager
+async def _pre44_maker(directory):
+    """A pre-4.4 database at ``directory / 'upgrade.db'``: the current schema without the campaign tables."""
+    directory.mkdir(parents=True, exist_ok=True)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{directory / 'upgrade.db'}")
     event.listen(engine.sync_engine, "connect", _pragmas)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -59,6 +61,14 @@ async def maker(tmp_path):
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def maker(tmp_path):
+    """A pre-4.4 database: the current schema without the campaign tables."""
+    async with _pre44_maker(tmp_path) as fresh:
+        yield fresh
+
 
 
 async def _upgrade(maker):
@@ -129,9 +139,7 @@ async def _team(db, name, repos, *, milestone=None, parent=None, items=()):
     await db.commit()
     return team.id
 
-
-@pytest_asyncio.fixture
-async def teams(maker):
+async def _seed_teams(maker):
     """Seeded before the upgrade: a milestone team, a parent-issue team and an unconfigured one."""
     async with maker() as db:
         m = await _team(db, "M", ("m1", "m2"), milestone="v4.4", items=(
@@ -142,6 +150,34 @@ async def teams(maker):
                         items=(("p1", 5, T0 + timedelta(hours=4)),))
         u = await _team(db, "U", ("u1",), items=(("u1", 8, T0),))
     return {"M": m, "P": p, "U": u}
+
+
+@pytest_asyncio.fixture
+async def teams(maker):
+    """Seeded before the upgrade: a milestone team, a parent-issue team and an unconfigured one."""
+    return await _seed_teams(maker)
+
+
+async def _run_cases(tmp_path, monkeypatch, cases):
+    """Run each ``(case, variant)`` of a folded test with its own pre-4.4 database, seeded teams and patches, as the
+    original test's ``maker``, ``teams`` and ``monkeypatch`` fixtures gave them."""
+    for n, (case, variant) in enumerate(cases):
+        wanted = set(inspect.signature(case).parameters)
+        with monkeypatch.context() as mp:
+            async with _pre44_maker(tmp_path / f"v{n}") as fresh:
+                arguments = dict(variant)
+                if "maker" in wanted:
+                    arguments["maker"] = fresh
+                if "teams" in wanted:
+                    arguments["teams"] = await _seed_teams(fresh)
+                if "monkeypatch" in wanted:
+                    arguments["monkeypatch"] = mp
+                try:
+                    await case(**arguments)
+                except (AssertionError, pytest.fail.Exception) as failure:  # an assert or an unmet pytest.raises
+                    failure.add_note(f"case: {case.__name__}, variant: {variant}")
+                    raise
+
 
 
 async def _resolve(maker, preset_id, client=None):
@@ -167,6 +203,7 @@ async def _started_events(maker):
 
 
 # The acceptance: an upgrade test with a pre-4.4 team
+@pytest.mark.invariant
 async def test_an_upgraded_pre_44_database_gives_each_configured_team_one_campaign(maker, teams):
     assert await _upgrade(maker) == 2
     for preset_id in teams.values():
@@ -179,6 +216,7 @@ async def test_an_upgraded_pre_44_database_gives_each_configured_team_one_campai
     assert len(await _started_events(maker)) == 2
 
 
+@pytest.mark.invariant
 async def test_a_team_configured_after_the_upgrade_gets_none(maker, teams):
     await _upgrade(maker)
     async with maker() as db:
@@ -191,6 +229,7 @@ async def test_a_team_configured_after_the_upgrade_gets_none(maker, teams):
         assert await _open(maker, preset_id) is None
 
 
+@pytest.mark.invariant
 async def test_a_second_start_enqueues_nothing(maker, teams):
     await _upgrade(maker)
     async with maker() as db:
@@ -202,7 +241,17 @@ async def test_a_second_start_enqueues_nothing(maker, teams):
     assert set(await _rows(maker)) == {teams["M"], teams["P"]}
 
 
-async def test_a_team_with_empty_settings_is_not_enqueued(maker, teams):
+@pytest.mark.invariant
+async def test_a_team_unconfigured_or_with_an_open_campaign_at_the_upgrade_is_not_enqueued(tmp_path, monkeypatch):
+    # Scenario: a team with empty settings, then a team with an open campaign at the upgrade, each on its own database
+    # (was test_a_team_with_empty_settings_is_not_enqueued and
+    # test_a_team_with_an_open_campaign_at_the_upgrade_is_not_enqueued).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_team_with_empty_settings_is_not_enqueued, {}),
+        (_case_a_team_with_an_open_campaign_at_the_upgrade_is_not_enqueued, {})])
+
+
+async def _case_a_team_with_empty_settings_is_not_enqueued(maker, teams):
     """An empty milestone or parent is unset, as CampaignProgress reads it."""
     async with maker() as db:
         team = await db.get(AgentTeamPreset, teams["U"])
@@ -212,7 +261,7 @@ async def test_a_team_with_empty_settings_is_not_enqueued(maker, teams):
     assert set(await _rows(maker)) == {teams["M"], teams["P"]}
 
 
-async def test_a_team_with_an_open_campaign_at_the_upgrade_is_not_enqueued(maker, teams):
+async def _case_a_team_with_an_open_campaign_at_the_upgrade_is_not_enqueued(maker, teams):
     async with maker() as db:
         await db.run_sync(lambda session: Base.metadata.create_all(session.connection()))
         await campaigns.start(db, teams["M"], "label:mine", started_at=T0, actor=OPERATOR)
@@ -220,11 +269,19 @@ async def test_a_team_with_an_open_campaign_at_the_upgrade_is_not_enqueued(maker
     assert set(await _rows(maker)) == {teams["P"]}
 
 
-@pytest.mark.parametrize("client", [
-    _client(broken={"p1"}),  # the parent issue can't be read
-    _client(milestone_issues={("p1", 7): [_issue(5)]}, broken={"m2"}),  # one repository's membership is unknown
-], ids=["parent_unreadable", "membership_incomplete"])
-async def test_an_unreadable_parent_or_incomplete_membership_stays_pending(maker, teams, client):
+@pytest.mark.invariant
+async def test_a_temporary_failure_stays_pending_until_a_later_poll(tmp_path, monkeypatch):
+    # Scenario: an unreadable parent, an incomplete membership, and an unrelated integrity error at the start event,
+    # each on its own database (was test_an_unreadable_parent_or_incomplete_membership_stays_pending[2 cases] and
+    # test_an_unrelated_integrity_error_leaves_the_backfill_pending).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_an_unreadable_parent_or_incomplete_membership_stays_pending, {"client": _client(broken={"p1"})}),
+        (_case_an_unreadable_parent_or_incomplete_membership_stays_pending,
+         {"client": _client(milestone_issues={("p1", 7): [_issue(5)]}, broken={"m2"})}),
+        (_case_an_unrelated_integrity_error_leaves_the_backfill_pending, {})])
+
+
+async def _case_an_unreadable_parent_or_incomplete_membership_stays_pending(maker, teams, client):
     await _upgrade(maker)
     preset_id = teams["P"] if "p1" in client.broken else teams["M"]
     await _resolve(maker, preset_id, client)
@@ -234,18 +291,26 @@ async def test_an_unreadable_parent_or_incomplete_membership_stays_pending(maker
     assert (await _rows(maker))[preset_id] == ("created", None)
 
 
-@pytest.mark.parametrize("issues,reason", [
-    ({("p1", 50): {"number": 50, "milestone": None}}, "parent_without_milestone"),
-    ({}, "parent_not_found"),
-], ids=["no_milestone", "missing"])
-async def test_a_parent_without_a_milestone_gets_none(maker, teams, issues, reason):
+@pytest.mark.invariant
+async def test_a_parent_that_cannot_give_a_team_milestone_gets_none(tmp_path, monkeypatch):
+    # Scenario: a parent without a milestone, a missing parent, and a parent outside the team's repositories, each on
+    # its own database (was test_a_parent_without_a_milestone_gets_none[2 cases] and
+    # test_a_parent_outside_the_teams_repositories_gets_none).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_parent_without_a_milestone_gets_none,
+         {"issues": {("p1", 50): {"number": 50, "milestone": None}}, "reason": "parent_without_milestone"}),
+        (_case_a_parent_without_a_milestone_gets_none, {"issues": {}, "reason": "parent_not_found"}),
+        (_case_a_parent_outside_the_teams_repositories_gets_none, {})])
+
+
+async def _case_a_parent_without_a_milestone_gets_none(maker, teams, issues, reason):
     await _upgrade(maker)
     await _resolve(maker, teams["P"], _client(issues=issues))
     assert await _open(maker, teams["P"]) is None
     assert (await _rows(maker))[teams["P"]] == ("none", reason)
 
 
-async def test_a_parent_outside_the_teams_repositories_gets_none(maker, teams):
+async def _case_a_parent_outside_the_teams_repositories_gets_none(maker, teams):
     async with maker() as db:
         team = await db.get(AgentTeamPreset, teams["P"])
         team.parent_issue_url = "https://github.com/o/elsewhere/issues/50"
@@ -255,6 +320,7 @@ async def test_a_parent_outside_the_teams_repositories_gets_none(maker, teams):
     assert (await _rows(maker))[teams["P"]] == ("none", "parent_outside_team")
 
 
+@pytest.mark.invariant
 async def test_no_admitted_member_starts_at_resolution(maker, teams):
     await _upgrade(maker)
     before = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
@@ -264,7 +330,17 @@ async def test_no_admitted_member_starts_at_resolution(maker, teams):
 
 
 # Atomic creation: one campaign per team lifetime, and the Director's own campaign wins
-async def test_a_director_campaign_started_during_resolution_wins(maker, teams, monkeypatch):
+@pytest.mark.invariant
+async def test_the_directors_open_campaign_wins(tmp_path, monkeypatch):
+    # Scenario: the Director starts a campaign during resolution, then one the open-campaign check misses, each on its
+    # own database and patches (was test_a_director_campaign_started_during_resolution_wins and
+    # test_a_director_campaign_the_check_misses_is_refused_by_the_database).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_director_campaign_started_during_resolution_wins, {}),
+        (_case_a_director_campaign_the_check_misses_is_refused_by_the_database, {})])
+
+
+async def _case_a_director_campaign_started_during_resolution_wins(maker, teams, monkeypatch):
     await _upgrade(maker)
     real = campaigns.members
 
@@ -281,7 +357,7 @@ async def test_a_director_campaign_started_during_resolution_wins(maker, teams, 
     assert len(await _started_events(maker)) == 1
 
 
-async def test_a_director_campaign_the_check_misses_is_refused_by_the_database(maker, teams, monkeypatch):
+async def _case_a_director_campaign_the_check_misses_is_refused_by_the_database(maker, teams, monkeypatch):
     """The unique index is the last guard: an insert beside an open campaign fails, and the backfill yields."""
     await _upgrade(maker)
     async with maker() as db:
@@ -300,6 +376,7 @@ async def test_a_director_campaign_the_check_misses_is_refused_by_the_database(m
     assert len(await _started_events(maker)) == 1
 
 
+@pytest.mark.invariant
 async def test_two_resolvers_create_one_campaign(maker, teams):
     await _upgrade(maker)
     await asyncio.gather(_resolve(maker, teams["M"]), _resolve(maker, teams["M"]))
@@ -319,7 +396,18 @@ async def _delete_team(maker, preset_id):
         await db.commit()
 
 
-async def test_a_team_deleted_before_resolution_gets_no_campaign(maker, teams):
+@pytest.mark.invariant
+async def test_a_retired_team_lifetime_gets_no_campaign(tmp_path, monkeypatch):
+    # Scenario: the team deleted before resolution, deleted during it, and its id reused by a new team, each on its own
+    # database and patches (was test_a_team_deleted_before_resolution_gets_no_campaign,
+    # test_a_team_deleted_during_resolution_gets_no_campaign and test_a_reused_team_id_does_not_inherit_the_backfill).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_team_deleted_before_resolution_gets_no_campaign, {}),
+        (_case_a_team_deleted_during_resolution_gets_no_campaign, {}),
+        (_case_a_reused_team_id_does_not_inherit_the_backfill, {})])
+
+
+async def _case_a_team_deleted_before_resolution_gets_no_campaign(maker, teams):
     await _upgrade(maker)
     await _delete_team(maker, teams["M"])
     await _resolve(maker, teams["M"])
@@ -327,7 +415,7 @@ async def test_a_team_deleted_before_resolution_gets_no_campaign(maker, teams):
     assert (await _rows(maker))[teams["M"]] == ("none", "team_retired")
 
 
-async def test_a_team_deleted_during_resolution_gets_no_campaign(maker, teams, monkeypatch):
+async def _case_a_team_deleted_during_resolution_gets_no_campaign(maker, teams, monkeypatch):
     """Deleted after the first lifetime check, before the claim: the check under the claim's lock catches it."""
     await _upgrade(maker)
     real = campaigns.members
@@ -344,7 +432,7 @@ async def test_a_team_deleted_during_resolution_gets_no_campaign(maker, teams, m
     assert (await _rows(maker))[teams["M"]] == ("none", "team_retired")
 
 
-async def test_a_reused_team_id_does_not_inherit_the_backfill(maker, teams):
+async def _case_a_reused_team_id_does_not_inherit_the_backfill(maker, teams):
     await _upgrade(maker)
     await _delete_team(maker, teams["M"])
     async with maker() as db:  # a new team takes the old id, with the same milestone and repositories
@@ -361,6 +449,7 @@ async def test_a_reused_team_id_does_not_inherit_the_backfill(maker, teams):
     assert (await _rows(maker))[teams["M"]] == ("none", "team_retired")
 
 
+@pytest.mark.invariant
 async def test_the_start_counts_only_the_lifetimes_own_admissions(maker, teams):
     """Another team watching the same repository admitted the same issue earlier: that doesn't move the start."""
     async with maker() as db:
@@ -380,6 +469,7 @@ async def _install_recording(maker, at):
         await db.commit()
 
 
+@pytest.mark.invariant
 async def test_a_campaign_from_before_the_recording_is_unknown_for_every_recorded_only_measure(maker, teams):
     await _upgrade(maker)
     await _install_recording(maker, T0 + timedelta(days=5))
@@ -394,6 +484,7 @@ async def test_a_campaign_from_before_the_recording_is_unknown_for_every_recorde
         assert rate_limited.seconds is None
 
 
+@pytest.mark.invariant
 async def test_a_campaign_started_after_coverage_is_covered(maker, teams):
     await _upgrade(maker)
     await _install_recording(maker, T0 - timedelta(days=1))
@@ -403,6 +494,7 @@ async def test_a_campaign_started_after_coverage_is_covered(maker, teams):
         assert all(c.covered and c.reason is None for c in await upgrade.recorded_coverage(db, campaign))
 
 
+@pytest.mark.invariant
 async def test_a_measure_without_its_coverage_marker_is_unknown(maker, teams):
     await _upgrade(maker)
     await _install_recording(maker, T0 - timedelta(days=1))
@@ -417,6 +509,7 @@ async def test_a_measure_without_its_coverage_marker_is_unknown(maker, teams):
         assert by_measure["merge_path"].covered
 
 
+@pytest.mark.invariant
 async def test_the_poll_resolves_the_backfill_through_the_campaign_refresh(maker, teams):
     from app.services.agent_team_campaign_service import AgentTeamCampaignService
 
@@ -428,6 +521,7 @@ async def test_the_poll_resolves_the_backfill_through_the_campaign_refresh(maker
 
 
 # V1 review 6078808159
+@pytest.mark.invariant
 async def test_a_stale_resolver_does_not_overwrite_a_created_backfill(maker, teams, monkeypatch):
     """Resolver A reads a missing parent; resolver B creates the campaign before A records its outcome."""
     await _upgrade(maker)
@@ -446,7 +540,7 @@ async def test_a_stale_resolver_does_not_overwrite_a_created_backfill(maker, tea
     assert (await _open(maker, teams["P"])).selector == "milestone:Sprint 9"
 
 
-async def test_an_unrelated_integrity_error_leaves_the_backfill_pending(maker, teams, monkeypatch):
+async def _case_an_unrelated_integrity_error_leaves_the_backfill_pending(maker, teams, monkeypatch):
     from sqlalchemy.exc import IntegrityError
 
     await _upgrade(maker)
@@ -466,8 +560,16 @@ async def test_an_unrelated_integrity_error_leaves_the_backfill_pending(maker, t
     assert (await _rows(maker))[teams["M"]] == ("created", None)
 
 
-@pytest.mark.parametrize("client", [_client(), _client(broken={"m1", "m2", "p1"})], ids=["created", "pending"])
-async def test_resolution_never_expires_the_callers_scopes(maker, teams, client):
+@pytest.mark.invariant
+async def test_resolution_never_expires_the_callers_scopes(tmp_path, monkeypatch):
+    # Scenario: resolution that creates, then resolution that stays pending, each on its own database (was 2
+    # parametrized cases).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_resolution_never_expires_the_callers_scopes, {"client": client})
+        for client in [_client(), _client(broken={"m1", "m2", "p1"})]])
+
+
+async def _case_resolution_never_expires_the_callers_scopes(maker, teams, client):
     """The test-instance poller refreshes every scope it loaded, in one session."""
     from app.services.agent_team_campaign_service import AgentTeamCampaignService
 
@@ -482,6 +584,7 @@ async def test_resolution_never_expires_the_callers_scopes(maker, teams, client)
     assert len(seen) == len(scopes) == 4
 
 
+@pytest.mark.invariant
 async def test_a_backfill_resolved_meanwhile_is_not_claimed_again(maker, teams, monkeypatch):
     """Another resolver recorded "none" while this one read the membership: the claim fails, nothing is created."""
     await _upgrade(maker)

@@ -14,7 +14,7 @@ from app.models.schemas import (
 from app.services.agent_team_service import agent_team_service
 from app.services.github_dispatch_service import github_dispatch_service
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
 
 async def _assign(db, preset_id, slot_id):

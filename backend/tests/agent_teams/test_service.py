@@ -9,15 +9,21 @@ from app.services.agent_team_service import agent_team_service
 from app.services.agent_team_supervisor_service import is_supervisor_message, supervisor_inbox
 
 
-@pytest.mark.parametrize("field", ["leader_ack_timeout_seconds", "leader_ack_max_wait_seconds"])
-@pytest.mark.parametrize("value", [0, -1, True, "300", 86401])
-@pytest.mark.parametrize("model", [AgentTeamPresetCreate, AgentTeamPresetUpdate])
-def test_ack_override_rejects_invalid_values(field, value, model):
-    values = {field: value}
-    if model is AgentTeamPresetCreate:
-        values["name"] = "Wait settings"
-    with pytest.raises(ValueError):
-        model(**values)
+@pytest.mark.invariant
+@pytest.mark.parametrize("values", [
+    pytest.param((0, -1, 86401), id="out_of_range"),
+    pytest.param((True,), id="boolean"),
+    pytest.param(("300",), id="numeric_string"),
+])
+def test_ack_override_rejects_invalid_values(values):
+    for model in (AgentTeamPresetCreate, AgentTeamPresetUpdate):
+        for field in ("leader_ack_timeout_seconds", "leader_ack_max_wait_seconds"):
+            for value in values:
+                fields = {field: value}
+                if model is AgentTeamPresetCreate:
+                    fields["name"] = "Wait settings"
+                with pytest.raises(ValueError):
+                    model(**fields)
 
 
 @pytest.mark.asyncio
@@ -47,6 +53,7 @@ def notice(actor=1):
                 leader_slot_id=56, supervisor_actor_id=actor)
 
 
+@pytest.mark.invariant
 def test_supervisor_classifies_only_strict_system_ack_notices():
     fields = dict(kind="message", audience_type="team_preset", audience_id="1",
                   sender_type="system", sender_member_id=None, sender_actor_id=None, recipient_member_id=None,
@@ -59,6 +66,7 @@ def test_supervisor_classifies_only_strict_system_ack_notices():
         assert not is_supervisor_message(SimpleNamespace(**(fields | change)))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_supervisor_inbox_exposes_ack_notice_only_to_current_bound_actor(db):
     actors = [MailExternalActor(actor_key=f"ack-{i}", display_name=f"Actor {i}",

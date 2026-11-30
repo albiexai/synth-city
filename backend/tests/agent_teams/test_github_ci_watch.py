@@ -1,6 +1,8 @@
 """Required-check completion is durable and bound to explicit identities."""
 from datetime import datetime
 
+from contextlib import asynccontextmanager
+
 import pytest
 import pytest_asyncio
 from sqlalchemy import inspect as sqlalchemy_inspect, select
@@ -19,14 +21,22 @@ OTHER = 'b' * 40
 
 @pytest_asyncio.fixture
 async def db(tmp_path):
+    async with _watch_database(tmp_path) as session:
+        yield session
+
+
+@asynccontextmanager
+async def _watch_database(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'watch.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
-        session.info['maker'] = maker
-        yield session
-    await engine.dispose()
+    try:
+        async with maker() as session:
+            session.info['maker'] = maker
+            yield session
+    finally:
+        await engine.dispose()
 
 
 async def seed(db):
@@ -136,23 +146,51 @@ async def test_failure_names_check_and_notifies_owner_leader_without_duplicate(d
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change',['wrong_head','wrong_app','missing','ambiguous'])
-async def test_incomplete_or_mismatched_required_evidence_does_not_emit(db,monkeypatch,change):
-    _,scope,item,members,policy=await seed(db);wakes=[];svc=service(monkeypatch,wakes)
-    await bind(svc,db,item,members)
-    rows=checks(second='success')
-    if change=='wrong_head': rows[1]['head_sha']=OTHER
-    if change=='wrong_app': rows[1]['app']['slug']='other'
-    if change=='missing': rows.pop()
-    if change=='ambiguous': rows.append(dict(rows[1]))
-    await svc.observe(db,scope,item,HEAD,rows,policy)
-    assert wakes==[] and (await db.execute(select(MailMessage))).scalars().all()==[]
+@pytest.mark.parametrize("change_rows", [
+    pytest.param(('wrong_head', 'wrong_app'), id="wrong_evidence_identity"),
+    pytest.param(('missing', 'ambiguous'), id="unproven_required_result"),
+])
+async def test_incomplete_or_mismatched_required_evidence_does_not_emit(tmp_path_factory, change_rows):
+    for change in change_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _watch_database(tmp_path) as db:
+                    _,scope,item,members,policy=await seed(db);wakes=[];svc=service(monkeypatch,wakes)
+                    await bind(svc,db,item,members)
+                    rows=checks(second='success')
+                    if change=='wrong_head': rows[1]['head_sha']=OTHER
+                    if change=='wrong_app': rows[1]['app']['slug']='other'
+                    if change=='missing': rows.pop()
+                    if change=='ambiguous': rows.append(dict(rows[1]))
+                    await svc.observe(db,scope,item,HEAD,rows,policy)
+                    assert wakes==[] and (await db.execute(select(MailMessage))).scalars().all()==[]
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('invalid',['owner','nonleader','disabled','nonce','revision','head','hold'])
-async def test_registration_rejects_wrong_identity_attempt_or_head(db,monkeypatch,invalid):
+@pytest.mark.parametrize("invalid_rows", [
+    pytest.param(('owner', 'nonleader', 'disabled'), id="participant_binding"),
+    pytest.param(('nonce', 'revision'), id="attempt_binding"),
+    pytest.param(('head',), id="head_binding"),
+    pytest.param(('hold',), id="hold"),
+])
+async def test_registration_rejects_wrong_identity_attempt_or_head(tmp_path_factory, invalid_rows):
+    for invalid in invalid_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _watch_database(tmp_path) as db:
+                    await _check_registration_rejects_wrong_identity_attempt_or_head(db, monkeypatch, invalid)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {invalid=}")
+            raise
+
+
+async def _check_registration_rejects_wrong_identity_attempt_or_head(db, monkeypatch, invalid):
     team,scope,item,members,policy=await seed(db);svc=service(monkeypatch,[])
     args=dict(work_item_id=item.id,dispatch_nonce=item.dispatch_nonce,scope_revision=0,head_sha=HEAD,
         reviewer_member_id=members[2].id,actor_member_id=members[0].id)
@@ -195,8 +233,23 @@ async def test_registration_requires_new_amendment_for_changed_settled_head(db, 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change',['owner','nonce','head','off','reviewer','pause'])
-async def test_registration_rechecks_after_remote_head_await(db,monkeypatch,change):
+@pytest.mark.parametrize("change_rows", [
+    pytest.param(('owner', 'nonce', 'head'), id="operation_binding_changed"),
+    pytest.param(('off', 'reviewer', 'pause'), id="availability_changed"),
+])
+async def test_registration_rechecks_after_remote_head_await(tmp_path_factory, change_rows):
+    for change in change_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _watch_database(tmp_path) as db:
+                    await _check_registration_rechecks_after_remote_head_await(db, monkeypatch, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_registration_rechecks_after_remote_head_await(db, monkeypatch, change):
     from app.models.database import GithubOwnerObservationPause
     team,scope,item,members,policy=await seed(db);svc=service(monkeypatch,[])
     async def changed(scope,pr):
@@ -409,8 +462,18 @@ async def test_work_progress_exposes_counts_and_finished_actor_confirmation(db,m
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('clear_at_claim', [False, True])
-async def test_v1_cleared_reviewer_after_durable_claim_is_not_woken(db,monkeypatch,clear_at_claim):
+@pytest.mark.parametrize("clear_at_claim", [
+    pytest.param(False, id="reviewer_remains_bound"),
+    pytest.param(True, id="reviewer_cleared"),
+])
+async def test_v1_cleared_reviewer_after_durable_claim_is_not_woken(tmp_path_factory, clear_at_claim):
+    tmp_path = tmp_path_factory.mktemp("case")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _watch_database(tmp_path) as db:
+            await _check_v1_cleared_reviewer_after_durable_claim_is_not_woken(db, monkeypatch, clear_at_claim)
+
+
+async def _check_v1_cleared_reviewer_after_durable_claim_is_not_woken(db, monkeypatch, clear_at_claim):
     from app.models.database import GithubRequiredCheckRecipient, GithubRequiredCheckWatch
     from sqlalchemy import update
     _,scope,item,members,policy=await seed(db);wakes=[];svc=service(monkeypatch,wakes)
@@ -434,8 +497,18 @@ async def test_v1_cleared_reviewer_after_durable_claim_is_not_woken(db,monkeypat
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('hold_during_sync', [False, True])
-async def test_v1_hold_during_actual_mail_wake_prevents_transport(db,monkeypatch,hold_during_sync):
+@pytest.mark.parametrize("hold_during_sync", [
+    pytest.param(False, id="transport_allowed"),
+    pytest.param(True, id="hold_refuses_transport"),
+])
+async def test_v1_hold_during_actual_mail_wake_prevents_transport(tmp_path_factory, hold_during_sync):
+    tmp_path = tmp_path_factory.mktemp("case")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _watch_database(tmp_path) as db:
+            await _check_v1_hold_during_actual_mail_wake_prevents_transport(db, monkeypatch, hold_during_sync)
+
+
+async def _check_v1_hold_during_actual_mail_wake_prevents_transport(db, monkeypatch, hold_during_sync):
     from types import SimpleNamespace
     from app.services.agent_mail_service import agent_mail_service, AgentMailService
     _,scope,item,members,policy=await seed(db);svc=service(monkeypatch,[])
@@ -460,8 +533,18 @@ async def test_v1_hold_during_actual_mail_wake_prevents_transport(db,monkeypatch
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stale_during_read', [False, True])
-async def test_v1_registration_revalidates_leader_session_after_pull_read(db,monkeypatch,stale_during_read):
+@pytest.mark.parametrize("stale_during_read", [
+    pytest.param(False, id="current_leader_registers"),
+    pytest.param(True, id="stale_leader_refused"),
+])
+async def test_v1_registration_revalidates_leader_session_after_pull_read(tmp_path_factory, stale_during_read):
+    tmp_path = tmp_path_factory.mktemp("case")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _watch_database(tmp_path) as db:
+            await _check_v1_registration_revalidates_leader_session_after_pull_read(db, monkeypatch, stale_during_read)
+
+
+async def _check_v1_registration_revalidates_leader_session_after_pull_read(db, monkeypatch, stale_during_read):
     from app.models.database import MailAgentSession, GithubRequiredCheckWatch
     from app.api.v1.deps import require_current_mail_session
     from app.config import settings
@@ -488,8 +571,18 @@ async def test_v1_registration_revalidates_leader_session_after_pull_read(db,mon
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize('head_changes', [False,True])
-async def test_v1_monitor_rechecks_remote_head_before_completion_notice(db,monkeypatch,head_changes):
+@pytest.mark.parametrize("head_changes", [
+    pytest.param(False, id="current_head_notifies"),
+    pytest.param(True, id="changed_head_suppresses_notice"),
+])
+async def test_v1_monitor_rechecks_remote_head_before_completion_notice(tmp_path_factory, head_changes):
+    tmp_path = tmp_path_factory.mktemp("case")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _watch_database(tmp_path) as db:
+            await _check_v1_monitor_rechecks_remote_head_before_completion_notice(db, monkeypatch, head_changes)
+
+
+async def _check_v1_monitor_rechecks_remote_head_before_completion_notice(db, monkeypatch, head_changes):
     from app.services.github_verification_service import GithubVerificationService
     _,scope,item,members,policy=await seed(db);wakes=[];svc=service(monkeypatch,wakes)
     await bind(svc,db,item,members)
@@ -510,8 +603,18 @@ async def test_v1_monitor_rechecks_remote_head_before_completion_notice(db,monke
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path',['human_review','merge_wait'])
-@pytest.mark.parametrize('head_changes',[False,True])
-async def test_remote_head_fence_also_covers_review_and_merge_wait(db,monkeypatch,path,head_changes):
+@pytest.mark.parametrize("head_changes", [
+    pytest.param(False, id="current_head_notifies"),
+    pytest.param(True, id="changed_head_suppresses_notice"),
+])
+async def test_remote_head_fence_also_covers_review_and_merge_wait(path, tmp_path_factory, head_changes):
+    tmp_path = tmp_path_factory.mktemp("case")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _watch_database(tmp_path) as db:
+            await _check_remote_head_fence_also_covers_review_and_merge_wait(db, monkeypatch, path, head_changes)
+
+
+async def _check_remote_head_fence_also_covers_review_and_merge_wait(db, monkeypatch, path, head_changes):
     from app.services.github_verification_service import GithubVerificationService
     _,scope,item,members,policy=await seed(db);wakes=[];svc=service(monkeypatch,wakes)
     await bind(svc,db,item,members)
@@ -538,8 +641,30 @@ async def test_remote_head_fence_also_covers_review_and_merge_wait(db,monkeypatc
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stage',['after_lookup','after_literal'])
-@pytest.mark.parametrize('change',['none','hold','reviewer','nonce','lease','policy','session'])
-async def test_actual_transport_rechecks_authority_before_text_and_enter(db,monkeypatch,stage,change):
+@pytest.mark.parametrize("change_rows", [
+    pytest.param(('none',), id="unchanged_authority"),
+    pytest.param((
+        'hold',
+        'reviewer',
+        'nonce',
+        'lease',
+        'policy',
+        'session',
+    ), id="changed_authority"),
+])
+async def test_actual_transport_rechecks_authority_before_text_and_enter(stage, tmp_path_factory, change_rows):
+    for change in change_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _watch_database(tmp_path) as db:
+                    await _check_actual_transport_rechecks_authority_before_text_and_enter(db, monkeypatch, stage, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_actual_transport_rechecks_authority_before_text_and_enter(db, monkeypatch, stage, change):
     from types import SimpleNamespace
     from sqlalchemy import update
     from app.models.database import GithubRequiredCheckRecipient,GithubRequiredCheckWatch
@@ -594,9 +719,7 @@ async def roll_back(db):
     await db.rollback()
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_capture_after_a_rollback_reads_no_expired_attribute_lazily(db, monkeypatch):
+async def _scenario_capture_after_a_rollback_reads_no_expired_attribute_lazily(db, monkeypatch):
     # Live: capture read scope.preset_id after a rollback had expired the poll's scope, a synchronous lazy load in
     # async code (MissingGreenlet). The callers also read scope.repo_owner right after capture.
     _, scope, item, members, policy = await seed(db)
@@ -631,8 +754,7 @@ async def test_capture_refuses_a_detached_expired_object_instead_of_loading_it(d
     assert await svc.capture(db, scope, item) is None  # no watch: the existing safe refusal
 
 
-@pytest.mark.asyncio
-async def test_verify_item_after_a_rollback_gets_past_the_capture(db, monkeypatch):
+async def _scenario_verify_item_after_a_rollback_gets_past_the_capture(db, monkeypatch):
     # The real caller: _verify_item captures first and then reads scope.repo_owner for the pull request.
     from app.services.github_verification_service import github_verification_service
 
@@ -651,3 +773,20 @@ async def test_verify_item_after_a_rollback_gets_past_the_capture(db, monkeypatc
     with pytest.raises(Reached) as reached:
         await github_verification_service._verify_item(db, scope, item, Client())
     assert reached.value.args[0] == ('example', 'repo', 874)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_rollback_hydration_restores_expired_attributes(tmp_path_factory):
+    for check_hydration in (
+        _scenario_capture_after_a_rollback_reads_no_expired_attribute_lazily,
+        _scenario_verify_item_after_a_rollback_gets_past_the_capture,
+    ):
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _watch_database(tmp_path) as db:
+                    await check_hydration(db, monkeypatch)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Hydration scenario: {check_hydration.__name__}")
+            raise

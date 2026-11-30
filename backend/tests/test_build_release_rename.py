@@ -31,14 +31,14 @@ def _json(path):
     return json.loads(path.read_text())
 
 
-@pytest.mark.parametrize("directory,name", [
-    ("docs", "albiex-synth-city-docs"),
-    ("integrations/pi-agent-mail", "albiex-synth-city-pi-agent-mail"),
-])
-def test_package_and_npm_lock_roots_have_the_qualified_product_identity(directory, name):
-    package = _json(ROOT / directory / "package.json")
-    lock = _json(ROOT / directory / "package-lock.json")
-    assert package["name"] == lock["name"] == lock["packages"][""]["name"] == name
+def test_package_and_npm_lock_roots_have_the_qualified_product_identity():
+    for directory, name in (
+        ("docs", "albiex-synth-city-docs"),
+        ("integrations/pi-agent-mail", "albiex-synth-city-pi-agent-mail"),
+    ):
+        package = _json(ROOT / directory / "package.json")
+        lock = _json(ROOT / directory / "package-lock.json")
+        assert package["name"] == lock["name"] == lock["packages"][""]["name"] == name, directory
 
 
 def test_backend_project_and_uv_lock_agree_on_identity_and_current_version():
@@ -92,6 +92,7 @@ def test_bump_updates_and_reports_the_renamed_uv_entry_not_other_packages(tmp_pa
 
 
 @pytest.mark.parametrize("defect", ["missing", "duplicate", "write_mismatch"])
+@pytest.mark.invariant
 def test_bump_refuses_unverified_uv_root_instead_of_reporting_success(tmp_path, defect):
     root = _version_fixture(tmp_path)
     path = root / "backend/uv.lock"
@@ -195,8 +196,8 @@ def test_all_five_units_use_only_new_filenames_and_consistent_cross_references()
     assert ("albiex-synth-city-product-supervisor.timer", "Unit", "albiex-synth-city-product-supervisor.service") in edges
 
 
-@pytest.mark.parametrize("script", ["productctl", "product-supervisor", "controller-tmux"])
-def test_future_factory_assets_share_the_new_root_and_state_stem(script):
-    source = (UNIT_DIR / script).read_text()
-    assert "/opt/albiex-synth-city-product" in source
-    assert "claude-deck-product" not in source
+def test_future_factory_assets_share_the_new_root_and_state_stem():
+    for script in ("productctl", "product-supervisor", "controller-tmux"):
+        source = (UNIT_DIR / script).read_text()
+        assert "/opt/albiex-synth-city-product" in source, script
+        assert "claude-deck-product" not in source, script

@@ -6,6 +6,7 @@ import { actorEvidence, actorText, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
+import { reasonsText } from "./campaignReasons";
 import type { Verifier } from "../../useVerifiers";
 
 // #1493 (#1253 piece 4): the top bottlenecks of the live campaign page (design sections 5 and 8). The ranking and its
@@ -15,12 +16,6 @@ import type { Verifier } from "../../useVerifiers";
 const SHOWN = 3;
 const ASK_BUTTON = "h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere py-2 text-left";
 type BottleneckAsk = (role: AskRole, evidence: string, verifier?: Verifier) => void;
-const REASONS: Record<string, string> = {
-  snapshot_without_bottlenecks: "the snapshot has no ranking",
-  actor_unavailable: "the actor is not known",
-};
-const reasonsText = (reasons: string[]) =>
-  reasons.length ? reasons.map((reason) => REASONS[reason] ?? reason.replaceAll("_", " ")).join(", ") : "not recorded";
 
 const stageName = (stage: HealthBottleneckStage) => stage.stage.replaceAll("_", " ");
 // Two waits of one actor (a decision and an effort wait, say) are different stages: the label names both.

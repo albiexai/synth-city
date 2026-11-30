@@ -14,6 +14,9 @@ function tokens(selector: string) {
   return result
 }
 
+// Format any thrown value, including a string or null, so a collect-all handler cannot throw itself.
+const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error)).split('\n')[0]
+
 function rgb([h, s, l]: [number, number, number]) {
   const saturation = s / 100
   const lightness = l / 100
@@ -58,16 +61,33 @@ const pairs: [string, string][] = [
   ['destructive', 'accent'],
 ]
 
-describe('theme contrast', () => {
+describe('theme contrast', () => { // invariant
+  // One test per theme. Every pair runs, and every failing pair is named, so a failure never hides the pairs after it.
   for (const [theme, selector] of [['light', ':root'], ['dark', '\\.dark']] as const) {
-    describe(theme, () => {
-      const t = tokens(selector)
-      for (const [text, background] of pairs) {
-        if (!t[text] || !t[background]) continue
-        it(`${text} on ${background} is at least 4.5:1`, () => {
-          expect(contrast(t[text], t[background])).toBeGreaterThanOrEqual(4.5)
-        })
+    it(`every ${theme} text and background pair is at least 4.5:1`, () => {
+      const failures: string[] = []
+      let t: ReturnType<typeof tokens> | undefined
+      try {
+        t = tokens(selector)
+      } catch (error) {
+        // A missing theme block fails every pair of that theme, and each pair is named.
+        for (const [text, background] of pairs) failures.push(`${text} on ${background}: ${describeError(error)}`)
       }
+      if (t) {
+        for (const [text, background] of pairs) {
+          try {
+            if (!t[text] || !t[background]) {
+              failures.push(`${text} on ${background}: token missing in the ${theme} theme`)
+              continue
+            }
+            const ratio = contrast(t[text], t[background])
+            if (!(ratio >= 4.5)) failures.push(`${text} on ${background}: ${ratio.toFixed(2)}`)
+          } catch (error) {
+            failures.push(`${text} on ${background}: ${describeError(error)}`)
+          }
+        }
+      }
+      expect(failures).toEqual([])
     })
   }
 

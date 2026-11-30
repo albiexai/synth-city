@@ -62,6 +62,7 @@ async def test_idle_threshold_uses_only_the_observed_teams_override(db, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('wait',['human','external','hold','off','unknown'])
+@pytest.mark.invariant
 async def test_waits_and_incomplete_observation_suppress_idle(db,monkeypatch,wait):
     monkeypatch.setattr('app.services.github_team_idle_service.hold_code',lambda:'hold' if wait=='hold' else None)
     team,scope,item=await seed(db);svc=GithubTeamIdleService();now=datetime.utcnow()
@@ -74,6 +75,7 @@ async def test_waits_and_incomplete_observation_suppress_idle(db,monkeypatch,wai
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_real_mail_clears_idle_and_preserves_authenticated_last_actor(db,monkeypatch):
     from app.models.database import MailMessage,MailTeamMember
     monkeypatch.setattr('app.services.github_team_idle_service.hold_code',lambda:None)
@@ -99,6 +101,7 @@ async def test_real_mail_clears_idle_and_preserves_authenticated_last_actor(db,m
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_check_result_progress_clears_idle_but_observation_time_does_not(db,monkeypatch):
     from app.models.database import GithubRequiredCheckWatch
     from app.models.schemas import FactoryDeliveryPolicy
@@ -165,6 +168,7 @@ async def test_idle_is_visible_through_the_summary_http_response_and_clears(db,m
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unknown_interval_requires_a_new_trusted_baseline(db,monkeypatch):
     monkeypatch.setattr('app.services.github_team_idle_service.hold_code',lambda:None)
     team,scope,item=await seed(db);svc=GithubTeamIdleService();now=datetime.utcnow()
@@ -176,6 +180,7 @@ async def test_unknown_interval_requires_a_new_trusted_baseline(db,monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_supervisor_checkin_exposes_idle_without_clearing_it(db,monkeypatch):
     from datetime import timezone
     from app.models.database import GithubTeamProgress,MailExternalActor
@@ -200,6 +205,7 @@ async def test_supervisor_checkin_exposes_idle_without_clearing_it(db,monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_v1_last_actor_is_retained_per_item_after_other_item_mail(db,monkeypatch):
     from app.models.database import MailMessage, MailTeamMember
     monkeypatch.setattr('app.services.github_team_idle_service.hold_code',lambda:None)

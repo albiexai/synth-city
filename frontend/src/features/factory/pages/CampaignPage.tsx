@@ -24,20 +24,15 @@ import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
+import { reasonText } from "../components/campaign/campaignReasons";
 import { useObservation, type ReadState } from "../reads";
-import { useOperatorKeyStored } from "../useOperatorKeyStored";
+import { useOperatorKeyStored } from "@/features/agent-teams/operatorAuth";
 import { readVerifiers, useVerifiers, type Verifier } from "../useVerifiers";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.
 
 const STATUS = { active: "Live", finishing: "Finishing", finished: "Finished" } as const;
 const BAD = "This campaign does not exist.";
-// Why a campaign has no snapshot. An unknown code reads as its own words, never as a blank.
-const NO_SNAPSHOT: Record<string, string> = {
-  no_snapshot: "no snapshot recorded",
-  snapshot_invalid: "the stored snapshot cannot be read",
-};
-
 function Header({ data, onRefresh, picker, finish }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode; finish: boolean }) {
   const { campaign, snapshot } = data;
   const frozenSnapshot = data.source === "frozen" && data.scope?.kind !== "repository" ? snapshot : null;
@@ -94,10 +89,6 @@ const MEASURES: Record<string, string> = {
   pull_request_facts: "pull request facts",
   decision_waits: "waits on decisions",
 };
-const WHY: Record<string, string> = {
-  before_recording: "ran before recording began",
-  recording_not_installed: "recording is not installed",
-};
 const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
 const measureName = (measure: string) => MEASURES[measure] ?? measure.replaceAll("_", " ");
 
@@ -124,7 +115,7 @@ function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
       const at = formatServerTime(entry.started_at, { dateStyle: "medium", timeStyle: "short" });
       began.set(at, [...(began.get(at) ?? []), measureName(entry.measure)]);
     } else {
-      const why = entry.reason ? WHY[entry.reason] ?? entry.reason.replaceAll("_", " ") : null;
+      const why = entry.reason ? reasonText(entry.reason) : null;
       missing.push({ name: measureName(entry.measure), why });
     }
   }
@@ -213,7 +204,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
         <p className="rounded border p-3 text-sm">
           {data.reason === "repository_view_not_stored"
             ? "The repository view is not stored for a finished campaign. Choose All repositories to read the campaign's frozen snapshot."
-            : <>No snapshot is available for this campaign: {NO_SNAPSHOT[data.reason ?? "no_snapshot"] ?? (data.reason ?? "no snapshot recorded").replaceAll("_", " ")}.</>}
+            : <>No snapshot is available for this campaign: {reasonText(data.reason ?? "no_snapshot")}.</>}
         </p>
       ) : (
         <>

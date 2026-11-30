@@ -1,5 +1,6 @@
 """Configuration API endpoints."""
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 from ...services.config_service import ConfigService
 from ...models.schemas import (
@@ -14,6 +15,10 @@ from ...models.schemas import (
     PatternIssue,
 )
 from ...utils.pattern_utils import validate_permission_pattern, migrate_deprecated_pattern
+from ...utils.safe_paths import PathNotAllowed, allowed_path, real_path
+from ...database import get_db
+from ...utils.path_utils import get_user_home
+from .deps import registered_project_paths, require_operator_for_file_access
 
 router = APIRouter(prefix="/config", tags=["config"])
 config_service = ConfigService()
@@ -58,8 +63,9 @@ async def get_merged_config(project_path: Optional[str] = Query(None)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/raw", response_model=RawFileContent)
-async def get_raw_file_content(path: str = Query(..., description="File path to read")):
+@router.get("/raw", response_model=RawFileContent, dependencies=[Depends(require_operator_for_file_access)])
+async def get_raw_file_content(path: str = Query(..., description="File path to read"),
+                               db: AsyncSession = Depends(get_db)):
     """
     Get raw file content.
 
@@ -69,10 +75,28 @@ async def get_raw_file_content(path: str = Query(..., description="File path to 
     Returns:
         Raw file content
     """
+    # Codebase audit 2026-11-30, WS-3 CRIT-1: only the configuration files this viewer lists (user and registered
+    # projects), never an arbitrary path.
+    projects = await registered_project_paths(db)
+    listed = [item["path"] for project in [None, *projects]
+              for item in config_service.get_all_config_files(project)]
+    # A listed entry may be a symlink, so its target must also be a .json or .md file inside ~/.claude or a
+    # registered project; ~/.claude.json counts only as itself, never through a link (#1738 review).
+    claude_json = get_user_home() / ".claude.json"
     try:
-        content_data = config_service.get_file_content(path)
+        allowed = allowed_path(path, files=listed)
+        checked = allowed_path(str(allowed), files=[] if claude_json.is_symlink() else [claude_json],
+                               roots=[get_user_home() / ".claude", *projects], suffixes=(".json", ".md"))
+    except PathNotAllowed:
+        raise HTTPException(status_code=403, detail="path_not_allowed") from None
+    # The viewer shows its own listed name, never the request string, and opens the checked file itself, so the file
+    # opened is the file authorized (#1738 review).
+    listed_name = next(item for item in listed if real_path(item) == allowed)
+    try:
+        content_data = config_service.get_file_content(str(checked))
         if content_data is None:
             raise HTTPException(status_code=404, detail="File not found")
+        content_data["path"] = listed_name
         return RawFileContent(**content_data)
     except HTTPException:
         raise

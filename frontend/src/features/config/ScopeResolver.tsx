@@ -211,7 +211,7 @@ interface ScopeResolverProps {
 }
 
 export function ScopeResolver({ onOverride }: ScopeResolverProps) {
-  const { activeProject } = useProjectContext()
+  const projectPath = useProjectContext().activeProject?.path
   const [data, setData] = useState<ResolvedConfigResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -221,7 +221,7 @@ export function ScopeResolver({ onOverride }: ScopeResolverProps) {
     setLoading(true)
     setError(null)
     try {
-      const endpoint = buildEndpoint('config/resolved', { project_path: activeProject?.path })
+      const endpoint = buildEndpoint('config/resolved', { project_path: projectPath })
       const response = await apiClient<ResolvedConfigResponse>(endpoint)
       setData(response)
     } catch (err) {
@@ -231,7 +231,7 @@ export function ScopeResolver({ onOverride }: ScopeResolverProps) {
     } finally {
       setLoading(false)
     }
-  }, [activeProject?.path])
+  }, [projectPath])
 
   useEffect(() => {
     fetchData()
