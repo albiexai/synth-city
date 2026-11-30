@@ -96,7 +96,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
-describe("native adapters", () => {
+describe("native adapters", () => { // invariant
  it('shares a canonical Claude transcript link independently of a Codex saved preference', () => {
   localStorage.setItem('albiex-synth-city:selected-provider','codex-cli')
   const open=vi.spyOn(window,'open').mockImplementation(()=>null)
@@ -231,7 +231,7 @@ const session = {
   team_slot_name: "Owner",
 } as CCSession;
 const query = "context=readonly&team_id=1&slot_id=2&member_id=3&session_id=4";
-describe("context navigation", () => {
+describe("context navigation", () => { // invariant
   it("requires one exact team/slot/member/MCP-session association", () => {
     const q = new URLSearchParams(query);
     expect(verifiedBridgeSession([session], q)).toBe(session);

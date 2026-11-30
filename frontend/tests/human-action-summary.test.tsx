@@ -13,7 +13,7 @@ const summary = () => ({ preset_id:1,observation_expires_at:new Date(Date.now()+
 beforeEach(() => { vi.mocked(apiClient).mockReset();vi.mocked(apiClient).mockImplementation(async () => summary()) })
 afterEach(() => vi.useRealTimers())
 
-describe('Human actions above the team tabs', () => {
+describe('Human actions above the team tabs', () => { // invariant
   it('shows the direct PR action separately from an unready pilot gate', async () => {
     const inspect=vi.fn()
     render(<HumanActionSummary presetId={1} onInspectAutonomy={inspect} />)

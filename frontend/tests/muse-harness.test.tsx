@@ -18,12 +18,9 @@ function status(overrides: Partial<AgentMailInstallStatus>): AgentMailInstallSta
 }
 
 describe('Muse Code harness', () => {
-  it('has a managed Agent Mail setup with its own name', () => {
+  it('has a managed Agent Mail setup with its own name, and reads its setup state from the Muse install fields', () => { // invariant
     expect(HARNESS_NAMES['muse-cli']).toBe('Muse Code')
     expect(hasMailAction('muse-cli')).toBe(true)
-  })
-
-  it('reads its setup state from the Muse install fields', () => {
     expect(mailSetupState('muse-cli', status({}))).toBe('not_set_up')
     expect(mailSetupState('muse-cli', status({ muse_mcp_installed: true }))).toBe('partial')
     expect(mailSetupState('muse-cli', status({ muse_hooks: ['SessionStart'], muse_hooks_missing: ['UserPromptSubmit'] }))).toBe('partial')
@@ -32,7 +29,7 @@ describe('Muse Code harness', () => {
     expect(connectedHarnessNames(connected)).toContain('Muse Code')
   })
 
-  it('confirms its own setup and removal, naming the Muse settings file', () => {
+  it('confirms its own setup and removal, naming the Muse settings file', () => { // invariant
     const value = status({ muse_settings_path: '/home/u/.config/muse/settings.json' } as Partial<AgentMailInstallStatus>)
     const setup = mailConfirm('muse-cli', 'setup', value)
     expect(setup.title).toBe('Install Agent Mail for Muse Code')

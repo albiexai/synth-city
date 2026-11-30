@@ -62,7 +62,7 @@ function serve(value: MilestoneStatesResponse | number) {
 const show = (props: { teamId?: number; scopeId?: number } = {}) =>
   render(<MemoryRouter><MilestoneStates {...props} /></MemoryRouter>)
 
-describe('the list', () => {
+describe('the list', () => { // invariant
   it('shows a deferred issue with its milestone and a link to the issue', async () => {
     serve(body({ deferred: [deferred()] }))
     show()
@@ -117,13 +117,6 @@ describe('the list', () => {
     expect(within(section).getAllByRole('listitem')).toHaveLength(2)
   })
 
-  it('shows both states together', async () => {
-    serve(body({ deferred: [deferred()], waiting: [waiting()] }))
-    show()
-    const section = await screen.findByRole('region', { name: 'Milestone moves' })
-    expect(within(section).getAllByRole('listitem')).toHaveLength(2)
-  })
-
   it('says when the milestone of a deferral was not recorded', async () => {
     serve(body({ deferred: [deferred({ target_milestone: null })] }))
     show()
@@ -145,11 +138,14 @@ describe('the list', () => {
     expect(container).toBeEmptyDOMElement()
   })
 
-  it('says when a list is cut', async () => {
+  it('says when a list is cut, and shows both states together', async () => {
     serve(body({ deferred: [deferred()], deferred_truncated: true, waiting: [waiting()], waiting_truncated: true }))
     show()
     expect(await screen.findByText('More deferred issues exist than this list shows.')).toBeInTheDocument()
     expect(screen.getByText('More waiting issues exist than this list shows.')).toBeInTheDocument()
+    // Both states show together: one deferred and one waiting issue.
+    const section = screen.getByRole('region', { name: 'Milestone moves' })
+    expect(within(section).getAllByRole('listitem')).toHaveLength(2)
   })
 
   it('shows a failed read as text with a way to try again', async () => {
@@ -160,7 +156,7 @@ describe('the list', () => {
   })
 })
 
-describe('the request', () => {
+describe('the request', () => { // invariant
   it('sends the team and the repository it was given', async () => {
     const { optionRequests: requests } = serve(body())
     show({ teamId: 3, scopeId: 9 })
@@ -178,7 +174,7 @@ describe('the request', () => {
   })
 })
 
-describe('the pages', () => {
+describe('the pages', () => { // invariant
   const listing = {
     counts: { total: 0, active: 0, attention: 0, finished: 0, queued: 0, review: 0, unknown: 0 }, items: [], total: 0,
     has_more: false, next_cursor: null, generated_at: stamp, filters: {}, schema_version: 1,

@@ -51,7 +51,7 @@ function renderAt(path: string, extra?: React.ReactNode) {
   )
 }
 
-describe('per-page project choice', () => {
+describe('per-page project choice', () => { // invariant
   it('reads the project from the page URL, not from the server-wide active flag', async () => {
     renderAt(`/harnesses/claude-code/mcp?project=${encodeURIComponent(TEAM_FOLDER)}`)
 
@@ -82,7 +82,7 @@ describe('per-page project choice', () => {
   })
 })
 
-describe('ProjectSelector', () => {
+describe('ProjectSelector', () => { // invariant
   it('lists team members\' folders without typing a path and writes the choice to the URL only', async () => {
     const user = userEvent.setup()
     renderAt('/harnesses/claude-code/mcp', <ProjectSelector />)
@@ -128,7 +128,7 @@ function trackedAt(path: string, name: string) {
   return { id: 8, name, path, is_active: false, last_accessed: '', created_at: '' }
 }
 
-describe('harness pages offer their own members\' folders', () => {
+describe('harness pages offer their own members\' folders', () => { // invariant
   beforeEach(() => {
     vi.mocked(fetchAgentTeamPresets).mockResolvedValue({
       presets: [{

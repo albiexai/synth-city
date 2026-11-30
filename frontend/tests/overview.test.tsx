@@ -64,7 +64,7 @@ async function open(path = '/') {
   await settle()
 }
 
-describe('Needs you', () => {
+describe('Needs you', () => { // invariant
   it('lists each Director action that a summary reports, with a link to its item', async () => {
     serve({
       presets: [preset(1, 'Release crew', true)],
@@ -166,7 +166,7 @@ describe('Needs you', () => {
   })
 })
 
-describe('status sentence', () => {
+describe('status sentence', () => { // invariant
   it('says idle and paused once when every repository is off and nothing is open', async () => {
     serve({
       presets: [preset(2, 'Quiet team', false)],
@@ -192,7 +192,7 @@ describe('status sentence', () => {
     expect(screen.getByText(/2 items are still open/)).toBeInTheDocument()
   })
 
-  it('says running with the team and repository counts', async () => {
+  it('says running with the team and repository counts, and keeps the automation detail behind a closed disclosure', async () => {
     serve({
       presets: [preset(1, 'A', true), preset(2, 'B', true)],
       summaries: { 1: summary(), 2: summary({ preset_id: 2 }) },
@@ -200,9 +200,10 @@ describe('status sentence', () => {
     })
     await open()
     expect(screen.getByText('Factory running.').closest('p')).toHaveTextContent('Factory running. 2 teams · 2 of 3 repositories on.')
-  })
+    cleanup()
+    resetFactoryReads()
 
-  it('keeps the automation detail behind a closed disclosure', async () => {
+    // The automation detail stays behind a closed disclosure.
     serve({
       presets: [preset(1, 'A', true)],
       summaries: { 1: summary() },
@@ -215,7 +216,7 @@ describe('status sentence', () => {
   })
 })
 
-describe('status tiles', () => {
+describe('status tiles', () => { // invariant
   it('mutes zero values and hides Unknown at zero', async () => {
     serve({
       presets: [], summaries: {},
@@ -236,8 +237,8 @@ describe('status tiles', () => {
   })
 })
 
-describe('empty sections', () => {
-  it('shows no filter message and no pagination text when no filter is set', async () => {
+describe('empty sections', () => { // invariant
+  it('shows no filter message and no pagination text when no filter is set, and states the last update time once', async () => {
     serve({ presets: [preset(1, 'A', true)], summaries: { 1: summary() }, overview: overviewWith({}) })
     await open()
     expect(screen.queryByText(/No work matches these filters/)).not.toBeInTheDocument()
@@ -245,17 +246,13 @@ describe('empty sections', () => {
     expect(screen.queryByText(/0 loaded \/ 0 matching/)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Refresh from start' })).not.toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: /Active work/ })).not.toBeInTheDocument()
-  })
-
-  it('states the last update time once', async () => {
-    serve({ presets: [preset(1, 'A', true)], summaries: { 1: summary() }, overview: overviewWith({}) })
-    await open()
+    // The last update time is stated once.
     expect(screen.getAllByText(/^Updated/)).toHaveLength(1)
     expect(screen.queryByText(/^Observed:/)).not.toBeInTheDocument()
   })
 })
 
-describe('Progress', () => {
+describe('Progress', () => { // invariant
   const campaign: TeamCampaignSummary = {
     backlog_state: 'available',
     done_count: 6,
@@ -529,7 +526,7 @@ describe('Progress', () => {
 // #1141, #1142: the Repository (scope_id) and Assigned-harness (provider) filters narrow Needs you, Progress and the
 // Teams cards. With a filter they all read the same separately keyed summary of each MATCHING team (one request for
 // each team); without one the page makes the unfiltered reads it always made.
-describe('Overview filters', () => {
+describe('Overview filters', () => { // invariant
   const action = (scope: number, issue: number, work: number) => ({
     scope_id: scope, issue_number: issue, work_item_id: work, kind: 'review_pr' as const, state: 'requested' as const,
     source: 'leader' as const, assessment_current: true,
@@ -737,7 +734,7 @@ describe('Overview filters', () => {
 
 
 
-it('shows the paused intake reason and operator beside the running team on Overview', async () => {
+it('shows the paused intake reason and operator beside the running team on Overview', async () => { // invariant
   serve({
     presets: [{ ...preset(1, 'Release crew', true), dispatch_paused: true,
       dispatch_pause_reason: 'Drain for checkpoint', dispatch_paused_by: 'operator' }],
@@ -752,7 +749,7 @@ it('shows the paused intake reason and operator beside the running team on Overv
 })
 
 // #1256: the campaign health block reads each live campaign's health after the overview loaded.
-describe('Campaign health on the Progress card', () => {
+describe('Campaign health on the Progress card', () => { // invariant
   const live = { ...emptyCampaign, campaign_status: 'active' as const, done_count: 3 }
   const health = {
     schema_version: 1, campaign_id: 41, source: 'live', as_of: stamp,

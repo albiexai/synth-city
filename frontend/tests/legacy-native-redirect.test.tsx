@@ -38,7 +38,7 @@ beforeEach(() => {
   provider.value = { loading: false, selectedProviderId: 'copilot-cli', providers: PROVIDERS }
 })
 
-describe('LegacyNativeRedirect', () => {
+describe('LegacyNativeRedirect', () => { // invariant
   it.each([
     ['/config', '/harnesses/copilot-cli/config'],
     ['/mcp', '/harnesses/copilot-cli/mcp'],
