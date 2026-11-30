@@ -45,6 +45,7 @@ def response(status, headers, path="/repos/owner/a/pulls"):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_exhausted_windows_are_distinct_and_campaign_time_unions_overlaps(history_database):
     db, sessions = history_database
     assert await table_exists(db), "the exhausted windows table is missing"
@@ -98,6 +99,7 @@ async def test_exhausted_windows_are_distinct_and_campaign_time_unions_overlaps(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_history_coverage_exists_before_polling_and_survives_restart(history_database):
     db, _ = history_database
     table = "github_rate_limit_history_coverage"
@@ -169,6 +171,7 @@ async def test_lifespan_records_without_awaiting_an_open_database_writer(history
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_later_secondary_deadline_adds_only_its_extension(history_database):
     db, sessions = history_database
     from app.services.github_rate_limit_history import GithubRateLimitHistory, campaign_rate_limit_time
@@ -194,6 +197,7 @@ async def test_later_secondary_deadline_adds_only_its_extension(history_database
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_core_window_identity_uses_the_current_github_reset():
     started = NOW
     observed = []
@@ -229,6 +233,7 @@ async def test_core_window_identity_uses_the_current_github_reset():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recovery", ["retry", "drain", "abandoned"])
+@pytest.mark.invariant
 async def test_failed_write_recovers_or_leaves_unknown_durable_coverage(history_database, recovery):
     db, sessions = history_database
     from app.services.github_rate_limit_history import GithubRateLimitHistory, campaign_rate_limit_time
@@ -282,6 +287,7 @@ async def test_failed_write_recovers_or_leaves_unknown_durable_coverage(history_
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_queue_overflow_leaves_a_durable_unknown_interval(history_database, monkeypatch):
     db, sessions = history_database
     from app.services import github_rate_limit_history as history
@@ -300,6 +306,7 @@ async def test_queue_overflow_leaves_a_durable_unknown_interval(history_database
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_repeated_relative_retry_after_counts_one_window(history_database):
     db, sessions = history_database
     from app.services.github_rate_limit_history import GithubRateLimitHistory, campaign_rate_limit_time
@@ -321,6 +328,7 @@ async def test_repeated_relative_retry_after_counts_one_window(history_database)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trigger", ["idle", "write"])
+@pytest.mark.invariant
 async def test_unclean_restart_preserves_time_before_the_last_checkpoint(history_database, monkeypatch, trigger):
     db, sessions = history_database
     from app.services import github_rate_limit_history as history
@@ -363,6 +371,7 @@ async def test_unclean_restart_preserves_time_before_the_last_checkpoint(history
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_failed_pending_window_survives_checkpoint_as_unknown_after_restart(history_database, monkeypatch):
     db, sessions = history_database
     from app.services import github_rate_limit_history as history
@@ -418,6 +427,7 @@ async def test_failed_pending_window_survives_checkpoint_as_unknown_after_restar
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_campaign_read_becomes_unknown_when_a_window_arrives_mid_read(history_database, monkeypatch):
     db, sessions = history_database
     from app.services.github_rate_limit_history import GithubRateLimitHistory, campaign_rate_limit_time
