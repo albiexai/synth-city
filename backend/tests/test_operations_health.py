@@ -113,6 +113,7 @@ async def _notices(ops):
 
 # ---- detector 1: still verifying after the PR merged ----
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_verifying_after_merge_opens_one_finding_and_one_notice_and_resolves(ops):
     seeded = await _seed(ops)
@@ -143,6 +144,7 @@ async def test_verifying_after_merge_opens_one_finding_and_one_notice_and_resolv
     assert len(await _notices(ops)) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["recent_merge", "not_merged", "unreadable_pr", "no_pr", "other_status", "no_merged_at"])
 async def test_verifying_after_merge_stays_quiet_when_a_condition_is_not_met(ops, case):
@@ -157,6 +159,7 @@ async def test_verifying_after_merge_stays_quiet_when_a_condition_is_not_met(ops
     assert await _findings(ops) == [] and await _notices(ops) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_clock_starts_at_the_merge_not_at_the_items_last_change(ops):
     seeded = await _seed(ops, age_minutes=1)  # the item changed a minute ago; the PR merged long before
@@ -164,6 +167,7 @@ async def test_the_clock_starts_at_the_merge_not_at_the_items_last_change(ops):
     assert len(await _findings(ops, VERIFYING_AFTER_MERGE, "open")) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_merge_just_under_the_threshold_opens_nothing_yet(ops):
     seeded = await _seed(ops)
@@ -171,6 +175,7 @@ async def test_a_merge_just_under_the_threshold_opens_nothing_yet(ops):
     assert await _findings(ops) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_merged_sweep_reads_at_most_eight_pull_requests_a_poll(ops):
     seeded = await _seed(ops)
@@ -196,6 +201,7 @@ async def _add_items(ops, scope_id, numbers):
         await db.commit()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_merged_sweep_rotates_so_the_first_eight_cannot_starve_the_rest(ops):
     seeded = await _seed(ops, pr_number=None)  # the seeded item has no PR; the twelve below do
@@ -214,6 +220,7 @@ async def _item_ids(ops):
         return {pr: item_id for item_id, pr in (await db.execute(select(GithubWorkItem.id, GithubWorkItem.pr_number))).all()}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_sweep_cursors_are_kept_per_scope(ops):
     first = await _seed(ops, pr_number=None)
@@ -233,6 +240,7 @@ async def test_the_sweep_cursors_are_kept_per_scope(ops):
 
 # ---- detector 2: skipped by verification poll after poll ----
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_skipped_item_opens_a_finding_at_the_threshold_and_resolves_when_processed(ops):
     seeded = await _seed(ops)
@@ -254,6 +262,7 @@ async def test_a_skipped_item_opens_a_finding_at_the_threshold_and_resolves_when
     assert len(await _findings(ops, status="open")) == 1 and len(await _notices(ops)) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_alternating_scopes_each_reach_the_skip_threshold_and_do_not_reset_each_other(ops):
     first = await _seed(ops)
@@ -273,6 +282,7 @@ async def test_alternating_scopes_each_reach_the_skip_threshold_and_do_not_reset
     assert len(await _notices(ops)) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_one_scope_clearing_its_item_does_not_clear_another_scopes_count(ops):
     first = await _seed(ops)
@@ -283,6 +293,7 @@ async def test_one_scope_clearing_its_item_does_not_clear_another_scopes_count(o
     assert len(await _findings(ops, ITEM_SKIPPED, "open")) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_verification_reports_the_items_it_skipped_in_each_poll(ops):
     async with ops.maker() as db:
@@ -318,6 +329,7 @@ async def test_a_labeled_issue_without_a_work_item_opens_a_finding_and_resolves_
     assert await _findings(ops, status="open") == [] and len(await _findings(ops, status="resolved")) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_same_issue_number_in_two_scopes_opens_two_findings_and_two_notices(ops):
     first = await _seed(ops)
@@ -341,6 +353,7 @@ async def test_the_same_issue_number_in_two_scopes_opens_two_findings_and_two_no
     assert [f.subject for f in await _findings(ops, ADMISSION_MISSING, "open")] == [f"scope:{first.scope_id}:issue:9"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_watcher_reports_what_it_listed_after_its_admissions_commit(ops, monkeypatch):
     seeded = await _seed(ops)
@@ -369,6 +382,7 @@ async def _async_noop(*args, **kwargs):
 
 # ---- detector 4: a poll whose writes were rolled back ----
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failed_poll_opens_one_finding_with_no_error_text_and_a_good_poll_resolves_it(ops):
     await _seed(ops)
@@ -387,6 +401,7 @@ async def test_a_failed_poll_opens_one_finding_with_no_error_text_and_a_good_pol
     assert len(await _findings(ops, status="open")) == 1 and len(await _notices(ops)) == 2  # a new episode
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_scheduler_job_records_a_failed_run_and_a_later_good_run(ops, monkeypatch, caplog):
     seeded = await _seed(ops)
@@ -495,6 +510,7 @@ async def test_health_still_answers_when_the_findings_cannot_be_read(ops, monkey
         assert body["reasons"] == ["findings_unreadable"] and body["open_findings"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_initialized_database_that_lost_the_findings_table_is_unreadable_not_healthy(ops):
     """Only a database the application never initialized may be read as 'no findings'."""
@@ -509,6 +525,7 @@ async def test_an_initialized_database_that_lost_the_findings_table_is_unreadabl
         assert body["open_findings"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("present", [
     ["agent_team_presets"],                                 # V1's case: one application table, not github_work_items
@@ -526,6 +543,7 @@ async def test_any_application_table_without_the_findings_table_is_unreadable_no
     await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_database_with_only_tables_that_are_not_the_applications_counts_as_empty(tmp_path, monkeypatch):
     from sqlalchemy import text
@@ -565,6 +583,7 @@ async def test_the_findings_api_lists_open_findings_first_then_recent_resolved(o
     assert all(not hasattr(f, "payload") for f in listed.findings)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_bound_supervisor_sees_exactly_one_notice_per_finding_and_nobody_else_does(ops):
     seeded = await _seed(ops)
@@ -582,6 +601,7 @@ async def test_the_bound_supervisor_sees_exactly_one_notice_per_finding_and_nobo
     assert seeded.preset_id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_no_notice_is_sent_without_a_bound_supervisor_but_the_finding_is_kept(ops):
     seeded = await _seed(ops, supervisor=None)
@@ -602,6 +622,7 @@ def _row(**overrides):
     return SimpleNamespace(**base)
 
 
+@pytest.mark.invariant
 def test_the_supervisor_recognizer_accepts_only_the_exact_notice_shape():
     assert is_supervisor_message(_row()) is True
     good = _row().payload
@@ -631,6 +652,7 @@ class _Boom(RuntimeError):
     pass
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["notice_row", "commit"])
 async def test_a_failure_while_opening_leaves_no_finding_and_the_next_poll_opens_it_once(ops, monkeypatch, boundary):
@@ -675,6 +697,7 @@ async def test_a_failure_while_opening_leaves_no_finding_and_the_next_poll_opens
     assert len(await _findings(ops, status="open")) == 1 and len(await _notices(ops)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_detection_failures_never_reach_the_caller(ops, monkeypatch, caplog):
     seeded = await _seed(ops)
@@ -705,6 +728,7 @@ async def test_detection_does_not_wait_on_the_polls_own_open_transaction(ops):
 
 # ---- #1080: a skipped verifying item clears both findings on its own once its PR merges ----
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_skipped_item_whose_pr_merges_settles_and_both_findings_clear_on_their_own(ops):
     from tests.agent_teams.test_github_verification_service import (

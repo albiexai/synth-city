@@ -23,6 +23,7 @@ def snapshot():
     return ops.Snapshot({p.id: True for p in get_providers()}, configured(), NOW, NOW, 0)
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("provider", get_providers(), ids=lambda p: p.id)
 def test_contract_matrix(provider):
     report = ops.catalog(provider, snapshot())
@@ -54,21 +55,22 @@ def test_contract_matrix(provider):
         assert "Latest/continue is not exact resume" in resume_conditions
 
 
-@pytest.mark.parametrize("provider", get_providers(), ids=lambda p: p.id)
-def test_native_catalog_agrees_with_frozen_p02_adapters(provider):
-    frozen = json.loads((ROOT / "frontend/tests/fixtures/factory/native-adapters.json").read_text())["registry"]
-    # Every provider needs its frontend registry entry (an empty one means no native pages).
-    registry = frozen[provider.id]
-    catalog = ops.native_surfaces(provider)
-    for surface, entry in catalog.items():
-        if surface not in registry:
-            assert entry.state == "unavailable"
-            assert entry.adapter_id is None and entry.access == "none"
-        else:
-            assert entry.adapter_id == f"{provider.id}:{surface}:{registry[surface]['component']}"
-            assert entry.access == ("read_only" if registry[surface]["access"] == "read_only" else "read_write")
-    if provider.id in {"opencode-cli", "copilot-cli"}:
-        assert all(e.access == "none" for e in catalog.values())
+@pytest.mark.invariant
+def test_native_catalog_agrees_with_frozen_p02_adapters():
+    for provider in get_providers():
+        frozen = json.loads((ROOT / "frontend/tests/fixtures/factory/native-adapters.json").read_text())["registry"]
+        # Every provider needs its frontend registry entry (an empty one means no native pages).
+        registry = frozen[provider.id]
+        catalog = ops.native_surfaces(provider)
+        for surface, entry in catalog.items():
+            if surface not in registry:
+                assert entry.state == "unavailable"
+                assert entry.adapter_id is None and entry.access == "none"
+            else:
+                assert entry.adapter_id == f"{provider.id}:{surface}:{registry[surface]['component']}"
+                assert entry.access == ("read_only" if registry[surface]["access"] == "read_only" else "read_write")
+        if provider.id in {"opencode-cli", "copilot-cli"}:
+            assert all(e.access == "none" for e in catalog.values())
 
 
 def evidence():
@@ -79,38 +81,42 @@ def evidence():
     return [slot], [member], [session], [binding], set()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case,expected", [
-    ("bound", "bound"), ("duplicate_members", "ambiguous"), ("duplicate_sessions", "ambiguous"),
-    ("wrong_provider", "unknown"), ("conflicting_provider", "ambiguous"),
-    ("wrong_start", "unknown"), ("retired", "unknown"), ("stale_pid", "unknown"),
-    ("offline", "offline"), ("missing_member", "unknown"), ("wrong_member_team", "unknown"),
-])
-async def test_scoped_session_identity_before_provider_filter(monkeypatch, case, expected):
-    slots, members, sessions, bindings, retired = evidence()
-    if case == "duplicate_members": members.append(NS(**vars(members[0]), extra=1))
-    if case in {"duplicate_sessions", "conflicting_provider"}:
-        sessions.append(NS(**{**vars(sessions[0]), "id": 5, "provider": "pi-cli" if case == "conflicting_provider" else "codex-cli"}))
-    if case == "wrong_provider": sessions[0].provider = "pi-cli"
-    if case == "wrong_start": sessions[0].bound_pane_proc_start = "foreign"
-    if case == "retired": retired.add((101, "fixture-start"))
-    if case == "stale_pid": sessions[0].last_seen_at = NOW - timedelta(days=1)
-    if case == "offline": sessions[0].closed_at = NOW
-    if case == "missing_member": members.clear()
-    if case == "wrong_member_team": members[0].team_preset_id = 9
-    async def read(db, team_ids, authority):
-        assert team_ids == {1} and authority == {}
-        return slots, members, sessions, bindings, retired
-    monkeypatch.setattr(factory, "actor_evidence", read)
-    monkeypatch.setattr(ops, "now", lambda: NOW)
-    result = await ops.scoped_session(None, "codex-cli", 1, 2)
-    assert result.state == expected
-    assert result.session_id == (4 if expected == "bound" else None)
-    assert "synthetic-private" not in result.model_dump_json()
-    assert "fixture-start" not in result.model_dump_json()
-    assert "101" not in result.model_dump_json()
+async def test_scoped_session_identity_before_provider_filter(monkeypatch):
+    cases = [
+        ("bound", "bound"), ("duplicate_members", "ambiguous"), ("duplicate_sessions", "ambiguous"),
+        ("wrong_provider", "unknown"), ("conflicting_provider", "ambiguous"),
+        ("wrong_start", "unknown"), ("retired", "unknown"), ("stale_pid", "unknown"),
+        ("offline", "offline"), ("missing_member", "unknown"), ("wrong_member_team", "unknown"),
+    ]
+    for case, expected in cases:
+        with monkeypatch.context() as patch:
+            slots, members, sessions, bindings, retired = evidence()
+            if case == "duplicate_members": members.append(NS(**vars(members[0]), extra=1))
+            if case in {"duplicate_sessions", "conflicting_provider"}:
+                sessions.append(NS(**{**vars(sessions[0]), "id": 5, "provider": "pi-cli" if case == "conflicting_provider" else "codex-cli"}))
+            if case == "wrong_provider": sessions[0].provider = "pi-cli"
+            if case == "wrong_start": sessions[0].bound_pane_proc_start = "foreign"
+            if case == "retired": retired.add((101, "fixture-start"))
+            if case == "stale_pid": sessions[0].last_seen_at = NOW - timedelta(days=1)
+            if case == "offline": sessions[0].closed_at = NOW
+            if case == "missing_member": members.clear()
+            if case == "wrong_member_team": members[0].team_preset_id = 9
+            async def read(db, team_ids, authority):
+                assert team_ids == {1} and authority == {}
+                return slots, members, sessions, bindings, retired
+            patch.setattr(factory, "actor_evidence", read)
+            patch.setattr(ops, "now", lambda: NOW)
+            result = await ops.scoped_session(None, "codex-cli", 1, 2)
+            assert result.state == expected
+            assert result.session_id == (4 if expected == "bound" else None)
+            assert "synthetic-private" not in result.model_dump_json()
+            assert "fixture-start" not in result.model_dump_json()
+            assert "101" not in result.model_dump_json()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_slot_context_requires_configured_provider_and_same_team(monkeypatch):
     async def read(*_): return evidence()
@@ -120,6 +126,7 @@ async def test_slot_context_requires_configured_provider_and_same_team(monkeypat
             await ops.scoped_session(None, provider, team, slot)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_http_validation_unknown_provider_and_private_failure(monkeypatch):
     app = FastAPI()

@@ -25,34 +25,42 @@ def test_pi_default_launch_and_descriptor(options):
     assert provider.get_allowed_cli_commands() == []
 
 
-@pytest.mark.parametrize("prompt", ["--flag", "spaces and 'quotes'", '"quoted"', "two\nlines"])
-def test_pi_literal_prompts(options, prompt):
-    assert get_provider("pi-cli").build_spawn_command(replace(options, prompt=prompt))[-2:] == ["--", prompt]
+@pytest.mark.invariant
+def test_pi_literal_prompts(options):
+    prompt_cases = ["--flag", "spaces and 'quotes'", '"quoted"', "two\nlines"]
+    for prompt in prompt_cases:
+        assert get_provider("pi-cli").build_spawn_command(replace(options, prompt=prompt))[-2:] == ["--", prompt]
 
 
-@pytest.mark.parametrize("prompt", ["@/nonexistent", "@relative-file"])
-def test_pi_attachment_like_prompt_refuses(options, prompt):
-    with pytest.raises(ProviderLaunchError) as error:
-        get_provider("pi-cli").build_spawn_command(replace(options, prompt=prompt))
-    assert error.value.block_code == "pi_literal_prompt_required"
+@pytest.mark.invariant
+def test_pi_attachment_like_prompt_refuses(options):
+    prompt_cases = ["@/nonexistent", "@relative-file"]
+    for prompt in prompt_cases:
+        with pytest.raises(ProviderLaunchError) as error:
+            get_provider("pi-cli").build_spawn_command(replace(options, prompt=prompt))
+        assert error.value.block_code == "pi_literal_prompt_required"
 
 
-@pytest.mark.parametrize("level", ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
-def test_pi_thinking(options, level):
-    assert get_provider("pi-cli").build_spawn_command(replace(options, reasoning_effort=level))[-2:] == ["--thinking", level]
+def test_pi_thinking(options):
+    level_cases = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    for level in level_cases:
+        assert get_provider("pi-cli").build_spawn_command(replace(options, reasoning_effort=level))[-2:] == ["--thinking", level]
 
 
-@pytest.mark.parametrize("field,value", [
-    ("platform", "anthropic"), ("platform", "bedrock"), ("mode", "fork"),
-    ("skip_permissions", True), ("sandbox", "workspace-write"), ("aws_profile", "test"),
-    ("profile", "test"), ("remote", True), ("agent", "test"), ("plan", True),
-    ("reasoning_effort", "invalid"),
-])
-def test_pi_unsupported_options(options, field, value):
-    with pytest.raises(ProviderLaunchError):
-        get_provider("pi-cli").build_spawn_command(replace(options, **{field: value}))
+@pytest.mark.invariant
+def test_pi_unsupported_options(options):
+    cases = [
+        ("platform", "anthropic"), ("platform", "bedrock"), ("mode", "fork"),
+        ("skip_permissions", True), ("sandbox", "workspace-write"), ("aws_profile", "test"),
+        ("profile", "test"), ("remote", True), ("agent", "test"), ("plan", True),
+        ("reasoning_effort", "invalid"),
+    ]
+    for field, value in cases:
+        with pytest.raises(ProviderLaunchError):
+            get_provider("pi-cli").build_spawn_command(replace(options, **{field: value}))
 
 
+@pytest.mark.invariant
 def test_pi_exact_resume_and_project_encoding(options, monkeypatch, tmp_path):
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
     directory = pi_session_directory(options.directory)
@@ -71,6 +79,7 @@ def test_pi_exact_resume_and_project_encoding(options, monkeypatch, tmp_path):
         provider.build_spawn_command(replace(options, mode="resume", session_id=session_id, use_last=True))
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("source", ["environment", "global", "project"])
 def test_pi_custom_session_directories_keep_exact_project_ownership(options, monkeypatch, tmp_path, source):
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))

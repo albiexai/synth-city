@@ -18,6 +18,9 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.invariant
+
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "product-factory" / "productctl"
 TOKEN = "synthetic-token-for-tests-only"
 OLD_TOKEN = "synthetic-old-token-for-tests-only"

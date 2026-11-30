@@ -2,7 +2,10 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 
+
+@pytest.mark.invariant
 def test_provider_cli_executor_uses_codex_binary_and_whitelist():
     from app.services.cli_executor import ProviderCLIExecutor
 
@@ -16,6 +19,7 @@ def test_provider_cli_executor_uses_codex_binary_and_whitelist():
     assert result.exit_code == 0
 
 
+@pytest.mark.invariant
 def test_provider_cli_api_redacts_sensitive_output(monkeypatch):
     from app.api.v1 import providers as providers_api
     from app.models.schemas import CLIExecuteRequest
@@ -42,6 +46,7 @@ def test_provider_cli_api_redacts_sensitive_output(monkeypatch):
     assert response.stderr == "api_key=[redacted]"
 
 
+@pytest.mark.invariant
 def test_provider_cli_executor_rejects_unsafe_codex_command():
     from app.services.cli_executor import ProviderCLIExecutor
 
