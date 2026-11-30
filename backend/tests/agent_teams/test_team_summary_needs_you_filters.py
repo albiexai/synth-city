@@ -194,6 +194,7 @@ async def test_scope_filter_drops_every_other_repository_row(db, world, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_repository_of_another_team_gives_this_team_no_needs_you_rows(db, world, monkeypatch):
     service, _ = await _service(db, world, monkeypatch)
     result = await service.needs_you(db, world.ids["team"], scope_id=world.ids["b1"])
@@ -244,6 +245,7 @@ async def test_both_filters_must_match(db, world, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("filters", [{"scope_id": "a1"}, {"provider": "codex-cli"}, {"scope_id": "b1"},
                                      {"scope_id": "a1", "provider": "claude-code"}])
+@pytest.mark.invariant
 async def test_the_filter_reaches_the_summary_and_the_trim_only_touches_the_team_wide_lists(
         db, world, monkeypatch, filters):
     """The work-based parts are narrowed where the summary builds them (see test_team_campaign_filters.py); this
@@ -258,6 +260,7 @@ async def test_the_filter_reaches_the_summary_and_the_trim_only_touches_the_team
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_unknown_preset_stays_none(db, world, monkeypatch):
     service, _ = await _service(db, world, monkeypatch)
     assert await service.needs_you(db, 999999, scope_id=world.ids["a1"]) is None
@@ -265,6 +268,7 @@ async def test_an_unknown_preset_stays_none(db, world, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("own_attention", [False, True])
+@pytest.mark.invariant
 async def test_pr_guard_ignores_other_items_and_keeps_team_coverage(db, world, client, monkeypatch, own_attention):
     ids, items = world.ids, world.items
     world.i1.pr_number = 101
@@ -299,6 +303,7 @@ async def test_pr_guard_ignores_other_items_and_keeps_team_coverage(db, world, c
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_guard_preserves_global_hold_waits_and_unknown_coverage(db, world, monkeypatch):
     service, full = await _service(db, world, monkeypatch)
     full = full.model_copy(update={"coverage_complete": False, "hold_code": "hold",
@@ -322,6 +327,7 @@ async def test_pr_guard_preserves_global_hold_waits_and_unknown_coverage(db, wor
     (False, True, (), ("window_expired",)),
     (True, True, ("native_unknown", "source_changed"), ("window_expired",)),
 ])
+@pytest.mark.invariant
 async def test_pr_guard_explains_changes_during_action_binding(db, world, monkeypatch, hold_starts,
                                                        expires, prior_codes, new_codes):
     service, full = await _service(db, world, monkeypatch)
@@ -403,6 +409,7 @@ async def test_http_filters_are_validated_and_optional(db, world, client, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_http_filtered_read_narrows_only_the_needs_you_lists(db, world, client, monkeypatch):
     service, full = await _service(db, world, monkeypatch)
     monkeypatch.setattr(agent_team_summary_service, "summary", service.summary)

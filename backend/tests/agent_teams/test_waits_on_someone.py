@@ -82,6 +82,7 @@ async def test_a_handoff_ack_ends_its_wait(db):
                                 "answered_by_member_id": members[0].id}
 
 
+@pytest.mark.invariant
 async def test_an_external_actors_request_is_asked_by_that_actor_and_its_acknowledgement_is_unattributed(db):
     _item, members, _tokens = await _dispatch_approval_fixture(db)
     actor = MailExternalActor(actor_key="retro-supervisor", display_name="Supervisor", kind="external_tool",
@@ -118,6 +119,7 @@ async def test_a_plain_message_is_not_a_wait(db):
     assert await _events(db) == []
 
 
+@pytest.mark.invariant
 async def test_a_rolled_back_mail_request_leaves_no_wait(db):
     _item, members, _tokens = await _dispatch_approval_fixture(db)
     await agent_mail_service._send_message(db, MailMessageCreate(
@@ -204,6 +206,7 @@ async def test_an_observation_never_leaves_the_episode_it_replaced_open(db, monk
     assert (binding.waiting_input_reason == "question") == bool(await _open(db, "input"))
 
 
+@pytest.mark.invariant
 async def test_a_binding_removed_before_the_write_is_a_stale_observation(db):
     from sqlalchemy import delete
 

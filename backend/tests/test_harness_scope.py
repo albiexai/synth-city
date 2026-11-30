@@ -121,6 +121,7 @@ async def test_an_agent_user_is_the_default_global_scope_on_a_two_user_install(h
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_header_switches_between_the_two_users_and_nothing_leaks_across_requests(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
     controller = path_utils.controller_user_name()
@@ -134,6 +135,7 @@ async def test_the_header_switches_between_the_two_users_and_nothing_leaks_acros
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_other_surfaces_follow_the_chosen_user(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
     for user, tag in ((AGENT, "agt"), (path_utils.controller_user_name(), "ctl")):
@@ -148,17 +150,19 @@ async def test_other_surfaces_follow_the_chosen_user(homes, client, monkeypatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["root", "someone-else", "../agent", AGENT + " "])
-async def test_a_user_outside_the_allowed_list_is_refused(homes, client, monkeypatch, name):
+@pytest.mark.invariant
+async def test_a_user_outside_the_allowed_list_is_refused(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
-    response = await client.get("/api/v1/agents/skills", headers={HEADER: name})
-    assert response.status_code == 400
+    for name in ("root", "someone-else", "../agent", AGENT + " "):
+        response = await client.get("/api/v1/agents/skills", headers={HEADER: name})
+        assert response.status_code == 400, name
     # With no agent user configured the agent's name is not allowed either.
     monkeypatch.setattr(settings, "harness_agent_user", None)
     assert (await client.get("/api/v1/agents/skills", headers={HEADER: AGENT})).status_code == 400
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_configured_user_that_does_not_exist_is_an_error_not_a_fall_back(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", "nobody-here")
     response = await client.get("/api/v1/agents/skills")
@@ -174,6 +178,7 @@ async def test_the_agent_user_is_the_controller_user_when_they_are_the_same(home
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_home_the_controller_cannot_write_answers_403_and_names_it(homes, client, monkeypatch):
     if os.geteuid() == 0:
         pytest.skip("root can write everywhere")
@@ -205,6 +210,7 @@ async def test_the_harness_scope_listing_reports_an_unwritable_claude_directory(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_backups_and_the_controllers_own_data_never_follow_the_scope(homes, client, monkeypatch):
     from app.services.backup_service import get_backup_storage_dir
 
@@ -276,6 +282,7 @@ def _credentials(home: Path) -> Path:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("callback_headers", [{}, {HEADER: AGENT}, {HEADER: "deckcontroller"}])
+@pytest.mark.invariant
 async def test_the_oauth_token_goes_to_the_home_of_the_user_who_started_the_flow(oauth_flow, client, callback_headers):
     controller = path_utils.controller_user_name()
     state = await _start(client, controller)  # started on the controller's page
@@ -289,6 +296,7 @@ async def test_the_oauth_token_goes_to_the_home_of_the_user_who_started_the_flow
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_flow_started_on_the_agent_page_writes_the_agent_home_even_from_a_controller_callback(oauth_flow, client):
     state = await _start(client, AGENT)
 
@@ -303,6 +311,7 @@ async def test_a_flow_started_on_the_agent_page_writes_the_agent_home_even_from_
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_mcp_cache_is_kept_apart_per_user_home(homes, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", AGENT)
     controller = path_utils.controller_user_name()
@@ -333,6 +342,7 @@ async def test_the_mcp_cache_is_kept_apart_per_user_home(homes, client, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_controllers_own_cache_key_is_unchanged(homes):
     from app.services.mcp_service import MCPService
 

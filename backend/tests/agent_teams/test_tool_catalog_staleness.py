@@ -91,6 +91,7 @@ async def test_a_registration_without_the_field_stores_none(db, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_old_database_without_the_column_is_migrated(tmp_path):
     from sqlalchemy import text
 
@@ -196,6 +197,7 @@ async def test_a_closed_stale_session_does_not_make_a_current_member_stale(db, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_catalog_state_never_changes_wake_delivery_or_authority(db, monkeypatch):
     """Display only: the same member reads the same wake facts whatever its catalog state."""
     _team, _slot, member, pane, mcp, item, workspace, _idle = await seed_agent(db, monkeypatch)

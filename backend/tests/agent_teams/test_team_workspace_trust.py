@@ -19,6 +19,7 @@ def trust_fixture(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+@pytest.mark.invariant
 def test_trust_preserves_other_entries_and_is_idempotent(monkeypatch, tmp_path, provider):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     if provider == "claude-code":
@@ -64,6 +65,7 @@ def test_claude_trust_uses_primary_checkout(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("provider,contents", [("claude-code", "{"), ("codex-cli", "[broken")])
+@pytest.mark.invariant
 def test_invalid_trust_file_is_not_replaced(monkeypatch, tmp_path, provider, contents):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     path = home / ".claude.json" if provider == "claude-code" else home / ".codex" / "config.toml"
@@ -74,6 +76,7 @@ def test_invalid_trust_file_is_not_replaced(monkeypatch, tmp_path, provider, con
     assert path.read_text() == contents
 
 
+@pytest.mark.invariant
 def test_atomic_trust_failure_preserves_original(monkeypatch, tmp_path):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     path = home / ".claude.json"
@@ -87,6 +90,7 @@ def test_atomic_trust_failure_preserves_original(monkeypatch, tmp_path):
     assert list(home.iterdir()) == [path]
 
 
+@pytest.mark.invariant
 def test_native_user_uses_tmux_owner_and_environment(monkeypatch, tmp_path):
     from app.services import team_workspace_trust as trust
     proc = tmp_path / "proc"
@@ -107,6 +111,7 @@ def test_native_user_uses_tmux_owner_and_environment(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("provider", ["claude-code", "codex-cli"])
+@pytest.mark.invariant
 def test_trust_refuses_symlink_configuration(monkeypatch, tmp_path, provider):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     outside = tmp_path / "outside"
@@ -120,6 +125,7 @@ def test_trust_refuses_symlink_configuration(monkeypatch, tmp_path, provider):
     assert outside.read_text() == ("{}" if provider == "claude-code" else "")
 
 
+@pytest.mark.invariant
 def test_empty_existing_claude_configuration_is_not_replaced(monkeypatch, tmp_path):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     path = home / ".claude.json"
@@ -129,6 +135,7 @@ def test_empty_existing_claude_configuration_is_not_replaced(monkeypatch, tmp_pa
     assert path.read_bytes() == b""
 
 
+@pytest.mark.invariant
 def test_trust_failure_does_not_expose_configuration(monkeypatch, tmp_path):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     path = home / ".codex" / "config.toml"
@@ -140,6 +147,7 @@ def test_trust_failure_does_not_expose_configuration(monkeypatch, tmp_path):
     assert str(home) not in str(error.value)
 
 
+@pytest.mark.invariant
 def test_new_native_config_directory_keeps_native_owner(monkeypatch, tmp_path):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     native_uid = os.getuid() + 1
@@ -151,6 +159,7 @@ def test_new_native_config_directory_keeps_native_owner(monkeypatch, tmp_path):
     assert (home / ".codex", native_uid) in changed
 
 
+@pytest.mark.invariant
 def test_claude_primary_checkout_keeps_special_path_characters(monkeypatch, tmp_path):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     primary = tmp_path / "primary with spaces é"
@@ -167,6 +176,7 @@ def antigravity_settings(home):
     return home / ".gemini" / "antigravity-cli" / "settings.json"
 
 
+@pytest.mark.invariant
 def test_antigravity_trust_registers_the_workspace_and_keeps_other_settings(monkeypatch, tmp_path):
     # Observed on agy 1.5.9 (#952): `trustedWorkspaces` in this file registers the workspace
     # (hook payloads gain workspacePaths and cwd). Suppressing a trust prompt was not observed.
@@ -185,6 +195,7 @@ def test_antigravity_trust_registers_the_workspace_and_keeps_other_settings(monk
     assert settings.read_bytes() == before
 
 
+@pytest.mark.invariant
 def test_antigravity_trust_creates_only_the_trust_entry(monkeypatch, tmp_path):
     # Onboarding, terms and data-use choices belong to the user; nothing else is preset.
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
@@ -194,6 +205,7 @@ def test_antigravity_trust_creates_only_the_trust_entry(monkeypatch, tmp_path):
         ".gemini", ".gemini/antigravity-cli", ".gemini/antigravity-cli/settings.json"]
 
 
+@pytest.mark.invariant
 def test_antigravity_trust_uses_the_workspace_itself(monkeypatch, tmp_path):
     # Only a plain workspace directory was observed, so no primary checkout is looked up.
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
@@ -217,6 +229,7 @@ def test_invalid_antigravity_settings_are_not_replaced(monkeypatch, tmp_path, co
     assert settings.read_text() == contents
 
 
+@pytest.mark.invariant
 def test_antigravity_trust_refuses_symlink_settings(monkeypatch, tmp_path):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     outside = tmp_path / "outside.json"
