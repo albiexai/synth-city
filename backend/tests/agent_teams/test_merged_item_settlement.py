@@ -20,7 +20,7 @@ from app.services.github_terminal_revision_service import TERMINAL_ITEMS, finali
 from app.services.github_verification_service import github_verification_service
 from app.services.github_watcher_service import github_watcher_service
 from tests.agent_teams.test_github_verification_service import (  # noqa: F401  (fixtures and helpers shared with the verification tests)
-    _Client, _escalated_merge_fixture, _implementation_revision, _item, _owner, _row_values, _scope, db,
+    _Client, _escalated_merge_fixture, _implementation_revision, _item, _owner, _row_values, _scope, _database, db,
 )
 from tests.agent_teams.test_github_watcher_service import _FakeClient, _issue, _make_scope
 from tests.agent_teams.test_head_acceptance import twin  # noqa: F401
@@ -45,6 +45,7 @@ async def _numbers(db):
     return sorted(row.issue_number for row in (await db.execute(select(GithubWorkItem))).scalars().all())
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_closed_issue_that_loses_its_claim_does_not_discard_a_newly_admitted_issue(db):
     scope = await _make_scope(db)
@@ -54,6 +55,7 @@ async def test_a_closed_issue_that_loses_its_claim_does_not_discard_a_newly_admi
     assert await _numbers(db) == [1, 2]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_exception_in_one_completion_is_logged_with_the_item_id_and_isolated(db, monkeypatch, caplog):
     scope = await _make_scope(db)
@@ -78,6 +80,7 @@ async def test_an_exception_in_one_completion_is_logged_with_the_item_id_and_iso
     assert not any(f"work item {healthy_id}" in message for message in warnings)  # the healthy item did not fail
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_poll_time_is_never_advanced_over_discarded_upserts(db, monkeypatch):
     scope = await _make_scope(db)
@@ -119,26 +122,31 @@ async def _tick(db, scope, client, *rows):
         await db.refresh(row)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unacknowledged_amendment", [False, True])
-async def test_a_pr_merged_at_the_submitted_head_settles_the_item_and_its_revision(db, unacknowledged_amendment):
-    scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=unacknowledged_amendment)
-    await _tick(db, scope, client, item, revision)
-    assert item.dispatch_status == "merged" and item.dispatch_status in TERMINAL_ITEMS  # releasable
-    assert revision.status == "completed" and revision.completed_at is not None
+async def test_a_pr_merged_at_the_submitted_head_settles_the_item_and_its_revision():
+    for unacknowledged_amendment in (False, True):
+        async with _database() as db:
+            scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=unacknowledged_amendment)
+            await _tick(db, scope, client, item, revision)
+            assert item.dispatch_status == "merged" and item.dispatch_status in TERMINAL_ITEMS  # releasable
+            assert revision.status == "completed" and revision.completed_at is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unacknowledged_amendment", [False, True])
-async def test_a_pr_merged_at_a_different_head_escalates_with_both_heads_named(db, unacknowledged_amendment):
-    scope, item, revision, workspace, client = await _submitted(
-        db, unacknowledged_amendment=unacknowledged_amendment, pull_head="other-head")
-    await _tick(db, scope, client, item, revision)
-    assert item.dispatch_status == "escalated" and item.escalation_reason == "continuation_invalid_state"
-    assert "other-head" in item.status_note and "sha" in item.status_note and "no merge was recorded" in item.status_note
-    assert revision.status == "superseded"
+async def test_a_pr_merged_at_a_different_head_escalates_with_both_heads_named():
+    for unacknowledged_amendment in (False, True):
+        async with _database() as db:
+            scope, item, revision, workspace, client = await _submitted(
+                db, unacknowledged_amendment=unacknowledged_amendment, pull_head="other-head")
+            await _tick(db, scope, client, item, revision)
+            assert item.dispatch_status == "escalated" and item.escalation_reason == "continuation_invalid_state"
+            assert "other-head" in item.status_note and "sha" in item.status_note and "no merge was recorded" in item.status_note
+            assert revision.status == "superseded"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_pr_merged_at_an_accepted_head_settles_even_when_it_is_not_the_submitted_head(db):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True, pull_head="accepted-head")
@@ -150,6 +158,7 @@ async def test_a_pr_merged_at_an_accepted_head_settles_even_when_it_is_not_the_s
     assert item.dispatch_status == "merged" and revision.status == "completed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_merged_pr_with_no_revision_keeps_its_existing_settlement_at_any_head(db):
     scope = await _scope(db)
@@ -161,6 +170,7 @@ async def test_a_merged_pr_with_no_revision_keeps_its_existing_settlement_at_any
     assert item.dispatch_status == "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unacknowledged_amendment,state,merged,merged_at,item_status,revision_status", [
     (True, "open", False, None, "verifying", "submitted"),            # the skip still holds for a live PR
@@ -175,6 +185,7 @@ async def test_open_and_closed_unmerged_pulls_are_unchanged(db, unacknowledged_a
     assert (item.dispatch_status, revision.status) == (item_status, revision_status)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["revision", "item"])
 async def test_a_change_during_the_awaited_pr_read_stops_the_settlement(twin, change):
@@ -203,9 +214,17 @@ async def test_a_change_during_the_awaited_pr_read_stops_the_settlement(twin, ch
     assert revision.status != "completed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unacknowledged_amendment", [False, True])
-async def test_a_pr_that_is_no_longer_merged_at_the_second_read_settles_nothing(db, unacknowledged_amendment):
+async def test_a_pr_that_is_no_longer_merged_at_the_second_read_settles_nothing():
+    for unacknowledged_amendment in (False, True):
+        async with _database() as db:
+            await _assert_a_pr_that_is_no_longer_merged_at_the_second_read_settles_nothing(
+                db, unacknowledged_amendment,
+            )
+
+
+async def _assert_a_pr_that_is_no_longer_merged_at_the_second_read_settles_nothing(db, unacknowledged_amendment):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=unacknowledged_amendment)
     original = client.get_pull
     calls = []
@@ -242,9 +261,17 @@ def _on_second_read(client, change):
     return calls
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stopped", [True, False])
-async def test_the_final_pr_response_is_fully_revalidated_and_a_stable_one_still_settles(db, stopped):
+async def test_the_final_pr_response_is_fully_revalidated_and_a_stable_one_still_settles():
+    for stopped in (True, False):
+        async with _database() as db:
+            await _assert_the_final_pr_response_is_fully_revalidated_and_a_stable_one_still_settles(
+                db, stopped,
+            )
+
+
+async def _assert_the_final_pr_response_is_fully_revalidated_and_a_stable_one_still_settles(db, stopped):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=stopped)
     original = client.get_pull
     calls = []
@@ -264,6 +291,7 @@ async def test_the_final_pr_response_is_fully_revalidated_and_a_stable_one_still
     assert item.dispatch_status == "merged" and revision.status == "completed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stopped", [True, False])
 @pytest.mark.parametrize("head,_why", HEADS)
@@ -286,6 +314,7 @@ async def test_a_submitted_head_that_changes_during_the_read_stops_both_outcomes
     assert revision.status == "submitted" and revision.submitted_head_sha == "newly-submitted-head"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stopped", [True, False])
 @pytest.mark.parametrize("head,_why", HEADS)
@@ -308,6 +337,7 @@ async def test_a_replaced_attempt_is_not_touched_by_either_outcome(twin, stopped
     assert revision.status == "submitted"  # the old revision was not superseded by a stale handler
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["revision_cancelled", "scope_repository", "dispatch_base"])
 async def test_a_finalize_refuses_a_context_that_changes_during_its_final_read(twin, change):
@@ -345,6 +375,7 @@ async def test_a_finalize_refuses_a_context_that_changes_during_its_final_read(t
     assert await db.scalar(select(func.count()).select_from(GithubMaintenanceEvent)) == 0  # the operation key is unused
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stopped", [True, False])
 @pytest.mark.parametrize("head,_why", HEADS)
@@ -366,9 +397,15 @@ async def test_a_scope_change_during_the_read_stops_both_outcomes(twin, stopped,
     assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent)) == events_before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stopped", [True, False])
-async def test_the_merge_fact_comes_from_the_verified_final_response(db, stopped):
+async def test_the_merge_fact_comes_from_the_verified_final_response():
+    for stopped in (True, False):
+        async with _database() as db:
+            await _assert_the_merge_fact_comes_from_the_verified_final_response(db, stopped)
+
+
+async def _assert_the_merge_fact_comes_from_the_verified_final_response(db, stopped):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=stopped)
     original = client.get_pull
     calls = []
@@ -404,6 +441,7 @@ async def _finalize(db, scope, item, client, *, digest=None, operation="op-1", r
                                       operation_id=operation, reason=reason)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_preview_gives_fresh_merge_evidence_and_a_context_digest_without_private_values(db):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
@@ -413,6 +451,7 @@ async def test_the_preview_gives_fresh_merge_evidence_and_a_context_digest_witho
     assert f"lease-{item.id}" not in str(preview) and "attempt-1" not in str(preview)  # the lease token and nonce
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_finalize_settles_the_item_and_revision_and_records_the_operation(db):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
@@ -427,19 +466,22 @@ async def test_finalize_settles_the_item_and_revision_and_records_the_operation(
     assert workspace.leased_item_id == item.id  # the finalize releases nothing; the owner releases normally
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pull,code", [
-    (dict(state="open", merged=False, merged_at=None), "finalize_merged_not_merged"),
-    (dict(state="closed", merged=False, merged_at=None), "finalize_merged_not_merged"),
-])
-async def test_finalize_refuses_a_pr_that_is_not_merged(db, pull, code):
-    scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True, pull=pull)
-    with pytest.raises(ValueError, match=code):
-        await _finalize(db, scope, item, client, digest="a" * 64)
-    await db.refresh(item)
-    assert item.dispatch_status == "verifying"
+async def test_finalize_refuses_a_pr_that_is_not_merged():
+    for pull, code in (
+        (dict(state='open', merged=False, merged_at=None), 'finalize_merged_not_merged'),
+        (dict(state='closed', merged=False, merged_at=None), 'finalize_merged_not_merged'),
+    ):
+        async with _database() as db:
+            scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True, pull=pull)
+            with pytest.raises(ValueError, match=code):
+                await _finalize(db, scope, item, client, digest="a" * 64)
+            await db.refresh(item)
+            assert item.dispatch_status == "verifying"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_finalize_refuses_a_missing_reason_a_stale_digest_and_a_terminal_item(db):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
@@ -453,6 +495,7 @@ async def test_finalize_refuses_a_missing_reason_a_stale_digest_and_a_terminal_i
         await _finalize(db, scope, item, client, digest="a" * 64)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_finalize_refuses_when_the_pr_changes_between_the_preview_and_the_write(db):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
@@ -465,6 +508,7 @@ async def test_finalize_refuses_when_the_pr_changes_between_the_preview_and_the_
     assert item.dispatch_status == "verifying"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_exact_replay_is_idempotent_and_a_changed_replay_conflicts(db):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
@@ -501,10 +545,19 @@ async def _route(db, monkeypatch, client):
 OPERATOR = {"X-Synth-City-Operator-Token": "synthetic-operator"}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("header", [None, "wrong", "synthetic-operator"])
-@pytest.mark.parametrize("dry_run", [True, False])
-async def test_the_finalize_route_requires_the_operator_in_both_modes(db, monkeypatch, header, dry_run):
+async def test_the_finalize_route_requires_the_operator_in_both_modes():
+    for header in (None, 'wrong', 'synthetic-operator'):
+        for dry_run in (True, False):
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _assert_the_finalize_route_requires_the_operator_in_both_modes(
+                        db, monkeypatch, header, dry_run,
+                    )
+
+
+async def _assert_the_finalize_route_requires_the_operator_in_both_modes(db, monkeypatch, header, dry_run):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
     app, reads = await _route(db, monkeypatch, client)
     digest = (await finalize_merged_preview(db, item, scope, _reader(client)))["context_sha256"]
@@ -521,6 +574,7 @@ async def test_the_finalize_route_requires_the_operator_in_both_modes(db, monkey
     assert item.dispatch_status == ("merged" if expected == 200 and not dry_run else "verifying")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_dry_run_returns_evidence_and_the_digest_and_changes_and_consumes_nothing(db, monkeypatch):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
@@ -543,9 +597,18 @@ async def test_a_dry_run_returns_evidence_and_the_digest_and_changes_and_consume
     assert item.dispatch_status == "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", ["operation_id", "expected_context_sha256", "reason"])
-async def test_a_real_finalize_missing_a_value_is_refused_before_any_read_or_mutation(db, monkeypatch, missing):
+async def test_a_real_finalize_missing_a_value_is_refused_before_any_read_or_mutation():
+    for missing in ('operation_id', 'expected_context_sha256', 'reason'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _assert_a_real_finalize_missing_a_value_is_refused_before_any_read_or_mutation(
+                    db, monkeypatch, missing,
+                )
+
+
+async def _assert_a_real_finalize_missing_a_value_is_refused_before_any_read_or_mutation(db, monkeypatch, missing):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
     app, reads = await _route(db, monkeypatch, client)
     body = {"operation_id": "op-9", "expected_context_sha256": "a" * 64, "reason": REASON}
@@ -560,6 +623,7 @@ async def test_a_real_finalize_missing_a_value_is_refused_before_any_read_or_mut
     assert await db.scalar(select(func.count()).select_from(GithubMaintenanceEvent)) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_route_reports_a_stale_digest_as_a_plain_409_code(db, monkeypatch):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
@@ -571,6 +635,7 @@ async def test_the_route_reports_a_stale_digest_as_a_plain_409_code(db, monkeypa
     assert response.status_code == 409 and response.json()["detail"] == "finalize_merged_context_changed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_finalize_refuses_when_only_the_second_read_differs(db):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=True)
@@ -616,6 +681,7 @@ async def _settlements(db):
             ).scalars().all()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_dispatched_item_merged_at_an_accepted_head_settles_with_its_active_revision(db):
     scope, item, revision, client = await _dispatched_active(db)
@@ -629,6 +695,7 @@ async def test_a_dispatched_item_merged_at_an_accepted_head_settles_with_its_act
     assert len(await _settlements(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_dispatched_item_merged_at_an_unaccepted_head_escalates_for_the_operator(db):
     scope, item, revision, client = await _dispatched_active(db, pull_head="unreviewed-head", accepted=False)
@@ -639,6 +706,7 @@ async def test_a_dispatched_item_merged_at_an_unaccepted_head_escalates_for_the_
     assert await _settlements(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_lost_fence_while_the_merge_is_read_again_changes_nothing(db):
     class _ChangingClient(_Client):
@@ -658,6 +726,7 @@ async def test_a_lost_fence_while_the_merge_is_read_again_changes_nothing(db):
     assert await _settlements(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_dispatched_item_with_an_open_pr_is_left_as_it_is(db):
     scope, item, revision, client = await _dispatched_active(db, pull=dict(state="open", merged=False, merged_at=None))
@@ -666,6 +735,7 @@ async def test_a_dispatched_item_with_an_open_pr_is_left_as_it_is(db):
     assert await _settlements(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_submitted_settlement_records_the_shared_reason_once(db):
     scope, item, revision, workspace, client = await _submitted(db, unacknowledged_amendment=False)
@@ -701,6 +771,7 @@ async def _escalated_with(db, status, *, submitted=HEAD, accepted=None):
     return scope, item, revision, client
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("authority", ["submitted_head", "accepted_head"])
 @pytest.mark.parametrize("status", ["exhausted", "active", "submitted"])
@@ -720,6 +791,7 @@ async def test_an_escalated_item_whose_pr_merged_settles_whatever_its_revision_s
     assert len(await _settlements(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_escalated_item_without_a_revision_records_the_shared_reason(db):
     scope, item, _workspace, client = await _escalated_merge_fixture(db)
@@ -729,11 +801,24 @@ async def test_an_escalated_item_without_a_revision_records_the_shared_reason(db
         (None, "pr_merged_while_escalated")]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", [
-    "unauthorized_head", "pending_approval", "handoff", "closed_active", "closed_exhausted", "lost_fence",
-])
-async def test_an_escalated_merge_is_still_refused_without_authority_or_on_a_changed_context(db, case):
+async def test_an_escalated_merge_is_still_refused_without_authority_or_on_a_changed_context():
+    for case in (
+        'unauthorized_head',
+        'pending_approval',
+        'handoff',
+        'closed_active',
+        'closed_exhausted',
+        'lost_fence',
+    ):
+        async with _database() as db:
+            await _assert_an_escalated_merge_is_still_refused_without_authority_or_on_a_changed_context(
+                db, case,
+            )
+
+
+async def _assert_an_escalated_merge_is_still_refused_without_authority_or_on_a_changed_context(db, case):
     status = "active" if case == "closed_active" else "exhausted"
     submitted = "c" * 40 if case == "unauthorized_head" else HEAD  # Q1: nobody submitted or accepted HEAD
     scope, item, revision, client = await _escalated_with(db, status, submitted=submitted)
@@ -793,9 +878,15 @@ async def _verifying_completed(db, *, submitted=None, completed=True, accepted=N
     return scope, item, revision, client
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["no_submitted_head", "no_completed_time"])
-async def test_a_skipped_verifying_item_on_a_completed_revision_settles_its_merge(db, shape):
+async def test_a_skipped_verifying_item_on_a_completed_revision_settles_its_merge():
+    for shape in ('no_submitted_head', 'no_completed_time'):
+        async with _database() as db:
+            await _assert_a_skipped_verifying_item_on_a_completed_revision_settles_its_merge(db, shape)
+
+
+async def _assert_a_skipped_verifying_item_on_a_completed_revision_settles_its_merge(db, shape):
     if shape == "no_submitted_head":  # authorized by an accepted review
         scope, item, revision, client = await _verifying_completed(db, accepted="accepted-head")
     else:  # authorized by its own submitted head
@@ -809,6 +900,7 @@ async def test_a_skipped_verifying_item_on_a_completed_revision_settles_its_merg
     assert item.id not in github_verification_service.skipped_item_ids
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_skipped_verifying_item_merged_at_an_unauthorized_head_escalates_for_the_operator(db):
     scope, item, revision, client = await _verifying_completed(db, pull_head="unreviewed-head")
@@ -820,6 +912,7 @@ async def test_a_skipped_verifying_item_merged_at_an_unauthorized_head_escalates
     assert await _settlements(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_skipped_verifying_item_with_an_open_pr_is_still_skipped(db):
     scope, item, revision, client = await _verifying_completed(
