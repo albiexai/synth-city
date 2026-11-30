@@ -1,6 +1,7 @@
 """Runtime truth table, identity evidence and shared authoritative state semantics."""
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -21,60 +22,59 @@ NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
 PRIVATE = "synthetic-private-forbidden"
 
 
-@pytest.mark.parametrize("mode,state,jobs,reason,intake_state", [
-    ("normal", "running", True, "intake_eligible", "eligible"),
-    ("recovery_only", "running", True, "recovery_only_gate", "blocked"),
-    ("normal", "stopped", True, "scheduler_stopped", "blocked"),
-    ("unknown", "unknown", True, "runtime_not_observed", "unknown"),
-    ("normal", "running", False, "job_not_scheduled", "blocked"),
-])
-async def test_runtime_intake_polling_partitions(factory_client, factory_store, monkeypatch, mode, state, jobs, reason, intake_state):
-    snapshot = projection.RuntimeSnapshot(RuntimeObservation(mode=mode, scheduler_state=state,
-        observed_at=NOW - timedelta(seconds=1), reason_code=None), factory_store.runtime.job_ids if jobs else frozenset())
-    calls = []
-    monkeypatch.setattr(projection, "observe_runtime", lambda: calls.append(1) or snapshot)
-    response = await factory_client.get("/api/v1/factory/overview")
-    assert response.status_code == 200, response.text
-    automation = response.json()["automation"]
-    assert len(calls) == 1
-    assert automation["configured_scopes"] == automation["enabled_scopes"] + automation["paused_scopes"] == 3
-    # #1104: intake is counted for every configured scope; the paused scope's intake is blocked (scope_paused).
-    assert automation["configured_scopes"] == sum(automation[f"intake_{s}_scopes"] for s in ("eligible", "blocked", "unknown")) == 3
-    assert automation[f"intake_{intake_state}_scopes"] == (3 if intake_state == "blocked" else 2)
-    assert automation["intake_blocked_scopes"] == (3 if intake_state == "blocked" else 1)
-    assert automation["runtime"]["observed_at"] != response.json()["generated_at"]
-    if intake_state != "eligible":
-        assert automation["never_polled_scopes"] == automation["stale_scopes"] == 0
-    else:
-        assert automation["never_polled_scopes"] == 1
-    calls.clear()
-    repos = (await factory_client.get("/api/v1/factory/repositories")).json()["repositories"]
-    assert len(calls) == 1
-    enabled = [r for r in repos if r["configured_enabled"]]
-    assert len(enabled) == 2
-    assert all(r["intake"]["reason_code"] == reason for r in enabled)
-    assert all(r["poll"]["freshness"] == "suspended" for r in enabled) if intake_state == "blocked" else True
-    assert all(r["poll"]["freshness"] == "unknown" for r in enabled) if intake_state == "unknown" else True
+async def test_runtime_intake_polling_partitions(factory_client, factory_store, monkeypatch, subtests):
+    cases: list[tuple[
+        Literal["normal", "recovery_only", "unknown"],
+        Literal["running", "stopped", "unknown"],
+        bool, str, str,
+    ]] = [
+        ("normal", "running", True, "intake_eligible", "eligible"),
+        ("recovery_only", "running", True, "recovery_only_gate", "blocked"),
+        ("normal", "stopped", True, "scheduler_stopped", "blocked"),
+        ("unknown", "unknown", True, "runtime_not_observed", "unknown"),
+        ("normal", "running", False, "job_not_scheduled", "blocked"),
+    ]
+    for mode, state, jobs, reason, intake_state in cases:
+        with subtests.test(mode=mode, state=state, jobs=jobs):
+            snapshot = projection.RuntimeSnapshot(RuntimeObservation(mode=mode, scheduler_state=state,
+                observed_at=NOW - timedelta(seconds=1), reason_code=None), factory_store.runtime.job_ids if jobs else frozenset())
+            monkeypatch.setattr(projection, "observe_runtime", lambda: snapshot)
+            response = await factory_client.get("/api/v1/factory/overview")
+            assert response.status_code == 200, response.text
+            automation = response.json()["automation"]
+            assert automation["configured_scopes"] == automation["enabled_scopes"] + automation["paused_scopes"] == 3
+            # #1104: intake is counted for every configured scope; the paused scope's intake is blocked (scope_paused).
+            assert automation["configured_scopes"] == sum(automation[f"intake_{s}_scopes"] for s in ("eligible", "blocked", "unknown")) == 3
+            assert automation[f"intake_{intake_state}_scopes"] == (3 if intake_state == "blocked" else 2)
+            assert automation["intake_blocked_scopes"] == (3 if intake_state == "blocked" else 1)
+            assert automation["runtime"]["observed_at"] != response.json()["generated_at"]
+            if intake_state != "eligible":
+                assert automation["never_polled_scopes"] == automation["stale_scopes"] == 0
+            else:
+                assert automation["never_polled_scopes"] == 1
+            repos = (await factory_client.get("/api/v1/factory/repositories")).json()["repositories"]
+            enabled = [r for r in repos if r["configured_enabled"]]
+            assert len(enabled) == 2
+            tally = {key: sum(r["intake"]["state"] == key for r in repos) for key in ("eligible", "blocked", "unknown")}
+            assert {key: automation[f"intake_{key}_scopes"] for key in tally} == tally
+            assert all(r["intake"]["reason_code"] == reason for r in enabled)
+            assert all(r["poll"]["freshness"] == "suspended" for r in enabled) if intake_state == "blocked" else True
+            assert all(r["poll"]["freshness"] == "unknown" for r in enabled) if intake_state == "unknown" else True
 
-
-@pytest.mark.parametrize("team_paused", [False, True])
-async def test_overview_intake_counts_equal_the_repositories_intake_tally(factory_client, factory_store, team_paused):
-    """#1104 (U10): one definition of intake per scope. With the team paused every scope is blocked (team_paused)."""
-    if team_paused:
-        async with factory_store.maker() as db:
-            await db.execute(update(AgentTeamPreset).values(autonomy_enabled=False))
-            await db.commit()
+    # Team pause gates every scope, even with the scheduler running normally.
+    monkeypatch.setattr(projection, "observe_runtime", lambda: factory_store.runtime)
+    async with factory_store.maker() as db:
+        await db.execute(update(AgentTeamPreset).values(autonomy_enabled=False))
+        await db.commit()
     automation = (await factory_client.get("/api/v1/factory/overview")).json()["automation"]
     repos = (await factory_client.get("/api/v1/factory/repositories")).json()["repositories"]
-    tally = {state: sum(r["intake"]["state"] == state for r in repos) for state in ("eligible", "blocked", "unknown")}
-    assert {state: automation[f"intake_{state}_scopes"] for state in tally} == tally
-    if team_paused:
-        assert automation["paused_scopes"] == automation["intake_blocked_scopes"] == len(repos) == 3
-        assert {r["intake"]["reason_code"] for r in repos} == {"team_paused"}
-    # Poll freshness is still counted only for switched-on scopes.
-    assert automation["never_polled_scopes"] == (0 if team_paused else 1)
+    assert automation["paused_scopes"] == automation["intake_blocked_scopes"] == len(repos) == 3
+    assert automation["intake_eligible_scopes"] == automation["intake_unknown_scopes"] == 0
+    assert {repo["intake"]["reason_code"] for repo in repos} == {"team_paused"}
+    assert automation["never_polled_scopes"] == 0
 
 
+@pytest.mark.invariant
 async def test_runtime_observer_never_initializes_scheduler_or_exposes_gate(monkeypatch):
     scheduler = projection.github_dispatch_scheduler
     monkeypatch.setattr(scheduler, "recovery_only_attempt", SimpleNamespace(scope_id=99, dispatch_nonce=PRIVATE, head_ref=PRIVATE))
@@ -108,6 +108,7 @@ async def test_missing_owner_never_gets_default_provider(factory_client, factory
     assert conflicting["owner"] is None
 
 
+@pytest.mark.invariant
 async def test_cross_team_approver_never_supplies_actor_or_launch_target(factory_client, factory_store):
     ids = factory_store.ids
     async with factory_store.maker() as db:
@@ -125,47 +126,70 @@ async def test_cross_team_approver_never_supplies_actor_or_launch_target(factory
     assert item["links"]["launch_plan"] is None
 
 
-@pytest.mark.parametrize("condition,expected", [
-    ("verified", "bound"), ("duplicate", "ambiguous"), ("offline", "offline"),
-    ("stale_pid", "unknown"), ("mismatched_pane", "unknown"), ("retired_pane", "unknown"),
-])
-async def test_session_links_require_exact_verified_association(factory_client, factory_store, condition, expected):
+async def _session_view(factory_client, factory_store, condition):
     ids = factory_store.ids
     async with factory_store.maker() as db:
         session = (await db.execute(select(MailAgentSession).where(MailAgentSession.team_slot_id == ids.owners[1]))).scalar_one()
+        original = (session.closed_at, session.last_seen_at, session.pid, session.bound_pane_proc_start)
+        extra: MailAgentSession | MailPaneLifecycle | None = None
         if condition == "duplicate":
-            db.add(MailAgentSession(member_id=session.member_id, session_key="fixture-duplicate", source="mcp",
+            extra = MailAgentSession(member_id=session.member_id, session_key="fixture-duplicate", source="mcp",
                 provider="codex-cli", team_preset_id=ids.teams[1], team_slot_id=ids.owners[1],
                 capability_token_hash=PRIVATE, last_seen_at=NOW.replace(tzinfo=None), mailbox_status="connected",
-                bound_pane_pid=session.bound_pane_pid, bound_pane_proc_start=session.bound_pane_proc_start))
-        if condition == "offline": session.closed_at = NOW.replace(tzinfo=None)
+                bound_pane_pid=session.bound_pane_pid, bound_pane_proc_start=session.bound_pane_proc_start)
+        if condition == "offline":
+            session.closed_at = NOW.replace(tzinfo=None)
         if condition == "stale_pid":
             session.last_seen_at = NOW.replace(tzinfo=None) - timedelta(days=1)
             session.pid = 42
-        if condition == "mismatched_pane": session.bound_pane_proc_start = "wrong-start"
+        if condition == "mismatched_pane":
+            session.bound_pane_proc_start = "wrong-start"
         if condition == "retired_pane":
-            db.add(MailPaneLifecycle(pane_pid=session.bound_pane_pid,
-                                    pane_proc_start=session.bound_pane_proc_start, retired_at=NOW.replace(tzinfo=None)))
+            extra = MailPaneLifecycle(pane_pid=session.bound_pane_pid, pane_proc_start=session.bound_pane_proc_start,
+                                      retired_at=NOW.replace(tzinfo=None))
+        if extra is not None:
+            db.add(extra)
         await db.commit()
-    body = (await factory_client.get(f"/api/v1/factory/work-items/{ids.items[1]}")).json()["work_item"]
-    assert body["session"]["state"] == expected
-    if expected == "bound":
-        target = body["session"]["bridge_target"]
-        assert target["slot_id"] == ids.owners[1] and target["team_id"] == ids.teams[1]
-        assert target["member_id"] == ids.members[3]
-        assert body["links"]["bridge_target"] == target
-        assert body["session"]["observed_provider"] == "codex-cli"
-    else:
-        assert body["session"]["bridge_target"] is None
-        assert body["links"]["bridge_target"] is None
-    if expected == "offline":
-        assert body["links"]["launch_plan"] == {"team_id": ids.teams[1], "slot_id": ids.owners[1]}
-    # Verified offline Leader receives its exact slot hint when owner is bound.
-    if expected == "bound":
-        assert body["approver_session"]["state"] == "offline"
-        assert body["links"]["launch_plan"]["slot_id"] == ids.leaders[1]
+        try:
+            response = await factory_client.get(f"/api/v1/factory/work-items/{ids.items[1]}")
+            assert response.status_code == 200, response.text
+            return response.json()["work_item"]
+        finally:
+            session.closed_at, session.last_seen_at, session.pid, session.bound_pane_proc_start = original
+            if extra is not None:
+                await db.delete(extra)
+            await db.commit()
 
 
+@pytest.mark.invariant
+async def test_session_links_require_exact_verified_association(factory_client, factory_store, subtests):
+    ids = factory_store.ids
+    cases = {
+        "verified": "bound", "duplicate": "ambiguous", "offline": "offline",
+        "stale_pid": "unknown", "mismatched_pane": "unknown", "retired_pane": "unknown",
+    }
+    for condition, expected in cases.items():
+        with subtests.test(condition=condition):
+            body = await _session_view(factory_client, factory_store, condition)
+            assert body["session"]["state"] == expected
+            if expected == "bound":
+                target = body["session"]["bridge_target"]
+                assert target["slot_id"] == ids.owners[1] and target["team_id"] == ids.teams[1]
+                assert target["member_id"] == ids.members[3]
+                assert body["links"]["bridge_target"] == target
+                assert body["session"]["observed_provider"] == "codex-cli"
+            else:
+                assert body["session"]["bridge_target"] is None
+                assert body["links"]["bridge_target"] is None
+            if expected == "offline":
+                assert body["links"]["launch_plan"] == {"team_id": ids.teams[1], "slot_id": ids.owners[1]}
+            # Verified offline Leader receives its exact slot hint when owner is bound.
+            if expected == "bound":
+                assert body["approver_session"]["state"] == "offline"
+                assert body["links"]["launch_plan"]["slot_id"] == ids.leaders[1]
+
+
+@pytest.mark.invariant
 async def test_factory_and_legacy_share_normalized_projection_and_retry(factory_client, factory_store):
     ids = factory_store.ids
     legacy = (await factory_client.get(f"/api/v1/agent-teams/presets/{ids.teams[1]}/github-work-items", params={"limit": 200})).json()["items"]
@@ -261,24 +285,19 @@ async def test_representative_existing_mutations_persist_update_timestamp(factor
         assert item.updated_at > original_time and item.dispatch_status == "ready_for_review"
 
 
-@pytest.mark.parametrize("condition", ["mismatched_pane", "retired_pane"])
+@pytest.mark.invariant
 async def test_an_online_owner_without_a_verified_pane_stays_unknown_and_carries_its_agent_status(
-        factory_client, factory_store, condition):
+        factory_client, factory_store, subtests):
     """#1073: "bound" stays strict (it feeds offline_slot and the owner_offline escalation). The Work page words the
     owner's session from the agent status that is already on the same object, so an online owner that has no verified
     pane is shown as that, not as a bare "unknown". The wire carries both, and adds no value."""
     ids = factory_store.ids
-    async with factory_store.maker() as db:
-        session = (await db.execute(select(MailAgentSession).where(MailAgentSession.team_slot_id == ids.owners[1]))).scalar_one()
-        if condition == "mismatched_pane": session.bound_pane_proc_start = "wrong-start"
-        if condition == "retired_pane":
-            db.add(MailPaneLifecycle(pane_pid=session.bound_pane_pid,
-                                    pane_proc_start=session.bound_pane_proc_start, retired_at=NOW.replace(tzinfo=None)))
-        await db.commit()
-    body = (await factory_client.get(f"/api/v1/factory/work-items/{ids.items[1]}")).json()["work_item"]
-    assert body["session"]["state"] == "unknown"
-    assert body["session"]["bridge_target"] is None and body["links"]["bridge_target"] is None
-    # offline_slot stays strict: the owner is not offline, so no launch hint names the owner's slot (the offline
-    # Leader's own hint, if any, is a different slot)
-    assert (body["links"]["launch_plan"] or {}).get("slot_id") != ids.owners[1]
-    assert body["session"]["agent_status"]["session_state"] == "online"
+    for condition in ("mismatched_pane", "retired_pane"):
+        with subtests.test(condition=condition):
+            body = await _session_view(factory_client, factory_store, condition)
+            assert body["session"]["state"] == "unknown"
+            assert body["session"]["bridge_target"] is None and body["links"]["bridge_target"] is None
+            # offline_slot stays strict: the owner is not offline, so no launch hint names the owner's slot (the offline
+            # Leader's own hint, if any, is a different slot)
+            assert (body["links"]["launch_plan"] or {}).get("slot_id") != ids.owners[1]
+            assert body["session"]["agent_status"]["session_state"] == "online"

@@ -31,6 +31,7 @@ async def get_ok(client, path, **params):
     return response.json()
 
 
+@pytest.mark.invariant
 async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_client, factory_store):
     item_id = factory_store.ids.by_status["verifying"]
     since = datetime.utcnow() - timedelta(minutes=16)
@@ -57,6 +58,7 @@ async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_c
     assert cleared["required_ci_unreadable"] is None and cleared["checks_unavailable_since"] is None
 
 
+@pytest.mark.invariant
 async def test_work_detail_only_projects_current_first_plan_comparison(factory_client, factory_store):
     item_id = factory_store.ids.by_status["verifying"]
     head, base = "a" * 40, "b" * 40
@@ -83,39 +85,18 @@ async def test_work_detail_only_projects_current_first_plan_comparison(factory_c
         assert "initial_path_comparison" not in await get_ok(factory_client, f"work-items/{item_id}")
 
 
-async def test_only_defaulted_effort_limit_is_exposed_on_work_list_and_detail(factory_client, factory_store):
-    defaulted = factory_store.ids.by_status["verifying"]
+async def test_work_projects_accepted_and_defaulted_effort_limits(factory_client, factory_store):
     estimated = factory_store.ids.by_status["dispatched"]
+    defaulted = factory_store.ids.by_status["verifying"]
     async with factory_store.maker() as db:
         legacy = await db.scalar(select(GithubWorkItem.id).where(
             GithubWorkItem.dispatch_status == "verifying", GithubWorkItem.id != defaulted).limit(1))
-        for item_id, estimate in ((defaulted, None), (estimated, 75)):
-            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
-                effort_estimate_minutes=estimate, effort_limit_minutes=75))
-        await db.commit()
-
-    listing = await get_ok(factory_client, "work-items", category="active", limit=100)
-    rows = {row["item"]["id"]: row["item"] for row in listing["items"]}
-    field = "scope_default_effort_limit_minutes"
-    for item_id in (defaulted, estimated, legacy):
-        item = (await get_ok(factory_client, f"work-items/{item_id}"))["work_item"]["item"]
-        assert rows[item_id] == item
-        if item_id == defaulted:
-            assert item[field] == 75
-        else:
-            assert field not in item
-
-
-async def test_accepted_estimate_shows_with_the_scope_plan_limit_on_work_list_and_detail(factory_client, factory_store):
-    estimated = factory_store.ids.by_status["dispatched"]
-    plain = factory_store.ids.by_status["verifying"]
-    async with factory_store.maker() as db:
         scope_id = await db.scalar(select(GithubWorkItem.scope_id).where(GithubWorkItem.id == estimated))
         await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(
             max_item_effort_minutes=120, max_plan_estimate_minutes=45))
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == estimated).values(
             effort_estimate_minutes=40, effort_limit_minutes=40))
-        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == plain).values(
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == defaulted).values(
             effort_estimate_minutes=None, effort_limit_minutes=75))
         await db.commit()
 
@@ -124,18 +105,24 @@ async def test_accepted_estimate_shows_with_the_scope_plan_limit_on_work_list_an
     item = (await get_ok(factory_client, f"work-items/{estimated}"))["work_item"]["item"]
     assert rows[estimated] == item
     assert (item["plan_estimate_minutes"], item["plan_limit_minutes"]) == (40, 45)
+    field = "scope_default_effort_limit_minutes"
+    assert field not in item
+    default = (await get_ok(factory_client, f"work-items/{defaulted}"))["work_item"]["item"]
+    assert rows[defaulted] == default
+    assert default[field] == 75
+    assert "plan_estimate_minutes" not in default and "plan_limit_minutes" not in default
+    historical = (await get_ok(factory_client, f"work-items/{legacy}"))["work_item"]["item"]
+    assert rows[legacy] == historical
+    assert field not in historical
     # The plan limit is the smaller of the plan limit and the item ceiling, as the plan check reads it.
     async with factory_store.maker() as db:
         await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(max_item_effort_minutes=30))
         await db.commit()
     capped = (await get_ok(factory_client, f"work-items/{estimated}"))["work_item"]["item"]
     assert capped["plan_limit_minutes"] == 30
-    # An item without an accepted estimate shows neither value.
-    without = (await get_ok(factory_client, f"work-items/{plain}"))["work_item"]["item"]
-    assert "plan_estimate_minutes" not in without and "plan_limit_minutes" not in without
-    assert rows[plain] == without
 
 
+@pytest.mark.invariant
 async def test_work_projects_only_the_current_attempts_latest_plan_refusal(factory_client, factory_store):
     item_id = factory_store.ids.by_status["dispatched"]
     async with factory_store.maker() as db:
@@ -184,17 +171,18 @@ async def test_complete_counts_and_timestamp_id_pagination(factory_client, facto
     assert first["generated_at"].endswith("Z")
 
 
-@pytest.mark.parametrize("category", (*projection.CATEGORY_STATUSES, "unknown"))
-async def test_category_counts_cover_complete_selected_set(factory_client, factory_store, category):
-    response = await get_ok(factory_client, "work-items", category=category, limit=1)
+async def test_category_counts_cover_complete_selected_set(factory_client, subtests):
     statuses = tuple(projection.STATUS_CATEGORY) + ("future_status",)
-    expected = sum(1 for i in range(132) if projection.STATUS_CATEGORY.get(
-        statuses[i % len(statuses)], "unknown") == category)
-    assert response["total"] == expected
-    assert response["counts"][category] == expected
-    assert response["counts"]["total"] == expected
-    assert len(response["items"]) == 1
-    assert response["items"][0]["category"] == category
+    for category in (*projection.CATEGORY_STATUSES, "unknown"):
+        with subtests.test(category=category):
+            response = await get_ok(factory_client, "work-items", category=category, limit=1)
+            expected = sum(1 for i in range(132) if projection.STATUS_CATEGORY.get(
+                statuses[i % len(statuses)], "unknown") == category)
+            assert response["total"] == expected
+            assert response["counts"][category] == expected
+            assert response["counts"]["total"] == expected
+            assert len(response["items"]) == 1
+            assert response["items"][0]["category"] == category
 
 
 async def test_open_category_is_every_item_that_is_not_finished(factory_client, factory_store):
@@ -284,16 +272,19 @@ async def test_owner_queue_filters_rank_pagination_and_rejects_stale_cursor(fact
         (queued[0].id, 1), (queued[2].id, 2)]
 
 
-@pytest.mark.parametrize(("key", "missing", "status", "code"), [
-    ("scope_id", True, 404, "resource_not_found"), ("scope_id", False, 422, "invalid_filter"),
-    ("team_id", False, 422, "invalid_filter"),
-])
-async def test_owner_filter_rejects_unknown_or_foreign_slot(factory_client, factory_store, key, missing, status, code):
+async def test_owner_filter_rejects_unknown_or_foreign_slot(factory_client, factory_store, subtests):
     ids = factory_store.ids
-    incompatible_id = ids.scopes[1] if key == "scope_id" else ids.teams[1]
-    response = await factory_client.get("/api/v1/factory/work-items", params={
-        key: incompatible_id, "owner_slot_id": 999999 if missing else ids.owners[0]})
-    assert response.status_code == status and response.json()["detail"]["code"] == code
+    cases = [
+        ("scope_id", True, 404, "resource_not_found"),
+        ("scope_id", False, 422, "invalid_filter"),
+        ("team_id", False, 422, "invalid_filter"),
+    ]
+    for key, missing, status, code in cases:
+        with subtests.test(filter=key, missing=missing):
+            incompatible_id = ids.scopes[1] if key == "scope_id" else ids.teams[1]
+            response = await factory_client.get("/api/v1/factory/work-items", params={
+                key: incompatible_id, "owner_slot_id": 999999 if missing else ids.owners[0]})
+            assert response.status_code == status and response.json()["detail"]["code"] == code
 
 
 async def test_same_repository_retains_scope_and_attempt_identity(factory_client, factory_store):
@@ -311,73 +302,72 @@ async def test_same_repository_retains_scope_and_attempt_identity(factory_client
     assert changed["repository"]["overlap"] == {"state": "none", "other_scope_ids": []}
 
 
-@pytest.mark.parametrize("disable", ("team", "scope"))
-async def test_paused_scope_is_distinct_from_active_collision(factory_client, factory_store, disable):
+async def test_paused_scope_is_distinct_from_active_collision(factory_client, factory_store):
+    first, second = factory_store.ids.scopes[:2]
+    team = factory_store.ids.teams[1]
+    path = f"repositories/{first}"
+    assert (await get_ok(factory_client, path))["repository"]["overlap"]["state"] == "warning"
     async with factory_store.maker() as db:
-        if disable == "team":
-            await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == factory_store.ids.teams[1])
-                             .values(autonomy_enabled=False))
-        else:
-            await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == factory_store.ids.scopes[1])
-                             .values(enabled=False))
+        await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == team).values(autonomy_enabled=False))
         await db.commit()
-    result = await get_ok(factory_client, f"repositories/{factory_store.ids.scopes[0]}")
-    assert result["repository"]["overlap"]["state"] == "none"
+    assert (await get_ok(factory_client, path))["repository"]["overlap"]["state"] == "none"
+    async with factory_store.maker() as db:
+        await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == team).values(autonomy_enabled=True))
+        await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == second).values(enabled=False))
+        await db.commit()
+    assert (await get_ok(factory_client, path))["repository"]["overlap"]["state"] == "none"
 
 
-@pytest.mark.parametrize("path,params,status,code", [
-    ("work-items", {"limit": 0}, 422, "invalid_filter"),
-    ("work-items", {"limit": 101}, 422, "invalid_filter"),
-    ("work-items", {"team_id": -1}, 422, "invalid_filter"),
-    ("work-items", {"scope_id": 2**64}, 422, "invalid_filter"),
-    ("work-items", {"provider": "made-up"}, 422, "invalid_filter"),
-    ("work-items", {"category": "made-up"}, 422, "invalid_filter"),
-    ("work-items", {"cursor": "!not-base64"}, 422, "invalid_cursor"),
-    ("work-items", {"cursor": ""}, 422, "invalid_cursor"),
-    ("overview", {"team_id": 99999}, 404, "resource_not_found"),
-    ("overview", {"scope_id": 99999}, 404, "resource_not_found"),
-    ("work-items/99999", {}, 404, "resource_not_found"),
-    ("work-items/0", {}, 422, "invalid_filter"),
-    ("repositories/99999", {}, 404, "resource_not_found"),
-    ("repositories/not-a-number", {}, 422, "invalid_filter"),
-])
-async def test_read_error_envelopes(factory_client, path, params, status, code):
-    response = await factory_client.get("/api/v1/factory/" + path, params=params)
-    assert response.status_code == status
-    body = wire.FactoryErrorResponse.model_validate(response.json())
-    assert body.detail.code == code
-    assert body.detail.message
+async def test_read_error_envelopes(factory_client, factory_store, subtests):
+    ids = factory_store.ids
+    cases = [
+        ("work-items", {"limit": 0}, 422, "invalid_filter"),
+        ("work-items", {"limit": 101}, 422, "invalid_filter"),
+        ("work-items", {"team_id": -1}, 422, "invalid_filter"),
+        ("work-items", {"scope_id": 2**64}, 422, "invalid_filter"),
+        ("work-items", {"provider": "made-up"}, 422, "invalid_filter"),
+        ("work-items", {"category": "made-up"}, 422, "invalid_filter"),
+        ("work-items", {"cursor": "!not-base64"}, 422, "invalid_cursor"),
+        ("work-items", {"cursor": ""}, 422, "invalid_cursor"),
+        ("overview", {"team_id": 99999}, 404, "resource_not_found"),
+        ("overview", {"scope_id": 99999}, 404, "resource_not_found"),
+        ("work-items/99999", {}, 404, "resource_not_found"),
+        ("work-items/0", {}, 422, "invalid_filter"),
+        ("repositories/99999", {}, 404, "resource_not_found"),
+        ("repositories/not-a-number", {}, 422, "invalid_filter"),
+        ("overview", {"team_id": ids.teams[0], "scope_id": ids.scopes[1]}, 422, "invalid_filter"),
+    ]
+    for path, params, status, code in cases:
+        with subtests.test(path=path, params=params):
+            response = await factory_client.get("/api/v1/factory/" + path, params=params)
+            assert response.status_code == status
+            body = wire.FactoryErrorResponse.model_validate(response.json())
+            assert body.detail.code == code
+            assert body.detail.message
 
 
-async def test_absent_and_incompatible_filters(factory_client, factory_store):
-    response = await factory_client.get("/api/v1/factory/overview", params={
-        "team_id": factory_store.ids.teams[0], "scope_id": factory_store.ids.scopes[1]})
-    assert response.status_code == 422
-    assert response.json()["detail"]["code"] == "invalid_filter"
-
-
-@pytest.mark.parametrize("change", ("version", "id", "timestamp", "filters", "kind", "extra"))
-async def test_cursor_validation_and_filter_binding(factory_client, change):
-    first = await get_ok(factory_client, "work-items", limit=1)
-    encoded = first["next_cursor"]
-    value = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-    if change == "version": value["v"] = 2
-    if change == "id": value["id"] = True
-    if change == "timestamp": value["updated_at"] = "2026-09-30T12:00:00"
-    if change == "filters": value["filters"]["category"] = "active"
-    if change == "kind": value["kind"] = "repositories"
-    if change == "extra": value["private"] = PRIVATE
-    cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
-    response = await factory_client.get("/api/v1/factory/work-items", params={"cursor": cursor})
-    assert response.status_code == 422
-    assert response.json()["detail"]["code"] == "invalid_cursor"
-    assert PRIVATE not in response.text
-
-
-async def test_reusing_cursor_after_filter_change_is_rejected(factory_client):
-    result = await get_ok(factory_client, "work-items", limit=1)
+@pytest.mark.invariant
+async def test_cursor_validation_and_filter_binding(factory_client, subtests):
+    encoded = (await get_ok(factory_client, "work-items", limit=1))["next_cursor"]
+    raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    faults = {
+        "version": {"v": 2},
+        "id": {"id": True},
+        "timestamp": {"updated_at": "2026-09-30T12:00:00"},
+        "filters": {"filters": json.loads(raw)["filters"] | {"category": "active"}},
+        "kind": {"kind": "repositories"},
+        "extra": {"private": PRIVATE},
+    }
+    for field, overrides in faults.items():
+        with subtests.test(field=field):
+            value = json.loads(raw) | overrides
+            cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+            response = await factory_client.get("/api/v1/factory/work-items", params={"cursor": cursor})
+            assert response.status_code == 422
+            assert response.json()["detail"]["code"] == "invalid_cursor"
+            assert PRIVATE not in response.text
     response = await factory_client.get("/api/v1/factory/work-items", params={
-        "category": "active", "cursor": result["next_cursor"]})
+        "category": "active", "cursor": encoded})
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "invalid_cursor"
 
@@ -403,6 +393,7 @@ async def test_repositories_cursor_paginates_scopes(factory_client, factory_stor
     assert not second["has_more"] and second["next_cursor"] is None
 
 
+@pytest.mark.invariant
 async def test_redaction_list_detail_overview_and_repository(factory_client, factory_store):
     paths = ("work-items", "overview", "repositories",
              f"work-items/{factory_store.ids.by_status['escalated']}", f"repositories/{factory_store.ids.scopes[0]}")
@@ -423,6 +414,7 @@ async def test_redaction_list_detail_overview_and_repository(factory_client, fac
     assert not any(k in json.dumps(item) for k in ("dispatch_nonce", "workspace_path", "active_scope_summary", "allowed_commands"))
 
 
+@pytest.mark.invariant
 async def test_last_verified_sha_only_for_displayed_pr_and_not_diagnostic(factory_client, factory_store):
     item_id = factory_store.ids.by_status["merged"]
     async with factory_store.maker() as db:
@@ -442,6 +434,7 @@ async def test_last_verified_sha_only_for_displayed_pr_and_not_diagnostic(factor
     assert result["work_item"]["item"]["last_verified_sha"] is None
 
 
+@pytest.mark.invariant
 async def test_unknown_private_reason_is_generic_and_finished_is_tracking_only(factory_client, factory_store):
     async with factory_store.maker() as db:
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == factory_store.ids.by_status["failed"])
@@ -508,7 +501,6 @@ async def test_factory_gets_do_not_write_or_call_runtime_mutations(factory_clien
     async with factory_store.maker() as db:
         after = {table.name: (await db.execute(select(table))).all() for table in Base.metadata.tables.values()}
     assert after == before
-
 
 
 async def test_dispatch_pause_blocks_intake_but_preserves_poll_freshness(factory_client, factory_store):

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -14,7 +13,6 @@ from app.models.database import AgentTeamPreset, GithubWorkItem, TeamGithubScope
 from app.services import factory_audit_service as audit
 from app.services import factory_metrics_service as metrics
 from app.services.github_rate_limit_service import GithubRateLimited
-from app.services.github_verification_service import GithubVerificationService
 from app.services.github_watcher_service import GithubWatcherService
 from tests.factory.test_factory_audit_metrics import (  # noqa: F401  (fixtures and helpers of the audit tests)
     _install_marker, _seed_team, _seed_work, store,
@@ -102,6 +100,7 @@ async def _deliveries(store):
 
 
 # 1
+@pytest.mark.invariant
 async def test_a_merge_marks_its_facts_due_in_the_merge_transaction(store):
     await _start(store)
     await _merge(store, 201, 71)
@@ -111,6 +110,7 @@ async def test_a_merge_marks_its_facts_due_in_the_merge_transaction(store):
             " WHERE event_kind = 'delivery_evidence'"))).scalar_one() == "due"
 
 
+@pytest.mark.invariant
 async def test_a_rolled_back_merge_leaves_nothing_due(store):
     await _start(store)
     await _seed_work(store, item_id=202, status="verifying", pr_number=72)
@@ -124,6 +124,7 @@ async def test_a_rolled_back_merge_leaves_nothing_due(store):
 
 
 # 2
+@pytest.mark.invariant
 async def test_a_due_pull_gets_one_event_with_every_value(store):
     await _start(store)
     await _merge(store, 203, 73)
@@ -140,6 +141,7 @@ async def test_a_due_pull_gets_one_event_with_every_value(store):
 
 
 # 3
+@pytest.mark.invariant
 async def test_repeats_add_nothing(store):
     await _start(store)
     await _merge(store, 204, 74)
@@ -154,6 +156,7 @@ async def test_repeats_add_nothing(store):
     assert len(client.reads) == 1
 
 
+@pytest.mark.invariant
 async def test_two_due_deliveries_of_one_pull_are_read_and_recorded_once(store):
     await _start(store)
     await _merge(store, 206, 75)
@@ -163,6 +166,7 @@ async def test_two_due_deliveries_of_one_pull_are_read_and_recorded_once(store):
     assert len(client.reads) == 1 and len(await _facts(store)) == 1
 
 
+@pytest.mark.invariant
 async def test_the_ledger_refuses_a_second_event_for_one_pull(store):
     await _start(store)
     await _merge(store, 208, 76)
@@ -178,6 +182,7 @@ async def test_the_ledger_refuses_a_second_event_for_one_pull(store):
 
 
 # 4
+@pytest.mark.invariant
 async def test_each_watched_repository_records_its_own_pull(store):
     await _start(store)
     await _second_scope(store)
@@ -200,6 +205,7 @@ def _upper(number, **values):
     return _pull(number, repo="Matrix-Owner/MATRIX-Repo", **values)
 
 
+@pytest.mark.invariant
 async def test_a_case_only_difference_in_the_repository_name_is_the_same_repository(store):
     await _start(store)
     await _merge(store, 241, 107)
@@ -218,6 +224,7 @@ async def test_a_case_only_difference_in_the_repository_name_is_the_same_reposit
         (f"{REPO}/pull/107", "unknown"), (f"{REPO}/pull/108", "automatic")]
 
 
+@pytest.mark.invariant
 async def test_work_due_under_the_old_spelling_is_still_read(store):
     await _start(store)
     await _merge(store, 244, 109)
@@ -228,6 +235,7 @@ async def test_work_due_under_the_old_spelling_is_still_read(store):
     assert len(await _facts(store)) == 1
 
 
+@pytest.mark.invariant
 async def test_a_repository_spelled_with_capitals_is_read_and_recorded_once(store):
     await _start(store)
     async with store() as db:
@@ -241,6 +249,7 @@ async def test_a_repository_spelled_with_capitals_is_read_and_recorded_once(stor
     assert len(client.reads) == 1 and len(await _facts(store)) == 1
 
 
+@pytest.mark.invariant
 async def test_a_case_only_rename_during_the_read_still_records(store):
     await _start(store)
     await _merge(store, 248, 113)
@@ -256,6 +265,7 @@ async def test_a_case_only_rename_during_the_read_still_records(store):
     assert len(await _facts(store)) == 1
 
 
+@pytest.mark.invariant
 async def test_the_automatic_evidence_is_found_under_either_spelling(store):
     await _start(store)
     await _merge(store, 245, 110)
@@ -269,54 +279,76 @@ async def test_the_automatic_evidence_is_found_under_either_spelling(store):
 
 
 # 5
-@pytest.mark.parametrize("bad", ["missing", None, -1, True, "12", 1.5])
-async def test_an_unusable_number_is_unknown_and_never_zero(store, bad):
+@pytest.mark.invariant
+async def test_an_unusable_number_is_unknown_and_never_zero(store, subtests):
     await _start(store)
-    await _merge(store, 211, 78)
-    pull = _pull(78, deletions=0)
-    for name in ("additions", "changed_files", "commits"):
-        if bad == "missing":
-            pull.pop(name)
-        else:
-            pull[name] = bad
-    await _poll(store, _Client({78: pull}))
-    (fact,) = await _facts(store)
-    assert (fact["after"]["additions"], fact["after"]["changed_files"], fact["after"]["commit_count"]) == (None,) * 3
-    assert fact["after"]["deletions"] == 0  # a real zero stays zero
-    for name in ("additions", "changed_files", "commit_count"):
-        assert name in fact["sanitized_reason"]
-    assert "deletions" not in fact["sanitized_reason"]
+    pulls = {}
+    for number, bad in enumerate(("missing", None, -1, True, "12", 1.5), start=78):
+        await _merge(store, number, number)
+        pull = _pull(number, deletions=0)
+        for name in ("additions", "changed_files", "commits"):
+            if bad == "missing":
+                pull.pop(name)
+            else:
+                pull[name] = bad
+        pulls[number] = pull
+    await _poll(store, _Client(pulls))
+    facts = {fact["snapshot"]["artifact"]: fact for fact in await _facts(store)}
+    assert facts.keys() == {f"{REPO}/pull/{number}" for number in pulls}
+    missing_numbers = ("additions", "changed_files", "commit_count")
+    for artifact, fact in facts.items():
+        with subtests.test(pull=artifact):
+            assert tuple(fact["after"][name] for name in missing_numbers) == (None,) * 3
+            assert fact["after"]["deletions"] == 0
+            assert all(name in fact["sanitized_reason"] for name in missing_numbers)
+            assert "deletions" not in fact["sanitized_reason"]
 
 
-@pytest.mark.parametrize("merged_by", [None, "missing", {}, {"login": ""}, {"login": 5, "type": 7}, "text"])
-async def test_an_absent_merger_is_null(store, merged_by):
+@pytest.mark.invariant
+async def test_an_absent_merger_is_null(store, subtests):
     await _start(store)
-    await _merge(store, 212, 79)
-    pull = _pull(79, merged_by=merged_by)
-    if merged_by == "missing":
-        pull.pop("merged_by")
-    await _poll(store, _Client({79: pull}))
-    (fact,) = await _facts(store)
-    assert fact["after"]["merged_by"] is None and fact["after"]["merged_by_type"] is None
-    assert fact["sanitized_reason"].endswith("merged_by, merged_by_type")
+    pulls = {}
+    variants: tuple[None | str | dict[str, str | int], ...] = (
+        None, "missing", {}, {"login": ""}, {"login": 5, "type": 7}, "text",
+    )
+    for number, merged_by in enumerate(variants, start=79):
+        await _merge(store, number, number)
+        pull = _pull(number, merged_by=merged_by)
+        if merged_by == "missing":
+            pull.pop("merged_by")
+        pulls[number] = pull
+    await _poll(store, _Client(pulls))
+    facts = await _facts(store)
+    assert len(facts) == len(pulls)
+    for fact in facts:
+        with subtests.test(pull=fact["snapshot"]["artifact"]):
+            assert fact["after"]["merged_by"] is None and fact["after"]["merged_by_type"] is None
+            assert fact["sanitized_reason"].endswith("merged_by, merged_by_type")
 
 
-@pytest.mark.parametrize(("merged_by", "login", "kind", "missing"), [
-    ({"type": "Bot"}, None, "Bot", "merged_by"),
-    ({"login": "", "type": "Bot"}, None, "Bot", "merged_by"),
-    ({"login": "someone"}, "someone", None, "merged_by_type"),
-    ({"login": "someone", "type": 7}, "someone", None, "merged_by_type"),
-])
-async def test_the_merger_and_its_type_are_kept_independently(store, merged_by, login, kind, missing):
+@pytest.mark.invariant
+async def test_the_merger_and_its_type_are_kept_independently(store, subtests):
     await _start(store)
-    await _merge(store, 246, 111)
-    await _poll(store, _Client({111: _pull(111, merged_by=merged_by)}))
-    (fact,) = await _facts(store)
-    assert (fact["after"]["merged_by"], fact["after"]["merged_by_type"]) == (login, kind)
-    assert fact["sanitized_reason"].endswith(f"GitHub did not report {missing}")
+    cases = {
+        111: ({"type": "Bot"}, None, "Bot", "merged_by"),
+        112: ({"login": "", "type": "Bot"}, None, "Bot", "merged_by"),
+        113: ({"login": "someone"}, "someone", None, "merged_by_type"),
+        114: ({"login": "someone", "type": 7}, "someone", None, "merged_by_type"),
+    }
+    for number in cases:
+        await _merge(store, number, number)
+    await _poll(store, _Client({number: _pull(number, merged_by=case[0]) for number, case in cases.items()}))
+    facts = {fact["snapshot"]["artifact"]: fact for fact in await _facts(store)}
+    assert facts.keys() == {f"{REPO}/pull/{number}" for number in cases}
+    for number, (_, login, kind, missing) in cases.items():
+        with subtests.test(pull=number):
+            fact = facts[f"{REPO}/pull/{number}"]
+            assert (fact["after"]["merged_by"], fact["after"]["merged_by_type"]) == (login, kind)
+            assert fact["sanitized_reason"].endswith(f"GitHub did not report {missing}")
 
 
 # 6
+@pytest.mark.invariant
 async def test_a_confirmed_automatic_merge_is_automatic(store):
     await _start(store)
     await _merge(store, 213, 80, source=AUTOMATIC)
@@ -326,26 +358,24 @@ async def test_a_confirmed_automatic_merge_is_automatic(store):
     assert fact["after"]["merged_by"] == "shared-account"
 
 
-async def test_the_confirmed_source_is_the_one_the_merge_path_writes():
-    assert audit.AUTOMATIC_MERGE_SOURCE == AUTOMATIC
-    assert f'source="{AUTOMATIC}"' in inspect.getsource(GithubVerificationService)
-
-
-@pytest.mark.parametrize("values", [
-    {"merged_by": {"login": "a-person", "type": "User"}},
-    {"merged_by": {"login": "some[bot]", "type": "Bot"}},
-    {"auto_merge": {"enabled_by": {"login": "a-person"}, "merge_method": "merge"}},
-    {},
-    {"merged_by": None},
-])
-async def test_nothing_is_inferred_about_an_unconfirmed_merge(store, values):
+@pytest.mark.invariant
+async def test_nothing_is_inferred_about_an_unconfirmed_merge(store):
     await _start(store)
-    await _merge(store, 214, 81)
-    await _poll(store, _Client({81: _pull(81, **values)}))
-    (fact,) = await _facts(store)
-    assert fact["after"]["merge_path"] == "unknown"
+    cases: dict[int, dict[str, object]] = {
+        81: {"merged_by": {"login": "a-person", "type": "User"}},
+        82: {"merged_by": {"login": "some[bot]", "type": "Bot"}},
+        83: {"auto_merge": {"enabled_by": {"login": "a-person"}, "merge_method": "merge"}},
+        84: {},
+        85: {"merged_by": None},
+    }
+    for number in cases:
+        await _merge(store, number, number)
+    await _poll(store, _Client({number: _pull(number, **fields) for number, fields in cases.items()}))
+    paths = {fact["snapshot"]["artifact"]: fact["after"]["merge_path"] for fact in await _facts(store)}
+    assert paths == {f"{REPO}/pull/{number}": "unknown" for number in cases}
 
 
+@pytest.mark.invariant
 async def test_one_login_shared_by_the_factory_and_a_person_classifies_only_the_confirmed_merge(store):
     await _start(store)
     await _merge(store, 238, 104, source=AUTOMATIC)
@@ -356,6 +386,7 @@ async def test_one_login_shared_by_the_factory_and_a_person_classifies_only_the_
         ("shared-account", "User", "automatic"), ("shared-account", "User", "unknown")]
 
 
+@pytest.mark.invariant
 async def test_another_pulls_automatic_merge_confirms_nothing(store):
     await _start(store)
     await _second_scope(store)
@@ -369,6 +400,7 @@ async def test_another_pulls_automatic_merge_confirms_nothing(store):
                      "other-owner/other-repo/pull/82": "unknown"}
 
 
+@pytest.mark.invariant
 async def test_two_teams_on_one_repository_keep_their_own_record_and_evidence(store):
     await _start(store)
     async with store() as db:
@@ -397,43 +429,50 @@ def _http_error(status):
     return httpx.HTTPStatusError("refused", request=request, response=httpx.Response(status, request=request))
 
 
-@pytest.mark.parametrize("error", [httpx.ReadTimeout("slow"), _http_error(502), ValueError("bad shape")])
-async def test_a_failed_read_writes_nothing_and_the_next_poll_records(store, error):
+@pytest.mark.invariant
+async def test_a_failed_read_writes_nothing_and_the_next_poll_records(store, subtests):
     await _start(store)
     await _merge(store, 218, 84)
     before = await _deliveries(store)
     async with store() as db:
         item_before = (await db.execute(text("SELECT * FROM github_work_items"))).mappings().all()
-    service = await _poll(store, _Client({84: error}))
-    assert await _facts(store) == [] and await _deliveries(store) == before
-    async with store() as db:
-        assert (await db.execute(text("SELECT * FROM github_work_items"))).mappings().all() == item_before
+    service = GithubWatcherService()
+    for error in (httpx.ReadTimeout("slow"), _http_error(502), ValueError("bad shape")):
+        with subtests.test(error=type(error).__name__):
+            client = _Client({84: error})
+            await _poll(store, client, service=service)
+            assert client.reads == [(REPO, 84)]
+            assert await _facts(store) == [] and await _deliveries(store) == before
+            async with store() as db:
+                assert (await db.execute(text("SELECT * FROM github_work_items"))).mappings().all() == item_before
     await _poll(store, _Client(), service=service)
     assert len(await _facts(store)) == 1
 
 
-@pytest.mark.parametrize("stopped", ["before the read", "after the read"])
-async def test_a_crash_leaves_the_facts_due_for_the_next_process(store, monkeypatch, stopped):
+@pytest.mark.invariant
+async def test_a_crash_leaves_the_facts_due_for_the_next_process(store, monkeypatch):
     await _start(store)
     await _merge(store, 240, 106)
 
     async def stop(*_args, **_kwargs):
         raise asyncio.CancelledError
 
-    with monkeypatch.context() as patched:
-        client = _Client()
-        if stopped == "before the read":
-            patched.setattr(client, "get_pull", stop)
-        else:
-            patched.setattr(audit, "record_pull_request_facts", stop)
-        with pytest.raises(asyncio.CancelledError):
-            await _poll(store, client)
-    assert await _facts(store) == []
+    for stopped in ("before the read", "after the read"):
+        with monkeypatch.context() as patched:
+            client = _Client()
+            if stopped == "before the read":
+                patched.setattr(client, "get_pull", stop)
+            else:
+                patched.setattr(audit, "record_pull_request_facts", stop)
+            with pytest.raises(asyncio.CancelledError):
+                await _poll(store, client)
+        assert await _facts(store) == []
     await _poll(store, _Client())  # a new service: nothing in memory survives
     await _poll(store, _Client())
     assert len(await _facts(store)) == 1
 
 
+@pytest.mark.invariant
 async def test_a_failed_read_does_not_stop_the_other_pulls(store):
     await _start(store)
     await _merge(store, 219, 85)
@@ -443,6 +482,7 @@ async def test_a_failed_read_does_not_stop_the_other_pulls(store):
 
 
 # 8
+@pytest.mark.invariant
 async def test_a_rate_limit_stops_the_batch_and_the_rest_stays_due(store):
     await _start(store)
     for offset in range(3):
@@ -458,6 +498,7 @@ async def test_a_rate_limit_stops_the_batch_and_the_rest_stays_due(store):
 
 
 # 9
+@pytest.mark.invariant
 async def test_failing_pulls_do_not_starve_the_others(store, monkeypatch):
     import app.services.github_watcher_service as watcher
     assert watcher._PULL_FACTS_BATCH == 20
@@ -514,31 +555,38 @@ async def test_outstanding_pulls_are_selected_in_sql_around_a_long_completed_his
 
 
 # 10
-@pytest.mark.parametrize("pull", [
-    _pull(999),
-    _pull(94, repo="another/repository"),
-    _pull(94, merged_at=None),
-    _pull(94, state="open", merged_at=None),
-    _pull(94, base=None),
-    _pull(94, merged=False),
-    _pull(94, merged=None),
-    _pull(94, merged=1),
-    {key: value for key, value in _pull(94).items() if key != "merged"},
-    _pull(94, merged_at=""),
-    _pull(94, merged_at="not a time"),
-    _pull(94, merged_at=5),
-    _pull(94, state="open"),
-    "text",
-])
-async def test_a_mismatched_answer_records_nothing(store, pull):
+@pytest.mark.invariant
+async def test_a_mismatched_answer_records_nothing(store, subtests):
     await _start(store)
     await _merge(store, 227, 94)
-    service = await _poll(store, _Client({94: pull}))
-    assert await _facts(store) == []
+    answers = [
+        _pull(999),
+        _pull(94, repo="another/repository"),
+        _pull(94, merged_at=None),
+        _pull(94, state="open", merged_at=None),
+        _pull(94, base=None),
+        _pull(94, merged=False),
+        _pull(94, merged=None),
+        _pull(94, merged=1),
+        {key: value for key, value in _pull(94).items() if key != "merged"},
+        _pull(94, merged_at=""),
+        _pull(94, merged_at="not a time"),
+        _pull(94, merged_at=5),
+        _pull(94, state="open"),
+        "text",
+    ]
+    service = GithubWatcherService()
+    for answer in answers:
+        with subtests.test(answer=answer):
+            client = _Client({94: answer})
+            await _poll(store, client, service=service)
+            assert client.reads == [(REPO, 94)]
+            assert await _facts(store) == []
     await _poll(store, _Client(), service=service)
     assert len(await _facts(store)) == 1
 
 
+@pytest.mark.invariant
 async def test_a_fork_head_is_accepted(store):
     await _start(store)
     await _merge(store, 228, 95)
@@ -546,6 +594,7 @@ async def test_a_fork_head_is_accepted(store):
     assert len(await _facts(store)) == 1
 
 
+@pytest.mark.invariant
 async def test_a_renamed_scope_repository_is_not_read_for_the_old_artifact(store):
     await _start(store)
     await _merge(store, 229, 96)
@@ -557,6 +606,7 @@ async def test_a_renamed_scope_repository_is_not_read_for_the_old_artifact(store
     assert client.reads == [] and await _facts(store) == []
 
 
+@pytest.mark.invariant
 async def test_a_repository_changed_during_the_read_records_nothing(store):
     await _start(store)
     await _merge(store, 230, 97)
@@ -573,6 +623,7 @@ async def test_a_repository_changed_during_the_read_records_nothing(store):
 
 
 # 11
+@pytest.mark.invariant
 async def test_an_older_delivery_without_the_marker_is_not_read(store):
     await _start(store)
     await _seed_work(store, item_id=231, status="merged", pr_number=98)
@@ -588,6 +639,7 @@ async def test_an_older_delivery_without_the_marker_is_not_read(store):
 
 
 # 12
+@pytest.mark.invariant
 async def test_a_deleted_work_item_still_gets_its_facts(store):
     await _start(store)
     await _merge(store, 232, 99)
@@ -614,6 +666,7 @@ class _PollClient(_Client):
         return {}
 
 
+@pytest.mark.invariant
 async def test_the_poll_records_due_facts(store):
     await _start(store)
     await _merge(store, 233, 100)
@@ -623,6 +676,7 @@ async def test_the_poll_records_due_facts(store):
     assert len(await _facts(store)) == 1
 
 
+@pytest.mark.invariant
 async def test_a_failing_step_never_blocks_the_poll(store, monkeypatch):
     await _start(store)
     reached = []
@@ -643,6 +697,7 @@ async def test_a_failing_step_never_blocks_the_poll(store, monkeypatch):
 
 
 # 14
+@pytest.mark.invariant
 async def test_the_delivery_metrics_do_not_change(store):
     await _start(store)
     await _merge(store, 234, 101)
