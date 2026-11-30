@@ -138,14 +138,11 @@ describe('the list', () => { // invariant
     expect(container).toBeEmptyDOMElement()
   })
 
-  it('says when a list is cut, and shows both states together', async () => {
+  it('says when a list is cut', async () => {
     serve(body({ deferred: [deferred()], deferred_truncated: true, waiting: [waiting()], waiting_truncated: true }))
     show()
     expect(await screen.findByText('More deferred issues exist than this list shows.')).toBeInTheDocument()
     expect(screen.getByText('More waiting issues exist than this list shows.')).toBeInTheDocument()
-    // Both states show together: one deferred and one waiting issue.
-    const section = screen.getByRole('region', { name: 'Milestone moves' })
-    expect(within(section).getAllByRole('listitem')).toHaveLength(2)
   })
 
   it('shows a failed read as text with a way to try again', async () => {
@@ -192,8 +189,10 @@ describe('the pages', () => { // invariant
         <Routes><Route path="/work" element={<WorkPage />} /></Routes>
       </MemoryRouter>,
     )
-    await screen.findByRole('region', { name: 'Milestone moves' })
+    const section = await screen.findByRole('region', { name: 'Milestone moves' })
     expect(requests.find((r) => r.path === 'factory/milestone-states')?.query.get('team_id')).toBe('1')
+    // Both states show together: one deferred and one waiting issue, with no truncation flag.
+    expect(within(section).getAllByRole('listitem')).toHaveLength(2)
   })
 
   it('the Work page links each stamped repository and leaves an unstamped row unlinked', async () => {

@@ -38,7 +38,7 @@ describe('Muse Code harness', () => {
     expect(JSON.stringify(mailTechnicalLines('muse-cli', value))).toContain('/home/u/.config/muse/settings.json')
   })
 
-  it('offers a model field and reasoning effort, but no platform', () => {
+  it('offers a model field and reasoning effort, but no platform', () => { // invariant
     const descriptor = {
       provider: 'muse-cli', bedrock_supported: false, reasoning_effort_supported: true,
       reasoning_effort_options: [{ value: 'high', label: 'high' }, { value: 'ultra', label: 'ultra' }],

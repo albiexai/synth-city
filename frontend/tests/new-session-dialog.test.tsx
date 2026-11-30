@@ -71,7 +71,7 @@ describe('NewSessionDialog', () => {
     expect(screen.getByRole('heading', { name: 'New session' })).toBeInTheDocument()
   })
 
-  it('uses plain names for the start choices', () => {
+  it('uses plain names for the start choices', () => { // invariant
     open()
 
     expect(within(selects()[1]).getByRole('option', { name: 'New session' })).toBeInTheDocument()
