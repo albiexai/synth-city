@@ -22,11 +22,10 @@ def _code(status, reason):
     return result.reason_code
 
 
-def test_every_dispatcher_reason_projects_attempt_escalated(subtests):
+def test_every_dispatcher_reason_projects_attempt_escalated():
     for status in ("escalated", "failed"):
         for reason in sorted(ESCALATION_REASONS - {"abandoned_by_operator"}):
-            with subtests.test(status=status, reason=reason):
-                assert _code(status, reason) == "attempt_escalated"
+            assert _code(status, reason) == "attempt_escalated"
 
 
 def test_an_operator_stop_keeps_its_own_code():
@@ -35,8 +34,7 @@ def test_an_operator_stop_keeps_its_own_code():
 
 
 @pytest.mark.invariant
-def test_no_reason_or_an_unrecognized_one_is_the_fixed_generic_code(subtests):
+def test_no_reason_or_an_unrecognized_one_is_the_fixed_generic_code():
     for status in ("escalated", "failed"):
         for reason in (None, "", PRIVATE):
-            with subtests.test(status=status, reason=reason):
-                assert _code(status, reason) == "attempt_escalated"
+            assert _code(status, reason) == "attempt_escalated"

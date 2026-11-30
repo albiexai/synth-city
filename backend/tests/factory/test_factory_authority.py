@@ -22,7 +22,7 @@ NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
 PRIVATE = "synthetic-private-forbidden"
 
 
-async def test_runtime_intake_polling_partitions(factory_client, factory_store, monkeypatch, subtests):
+async def test_runtime_intake_polling_partitions(factory_client, factory_store, monkeypatch):
     cases: list[tuple[
         Literal["normal", "recovery_only", "unknown"],
         Literal["running", "stopped", "unknown"],
@@ -35,31 +35,30 @@ async def test_runtime_intake_polling_partitions(factory_client, factory_store, 
         ("normal", "running", False, "job_not_scheduled", "blocked"),
     ]
     for mode, state, jobs, reason, intake_state in cases:
-        with subtests.test(mode=mode, state=state, jobs=jobs):
-            snapshot = projection.RuntimeSnapshot(RuntimeObservation(mode=mode, scheduler_state=state,
-                observed_at=NOW - timedelta(seconds=1), reason_code=None), factory_store.runtime.job_ids if jobs else frozenset())
-            monkeypatch.setattr(projection, "observe_runtime", lambda: snapshot)
-            response = await factory_client.get("/api/v1/factory/overview")
-            assert response.status_code == 200, response.text
-            automation = response.json()["automation"]
-            assert automation["configured_scopes"] == automation["enabled_scopes"] + automation["paused_scopes"] == 3
-            # #1104: intake is counted for every configured scope; the paused scope's intake is blocked (scope_paused).
-            assert automation["configured_scopes"] == sum(automation[f"intake_{s}_scopes"] for s in ("eligible", "blocked", "unknown")) == 3
-            assert automation[f"intake_{intake_state}_scopes"] == (3 if intake_state == "blocked" else 2)
-            assert automation["intake_blocked_scopes"] == (3 if intake_state == "blocked" else 1)
-            assert automation["runtime"]["observed_at"] != response.json()["generated_at"]
-            if intake_state != "eligible":
-                assert automation["never_polled_scopes"] == automation["stale_scopes"] == 0
-            else:
-                assert automation["never_polled_scopes"] == 1
-            repos = (await factory_client.get("/api/v1/factory/repositories")).json()["repositories"]
-            enabled = [r for r in repos if r["configured_enabled"]]
-            assert len(enabled) == 2
-            tally = {key: sum(r["intake"]["state"] == key for r in repos) for key in ("eligible", "blocked", "unknown")}
-            assert {key: automation[f"intake_{key}_scopes"] for key in tally} == tally
-            assert all(r["intake"]["reason_code"] == reason for r in enabled)
-            assert all(r["poll"]["freshness"] == "suspended" for r in enabled) if intake_state == "blocked" else True
-            assert all(r["poll"]["freshness"] == "unknown" for r in enabled) if intake_state == "unknown" else True
+        snapshot = projection.RuntimeSnapshot(RuntimeObservation(mode=mode, scheduler_state=state,
+            observed_at=NOW - timedelta(seconds=1), reason_code=None), factory_store.runtime.job_ids if jobs else frozenset())
+        monkeypatch.setattr(projection, "observe_runtime", lambda: snapshot)
+        response = await factory_client.get("/api/v1/factory/overview")
+        assert response.status_code == 200, response.text
+        automation = response.json()["automation"]
+        assert automation["configured_scopes"] == automation["enabled_scopes"] + automation["paused_scopes"] == 3
+        # #1104: intake is counted for every configured scope; the paused scope's intake is blocked (scope_paused).
+        assert automation["configured_scopes"] == sum(automation[f"intake_{s}_scopes"] for s in ("eligible", "blocked", "unknown")) == 3
+        assert automation[f"intake_{intake_state}_scopes"] == (3 if intake_state == "blocked" else 2)
+        assert automation["intake_blocked_scopes"] == (3 if intake_state == "blocked" else 1)
+        assert automation["runtime"]["observed_at"] != response.json()["generated_at"]
+        if intake_state != "eligible":
+            assert automation["never_polled_scopes"] == automation["stale_scopes"] == 0
+        else:
+            assert automation["never_polled_scopes"] == 1
+        repos = (await factory_client.get("/api/v1/factory/repositories")).json()["repositories"]
+        enabled = [r for r in repos if r["configured_enabled"]]
+        assert len(enabled) == 2
+        tally = {key: sum(r["intake"]["state"] == key for r in repos) for key in ("eligible", "blocked", "unknown")}
+        assert {key: automation[f"intake_{key}_scopes"] for key in tally} == tally
+        assert all(r["intake"]["reason_code"] == reason for r in enabled)
+        assert all(r["poll"]["freshness"] == "suspended" for r in enabled) if intake_state == "blocked" else True
+        assert all(r["poll"]["freshness"] == "unknown" for r in enabled) if intake_state == "unknown" else True
 
     # Team pause gates every scope, even with the scheduler running normally.
     monkeypatch.setattr(projection, "observe_runtime", lambda: factory_store.runtime)
@@ -162,31 +161,30 @@ async def _session_view(factory_client, factory_store, condition):
 
 
 @pytest.mark.invariant
-async def test_session_links_require_exact_verified_association(factory_client, factory_store, subtests):
+async def test_session_links_require_exact_verified_association(factory_client, factory_store):
     ids = factory_store.ids
     cases = {
         "verified": "bound", "duplicate": "ambiguous", "offline": "offline",
         "stale_pid": "unknown", "mismatched_pane": "unknown", "retired_pane": "unknown",
     }
     for condition, expected in cases.items():
-        with subtests.test(condition=condition):
-            body = await _session_view(factory_client, factory_store, condition)
-            assert body["session"]["state"] == expected
-            if expected == "bound":
-                target = body["session"]["bridge_target"]
-                assert target["slot_id"] == ids.owners[1] and target["team_id"] == ids.teams[1]
-                assert target["member_id"] == ids.members[3]
-                assert body["links"]["bridge_target"] == target
-                assert body["session"]["observed_provider"] == "codex-cli"
-            else:
-                assert body["session"]["bridge_target"] is None
-                assert body["links"]["bridge_target"] is None
-            if expected == "offline":
-                assert body["links"]["launch_plan"] == {"team_id": ids.teams[1], "slot_id": ids.owners[1]}
-            # Verified offline Leader receives its exact slot hint when owner is bound.
-            if expected == "bound":
-                assert body["approver_session"]["state"] == "offline"
-                assert body["links"]["launch_plan"]["slot_id"] == ids.leaders[1]
+        body = await _session_view(factory_client, factory_store, condition)
+        assert body["session"]["state"] == expected
+        if expected == "bound":
+            target = body["session"]["bridge_target"]
+            assert target["slot_id"] == ids.owners[1] and target["team_id"] == ids.teams[1]
+            assert target["member_id"] == ids.members[3]
+            assert body["links"]["bridge_target"] == target
+            assert body["session"]["observed_provider"] == "codex-cli"
+        else:
+            assert body["session"]["bridge_target"] is None
+            assert body["links"]["bridge_target"] is None
+        if expected == "offline":
+            assert body["links"]["launch_plan"] == {"team_id": ids.teams[1], "slot_id": ids.owners[1]}
+        # Verified offline Leader receives its exact slot hint when owner is bound.
+        if expected == "bound":
+            assert body["approver_session"]["state"] == "offline"
+            assert body["links"]["launch_plan"]["slot_id"] == ids.leaders[1]
 
 
 @pytest.mark.invariant
@@ -287,17 +285,16 @@ async def test_representative_existing_mutations_persist_update_timestamp(factor
 
 @pytest.mark.invariant
 async def test_an_online_owner_without_a_verified_pane_stays_unknown_and_carries_its_agent_status(
-        factory_client, factory_store, subtests):
+        factory_client, factory_store):
     """#1073: "bound" stays strict (it feeds offline_slot and the owner_offline escalation). The Work page words the
     owner's session from the agent status that is already on the same object, so an online owner that has no verified
     pane is shown as that, not as a bare "unknown". The wire carries both, and adds no value."""
     ids = factory_store.ids
     for condition in ("mismatched_pane", "retired_pane"):
-        with subtests.test(condition=condition):
-            body = await _session_view(factory_client, factory_store, condition)
-            assert body["session"]["state"] == "unknown"
-            assert body["session"]["bridge_target"] is None and body["links"]["bridge_target"] is None
-            # offline_slot stays strict: the owner is not offline, so no launch hint names the owner's slot (the offline
-            # Leader's own hint, if any, is a different slot)
-            assert (body["links"]["launch_plan"] or {}).get("slot_id") != ids.owners[1]
-            assert body["session"]["agent_status"]["session_state"] == "online"
+        body = await _session_view(factory_client, factory_store, condition)
+        assert body["session"]["state"] == "unknown"
+        assert body["session"]["bridge_target"] is None and body["links"]["bridge_target"] is None
+        # offline_slot stays strict: the owner is not offline, so no launch hint names the owner's slot (the offline
+        # Leader's own hint, if any, is a different slot)
+        assert (body["links"]["launch_plan"] or {}).get("slot_id") != ids.owners[1]
+        assert body["session"]["agent_status"]["session_state"] == "online"

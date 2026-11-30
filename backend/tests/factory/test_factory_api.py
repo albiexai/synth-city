@@ -171,18 +171,17 @@ async def test_complete_counts_and_timestamp_id_pagination(factory_client, facto
     assert first["generated_at"].endswith("Z")
 
 
-async def test_category_counts_cover_complete_selected_set(factory_client, subtests):
+async def test_category_counts_cover_complete_selected_set(factory_client):
     statuses = tuple(projection.STATUS_CATEGORY) + ("future_status",)
     for category in (*projection.CATEGORY_STATUSES, "unknown"):
-        with subtests.test(category=category):
-            response = await get_ok(factory_client, "work-items", category=category, limit=1)
-            expected = sum(1 for i in range(132) if projection.STATUS_CATEGORY.get(
-                statuses[i % len(statuses)], "unknown") == category)
-            assert response["total"] == expected
-            assert response["counts"][category] == expected
-            assert response["counts"]["total"] == expected
-            assert len(response["items"]) == 1
-            assert response["items"][0]["category"] == category
+        response = await get_ok(factory_client, "work-items", category=category, limit=1)
+        expected = sum(1 for i in range(132) if projection.STATUS_CATEGORY.get(
+            statuses[i % len(statuses)], "unknown") == category)
+        assert response["total"] == expected
+        assert response["counts"][category] == expected
+        assert response["counts"]["total"] == expected
+        assert len(response["items"]) == 1
+        assert response["items"][0]["category"] == category
 
 
 async def test_open_category_is_every_item_that_is_not_finished(factory_client, factory_store):
@@ -272,7 +271,7 @@ async def test_owner_queue_filters_rank_pagination_and_rejects_stale_cursor(fact
         (queued[0].id, 1), (queued[2].id, 2)]
 
 
-async def test_owner_filter_rejects_unknown_or_foreign_slot(factory_client, factory_store, subtests):
+async def test_owner_filter_rejects_unknown_or_foreign_slot(factory_client, factory_store):
     ids = factory_store.ids
     cases = [
         ("scope_id", True, 404, "resource_not_found"),
@@ -280,11 +279,10 @@ async def test_owner_filter_rejects_unknown_or_foreign_slot(factory_client, fact
         ("team_id", False, 422, "invalid_filter"),
     ]
     for key, missing, status, code in cases:
-        with subtests.test(filter=key, missing=missing):
-            incompatible_id = ids.scopes[1] if key == "scope_id" else ids.teams[1]
-            response = await factory_client.get("/api/v1/factory/work-items", params={
-                key: incompatible_id, "owner_slot_id": 999999 if missing else ids.owners[0]})
-            assert response.status_code == status and response.json()["detail"]["code"] == code
+        incompatible_id = ids.scopes[1] if key == "scope_id" else ids.teams[1]
+        response = await factory_client.get("/api/v1/factory/work-items", params={
+            key: incompatible_id, "owner_slot_id": 999999 if missing else ids.owners[0]})
+        assert response.status_code == status and response.json()["detail"]["code"] == code
 
 
 async def test_same_repository_retains_scope_and_attempt_identity(factory_client, factory_store):
@@ -318,7 +316,7 @@ async def test_paused_scope_is_distinct_from_active_collision(factory_client, fa
     assert (await get_ok(factory_client, path))["repository"]["overlap"]["state"] == "none"
 
 
-async def test_read_error_envelopes(factory_client, factory_store, subtests):
+async def test_read_error_envelopes(factory_client, factory_store):
     ids = factory_store.ids
     cases = [
         ("work-items", {"limit": 0}, 422, "invalid_filter"),
@@ -338,16 +336,15 @@ async def test_read_error_envelopes(factory_client, factory_store, subtests):
         ("overview", {"team_id": ids.teams[0], "scope_id": ids.scopes[1]}, 422, "invalid_filter"),
     ]
     for path, params, status, code in cases:
-        with subtests.test(path=path, params=params):
-            response = await factory_client.get("/api/v1/factory/" + path, params=params)
-            assert response.status_code == status
-            body = wire.FactoryErrorResponse.model_validate(response.json())
-            assert body.detail.code == code
-            assert body.detail.message
+        response = await factory_client.get("/api/v1/factory/" + path, params=params)
+        assert response.status_code == status
+        body = wire.FactoryErrorResponse.model_validate(response.json())
+        assert body.detail.code == code
+        assert body.detail.message
 
 
 @pytest.mark.invariant
-async def test_cursor_validation_and_filter_binding(factory_client, subtests):
+async def test_cursor_validation_and_filter_binding(factory_client):
     encoded = (await get_ok(factory_client, "work-items", limit=1))["next_cursor"]
     raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
     faults = {
@@ -359,13 +356,12 @@ async def test_cursor_validation_and_filter_binding(factory_client, subtests):
         "extra": {"private": PRIVATE},
     }
     for field, overrides in faults.items():
-        with subtests.test(field=field):
-            value = json.loads(raw) | overrides
-            cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
-            response = await factory_client.get("/api/v1/factory/work-items", params={"cursor": cursor})
-            assert response.status_code == 422
-            assert response.json()["detail"]["code"] == "invalid_cursor"
-            assert PRIVATE not in response.text
+        value = json.loads(raw) | overrides
+        cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+        response = await factory_client.get("/api/v1/factory/work-items", params={"cursor": cursor})
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "invalid_cursor"
+        assert PRIVATE not in response.text
     response = await factory_client.get("/api/v1/factory/work-items", params={
         "category": "active", "cursor": encoded})
     assert response.status_code == 422

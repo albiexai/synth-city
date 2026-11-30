@@ -1862,7 +1862,7 @@ class _LaunchResult:
 
 @pytest.mark.invariant
 async def test_c08_dispatch_pending_launch_failures_record_scheduler_releases(
-    tmp_path, monkeypatch, subtests
+    tmp_path, monkeypatch
 ):
     cases = (
         ("value_error", "escalated", True),
@@ -1870,11 +1870,10 @@ async def test_c08_dispatch_pending_launch_failures_record_scheduler_releases(
         ("failed_live_target", "failed", False),
     )
     for index, (case, expected_status, released) in enumerate(cases):
-        with subtests.test(case=case, expected_status=expected_status, released=released):
-            async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
-                await _check_c08_dispatch_pending_launch_failures_record_scheduler_releases(
-                    store, patch, case, expected_status, released
-                )
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_c08_dispatch_pending_launch_failures_record_scheduler_releases(
+                store, patch, case, expected_status, released
+            )
 
 
 async def _check_c08_dispatch_pending_launch_failures_record_scheduler_releases(
@@ -1970,7 +1969,7 @@ async def _seed_prepared_attempt(maker, item_id: int, workspace_id: int) -> None
 
 
 @pytest.mark.invariant
-async def test_c09_prepared_resume_route_records_actual_outcome(tmp_path, monkeypatch, subtests):
+async def test_c09_prepared_resume_route_records_actual_outcome(tmp_path, monkeypatch):
     cases = (
         ("success", {"resume": True}, 200, "applied"),
         ("invalid_target", {"resume": True, "reassign_to_slot_id": 999}, 409, "rejected"),
@@ -1978,14 +1977,13 @@ async def test_c09_prepared_resume_route_records_actual_outcome(tmp_path, monkey
         ("audit_failure", {"resume": True}, 500, None),
     )
     for index, (case, body, status_code, outcome) in enumerate(cases):
-        with subtests.test(case=case, outcome=outcome):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, patch),
-                _audit_client() as client,
-            ):
-                await _check_c09_prepared_resume_route_records_actual_outcome(
-                    store, client, patch, case, body, status_code, outcome
-                )
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_c09_prepared_resume_route_records_actual_outcome(
+                store, client, patch, case, body, status_code, outcome
+            )
 
 
 async def _check_c09_prepared_resume_route_records_actual_outcome(
@@ -2124,18 +2122,17 @@ async def test_c09_scope_writer_reservation_contention_is_refused_and_recorded(s
 
 @pytest.mark.invariant
 async def test_c09_handoff_initiation_records_action_and_separate_notice(
-    tmp_path, monkeypatch, subtests
+    tmp_path, monkeypatch
 ):
     cases = (False, True)
     for index, send_fails in enumerate(cases):
-        with subtests.test(send_fails=send_fails):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, patch),
-                _audit_client() as client,
-            ):
-                await _check_c09_handoff_initiation_records_action_and_separate_notice(
-                    store, client, patch, send_fails
-                )
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_c09_handoff_initiation_records_action_and_separate_notice(
+                store, client, patch, send_fails
+            )
 
 
 async def _check_c09_handoff_initiation_records_action_and_separate_notice(
@@ -2172,15 +2169,14 @@ async def _check_c09_handoff_initiation_records_action_and_separate_notice(
 
 
 @pytest.mark.invariant
-async def test_c09_handoff_acceptance_records_applied_or_refused(tmp_path, monkeypatch, subtests):
+async def test_c09_handoff_acceptance_records_applied_or_refused(tmp_path, monkeypatch):
     cases = (True, False)
     for index, pending in enumerate(cases):
-        with subtests.test(pending=pending):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, _),
-                _audit_client() as client,
-            ):
-                await _check_c09_handoff_acceptance_records_applied_or_refused(store, client, pending)
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_c09_handoff_acceptance_records_applied_or_refused(store, client, pending)
 
 
 async def _check_c09_handoff_acceptance_records_applied_or_refused(store, client, pending):
@@ -2256,17 +2252,16 @@ async def _seed_approved_continuation(maker, *, item_id: int, workspace_id: int)
 
 
 @pytest.mark.invariant
-async def test_c09_continuation_ack_records_lifecycle_fact_or_refusal(tmp_path, monkeypatch, subtests):
+async def test_c09_continuation_ack_records_lifecycle_fact_or_refusal(tmp_path, monkeypatch):
     cases = (True, False)
     for index, valid_token in enumerate(cases):
-        with subtests.test(valid_token=valid_token):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, patch),
-                _audit_client() as client,
-            ):
-                await _check_c09_continuation_ack_records_lifecycle_fact_or_refusal(
-                    store, client, patch, valid_token
-                )
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_c09_continuation_ack_records_lifecycle_fact_or_refusal(
+                store, client, patch, valid_token
+            )
 
 
 async def _check_c09_continuation_ack_records_lifecycle_fact_or_refusal(
@@ -2658,18 +2653,17 @@ async def test_c09_active_cancellation_records_one_action_and_its_notice(store, 
 
 @pytest.mark.invariant
 async def test_c09_active_cancellation_notice_failure_keeps_committed_action(
-    tmp_path, monkeypatch, subtests
+    tmp_path, monkeypatch
 ):
     cases = ("before_send", "after_accepted_send")
     for index, failure in enumerate(cases):
-        with subtests.test(failure=failure):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, patch),
-                _audit_client() as client,
-            ):
-                await _check_c09_active_cancellation_notice_failure_keeps_committed_action(
-                    store, client, patch, failure
-                )
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_c09_active_cancellation_notice_failure_keeps_committed_action(
+                store, client, patch, failure
+            )
 
 
 async def _check_c09_active_cancellation_notice_failure_keeps_committed_action(
@@ -2873,18 +2867,17 @@ async def test_c09_late_workspace_cas_refusal_records_rejection_without_cleanup(
 
 
 @pytest.mark.invariant
-async def test_c09_partial_external_cleanup_records_known_effects(tmp_path, monkeypatch, subtests):
+async def test_c09_partial_external_cleanup_records_known_effects(tmp_path, monkeypatch):
     cases = (
         ("revoke_unknown", "uncertain", "push access unknown; managed config not_attempted"),
         ("removal_restored", "rejected", "managed config unknown; restoration restored"),
         ("restore_failed", "uncertain", "managed config unknown; restoration restore_failed"),
     )
     for index, (case, expected_outcome, known_effects) in enumerate(cases):
-        with subtests.test(case=case, expected_outcome=expected_outcome):
-            async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
-                await _check_c09_partial_external_cleanup_records_known_effects(
-                    store, patch, case, expected_outcome, known_effects
-                )
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_c09_partial_external_cleanup_records_known_effects(
+                store, patch, case, expected_outcome, known_effects
+            )
 
 
 async def _check_c09_partial_external_cleanup_records_known_effects(
@@ -3293,20 +3286,19 @@ async def _outcome_rows(store) -> list[dict]:
 
 
 @pytest.mark.invariant
-async def test_r02_real_merge_consumer_records_sourced_delivery(tmp_path, monkeypatch, subtests):
+async def test_r02_real_merge_consumer_records_sourced_delivery(tmp_path, monkeypatch):
     cases = (
         ("code", "merged_code"),
         ("design", "merged_design"),
     )
     for index, (issue_type, kind) in enumerate(cases):
-        with subtests.test(issue_type=issue_type, kind=kind):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, patch),
-                _audit_client() as client,
-            ):
-                await _check_r02_real_merge_consumer_records_sourced_delivery(
-                    store, client, patch, issue_type, kind
-                )
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_r02_real_merge_consumer_records_sourced_delivery(
+                store, client, patch, issue_type, kind
+            )
 
 
 async def _check_r02_real_merge_consumer_records_sourced_delivery(
@@ -3375,21 +3367,20 @@ async def _check_r02_real_merge_consumer_records_sourced_delivery(
 
 
 @pytest.mark.invariant
-async def test_r02_watcher_records_sourced_terminal_non_delivery(tmp_path, monkeypatch, subtests):
+async def test_r02_watcher_records_sourced_terminal_non_delivery(tmp_path, monkeypatch):
     cases = (
         ("not_planned", "closed_without_delivery"),
         ("duplicate", "closed_without_delivery"),
         ("completed", "unknown"),
     )
     for index, (state_reason, expected) in enumerate(cases):
-        with subtests.test(state_reason=state_reason):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, patch),
-                _audit_client() as client,
-            ):
-                await _check_r02_watcher_records_sourced_terminal_non_delivery(
-                    store, client, patch, state_reason, expected
-                )
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_r02_watcher_records_sourced_terminal_non_delivery(
+                store, client, patch, state_reason, expected
+            )
 
 
 async def _check_r02_watcher_records_sourced_terminal_non_delivery(
@@ -3503,7 +3494,7 @@ def _a30_patch_reads(monkeypatch) -> None:
 
 @pytest.mark.invariant
 async def test_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards(
-    tmp_path, monkeypatch, subtests
+    tmp_path, monkeypatch
 ):
     cases = (
         "terminal",
@@ -3522,14 +3513,13 @@ async def test_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards(
         "nonce_changed_during_read",
     )
     for index, case in enumerate(cases):
-        with subtests.test(case=case):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, patch),
-                _audit_client() as client,
-            ):
-                await _check_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards(
-                    store, client, patch, case
-                )
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards(
+                store, client, patch, case
+            )
 
 
 async def _check_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards(
@@ -3657,7 +3647,7 @@ async def _check_a30_closed_unmerged_terminal_consumer_keeps_continuation_guards
 
 @pytest.mark.invariant
 async def test_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
-    tmp_path, monkeypatch, subtests
+    tmp_path, monkeypatch
 ):
     cases = (
         "pending_request",
@@ -3668,11 +3658,10 @@ async def test_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
         "terminal_no_pr",
     )
     for index, case in enumerate(cases):
-        with subtests.test(case=case):
-            async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
-                await _check_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
-                    store, patch, case
-                )
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
+                store, patch, case
+            )
 
 
 async def _check_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
@@ -3778,7 +3767,7 @@ async def _check_t01_terminal_claim_refuses_continuing_authority_on_both_paths(
 
 
 @pytest.mark.invariant
-async def test_t01_active_closure_claim_refuses_continuing_authority(tmp_path, monkeypatch, subtests):
+async def test_t01_active_closure_claim_refuses_continuing_authority(tmp_path, monkeypatch):
     cases = (
         "active_pending_request",
         "active_live_revision",
@@ -3787,9 +3776,8 @@ async def test_t01_active_closure_claim_refuses_continuing_authority(tmp_path, m
         "active_terminal",
     )
     for index, case in enumerate(cases):
-        with subtests.test(case=case):
-            async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
-                await _check_t01_active_closure_claim_refuses_continuing_authority(store, patch, case)
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_t01_active_closure_claim_refuses_continuing_authority(store, patch, case)
 
 
 async def _check_t01_active_closure_claim_refuses_continuing_authority(store, monkeypatch, case):
@@ -3994,7 +3982,7 @@ async def test_a20_real_consumers_record_native_runtime_apart_from_configuration
 
 
 @pytest.mark.invariant
-async def test_a20_runtime_stays_unknown_without_current_native_proof(tmp_path, monkeypatch, subtests):
+async def test_a20_runtime_stays_unknown_without_current_native_proof(tmp_path, monkeypatch):
     cases = (
         "absent_closed",
         "observed_only",
@@ -4009,9 +3997,8 @@ async def test_a20_runtime_stays_unknown_without_current_native_proof(tmp_path, 
         "expires_during_read",
     )
     for index, case in enumerate(cases):
-        with subtests.test(case=case):
-            async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
-                await _check_a20_runtime_stays_unknown_without_current_native_proof(store, patch, case)
+        async with _audit_case(tmp_path, monkeypatch, index) as (store, patch):
+            await _check_a20_runtime_stays_unknown_without_current_native_proof(store, patch, case)
 
 
 async def _check_a20_runtime_stays_unknown_without_current_native_proof(store, monkeypatch, case):
@@ -4236,7 +4223,7 @@ async def test_a32_declaration_before_merge_establishes_exact_design_delivery(st
 
 
 @pytest.mark.invariant
-async def test_a32_declaration_refuses_changed_or_unrelated_bindings(tmp_path, monkeypatch, subtests):
+async def test_a32_declaration_refuses_changed_or_unrelated_bindings(tmp_path, monkeypatch):
     cases = (
         "version_changed",
         "version_unrelated",
@@ -4246,12 +4233,11 @@ async def test_a32_declaration_refuses_changed_or_unrelated_bindings(tmp_path, m
         "work_item_not_found",
     )
     for index, case in enumerate(cases):
-        with subtests.test(case=case):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, _),
-                _audit_client() as client,
-            ):
-                await _check_a32_declaration_refuses_changed_or_unrelated_bindings(store, client, case)
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_a32_declaration_refuses_changed_or_unrelated_bindings(store, client, case)
 
 
 async def _check_a32_declaration_refuses_changed_or_unrelated_bindings(store, client, case):
@@ -4291,7 +4277,7 @@ async def _check_a32_declaration_refuses_changed_or_unrelated_bindings(store, cl
 
 
 @pytest.mark.invariant
-async def test_a32_declaration_schema_refusals_write_nothing(store, client, subtests):
+async def test_a32_declaration_schema_refusals_write_nothing(store, client):
     """Typed input refusals never write an audit or acceptance fact."""
     await _install_marker(store)
     await _seed_team(store)
@@ -4303,11 +4289,10 @@ async def test_a32_declaration_schema_refusals_write_nothing(store, client, subt
         {"version": "short"}, {"unexpected": "field"},
     )
     for override in overrides:
-        with subtests.test(override=override):
-            response = await client.post("/api/v1/factory/review-acceptances",
-                                         headers=_OPERATOR_HEADERS, json=_a32_body(143, attempt, **override))
-            assert response.status_code == 422
-            assert await _facts(store) == []
+        response = await client.post("/api/v1/factory/review-acceptances",
+                                     headers=_OPERATOR_HEADERS, json=_a32_body(143, attempt, **override))
+        assert response.status_code == 422
+        assert await _facts(store) == []
 
 
 @pytest.mark.invariant
@@ -4329,15 +4314,14 @@ async def test_a32_declaration_route_requires_the_operator_credential(store, cli
 
 
 @pytest.mark.invariant
-async def test_a32_nonqualifying_declarations_never_establish_delivery(tmp_path, monkeypatch, subtests):
+async def test_a32_nonqualifying_declarations_never_establish_delivery(tmp_path, monkeypatch):
     cases = ("code_item", "not_independent", "rejected_decision")
     for index, case in enumerate(cases):
-        with subtests.test(case=case):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, _),
-                _audit_client() as client,
-            ):
-                await _check_a32_nonqualifying_declarations_never_establish_delivery(store, client, case)
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_a32_nonqualifying_declarations_never_establish_delivery(store, client, case)
 
 
 async def _check_a32_nonqualifying_declarations_never_establish_delivery(store, client, case):
@@ -4370,7 +4354,7 @@ async def _check_a32_nonqualifying_declarations_never_establish_delivery(store, 
 
 
 @pytest.mark.invariant
-async def test_t02_replay_compares_the_complete_stable_payload(store, subtests):
+async def test_t02_replay_compares_the_complete_stable_payload(store):
     """T02 (B4 F01, Astra F05): one immutable operation identity accepts an
     exact retry, whose observation time and session may differ. A changed
     fact time, call-site source, actor, exact artifact version or review
@@ -4414,15 +4398,14 @@ async def test_t02_replay_compares_the_complete_stable_payload(store, subtests):
             "independent": True, "source": "operator_attested:ref-1"}),
     }
     for change, overrides in changes.items():
-        with subtests.test(change=change):
-            async with store() as db:
-                if change == "exact_retry":
-                    again = await audit.record_event(db, **fields(**overrides))
-                    assert again.id == first_id
-                else:
-                    with pytest.raises(audit.ReplayConflictError):
-                        await audit.record_event(db, **fields(**overrides))
-            assert len(await _facts(store, event_kind="design_review")) == 1
+        async with store() as db:
+            if change == "exact_retry":
+                again = await audit.record_event(db, **fields(**overrides))
+                assert again.id == first_id
+            else:
+                with pytest.raises(audit.ReplayConflictError):
+                    await audit.record_event(db, **fields(**overrides))
+        assert len(await _facts(store, event_kind="design_review")) == 1
 
 
 @pytest.mark.invariant
@@ -4506,7 +4489,7 @@ async def test_t03_t09_delivery_is_placed_at_its_result_time_by_category(store, 
 
 
 @pytest.mark.invariant
-async def test_t04_late_result_keeps_the_original_attempt_context(tmp_path, monkeypatch, subtests):
+async def test_t04_late_result_keeps_the_original_attempt_context(tmp_path, monkeypatch):
     cases = (
         "type_changed",
         "replaced_item",
@@ -4514,12 +4497,11 @@ async def test_t04_late_result_keeps_the_original_attempt_context(tmp_path, monk
         "repository_changed",
     )
     for index, case in enumerate(cases):
-        with subtests.test(case=case):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, _),
-                _audit_client() as client,
-            ):
-                await _check_t04_late_result_keeps_the_original_attempt_context(store, client, case)
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_t04_late_result_keeps_the_original_attempt_context(store, client, case)
 
 
 async def _check_t04_late_result_keeps_the_original_attempt_context(store, client, case):
@@ -5025,15 +5007,14 @@ async def test_final_recovery_identity_separates_revision_reuse_within_one_item(
 
 
 @pytest.mark.invariant
-async def test_final_recovery_lifetimes_through_public_metrics(tmp_path, monkeypatch, subtests):
+async def test_final_recovery_lifetimes_through_public_metrics(tmp_path, monkeypatch):
     cases = ("item_lifetime", "same_item_revision")
     for index, reuse in enumerate(cases):
-        with subtests.test(reuse=reuse):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, _),
-                _audit_client() as client,
-            ):
-                await _check_final_recovery_lifetimes_through_public_metrics(store, client, reuse)
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_final_recovery_lifetimes_through_public_metrics(store, client, reuse)
 
 
 async def _check_final_recovery_lifetimes_through_public_metrics(store, client, reuse):
@@ -5092,21 +5073,20 @@ async def _public_recovery(client, scope_key=None):
 
 
 @pytest.mark.invariant
-async def test_root3920_legacy_facts_are_excluded_as_ambiguous(tmp_path, monkeypatch, subtests):
+async def test_root3920_legacy_facts_are_excluded_as_ambiguous(tmp_path, monkeypatch):
     cases = (
         (("completed", "exhausted"), False, (0.0, 0, 2)),
         (("completed", "completed"), False, (0.0, 0, 2)),
         (("completed", "exhausted"), True, (1.0, 1, 2)),
     )
     for index, (statuses, with_bound, expected) in enumerate(cases):
-        with subtests.test(statuses=statuses, with_bound=with_bound):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, _),
-                _audit_client() as client,
-            ):
-                await _check_root3920_legacy_facts_are_excluded_as_ambiguous(
-                    store, client, statuses, with_bound, expected
-                )
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, _),
+            _audit_client() as client,
+        ):
+            await _check_root3920_legacy_facts_are_excluded_as_ambiguous(
+                store, client, statuses, with_bound, expected
+            )
 
 
 async def _check_root3920_legacy_facts_are_excluded_as_ambiguous(
@@ -5442,20 +5422,19 @@ async def test_r07_continuation_request_notice_failure_is_not_a_refused_request(
 
 
 @pytest.mark.invariant
-async def test_r07_handoff_acceptance_keeps_known_external_effects(tmp_path, monkeypatch, subtests):
+async def test_r07_handoff_acceptance_keeps_known_external_effects(tmp_path, monkeypatch):
     cases = (
         (False, "rejected"),
         (True, "uncertain"),
     )
     for index, (restore_fails, outcome) in enumerate(cases):
-        with subtests.test(restore_fails=restore_fails, outcome=outcome):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, patch),
-                _audit_client() as client,
-            ):
-                await _check_r07_handoff_acceptance_keeps_known_external_effects(
-                    store, client, patch, restore_fails, outcome
-                )
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_r07_handoff_acceptance_keeps_known_external_effects(
+                store, client, patch, restore_fails, outcome
+            )
 
 
 async def _check_r07_handoff_acceptance_keeps_known_external_effects(
@@ -5509,15 +5488,14 @@ async def _check_r07_handoff_acceptance_keeps_known_external_effects(
 
 
 @pytest.mark.invariant
-async def test_r07_abandon_records_action_then_notice(tmp_path, monkeypatch, subtests):
+async def test_r07_abandon_records_action_then_notice(tmp_path, monkeypatch):
     cases = ("success", "notice_failure", "audit_failure", "refused")
     for index, case in enumerate(cases):
-        with subtests.test(case=case):
-            async with (
-                _audit_case(tmp_path, monkeypatch, index) as (store, patch),
-                _audit_client() as client,
-            ):
-                await _check_r07_abandon_records_action_then_notice(store, client, patch, case)
+        async with (
+            _audit_case(tmp_path, monkeypatch, index) as (store, patch),
+            _audit_client() as client,
+        ):
+            await _check_r07_abandon_records_action_then_notice(store, client, patch, case)
 
 
 async def _check_r07_abandon_records_action_then_notice(store, client, monkeypatch, case):
