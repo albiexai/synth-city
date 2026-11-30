@@ -21,6 +21,8 @@ from app.database import (
 )
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubMilestoneWait, GithubWorkItem, TeamGithubScope
 
+pytestmark = pytest.mark.invariant
+
 
 @pytest.mark.asyncio
 async def test_milestone_wait_upgrade_stamps_only_provable_repositories():

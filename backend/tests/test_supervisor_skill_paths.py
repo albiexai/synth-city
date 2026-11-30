@@ -54,15 +54,17 @@ def test_the_playbook_names_the_old_path_only_to_say_that_it_moved():
         line for line in text.splitlines() if "deck-factory-supervisor" in line and "pointer stays at that old path" in line]
 
 
-@pytest.mark.parametrize("script", SCRIPTS)
-def test_the_guide_documents_every_option_of_each_script(script):
-    answer = subprocess.run([sys.executable, "-B", str(ROOT / f"scripts/supervisor/{script}.py"), "--help"],
-                            capture_output=True, text=True, timeout=60, check=True)
-    options = set(re.findall(r"--[a-z][a-z-]*", answer.stdout)) - {"--help"}
-    assert options  # the help text lists the options
+def test_the_guide_documents_every_option_of_each_script():
     guide = GUIDE.read_text()
-    assert [option for option in sorted(options) if f"| `{option}` |" not in guide] == []  # each has a row in the options table
-    assert f"scripts/supervisor/{script}.py" in guide
+    for script in SCRIPTS:
+        answer = subprocess.run(
+            [sys.executable, "-B", str(ROOT / f"scripts/supervisor/{script}.py"), "--help"],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        options = set(re.findall(r"--[a-z][a-z-]*", answer.stdout)) - {"--help"}
+        assert options, script
+        assert [option for option in sorted(options) if f"| `{option}` |" not in guide] == [], script
+        assert f"scripts/supervisor/{script}.py" in guide
 
 
 def test_the_guide_is_in_the_sidebar_the_index_the_playbook_and_the_skill():
@@ -72,6 +74,7 @@ def test_the_guide_is_in_the_sidebar_the_index_the_playbook_and_the_skill():
     assert "docs/guide/supervisor-guide.md" in NEW.read_text()
 
 
+@pytest.mark.invariant
 def test_the_guide_keeps_the_safety_rules_and_the_exit_codes():
     guide = GUIDE.read_text()
     for phrase in ("pkill", "pgrep -f", "Never print a token", "read-only", "SYNTH_CITY_OPERATOR_TOKEN", "mode 600",
@@ -80,6 +83,7 @@ def test_the_guide_keeps_the_safety_rules_and_the_exit_codes():
     assert guide.count("The exit code is `0`") >= 2
 
 
+@pytest.mark.invariant
 def test_the_guide_keeps_the_corrections_of_review_6093796586():
     guide = GUIDE.read_text()
     for phrase in (

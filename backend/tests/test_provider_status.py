@@ -63,24 +63,27 @@ def test_failed_probe_without_not_found_message_keeps_binary_installed(isolated_
     assert status["binary_path"] == str(isolated_path / "copilot")
 
 
-@pytest.mark.parametrize("agent_user", [None, "fixture-agent"])
-def test_registry_reports_the_controller_search_and_configured_agent(isolated_path, monkeypatch, agent_user):
+def test_registry_reports_the_controller_search_and_configured_agent(tmp_path_factory, monkeypatch):
     from app.api.v1 import providers as providers_api
     from app.config import Settings, settings
     from app.utils.path_utils import controller_user_name
 
-    if agent_user:
-        monkeypatch.setenv("HARNESS_AGENT_USER", f" {agent_user} ")
-    else:
-        monkeypatch.delenv("HARNESS_AGENT_USER", raising=False)
-    monkeypatch.setattr(settings, "harness_agent_user", EnvSettingsSource(Settings)().get("harness_agent_user"))
+    for agent_user in (None, "fixture-agent"):
+        isolated_path = tmp_path_factory.mktemp("registry-path")
+        with monkeypatch.context() as patch:
+            patch.setenv("PATH", str(isolated_path))
+            if agent_user:
+                patch.setenv("HARNESS_AGENT_USER", f" {agent_user} ")
+            else:
+                patch.delenv("HARNESS_AGENT_USER", raising=False)
+            patch.setattr(settings, "harness_agent_user", EnvSettingsSource(Settings)().get("harness_agent_user"))
 
-    response = providers_api.list_providers()
+            response = providers_api.list_providers()
 
-    assert response["installation_search"] == {
-        "controller_user": controller_user_name(), "agent_user": agent_user, "path": str(isolated_path),
-    }
-    assert all(not provider["installed"] for provider in response["providers"])
+            assert response["installation_search"] == {
+                "controller_user": controller_user_name(), "agent_user": agent_user, "path": str(isolated_path),
+            }
+            assert all(not provider["installed"] for provider in response["providers"])
 
 
 def test_registry_reports_an_empty_path_without_searching_default_directories(monkeypatch):
