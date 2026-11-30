@@ -1,5 +1,4 @@
 """Service for managing slash commands."""
-import os
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -238,9 +237,10 @@ class CommandService:
         if checked is None:
             return None
         folder = real_path(commands_dir)
-        entry = folder / os.path.normpath(os.path.relpath(candidate, commands_dir))
-        # The entry itself must sit inside the folder too: its real parent, not just its target (#1738 fourth review).
-        parent = real_path(entry.parent)
+        # The entry is the name POSIX would remove: the candidate's last component in its real parent. A lexical
+        # normpath would collapse "lnk/.." before resolving lnk and name a different file (#1738 fifth review).
+        parent = real_path(Path(candidate).parent)
+        entry = parent / Path(candidate).name
         if parent != folder and folder not in parent.parents:
             return None
         if entry.suffix.lower() != ".md":

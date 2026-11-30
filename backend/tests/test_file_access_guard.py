@@ -156,6 +156,10 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     outside_sub.mkdir()
     (outside_sub / "victim-link.md").symlink_to(commands / "ok.md")
     (commands / "sub").symlink_to(outside_sub)  # fourth review: an entry whose folder leaves the commands folder
+    (commands / "x.md").write_text("regular\n")  # fifth review: lnk/../x.md names a/x.md, not this file
+    (commands / "a" / "b").mkdir(parents=True)
+    (commands / "a" / "x.md").symlink_to(commands / "x.md")
+    (commands / "lnk").symlink_to(commands / "a" / "b")
     plugin = homes.controller / ".claude" / "plugins" / "cache" / "p"
     (plugin / "commands").mkdir(parents=True)
     (plugin / "commands" / "fine.md").write_text("plugin body\n")
@@ -186,6 +190,7 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     create = await client.post(f"{API}/commands", json={"name": "..:planted", "scope": "user", "content": "x"})
     drop_outside = await client.delete(f"{API}/commands/user/sub%2Fvictim-link.md")
     drop_alias = await client.delete(f"{API}/commands/user/alias.md")
+    drop_dotdot = await client.delete(f"{API}/commands/user/lnk%2F..%2Fx.md")
 
     assert ok.status_code == 200
     # V1 review: a symlink out of the folder is neither listed nor read, and a project must be registered
@@ -202,4 +207,6 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     assert drop_alias.status_code in (200, 204) and not (commands / "alias.md").is_symlink()
     assert (commands / "ok.md").read_text().endswith("Body\n")
     assert drop_outside.status_code == 404 and (outside_sub / "victim-link.md").is_symlink()
+    assert drop_dotdot.status_code in (200, 204) and not (commands / "a" / "x.md").is_symlink()
+    assert (commands / "x.md").read_text() == "regular\n"
     assert not (homes.controller / ".claude" / "planted.md").exists()
