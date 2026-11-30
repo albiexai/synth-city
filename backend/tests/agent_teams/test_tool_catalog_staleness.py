@@ -19,6 +19,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_status_service import agent_status_service
 from app.services.tool_catalog import STALE_REASON, catalog_fingerprint, current_catalog_fingerprint, deployed_schemas
 from tests.agent_teams.test_agent_status import seed_agent
+from tests.agent_teams.test_github_verification_service import _database as _team_database
 
 CURRENT = current_catalog_fingerprint()
 # #1146: a session started before #1100, same tool names, but the extension tool without its two new parameters.
@@ -166,26 +167,21 @@ async def _second_session(db, member, mcp, catalog, **changes):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first,second,expected", [
-    (CURRENT, CURRENT, "current"),
-    (CURRENT, OLD, "stale"),
-    (OLD, CURRENT, "stale"),
-    (OLD, OLD, "stale"),
-    (CURRENT, None, "unknown"),
-    (None, CURRENT, "unknown"),
-    (None, None, "unknown"),
-    (OLD, None, "stale"),
+@pytest.mark.parametrize("expected,pairs", [
+    pytest.param("current", ((CURRENT, CURRENT),), id="all-current"),
+    pytest.param("stale", ((CURRENT, OLD), (OLD, CURRENT), (OLD, OLD)), id="stale"),
+    pytest.param("unknown", ((CURRENT, None), (None, CURRENT), (None, None)), id="unknown"),
+    pytest.param("stale", ((OLD, None),), id="stale-over-unknown"),
 ])
-async def test_several_connected_sessions_are_judged_together_and_conservatively(
-        db, monkeypatch, first, second, expected):
+async def test_several_connected_sessions_are_judged_together_and_conservatively(monkeypatch, expected, pairs):
     """Current only when every connected session reported the deployed list; stale when any reported another."""
-    _team, _slot, member, _pane, mcp, *_ = await seed_agent(db, monkeypatch)
-    await _set_catalog(db, mcp, first)
-    await _second_session(db, member, mcp, second or "none")
-    await db.execute(update(MailAgentSession).where(MailAgentSession.session_key == "mcp:second-" + (second or "none"))
-                     .values(tool_catalog=second))
-    await db.commit()
-    assert (await _status(db, member)).tool_catalog_state == expected
+    for first, second in pairs:
+        with monkeypatch.context() as patch:
+            async with _team_database() as db:
+                _team, _slot, member, _pane, mcp, *_ = await seed_agent(db, patch)
+                await _set_catalog(db, mcp, first)
+                await _second_session(db, member, mcp, second)
+                assert (await _status(db, member)).tool_catalog_state == expected
 
 
 @pytest.mark.asyncio

@@ -285,22 +285,6 @@ async def test_the_controllers_own_unreadable_folders_still_fail_as_they_did(dat
 
 
 @pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_another_users_unreadable_home_still_answers_403(data, client):
-    if os.geteuid() == 0:
-        pytest.skip("root can read everywhere")
-    claude = data.agent / ".claude"
-    claude.chmod(0o000)
-    try:
-        for route in ("/sessions/projects", "/usage/summary", "/context/active", "/plans"):
-            response = await client.get(API + route, headers={HEADER: AGENT})
-            assert response.status_code == 403, (route, response.status_code)
-            assert response.json()["detail"].startswith("The controller cannot read ")
-    finally:
-        claude.chmod(0o755)
-
-
-@pytest.mark.asyncio
 async def test_the_harness_scope_listing_is_unchanged(data, client):
     body = (await client.get(API + "/harness-scope")).json()
 

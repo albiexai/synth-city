@@ -6,6 +6,7 @@ real home trees and reads them through the API, so a fall-back to the controller
 """
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,8 +48,7 @@ def _populate(home: Path, tag: str, *, skills=0, agents=0, commands=0, servers=0
         "mcpServers": {f"{tag}-server-{i}": {"command": "true"} for i in range(servers)}}))
 
 
-@pytest.fixture
-def homes(tmp_path, monkeypatch):
+def _make_homes(tmp_path, monkeypatch):
     controller, agent = tmp_path / "controller", tmp_path / "agent"
     controller.mkdir(), agent.mkdir()
     _populate(controller, "ctl")  # the controller has nothing: the page used to say "None yet"
@@ -60,6 +60,11 @@ def homes(tmp_path, monkeypatch):
         lambda name: SimpleNamespace(pw_dir=str(agent)) if name == AGENT else (_ for _ in ()).throw(KeyError(name)),
     )
     return SimpleNamespace(controller=controller, agent=agent)
+
+
+@pytest.fixture
+def homes(tmp_path, monkeypatch):
+    return _make_homes(tmp_path, monkeypatch)
 
 
 @pytest_asyncio.fixture
@@ -243,8 +248,7 @@ class _FakeTokenClient:
         )
 
 
-@pytest.fixture
-def oauth_flow(homes, monkeypatch):
+def _configure_oauth(homes, monkeypatch):
     from app.api.v1 import mcp as mcp_api
     from app.services import oauth_service as oauth_module
 
@@ -266,8 +270,25 @@ def oauth_flow(homes, monkeypatch):
     fake_httpx = SimpleNamespace(**{name: getattr(httpx, name) for name in dir(httpx) if not name.startswith("_")})
     fake_httpx.AsyncClient = _FakeTokenClient
     monkeypatch.setattr(oauth_module, "httpx", fake_httpx)
-    mcp_api.oauth_service._pending.clear()
+    monkeypatch.setattr(mcp_api.oauth_service, "_pending", {})
+
+
+@pytest.fixture
+def oauth_flow(homes, monkeypatch):
+    _configure_oauth(homes, monkeypatch)
     return homes
+
+
+@pytest.fixture
+def fresh_oauth_flow(tmp_path_factory, monkeypatch):
+    @contextmanager
+    def open_flow():
+        with monkeypatch.context() as patch:
+            homes = _make_homes(tmp_path_factory.mktemp("oauth-flow"), patch)
+            _configure_oauth(homes, patch)
+            yield homes
+
+    return open_flow
 
 
 async def _start(client, user):
@@ -281,18 +302,18 @@ def _credentials(home: Path) -> Path:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("callback_headers", [{}, {HEADER: AGENT}, {HEADER: "deckcontroller"}])
 @pytest.mark.invariant
-async def test_the_oauth_token_goes_to_the_home_of_the_user_who_started_the_flow(oauth_flow, client, callback_headers):
+async def test_the_oauth_token_goes_to_the_home_of_the_user_who_started_the_flow(fresh_oauth_flow, client):
     controller = path_utils.controller_user_name()
-    state = await _start(client, controller)  # started on the controller's page
-    headers = {k: (controller if v == "deckcontroller" else v) for k, v in callback_headers.items()}
-
-    response = await client.get("/api/v1/mcp/auth/callback", params={"code": "c", "state": state}, headers=headers)
-
-    assert response.status_code == 200, response.text
-    assert _credentials(oauth_flow.controller).exists()
-    assert not _credentials(oauth_flow.agent).exists()  # a callback never redirects the write
+    for headers in ({}, {HEADER: AGENT}, {HEADER: controller}):
+        with fresh_oauth_flow() as homes:
+            state = await _start(client, controller)
+            response = await client.get(
+                "/api/v1/mcp/auth/callback", params={"code": "c", "state": state}, headers=headers,
+            )
+            assert response.status_code == 200, response.text
+            assert _credentials(homes.controller).exists()
+            assert not _credentials(homes.agent).exists()
 
 
 @pytest.mark.asyncio

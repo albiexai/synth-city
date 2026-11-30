@@ -243,20 +243,23 @@ async def test_both_filters_must_match(db, world, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filters", [{"scope_id": "a1"}, {"provider": "codex-cli"}, {"scope_id": "b1"},
-                                     {"scope_id": "a1", "provider": "claude-code"}])
 @pytest.mark.invariant
-async def test_the_filter_reaches_the_summary_and_the_trim_only_touches_the_team_wide_lists(
-        db, world, monkeypatch, filters):
+async def test_the_filter_reaches_the_summary_and_the_trim_only_touches_the_team_wide_lists(db, world, monkeypatch):
     """The work-based parts are narrowed where the summary builds them (see test_team_campaign_filters.py); this
     method passes the filter down and trims only the lists that come from team-wide services."""
     service, full = await _service(db, world, monkeypatch)
-    kwargs = {k: (world.ids[v] if k == "scope_id" else v) for k, v in filters.items()}
-    result = await service.needs_you(db, world.ids["team"], **kwargs)
-    assert service.asked == [{"scope_id": kwargs.get("scope_id"), "provider": kwargs.get("provider")}]
     trimmed = {"human_actions", "attention", "required_ci_unreadable", "reminder_attention",
                "waiting_input", "supervisor_observation"}
-    assert result.model_dump(exclude=trimmed) == full.model_dump(exclude=trimmed)
+    for filters in (
+        {"scope_id": world.ids["a1"]},
+        {"provider": "codex-cli"},
+        {"scope_id": world.ids["b1"]},
+        {"scope_id": world.ids["a1"], "provider": "claude-code"},
+    ):
+        service.asked.clear()
+        result = await service.needs_you(db, world.ids["team"], **filters)
+        assert service.asked == [{"scope_id": filters.get("scope_id"), "provider": filters.get("provider")}]
+        assert result.model_dump(exclude=trimmed) == full.model_dump(exclude=trimmed)
 
 
 @pytest.mark.asyncio
