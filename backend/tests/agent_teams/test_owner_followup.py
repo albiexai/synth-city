@@ -1,6 +1,8 @@
 """Durable owner settlement regressions. No native agents or GitHub writes."""
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from inspect import unwrap
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,6 +11,7 @@ import pytest_asyncio
 from sqlalchemy import func, select, text, update
 
 from test_github_coordination import team  # Reuse the isolated coordination seed.
+from tests.agent_teams.test_github_verification_service import _database
 from app.models.coordination import OwnerFollowupRequest
 from app.models.database import (
     AgentPaneBinding, AgentTeamPreset, GithubApprovalRequest, GithubOwnerFollowup, GithubWorkItem,
@@ -24,6 +27,19 @@ service = module.github_owner_followup_service
 
 @pytest_asyncio.fixture
 async def watched(db, team, monkeypatch):
+    return await _make_watched(db, team, monkeypatch)
+
+
+@asynccontextmanager
+async def _watched_scenario():
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _database() as db:
+            # Use the coordination fixture's seed against this scenario's database.
+            seeded_team = await unwrap(team)(db, monkeypatch)
+            yield db, await _make_watched(db, seeded_team, monkeypatch), monkeypatch
+
+
+async def _make_watched(db, team, monkeypatch):
     leader = team.leader
     leader.pid = 1234
     leader.cwd = "/tmp/fixture"
@@ -114,6 +130,7 @@ async def count_notices(db):
         MailMessage.delivery_key.like("owner-followup:%")))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_owner_settles_after_leader_without_root_mail_then_restart_deduplicates(db, watched):
     await arm(db, watched)
@@ -139,6 +156,7 @@ async def test_owner_settles_after_leader_without_root_mail_then_restart_dedupli
     assert watched.lease.lease_token == "fixture-lease" and watched.approval.status == "approved"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_short_turn_between_polls_and_busy_leader_retains_pending_event(db, watched):
     await arm(db, watched)
@@ -153,6 +171,7 @@ async def test_short_turn_between_polls_and_busy_leader_retains_pending_event(db
     assert (await row(db, watched)).state == "delivered"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_rearm_does_not_replay_assessed_settlement_or_spend_shared_quota(db, watched):
     await arm(db, watched)
@@ -191,6 +210,7 @@ async def test_rearm_does_not_replay_assessed_settlement_or_spend_shared_quota(d
     assert (policy.daily_requests, policy.snapshot_requests) == (2, 2)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_rearm_captures_different_fresh_settlement(db, watched):
     await arm(db, watched)
@@ -206,6 +226,7 @@ async def test_rearm_captures_different_fresh_settlement(db, watched):
     assert current.settlement_id == "owner-completed-2"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_leader_identity_retains_fresh_owner_debt_until_valid_idle(db, watched):
     await arm(db, watched)
@@ -235,9 +256,15 @@ async def test_stale_leader_identity_retains_fresh_owner_debt_until_valid_idle(d
     watched.native_wake.assert_awaited_once()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("identity", [None, "replacement-leader"])
-async def test_missing_or_changed_stale_leader_identity_cannot_capture_owner_debt(db, watched, identity):
+async def test_missing_or_changed_stale_leader_identity_cannot_capture_owner_debt():
+    for identity in (None, 'replacement-leader'):
+        async with _watched_scenario() as (db, watched, _):
+            await _assert_missing_or_changed_stale_leader_identity_cannot_capture_owner_debt(db, watched, identity)
+
+
+async def _assert_missing_or_changed_stale_leader_identity_cannot_capture_owner_debt(db, watched, identity):
     await arm(db, watched)
     watched.activities[watched.leader.team_slot_id] = replace(
         watched.activities[watched.leader.team_slot_id], state="unknown", reason="native_event_stale",
@@ -251,6 +278,7 @@ async def test_missing_or_changed_stale_leader_identity_cannot_capture_owner_deb
     watched.native_wake.assert_not_awaited()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_old_read_cannot_ack_later_event_and_mail_read_is_not_ack(db, watched):
     arm_call = await arm(db, watched)
@@ -272,9 +300,15 @@ async def test_old_read_cannot_ack_later_event_and_mail_read_is_not_ack(db, watc
     assert await count_notices(db) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cap", ["daily", "snapshot"])
-async def test_cap_retains_event_and_signed_ack_without_budget_reset(db, watched, cap):
+async def test_cap_retains_event_and_signed_ack_without_budget_reset():
+    for cap in ('daily', 'snapshot'):
+        async with _watched_scenario() as (db, watched, _):
+            await _assert_cap_retains_event_and_signed_ack_without_budget_reset(db, watched, cap)
+
+
+async def _assert_cap_retains_event_and_signed_ack_without_budget_reset(db, watched, cap):
     await arm(db, watched)
     policy = await github_coordination_service.state(db, watched.scope_id)
     policy.budget_day = datetime.utcnow().strftime("%Y-%m-%d")
@@ -290,6 +324,7 @@ async def test_cap_retains_event_and_signed_ack_without_budget_reset(db, watched
     assert (policy.daily_requests, policy.snapshot_requests) == before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_unread_coordination_mail_coalesces_without_quota_or_new_notice(db, watched):
     await github_coordination_service.reconcile(db, watched.scope_id, watched.client)
@@ -304,9 +339,22 @@ async def test_unread_coordination_mail_coalesces_without_quota_or_new_notice(db
     assert (policy.message_id, policy.daily_requests, policy.snapshot_requests, policy.generation, policy.request_sequence) == previous
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["nonce", "ack", "approval", "lease", "owner_native", "leader_native", "owner_session", "leader_session", "phase", "revision", "terminal", "escalated"])
-async def test_changed_authority_invalidates_watch_without_wake(db, watched, change):
+@pytest.mark.parametrize("scenarios", [
+    pytest.param(('nonce', 'ack', 'approval'), id="authorization"),
+    pytest.param(('lease',), id="workspace"),
+    pytest.param(('owner_native', 'leader_native', 'owner_session', 'leader_session'), id="native_or_mail_binding"),
+    pytest.param(('phase', 'revision'), id="attempt_phase"),
+    pytest.param(('terminal', 'escalated'), id="settled_during_watch"),
+])
+async def test_changed_authority_invalidates_watch_without_wake(scenarios):
+    for change in scenarios:
+        async with _watched_scenario() as (db, watched, _):
+            await _assert_changed_authority_invalidates_watch_without_wake(db, watched, change)
+
+
+async def _assert_changed_authority_invalidates_watch_without_wake(db, watched, change):
     await arm(db, watched)
     if change == "nonce": watched.item.dispatch_nonce = "different"
     elif change == "ack": watched.item.ack_evidence_message_id = None
@@ -327,10 +375,20 @@ async def test_changed_authority_invalidates_watch_without_wake(db, watched, cha
     watched.native_wake.assert_not_awaited()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("state", "reason"), [("unknown", "native_event_stale"), ("stopped", "process_ended"),
-    ("idle", "native_input_requested"), ("idle", "native_turn_interrupted"), ("unknown", "observation_unavailable")])
-async def test_unknown_input_interrupted_and_stopped_do_not_create_event(db, watched, state, reason):
+@pytest.mark.parametrize("scenarios", [
+    pytest.param((('unknown', 'native_event_stale'), ('unknown', 'observation_unavailable')), id="unknown"),
+    pytest.param((('idle', 'native_input_requested'), ('idle', 'native_turn_interrupted')), id="unsettled"),
+    pytest.param((('stopped', 'process_ended'),), id="stopped"),
+])
+async def test_unknown_input_interrupted_and_stopped_do_not_create_event(scenarios):
+    for state, reason in scenarios:
+        async with _watched_scenario() as (db, watched, _):
+            await _assert_unknown_input_interrupted_and_stopped_do_not_create_event(db, watched, state, reason)
+
+
+async def _assert_unknown_input_interrupted_and_stopped_do_not_create_event(db, watched, state, reason):
     await arm(db, watched)
     watched.activities[watched.owner.team_slot_id] = PrivateActivity(state, reason, datetime.now(timezone.utc), None, None)
     await service.poll(db, watched.scope_id)
@@ -339,9 +397,16 @@ async def test_unknown_input_interrupted_and_stopped_do_not_create_event(db, wat
     watched.native_wake.assert_not_awaited()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gate", ["off", "hold"])
-async def test_off_hold_suppress_and_resume_cannot_replay_old_baseline(db, watched, monkeypatch, tmp_path, gate):
+async def test_off_hold_suppress_and_resume_cannot_replay_old_baseline(tmp_path_factory):
+    for gate in ('off', 'hold'):
+        async with _watched_scenario() as (db, watched, monkeypatch):
+            tmp_path = tmp_path_factory.mktemp("watch-scenario")
+            await _assert_off_hold_suppress_and_resume_cannot_replay_old_baseline(db, watched, monkeypatch, tmp_path, gate)
+
+
+async def _assert_off_hold_suppress_and_resume_cannot_replay_old_baseline(db, watched, monkeypatch, tmp_path, gate):
     await arm(db, watched)
     settle(watched)
     hold = tmp_path / "HOLD"
@@ -360,6 +425,7 @@ async def test_off_hold_suppress_and_resume_cannot_replay_old_baseline(db, watch
     assert await count_notices(db) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_uncertain_transport_is_not_automatically_repeated(db, watched):
     await arm(db, watched)
@@ -373,6 +439,7 @@ async def test_uncertain_transport_is_not_automatically_repeated(db, watched):
     assert await count_notices(db) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_public_summary_omits_private_authority_and_challenges(db, watched):
     import json
@@ -397,9 +464,19 @@ async def capped_event(db, watched, cap="snapshot"):
     assert (await row(db, watched)).state == "capped"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cap", ["daily", "snapshot", "delivery"])
-async def test_public_capped_event_is_current_without_spending_budget_or_minting_token(db, watched, cap):
+@pytest.mark.parametrize("scenarios", [
+    pytest.param(('daily', 'snapshot'), id="request_budget"),
+    pytest.param(('delivery',), id="delivery_budget"),
+])
+async def test_public_capped_event_is_current_without_spending_budget_or_minting_token(scenarios):
+    for cap in scenarios:
+        async with _watched_scenario() as (db, watched, _):
+            await _assert_public_capped_event_is_current_without_spending_budget_or_minting_token(db, watched, cap)
+
+
+async def _assert_public_capped_event_is_current_without_spending_budget_or_minting_token(db, watched, cap):
     import json
     from sqlalchemy import event
     from app.database import Base
@@ -437,6 +514,7 @@ async def test_public_capped_event_is_current_without_spending_budget_or_minting
     assert writes == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_public_assessment_and_rearm_clear_recorded_completion(db, watched):
     await capped_event(db, watched)
@@ -450,10 +528,21 @@ async def test_public_assessment_and_rearm_clear_recorded_completion(db, watched
     assert value["settled_at"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["attempt", "binding", "approval", "workspace", "policy", "roster",
-                                    "off", "hold", "terminal", "escalation", "recovery", "removed"])
-async def test_public_projection_rejects_changed_context_before_scheduler_poll(db, watched, monkeypatch, change):
+@pytest.mark.parametrize("scenarios", [
+    pytest.param(('attempt', 'binding', 'approval', 'workspace'), id="authority"),
+    pytest.param(('policy', 'roster', 'removed'), id="scope"),
+    pytest.param(('off', 'hold'), id="off_or_hold"),
+    pytest.param(('terminal', 'escalation', 'recovery'), id="dispatch_state"),
+])
+async def test_public_projection_rejects_changed_context_before_scheduler_poll(scenarios):
+    for change in scenarios:
+        async with _watched_scenario() as (db, watched, monkeypatch):
+            await _assert_public_projection_rejects_changed_context_before_scheduler_poll(db, watched, monkeypatch, change)
+
+
+async def _assert_public_projection_rejects_changed_context_before_scheduler_poll(db, watched, monkeypatch, change):
     from app.models.database import AgentTeamSlot
     await capped_event(db, watched)
     version = (await row(db, watched)).version
@@ -490,9 +579,20 @@ async def test_public_projection_rejects_changed_context_before_scheduler_poll(d
     assert watched.item.dispatch_status == ("merged" if change == "terminal" else "dispatched")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["assess", "rearm", "policy", "off", "hold"])
-async def test_public_projection_rechecks_after_async_observation(db, watched, monkeypatch, change):
+@pytest.mark.parametrize("scenarios", [
+    pytest.param(('assess', 'rearm'), id="replaced_watch"),
+    pytest.param(('policy',), id="policy"),
+    pytest.param(('off', 'hold'), id="off_or_hold"),
+])
+async def test_public_projection_rechecks_after_async_observation(scenarios):
+    for change in scenarios:
+        async with _watched_scenario() as (db, watched, monkeypatch):
+            await _assert_public_projection_rechecks_after_async_observation(db, watched, monkeypatch, change)
+
+
+async def _assert_public_projection_rechecks_after_async_observation(db, watched, monkeypatch, change):
     await capped_event(db, watched)
 
     async def observe(*_args):
@@ -515,6 +615,7 @@ async def test_public_projection_rechecks_after_async_observation(db, watched, m
     assert value["current"] is False and value["required_actor"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_public_projection_native_failure_is_unavailable(db, watched, monkeypatch):
     await capped_event(db, watched)
@@ -523,9 +624,15 @@ async def test_public_projection_native_failure_is_unavailable(db, watched, monk
     assert value["current"] is False and value["history_reason"] == "observation_unavailable"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["disabled", "revision", "issues"])
-async def test_public_projection_rechecks_policy_after_context_read(db, watched, monkeypatch, change):
+async def test_public_projection_rechecks_policy_after_context_read():
+    for change in ('disabled', 'revision', 'issues'):
+        async with _watched_scenario() as (db, watched, monkeypatch):
+            await _assert_public_projection_rechecks_policy_after_context_read(db, watched, monkeypatch, change)
+
+
+async def _assert_public_projection_rechecks_policy_after_context_read(db, watched, monkeypatch, change):
     await capped_event(db, watched)
     original = service.context
     async def context(*args):
@@ -544,6 +651,7 @@ async def test_public_projection_rechecks_policy_after_context_read(db, watched,
     assert value["current"] is False and value["history_reason"] == "changed_during_read"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_watch_registration_retains_owner_settlement_during_read_and_write(db, watched):
     initial = request(await read(db, watched))
@@ -554,6 +662,7 @@ async def test_watch_registration_retains_owner_settlement_during_read_and_write
     assert (await row(db, watched)).state == "delivered"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_fresh_settlement_before_registration_becomes_pending(db, watched):
     settle(watched)
@@ -563,6 +672,7 @@ async def test_fresh_settlement_before_registration_becomes_pending(db, watched)
     assert await count_notices(db) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_settlement_after_registration_observation_before_commit_is_not_lost(db, watched, monkeypatch):
     call = request(await read(db, watched))
@@ -582,6 +692,7 @@ async def test_settlement_after_registration_observation_before_commit_is_not_lo
     assert injected and await count_notices(db) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_new_event_after_read_notice_gets_bounded_new_mail(db, watched):
     await arm(db, watched)
@@ -600,6 +711,7 @@ async def test_new_event_after_read_notice_gets_bounded_new_mail(db, watched):
     assert (await github_coordination_service.state(db, watched.scope_id)).snapshot_requests == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_delivered_unassessed_event_has_finite_fallback(db, watched):
     await arm(db, watched)
@@ -617,6 +729,7 @@ async def test_delivered_unassessed_event_has_finite_fallback(db, watched):
     assert (await row(db, watched)).notification_count == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_new_event_does_not_clear_transport_uncertainty(db, watched):
     await arm(db, watched)
@@ -646,9 +759,15 @@ async def test_many_historical_watches_do_not_block_current_reads(db, watched):
     assert await db.scalar(select(func.count()).select_from(GithubOwnerFollowup)) == 41
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["scope", "leader"])
-async def test_new_scope_or_leader_session_at_final_cas_refuses_watch(db, watched, monkeypatch, change):
+async def test_new_scope_or_leader_session_at_final_cas_refuses_watch():
+    for change in ('scope', 'leader'):
+        async with _watched_scenario() as (db, watched, monkeypatch):
+            await _assert_new_scope_or_leader_session_at_final_cas_refuses_watch(db, watched, monkeypatch, change)
+
+
+async def _assert_new_scope_or_leader_session_at_final_cas_refuses_watch(db, watched, monkeypatch, change):
     call = request(await read(db, watched))
     original = db.execute
     injected = False
@@ -675,6 +794,7 @@ async def test_new_scope_or_leader_session_at_final_cas_refuses_watch(db, watche
     assert await db.scalar(select(func.count()).select_from(GithubOwnerFollowup)) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["lookup", "text", "enter"])
 async def test_guarded_transport_rechecks_after_lookup_and_staged_text_is_uncertain(monkeypatch, boundary):
@@ -704,6 +824,7 @@ async def test_guarded_transport_rechecks_after_lookup_and_staged_text_is_uncert
     assert any(command[-1] == "Enter" for command in sent) == (boundary == "enter")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_api_requires_current_authenticated_leader_and_uses_private_read_only_token(db, watched, monkeypatch):
     import httpx
@@ -728,6 +849,7 @@ async def test_api_requires_current_authenticated_leader_and_uses_private_read_o
         app.dependency_overrides.pop(get_db, None)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_fresh_sdk_idle_attestation_preserves_busy_leader_debt(db, watched):
     await arm(db, watched)
@@ -745,6 +867,7 @@ async def test_fresh_sdk_idle_attestation_preserves_busy_leader_debt(db, watched
     assert await count_notices(db) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.filterwarnings("error:transaction already deassociated from connection:sqlalchemy.exc.SAWarning")
 async def test_v17_migrated_valid_authority_runs_full_followup_flow(db, watched):
