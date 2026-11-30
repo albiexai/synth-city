@@ -23,13 +23,14 @@ from app.models.database import (
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
-from tests.agent_teams.test_campaign_item_time import (
+from tests.agent_teams.test_campaign_item_time import (  # noqa: F401  (recorded_before_as_of is a fixture)
     CREATED,
     FACTS_FROM,
     _dispatch,
     _m,
     _marker,
     _merge,
+    recorded_before_as_of,
 )
 from tests.agent_teams.test_campaign_record import (  # noqa: F401  (fixtures)
     FakeGithub,
@@ -133,7 +134,7 @@ async def test_a_member_merged_twice_counts_once_in_its_first_merge_week(db, wor
                                 (date(2026, 11, 30), 0, True)]
 
 
-async def test_a_merge_github_gave_no_time_is_unknown_not_placed_in_a_week(db, world):
+async def test_a_merge_github_gave_no_time_is_unknown_not_placed_in_a_week(db, world, recorded_before_as_of):
     snapshot = await _flow(db, world, [(10, 0, 60, True), (11, 0, 120, False)])
     assert (snapshot.flow.merges, snapshot.flow.unknown_merges) == (1, 1)
     assert sum(row.merges for row in snapshot.flow.weeks) == 1
