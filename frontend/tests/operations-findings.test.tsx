@@ -23,7 +23,7 @@ async function open(body: unknown, status = 200) {
   await settle()
 }
 
-describe('Operations findings', () => {
+describe('Operations findings', () => { // invariant
   it('lists each open finding in words, with its detail, count and reason code', async () => {
     await open({
       health: 'degraded', reasons: ['admission_missing', 'poll_rolled_back'], open_findings: 2,
@@ -42,12 +42,12 @@ describe('Operations findings', () => {
     expect(within(card).getByText(/seen 1 time ·/)).toBeInTheDocument()
   })
 
-  it('shows nothing while no finding is open', async () => {
+  it('shows nothing while no finding is open, and when the findings cannot be read', async () => {
     await open({ health: 'ok', reasons: [], open_findings: 0, findings: [finding({ status: 'resolved' })] })
     expect(screen.queryByRole('region', { name: /Needs a look: operations/ })).not.toBeInTheDocument()
-  })
+    cleanup()
+    resetFactoryReads()
 
-  it('shows nothing when the findings cannot be read', async () => {
     await open({ detail: 'down' }, 500)
     expect(screen.queryByRole('region', { name: /Needs a look: operations/ })).not.toBeInTheDocument()
   })

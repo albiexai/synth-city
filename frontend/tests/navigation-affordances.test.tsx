@@ -28,7 +28,7 @@ function standard(path: string) { return operationsFixtureResponse(path) ?? json
 beforeEach(() => { resetFactoryReads(); resetProviderOperations(); updateNativeMetadata([]); localStorage.clear(); window.history.replaceState({}, '', '/') })
 afterEach(() => { cleanup(); resetFactoryReads(); resetProviderOperations(); clearNativeCatalogs(); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
-describe('navigation hierarchy preserves destinations and actions', () => {
+describe('navigation hierarchy preserves destinations and actions', () => { // invariant
   it('keeps harness cards as links to the harness page, no code names outside Technical details, refresh as a button and navigation GET-only', async () => {
     localStorage.setItem('albiex-synth-city:selected-provider', 'pi-cli')
     const { requests } = fixtureFetch(standard)

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { operatorWriteHeaders } from '../src/lib/api'
 
-describe('operatorWriteHeaders', () => {
+describe('operatorWriteHeaders', () => { // invariant
   afterEach(() => clearOperatorToken())
 
   it('sends the stored Director key on writes only', () => {

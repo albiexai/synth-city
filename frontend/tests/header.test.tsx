@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,35 +44,28 @@ beforeEach(() => {
   mocks.selectedProviderId = "claude-code";
 });
 
-describe("Header", () => {
-  it("shows the logo only, without a repeated visible product name", () => {
-    renderHeader();
+describe("Header", () => { // invariant
+  it("shows the logo only, announces the product name once through its alt text, keeps the subtitle and keeps the header on one row", () => {
+    const { container } = renderHeader();
     expect(screen.queryByRole("heading")).not.toBeInTheDocument();
-  });
 
-  it("announces the product name exactly once through the logo alt text", () => {
-    renderHeader();
     const logo = screen.getByAltText("Albiex Synth City");
     expect(logo.tagName).toBe("IMG");
     expect(screen.queryAllByText("Albiex Synth City")).toHaveLength(0);
-  });
 
-  it("keeps the subtitle, and hides it below the sm breakpoint so the narrow header fits one row", () => {
-    renderHeader();
+    // The subtitle hides below the sm breakpoint so the narrow header fits one row.
     const subtitle = screen.getByText("Self-directing AI product teams");
     expect(subtitle).toBeInTheDocument();
     expect(subtitle).toHaveClass("hidden", "sm:block");
-  });
 
-  it("keeps the header on one row and lets the toggle stay beside the logo", () => {
-    const { container } = renderHeader();
+    // The header stays on one row and the toggle stays beside the logo.
     const row = container.querySelector("header > div");
     expect(row).not.toHaveClass("flex-wrap");
     for (const group of Array.from(row?.children ?? [])) {
       expect(group).not.toHaveClass("flex-wrap");
     }
     expect(row?.lastElementChild).toHaveClass("min-w-0", "gap-1", "sm:gap-2");
-    expect(screen.getByAltText("Albiex Synth City")).toHaveClass("shrink-0");
+    expect(logo).toHaveClass("shrink-0");
     expect(screen.getByRole("button", { name: "Toggle theme" }).parentElement).toHaveClass("shrink-0");
   });
 
@@ -139,7 +132,7 @@ describe("Header", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
 
-    it("opens the full warning by keyboard and closes it with Escape", async () => {
+    it("opens the full warning by keyboard and closes it with Escape", async () => { // invariant
       const user = userEvent.setup();
       renderHeader();
       const warning = screen.getByRole("button", { name: new RegExp(LABEL) });
@@ -153,16 +146,14 @@ describe("Header", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
 
-    it("opens the full warning with the Space key", async () => {
+    it("opens the full warning with the Space key, and on a click or a tap", async () => { // invariant
       const user = userEvent.setup();
       renderHeader();
       screen.getByRole("button", { name: new RegExp(LABEL) }).focus();
       await user.keyboard(" ");
       expect(await screen.findByRole("dialog")).toHaveTextContent(WARNING);
-    });
+      cleanup();
 
-    it("opens the full warning on a click or a tap", async () => {
-      const user = userEvent.setup();
       renderHeader();
       await user.click(screen.getByRole("button", { name: new RegExp(LABEL) }));
       expect(await screen.findByRole("dialog")).toHaveTextContent(WARNING);
