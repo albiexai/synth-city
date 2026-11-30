@@ -14,13 +14,25 @@ from .test_database_move import database_files, seed_bytes, start
 from .v31_fixture import build_v31_install
 
 
+pytestmark = pytest.mark.invariant
+
+
 @pytest.mark.parametrize('entrypoint', ['uvicorn', 'dev', 'factory'])
 def test_t_d3_all_entrypoints_serve_old_fixture_on_first_response(tmp_path, entrypoint):
     run_entrypoint(build_v31_install(tmp_path / 'install'), entrypoint)
 
 
-@pytest.mark.parametrize('dotenv', [False, True])
-def test_db_binding_explicit_env_and_dotenv_survive_two_starts_without_operator_edits(tmp_path, dotenv):
+def test_db_binding_explicit_env_and_dotenv_survive_two_starts_without_operator_edits(tmp_path_factory):
+    for dotenv in (False, True):
+        tmp_path = tmp_path_factory.mktemp('db_binding_explicit_env_and_do')
+        try:
+            _check_db_binding_explicit_env_and_dotenv_survive_two_starts_without_operator_edits(tmp_path, dotenv)
+        except Exception as error:
+            error.add_note(f"Scenario {dotenv=}")
+            raise
+
+
+def _check_db_binding_explicit_env_and_dotenv_survive_two_starts_without_operator_edits(tmp_path, dotenv):
     install = build_v31_install(tmp_path / 'install')
     configured = 'sqlite+aiosqlite:///./claude_registry.db'
     run_entrypoint(install, 'uvicorn', configured, dotenv)
@@ -76,8 +88,17 @@ prepare_database_url('sqlite+aiosqlite:///./synth_city.db', explicit=False,
     assert database_files(tmp_path) == {k.replace('claude_registry.db', 'synth_city.db'): v for k, v in original.items()}
 
 
-@pytest.mark.parametrize('existing', [False, True])
-def test_backend_test_bootstrap_cannot_retire_an_installations_binding(tmp_path, existing):
+def test_backend_test_bootstrap_cannot_retire_an_installations_binding(tmp_path_factory):
+    for existing in (False, True):
+        tmp_path = tmp_path_factory.mktemp('backend_test_bootstrap_cannot_')
+        try:
+            _check_backend_test_bootstrap_cannot_retire_an_installations_binding(tmp_path, existing)
+        except Exception as error:
+            error.add_note(f"Scenario {existing=}")
+            raise
+
+
+def _check_backend_test_bootstrap_cannot_retire_an_installations_binding(tmp_path, existing):
     """Only a synthetic HOME is exposed, even on the intentionally red run."""
     home = tmp_path / 'installation-home'
     metadata = home / '.albiex-synth-city'
@@ -103,8 +124,17 @@ def test_backend_test_bootstrap_cannot_retire_an_installations_binding(tmp_path,
     assert database.read_bytes() == b'synthetic-installation-bytes'
 
 
-@pytest.mark.parametrize('cut', ['journal_durable', 'landed:', 'source_removed:-wal', 'journal_unlinked'])
-def test_t_d5_abrupt_process_exit_releases_lock_and_resumes_without_open(tmp_path, cut):
+def test_t_d5_abrupt_process_exit_releases_lock_and_resumes_without_open(tmp_path_factory):
+    for cut in ('journal_durable', 'landed:', 'source_removed:-wal', 'journal_unlinked'):
+        tmp_path = tmp_path_factory.mktemp('t_d5_abrupt_process_exit_relea')
+        try:
+            _check_t_d5_abrupt_process_exit_releases_lock_and_resumes_without_open(tmp_path, cut)
+        except Exception as error:
+            error.add_note(f"Scenario {cut=}")
+            raise
+
+
+def _check_t_d5_abrupt_process_exit_releases_lock_and_resumes_without_open(tmp_path, cut):
     seed_bytes(tmp_path)
     original = database_files(tmp_path)
     script = '''

@@ -23,6 +23,7 @@ def test_attachment_default_uses_new_home_without_changing_explicit_location():
     assert Settings(bridge_attachment_dir=configured).bridge_attachment_dir == configured
 
 
+@pytest.mark.invariant
 def test_settings_ignore_dotenv_and_process_values(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text("OPERATOR_TOKEN=synthetic-dotenv-token\nDEBUG=invalid\n")
@@ -34,20 +35,31 @@ def test_settings_ignore_dotenv_and_process_values(tmp_path, monkeypatch):
     assert config.debug is False
 
 
-@pytest.mark.parametrize("field", ["operator_token", "github_token", "github_app_private_key_path",
-                                  "database_url", "github_recovery_only_attempt"])
-def test_settings_repr_excludes_secrets(field):
+@pytest.mark.invariant
+def test_settings_repr_excludes_secrets():
+    for field in ["operator_token", "github_token", "github_app_private_key_path",
+                                  "database_url", "github_recovery_only_attempt"]:
+        try:
+            _check_settings_repr_excludes_secrets(field)
+        except Exception as error:
+            error.add_note(f"Scenario {field=}")
+            raise
+
+
+def _check_settings_repr_excludes_secrets(field):
     config = Settings(_env_file=None, **{field: "synthetic-secret-marker"})
     assert "synthetic-secret-marker" not in repr(config)
     assert "synthetic-secret-marker" not in str(config)
     assert getattr(config, field) == "synthetic-secret-marker"
 
 
+@pytest.mark.invariant
 def test_settings_repr_excludes_private_hold_paths():
     config = Settings(github_coordination_hold_paths=["synthetic-private-hold-path"])
     assert "synthetic-private-hold-path" not in repr(config)
 
 
+@pytest.mark.invariant
 def test_bootstrap_ignores_configured_environment(tmp_path):
     (tmp_path / ".env").write_text(
         "OPERATOR_TOKEN=synthetic-dotenv-token\nGITHUB_APP_ID=123\nDEBUG=invalid\n")

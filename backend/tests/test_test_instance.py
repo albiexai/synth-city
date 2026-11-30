@@ -97,6 +97,7 @@ def test_test_instance_setting_reads_the_environment(monkeypatch):
     assert _settings_from_environment().test_instance is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_offline_transport_refuses_every_request_without_a_socket():
     client = github_http_client("https://api.github.com", Settings(_env_file=None, test_instance=True))
@@ -111,6 +112,7 @@ def test_normal_instance_uses_the_network_transport():
     assert not isinstance(client._transport, OfflineGithubTransport)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_client_is_offline_on_a_test_instance(monkeypatch):
     monkeypatch.setattr(settings, "test_instance", True)
@@ -120,6 +122,7 @@ async def test_github_client_is_offline_on_a_test_instance(monkeypatch):
         assert isinstance(http._transport, OfflineGithubTransport)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_github_app_auth_is_offline_on_a_test_instance():
     service = github_app_auth_service.GithubAppAuthService(
@@ -154,6 +157,7 @@ async def test_health_is_unchanged_on_a_normal_installation(monkeypatch):
     assert set(body) == {"name", "version", "status"}
 
 
+@pytest.mark.invariant
 def test_run_identity_settings_stay_out_of_repr():
     configured = Settings(_env_file=None, test_instance_root="/tmp/x", test_instance_token="secret-token")
     assert "secret-token" not in repr(configured)
