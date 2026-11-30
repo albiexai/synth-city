@@ -69,7 +69,7 @@ describe('harness page', () => {
     expect(screen.getByRole('link', { name: 'Harnesses' })).toHaveAttribute('href', '/harnesses')
   })
 
-  it('shows no code name and no access code outside Technical details', async () => {
+  it('shows no code name and no access code outside Technical details', async () => { // invariant
     await open('claude-code')
 
     const text = plainText(screen.getByRole('heading', { name: 'Claude Code' }).closest('div')!.parentElement!.parentElement!)

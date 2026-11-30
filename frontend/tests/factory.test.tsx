@@ -68,7 +68,7 @@ function standard(path: string) {
 }
 
 describe("delivery read authority and filters", () => {
-  it("shares observations under StrictMode and pauses hidden polling", async () => {
+  it("shares observations under StrictMode and pauses hidden polling", async () => { // invariant
     vi.useFakeTimers();
     function Observer() {
       const state = useObservation<{ generated_at: string }>(
@@ -123,7 +123,7 @@ describe("delivery read authority and filters", () => {
       ),
     ).toBe(false);
   });
-  it("ignores an old filter response after a filter change", async () => {
+  it("ignores an old filter response after a filter change", async () => { // invariant
     let release!: (response: Response) => void;
     fixtureFetch((path, q) =>
       path === "factory/repositories"
@@ -147,7 +147,7 @@ describe("delivery read authority and filters", () => {
       screen.queryByText(first.items[0].item.issue_title, { exact: false }),
     ).not.toBeInTheDocument();
   });
-  it("preserves last good observations after failure instead of showing an empty factory", async () => {
+  it("preserves last good observations after failure instead of showing an empty factory", async () => { // invariant
     vi.useFakeTimers();
     let fail = false;
     fixtureFetch((path) =>
@@ -250,7 +250,7 @@ describe("cursor browsing V26/V27", () => {
     expect(screen.queryByText(/Updates are paused while you browse older results/)).not.toBeInTheDocument();
     expect(screen.getAllByText(/Fixture issue/)).toHaveLength(2);
   });
-  it("retains >100 paused rows, dirty state, return focus/scroll through real list/detail/action/Back routes", async () => {
+  it("retains >100 paused rows, dirty state, return focus/scroll through real list/detail/action/Back routes", async () => { // invariant
     vi.useFakeTimers();
     const eligible = detail.operator_stop_retry_eligible.response;
     const rows = Array.from({ length: 132 }, (_, i) => ({
@@ -348,7 +348,7 @@ describe("cursor browsing V26/V27", () => {
     ).toBeGreaterThan(listReads);
   });
 
-  it("preserves >100 derived rows, focus and scroll after old responses, polling, final page, visibility and detail actions", async () => {
+  it("preserves >100 derived rows, focus and scroll after old responses, polling, final page, visibility and detail actions", async () => { // invariant
     vi.useFakeTimers();
     // Explicit P02 derivation: duplicate accepted row structure with distinct safe IDs/titles.
     const rows = Array.from({ length: 132 }, (_, i) => ({
@@ -418,7 +418,7 @@ describe("cursor browsing V26/V27", () => {
 });
 
 describe("work details and protected controls", () => {
-  it.each([
+  it.each([ // invariant
     ["supervisor", "external_actor:6", "external_actor:6"],
     ["github", null, "GitHub · author not recorded"],
   ])("shows difficulty and the %s source", async (source, actor_reference, attribution) => {
@@ -438,7 +438,7 @@ describe("work details and protected controls", () => {
     expect(screen.getByText(attribution, { exact: false })).toBeInTheDocument();
   });
 
-  it("shows the compared files and outside-scope note only when the comparison is present", async () => {
+  it("shows the compared files and outside-scope note only when the comparison is present", async () => { // invariant
     const comparison = {
       head_sha: "a".repeat(40),
       base_sha: "b".repeat(40),
@@ -505,7 +505,7 @@ describe("work details and protected controls", () => {
       "GET agent-teams/github-work-items/9/progress",
     ]);
   });
-  it("uses the existing operator header, preserves denial and refreshes detail without browser agent approval", async () => {
+  it("uses the existing operator header, preserves denial and refreshes detail without browser agent approval", async () => { // invariant
     const eligible = structuredClone(detail.escalated.response);
     eligible.work_item.actions[0].state = "eligible";
     const { requests } = fixtureFetch((path, _query, options) =>
@@ -551,7 +551,7 @@ describe("work details and protected controls", () => {
       2,
     );
   });
-  it.each([false, true])("cancel leaves retry untouched with cached credential=%s", async (cached) => {
+  it.each([false, true])("cancel leaves retry untouched with cached credential=%s", async (cached) => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     const { requests } = fixtureFetch(() => jsonResponse(eligible));
     if (cached) setOperatorToken("synthetic-operator");
@@ -570,7 +570,7 @@ describe("work details and protected controls", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it.each(["deferred", "pending", "retained"])("confirms cached retry once and reports %s without claiming dispatch", async (status) => {
+  it.each(["deferred", "pending", "retained"])("confirms cached retry once and reports %s without claiming dispatch", async (status) => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     // Explicit P02 derivation of the legacy retry response, not a new P01 fixture.
     const response = { ...eligible.work_item.item,
@@ -602,7 +602,7 @@ describe("work details and protected controls", () => {
     expect(screen.queryByLabelText("Director key")).not.toBeInTheDocument();
   });
 
-  it("requires a fresh confirmation after 401 before using a replacement credential", async () => {
+  it("requires a fresh confirmation after 401 before using a replacement credential", async () => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     let posts = 0;
     const credentials: (string | null)[] = [];
@@ -635,7 +635,7 @@ describe("work details and protected controls", () => {
     expect(credentials).toEqual(["synthetic-expired", "synthetic-replacement"]);
   });
 
-  it("drops pending retry authorization when navigating to another work item", async () => {
+  it("drops pending retry authorization when navigating to another work item", async () => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     const { requests } = fixtureFetch((path) => jsonResponse(path.endsWith("/9") ? detail.completed.response : eligible));
     let navigateAway!: () => void;
@@ -660,7 +660,7 @@ describe("work details and protected controls", () => {
     expect(requests.filter((r) => r.method === "POST")).toHaveLength(0);
   });
 
-  it("ignores an old retry 401 after navigating and preserves the new context credential", async () => {
+  it("ignores an old retry 401 after navigating and preserves the new context credential", async () => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     let finish!: (value: Response) => void;
     const { requests } = fixtureFetch((path) => path.endsWith("/retry")
@@ -692,7 +692,7 @@ describe("work details and protected controls", () => {
 
 });
 
-describe("polling after errors", () => {
+describe("polling after errors", () => { // invariant
   const unprocessable = () =>
     jsonResponse({ detail: { code: "invalid_id", message: "Bad ID." } }, 422);
   const steps = async (ms: number) =>
@@ -853,7 +853,7 @@ describe("name filters", () => {
 
   for (const value of ["abc", "999", "0", "1e3"]) {
     for (const key of ["team_id", "scope_id"]) {
-      it(`keeps the page and sends nothing for an unknown ${key}=${value}`, async () => {
+      it(`keeps the page and sends nothing for an unknown ${key}=${value}`, async () => { // invariant
         const { requests } = fixtureFetch(withNames);
         renderRoute(<WorkPage />, `/work?${key}=${value}`);
         await settle();
@@ -873,7 +873,7 @@ describe("name filters", () => {
     }
   }
 
-  it("holds a numeric filter until the names are known", async () => {
+  it("holds a numeric filter until the names are known", async () => { // invariant
     let release!: (response: Response) => void;
     const { requests } = fixtureFetch((path, query) =>
       path === "factory/repositories" && query.get("limit") === "100"
@@ -891,7 +891,7 @@ describe("name filters", () => {
     expect(requests.length).toBeGreaterThan(0);
   });
 
-  it("reads no team summary while the scope value is unconfirmed", async () => {
+  it("reads no team summary while the scope value is unconfirmed", async () => { // invariant
     let release!: (response: Response) => void;
     const presetList = {
       presets: [{ id: 1, name: "Release crew", autonomy_enabled: false, slots: [] }],
@@ -917,7 +917,7 @@ describe("name filters", () => {
     expect(sent(requests, "scope_id")).toEqual([]);
   });
 
-  it("sends a valid-looking value when the names cannot be read, and still drops text", async () => {
+  it("sends a valid-looking value when the names cannot be read, and still drops text", async () => { // invariant
     const { requests } = fixtureFetch((path, query) =>
       path === "factory/repositories" && query.get("limit") === "100"
         ? jsonResponse({ detail: "Unavailable" }, 500)
@@ -933,37 +933,37 @@ describe("name filters", () => {
 describe("work item page", () => {
   const itemFor = (response: unknown) => fixtureFetch(() => jsonResponse(response));
 
-  it("shows the default effort limit on Work", async () => {
+  it("shows the default effort limit on Work and on the work detail", async () => {
     const response = structuredClone(first);
     Object.assign(response.items[0].item, { scope_default_effort_limit_minutes: 75 });
     fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
     renderRoute(<WorkPage />);
     await settle();
     expect(screen.getAllByText("Limit: scope ceiling (no estimate) · 75 min")).toHaveLength(1);
-  });
+    cleanup();
+    resetFactoryReads();
 
-  it("shows the default effort limit on the work detail", async () => {
-    const response = structuredClone(detail.completed.response);
-    Object.assign(response.work_item.item, { scope_default_effort_limit_minutes: 75 });
-    itemFor(response);
+    const detailResponse = structuredClone(detail.completed.response);
+    Object.assign(detailResponse.work_item.item, { scope_default_effort_limit_minutes: 75 });
+    itemFor(detailResponse);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
     await settle();
     expect(screen.getByText("Limit: scope ceiling (no estimate) · 75 min")).toBeInTheDocument();
   });
 
-  it("shows the accepted estimate and the plan limit on Work", async () => {
+  it("shows the accepted estimate and the plan limit on Work and on the work detail", async () => {
     const response = structuredClone(first);
     Object.assign(response.items[0].item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
     fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
     renderRoute(<WorkPage />);
     await settle();
     expect(screen.getAllByText("Plan estimate: 40 min · plan limit: 45 min")).toHaveLength(1);
-  });
+    cleanup();
+    resetFactoryReads();
 
-  it("shows the accepted estimate and the plan limit on the work detail", async () => {
-    const response = structuredClone(detail.completed.response);
-    Object.assign(response.work_item.item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
-    itemFor(response);
+    const detailResponse = structuredClone(detail.completed.response);
+    Object.assign(detailResponse.work_item.item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
+    itemFor(detailResponse);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
     await settle();
     expect(screen.getByText("Plan estimate: 40 min · plan limit: 45 min")).toBeInTheDocument();
@@ -976,7 +976,7 @@ describe("work item page", () => {
     expect(screen.queryByText(/Plan estimate/)).not.toBeInTheDocument();
   });
 
-  it.each(["list", "detail"])("shows the plan-limit refusal on Work %s", async (view) => {
+  it.each(["list", "detail"])("shows the plan-limit refusal on Work %s", async (view) => { // invariant
     const refusal = {
       code: "plan_estimate_exceeds_limit",
       estimate_minutes: 60.5,
@@ -1000,7 +1000,7 @@ describe("work item page", () => {
     expect(screen.getByText(refusal.split_suggestion)).toBeInTheDocument();
   });
 
-  it("shows a plan at or under its limit, and an older plan over it, with no warning", async () => {
+  it("shows a plan at or under its limit, and an older plan over it, with no warning", async () => { // invariant
     for (const [estimate, limit] of [[45, 45], [30, 45], [80, 60]]) {
       const response = structuredClone(detail.completed.response);
       Object.assign(response.work_item.item, { plan_estimate_minutes: estimate, plan_limit_minutes: limit });
@@ -1015,7 +1015,7 @@ describe("work item page", () => {
     }
   });
 
-  it("links back to Work from a breadcrumb and titles the page with the issue", async () => {
+  it("links back to Work from a breadcrumb, titles the page with the issue, shows the two update times as separate labels and uses one style for every context link", async () => { // invariant
     itemFor(detail.completed.response);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
     await settle();
@@ -1025,9 +1025,21 @@ describe("work item page", () => {
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(title);
     expect(within(crumbs).getByText(title)).toBeInTheDocument();
     expect(screen.queryByText(/scope ceiling \(no estimate\)/)).not.toBeInTheDocument();
+
+    // The two update times are separate labels.
+    const record = screen.getByText(/Synth City record updated:/);
+    const observed = screen.getByText(/Details updated:/);
+    expect(record).not.toBe(observed);
+    expect(record.textContent).not.toMatch(/Details updated/);
+
+    // One style for every context link.
+    const links = within(screen.getByRole("navigation", { name: "Work context" })).getAllByRole("link");
+    expect(links.length).toBeGreaterThan(3);
+    for (const link of links) expect(link.className).toContain("underline");
+    expect(screen.queryByRole("link", { name: /Back to Work/ })).not.toBeInTheDocument();
   });
 
-  it("shows a merged item with an outcome, no recovery, and unknowns only in Technical details", async () => {
+  it("shows a merged item with an outcome, no recovery, and unknowns only in Technical details", async () => { // invariant
     itemFor(detail.merged.response);
     const { container } = renderRoute(<WorkDetailPage />, "/work/4", "/work/:workItemId");
     await settle();
@@ -1043,7 +1055,7 @@ describe("work item page", () => {
     expect(details.textContent).toContain("Status merged");
   });
 
-  it("keeps recovery for work that is not merged, with no doubled full stop", async () => {
+  it("keeps recovery for work that is not merged, with no doubled full stop", async () => { // invariant
     const retryable = structuredClone(detail.escalated.response);
     retryable.work_item.actions[0].reason = "Only escalated work can be retried.";
     itemFor(retryable);
@@ -1052,26 +1064,6 @@ describe("work item page", () => {
     expect(screen.getByText("Protected recovery")).toBeInTheDocument();
     expect(screen.getByText(/Only escalated work can be retried\. Retrying may reset/)).toBeInTheDocument();
     expect(document.body.textContent).not.toContain("..");
-  });
-
-  it("shows the two update times as separate labels", async () => {
-    itemFor(detail.completed.response);
-    renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
-    await settle();
-    const record = screen.getByText(/Synth City record updated:/);
-    const observed = screen.getByText(/Details updated:/);
-    expect(record).not.toBe(observed);
-    expect(record.textContent).not.toMatch(/Details updated/);
-  });
-
-  it("uses one style for every context link", async () => {
-    itemFor(detail.completed.response);
-    renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
-    await settle();
-    const links = within(screen.getByRole("navigation", { name: "Work context" })).getAllByRole("link");
-    expect(links.length).toBeGreaterThan(3);
-    for (const link of links) expect(link.className).toContain("underline");
-    expect(screen.queryByRole("link", { name: /Back to Work/ })).not.toBeInTheDocument();
   });
 
   for (const [id, status, code] of [
