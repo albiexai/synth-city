@@ -243,12 +243,13 @@ run_clean "$PYTHON" "$REPO_ROOT/scripts/e2e/seed.py" --database "$DB_PATH" --roo
 # Not through run_clean: a backgrounded function is a subshell, and its PID
 # would not be the server's. env execs Python, so $! is the server itself.
 # The e2e poller and the page's route handlers reuse idle connections; uvicorn's
-# default 5 second keep-alive timeout equals the 5 second poll interval, so a
-# reused socket can be reset exactly when the next poll lands (#916). 75 seconds
-# is longer than any poll interval. This applies to the test instance only.
+# default 5 second keep-alive timeout is shorter than the poll intervals, so a
+# reused socket can be reset exactly when the next poll lands (#916). The shared
+# reads poll every 15, 30 or 60 seconds (#1648); 150 seconds is more than twice
+# the longest interval. This applies to the test instance only.
 LOG_LEVEL=warning
 [[ -n "$BACKEND_LOG" ]] && LOG_LEVEL=info
-SERVER_ARGS=(--host 127.0.0.1 --port "$PORT" --timeout-keep-alive 75 --log-level "$LOG_LEVEL")
+SERVER_ARGS=(--host 127.0.0.1 --port "$PORT" --timeout-keep-alive 150 --log-level "$LOG_LEVEL")
 if [[ -n "$BACKEND_LOG" ]]; then
   mkdir -p "$(dirname "$BACKEND_LOG")"
   env -i "${CLEAN_ENV[@]}" "$PYTHON" -m uvicorn app.main:app --app-dir "$REPO_ROOT/backend" \

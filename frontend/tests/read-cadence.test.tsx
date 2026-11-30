@@ -10,14 +10,16 @@ const LIST = "factory/work-items";
 
 function stubServer() {
   const calls: string[] = [];
+  const state = { listStatus: 200 };
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input).replace(/^.*\/api\/v1\//, "");
     if ((init?.method ?? "GET") !== "GET") return jsonResponse({ ok: true });
     calls.push(path);
+    if (path === LIST && state.listStatus !== 200) return jsonResponse({ detail: "Unavailable" }, state.listStatus);
     if (path === LIST) return jsonResponse({ generated_at: "2026-11-30T12:00:00Z", total: 0, has_more: false, next_cursor: null, items: [] });
     return jsonResponse({ n: 1 });
   }));
-  return { reads: (path: string) => calls.filter((call) => call === path).length };
+  return { state, reads: (path: string) => calls.filter((call) => call === path).length };
 }
 function Reads({ endpoints, list = false }: { endpoints: string[]; list?: boolean }) {
   endpoints.forEach((endpoint) => useObservation(endpoint)); // eslint-disable-line react-hooks/rules-of-hooks
@@ -65,16 +67,47 @@ describe("shared read cadence", () => {
     expect([server.reads("factory/overview"), server.reads(LIST)]).toEqual([2, 2]);
   });
 
-  it("reads again after a write only the summary of the team it names and the lists, and combines a burst", async () => {
+  it("reads again after a write every list and only the summary of the team it names, and combines a burst", async () => {
     const server = stubServer();
-    render(<Reads endpoints={["agent-teams/presets/1/summary", "agent-teams/presets/2/summary"]} list />);
+    const others = ["agent-teams/presets", "factory/campaigns?status=live&team_id=1&limit=5", "factory/campaigns/41/health", "factory/overview"];
+    render(<Reads endpoints={["agent-teams/presets/1/summary", "agent-teams/presets/2/summary", ...others]} list />);
     await flush();
+    const counts = () => [server.reads("agent-teams/presets/1/summary"), server.reads("agent-teams/presets/2/summary"), ...others.map((path) => server.reads(path)), server.reads(LIST)];
+    expect(counts()).toEqual([1, 1, 1, 1, 1, 1, 1]);
     await new ApiClient().post("agent-teams/presets/1/leader", {});
     await flush();
-    expect([server.reads("agent-teams/presets/1/summary"), server.reads("agent-teams/presets/2/summary"), server.reads(LIST)]).toEqual([2, 1, 2]);
+    // team 1's summary, the teams list, the campaign list and the cursor list; not team 2, the campaign health or the overview
+    expect(counts()).toEqual([2, 1, 2, 2, 1, 1, 2]);
     // three more writes inside the next second make one more read, not three
     await Promise.all([1, 2, 3].map(() => new ApiClient().post("agent-teams/presets/1/hold", {})));
     await flush(1100);
-    expect([server.reads("agent-teams/presets/1/summary"), server.reads("agent-teams/presets/2/summary"), server.reads(LIST)]).toEqual([3, 1, 3]);
+    expect(counts()).toEqual([3, 1, 3, 3, 1, 1, 3]);
+  });
+
+  it("reads again after a write only the reads of the campaign it names, and none after a write that names nothing", async () => {
+    const server = stubServer();
+    const reads = ["factory/campaigns/41/health", "factory/campaigns/41/snapshot", "agent-teams/campaigns/41/asks", "factory/campaigns/42/health"];
+    render(<Reads endpoints={reads} />);
+    await flush();
+    const counts = () => reads.map((path) => server.reads(path));
+    expect(counts()).toEqual([1, 1, 1, 1]);
+    await new ApiClient().post("agent-teams/campaigns/41/asks", {});
+    await flush();
+    expect(counts()).toEqual([2, 2, 2, 1]);
+    await flush(1100); // the burst window of the first write ends
+    await new ApiClient().post("agent-teams/slots/9", {});
+    await flush();
+    expect(counts()).toEqual([2, 2, 2, 1]);
+  });
+
+  it("retries a failed cursor list no sooner than its 30 s cadence", async () => {
+    const server = stubServer();
+    server.state.listStatus = 503;
+    render(<Reads endpoints={[]} list />);
+    await flush();
+    await flush(29000);
+    expect(server.reads(LIST)).toBe(1);
+    await flush(2000);
+    expect(server.reads(LIST)).toBe(2);
   });
 });
