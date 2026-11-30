@@ -11,8 +11,8 @@ from app.models.schemas import MailMessageCreate
 from app.services import decision_wait_service as waits
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import github_approval_service
-from tests.agent_teams.test_effort_limit import T0, _extend, _limited, _set, _tick, fx  # noqa: F401
-from tests.agent_teams.test_scope_amendments import amendment, db, healthy_attempt  # noqa: F401
+from tests.agent_teams.test_effort_limit import T0, _effort_fixture, _extend, _limited, _set, _tick, fx  # noqa: F401
+from tests.agent_teams.test_scope_amendments import _amendment_database, _make_healthy_attempt, amendment, db, healthy_attempt  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 EFFORT = (waits.EFFORT_STARTED, waits.EFFORT_ENDED)
@@ -78,16 +78,21 @@ async def test_a_later_limit_after_an_extension_is_a_new_wait(fx):
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("status", ["merged", "cancelled"])
-async def test_an_ended_item_ends_its_wait_unattributed(fx, status):
-    await _at_limit(fx)
-    await _set(fx, dispatch_status=status)
-    seen = (await _leader_notice(fx))[0].created_at + timedelta(minutes=3)  # observed after the notice: kept
-    await _tick(fx, seen)
-    await _tick(fx, seen + timedelta(minutes=1))  # once
-    _start, end = await _effort_events(fx)
-    assert end.after_values["wait_outcome"] == "item_ended" and end.after_values["answered_by_member_id"] is None
-    assert end.fact_time == seen
+async def test_an_ended_item_ends_its_wait_unattributed(tmp_path_factory, subtests):
+    status_rows = ('merged', 'cancelled')
+    for status in status_rows:
+        with subtests.test(status=status):
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                    await _at_limit(fx)
+                    await _set(fx, dispatch_status=status)
+                    seen = (await _leader_notice(fx))[0].created_at + timedelta(minutes=3)  # observed after the notice: kept
+                    await _tick(fx, seen)
+                    await _tick(fx, seen + timedelta(minutes=1))  # once
+                    _start, end = await _effort_events(fx)
+                    assert end.after_values["wait_outcome"] == "item_ended" and end.after_values["answered_by_member_id"] is None
+                    assert end.fact_time == seen
 
 
 @pytest.mark.invariant
@@ -139,8 +144,17 @@ async def test_an_item_end_after_an_interrupted_start_records_the_whole_episode(
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("found_by", ["a later extension", "reconciliation"])
-async def test_a_notice_the_extension_did_not_answer_ends_unattributed(fx, monkeypatch, found_by):
+async def test_a_notice_the_extension_did_not_answer_ends_unattributed(tmp_path_factory, subtests):
+    found_by_rows = ('a later extension', 'reconciliation')
+    for found_by in found_by_rows:
+        with subtests.test(found_by=found_by):
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                    await _check_a_notice_the_extension_did_not_answer_ends_unattributed(fx, monkeypatch, found_by)
+
+
+async def _check_a_notice_the_extension_did_not_answer_ends_unattributed(fx, monkeypatch, found_by):
     from app.services import github_effort_limit_service as effort
     await _interrupted_at_limit(fx, monkeypatch)
 
@@ -193,8 +207,17 @@ async def test_a_redispatch_before_recovery_keeps_the_episode_to_the_items_end(f
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("owner_notice", [True, False])
-async def test_a_recovered_start_names_the_owner_notified_at_the_time(fx, monkeypatch, owner_notice):
+async def test_a_recovered_start_names_the_owner_notified_at_the_time(tmp_path_factory, subtests):
+    owner_notice_rows = (True, False)
+    for owner_notice in owner_notice_rows:
+        with subtests.test(owner_notice=owner_notice):
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                    await _check_a_recovered_start_names_the_owner_notified_at_the_time(fx, monkeypatch, owner_notice)
+
+
+async def _check_a_recovered_start_names_the_owner_notified_at_the_time(fx, monkeypatch, owner_notice):
     """V1 review 6068009562 (2): never the current assignment; unknown without the owner's notice."""
     from app.services.github_effort_limit_service import effort_limit_service
     await _interrupted_at_limit(fx, monkeypatch)
@@ -326,8 +349,18 @@ async def test_the_effort_wait_and_the_owners_mail_request_are_both_recorded(fx)
 
 # Scope amendments
 @pytest.mark.invariant
-@pytest.mark.parametrize("decision", ["approved", "rejected"])
-async def test_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(db, healthy_attempt, decision):
+async def test_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(tmp_path_factory, subtests):
+    decision_rows = ('approved', 'rejected')
+    for decision in decision_rows:
+        with subtests.test(decision=decision):
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _amendment_database(tmp_path) as db:
+                    healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                    await _check_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(db, healthy_attempt, decision)
+
+
+async def _check_a_scope_amendment_is_one_wait_ended_by_the_leaders_decision(db, healthy_attempt, decision):
     a = healthy_attempt
     _revision, approval, _ = await github_approval_service.create_scope_amendment_request(
         db, a.item, a.scope, **amendment(a))

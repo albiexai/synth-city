@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
+from contextlib import asynccontextmanager
+
 import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
@@ -42,6 +44,12 @@ def _busy(code=5, name="SQLITE_BUSY"):
 
 @pytest_asyncio.fixture
 async def maker(tmp_path):
+    async with _lock_database(tmp_path) as factory:
+        yield factory
+
+
+@asynccontextmanager
+async def _lock_database(tmp_path):
     """A file-backed database with the app's own pragma function, so locks between connections are real."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/lock.db")
 
@@ -51,8 +59,10 @@ async def maker(tmp_path):
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    yield async_sessionmaker(engine, expire_on_commit=False)
-    await engine.dispose()
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
 
 
 @pytest_asyncio.fixture
@@ -63,6 +73,12 @@ async def db(maker):
 
 @pytest_asyncio.fixture
 async def client(db, monkeypatch):
+    async with _lock_client(db, monkeypatch) as http:
+        yield http
+
+
+@asynccontextmanager
+async def _lock_client(db, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "test-director-key")
 
     async def override():
@@ -251,8 +267,17 @@ async def _assert_refused_without_a_notice(client, db, maker, monkeypatch, item,
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["nonce", "expired", "cancelled", "decided"])
-async def test_a_context_change_during_the_retry_wait_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
+async def test_a_context_change_during_the_retry_wait_is_refused_before_any_notice(tmp_path_factory, subtests):
+    change_rows = ('nonce', 'expired', 'cancelled', 'decided')
+    for change in change_rows:
+        with subtests.test(change=change):
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(db, monkeypatch) as client:
+                    await _check_a_context_change_during_the_retry_wait_is_refused_before_any_notice(client, db, maker, monkeypatch, change)
+
+
+async def _check_a_context_change_during_the_retry_wait_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
     item, token = await _setup(db, monkeypatch)
     item_id = item.id  # a plain int: the helper's rollback expires the ORM row
     monkeypatch.setattr(github_approval_service, "ensure_continuation_request_message", HoldTheWriter(maker, times=1))
@@ -272,8 +297,17 @@ async def test_a_context_change_during_the_retry_wait_is_refused_before_any_noti
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["nonce", "expired"])
-async def test_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
+async def test_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(tmp_path_factory, subtests):
+    change_rows = ('nonce', 'expired')
+    for change in change_rows:
+        with subtests.test(change=change):
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(db, monkeypatch) as client:
+                    await _check_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(client, db, maker, monkeypatch, change)
+
+
+async def _check_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
     item, token = await _setup(db, monkeypatch)
     item_id = item.id
     hold = HoldTheWriter(maker, times=1)

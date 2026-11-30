@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import update
 
 from app.models.database import GithubHeadReview
-from tests.agent_teams.test_github_verification_service import db  # noqa: F401
+from tests.agent_teams.test_github_verification_service import _database, db  # noqa: F401
 from tests.agent_teams.test_merged_item_settlement import HEAD, _escalated_with, _row_values, _settlements, _tick
 
 OTHER = "c" * 40
@@ -34,11 +34,24 @@ async def test_a_superseded_revision_settles_when_its_pr_merged_at_an_accepted_h
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", [
-    "no_acceptance", "submitted_head_only", "other_head", "inactive", "other_nonce", "other_pr", "rejected",
-    "closed_unmerged", "not_implementation",
+@pytest.mark.parametrize("case_rows", [
+    pytest.param((
+        'no_acceptance',
+        'submitted_head_only',
+        'inactive',
+        'rejected',
+    ), id="missing_or_inactive_acceptance"),
+    pytest.param(('other_head', 'other_nonce', 'other_pr'), id="wrong_acceptance_binding"),
+    pytest.param(('closed_unmerged', 'not_implementation'), id="no_merged_implementation"),
 ])
-async def test_a_superseded_revision_needs_an_active_exact_acceptance_of_a_merged_head(db, case):
+async def test_a_superseded_revision_needs_an_active_exact_acceptance_of_a_merged_head(subtests, case_rows):
+    for case in case_rows:
+        with subtests.test(case=case):
+            async with _database() as db:
+                await _check_a_superseded_revision_needs_an_active_exact_acceptance_of_a_merged_head(db, case)
+
+
+async def _check_a_superseded_revision_needs_an_active_exact_acceptance_of_a_merged_head(db, case):
     submitted = HEAD if case == "submitted_head_only" else None
     accepted = None if case in {"no_acceptance", "submitted_head_only"} else (OTHER if case == "other_head" else HEAD)
     scope, item, revision, client = await _escalated_with(db, "superseded", submitted=submitted, accepted=accepted)

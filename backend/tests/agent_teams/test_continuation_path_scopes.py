@@ -15,30 +15,47 @@ def test_directory_scope_canonicalization_keeps_the_trailing_slash():
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("path", ["/", "./", "../", "docs//", "docs/../", "docs/./", "docs/**", "/docs/", "docs\\images/"])
-def test_directory_scope_refuses_noncanonical_paths(path):
-    with pytest.raises(GithubApprovalError, match="allowed_paths_invalid"):
-        github_approval_service._canonical_paths([path])
+def test_directory_scope_refuses_noncanonical_paths(subtests):
+    path_rows = (
+        '/',
+        './',
+        '../',
+        'docs//',
+        'docs/../',
+        'docs/./',
+        'docs/**',
+        '/docs/',
+        'docs\\images/',
+    )
+    for path in path_rows:
+        with subtests.test(path=path):
+            with pytest.raises(GithubApprovalError, match="allowed_paths_invalid"):
+                github_approval_service._canonical_paths([path])
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize(
-    ("path", "scope", "allowed"),
-    [
-        ("docs/index.md", "docs/", True),
-        ("docs/guide/install.md", "docs/", True),
-        ("docs/.vitepress/config.ts", "docs/", True),
-        ("new-directory/new.md", "new-directory/", True),
-        ("docs-old/index.md", "docs/", False),
-        ("docs", "docs/", False),
-        ("README.md", "docs/", False),
-        ("docs/index.md", "docs", False),
-        ("docs/index.md", "docs/index.md", True),
-        ("docs/index.md/child", "docs/index.md", False),
-    ],
-)
-def test_exact_files_and_explicit_subtrees_have_distinct_authority(path, scope, allowed):
-    assert github_approval_service.path_is_allowed(path, [scope]) is allowed
+@pytest.mark.parametrize("rows", [
+    pytest.param((
+        ('docs/index.md', 'docs/', True),
+        ('docs/guide/install.md', 'docs/', True),
+        ('docs/.vitepress/config.ts', 'docs/', True),
+        ('new-directory/new.md', 'new-directory/', True),
+    ), id="allowed_subtree_descendants"),
+    pytest.param((
+        ('docs-old/index.md', 'docs/', False),
+        ('docs', 'docs/', False),
+        ('README.md', 'docs/', False),
+        ('docs/index.md', 'docs', False),
+    ), id="outside_or_implicit_subtree"),
+    pytest.param((
+        ('docs/index.md', 'docs/index.md', True),
+        ('docs/index.md/child', 'docs/index.md', False),
+    ), id="exact_file_scope"),
+])
+def test_exact_files_and_explicit_subtrees_have_distinct_authority(subtests, rows):
+    for path, scope, allowed in rows:
+        with subtests.test(path=path, scope=scope, allowed=allowed):
+            assert github_approval_service.path_is_allowed(path, [scope]) is allowed
 
 
 @pytest.mark.invariant
