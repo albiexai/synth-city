@@ -60,6 +60,7 @@ def test_get_posts_git_fields_and_prints_only_credentials(monkeypatch, capsys):
     }
 
 
+@pytest.mark.invariant
 def test_non_get_operation_is_a_noop(monkeypatch, capsys):
     monkeypatch.setattr(
         git_credential_helper.urllib.request,

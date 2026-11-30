@@ -761,13 +761,10 @@ def primary_release(db, releasable, monkeypatch):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cases", [
-    pytest.param((('cancel', 'waiting'), ('cancel', 'paused'), ('finalize', 'waiting')), id="waiting"),
-    pytest.param((('finalize', 'paused'), ('release', 'waiting'), ('release', 'paused')), id="paused"),
-])
-async def test_a_recorded_observation_pause_refuses_every_delegated_action(tmp_path_factory, cases):
-    for action, status in cases:
-        tmp_path = tmp_path_factory.mktemp("scenario")
+@pytest.mark.parametrize("status", ["waiting", "paused"])
+async def test_a_recorded_observation_pause_refuses_every_delegated_action(tmp_path_factory, status):
+    for action in ("cancel", "finalize", "release"):
+        tmp_path = tmp_path_factory.mktemp(f"{status}-{action}")
         with pytest.MonkeyPatch.context() as monkeypatch:
             async with _amendment_database(tmp_path) as db:
                 healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
