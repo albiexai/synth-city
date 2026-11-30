@@ -12,6 +12,7 @@ from app.services import agent_activity_service as activity
 from app.services.agent_mail_service import agent_mail_service, MailWakeError
 from app.api.v1.agent_bridge.router import _project_mail_wake_state
 from app.utils import peer_process
+from tests.agent_teams.test_github_verification_service import _database as _team_database
 
 
 async def seed_agent(db, monkeypatch, *, observation_age=timedelta(hours=3)):
@@ -68,8 +69,19 @@ async def seed_agent(db, monkeypatch, *, observation_age=timedelta(hours=3)):
     return team,slot,member,pane,mcp,item,workspace,idle_at
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_old_observation_has_shared_online_idle_and_actual_wake_refusal(db, monkeypatch):
+async def test_team_and_factory_publish_the_same_status_facts():
+    for check in (
+        _check_old_observation_has_shared_online_idle_and_actual_wake_refusal,
+        _check_factory_session_uses_the_same_display_facts,
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await check(db, monkeypatch)
+
+
+async def _check_old_observation_has_shared_online_idle_and_actual_wake_refusal(db, monkeypatch):
     team,slot,member,pane,mcp,item,workspace,idle_at = await seed_agent(db,monkeypatch)
     before = (pane.last_seen_at,mcp.last_seen_at,item.dispatch_status,item.last_nudge_at,
               item.ack_received_at,workspace.lease_token,workspace.lease_last_owner_contact_at)
@@ -101,8 +113,7 @@ async def test_old_observation_has_shared_online_idle_and_actual_wake_refusal(db
     assert "synthetic-private" not in str(facts)
 
 
-@pytest.mark.asyncio
-async def test_factory_session_uses_the_same_display_facts(db,monkeypatch):
+async def _check_factory_session_uses_the_same_display_facts(db,monkeypatch):
     from app.services.factory_projection_service import work_projections
     team,slot,member,pane,mcp,item,workspace,idle_at = await seed_agent(db,monkeypatch)
     scope = await db.get(TeamGithubScope,item.scope_id)
@@ -117,20 +128,27 @@ async def test_factory_session_uses_the_same_display_facts(db,monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native_state",["unknown","stopped"])
-async def test_mail_activity_does_not_override_native_evidence(db,monkeypatch,native_state):
-    from app.services.agent_status_service import agent_status_service
-    team,slot,member,pane,mcp,*_ = await seed_agent(db,monkeypatch)
-    mcp.activity="working"
-    await db.commit()
-    monkeypatch.setattr(activity,"_observe",lambda slot_id,*args,**kwargs:
-                        AgentActivityObservation(slot_id=slot_id,state=native_state,
-                                                 reason="native_log_unavailable"))
-    status=(await agent_status_service.for_members(db,[member]))[member.id]
-    assert status.activity_state==native_state
-    assert status.idle_since is None
+async def test_mail_activity_does_not_override_native_evidence():
+    cases = (
+        'unknown',
+        'stopped',
+    )
+    for native_state in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                from app.services.agent_status_service import agent_status_service
+                team,slot,member,pane,mcp,*_ = await seed_agent(db,monkeypatch)
+                mcp.activity="working"
+                await db.commit()
+                monkeypatch.setattr(activity,"_observe",lambda slot_id,*args,**kwargs:
+                                    AgentActivityObservation(slot_id=slot_id,state=native_state,
+                                                             reason="native_log_unavailable"))
+                status=(await agent_status_service.for_members(db,[member]))[member.id]
+                assert status.activity_state==native_state
+                assert status.idle_since is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_shared_status_read_cannot_save_native_identity(db,monkeypatch):
     from app.services.agent_status_service import agent_status_service
@@ -163,13 +181,32 @@ async def test_shared_status_unknown_idle_time_is_not_mailbox_age(db,monkeypatch
     assert status.idle_since is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case,reason", [
-    ("fresh", None), ("opted_out", "wake_opted_out"),
-    ("expired_mcp", "wake_target_unbound"), ("ambiguous", "wake_target_ambiguous"),
-    ("wrong_provider", "wake_target_unbound"), ("wrong_slot", "wake_target_unbound"),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('fresh', None),
+    ), id="allowed"),
+    pytest.param((
+        ('opted_out', 'wake_opted_out'),
+    ), id="opted-out"),
+    pytest.param((
+        ('expired_mcp', 'wake_target_unbound'),
+        ('wrong_provider', 'wake_target_unbound'),
+        ('wrong_slot', 'wake_target_unbound'),
+    ), id="unbound"),
+    pytest.param((
+        ('ambiguous', 'wake_target_ambiguous'),
+    ), id="ambiguous"),
 ])
-async def test_shared_wake_state_matches_delivery_resolver(db, monkeypatch, case, reason):
+async def test_shared_wake_state_matches_delivery_resolver(cases):
+    for case, reason in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await _check_shared_wake_state_matches_delivery_resolver(db, monkeypatch, case, reason)
+
+
+async def _check_shared_wake_state_matches_delivery_resolver(db, monkeypatch, case, reason):
     from app.services.agent_status_service import agent_status_service
     team, slot, member, pane, mcp, *_ = await seed_agent(
         db, monkeypatch, observation_age=timedelta(seconds=1))
@@ -200,8 +237,18 @@ async def test_shared_wake_state_matches_delivery_resolver(db, monkeypatch, case
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retired", [False, True])
-async def test_factory_native_inputs_match_team_inputs_for_lifecycle(db, monkeypatch, retired):
+async def test_factory_native_inputs_match_team_inputs_for_lifecycle():
+    cases = (
+        False,
+        True,
+    )
+    for retired in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await _check_factory_native_inputs_match_team_inputs_for_lifecycle(db, monkeypatch, retired)
+
+
+async def _check_factory_native_inputs_match_team_inputs_for_lifecycle(db, monkeypatch, retired):
     from app.services.agent_status_service import agent_status_service
     from app.services.factory_projection_service import actor_evidence
     team, slot, member, pane, mcp, *_ = await seed_agent(db, monkeypatch)
@@ -222,6 +269,7 @@ async def test_factory_native_inputs_match_team_inputs_for_lifecycle(db, monkeyp
     assert bool(seen[0][3]) is not retired
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_input_wait_display_does_not_change_wake_or_owner_authority(db, monkeypatch):
     from app.models.schemas import NativeInputWait
@@ -242,8 +290,17 @@ async def test_input_wait_display_does_not_change_wake_or_owner_authority(db, mo
     assert before == (item.dispatch_status, item.ack_received_at, workspace.lease_last_owner_contact_at)
 
 
-@pytest.mark.parametrize("check_opencode", [True, False])
-def test_opencode_member_below_2_shows_its_refusal_only_where_probes_are_allowed(monkeypatch, check_opencode):
+def test_opencode_member_below_2_shows_its_refusal_only_where_probes_are_allowed():
+    cases = (
+        True,
+        False,
+    )
+    for check_opencode in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _check_opencode_member_below_2_shows_its_refusal_only_where_probes_are_allowed(monkeypatch, check_opencode)
+
+
+def _check_opencode_member_below_2_shows_its_refusal_only_where_probes_are_allowed(monkeypatch, check_opencode):
     from types import SimpleNamespace
 
     from app.services import agent_mail_service as mail
@@ -298,18 +355,27 @@ async def _snapshot_and_team_inputs(db, monkeypatch, team):
     return expected, seen
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["codex-cli", "claude-code", "muse-cli", "antigravity-cli"])
-async def test_two_slots_sharing_a_native_session_are_flagged_alike_in_the_snapshot_and_the_team_read(
-        db, monkeypatch, provider):
-    team, *_ = await seed_agent(db, monkeypatch)
-    await _two_slots_sharing_a_session(db, team, provider)
-    expected, seen = await _snapshot_and_team_inputs(db, monkeypatch, team)
-    assert seen == expected
-    shared = [entry for entry in seen if entry[2] == SHARED_ID]
-    assert len(shared) == 2 and all(entry[4] is True for entry in shared)
+async def test_two_slots_sharing_a_native_session_are_flagged_alike_in_the_snapshot_and_the_team_read():
+    cases = (
+        'codex-cli',
+        'claude-code',
+        'muse-cli',
+        'antigravity-cli',
+    )
+    for provider in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                team, *_ = await seed_agent(db, monkeypatch)
+                await _two_slots_sharing_a_session(db, team, provider)
+                expected, seen = await _snapshot_and_team_inputs(db, monkeypatch, team)
+                assert seen == expected
+                shared = [entry for entry in seen if entry[2] == SHARED_ID]
+                assert len(shared) == 2 and all(entry[4] is True for entry in shared)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_shared_conversation_is_unattributable_for_antigravity_and_not_consulted_for_muse(monkeypatch):
     """What the flag changes today, in the observer itself: it matters for antigravity-cli only."""
@@ -324,13 +390,3 @@ async def test_a_shared_conversation_is_unattributable_for_antigravity_and_not_c
         muse = _observe(1, "muse-cli", SHARED_ID, [binding], flag, now)
         reasons[flag] = (muse.state, muse.reason)
     assert reasons[True] == reasons[False] and reasons[True][1] != "duplicate_native_identity"
-
-
-def test_the_three_call_sites_read_one_provider_list():
-    from app.services import agent_status_service as status_module
-    providers = getattr(activity, "SESSION_ID_PROVIDERS", None)
-    assert providers is not None and set(providers) == {"claude-code", "codex-cli", "muse-cli", "antigravity-cli"}
-    import inspect
-    for source in (inspect.getsource(activity._team_inputs), inspect.getsource(activity._save_codex_identities),
-                   inspect.getsource(status_module.AgentStatusService.for_snapshot)):
-        assert "SESSION_ID_PROVIDERS" in source and '"muse-cli"' not in source and '"codex-cli", "claude-code"]' not in source

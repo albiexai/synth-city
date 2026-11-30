@@ -1,4 +1,5 @@
 """Team summaries collect existing observations without adding authority."""
+from contextlib import asynccontextmanager
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -27,6 +28,12 @@ from tests.agent_teams.test_native_activity import _codex_long_turn
 
 @pytest_asyncio.fixture
 async def db(tmp_path):
+    async with _summary_database(tmp_path) as session:
+        yield session
+
+
+@asynccontextmanager
+async def _summary_database(tmp_path):
     # Timeout cancellation can discard a connection. A file preserves the store across that boundary.
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'summary.db'}")
     async with engine.begin() as conn:
@@ -136,6 +143,10 @@ class ObservationClock:
 
 @pytest.fixture
 def observation_clock(monkeypatch):
+    return _prepare_observation_clock(monkeypatch)
+
+
+def _prepare_observation_clock(monkeypatch):
     from app.models.schemas import UnansweredRequestView
     from app.services import agent_team_summary_service as summary_module
     from app.services.mail_request_stall_service import mail_request_stall_service
@@ -167,20 +178,29 @@ async def test_empty_team_has_zero_effort_and_no_actor(db, monkeypatch):
     assert reads.calls == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason,expected", [
-    ("restart_needed_for_observation", "restart_needed_for_observation"),
-    ("no_native_event", "no_native_event"),
-    ("completion_unconfirmed", "completion_unconfirmed"),
-    ("native_event_unsupported", "native_event_unsupported"),
-    ("native_progress_without_start", "native_progress_without_start"),
-    ("native_history_limit", "native_history_limit"),
-    ("observation_invalid", "observation_invalid"),
-    ("observation_incomplete", "observation_incomplete"),
-    (None, "observation_unavailable"),
-    ("private-native-debug-value", "observation_unavailable"),
-])
-async def test_summary_reports_public_native_reason_without_private_identity(db, monkeypatch, reason, expected):
+async def test_summary_reports_public_native_reason_without_private_identity(tmp_path_factory):
+    cases = (
+        ('restart_needed_for_observation', 'restart_needed_for_observation'),
+        ('no_native_event', 'no_native_event'),
+        ('completion_unconfirmed', 'completion_unconfirmed'),
+        ('native_event_unsupported', 'native_event_unsupported'),
+        ('native_progress_without_start', 'native_progress_without_start'),
+        ('native_history_limit', 'native_history_limit'),
+        ('observation_invalid', 'observation_invalid'),
+        ('observation_incomplete', 'observation_incomplete'),
+        (None, 'observation_unavailable'),
+        ('private-native-debug-value', 'observation_unavailable'),
+    )
+    for reason, expected in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                await _check_summary_reports_public_native_reason_without_private_identity(db, monkeypatch, reason, expected)
+
+
+async def _check_summary_reports_public_native_reason_without_private_identity(db, monkeypatch, reason, expected):
     team, _, items = await seed(db)
     slot_id = items[0].owner_slot_id
 
@@ -203,12 +223,24 @@ async def test_summary_reports_public_native_reason_without_private_identity(db,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("event,age,complete", [
-    ("token_count", 1, True),
-    ("item_completed", 181, False),
-    (None, 1, False),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('token_count', 1, True),
+    ), id="recent"),
+    pytest.param((
+        ('item_completed', 181, False),
+        (None, 1, False),
+    ), id="missing-or-expired"),
 ])
-async def test_work_item_gate_observes_long_codex_activity(db, monkeypatch, tmp_path, event, age, complete):
+async def test_work_item_gate_observes_long_codex_activity(tmp_path_factory, cases):
+    for event, age, complete in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                await _check_work_item_gate_observes_long_codex_activity(db, monkeypatch, tmp_path, event, age, complete)
+
+
+async def _check_work_item_gate_observes_long_codex_activity(db, monkeypatch, tmp_path, event, age, complete):
     team, _, (candidate, active_work) = await seed(db, ("verifying", "dispatched"))
     worker = AgentTeamSlot(preset_id=team.id, position=1, display_name="Other owner", provider="codex-cli",
         repo_path="/synthetic/project", repo_id="fixture", repo_name="fixture")
@@ -285,20 +317,39 @@ def request_for(member_id):
         audience_type="member", audience_id=str(member_id), body_markdown="Fixture request")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario,reason,expected_complete", [
-    ("quiet", "native_event_stale", True),
-    ("quiet", "no_native_event", True),
-    ("just-launched", "no_native_event", False),
-    ("recent-registration", "no_native_event", False),
-    ("waiting-for-input", "no_native_event", False),
-    ("dispatched", "no_native_event", False),
-    ("filtered-dispatch", "native_event_stale", False),
-    ("retained-lease", "native_event_stale", False),
-    ("pending-request", "native_event_stale", False),
-    ("unreadable", "observation_unavailable", False),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('quiet', 'native_event_stale', True),
+        ('quiet', 'no_native_event', True),
+    ), id="quiet"),
+    pytest.param((
+        ('just-launched', 'no_native_event', False),
+        ('recent-registration', 'no_native_event', False),
+    ), id="recent-start"),
+    pytest.param((
+        ('waiting-for-input', 'no_native_event', False),
+        ('pending-request', 'native_event_stale', False),
+    ), id="interactive-or-mail-wait"),
+    pytest.param((
+        ('dispatched', 'no_native_event', False),
+        ('filtered-dispatch', 'native_event_stale', False),
+        ('retained-lease', 'native_event_stale', False),
+    ), id="owned-work"),
+    pytest.param((
+        ('unreadable', 'observation_unavailable', False),
+    ), id="evidence-unreadable"),
 ])
-async def test_only_quiet_live_slots_without_work_stop_blocking_coverage(
+async def test_only_quiet_live_slots_without_work_stop_blocking_coverage(tmp_path_factory, cases):
+    for scenario, reason, expected_complete in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                await _check_only_quiet_live_slots_without_work_stop_blocking_coverage(db, monkeypatch, scenario, reason, expected_complete)
+
+
+async def _check_only_quiet_live_slots_without_work_stop_blocking_coverage(
     db, monkeypatch, scenario, reason, expected_complete,
 ):
     statuses = {"dispatched": ("dispatched",), "filtered-dispatch": ("dispatched",), "retained-lease": ("merged",)}
@@ -329,6 +380,7 @@ async def test_only_quiet_live_slots_without_work_stop_blocking_coverage(
     assert [row.reason for row in result.waiting_input] == (["question"] if scenario == "waiting-for-input" else [])
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_request_arriving_during_the_summary_invalidates_quiet_coverage(db, monkeypatch):
     team, _, _ = await seed(db, ())
@@ -349,13 +401,27 @@ async def test_request_arriving_during_the_summary_invalidates_quiet_coverage(db
     assert result.waiting_input is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase,error_type,coverage_code", [
-    ("native", OSError, "observation_failed"),
-    ("native", TimeoutError, "observation_timeout"),
-    ("publication", OperationalError, "observation_failed"),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('native', OSError, 'observation_failed'),
+        ('native', TimeoutError, 'observation_timeout'),
+    ), id="native-observation"),
+    pytest.param((
+        ('publication', OperationalError, 'observation_failed'),
+    ), id="publication-observation"),
 ])
-async def test_summary_logs_sanitized_observation_failure(db, monkeypatch, caplog, phase, error_type, coverage_code):
+async def test_summary_logs_sanitized_observation_failure(caplog, tmp_path_factory, cases):
+    for phase, error_type, coverage_code in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                caplog.clear()
+                await _check_summary_logs_sanitized_observation_failure(db, monkeypatch, caplog, phase, error_type, coverage_code)
+
+
+async def _check_summary_logs_sanitized_observation_failure(db, monkeypatch, caplog, phase, error_type, coverage_code):
     team, _, _ = await seed(db, ())
     team_id = team.id
     summary, _ = service(monkeypatch)
@@ -406,6 +472,7 @@ async def test_summary_reports_missing_progress_and_dispatch_coverage(db, monkey
     assert ("progress_missing", items[0].id) in [(entry.code, entry.work_item_id) for entry in result.coverage_reason]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_fresh_guard_allows_one_prompt_label_write(db, monkeypatch):
     from types import SimpleNamespace
@@ -429,6 +496,7 @@ async def test_fresh_guard_allows_one_prompt_label_write(db, monkeypatch):
     assert guard.coverage_reason == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["hold", "work_item"])
 async def test_late_changes_invalidate_the_guard_before_publication(db, monkeypatch, change):
@@ -463,9 +531,21 @@ async def test_late_changes_invalidate_the_guard_before_publication(db, monkeypa
     assert result.remaining_work.state == "unknown"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("partial_mail_timeout", [False, True], ids=["binding_changed", "partial_mail_timeout"])
-async def test_a_session_ending_during_campaign_read_invalidates_native_coverage(db, monkeypatch, partial_mail_timeout):
+async def test_a_session_ending_during_campaign_read_invalidates_native_coverage(tmp_path_factory):
+    cases = (
+        False,
+        True,
+    )
+    for partial_mail_timeout in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                await _check_a_session_ending_during_campaign_read_invalidates_native_coverage(db, monkeypatch, partial_mail_timeout)
+
+
+async def _check_a_session_ending_during_campaign_read_invalidates_native_coverage(db, monkeypatch, partial_mail_timeout):
     from sqlalchemy import select
     from app.config import settings
     from app.models.database import AgentPaneBinding, MailAgentSession, MailMessage, MailTeamMember
@@ -574,6 +654,7 @@ async def test_harness_filter_keeps_a_reason_without_exposing_the_other_slot(db,
         ("native_unknown", None, "observation_unavailable")]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_supervisor_summary_is_additive_sanitized_and_clock_derived(db, monkeypatch):
     import hashlib
@@ -632,6 +713,7 @@ async def test_team_ci_signal_has_safe_context_and_clears_without_authority_chan
     assert (await db.get(TeamGithubScope, scope_id)).enabled
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_work_item_gate_keeps_only_its_own_unreadable_ci(db, monkeypatch):
     team, _, (candidate, unrelated) = await seed(db, ("verifying", "verifying"))
@@ -668,35 +750,55 @@ async def test_active_team_sums_all_unfinished_items_and_preserves_actors(db, mo
         assert private not in public
 
 
-@pytest.mark.parametrize("failure", ["historical", "unavailable", "unknown", "expired", "missing"])
 @pytest.mark.asyncio
-async def test_one_unknown_item_keeps_the_whole_estimate_unknown(db, monkeypatch, failure):
-    team, _, items = await seed(db, ("dispatched", "dispatched"))
-    value = None if failure == "missing" else progress(items[1].id,
-        state=failure if failure in {"historical", "unavailable"} else "current",
-        low=None if failure == "unknown" else 10, high=None if failure == "unknown" else 20,
-        expired=failure == "expired")
-    summary, _ = service(monkeypatch, {items[1].id: value})
-    result = await summary.summary(db, team.id)
-    assert result.remaining_work.state == "unknown"
-    assert result.remaining_work.effort_low_minutes is None
-    assert result.remaining_work.effort_high_minutes is None
+async def test_one_unknown_item_keeps_the_whole_estimate_unknown(tmp_path_factory):
+    cases = (
+        'historical',
+        'unavailable',
+        'unknown',
+        'expired',
+        'missing',
+    )
+    for failure in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                team, _, items = await seed(db, ("dispatched", "dispatched"))
+                value = None if failure == "missing" else progress(items[1].id,
+                    state=failure if failure in {"historical", "unavailable"} else "current",
+                    low=None if failure == "unknown" else 10, high=None if failure == "unknown" else 20,
+                    expired=failure == "expired")
+                summary, _ = service(monkeypatch, {items[1].id: value})
+                result = await summary.summary(db, team.id)
+                assert result.remaining_work.state == "unknown"
+                assert result.remaining_work.effort_low_minutes is None
+                assert result.remaining_work.effort_high_minutes is None
 
 
-@pytest.mark.parametrize("hold", ["hold", "recovery_only", "hold_unavailable"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_existing_hold_is_collected_without_changing_policy(db, monkeypatch, hold):
-    team, scope, _ = await seed(db, ())
-    team_id, scope_id = team.id, scope.id
-    summary, _ = service(monkeypatch, hold=hold)
-    result = await summary.summary(db, team.id)
-    assert result.hold_code == hold
-    assert result.next_actors == ["operator"]
-    assert result.attention[0].code == hold
-    assert (await db.get(TeamGithubScope, scope_id)).enabled
-    assert (await db.get(AgentTeamPreset, team_id)).autonomy_enabled
+async def test_existing_hold_is_collected_without_changing_policy(tmp_path_factory):
+    cases = (
+        'hold',
+        'recovery_only',
+        'hold_unavailable',
+    )
+    for hold in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                team, scope, _ = await seed(db, ())
+                team_id, scope_id = team.id, scope.id
+                summary, _ = service(monkeypatch, hold=hold)
+                result = await summary.summary(db, team.id)
+                assert result.hold_code == hold
+                assert result.next_actors == ["operator"]
+                assert result.attention[0].code == hold
+                assert (await db.get(TeamGithubScope, scope_id)).enabled
+                assert (await db.get(AgentTeamPreset, team_id)).autonomy_enabled
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stopped_attempts_and_recorded_pauses_use_existing_signals(db, monkeypatch):
     team, _, items = await seed(db, ("escalated",))
@@ -720,7 +822,26 @@ async def test_stopped_attempts_and_recorded_pauses_use_existing_signals(db, mon
 
 
 @pytest.mark.asyncio
-async def test_shared_time_limit_and_item_limit_keep_unknown_coverage(db, monkeypatch, observation_clock):
+async def test_oversized_or_timed_out_observation_cannot_publish_a_partial_total(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _summary_database(tmp_path) as db:
+            observation_clock = _prepare_observation_clock(monkeypatch)
+            await _check_shared_time_limit_and_item_limit_keep_unknown_coverage(db, monkeypatch, observation_clock)
+
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _summary_database(tmp_path) as db:
+            observation_clock = _prepare_observation_clock(monkeypatch)
+            await _check_observation_budget_is_shared_across_items(db, monkeypatch, observation_clock)
+
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _summary_database(tmp_path) as db:
+            await _check_more_than_64_items_cannot_produce_a_partial_total(db, monkeypatch)
+
+
+async def _check_shared_time_limit_and_item_limit_keep_unknown_coverage(db, monkeypatch, observation_clock):
     team, _, items = await seed(db, ("dispatched", "dispatched"))
     started, cancelled = [], []
 
@@ -750,6 +871,7 @@ async def test_shared_time_limit_and_item_limit_keep_unknown_coverage(db, monkey
     assert "work_item_limit" in {entry.code for entry in result.coverage_reason}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_changed_context_invalidates_the_complete_total(db, monkeypatch):
     team, _, items = await seed(db)
@@ -765,6 +887,7 @@ async def test_changed_context_invalidates_the_complete_total(db, monkeypatch):
     assert "source_changed" in {entry.code for entry in result.coverage_reason}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_human_actions_preserve_pending_details_and_drop_private_fields(db, monkeypatch):
     team, _, _ = await seed(db, ())
@@ -787,16 +910,31 @@ async def test_human_actions_preserve_pending_details_and_drop_private_fields(db
     assert "private-" not in result.model_dump_json()
 
 
-@pytest.mark.parametrize("status,reason,kind,expected", [
-    ("escalated", "leader_ack_timeout", "inspect_attempt", "leader_ack_timeout"),
-    ("failed", "retry_count_exhausted", "inspect_attempt", "retry_count_exhausted"),
-    ("escalated", "owner_observation_pause", "inspect_attempt", "owner_observation_pause"),
-    ("escalated", "private-arbitrary-reason", "inspect_attempt", None),
-    ("escalated", "leader_ack_timeout", "inspect_checkpoint", None),
-    ("dispatched", "leader_ack_timeout", "inspect_attempt", None),
-])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_human_action_exposes_only_a_known_attempt_reason(db, monkeypatch, status, reason, kind, expected):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('escalated', 'leader_ack_timeout', 'inspect_attempt', 'leader_ack_timeout'),
+        ('failed', 'retry_count_exhausted', 'inspect_attempt', 'retry_count_exhausted'),
+        ('escalated', 'owner_observation_pause', 'inspect_attempt', 'owner_observation_pause'),
+    ), id="public-reason"),
+    pytest.param((
+        ('escalated', 'private-arbitrary-reason', 'inspect_attempt', None),
+    ), id="private-reason"),
+    pytest.param((
+        ('escalated', 'leader_ack_timeout', 'inspect_checkpoint', None),
+        ('dispatched', 'leader_ack_timeout', 'inspect_attempt', None),
+    ), id="scope-of-action"),
+])
+async def test_human_action_exposes_only_a_known_attempt_reason(tmp_path_factory, cases):
+    for status, reason, kind, expected in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                await _check_human_action_exposes_only_a_known_attempt_reason(db, monkeypatch, status, reason, kind, expected)
+
+
+async def _check_human_action_exposes_only_a_known_attempt_reason(db, monkeypatch, status, reason, kind, expected):
     team, scope, (item,) = await seed(db, (status,))
     item.escalation_reason = reason
     await db.commit()
@@ -819,6 +957,7 @@ async def test_human_action_exposes_only_a_known_attempt_reason(db, monkeypatch,
     assert "private-" not in result.model_dump_json()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_inspection_reason_is_omitted_if_the_attempt_is_replaced(db, monkeypatch):
     team, scope, (item,) = await seed(db, ("escalated",))
@@ -846,6 +985,7 @@ async def test_inspection_reason_is_omitted_if_the_attempt_is_replaced(db, monke
     assert not result.coverage_complete
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_inspection_reason_survives_the_unfinished_item_limit(db, monkeypatch):
     team, scope, items = await seed(db, ("pending",) * 64 + ("escalated",))
@@ -867,6 +1007,7 @@ async def test_inspection_reason_survives_the_unfinished_item_limit(db, monkeypa
     assert not result.coverage_complete
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_inspection_scope_does_not_narrow_a_provider_only_campaign(db, monkeypatch):
     team, scope, (stopped, active) = await seed(db, ("escalated", "dispatched"))
@@ -899,9 +1040,21 @@ async def test_unknown_team_returns_none(db, monkeypatch):
     assert await summary.summary(db, 999999) is None
 
 
-@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_real_progress_preserves_paused_and_missing_workspace_actors(db, monkeypatch, enabled):
+async def test_real_progress_preserves_paused_and_missing_workspace_actors(tmp_path_factory):
+    cases = (
+        True,
+        False,
+    )
+    for enabled in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                await _check_real_progress_preserves_paused_and_missing_workspace_actors(db, monkeypatch, enabled)
+
+
+async def _check_real_progress_preserves_paused_and_missing_workspace_actors(db, monkeypatch, enabled):
     from app.services.github_work_progress_service import GithubWorkProgressService
     team, scope, items = await seed(db, enabled=enabled)
     ids = team.id, scope.id, items[0].id
@@ -915,15 +1068,27 @@ async def test_real_progress_preserves_paused_and_missing_workspace_actors(db, m
     assert (await db.get(TeamGithubScope, ids[1])).enabled is enabled
 
 
-@pytest.mark.parametrize(("status", "merge", "reason", "expected"), [
-    ("escalated", "auto", "owner_idle_timeout", {"attempt_stopped", "owner_stalled"}),
-    ("failed", "auto", None, {"attempt_stopped"}),
-    ("ready_for_review", "auto", None, set()),
-    ("ready_for_review", "human", None, {"human_review"}),
-    ("awaiting_human_review", "auto", None, {"human_review"}),
-])
 @pytest.mark.asyncio
-async def test_real_existing_attention_rules_are_collected(db, monkeypatch, status, merge, reason, expected):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('escalated', 'auto', 'owner_idle_timeout', {'attempt_stopped', 'owner_stalled'}),
+        ('failed', 'auto', None, {'attempt_stopped'}),
+    ), id="stopped"),
+    pytest.param((
+        ('ready_for_review', 'auto', None, set()),
+        ('ready_for_review', 'human', None, {'human_review'}),
+        ('awaiting_human_review', 'auto', None, {'human_review'}),
+    ), id="review-policy"),
+])
+async def test_real_existing_attention_rules_are_collected(tmp_path_factory, cases):
+    for status, merge, reason, expected in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                await _check_real_existing_attention_rules_are_collected(db, monkeypatch, status, merge, reason, expected)
+
+
+async def _check_real_existing_attention_rules_are_collected(db, monkeypatch, status, merge, reason, expected):
     from app.services.github_operator_attention_service import GithubOperatorAttentionService
     team, scope, items = await seed(db, (status,))
     scope.merge_policy = merge
@@ -969,8 +1134,7 @@ async def test_deleted_team_during_read_returns_none(db, monkeypatch):
     assert await summary.summary(db, team_id) is None
 
 
-@pytest.mark.asyncio
-async def test_observation_budget_is_shared_across_items(db, monkeypatch, observation_clock):
+async def _check_observation_budget_is_shared_across_items(db, monkeypatch, observation_clock):
     team, _, items = await seed(db, ("dispatched", "dispatched"))
     item_ids = [item.id for item in items]
 
@@ -988,8 +1152,7 @@ async def test_observation_budget_is_shared_across_items(db, monkeypatch, observ
         ("observation_timeout", "progress", item_ids[1])]
 
 
-@pytest.mark.asyncio
-async def test_more_than_64_items_cannot_produce_a_partial_total(db, monkeypatch):
+async def _check_more_than_64_items_cannot_produce_a_partial_total(db, monkeypatch):
     team, _, _ = await seed(db, ("dispatched",) * 65)
     summary, reads = service(monkeypatch)
     result = await summary.summary(db, team.id)
@@ -999,16 +1162,23 @@ async def test_more_than_64_items_cannot_produce_a_partial_total(db, monkeypatch
     assert not result.coverage_complete
 
 
-@pytest.mark.parametrize("age", [timedelta(hours=2, seconds=1), timedelta(minutes=-6)])
 @pytest.mark.asyncio
-async def test_report_age_is_rechecked_before_the_total(db, monkeypatch, age):
-    team, _, items = await seed(db)
-    value = progress(items[0].id)
-    value.remaining_work.reported_at = datetime.now(timezone.utc) - age
-    summary, _ = service(monkeypatch, {items[0].id: value})
-    result = await summary.summary(db, team.id)
-    assert result.remaining_work.state == "unknown"
-    assert result.remaining_work.effort_low_minutes is None
+async def test_report_age_is_rechecked_before_the_total(tmp_path_factory):
+    cases = (
+        timedelta(hours=2, seconds=1),
+        timedelta(minutes=-6),
+    )
+    for age in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                team, _, items = await seed(db)
+                value = progress(items[0].id)
+                value.remaining_work.reported_at = datetime.now(timezone.utc) - age
+                summary, _ = service(monkeypatch, {items[0].id: value})
+                result = await summary.summary(db, team.id)
+                assert result.remaining_work.state == "unknown"
+                assert result.remaining_work.effort_low_minutes is None
 
 
 @pytest.mark.asyncio
@@ -1022,6 +1192,7 @@ async def test_summary_expiry_cannot_outlive_a_current_report(db, monkeypatch):
     assert result.valid_until <= value.remaining_work.reported_at + timedelta(hours=2)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_team_summary_exports_fixed_current_input_wait_only(db, monkeypatch):
     from sqlalchemy import select
@@ -1053,6 +1224,7 @@ async def test_team_summary_exports_fixed_current_input_wait_only(db, monkeypatc
     assert "private-launch" not in result.model_dump_json()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_capped_release_reminder_is_one_safe_current_attention(db, monkeypatch):
     import json
@@ -1106,6 +1278,7 @@ class AgingAttention(Attention):
                 "observation_expires_at": now - timedelta(seconds=1) if stale else now + timedelta(seconds=60)}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_finished_paused_team_reads_the_same_remaining_work_on_every_read(db, monkeypatch):
     team, _, _ = await seed(db, ("merged", "completed"), enabled=False)
@@ -1119,6 +1292,7 @@ async def test_a_finished_paused_team_reads_the_same_remaining_work_on_every_rea
     assert [r.coverage_complete for r in reads] == [not stale for stale in pattern]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_active_teams_remaining_work_ignores_a_stale_human_action_observation(db, monkeypatch):
     team, _, items = await seed(db, ("dispatched", "merged"))
@@ -1130,8 +1304,20 @@ async def test_an_active_teams_remaining_work_ignores_a_stale_human_action_obser
     assert result.coverage_complete is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_an_expired_item_report_still_makes_remaining_work_unknown(db, monkeypatch):
+async def test_missing_or_expired_item_report_keeps_remaining_work_unknown(tmp_path_factory):
+    for check in (
+        _check_an_expired_item_report_still_makes_remaining_work_unknown,
+        _check_a_missing_item_report_still_makes_remaining_work_unknown,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _summary_database(tmp_path) as db:
+                await check(db, monkeypatch)
+
+
+async def _check_an_expired_item_report_still_makes_remaining_work_unknown(db, monkeypatch):
     team, _, items = await seed(db, ("dispatched",))
     summary, _ = service(monkeypatch, {items[0].id: progress(items[0].id, expired=True)})
     result = await summary.summary(db, team.id)
@@ -1139,8 +1325,7 @@ async def test_an_expired_item_report_still_makes_remaining_work_unknown(db, mon
     assert "window_expired" in {entry.code for entry in result.coverage_reason}
 
 
-@pytest.mark.asyncio
-async def test_a_missing_item_report_still_makes_remaining_work_unknown(db, monkeypatch):
+async def _check_a_missing_item_report_still_makes_remaining_work_unknown(db, monkeypatch):
     team, _, items = await seed(db, ("dispatched",))
     summary, _ = service(monkeypatch, {items[0].id: None})
     result = await summary.summary(db, team.id)
