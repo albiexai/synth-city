@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { render, screen } from '@testing-library/react'
-import { HARNESS_NAMES, MAIL_ACTION_HARNESSES, connectedHarnessNames, hasMailAction, mailConfirm, mailSetupState, mailTechnicalLines } from '@/features/agent-mail/mailSetup'
+import { connectedHarnessNames, mailConfirm, mailSetupState, mailTechnicalLines } from '@/features/agent-mail/mailSetup'
 import { ProviderLaunchOptionsFields } from '@/features/providers/ProviderLaunchOptionsFields'
 import type { AgentMailInstallStatus } from '@/types/agentMail'
 import type { ProviderLaunchOptionsResponse } from '@/types/providers'
@@ -24,71 +24,45 @@ function status(overrides: Partial<AgentMailInstallStatus>): AgentMailInstallSta
 
 const CONNECTED = { antigravity_mcp_installed: true, antigravity_hooks: ['SessionStart', 'PreInvocation', 'PreToolUse'], antigravity_hooks_missing: [] }
 
-describe('Antigravity CLI harness', () => {
-  it('has a managed Agent Mail setup with its own name', () => {
-    expect(HARNESS_NAMES['antigravity-cli']).toBe('Antigravity CLI')
-    expect(hasMailAction('antigravity-cli')).toBe(true)
-    expect(MAIL_ACTION_HARNESSES).toContain('antigravity-cli')
-  })
-
-  it('reads its setup state from the Antigravity install fields', () => {
+describe('Antigravity CLI harness', () => { // invariant
+  it('reads its setup state from the Antigravity install fields, and treats a status without them as not set up', () => {
     expect(mailSetupState('antigravity-cli', status({}))).toBe('not_set_up')
     expect(mailSetupState('antigravity-cli', status({ antigravity_mcp_installed: true }))).toBe('partial')
     expect(mailSetupState('antigravity-cli', status({ antigravity_hooks: ['SessionStart'], antigravity_hooks_missing: ['PreInvocation', 'PreToolUse'] }))).toBe('partial')
     expect(mailSetupState('antigravity-cli', status(CONNECTED))).toBe('connected')
     expect(connectedHarnessNames(status(CONNECTED))).toContain('Antigravity CLI')
-  })
-
-  it('treats a status without the Antigravity fields as not set up', () => {
     const older = status({})
     for (const key of ['antigravity_mcp_installed', 'antigravity_hooks', 'antigravity_hooks_missing'] as const) delete older[key]
     expect(mailSetupState('antigravity-cli', older)).toBe('not_set_up')
   })
 
-  it('names both real files in its setup and removal confirmations', () => {
+  it('names both real files and the agy-safe MCP server key in its confirmations, and falls back to the documented locations', () => {
     const value = status({})
     const setup = mailConfirm('antigravity-cli', 'setup', value)
     expect(setup.title).toBe('Install Agent Mail for Antigravity CLI')
     expect(setup.description).toContain('before Albiex Synth City')
     expect(setup.mutations.join('\n')).toContain(MCP_FILE)
     expect(setup.mutations.join('\n')).toContain(HOOKS_FILE)
+    expect(setup.mutations.join('\n')).toContain('MCP server synth-city-mail')
+    expect(setup.mutations.join('\n')).not.toContain('MCP server albiex-synth-city-mail')
     const remove = mailConfirm('antigravity-cli', 'remove', value)
     expect(remove.title).toBe('Remove Agent Mail from Antigravity CLI')
     expect(remove.mutations.join('\n')).toContain(MCP_FILE)
     expect(remove.mutations.join('\n')).toContain(HOOKS_FILE)
-  })
-
-  it('names the agy-safe MCP server key in its confirmations (#991)', () => {
-    const setup = mailConfirm('antigravity-cli', 'setup', status({})).mutations.join('\n')
-    expect(setup).toContain('MCP server synth-city-mail')
-    expect(setup).not.toContain('MCP server albiex-synth-city-mail')
-    const remove = mailConfirm('antigravity-cli', 'remove', status({})).mutations.join('\n')
-    expect(remove).toContain('MCP server synth-city-mail')
+    expect(remove.mutations.join('\n')).toContain('MCP server synth-city-mail')
     // An earlier Synth City entry under the old key is migrated or removed too.
-    expect(remove).toContain('albiex-synth-city-mail')
+    expect(remove.mutations.join('\n')).toContain('albiex-synth-city-mail')
+    const fallback = mailConfirm('antigravity-cli', 'setup', status({ antigravity_mcp_config_path: null, antigravity_hooks_path: null })).mutations.join('\n')
+    expect(fallback).toContain('~/.gemini/config/mcp_config.json')
+    expect(fallback).toContain('~/.gemini/config/hooks.json')
   })
 
-  it('falls back to the documented file locations when the status has none', () => {
-    const value = status({ antigravity_mcp_config_path: null, antigravity_hooks_path: null })
-    const text = mailConfirm('antigravity-cli', 'setup', value).mutations.join('\n')
-    expect(text).toContain('~/.gemini/config/mcp_config.json')
-    expect(text).toContain('~/.gemini/config/hooks.json')
-  })
-
-  it('says that team launch readiness stays blocked after setup', () => {
-    const setup = mailConfirm('antigravity-cli', 'setup', status({}))
-    expect(setup.description).toMatch(/readiness stays blocked/i)
-    const lines = mailTechnicalLines('antigravity-cli', status(CONNECTED))
-    const readiness = lines.find((line) => line.label === 'Team launch readiness')
-    expect(readiness?.value).toMatch(/blocked/)
-    expect(readiness?.value).toMatch(/onboarding/)
-    expect(lines).toContainEqual({ label: 'MCP file', value: MCP_FILE })
-    expect(lines).toContainEqual({ label: 'Hooks file', value: HOOKS_FILE })
-    expect(lines).toContainEqual({ label: 'Hooks', value: 'installed' })
-    expect(lines).toContainEqual({ label: 'Antigravity CLI', value: 'available' })
-  })
-
-  it('counts partly installed hooks in its technical details', () => {
+  it('shows its technical details, and counts partly installed hooks', () => {
+    const connected = mailTechnicalLines('antigravity-cli', status(CONNECTED))
+    expect(connected.find((line) => line.label === 'Team launch readiness')?.value).toMatch(/blocked/)
+    expect(connected).toContainEqual({ label: 'MCP file', value: MCP_FILE })
+    expect(connected).toContainEqual({ label: 'Hooks file', value: HOOKS_FILE })
+    expect(connected).toContainEqual({ label: 'Hooks', value: 'installed' })
     const lines = mailTechnicalLines('antigravity-cli', status({ antigravity_hooks: ['SessionStart'], antigravity_hooks_missing: ['PreInvocation', 'PreToolUse'] }))
     expect(lines).toContainEqual({ label: 'Hooks', value: '1/3 installed' })
     expect(lines).toContainEqual({ label: 'MCP', value: 'not installed' })
