@@ -63,23 +63,8 @@ def test_owner_and_leader_receive_same_review_rule():
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("scenarios", [
-    pytest.param((
-        "escalated",
-    ), id="escalated"),
-    pytest.param((
-        "merged",
-        "failed",
-        "cancelled",
-        "done",
-    ), id="terminal"),
-    pytest.param((
-        "unknown",
-        None,
-    ), id="unknown"),
-])
-def test_stopped_or_unknown_attempts_get_no_ordinary_rework_instruction(scenarios):
-    for status in scenarios:
+def test_stopped_or_unknown_attempts_get_no_ordinary_rework_instruction():
+    for status in ("escalated", "merged", "failed", "cancelled", "done", "unknown", None):
         text = github_dispatch_service.review_rework_guidance(
             SimpleNamespace(active_scope_revision=0, attempt_phase="implementation",
                             dispatch_status=status))

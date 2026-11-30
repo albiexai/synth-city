@@ -64,23 +64,18 @@ def test_the_last_notice_counts_when_there_are_two():
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("scenarios", [
-    pytest.param((
+def test_other_real_screens_are_not_a_refusal():
+    for name in (
         "codex-idle-prompt.txt",
         "codex-sign-in.txt",
         "codex-unsent-wake-prompt.txt",
         "codex-submitted-wake-prompt-in-history.txt",
-    ), id="codex"),
-    pytest.param((
         "claude-idle-after-declined-question.txt",
         "claude-question-form.txt",
         "claude-trust-prompt.txt",
         "muse-idle-prompt.txt",
-    ), id="foreign_harnesses"),
-])
-def test_other_real_screens_are_not_a_refusal(scenarios):
-    for name in scenarios:
-        assert codex(screen(name)) is None
+    ):
+        assert codex(screen(name)) is None, name
 
 
 @pytest.mark.invariant

@@ -302,30 +302,30 @@ async def test_the_summary_lists_a_refusal_but_does_not_treat_it_as_an_external_
         (REFUSAL, "sign_in"),
     ), id="out_of_refusal"),
 ])
-@pytest.mark.parametrize("supervised", [True, False])
-async def test_a_change_into_or_out_of_a_refusal_stores_the_new_reason_and_one_new_notice(supervised, scenarios):
+async def test_a_change_into_or_out_of_a_refusal_stores_the_new_reason_and_one_new_notice(scenarios):
     """No clear observation in between: the periodic observation can go straight from one screen to the other."""
-    for first, second in scenarios:
-        async with _database() as db:
-            team, actor, slot, binding, _, _ = await wait_team(db, supervised=supervised)
-            per_episode = 2 if supervised else 1
+    for supervised in (True, False):
+        for first, second in scenarios:
+            async with _database() as db:
+                team, actor, slot, binding, _, _ = await wait_team(db, supervised=supervised)
+                per_episode = 2 if supervised else 1
 
-            await record_wait(db, team, slot, binding, first)
-            await db.refresh(binding)
-            first_notice = binding.waiting_input_notice_id
-            await record_wait(db, team, slot, binding, second)
-            await db.refresh(binding)
+                await record_wait(db, team, slot, binding, first)
+                await db.refresh(binding)
+                first_notice = binding.waiting_input_notice_id
+                await record_wait(db, team, slot, binding, second)
+                await db.refresh(binding)
 
-            assert binding.waiting_input_reason == second
-            assert binding.waiting_input_notice_id not in (None, first_notice)
-            generic, refused = await generic_notices(db), await refusal_notices(db)
-            # A refusal has its own pair of notices; a wait for input has the generic one. Each episode wrote its own.
-            assert [n.payload["reason"] for n in generic] == [r for r in (first, second) if r != REFUSAL]
-            assert len(refused) == per_episode
-            newest = refused if second == REFUSAL else generic
-            assert binding.waiting_input_notice_id in [n.id for n in newest]
-            assert all("provider refusal" in n.body_markdown for n in refused)
-            assert all("waits for input" in n.body_markdown for n in generic)
+                assert binding.waiting_input_reason == second
+                assert binding.waiting_input_notice_id not in (None, first_notice)
+                generic, refused = await generic_notices(db), await refusal_notices(db)
+                # A refusal has its own pair of notices; a wait for input has the generic one. Each episode wrote its own.
+                assert [n.payload["reason"] for n in generic] == [r for r in (first, second) if r != REFUSAL]
+                assert len(refused) == per_episode
+                newest = refused if second == REFUSAL else generic
+                assert binding.waiting_input_notice_id in [n.id for n in newest]
+                assert all("provider refusal" in n.body_markdown for n in refused)
+                assert all("waits for input" in n.body_markdown for n in generic)
 
 
 @pytest.mark.invariant

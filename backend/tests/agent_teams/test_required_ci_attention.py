@@ -20,21 +20,21 @@ from app.services.github_check_observation import GithubCheckObservationError
         (901, True),
     ), id="at_or_after_grace"),
 ])
-@pytest.mark.parametrize("aware", [False, True])
-def test_signal_uses_first_observation_and_utc_grace_boundary(aware, scenarios):
-    for age, visible in scenarios:
-        now = datetime(2026, 10, 13, tzinfo=timezone.utc)
-        since = now - timedelta(seconds=age)
-        if not aware:
-            since = since.replace(tzinfo=None)
-        item = SimpleNamespace(checks_unavailable_since=since, checks_unavailable_reason="api_error",
-                               dispatch_status="verifying")
-        signal = attention.signal(item, now=now)
-        assert (signal is not None) == visible
-        if signal is not None:
-            assert signal.since == now - timedelta(seconds=age)
-            assert signal.reason == "api_error"
-            assert signal.label == "Required CI cannot be read"
+def test_signal_uses_first_observation_and_utc_grace_boundary(scenarios):
+    for aware in (False, True):
+        for age, visible in scenarios:
+            now = datetime(2026, 10, 13, tzinfo=timezone.utc)
+            since = now - timedelta(seconds=age)
+            if not aware:
+                since = since.replace(tzinfo=None)
+            item = SimpleNamespace(checks_unavailable_since=since, checks_unavailable_reason="api_error",
+                                   dispatch_status="verifying")
+            signal = attention.signal(item, now=now)
+            assert (signal is not None) == visible
+            if signal is not None:
+                assert signal.since == now - timedelta(seconds=age)
+                assert signal.reason == "api_error"
+                assert signal.label == "Required CI cannot be read"
 
 
 @pytest.mark.invariant
