@@ -205,6 +205,7 @@ class _FakeScheduler:
         self.running = False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_run_repo_once_only_processes_enabled_autonomy_scopes(db):
     active = await _scope(db, repo_owner="o", repo_name="r", autonomy=True, enabled=True)
@@ -314,6 +315,7 @@ async def test_scheduler_orders_disjoint_monitors_around_verification(db):
     ]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stop_after",
@@ -384,6 +386,7 @@ async def test_scheduler_stops_after_autonomy_is_disabled_between_stages(
     assert order == stages[: stages.index(stop_after) + 1]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scheduler_reloads_then_recovers_new_verification_escalation(db):
     scope = await _scope(db, autonomy=True, enabled=True)
@@ -544,6 +547,7 @@ async def test_scheduler_reloads_then_recovers_new_verification_escalation(db):
     assert items[4].continuation_nudged_at is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scheduler_escalates_pending_item_after_dispatch_label_is_removed(db):
     scope = await _scope(db, autonomy=True, enabled=True)
@@ -578,6 +582,7 @@ async def test_scheduler_escalates_pending_item_after_dispatch_label_is_removed(
     assert item.escalation_reason == "dispatch_label_removed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prepared", [False, True])
 async def test_scheduler_blocks_launch_after_fresh_milestone_move(db, prepared):
@@ -628,6 +633,7 @@ async def test_scheduler_checks_held_leases_with_no_enabled_slots(db):
     assert dispatch.remind_calls == [scope.id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_torn_attempt_does_not_skip_scope_monitoring(db, monkeypatch):
     monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: 999_999)
@@ -676,6 +682,7 @@ async def test_torn_attempt_does_not_skip_scope_monitoring(db, monkeypatch):
     assert verification.calls == [scope.id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scheduler_promotes_retry_before_fetching_labels_and_routes_by_label(
     db, monkeypatch
