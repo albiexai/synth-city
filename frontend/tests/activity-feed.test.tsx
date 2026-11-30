@@ -1,6 +1,6 @@
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { ActivityFeed } from "../src/features/factory/ActivityFeed";
 import { buildFeed } from "../src/features/factory/auditFeed";
 import type { AuditEventRead } from "../src/features/factory/auditApi";
@@ -63,24 +63,15 @@ describe("ActivityFeed", () => {
     expect(plainText(rows[1])).toContain("Leader notified");
     expect(plainText(rows[2])).toMatch(/Director changed the settings of repository adrirubio\/claude-deck/);
     expect(plainText(rows[2])).toContain("enabled: on → off");
-  });
-
-  it("shows no null, code name or ISO time outside the technical detail", () => {
-    renderFeed();
-    for (const row of screen.getAllByTestId("audit-feed-row")) {
+    for (const row of rows) {
       const text = plainText(row);
       expect(text).not.toMatch(/\bnull\b/);
       expect(text).not.toMatch(/[a-z]+_[a-z_]+/);
       expect(text).not.toMatch(/\d{4}-\d{2}-\d{2}T/);
     }
-  });
-
-  it("labels a deleted team and does not link it", () => {
-    renderFeed();
-    const row = screen.getAllByTestId("audit-feed-row")[3];
-    expect(plainText(row)).toContain("Retired crew");
-    expect(plainText(row)).toContain("(deleted)");
-    expect(within(row).queryAllByRole("link")).toHaveLength(0);
+    expect(plainText(rows[3])).toContain("Retired crew");
+    expect(plainText(rows[3])).toContain("(deleted)");
+    expect(within(rows[3]).queryAllByRole("link")).toHaveLength(0);
   });
 
   it("shows the local time with a zone, and a relative time for recent events", () => {
@@ -113,7 +104,7 @@ describe("ActivityFeed", () => {
     expect(row.querySelector("details")).toBeNull();
   });
 
-  it("filters the loaded page with the chips and counts each one", () => {
+  it("filters the loaded page with the chips, counts each one, and says when no row matches", () => {
     renderFeed();
     expect(screen.getByRole("button", { name: "All (4)" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: "Refused (1)" })).toBeInTheDocument();
@@ -126,9 +117,8 @@ describe("ActivityFeed", () => {
     expect(screen.getAllByTestId("audit-feed-row")).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "All (4)" }));
     expect(screen.getAllByTestId("audit-feed-row")).toHaveLength(4);
-  });
+    cleanup();
 
-  it("says when no row matches the filter and when notifications had no parent", () => {
     renderFeed([event("approval_decision_notification", 5), event("delivery_evidence", 4000)]);
     expect(screen.getByText(/1 notification record is folded into actions on other pages/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Refused (0)" }));

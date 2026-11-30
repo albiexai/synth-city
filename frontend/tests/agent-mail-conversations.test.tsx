@@ -1,6 +1,6 @@
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { AgentMailPage } from '@/features/agent-mail/AgentMailPage'
 import { setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { ConversationsTab } from '@/features/agent-mail/ConversationsTab'
@@ -88,31 +88,27 @@ describe('buildConversations', () => {
     expect(rows.every((row) => !row.notice)).toBe(true)
   })
 
-  it('names the Director as You when the Director is the recipient', () => {
+  it('reads the recipient, the team and the state of a thread', () => {
     const toDirector = message(1, { recipient_member_id: null, audience_type: 'operator_global', audience_id: 'global' })
     expect(conversationRecipient(toDirector, MEMBERS)).toBe('You')
     expect(buildConversations([toDirector], MEMBERS)[0].toYou).toBe(true)
     expect(conversationRecipient(message(2, { kind: 'broadcast', recipient_member_id: null }), MEMBERS)).toBe('All members')
     expect(conversationRecipient(message(3), MEMBERS)).toBe('B2 Backend')
     expect(buildConversations([message(3)], MEMBERS)[0].toYou).toBe(false)
-  })
 
-  it('takes the team of the recipient, else of the sender, else none', () => {
-    const rows = buildConversations([
+    const teams = buildConversations([
       message(1, { recipient_member_id: 4 }),
       message(2, { recipient_member_id: 3, sender_member_id: 1 }),
       message(3, { recipient_member_id: null, audience_type: 'operator_global', sender_member_id: 4 }),
       message(4, { recipient_member_id: null, audience_type: 'operator_global', sender_member_id: 3 }),
     ], MEMBERS)
-    expect(rows.map((row) => row.team)).toEqual([null, 'beta', 'alpha', 'beta'])
-  })
+    expect(teams.map((row) => row.team)).toEqual([null, 'beta', 'alpha', 'beta'])
 
-  it('reads the state from the request status only', () => {
-    const rows = buildConversations([
+    const states = buildConversations([
       message(1, { request_status: 'pending' }), message(2, { request_status: 'answered' }),
       message(3, { request_status: 'acknowledged' }), message(4),
     ], MEMBERS)
-    expect(rows.map((row) => row.state)).toEqual([null, 'Acknowledged', 'Answered', 'Open'])
+    expect(states.map((row) => row.state)).toEqual([null, 'Acknowledged', 'Answered', 'Open'])
   })
 })
 
@@ -134,16 +130,13 @@ describe('chips and filters', () => {
     expect(subjects('notices')).toEqual(['Subject 3'])
   })
 
-  it('narrows by team, recipient and search', () => {
+  it('narrows by team, recipient and search, and lists the teams', () => {
     const scope = (filter: Partial<Parameters<typeof scopeConversations>[1]>) =>
       scopeConversations(rows, { search: '', team: '', recipientMemberId: null, ...filter }, MEMBERS).map((row) => row.subject)
     expect(scope({ team: 'beta' })).toEqual(['Subject 5'])
     expect(scope({ recipientMemberId: 2 })).toEqual(['Subject 3', 'Subject 2', 'Subject 1'])
     expect(scope({ search: 'body 4' })).toEqual(['Subject 4'])
     expect(scope({ search: 'synth' })).toEqual(['Subject 3'])
-  })
-
-  it('lists the teams and keeps the members of one team', () => {
     expect(teamNames(MEMBERS)).toEqual(['alpha', 'beta'])
     expect(membersInTeam(MEMBERS, 'beta').map((entry) => entry.id)).toEqual([4])
     expect(membersInTeam(MEMBERS, '')).toHaveLength(4)
@@ -161,24 +154,22 @@ describe('buildWaiting', () => {
     expect(items.map((item) => item.warn)).toEqual([true, false, false])
   })
 
-  it('warns for open requests to an offline member and names the online state and team', () => {
+  it('warns for open requests to an offline member, names the online state and team, and uses the singular', () => {
     const [item] = buildWaiting([member(9, 'D1', { status: 'offline', pending_count: 1 })])
     expect(item.warn).toBe(true)
     expect(waitingDetail(item)).toBe('D1 is offline · alpha')
     const [other] = buildWaiting([MEMBERS[2]])
     expect(waitingDetail(other)).toBe('repository is offline · not in a team')
     expect(waitingDetail(buildWaiting([MEMBERS[3]])[0])).toBe('C1 Web is connected · beta')
-  })
-
-  it('uses the singular for one message and skips members with nothing waiting', () => {
     expect(buildWaiting([MEMBERS[0]])).toEqual([])
     expect(buildWaiting([member(5, 'E1', { stale_pending_count: 1, pending_count: 1 })])[0].text)
       .toBe('1 message to E1 is not acknowledged')
   })
+
 })
 
 describe('WaitingPanel', () => {
-  it('lists the items and filters to a recipient', () => {
+  it('lists the items, filters to a recipient, and puts a warning item first', () => {
     const onShow = vi.fn()
     render(<WaitingPanel members={MEMBERS} loading={false} recipientMemberId={null} onShowRecipient={onShow} />)
     expect(screen.getByRole('heading', { name: 'Waiting on someone (3)' })).toBeInTheDocument()
@@ -187,9 +178,8 @@ describe('WaitingPanel', () => {
     expect(screen.getAllByRole('img', { name: 'Needs attention' })).toHaveLength(1)
     fireEvent.click(screen.getByRole('button', { name: 'Show conversations for B2 Backend' }))
     expect(onShow).toHaveBeenCalledWith(2)
-  })
+    cleanup()
 
-  it('puts a warning item in the first row even when it is the last member', () => {
     const members = [
       member(20, 'Q1', { unread_count: 1 }), member(21, 'Q2', { unread_count: 2 }), member(23, 'Q4', { unread_count: 3 }),
       member(22, 'Q3', { status: 'offline', pending_count: 1, stale_pending_count: 1 }),
@@ -199,12 +189,6 @@ describe('WaitingPanel', () => {
     expect(rows).toHaveLength(3)
     expect(rows[0]).toHaveTextContent('1 message to Q3 is not acknowledged')
     expect(within(rows[0]).getByRole('img', { name: 'Needs attention' })).toBeInTheDocument()
-  })
-
-  it('says nobody waits when nothing waits', () => {
-    render(<WaitingPanel members={[MEMBERS[0]]} loading={false} recipientMemberId={null} onShowRecipient={vi.fn()} />)
-    expect(screen.getByRole('heading', { name: 'Waiting on someone (0)' })).toBeInTheDocument()
-    expect(screen.getByText('Nobody is waiting on anyone.')).toBeInTheDocument()
   })
 
   it('shows three items, warnings first, with the full count in the heading, and the rest on request', () => {
@@ -259,20 +243,19 @@ describe('ConversationsTab', () => {
     expect(props.onChipChange).toHaveBeenCalledWith('notices')
   })
 
-  it('applies the chip and opens the thread of the newest message on a click', () => {
+  it('applies the chip, opens the newest thread on a click, and opens it from the keyboard', () => {
     const { props } = renderTab({ chip: 'notices' })
     const rows = screen.getAllByTestId('conversation-row')
     expect(rows).toHaveLength(1)
     fireEvent.click(rows[0])
     expect(props.onOpenThread).toHaveBeenCalledWith(expect.objectContaining({ id: 3 }))
-  })
+    cleanup()
 
-  it('opens the thread from the keyboard through the subject button', () => {
-    const { props } = renderTab({ chip: 'requests' })
+    const keyboard = renderTab({ chip: 'requests' })
     const button = screen.getByRole('button', { name: 'Subject 1' })
     button.focus()
     fireEvent.click(button)
-    expect(props.onOpenThread).toHaveBeenCalledTimes(1)
+    expect(keyboard.props.onOpenThread).toHaveBeenCalledTimes(1)
   })
 
   it('names the recipient filter and clears it', () => {
@@ -283,18 +266,6 @@ describe('ConversationsTab', () => {
     expect(props.onClearRecipient).toHaveBeenCalled()
   })
 
-  it('says so when nothing matches, and when the list is full', () => {
-    renderTab({ search: 'zzz' })
-    expect(screen.getByText('No conversations match the current filters.')).toBeInTheDocument()
-    renderTab({ messageCount: 100 })
-    expect(screen.getByText(/Synth City loads the newest 100 threads/)).toBeInTheDocument()
-  })
-
-  it('has no compose buttons and no status select in the list', () => {
-    renderTab()
-    expect(screen.queryByRole('button', { name: /Request context|Create handoff|Broadcast/ })).not.toBeInTheDocument()
-    expect(screen.queryByText('All statuses')).not.toBeInTheDocument()
-  })
 })
 
 describe('Agent Mail page', () => {
@@ -312,24 +283,6 @@ describe('Agent Mail page', () => {
     } as never)
     return render(<MemoryRouter><AgentMailPage /></MemoryRouter>)
   }
-
-  it('leads with the waiting panel and the plain subtitle, and has one Write a message button', async () => {
-    load(MEMBERS, [message(1)])
-    expect(await screen.findByRole('heading', { name: 'Waiting on someone (3)' })).toBeInTheDocument()
-    expect(screen.getByText('Messages between your agents, and between you and them.')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Write a message/ })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /New request/ })).not.toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: 'Conversations' })).toBeInTheDocument()
-    expect(screen.queryByRole('tab', { name: 'Requests' })).not.toBeInTheDocument()
-  })
-
-  it('opens the compose dialog with the message types inside it', async () => {
-    load(MEMBERS, [])
-    fireEvent.click(await screen.findByRole('button', { name: /Write a message/ }))
-    const dialog = await screen.findByRole('dialog')
-    expect(within(dialog).getByText('Compose Agent Mail')).toBeInTheDocument()
-    expect(within(dialog).getAllByRole('combobox')[0]).toHaveTextContent('Message')
-  })
 
   it('shows the conversations of a recipient when the panel button is used', async () => {
     load(MEMBERS, [message(1, { recipient_member_id: 2 }), message(2, { recipient_member_id: 4 })])

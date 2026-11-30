@@ -70,7 +70,7 @@ function renderPage() {
   return render(<MemoryRouter><AgentMailPage /></MemoryRouter>)
 }
 
-describe('Agent Mail Team list while the Director key is needed', () => {
+describe('Agent Mail Team list while the Director key is needed', () => { // invariant
   it('names the Director key on load without opening a dialog, not a loading label', async () => {
     renderPage()
     expect(await screen.findByText(KEY_MESSAGE)).toBeInTheDocument()
@@ -118,7 +118,7 @@ describe('Agent Mail Team list while the Director key is needed', () => {
   })
 })
 
-describe('Agent Mail loading state after an early return', () => {
+describe('Agent Mail loading state after an early return', () => { // invariant
   it('leaves loading false when the protected reads return early', async () => {
     vi.mocked(useOperatorTokenFlow).mockImplementation(() => flowThatLosesTheKey)
     renderPage()

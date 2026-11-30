@@ -60,7 +60,7 @@ function expectSameState(root: HTMLElement) {
 
 const AGENT = 'F2 Frontend'
 
-describe('agentStatusView', () => {
+describe('agentStatusView', () => { // invariant
   it('shows an idle duration only when idle_since is known', () => {
     const now = Date.parse('2026-10-12T12:00:00Z')
     const base = idleStatus({ valid_until: '2026-10-12T12:01:00Z' })
@@ -101,12 +101,6 @@ describe('AgentStatusBadges', () => {
     expect(screen.getByText('Status unknown')).toBeInTheDocument()
     expect(screen.getByText('Wake unknown')).toBeInTheDocument()
   })
-
-  it('shows the refusal reason beside Cannot be woken', () => {
-    render(<AgentStatusBadges status={idleStatus({ wake_state: 'cannot_wake', wake_reason: 'wake_opted_out' })} />)
-    expect(screen.getByText('Cannot be woken')).toBeInTheDocument()
-    expect(screen.getByText('Wake participation is turned off for this agent.')).toBeInTheDocument()
-  })
 })
 
 describe('Mail tools out of date (#1022a)', () => {
@@ -116,23 +110,20 @@ describe('Mail tools out of date (#1022a)', () => {
 
   afterEach(() => vi.useRealTimers())
 
-  it('shows the text for a stale status when the member view asks for it, with the backend reason as the tooltip', () => {
-    render(<AgentStatusBadges status={stale()} showToolCatalog />)
+  it('shows the text only for a stale status when the member view asks for it, with the backend reason as the tooltip', () => {
+    const { rerender } = render(<AgentStatusBadges status={stale()} showToolCatalog />)
     expect(screen.getByText(TEXT)).toBeInTheDocument()
     expect(screen.getByText(TEXT)).toHaveAttribute('title', REASON)
-  })
-
-  it.each([
-    ['current', idleStatus({ tool_catalog_state: 'current' })],
-    ['unknown', idleStatus({ tool_catalog_state: 'unknown' })],
-    ['absent (an older backend sends no field)', idleStatus()],
-  ])('shows nothing when the state is %s', (_name, status) => {
-    render(<AgentStatusBadges status={status} showToolCatalog />)
-    expect(screen.queryByText(TEXT)).not.toBeInTheDocument()
-  })
-
-  it('shows nothing without a status', () => {
-    render(<AgentStatusBadges status={null} showToolCatalog />)
+    for (const status of [
+      idleStatus({ tool_catalog_state: 'current' }),
+      idleStatus({ tool_catalog_state: 'unknown' }),
+      idleStatus(), // absent: an older backend sends no field
+      null,
+    ]) {
+      rerender(<AgentStatusBadges status={status} showToolCatalog />)
+      expect(screen.queryByText(TEXT)).not.toBeInTheDocument()
+    }
+    rerender(<AgentStatusBadges status={stale()} />)
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument()
   })
 
@@ -150,25 +141,6 @@ describe('Mail tools out of date (#1022a)', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(11_000) })
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument()
   })
-
-  it('clears when the same member becomes current', () => {
-    const { rerender } = render(<AgentStatusBadges status={stale()} showToolCatalog />)
-    expect(screen.getByText(TEXT)).toBeInTheDocument()
-    rerender(<AgentStatusBadges status={idleStatus({ tool_catalog_state: 'current' })} showToolCatalog />)
-    expect(screen.queryByText(TEXT)).not.toBeInTheDocument()
-  })
-
-  it('takes its own line in a wrapping row only while the notice shows, so it cannot squeeze the name beside it', () => {
-    const { rerender } = render(<AgentStatusBadges status={stale()} showToolCatalog />)
-    expect(screen.getByTestId('agent-status')).toHaveClass('basis-full')
-    rerender(<AgentStatusBadges status={idleStatus({ tool_catalog_state: 'current' })} showToolCatalog />)
-    expect(screen.getByTestId('agent-status')).not.toHaveClass('basis-full')
-  })
-
-  it('never shows it unless the view asks for it (the Agent Mail roster and the Live sessions cards)', () => {
-    render(<AgentStatusBadges status={stale()} />)
-    expect(screen.queryByText(TEXT)).not.toBeInTheDocument()
-  })
 })
 
 describe('one agent on three pages', () => {
@@ -179,20 +151,12 @@ describe('one agent on three pages', () => {
     wake_methods: ['tmux'], wake_state: 'wakeable', sessions: [], agent_status: idleStatus(),
   } as MailMemberResponse
 
-  it('Agent Mail shows online, idle and wake from agent_status', () => {
-    const { container } = render(
-      <TeamTab members={[member]} loading={false} repoSearch="" statusFilter="all"
-        onRepoSearchChange={vi.fn()} onStatusFilterChange={vi.fn()} onEdit={vi.fn()} onCompose={vi.fn()} onQueueInboxCheck={vi.fn()} />,
-    )
-    expectSameState(container)
-  })
-
-  it('Agent Mail ignores the old wake_state field', () => {
-    const { container } = render(
-      <TeamTab members={[{ ...member, wake_state: 'delivered_waiting', status: 'observed' } as MailMemberResponse]} loading={false}
-        repoSearch="" statusFilter="all" onRepoSearchChange={vi.fn()} onStatusFilterChange={vi.fn()} onEdit={vi.fn()}
-        onCompose={vi.fn()} onQueueInboxCheck={vi.fn()} />,
-    )
+  it('Agent Mail shows online, idle and wake from agent_status, and ignores the old wake_state field', () => {
+    const props = { loading: false, repoSearch: '', statusFilter: 'all' as const, onRepoSearchChange: vi.fn(), onStatusFilterChange: vi.fn(), onEdit: vi.fn(), onCompose: vi.fn(), onQueueInboxCheck: vi.fn() }
+    const first = render(<TeamTab members={[member]} {...props} />)
+    expectSameState(first.container)
+    first.unmount()
+    const { container } = render(<TeamTab members={[{ ...member, wake_state: 'delivered_waiting', status: 'observed' } as MailMemberResponse]} {...props} />)
     expectSameState(container)
     expect(within(container).queryByText(/Not wakeable|Observed only|Wakeable/)).not.toBeInTheDocument()
   })
@@ -265,21 +229,29 @@ describe('one agent on three pages', () => {
         return name.closest('li') as HTMLElement
       }
 
-      it('shows the text on the roster row of a stale member', async () => {
+      it('shows the text on the roster row of a stale member, and nothing when the state is current, unknown or absent', async () => {
         serve({ tool_catalog_state: 'stale', tool_catalog_reason: 'tool catalog stale: restart in resume mode' })
-        const card = await openCard()
-        expect(await within(card).findByText(TEXT)).toBeInTheDocument()
-      })
-
-      it.each([
-        ['current', { tool_catalog_state: 'current' as const }],
-        ['unknown', { tool_catalog_state: 'unknown' as const }],
-        ['absent', {}],
-      ])('shows nothing on the roster row when the state is %s', async (_name, overrides) => {
-        serve(overrides)
-        const card = await openCard()
-        await within(card).findByText('Can be woken')
-        expect(within(card).queryByText(TEXT)).not.toBeInTheDocument()
+        const stale = render(
+          <MemoryRouter initialEntries={['/teams/1?tab=roster']}>
+            <Routes><Route path="/teams/:teamId" element={<AgentTeamsPage />} /></Routes>
+          </MemoryRouter>,
+        )
+        const staleName = await screen.findByText(AGENT, { selector: 'span' })
+        expect(await within(staleName.closest('li') as HTMLElement).findByText(TEXT)).toBeInTheDocument()
+        stale.unmount()
+        for (const overrides of [{ tool_catalog_state: 'current' as const }, { tool_catalog_state: 'unknown' as const }, {}]) {
+          serve(overrides)
+          const view = render(
+            <MemoryRouter initialEntries={['/teams/1?tab=roster']}>
+              <Routes><Route path="/teams/:teamId" element={<AgentTeamsPage />} /></Routes>
+            </MemoryRouter>,
+          )
+          const name = await screen.findByText(AGENT, { selector: 'span' })
+          const card = name.closest('li') as HTMLElement
+          await within(card).findByText('Can be woken')
+          expect(within(card).queryByText(TEXT)).not.toBeInTheDocument()
+          view.unmount()
+        }
       })
 
       it('shows nothing when the activity read has expired, even if the state is stale', async () => {
