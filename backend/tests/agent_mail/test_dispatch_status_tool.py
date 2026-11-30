@@ -615,6 +615,7 @@ async def test_pr_opened_rejected_after_item_escalated(client_and_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_owner_releases_terminal_item_idempotently(client_and_db, monkeypatch):
     ac, maker = client_and_db
     monkeypatch.setattr(github_workspace_service, "_runner", _FakeGitRunner())
@@ -638,6 +639,7 @@ async def test_owner_releases_terminal_item_idempotently(client_and_db, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_merged_release_refusal_note_keeps_terminal_state_and_release_guard(client_and_db, monkeypatch):
     ac, maker = client_and_db
     item_id, _, _, workspace_id, path = await _seed_leased_item(maker)
@@ -1153,6 +1155,7 @@ async def test_owner_report_with_stale_token_does_not_stamp_contact(client_and_d
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_release_refuses_unpushed_commits(client_and_db, monkeypatch):
     ac, maker = client_and_db
     runner = _FakeGitRunner()
@@ -1178,6 +1181,7 @@ async def test_release_refuses_unpushed_commits(client_and_db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_release_fails_closed_when_status_is_unreadable(
     client_and_db, monkeypatch
 ):
