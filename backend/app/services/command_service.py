@@ -239,6 +239,12 @@ class CommandService:
             return None
         folder = real_path(commands_dir)
         entry = folder / os.path.normpath(os.path.relpath(candidate, commands_dir))
+        # The entry itself must sit inside the folder too: its real parent, not just its target (#1738 fourth review).
+        parent = real_path(entry.parent)
+        if parent != folder and folder not in parent.parents:
+            return None
+        if entry.suffix.lower() != ".md":
+            return None
         return (entry, checked) if real_path(entry) == checked else None
 
     @staticmethod

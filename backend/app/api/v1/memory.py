@@ -1,4 +1,5 @@
 """API endpoints for memory management (CLAUDE.md, rules, etc.)."""
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,7 +10,7 @@ from app.api.v1.deps import registered_project, registered_project_paths, requir
 from app.database import get_db
 from app.services.memory_service import MemoryService
 from app.utils.path_utils import get_user_home
-from app.utils.safe_paths import PathNotAllowed, allowed_path
+from app.utils.safe_paths import PathNotAllowed, allowed_path, is_secret
 
 router = APIRouter(prefix="/memory", tags=["Memory"])
 
@@ -21,6 +22,27 @@ async def _memory_path(file_path: str, db: AsyncSession) -> str:
         return str(_memory_allowed(file_path, await registered_project_paths(db)))
     except PathNotAllowed:
         raise HTTPException(status_code=403, detail="path_not_allowed") from None
+
+
+async def _memory_entry(file_path: str, db: AsyncSession) -> str:
+    """The entry a delete removes: the file the user chose, never a link's target (#1738 fourth review).
+
+    Its target must be an allowed memory file, and the entry itself must be a Markdown name in a folder inside the
+    scope user's ~/.claude or a registered project. The service keeps the managed-policy check.
+    """
+    projects = await registered_project_paths(db)
+    try:
+        _memory_allowed(file_path, projects)
+        requested = Path(file_path).expanduser()
+        if not requested.is_absolute():
+            raise PathNotAllowed()
+        folder = allowed_path(str(requested.parent), roots=[get_user_home() / ".claude", *projects])
+        entry = folder / requested.name
+        if entry.suffix.lower() != ".md" or is_secret(entry):
+            raise PathNotAllowed()
+    except PathNotAllowed:
+        raise HTTPException(status_code=403, detail="path_not_allowed") from None
+    return str(entry)
 
 
 def _memory_allowed(file_path: str, projects: List[str]):
@@ -197,7 +219,7 @@ async def delete_memory_file(
 
     Cannot delete the managed policy file.
     """
-    result = MemoryService.delete_memory_file(await _memory_path(file_path, db))
+    result = MemoryService.delete_memory_file(await _memory_entry(file_path, db))
 
     if not result["success"]:
         raise HTTPException(

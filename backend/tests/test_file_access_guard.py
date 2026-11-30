@@ -97,6 +97,8 @@ async def test_memory_routes_stay_inside_memory_files(client, homes, tmp_path, m
     rules.mkdir(parents=True)
     (rules / "escape.md").symlink_to(outside)
     await client.post(f"{API}/projects", json={"name": "p", "path": str(project)})
+    (project / "AGENTS.md").write_text("shared instructions\n")
+    (project / "CLAUDE.md").symlink_to(project / "AGENTS.md")
 
     read = await client.get(f"{API}/memory/file", params={"file_path": str(memory)})
     escape = await client.get(f"{API}/memory/file", params={"file_path": str(outside)})
@@ -106,6 +108,9 @@ async def test_memory_routes_stay_inside_memory_files(client, homes, tmp_path, m
     # V1 review: the managed file stays read-only by identity, and rules stay inside a registered project's folder
     policy = [await client.put(f"{API}/memory/file", params={"file_path": str(path)}, json={"content": "x"})
               for path in (memory.parent / "policy-link.md", managed.parent / ".." / "managed" / "CLAUDE.md")]
+    drop_link = await client.delete(f"{API}/memory/file", params={"file_path": str(project / "CLAUDE.md")})
+    (tmp_path / "outside-link.md").symlink_to(memory)  # an allowed target, but the entry itself is outside
+    drop_outside = await client.delete(f"{API}/memory/file", params={"file_path": str(tmp_path / "outside-link.md")})
     unregistered = await client.get(f"{API}/memory/rules", params={"project_path": str(tmp_path)})
     listed = await client.get(f"{API}/memory/rules", params={"project_path": str(project)})
     planted = await client.post(f"{API}/memory/rules", params={"project_path": str(project)},
@@ -128,6 +133,10 @@ async def test_memory_routes_stay_inside_memory_files(client, homes, tmp_path, m
     # the service compares identities too, for callers that do not pass a real path
     assert not MemoryService.save_memory_file(str(memory.parent / "policy-link.md"), "x")["success"]
     assert not MemoryService.delete_memory_file(str(memory.parent / "policy-link.md"))["success"] and managed.exists()
+    # fourth review: deleting a listed link removes the link the user chose, never the document it points to
+    assert drop_link.status_code == 200 and not (project / "CLAUDE.md").is_symlink()
+    assert (project / "AGENTS.md").read_text() == "shared instructions\n"
+    assert drop_outside.status_code == 403 and (tmp_path / "outside-link.md").is_symlink() and memory.exists()
     assert unregistered.status_code == 403
     assert listed.status_code == 200 and listed.json()["rules"] == [] and "private notes" not in listed.text
     assert planted.status_code == 400 and not (project / "planted.md").exists()
@@ -143,6 +152,10 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     (homes.controller / "elsewhere.md").write_text("elsewhere body\n")
     (commands / "link.md").symlink_to(homes.controller / "elsewhere.md")
     (commands / "alias.md").symlink_to(commands / "ok.md")  # a link inside the folder: deleting it keeps ok.md
+    outside_sub = homes.controller / "outside-sub"
+    outside_sub.mkdir()
+    (outside_sub / "victim-link.md").symlink_to(commands / "ok.md")
+    (commands / "sub").symlink_to(outside_sub)  # fourth review: an entry whose folder leaves the commands folder
     plugin = homes.controller / ".claude" / "plugins" / "cache" / "p"
     (plugin / "commands").mkdir(parents=True)
     (plugin / "commands" / "fine.md").write_text("plugin body\n")
@@ -171,6 +184,7 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     update = await client.put(f"{API}/commands/user/..%2Fvictim.md", json={"content": "overwritten"})
     delete = await client.delete(f"{API}/commands/user/..%2Fvictim.md")
     create = await client.post(f"{API}/commands", json={"name": "..:planted", "scope": "user", "content": "x"})
+    drop_outside = await client.delete(f"{API}/commands/user/sub%2Fvictim-link.md")
     drop_alias = await client.delete(f"{API}/commands/user/alias.md")
 
     assert ok.status_code == 200
@@ -187,4 +201,5 @@ async def test_a_command_path_cannot_leave_its_commands_folder(client, homes):
     # third review: a delete removes the command's own entry, so deleting a link never deletes its target
     assert drop_alias.status_code in (200, 204) and not (commands / "alias.md").is_symlink()
     assert (commands / "ok.md").read_text().endswith("Body\n")
+    assert drop_outside.status_code == 404 and (outside_sub / "victim-link.md").is_symlink()
     assert not (homes.controller / ".claude" / "planted.md").exists()
