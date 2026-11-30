@@ -1,25 +1,31 @@
-"""Append completed GitHub checks from the existing tracked-PR observation."""
+"""Append GitHub check and commit-status evidence from tracked-PR observations."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
 from typing import cast
 
+import httpx
 from sqlalchemy import Table
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
-from app.models.database import GithubCheckRunHistory, GithubCheckRunHistoryCoverage, GithubWorkItem, TeamGithubScope
+from app.models.database import (
+    GithubCheckRunHistory, GithubCheckRunHistoryCoverage, GithubCommitStatusHistory, GithubWorkItem, TeamGithubScope,
+)
 from app.models.schemas import FactoryDeliveryPolicy
 from app.services.github_check_observation import (
     ACTIONS_APP_ID, GithubCheckObservationError, RawCheckObservation, capture_raw_check_observation,
 )
-from app.services.github_client import GithubClient
+from app.services.github_client import GithubClient, GithubClientResponseError
 
 logger = logging.getLogger(__name__)
+_STATUS_OBSERVATION_TIMEOUT_SECONDS = 5
+_STATUS_STATES = ("error", "failure", "pending", "success")
 
 
 def _insert_once(table: Table, dialect: str):
@@ -118,19 +124,76 @@ async def observe_tracked_checks(
         raise
     finally:
         await _persist(db, observation, context, policy)
+        await _record_commit_statuses(db, client, owner, repo, context)
+
+
+async def _record_commit_statuses(
+    db: AsyncSession, client: GithubClient, owner: str, repo: str, context: dict,
+) -> None:
+    pr_number = _identifier(context["pr_number"])
+    list_statuses = getattr(client, "list_commit_statuses_for_ref", None)
+    if pr_number is None or list_statuses is None or not context["head_sha"] or db.bind is None:
+        return
+
+    statuses = []
+    contexts: dict[str, str] = {}
+    required: dict[str, bool] = {}
+    try:
+        async with asyncio.timeout(_STATUS_OBSERVATION_TIMEOUT_SECONDS):
+            statuses = await list_statuses(owner, repo, context["head_sha"])
+            contexts = {
+                node_id: name for status in statuses
+                if (node_id := _string(status.get("node_id"))) and (name := _string(status.get("context")))
+            }
+            if contexts:
+                required = await client.get_commit_status_requirements(
+                    owner, repo, context["head_sha"], pr_number, contexts,
+                )
+    except (httpx.HTTPError, GithubClientResponseError, TimeoutError) as exc:
+        # Keep dated REST evidence even when the requirement lookup is unavailable.
+        logger.warning("github_commit_status_observation_failed error_type=%s", type(exc).__name__)
+
+    rows = []
+    observed_at = datetime.utcnow()
+    for status in statuses:
+        status_id = _identifier(status.get("id"))
+        name, state = _string(status.get("context")), status.get("state")
+        if status_id is None or name is None or state not in _STATUS_STATES:
+            continue
+        node_id = _string(status.get("node_id"))
+        flag = required.get(node_id) if node_id and contexts.get(node_id) == name else None
+        rows.append({
+            "repository": context["repository"],
+            "scope_id": context["scope_id"],
+            "pr_number": pr_number,
+            "head_sha": context["head_sha"],
+            "status_id": status_id,
+            "required_state": {True: "required", False: "not_required", None: "unknown"}[flag],
+            "context": name,
+            "state": state,
+            "created_at": _timestamp(status.get("created_at")),
+            "updated_at": _timestamp(status.get("updated_at")),
+            "observed_at": observed_at,
+        })
+    await _persist_rows(db, cast(Table, GithubCommitStatusHistory.__table__), rows, "github_commit_status_history")
 
 
 async def _persist(
     db: AsyncSession, observation: RawCheckObservation, context: dict, policy: FactoryDeliveryPolicy,
 ) -> None:
-    rows = _completed_rows(observation, context, policy)
+    await _persist_rows(
+        db, cast(Table, GithubCheckRunHistory.__table__), _completed_rows(observation, context, policy),
+        "github_check_history",
+    )
+
+
+async def _persist_rows(db: AsyncSession, table: Table, rows: list[dict], log_prefix: str) -> None:
     bind = db.bind
     if not rows or bind is None:
         return
     # A separate transaction preserves the observation even when verification rolls back.
     try:
         async with async_sessionmaker(bind).begin() as history_db:
-            table = cast(Table, GithubCheckRunHistory.__table__)
             await history_db.execute(_insert_once(table, bind.dialect.name), rows)
     except SQLAlchemyError as exc:
-        logger.warning("github_check_history_write_failed error_type=%s", type(exc).__name__)
+        logger.warning("%s_write_failed error_type=%s", log_prefix, type(exc).__name__)

@@ -618,6 +618,33 @@ class GithubCheckRunHistory(Base):
     __table_args__ = (Index("ix_github_check_run_history_head", "repository", "head_sha"),)
 
 
+class GithubCommitStatusHistory(Base):
+    """Append-only observations of a GitHub status event and its PR requirement."""
+
+    __tablename__ = "github_commit_status_history"
+
+    repository: Mapped[str] = mapped_column(String, primary_key=True)
+    scope_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    pr_number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    head_sha: Mapped[str] = mapped_column(String, primary_key=True)
+    status_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # A subsequent known classification has its own row and preserves the original observation.
+    required_state: Mapped[str] = mapped_column(String, primary_key=True)
+    context: Mapped[str] = mapped_column(String, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "required_state IN ('required', 'not_required', 'unknown')",
+            name="ck_github_commit_status_history_required_state",
+        ),
+        Index("ix_github_commit_status_history_head", "repository", "head_sha"),
+    )
+
+
 class GithubMergeAttempt(Base):
     """#1310: one Synth City automatic-merge attempt, committed before the merge call's fences.
 

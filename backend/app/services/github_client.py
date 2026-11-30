@@ -274,10 +274,15 @@ class GithubClient:
         cache[endpoint] = (str(repo_id), monotonic() + _CAMPAIGN_REPOSITORY_ID_TTL)
         return str(repo_id)
 
-    async def _campaign_list(self, endpoint: str, params: dict[str, str]) -> list[dict]:
+    async def _campaign_list(
+        self, endpoint: str, params: dict[str, str], *, repository_endpoint: str | None = None,
+    ) -> list[dict]:
         """Read complete campaign pages. Reject changed queries and unsafe links."""
         client = self._client()
-        repository_endpoint, tail = endpoint.rsplit("/", 1)
+        if repository_endpoint is None:
+            repository_endpoint, tail = endpoint.rsplit("/", 1)
+        else:
+            tail = endpoint.removeprefix(f"{repository_endpoint}/")
         values, seen_pages = [], {("1", None)}
         next_url, expected_path, request_params = endpoint, endpoint, params
         try:
@@ -806,6 +811,63 @@ class GithubClient:
         client = self._client()
         try:
             return await observe_checks(client, self._headers(token), owner, repo, ref)
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def list_commit_statuses_for_ref(self, owner: str, repo: str, ref: str) -> list[dict]:
+        sha = self._git_sha(ref, "commit status request")
+        repository = f"/repos/{owner}/{repo}"
+        return await self._campaign_list(
+            f"{repository}/commits/{sha}/statuses", {"per_page": "100"},
+            repository_endpoint=repository,
+        )
+
+    async def get_commit_status_requirements(
+        self, owner: str, repo: str, ref: str, pr_number: int, contexts: dict[str, str],
+    ) -> dict[str, bool]:
+        """Return only requirement flags bound to the input status, commit and repository."""
+        sha = self._git_sha(ref, "commit status classification request")
+        repository = f"{owner}/{repo}".casefold()
+        node_ids = list(contexts)
+        required = {}
+        client = self._client()
+        try:
+            for start in range(0, len(node_ids), 100):
+                batch = node_ids[start:start + 100]
+                response = await client.post(
+                    "/graphql", headers=self._headers(), follow_redirects=False,
+                    json={
+                        "query": (
+                            "query($ids: [ID!]!, $pr: Int!) { nodes(ids: $ids) { ... on StatusContext { "
+                            "id context isRequired(pullRequestNumber: $pr) "
+                            "commit { oid repository { nameWithOwner } } } } }"
+                        ),
+                        "variables": {"ids": batch, "pr": pr_number},
+                    },
+                )
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint="/graphql", label="commit status classification")
+                body = self._json_object(response, "commit status classification")
+                data = body.get("data")
+                nodes = data.get("nodes") if isinstance(data, dict) else None
+                if body.get("errors") or not isinstance(nodes, list):
+                    continue
+                for node in nodes:
+                    if not isinstance(node, dict):
+                        continue
+                    node_id, flag = node.get("id"), node.get("isRequired")
+                    if not isinstance(node_id, str) or node_id not in batch or type(flag) is not bool:
+                        continue
+                    commit = node.get("commit")
+                    if (not isinstance(commit, dict) or commit.get("oid") != sha
+                            or node.get("context") != contexts[node_id]):
+                        continue
+                    source = commit.get("repository")
+                    source_name = source.get("nameWithOwner") if isinstance(source, dict) else None
+                    if isinstance(source_name, str) and source_name.casefold() == repository:
+                        required[node_id] = flag
+            return required
         finally:
             if self._http is None:
                 await client.aclose()
