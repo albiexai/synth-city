@@ -666,6 +666,7 @@ export type CampaignListResponse = {
   schema_version: 1;
   generated_at: string;
   campaigns: CampaignRow[];
+  startable_teams: { id: number; name: string }[];
   total: number;
   counts: { live: number; finished: number };
   hidden_unknown_repositories: number;

@@ -81,6 +81,7 @@ class CampaignListResponse(BaseModel):
     schema_version: Literal[1] = 1
     generated_at: datetime
     campaigns: list[CampaignRow]
+    startable_teams: list[CampaignTeam]
     total: int
     counts: CampaignStatusCounts
     # A repository filter keeps only campaigns whose repositories are known to include it.
@@ -153,6 +154,10 @@ async def campaign_list(db, *, team_id: int | None, scope_id: int | None, status
     keys = dict((await db.execute(select(FactoryContextKey.numeric_id, FactoryContextKey.context_key).where(
         FactoryContextKey.key_kind == "team", FactoryContextKey.retired_at.is_(None)))).all())
     teams = {team.id: team for team in await db.scalars(select(AgentTeamPreset))}
+    open_keys = set(await db.scalars(select(Campaign.team_context_key).where(Campaign.status.in_(LIVE))))
+    startable_teams = [CampaignTeam(id=team.id, name=team.name)
+                       for team in sorted(teams.values(), key=lambda team: (team.name.casefold(), team.id))
+                       if keys.get(team.id) not in open_keys]
     scopes_by_team: dict[int, list[str]] = {}
     for scope_row in await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id)):
         scopes_by_team.setdefault(scope_row.preset_id, []).append(f"{scope_row.repo_owner}/{scope_row.repo_name}")
@@ -235,6 +240,7 @@ async def campaign_list(db, *, team_id: int | None, scope_id: int | None, status
     page = rows[offset:offset + limit]
     more = offset + limit < len(rows)
     return CampaignListResponse(
-        generated_at=datetime.now(timezone.utc).replace(tzinfo=None), campaigns=page, total=len(rows), counts=counts,
+        generated_at=datetime.now(timezone.utc).replace(tzinfo=None), campaigns=page, startable_teams=startable_teams,
+        total=len(rows), counts=counts,
         hidden_unknown_repositories=hidden, finished_before_recording=before, has_more=more,
         next_cursor=str(offset + limit) if more else None)
