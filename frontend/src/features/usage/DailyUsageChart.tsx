@@ -101,8 +101,8 @@ export function DailyUsageChart({ data, loading }: DailyUsageChartProps) {
             <ChartTooltip
               content={
                 <ChartTooltipContent
-                  labelFormatter={(label: string, payload: any[]) => {
-                    const item = payload?.[0]?.payload
+                  labelFormatter={(label, payload) => {
+                    const item = payload?.[0]?.payload as (typeof chartData)[number] | undefined
                     return (
                       <div>
                         <div>{item?.fullDate || label}</div>

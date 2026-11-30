@@ -25,6 +25,7 @@ import {
 
 export function AgentsPage() {
   const { activeProject } = useProjectContext();
+  const projectPath = activeProject?.path;
   const [agents, setAgents] = useState<Agent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -35,7 +36,7 @@ export function AgentsPage() {
     setLoading(true);
     setError(null);
     try {
-      const params = { project_path: activeProject?.path };
+      const params = { project_path: projectPath };
       const response = await apiClient<AgentListResponse>(
         buildEndpoint("agents", params)
       );
@@ -46,7 +47,7 @@ export function AgentsPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeProject?.path]);
+  }, [projectPath]);
 
   useEffect(() => {
     fetchAgents();

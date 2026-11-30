@@ -102,8 +102,8 @@ export function MonthlyUsageChart({ data, loading }: MonthlyUsageChartProps) {
             <ChartTooltip
               content={
                 <ChartTooltipContent
-                  labelFormatter={(label: string, payload: any[]) => {
-                    const item = payload?.[0]?.payload
+                  labelFormatter={(label, payload) => {
+                    const item = payload?.[0]?.payload as (typeof chartData)[number] | undefined
                     return (
                       <div>
                         <div>{item?.fullMonth || label}</div>
@@ -113,7 +113,7 @@ export function MonthlyUsageChart({ data, loading }: MonthlyUsageChartProps) {
                       </div>
                     )
                   }}
-                  formatter={(value: any) => formatCost(value as number)}
+                  formatter={(value) => formatCost(value as number)}
                 />
               }
             />
