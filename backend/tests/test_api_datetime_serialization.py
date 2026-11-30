@@ -1,5 +1,6 @@
 """JSON timestamps name UTC without changing stored or Python values."""
 from datetime import datetime, timedelta, timezone
+from itertools import product
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -26,27 +27,28 @@ def _progress_response(stamp):
                                       publication=GithubPublicationObservation(state="unavailable", observed_at=stamp))
 
 
-@pytest.mark.parametrize("stamp", [
-    MOMENT,
-    MOMENT.replace(tzinfo=timezone.utc),
-    (MOMENT + timedelta(hours=2)).replace(tzinfo=timezone(timedelta(hours=2))),
-])
-@pytest.mark.parametrize("make,field", [
-    (lambda stamp: AgentTeamPresetResponse(id=1, name="UTC", created_at=stamp, updated_at=stamp), "updated_at"),
-    (lambda stamp: MailMessageResponse(id=1, kind="message", sender_name="Fixture", body_markdown="UTC", created_at=stamp), "created_at"),
-    (_progress_response, "checked_at"),
-    (lambda stamp: CredentialReadiness(observed_at=stamp), "observed_at"),
-])
-def test_response_json_names_utc_and_preserves_python_values(make, field, stamp):
-    model = make(stamp)
-    before = model.model_dump(mode="python")
-    serialized = model.model_dump(mode="json")
-    parsed = _parsed(serialized[field])
-    assert parsed.tzinfo is not None
-    assert parsed.utcoffset() == timedelta(0)
-    assert parsed == MOMENT.replace(tzinfo=timezone.utc)
-    assert model.model_dump(mode="python") == before
-    assert getattr(model, field) == stamp
+def test_response_json_names_utc_and_preserves_python_values():
+    models_and_fields = [
+        (lambda stamp: AgentTeamPresetResponse(id=1, name="UTC", created_at=stamp, updated_at=stamp), "updated_at"),
+        (lambda stamp: MailMessageResponse(id=1, kind="message", sender_name="Fixture", body_markdown="UTC", created_at=stamp), "created_at"),
+        (_progress_response, "checked_at"),
+        (lambda stamp: CredentialReadiness(observed_at=stamp), "observed_at"),
+    ]
+    stamp_cases = [
+        MOMENT,
+        MOMENT.replace(tzinfo=timezone.utc),
+        (MOMENT + timedelta(hours=2)).replace(tzinfo=timezone(timedelta(hours=2))),
+    ]
+    for (make, field), stamp in product(models_and_fields, stamp_cases):
+        model = make(stamp)
+        before = model.model_dump(mode="python")
+        serialized = model.model_dump(mode="json")
+        parsed = _parsed(serialized[field])
+        assert parsed.tzinfo is not None
+        assert parsed.utcoffset() == timedelta(0)
+        assert parsed == MOMENT.replace(tzinfo=timezone.utc)
+        assert model.model_dump(mode="python") == before
+        assert getattr(model, field) == stamp
 
 
 def test_progress_api_copy_names_utc_and_preserves_stored_snapshot_json():
@@ -74,15 +76,16 @@ def test_nested_json_datetimes_name_utc_without_changing_text_or_input():
     assert model.payload["observed"].tzinfo is None
 
 
-@pytest.mark.parametrize("stamp", [MOMENT.isoformat(), MOMENT.replace(tzinfo=timezone.utc).isoformat()])
-def test_legacy_string_timestamp_fields_name_utc_only_in_json(stamp):
-    model = ProjectResponse(id=1, name=MOMENT.isoformat(), path="/tmp/fixture", is_active=False,
-                            last_accessed=stamp, created_at=stamp)
-    data = model.model_dump(mode="json")
-    assert _parsed(data["created_at"]) == MOMENT.replace(tzinfo=timezone.utc)
-    assert _parsed(data["last_accessed"]) == MOMENT.replace(tzinfo=timezone.utc)
-    assert data["name"] == MOMENT.isoformat()
-    assert model.model_dump(mode="python")["created_at"] == stamp
+def test_legacy_string_timestamp_fields_name_utc_only_in_json():
+    stamp_cases = [MOMENT.isoformat(), MOMENT.replace(tzinfo=timezone.utc).isoformat()]
+    for stamp in stamp_cases:
+        model = ProjectResponse(id=1, name=MOMENT.isoformat(), path="/tmp/fixture", is_active=False,
+                                last_accessed=stamp, created_at=stamp)
+        data = model.model_dump(mode="json")
+        assert _parsed(data["created_at"]) == MOMENT.replace(tzinfo=timezone.utc)
+        assert _parsed(data["last_accessed"]) == MOMENT.replace(tzinfo=timezone.utc)
+        assert data["name"] == MOMENT.isoformat()
+        assert model.model_dump(mode="python")["created_at"] == stamp
 
 
 @pytest.mark.asyncio

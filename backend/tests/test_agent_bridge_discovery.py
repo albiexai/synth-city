@@ -9,12 +9,13 @@ import pytest
 def opencode_member_argv(monkeypatch):
     # OpenCode discovery needs the pane process's readable argv (#731). Give the
     # synthetic PID 444 an explicit member argv so the test never reads host /proc.
-    from app.services import opencode_process_identity
+    from app.services.providers import opencode_cli
 
     argv = {444: ["/usr/local/bin/opencode", "/repo/d", "--standalone", "--session", "ses_fixture"]}
-    monkeypatch.setattr(opencode_process_identity, "read_argv", lambda pid: argv.get(pid))
+    monkeypatch.setattr(opencode_cli.opencode_process_identity, "read_argv", lambda pid: argv.get(pid))
 
 
+@pytest.mark.invariant
 def test_discover_agent_sessions_returns_mixed_providers(opencode_member_argv):
     from app.services.agent_bridge.discovery import discover_agent_sessions
 
@@ -60,6 +61,7 @@ def test_discover_agent_sessions_can_filter_provider(opencode_member_argv):
     assert sessions[0]["provider"] == "codex-cli"
 
 
+@pytest.mark.invariant
 def test_discover_agent_sessions_includes_team_environment():
     from app.services.agent_bridge.discovery import discover_agent_sessions
 
@@ -104,6 +106,7 @@ def test_discover_agent_sessions_includes_team_environment():
             "team_slot_color": "green",
         }
     ]
+@pytest.mark.invariant
 def test_team_environment_accepts_only_the_new_namespace():
     from app.services.agent_bridge.discovery import _parse_tmux_environment
 

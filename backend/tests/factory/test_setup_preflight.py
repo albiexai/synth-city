@@ -79,6 +79,7 @@ async def test_preflight_returns_allowlisted_ready_checks(client, monkeypatch, t
     assert all(item["remedy"] for item in body["checks"].values())
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_presence_map_and_host_guidance_are_safe(client, monkeypatch, tmp_path):
     checkout = _init_checkout(tmp_path / "synthetic-repo")
@@ -241,6 +242,7 @@ async def test_preflight_permission_denied_403_remains_blocked(client, monkeypat
     assert response.json()["checks"]["repository_read"]["code"] == "repository_not_readable"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_requires_primary_checkout_and_exact_remote_identity(client, monkeypatch, tmp_path):
     checkout = _init_checkout(
@@ -279,6 +281,7 @@ async def test_preflight_requires_primary_checkout_and_exact_remote_identity(cli
     assert linked.json()["checks"]["checkout_identity"]["code"] == "checkout_identity_mismatch"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_github_app_requires_bot_login(client, monkeypatch, tmp_path):
     checkout = _init_checkout(tmp_path / "synthetic-repo")
@@ -341,6 +344,7 @@ async def test_preflight_github_app_requires_bot_login(client, monkeypatch, tmp_
     assert ready.json()["checks"]["dispatch_auth"]["code"] == "github_app_installation_available"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_checks_explicit_base_branch_and_rejects_invalid_value(client, monkeypatch, tmp_path):
     checkout = _init_checkout(tmp_path / "synthetic-repo")
@@ -372,6 +376,7 @@ async def test_preflight_checks_explicit_base_branch_and_rejects_invalid_value(c
     assert invalid.json()["checks"]["base_branch"]["code"] == "base_branch_invalid"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_requires_operator_and_uses_safe_validation(client):
     denied = await client.post(
@@ -388,6 +393,7 @@ async def test_preflight_requires_operator_and_uses_safe_validation(client):
     assert invalid.json()["detail"]["code"] == "invalid_filter"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_v13_preflight_logs_and_response_expose_no_secret_values(client, monkeypatch, tmp_path, caplog):
     import logging
