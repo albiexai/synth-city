@@ -78,7 +78,7 @@ afterEach(() => {
 });
 
 describe("the picker", () => {
-  it("lists the campaign's repositories after All, from the campaign-wide read, and adds no Ask, Finish or other new control", async () => {
+  it("lists the campaign's repositories after All, from the campaign-wide read, and adds no Ask, Finish or other new control", async () => { // invariant
     serve();
     mount();
     const select = await picker();
@@ -90,7 +90,7 @@ describe("the picker", () => {
     expect(screen.queryByRole("button", { name: /ask|finish/i })).not.toBeInTheDocument();
   });
 
-  it("is not shown for a campaign of one repository, and no repository is requested", async () => {
+  it("is not shown for a campaign of one repository, and no repository is requested", async () => { // invariant
     const one = { ...whole, snapshot: snapshot(41, 63, [repoRow("o/a1", 63)]) };
     const fixture = serve(() => undefined, one);
     mount();
@@ -102,7 +102,7 @@ describe("the picker", () => {
 });
 
 describe("selecting and clearing", () => {
-  it("selecting a repository keeps it in the URL, reads that repository and changes every section", async () => {
+  it("selecting a repository keeps it in the URL, reads that repository and changes every section", async () => { // invariant
     const fixture = serve();
     mount();
     fireEvent.change(await picker(), { target: { value: "o/a1" } });
@@ -115,7 +115,7 @@ describe("selecting and clearing", () => {
     expect(screen.getByRole("combobox", { name: "Repository" })).toHaveValue("o/a1");
   });
 
-  it("switching to another repository shows that repository's numbers", async () => {
+  it("switching to another repository shows that repository's numbers", async () => { // invariant
     serve();
     mount();
     const select = await picker();
@@ -126,7 +126,7 @@ describe("selecting and clearing", () => {
     expect(search()).toBe("?repository=o%2Fa2");
   });
 
-  it("clearing returns to the campaign, removes the parameter and keeps other parameters", async () => {
+  it("clearing returns to the campaign, removes the parameter and keeps other parameters", async () => { // invariant
     serve(() => undefined, whole, "/insights/retrospectives/41?x=1&repository=o/a1");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("30"));
@@ -152,7 +152,7 @@ describe("selecting and clearing", () => {
 });
 
 describe("a URL that names a repository", () => {
-  it("selects it on arrival, whatever its case", async () => {
+  it("selects it on arrival, whatever its case", async () => { // invariant
     serve(() => undefined, whole, "/insights/retrospectives/41?repository=O/A2");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("11"));
@@ -168,7 +168,7 @@ describe("a URL that names a repository", () => {
     expect(screen.getByRole("combobox", { name: "Repository" })).toHaveValue("");
   });
 
-  it("says when the campaign does not include the repository, and shows the whole campaign", async () => {
+  it("says when the campaign does not include the repository, and shows the whole campaign", async () => { // invariant
     serve(() => undefined, whole, "/insights/retrospectives/41?repository=o/zzz");
     mount();
     expect(await screen.findByText(/This campaign does not include o\/zzz\. Showing the whole campaign\./)).toBeInTheDocument();
@@ -178,7 +178,7 @@ describe("a URL that names a repository", () => {
 });
 
 describe("arriving from a repository filter", () => {
-  it("resolves the scope to its repository, selects it and replaces the address", async () => {
+  it("resolves the scope to its repository, selects it and replaces the address", async () => { // invariant
     const fixture = serve(() => undefined, whole, "/insights/retrospectives/41?scope_id=7");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("30"));
@@ -195,7 +195,7 @@ describe("arriving from a repository filter", () => {
     await waitFor(() => expect(merged()).toHaveTextContent("41"));
   });
 
-  it("does not read the repository detail when no filter named one", async () => {
+  it("does not read the repository detail when no filter named one", async () => { // invariant
     const fixture = serve();
     mount();
     await picker();
@@ -324,7 +324,7 @@ describe("review 544: the snapshot time and the refresh of the filter lookup", (
     expect(shownAt()).toBeNull();
   });
 
-  it("a filter that resolves to a repository the campaign does not include says so and shows the whole campaign, with its own time", async () => {
+  it("a filter that resolves to a repository the campaign does not include says so and shows the whole campaign, with its own time", async () => { // invariant
     serve((path) => (path === "factory/repositories/9" ? jsonResponse(detail("o", "zzz", 9)) : undefined), whole,
       "/insights/retrospectives/41?scope_id=9");
     mount();
@@ -386,7 +386,7 @@ describe("a finished campaign", () => { // invariant
 });
 
 describe("reads", () => {
-  it("Refresh reads the campaign and the repository again", async () => {
+  it("Refresh reads the campaign and the repository again", async () => { // invariant
     const fixture = serve(() => undefined, whole, "/insights/retrospectives/41?repository=o/a1");
     mount();
     await waitFor(() => expect(merged()).toHaveTextContent("30"));

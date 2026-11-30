@@ -68,7 +68,7 @@ function show(state: ReadState<CampaignHealthResponse> | null) {
 }
 
 describe('the Overview campaign health block (#1256)', () => {
-  it('keeps the card as it was when there is no live campaign to read', () => {
+  it('keeps the card as it was when there is no live campaign to read', () => { // invariant
     expect(show(null)).toBeNull()
     expect(screen.getByRole('article')).toHaveTextContent('3')
     expect(screen.getByRole('article')).toHaveTextContent('Your decisions ahead')
@@ -191,7 +191,7 @@ describe('the Overview campaign health block (#1256)', () => {
 })
 
 describe('member actor names on the Overview (#1565 item 11)', () => {
-  it('names a member actor by the snapshot label, or by its number without one', () => {
+  it('names a member actor by the snapshot label, or by its number without one', () => { // invariant
     const review = stage({ group: 'process', stage: 'review', actor: 'member:57' })
     const block = within(show(read(health({ bottleneck: window({ stages: [review] }),
       actor_labels: { 'member:57': 'V1 GPT-6.2 Astra reviewer' } })))!)

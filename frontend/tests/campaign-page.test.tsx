@@ -192,7 +192,7 @@ describe("where the time went", () => {
 })
 
 describe("the five headline tiles", () => {
-  it("shows merged against scope with its percent, deferred and closed without delivery", async () => {
+  it("shows merged against scope with its percent, deferred and closed without delivery", async () => { // invariant
     open(page())
     mount()
     await screen.findByRole("group", { name: "Headline" })
@@ -408,7 +408,7 @@ describe("the page states", () => {
     }
   })
 
-  it("says a campaign that does not exist does not exist", async () => {
+  it("says a campaign that does not exist does not exist", async () => { // invariant
     window.history.replaceState({}, "", "/insights/retrospectives/41")
     fixtureFetch(() => jsonResponse({ detail: "resource_not_found" }, 404))
     mount()
@@ -608,7 +608,7 @@ describe("the frozen campaign page", () => {
       snapshot: snapshot({ calculation_version: "campaign-snapshot-v13", ...over }) });
   }
 
-  it("puts stored lessons in the bottlenecks position and shows both versions", async () => {
+  it("puts stored lessons in the bottlenecks position and shows both versions", async () => { // invariant
     open(frozen(7, { lessons: {
       change_coverage: "full", timing_coverage: "partial", timing_unknown_reasons: ["merge_time_not_recorded"],
       changes: [{ at: AS_OF, source: "policy_change", fields: ["effort_limit"],
@@ -726,14 +726,14 @@ function finishing(handler: (method: string, options?: RequestInit) => Response,
 const preview = (open_issues = OPEN_ISSUES) => jsonResponse({ campaign_id: 41, status: "active", open_issues, staged_snapshot_id: null })
 
 describe("finishing the campaign", () => {
-  it("prompts to finish when every member issue is finished", async () => {
+  it("prompts to finish when every member issue is finished", async () => { // invariant
     open(page({ ready_to_finish: true }))
     mount()
     expect(await screen.findByRole("status", { name: "Ready to finish" }))
       .toHaveTextContent("Every member issue is merged, closed, deferred or superseded.")
   })
 
-  it("has no prompt while issues remain open", async () => {
+  it("has no prompt while issues remain open", async () => { // invariant
     open(page({ ready_to_finish: false }))
     mount()
     await screen.findByRole("heading", { name: /label:release/ })
@@ -896,7 +896,7 @@ function freezing(handler: (method: string, options?: RequestInit) => Response, 
 const frozen = () => jsonResponse({ campaign_id: 41 })
 
 describe("the finishing campaign", () => {
-  it("shows who has answered, with one verifier not received", async () => {
+  it("shows who has answered, with one verifier not received", async () => { // invariant
     freezing(() => frozen())
     mount()
     const status = await screen.findByRole("status", { name: "Finishing" })
@@ -906,7 +906,7 @@ describe("the finishing campaign", () => {
       "L1 (Leader): answered", "Supervisor (Supervisor): answered", "V1 (Verifier): answered", "V2 (Verifier): not received yet"])
   })
 
-  it("shows the snapshot time and the freeze deadline", async () => {
+  it("shows the snapshot time and the freeze deadline", async () => { // invariant
     freezing(() => frozen())
     mount()
     const status = await screen.findByRole("status", { name: "Finishing" })
@@ -915,7 +915,7 @@ describe("the finishing campaign", () => {
   })
 
   // V1 review 559: the issued deadline stays visible until the freeze, and a missing reply status stays unknown.
-  it("all replies received shows the deadline, not an imminent freeze", async () => {
+  it("all replies received shows the deadline, not an imminent freeze", async () => { // invariant
     freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: VIEWS.map((view) => ({ ...view, answered: true })) } }))
     mount()
     const status = await screen.findByRole("status", { name: "Finishing" })
@@ -923,7 +923,7 @@ describe("the finishing campaign", () => {
     expect(status).not.toHaveTextContent(/shortly/)
   })
 
-  it("an empty batch shows 0 of 0 and the deadline", async () => {
+  it("an empty batch shows 0 of 0 and the deadline", async () => { // invariant
     setOperatorToken("synthetic-freeze-key")
     freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: [] } }))
     mount()

@@ -53,7 +53,7 @@ afterEach(() => {
 });
 
 describe("before and after each change (#1565 item 8)", () => {
-  it("lists the v4.4 pauses as paused spans, not as changes, and marks them on the chart", async () => {
+  it("lists the v4.4 pauses as paused spans, not as changes, and marks them on the chart", async () => { // invariant
     open(page());
     mount();
     const flow = await region("Flow");
@@ -68,7 +68,7 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(flow.queryByText(/autonomy enabled/)).not.toBeInTheDocument();
   });
 
-  it("shows each change's recorded before and after values in plain words", async () => {
+  it("shows each change's recorded before and after values in plain words", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [
         marker("2026-11-26T01:32:31", { fields: ["max_concurrent_dispatched", "review_hold_label", "wake_followup_enabled"],
@@ -102,7 +102,7 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(item).not.toHaveTextContent("Unknown");
   });
 
-  it("keeps the list short: a change with a small sample on either side is behind Show all", async () => {
+  it("keeps the list short: a change with a small sample on either side is behind Show all", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [
         marker("2026-11-26T01:00:00"),
@@ -161,7 +161,7 @@ describe("reviewer and actor names (#1565 item 11)", () => {
   const labels = { "member:57": "V1 GPT-6.2 Astra reviewer", "member:58": "V2 Claude Opus 5.5 reviewer",
     "member:60": "B4 Claude Sonnet 5.5 builder (UI)" };
 
-  it("names member actors by their slot in the stages, the bottlenecks and the copied evidence", async () => {
+  it("names member actors by their slot in the stages, the bottlenecks and the copied evidence", async () => { // invariant
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     open(page((snapshot) => { snapshot.actor_labels = labels; }));
@@ -242,7 +242,7 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
     }
   };
 
-  it("shows one row per workflow with its jobs' runner time, expandable to the jobs", async () => {
+  it("shows one row per workflow with its jobs' runner time, expandable to the jobs", async () => { // invariant
     open(page(withPaths));
     mount();
     const ci = await region("CI");
@@ -332,7 +332,7 @@ describe("waits on a decision (#1565 item 15)", () => {
   const wait = (name: string, value: number | null) => ({ name, counting_unit: "second", value, sample_count: value === null ? 0 : 666,
     unknown_count: 0, unknown_reasons: ["before_recording", "wait_attribution_incomplete"], coverage: value === null ? "unavailable" : "partial" });
 
-  it("adds the median and the longest wait to the tile and to Friction", async () => {
+  it("adds the median and the longest wait to the tile and to Friction", async () => { // invariant
     open(page((snapshot) => Object.assign(snapshot.friction as Json, {
       decision_wait_median_seconds: wait("decision_wait_median_seconds", 540),
       decision_wait_longest_seconds: wait("decision_wait_longest_seconds", 6480),
@@ -367,7 +367,7 @@ describe("waits on a decision (#1565 item 15)", () => {
 });
 
 describe("changes required where review is shown (#1565 item 15)", () => {
-  it("says how often review asked for changes in the v4.4 attempts", async () => {
+  it("says how often review asked for changes in the v4.4 attempts", async () => { // invariant
     open(page());
     mount();
     expect((await region("Where the time went")).getByText("Review asked for changes 181 times in 148 attempts."))

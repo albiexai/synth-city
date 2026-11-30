@@ -70,7 +70,7 @@ afterEach(() => {
 });
 
 describe("the ranking", () => {
-  it("shows the first three ranked stages in order with time, share, items and median, names the window, the other stages, what counts and each group, and sits after the headline tiles", async () => {
+  it("shows the first three ranked stages in order with time, share, items and median, names the window, the other stages, what counts and each group, and sits after the headline tiles", async () => { // invariant
     open(page());
     mount();
     const top = await section();
@@ -210,7 +210,7 @@ describe("copy evidence", () => {
     "Counted at 10% or more and 5 or more items", "Coverage: full",
   ].join("\n");
 
-  it("copies the evidence that the card shows, as plain text", async () => {
+  it("copies the evidence that the card shows, as plain text", async () => { // invariant
     open(page());
     mount();
     const top = await section();
@@ -220,7 +220,7 @@ describe("copy evidence", () => {
     expect(await within(card(top, /Leader/)).findByText("Copied")).toBeInTheDocument();
   });
 
-  it("copies the second card's own figures", async () => {
+  it("copies the second card's own figures", async () => { // invariant
     open(page());
     mount();
     const top = await section();
@@ -234,7 +234,7 @@ describe("copy evidence", () => {
     expect(text).not.toContain("Leader");
   });
 
-  it("shows a required check by name and copies its full identity", async () => {
+  it("shows a required check by name and copies its full identity", async () => { // invariant
     open(page({ bottlenecks: bottlenecks({ stages: [stage({ key: "process:required_check:o/a1[github-actions]:e2e",
       group: "process", stage: "required_check", actor: "o/a1[github-actions]:e2e", items: 41 })] }) }));
     mount();
@@ -246,7 +246,7 @@ describe("copy evidence", () => {
     expect(clipboard.writeText.mock.calls[0][0]).toContain("Actor: e2e (o/a1[github-actions]:e2e)");
   });
 
-  it("shows the text to select when the clipboard is blocked", async () => {
+  it("shows the text to select when the clipboard is blocked", async () => { // invariant
     clipboard.writeText.mockRejectedValue(new Error("denied"));
     open(page());
     mount();
@@ -271,7 +271,7 @@ describe("copy evidence", () => {
 describe("review 518", () => {
   const effort = stage({ key: "waiting:effort:the Leader", stage: "effort", credited_seconds: 9000, share: 0.16, items: 6 });
 
-  it("tells two waits of the same actor apart, in the heading and in the copied identity", async () => {
+  it("tells two waits of the same actor apart, in the heading and in the copied identity", async () => { // invariant
     open(page({ bottlenecks: bottlenecks({ stages: [stage(), effort] }) }));
     mount();
     const top = await section();
@@ -383,7 +383,7 @@ describe("the settings link", () => {
     expect(top).not.toHaveTextContent(/apply|ask the|finish/i);
   });
 
-  it("links a waiting stage to the teams list when the team was retired", async () => {
+  it("links a waiting stage to the teams list when the team was retired", async () => { // invariant
     open(page({}, { team: null }));
     mount();
     const top = await section();
