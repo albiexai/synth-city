@@ -771,6 +771,8 @@ describe("CI and friction", () => {
     expect(within(within(detail).getByRole("list", { name: "Required checks" })).getByText("Pinned gate")).toBeInTheDocument();
     expect(within(detail).getByRole("list", { name: "Check outcomes" })).toBeInTheDocument();
     expect(within(screen.getByRole("region", { name: "CI" })).queryByRole("link", { name: /All CI checks/ })).not.toBeInTheDocument();
+    // #1839: the pinned page has no Overview tab, so its Overview heading stays visible.
+    expect(screen.getByRole("heading", { level: 3, name: "Overview" })).not.toHaveClass("sr-only");
   });
 
   it("labels CI and friction unknown on a snapshot that lacks the sections", async () => { // invariant
@@ -1352,6 +1354,8 @@ describe("the Overview disclosures", () => {
     open(page({ snapshot: snapshot(over) }))
     mount()
     await screen.findByRole("group", { name: "Headline" })
+    // The tabbed Overview says Overview in its tab, so its heading is for assistive technology only.
+    expect(screen.getByRole("heading", { level: 3, name: "Overview" })).toHaveClass("sr-only")
     const content = body()
     expect(content).toHaveTextContent(text)
     const details = content.closest("details")

@@ -151,7 +151,7 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
       <Panel name="overview" show={tab}>
         {atTop}
         <CoverageLine snapshot={snapshot} note={recordingNote(snapshot)} />
-        <CampaignTiles snapshot={snapshot} teamWide={repositoryView} />
+        <CampaignTiles snapshot={snapshot} teamWide={repositoryView} hideTitle={tab !== "all"} />
         <CampaignSize size={snapshot.size} />
       </Panel>
       <Panel name="analysis" show={tab}>
