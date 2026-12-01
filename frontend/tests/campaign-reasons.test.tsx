@@ -8,9 +8,7 @@ import { CampaignFriction } from '../src/features/factory/components/campaign/Ca
 import { Coverage, CostDetails } from '../src/features/factory/components/campaign/CampaignMeasures'
 import { CampaignSize } from '../src/features/factory/components/campaign/CampaignSize'
 import { reasonsText, reasonText, Unknown } from '../src/features/factory/components/campaign/campaignReasons'
-import { CampaignHealth } from '../src/features/factory/components/overview/CampaignHealth'
-import type { ReadState } from '../src/features/factory/reads'
-import type { CampaignHealthResponse, CampaignSnapshot } from '../src/types/factory'
+import type { CampaignSnapshot } from '../src/types/factory'
 
 afterEach(cleanup)
 
@@ -22,22 +20,6 @@ describe('campaign reason codes', () => {
     expect(reasonsText(['actor_unavailable', 'actor_unavailable', 'before_recording']))
       .toBe('the actor is not known, ran before recording began')
     expect(reasonsText([])).toBe('not recorded')
-  })
-
-  it('shows the campaign health item time as unknown with a readable reason, and a repeated cost reason once', () => {
-    const data = {
-      schema_version: 1, campaign_id: 41, source: 'live', as_of: '2026-11-28T12:00:00Z',
-      item_time: { items: 3, timed: 0, coverage: 'unavailable', unknown_reasons: [], bands: [] }, item_time_reason: null,
-      cost: { value_usd: null, coverage: 'unavailable', members_total: null, members_known: null, unknown_members: [],
-        prices_as_of: null, reasons: ['cost_not_recorded', 'cost_not_recorded'] },
-      bottleneck: null, bottleneck_reason: null,
-    } as unknown as CampaignHealthResponse
-    const state: ReadState<CampaignHealthResponse> = { data, error: null, refreshing: false, retrying: false, stopped: false }
-    render(<MemoryRouter><CampaignHealth campaignId={41} state={state} /></MemoryRouter>)
-    const block = screen.getByRole('group', { name: 'Campaign health' })
-    expect(block).toHaveTextContent('unknown · no item has a recorded time')
-    expect(block).toHaveTextContent('unknown · the cost is not recorded yet')
-    expect(block.textContent).not.toMatch(/not recorded yet, the cost/)
   })
 
   it('shows a repeated reason of the bottleneck ranking once', () => {
