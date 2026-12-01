@@ -33,12 +33,16 @@ import { readVerifiers, useVerifiers, type Verifier } from "../useVerifiers";
 // Campaign snapshots use the same sections for live and frozen campaigns.
 
 const BAD = "This campaign does not exist.";
+// #1571 part 3: while the page asks to finish, the Finish control is in that prompt, not in the header.
+const promptsFinish = (data: CampaignPageResponse) =>
+  data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository";
+
 function Header({ data, onRefresh, picker, finish }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode; finish: boolean }) {
   const { campaign, snapshot } = data;
   const frozenSnapshot = data.source === "frozen" && data.scope?.kind !== "repository" ? snapshot : null;
   // #1502: Finish addresses the whole campaign, so it follows the view on screen: never while a repository is chosen,
   // resolving or failing, even though the header then describes the campaign-wide read.
-  const finishable = finish && campaign.status === "active" && data.scope?.kind !== "repository";
+  const finishable = finish && campaign.status === "active" && data.scope?.kind !== "repository" && !promptsFinish(data);
   const freezable = finish && campaign.status === "finishing" && data.scope?.kind !== "repository";  // #1541
   return (
     <header className="space-y-2">
@@ -190,7 +194,9 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
     <div className="space-y-7">
       <Header data={head} onRefresh={onRefresh} picker={around.picker} finish />
       {around.repository && <RepositoryNote repository={around.repository} />}
-      {data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository" && <FinishPrompt />}
+      {promptsFinish(data) && (
+        <FinishPrompt><CampaignFinish key={data.campaign.id} campaignId={data.campaign.id} onRefresh={onRefresh} /></FinishPrompt>
+      )}
       {data.finishing && data.campaign.status === "finishing" && data.scope?.kind !== "repository" && <FinishingStatus finishing={data.finishing} />}
       {notes}
       {state.error && (

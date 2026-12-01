@@ -327,6 +327,8 @@ describe("the five headline tiles", () => {
     const time = tile("Item time, dispatch to merge")
     expect(time).toHaveTextContent("38 min")
     expect(time).toHaveTextContent(/101-400 lines: unknown · delivery history missing · 0 of 1 timed/)
+    // #1571 part 3: one summary line gives each band's median or "unknown", and the details sit behind it.
+    expect(within(time).getByText("0-100 lines 38 min · 101-400 lines unknown").closest("details")).not.toHaveAttribute("open")
   })
 
   it("keeps every occupied band with its n and reason when no band has a timing", async () => { // invariant

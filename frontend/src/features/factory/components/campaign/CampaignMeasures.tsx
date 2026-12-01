@@ -26,20 +26,32 @@ export const Coverage = ({ coverage, surface = "tile" }: { coverage: string; sur
     >{coverage}</span>
   );
 
+/** The occupied bands of an item-time figure, in the order that the snapshot gives them. */
+const occupiedBands = (item: HealthItemTime) => item.bands.filter((row) => row.timed > 0 || row.items > 0);
+
+/** One line: the median of each occupied band, or "unknown" for a band with no timed item. Never zero. */
+// eslint-disable-next-line react-refresh/only-export-components
+export const bandSummary = (item: HealthItemTime) =>
+  occupiedBands(item)
+    .map((row) => `${row.band} lines ${row.median_seconds === null || row.timed === 0 ? "unknown" : formatDuration(row.median_seconds)}`)
+    .join(" · ");
+
 /**
  * The bands of an item-time figure: the median of each occupied band with its p85, its sample and its coverage; a band
  * with no timed item says why. `headline` is the size of the median. `fallbackReasons` are the item-level reasons that
- * a band without its own reason shows.
+ * a band without its own reason shows. `collapse` (#1571 part 3) shows one line of medians and puts the band details
+ * behind a disclosure; the item's coverage and reasons stay visible.
  */
-export function ItemTimeBands({ item, headline, surface, fallbackReasons = [], coverageBadge = false }: {
+export function ItemTimeBands({ item, headline, surface, fallbackReasons = [], coverageBadge = false, collapse = false }: {
   item: HealthItemTime;
   headline: "text-base" | "text-lg";
   surface: Surface;
   fallbackReasons?: string[];
   coverageBadge?: boolean;
+  collapse?: boolean;
 }) {
   const card = surface === "card";
-  const bands = item.bands.filter((row) => row.timed > 0 || row.items > 0);
+  const bands = occupiedBands(item);
   const unknownRow = (row: HealthItemTimeBand) => {
     const text = (
       <>
@@ -48,28 +60,36 @@ export function ItemTimeBands({ item, headline, surface, fallbackReasons = [], c
     );
     return card ? <span className="text-muted-foreground">{text}</span> : <Note>{text}</Note>;
   };
+  const list = (
+    <ul className="space-y-1">
+      {bands.map((row) => (
+        <li key={row.band} className={card ? "wrap-anywhere" : undefined}>
+          {row.median_seconds === null || row.timed === 0 ? (
+            // The card's unknown row keeps the card's text size; the tile's is a note.
+            unknownRow(row)
+          ) : (
+            <>
+              <strong className={headline}>{formatDuration(row.median_seconds)}</strong>{" "}
+              <span className="text-xs text-muted-foreground">median</span>
+              <Note>
+                {row.band} lines · p85 {row.p85_seconds === null ? "unknown" : formatDuration(row.p85_seconds)} · n = {row.timed}
+                {row.small_sample && " · small sample"}
+                {row.coverage !== "full" && ` · ${row.coverage}`}
+              </Note>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
   return (
     <>
-      <ul className="space-y-1">
-        {bands.map((row) => (
-          <li key={row.band} className={card ? "wrap-anywhere" : undefined}>
-            {row.median_seconds === null || row.timed === 0 ? (
-              // The card's unknown row keeps the card's text size; the tile's is a note.
-              unknownRow(row)
-            ) : (
-              <>
-                <strong className={headline}>{formatDuration(row.median_seconds)}</strong>{" "}
-                <span className="text-xs text-muted-foreground">median</span>
-                <Note>
-                  {row.band} lines · p85 {row.p85_seconds === null ? "unknown" : formatDuration(row.p85_seconds)} · n = {row.timed}
-                  {row.small_sample && " · small sample"}
-                  {row.coverage !== "full" && ` · ${row.coverage}`}
-                </Note>
-              </>
-            )}
-          </li>
-        ))}
-      </ul>
+      {collapse ? (
+        <details className="space-y-1">
+          <summary className="cursor-pointer text-sm font-medium wrap-anywhere">{bandSummary(item)}</summary>
+          {list}
+        </details>
+      ) : list}
       {item.coverage !== "full" && (
         <Note>
           {coverageBadge ? <Coverage coverage={item.coverage} /> : item.coverage}
