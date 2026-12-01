@@ -64,7 +64,10 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(paused[0]).toHaveTextContent("13 min");
     expect(paused[5]).toHaveTextContent("still paused at the snapshot");
     expect(flow.getByText(/Shaded spans mark when the team was paused/)).toBeInTheDocument();
-    // The eleven remaining markers are changes, each with enough items on both sides to be listed.
+    // The eleven remaining markers are changes, each with enough items on both sides to be listed. The list shows three
+    // of them until Show all opens it (#1848).
+    expect(within(flow.getByRole("list", { name: "Changes" })).getAllByRole("listitem")).toHaveLength(3);
+    fireEvent.click(flow.getByRole("button", { name: "Show all 11 changes" }));
     expect(within(flow.getByRole("list", { name: "Changes" })).getAllByRole("listitem")).toHaveLength(11);
     expect(flow.queryByText(/autonomy enabled/)).not.toBeInTheDocument();
   });
@@ -120,6 +123,30 @@ describe("before and after each change (#1565 item 8)", () => {
     fireEvent.click(flow.getByRole("button", { name: "Show all 4 changes" }));
     expect(listed()).toHaveLength(4);
     expect(flow.getByRole("button", { name: "Show fewer" })).toBeInTheDocument();
+  });
+
+  it("shows three changes by default, names what is hidden, and keeps focus on the button when Show all opens the list", async () => { // invariant
+    open(page((snapshot) => {
+      (snapshot.flow as Json).markers = [
+        ...[1, 2, 3, 4, 5, 6].map((hour) => marker(`2026-11-26T0${hour}:00:00`)),
+        marker("2026-11-26T07:00:00", { before: side(4) }),
+        marker("2026-11-26T08:00:00", { after: side(0) }),
+      ];
+    }));
+    mount();
+    const flow = await region("Flow");
+    const listed = () => within(flow.getByRole("list", { name: "Changes" })).getAllByRole("listitem");
+    expect(listed()).toHaveLength(3);
+    expect(flow.getByText("5 changes are hidden, 2 of them with fewer than 5 items on a side.")).toBeInTheDocument();
+    const button = flow.getByRole("button", { name: "Show all 8 changes" });
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    button.focus();
+    fireEvent.click(button);
+    expect(listed()).toHaveLength(8);
+    expect(button).toHaveFocus();
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(flow.getByRole("button", { name: "Show fewer" }));
+    expect(listed()).toHaveLength(3);
   });
 });
 

@@ -4,6 +4,7 @@ import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
+import v44 from '../../tests/fixtures/campaign/v44-campaign-page.json' with { type: 'json' }
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
 // top bottlenecks with their evidence. The snapshot route is mocked. The page reads recorded data only and applies nothing.
@@ -731,4 +732,20 @@ test('@active at 390 px the tab strip and the CI page work by keyboard with visi
   await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci$/)
   await expect(page.getByRole('list', { name: 'Required checks' })).toBeVisible()
   await expectKeyboardReachable(page, page.locator('main'), 3)
+})
+
+// #1571 part 7b (#1848): at 1440x900 on the v4.4 campaign the Analysis tab is at most about four screens, and Show all opens the
+// whole list of changes by keyboard with focus on the button.
+test('@active at 1440 px the Analysis tab is about four screens, and Show all opens the changes by keyboard', async ({ page }) => {
+  await open(page, 1440, 'light', v44)
+  await tabLink(page, 'Analysis').click()
+  const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
+  expect(screens, 'Analysis is at most 4.1 screens').toBeLessThanOrEqual(4.1)
+  const changes = page.getByRole('list', { name: 'Changes' }).getByRole('listitem')
+  await expect(changes).toHaveCount(3)
+  const showAll = page.getByRole('button', { name: /^Show all \d+ changes$/ })
+  await showAll.focus()
+  await page.keyboard.press('Enter')
+  await expect(changes).toHaveCount(11)
+  await expect(page.getByRole('button', { name: 'Show fewer' })).toBeFocused()
 })
