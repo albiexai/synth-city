@@ -95,6 +95,13 @@ async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(
     os.link(tmp_path / "linked-settings.json", home / ".claude" / "settings.json")
     (home / ".claude.json").write_text("{}")  # V2's fourth review: a private file stays private
     (home / ".claude.json").chmod(0o600)
+    # V1's fifth review: a replaced file keeps its group too (when the user belongs to a second group)
+    other_groups = [g for g in os.getgroups() if g != os.getgid()]
+    (home / "CLAUDE.md").write_text("old\n")
+    (home / "CLAUDE.md").chmod(0o640)
+    if other_groups:
+        os.chown(home / "CLAUDE.md", -1, other_groups[0])
+    shared_gid = (home / "CLAUDE.md").stat().st_gid
     manifest = {"created_at": "2026-12-01T00:00:00", "platform": "linux", "scope": "user", "contents": {"skills": [
         {"name": name, "path": name, "has_package_json": True, "has_install_script": True}
         for name in ("ok", "../../outside-skill", "linked", "a/b", ".")]}}
@@ -123,6 +130,10 @@ async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(
         user_id, project_id = (await db.scalars(__import__("sqlalchemy").select(Backup.id).order_by(Backup.id))).all()
         result = await BackupService(db).restore_backup(user_id, options=RestoreOptions(install_dependencies=True))
         no_project = await BackupService(db).restore_backup(project_id)
+        # V1's fifth review: a project path that runs through a link is refused, not followed
+        (home / "real-project").mkdir()
+        (home / "linked-project").symlink_to(home / "real-project")
+        via_link = await BackupService(db).restore_backup(project_id, project_path=str(home / "linked-project"))
         # V1's third review: a full backup made by this version restores its project files into the chosen project
         project = home / "proj"
         project.mkdir()
@@ -144,6 +155,10 @@ async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(
     # V1 review: a project backup with no chosen project restores nothing, never into the home directory
     assert not no_project.success and no_project.message.startswith("project_path_required")
     assert (tmp_path / "linked-settings.json").read_text() == "outside\n"
+    claude_md = (home / "CLAUDE.md").stat()
+    assert (claude_md.st_mode & 0o777, claude_md.st_gid) == (0o640, shared_gid)
+    assert not any((home / "real-project").iterdir())
+    assert via_link.files_restored == 0 and any("could not be written safely" in step for step in via_link.manual_steps)
     assert '"restored"' in (home / ".claude.json").read_text() and (home / ".claude.json").stat().st_mode & 0o777 == 0o600
     assert not restored_without and any("registered project" in step for step in without.manual_steps)
     assert with_project.success and (project / "CLAUDE.md").read_text() == "project memory\n"

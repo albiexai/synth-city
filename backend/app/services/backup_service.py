@@ -1,4 +1,5 @@
 """Service for managing configuration backups."""
+import errno
 import json
 import os
 import platform
@@ -109,18 +110,51 @@ def _restore_destination(target: Path, member: str) -> Tuple[Optional[Path], str
     return destination, ""
 
 
-def _write_member(base: Path, destination: Path, data: bytes) -> None:
+class RestoreRoot:
+    """A restore target folder, opened once by walking its authorized real path with no-follow (#1739 V1 review).
+
+    Each component from ``/`` is opened relative to its parent with ``O_NOFOLLOW``, so the handle names exactly the
+    real path that was authorized: a root or ancestor swapped for a link refuses the open instead of following it.
+    The handle is kept for the whole restore, and every write is made relative to it.
+    """
+
+    def __init__(self, authorized: Path, *, from_request: bool):
+        # A project root comes from the request: it is walked as given, never re-resolved, so a link anywhere in it
+        # fails closed (the folder it names could change between the authorization and this open). The scope
+        # user's home is not request input, and some systems keep it behind a link (/home -> /data/home), so it is
+        # walked by its real path.
+        given = os.path.abspath(os.path.expanduser(os.fspath(authorized)))
+        self.path = Path(given if from_request else os.path.realpath(given))
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            for part in self.path.parts[1:]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        except BaseException:
+            os.close(fd)
+            raise
+        self.fd = fd
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+
+def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
     """Write one restored file through verified directory handles (#1739 review, CodeQL alerts 24 and 25).
 
-    ``destination`` is the checked real path inside the real ``base``. Each parent folder is created and opened with
-    no-follow, so a directory swapped for a link after the check is refused. The file is written to a fresh temporary
-    name and atomically replaced into place, so an existing file is never truncated: a hard link or a link elsewhere
-    to the old file is left unchanged.
+    ``destination`` is the checked real path inside ``root``. Each parent folder is created and opened with
+    no-follow below the root handle, so a folder swapped for a link after the check is refused. The file is written
+    to a fresh temporary name and atomically replaced into place, so an existing file is never truncated and a hard
+    link elsewhere is unchanged. A replacement keeps the existing file's owner, group and ordinary permission bits
+    (never setuid, setgid or sticky); when the owner or group cannot be kept, the original stays and the member is
+    reported as skipped. A new file is private (0600).
     """
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    relative = destination.relative_to(base)
-    fd = os.open(base, flags)
+    relative = destination.relative_to(root.path)
+    fd = os.dup(root.fd)
     try:
         for part in relative.parts[:-1]:
             try:
@@ -131,17 +165,22 @@ def _write_member(base: Path, destination: Path, data: bytes) -> None:
             os.close(fd)
             fd = child
         name = relative.parts[-1]
-        # The replacement starts private (0600) and takes the existing file's mode, so a restore never widens a
-        # secret file such as ~/.claude.json (#1739 V2 review). A new file keeps 0600.
         try:
             existing = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            mode = existing.st_mode & 0o7777 if stat.S_ISREG(existing.st_mode) else 0o600
         except FileNotFoundError:
-            mode = 0o600
+            existing = None
+        if existing is not None and stat.S_ISREG(existing.st_mode):
+            mode, owner = existing.st_mode & 0o777, (existing.st_uid, existing.st_gid)
+        else:
+            mode, owner = 0o600, None
         temporary = f".{name}.synth-city-restore-{os.getpid()}-{os.urandom(4).hex()}"
         out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600, dir_fd=fd)
         try:
             with os.fdopen(out, "wb") as handle:
+                if owner is not None:
+                    current = os.fstat(handle.fileno())
+                    if (current.st_uid, current.st_gid) != owner:
+                        os.fchown(handle.fileno(), *owner)  # PermissionError: the original is kept (below)
                 os.fchmod(handle.fileno(), mode)
                 handle.write(data)
                 handle.flush()
@@ -1095,71 +1134,82 @@ class BackupService:
         result = RestoreResult(success=True, message="", dry_run=options.dry_run)
         manifest = self.get_manifest_from_backup(backup.file_path)
         project_prefix = self._full_backup_project_prefix(backup)
+        roots: Dict[str, RestoreRoot] = {}  # one verified handle per restore folder, kept for the restore
 
-        # Extract the archive
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            for member in zf.namelist():
-                # Skip manifest
-                if member == "manifest.json":
-                    continue
+        try:
+            # Extract the archive
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for member in zf.namelist():
+                    # Skip manifest
+                    if member == "manifest.json":
+                        continue
 
-                # Check selective restore
-                if options.selective_restore:
-                    if member not in options.selective_restore:
+                    # Check selective restore
+                    if options.selective_restore:
+                        if member not in options.selective_restore:
+                            result.files_skipped += 1
+                            continue
+
+                    # Skip skills if requested
+                    if options.skip_skills and ".claude/skills/" in member:
                         result.files_skipped += 1
                         continue
 
-                # Skip skills if requested
-                if options.skip_skills and ".claude/skills/" in member:
-                    result.files_skipped += 1
-                    continue
+                    # Skip plugins if requested
+                    if options.skip_plugins and ".claude/plugins/" in member:
+                        result.files_skipped += 1
+                        continue
 
-                # Skip plugins if requested
-                if options.skip_plugins and ".claude/plugins/" in member:
-                    result.files_skipped += 1
-                    continue
-
-                # Determine the full target path. Codebase audit 2026-11-30 (WS-3 CRIT-2): a member name that is
-                # absolute or uses .. or a symlink to leave the target is skipped, never written (Zip Slip).
-                # A full backup stores its project files under the project's home-relative path. They restore into
-                # the chosen registered project, never by the home allowlist (#1739 review).
-                member_base, member_name = target_path, member
-                if project_prefix and Path(member).parts[:len(project_prefix)] == project_prefix:
-                    if not project_path:
+                    # Determine the full target path. Codebase audit 2026-11-30 (WS-3 CRIT-2): a member name that is
+                    # absolute or uses .. or a symlink to leave the target is skipped, never written (Zip Slip).
+                    # A full backup stores its project files under the project's home-relative path. They restore into
+                    # the chosen registered project, never by the home allowlist (#1739 review).
+                    member_base, member_name = target_path, member
+                    if project_prefix and Path(member).parts[:len(project_prefix)] == project_prefix:
+                        if not project_path:
+                            result.files_skipped += 1
+                            result.manual_steps.append(
+                                f"Skipped {member!r}: it belongs to the backup's project; choose a registered project "
+                                "to restore the project files into.")
+                            continue
+                        member_base = Path(project_path)
+                        member_name = str(Path(*Path(member).parts[len(project_prefix):]))
+                    elif backup.scope == "full" and not project_prefix and not _restorable_path(Path(member)):
                         result.files_skipped += 1
                         result.manual_steps.append(
-                            f"Skipped {member!r}: it belongs to the backup's project; choose a registered project "
-                            "to restore the project files into.")
+                            f"Skipped {member!r}: this full backup does not record its project, so project files are "
+                            "not restored.")
                         continue
-                    member_base = Path(project_path)
-                    member_name = str(Path(*Path(member).parts[len(project_prefix):]))
-                elif backup.scope == "full" and not project_prefix and not _restorable_path(Path(member)):
-                    result.files_skipped += 1
-                    result.manual_steps.append(
-                        f"Skipped {member!r}: this full backup does not record its project, so project files are "
-                        "not restored.")
-                    continue
-                member_target, why = _restore_destination(member_base, member_name)
-                if member_target is None:
-                    result.files_skipped += 1
-                    result.manual_steps.append(f"Skipped {member!r}: {why}.")
-                    continue
+                    member_target, why = _restore_destination(member_base, member_name)
+                    if member_target is None:
+                        result.files_skipped += 1
+                        result.manual_steps.append(f"Skipped {member!r}: {why}.")
+                        continue
 
-                if options.dry_run:
+                    if options.dry_run:
+                        result.files_restored += 1
+                        continue
+
+                    # Extract the file through verified directory handles, atomically (#1739 review).
+                    with zf.open(member) as source:
+                        data = source.read()
+                    try:
+                        key = os.path.abspath(os.fspath(member_base))
+                        if key not in roots:
+                            roots[key] = RestoreRoot(Path(member_base), from_request=member_base == Path(project_path or "/nonexistent"))
+                        if Path(os.path.realpath(key)) != roots[key].path:
+                            raise OSError(errno.ELOOP, "the restore folder's path contains a link")
+                        _write_member(roots[key], member_target, data)
+                    except OSError as exc:
+                        result.files_skipped += 1
+                        result.manual_steps.append(f"Skipped {member!r}: it could not be written safely ({exc.strerror}).")
+                        continue
+
                     result.files_restored += 1
-                    continue
 
-                # Extract the file through verified directory handles, atomically (#1739 review).
-                with zf.open(member) as source:
-                    data = source.read()
-                try:
-                    _write_member(Path(os.path.realpath(member_base)), member_target, data)
-                except OSError as exc:
-                    result.files_skipped += 1
-                    result.manual_steps.append(f"Skipped {member!r}: it could not be written safely ({exc.strerror}).")
-                    continue
-
-                result.files_restored += 1
+        finally:
+            for root in roots.values():
+                root.close()
 
         # Handle dependency installation if requested
         if options.install_dependencies and not options.dry_run and manifest:
