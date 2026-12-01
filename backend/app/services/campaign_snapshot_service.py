@@ -1234,7 +1234,9 @@ def queued_before_dispatch(collected: retro_attempt_collector.TeamAttempts, memb
                            campaign_start: datetime, as_of: datetime, marker: datetime | None) -> list[QueuedInterval]:
     """Each member's queue before its first dispatch, which is where its item time starts (#1565), so the two never
     overlap. A member first dispatched before its admission (before the campaign) has no queue in it and is left out,
-    and so is one admitted after the cutoff. An earlier dispatch that the ledger may not hold makes it unknown."""
+    and so is one admitted after the cutoff. A row created after the cutoff is no evidence then (V1 review 176). The
+    first recorded dispatch is the first only when the ledger covers the item's whole life, from its creation; else
+    an earlier dispatch may be missing and the queue is unknown."""
     rows: dict[tuple[str, int], list[int]] = defaultdict(list)
     for item_id, key in collected.item_identity.items():
         if key in members:
@@ -1242,6 +1244,10 @@ def queued_before_dispatch(collected: retro_attempt_collector.TeamAttempts, memb
     found = []
     for key in sorted(members):
         ids = rows.get(key, [])
+        created = collected.item_created
+        if ids and all(item_id in created and created[item_id] > as_of for item_id in ids):
+            continue  # admitted only after the cutoff
+        ids = [item_id for item_id in ids if item_id not in created or created[item_id] <= as_of]
         readable = [item_id for item_id in ids if item_id in collected.item_created]
         if any(item_id in collected.unstable_items for item_id in ids):
             reason = "item_lifetime_changed_during_read"
@@ -1255,7 +1261,7 @@ def queued_before_dispatch(collected: retro_attempt_collector.TeamAttempts, memb
             end = collected.first_dispatched.get(item_id)
             if start > as_of or (end is not None and end < start):
                 continue
-            if marker is None or marker > start:
+            if marker is None or marker > collected.item_created[item_id]:
                 found.append(QueuedInterval(key, item_id, start, None, "no_forward_coverage_marker" if marker is None
                                             else "dispatch_before_instrumentation"))
             else:

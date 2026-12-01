@@ -394,13 +394,32 @@ async def test_an_item_still_queued_at_the_cutoff_is_open_and_not_in_the_median(
         1, 60 * MIN, 60 * MIN, 1, 0)
 
 
-async def test_a_queue_that_may_hide_an_earlier_dispatch_is_unknown(db, world):
-    await _recording(db, marker=_m(30))  # the ledger is complete only from 30 minutes in; admission was at 0
+# The ledger is complete only from the marker on. The item was created a day before the campaign and admitted at its
+# start: a marker after the admission, or one before it but after the creation (V1 review 176), may hide an earlier
+# dispatch, so the first one recorded may be a retry.
+@pytest.mark.parametrize("marker", [_m(30), T0 - timedelta(hours=12)], ids=["after_admission", "after_creation"])
+async def test_a_queue_that_may_hide_an_earlier_dispatch_is_unknown(db, world, marker):
+    await _recording(db, marker=marker)
     a = await _item(db, world, 10, nonce="nonce-a", launch=True)
     await _dispatch(db, a.id, 60, launch=a.launch_id)
     queued = (await _build(db, world, [10])).flow.queued
     assert (queued.items, queued.median_seconds, queued.unknown, queued.coverage) == (0, None, 1, "unavailable")
     assert "dispatch_before_instrumentation" in queued.unknown_reasons
+
+
+async def test_a_tracking_row_created_after_the_cutoff_leaves_a_known_queue_known(db, world):
+    """V1 review 176: a row that didn't exist at the cutoff is no evidence about the queue then."""
+    await _recording(db)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 180, launch=a.launch_id)
+    twin = TeamGithubScope(preset_id=world.team, repo_owner="O", repo_name="A1", repo_path="/twin", enabled=True)
+    db.add(twin)
+    await db.flush()
+    db.add(GithubWorkItem(scope_id=twin.id, issue_number=10, issue_title="I", issue_url="u/twin",
+                          github_updated_at=T0, dispatch_status="pending", created_at=_m(300)))
+    await db.flush()
+    queued = (await _build(db, world, [10], as_of=_m(240))).flow.queued
+    assert (queued.items, queued.median_seconds, queued.unknown, queued.coverage) == (1, 180 * MIN, 0, "full")
 
 
 async def test_a_recompute_of_a_v16_frozen_version_keeps_its_cutoff_and_adds_the_queue(db, world):
