@@ -21,6 +21,9 @@ const QUALIFIED = /^[^\s/]+\/[^\s[:]+(\[[^\]]+\])?:/;
 /** A link names a check by its identity. An older, bare name marks every check of that name. */
 const isLinked = (check: SnapshotCheckIdentity, linked?: string | null) =>
   Boolean(linked) && (QUALIFIED.test(linked!) ? checkIdentity(check) === linked : check.check_name === linked);
+/** The identity has no App ID, so two checks that differ only by App ID share it. The link then names several checks. */
+const isAmbiguous = (checks: SnapshotCheckIdentity[], linked?: string | null) =>
+  Boolean(linked) && QUALIFIED.test(linked!) && checks.filter((check) => isLinked(check, linked)).length > 1;
 
 const appText = (check: SnapshotCheckIdentity) =>
   `${check.repository} · ${check.app_slug ?? (check.app_id === null ? "Unknown app" : "Check app")}${check.app_id !== null ? ` · App ID ${check.app_id}` : ""}`;
@@ -105,9 +108,18 @@ function WorkflowRow({ workflow }: { workflow: Workflow }) {
 
 function CheckTimings({ checks, required, coverage, linked }: { checks: SnapshotCheckMeasure[]; required: boolean; coverage: string; linked?: string | null }) {
   const label = required ? "Required checks" : "Non-required checks";
+  // A qualified link that several checks share marks none of them: the page says so and leaves the choice to the reader.
+  const ambiguous = required && isAmbiguous(checks, linked);
+  const marked = (check: SnapshotCheckIdentity) => required && !ambiguous && isLinked(check, linked);
   return (
     <div className="space-y-2">
       <h4 className="text-sm font-semibold">{label}</h4>
+      {ambiguous && (
+        <p role="note" className="rounded border border-amber-500/60 p-3 text-sm wrap-anywhere">
+          The link names a check that {checks.filter((check) => isLinked(check, linked)).length} recorded checks share. Their App IDs differ,
+          and the link does not say which one. None is marked.
+        </p>
+      )}
       {checks.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           {coverage === "full" ? "No checks recorded in this group." : "Unknown · check records are incomplete."}
@@ -116,8 +128,8 @@ function CheckTimings({ checks, required, coverage, linked }: { checks: Snapshot
         <ul className="space-y-2" aria-label={label}>
           {!required && workflows(checks).map((workflow) => <WorkflowRow key={workflow.key} workflow={workflow} />)}
           {required && checks.map((check) => (
-            <li key={checkKey(check)} aria-current={isLinked(check, linked) ? "true" : undefined}
-              className={`space-y-2 border-t pt-3 ${isLinked(check, linked) ? "rounded border-2 border-primary/60 p-3" : ""}`}>
+            <li key={checkKey(check)} aria-current={marked(check) ? "true" : undefined}
+              className={`space-y-2 border-t pt-3 ${marked(check) ? "rounded border-2 border-primary/60 p-3" : ""}`}>
               <CheckName check={check} />
               <dl className={columns}>
                 <SnapshotSample label="Median runtime" sample={check.median_seconds} />

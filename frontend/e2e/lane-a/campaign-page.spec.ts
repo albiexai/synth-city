@@ -80,6 +80,12 @@ test('@active the page shows the header, the five tiles and the top three bottle
   await expect(page.getByRole('region', { name: "Agents' views" })).toContainText('No asks are available to display.')
   // #1571 part 4: the summary shows the flakiest check and links to the CI page; a required-check card links to its check there.
   await expect(page.getByRole('region', { name: 'CI' })).toContainText('Flakiest check')
+  await page.getByRole('region', { name: 'CI' }).getByRole('link', { name: 'All CI checks ›' }).click()
+  await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci$/)
+  await expect(page.getByRole('heading', { name: /^CI checks/ })).toBeVisible()
+  await expect(page.getByRole('list', { name: 'Required checks' })).toBeVisible()
+  await expect(page.getByRole('list', { name: 'Check outcomes' })).toBeVisible()
+  await page.goBack()
   await page.getByRole('region', { name: 'Top bottlenecks' }).getByRole('link', { name: 'Open this check in CI' }).first().click()
   await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci\?check=/)
   const required = page.getByRole('list', { name: 'Required checks' })

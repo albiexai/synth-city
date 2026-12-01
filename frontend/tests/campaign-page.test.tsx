@@ -675,15 +675,18 @@ describe("CI and friction", () => {
 
   // #1571 part 4: a bottleneck names a check by its identity, "owner/repo[app]:name". The CI page marks exactly the checks
   // of that identity: the name holds punctuation, two repositories can use one name, and an older bare name marks by name.
+  // Two App IDs under one identity are ambiguous: none is marked, and the page says so.
   it.each([
-    ["a qualified identity with punctuation", "org/app[build-app]:Compile: release", ["org/app"]],
-    ["the same name in the other repository", "org/web[build-app]:Compile: release", ["org/web"]],
-    ["a bare older name", "Compile: release", ["org/app", "org/web"]],
-    ["an identity that no check has", "org/app[other-app]:Compile: release", []],
-  ] as [string, string, string[]][])("marks the linked required check: %s", async (_name, linked, marked) => {
+    ["a qualified identity with punctuation", "org/app[build-app]:Compile: release", ["org/app"], false, false],
+    ["the same name in the other repository", "org/web[build-app]:Compile: release", ["org/web"], false, false],
+    ["a bare older name", "Compile: release", ["org/app", "org/web"], false, false],
+    ["an identity that no check has", "org/app[other-app]:Compile: release", [], false, false],
+    ["an identity that two App IDs share", "org/app[build-app]:Compile: release", [], true, true],
+  ] as [string, string, string[], boolean, boolean][])("marks the linked required check: %s", async (_name, linked, marked, twin, ambiguous) => {
     cleanup();
     resetFactoryReads();
-    const required = ["org/app", "org/web"].map((repository) => check({ repository, app_slug: "build-app", check_name: "Compile: release" }));
+    const required = ["org/app", "org/web", ...(twin ? ["org/app"] : [])].map((repository, index) =>
+      check({ repository, app_id: 100 + index, app_slug: "build-app", check_name: "Compile: release" }));
     open(page({ snapshot: snapshot({ ci: {
       observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
       required_checks: required, non_required_checks: [], slowest_required_check: null, check_outcomes: [],
@@ -695,6 +698,8 @@ describe("CI and friction", () => {
     const current = [...list.querySelectorAll('[aria-current="true"]')].map((item) => item.textContent ?? "");
     expect(current).toHaveLength(marked.length);
     marked.forEach((repository, index) => expect(current[index]).toContain(repository));
+    if (ambiguous) expect(screen.getByRole("note")).toHaveTextContent("None is marked");
+    else expect(screen.queryByRole("note")).not.toBeInTheDocument();
   });
 
   // #1571 part 4: a pinned snapshot has no CI page of its own, so its recorded per-check detail follows the summary, from
