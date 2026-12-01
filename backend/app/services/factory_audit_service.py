@@ -13,12 +13,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, literal, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import FactoryAuditEvent, FactoryContextKey
+
+if TYPE_CHECKING:
+    from app.services.github_pr_size import PullLineSize
 
 # Allowlisted value keys for before/after snapshots. Values outside this
 # allowlist are dropped at write time.
@@ -63,6 +66,7 @@ SAFE_VALUE_FIELDS = {
     "wait_pause_id",
     # #1238: the facts of a merged pull request, as GitHub reports them, and how it is known to have merged.
     "additions", "deletions", "changed_files", "commit_count", "merged_by", "merged_by_type", "merge_path",
+    "size_all_lines", "size_counted_lines", "size_excluded_lines", "size_filtered", "size_filter_reason",
 }
 
 # C10: typed, named fields for event-time snapshots. Values are primitive
@@ -794,7 +798,7 @@ async def due_pull_facts(
 
 
 async def record_pull_request_facts(
-    db: AsyncSession, *, scope_id: int, due: DuePullFacts, pull: dict[str, Any],
+    db: AsyncSession, *, scope_id: int, due: DuePullFacts, pull: dict[str, Any], line_size: PullLineSize | None = None,
 ) -> FactoryAuditEvent:
     """#1238: the facts of one merged pull request, once per scope lifetime and pull request.
 
@@ -831,6 +835,8 @@ async def record_pull_request_facts(
         "merge_path": path,
     }
     unknown = [name for name in values if values[name] is None]
+    if line_size is not None:
+        values.update(line_size.audit_values())
     fact = await record_event(
         db, event_kind=PULL_FACTS_KIND, source="github_watcher_service._record_due_pull_facts",
         occurred_at=datetime.utcnow(), fact_source="github_pull_request_merged",

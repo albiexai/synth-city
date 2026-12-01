@@ -9,12 +9,14 @@ from sqlalchemy.exc import OperationalError
 from app.api.v1 import campaigns as campaigns_api
 from app.api.v1 import factory as factory_api
 from app.config import settings
-from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey
+from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey, TeamGithubScope
+from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
+from app.services.github_client import GithubCommitSnapshot, GithubPullFile, GithubTreeEntry
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue, _stopped
 from tests.agent_teams.test_campaign_record import db as db
 from tests.agent_teams.test_campaign_record import world as world
-from tests.agent_teams.test_campaign_snapshot import _deliver
+from tests.agent_teams.test_campaign_snapshot import _deliver, _record_merge_fixture
 from tests.factory.test_factory_campaign_health import CUTOFF, START, _campaign, _finish, _snapshot
 from tests.factory.test_factory_campaign_health import client as client
 from tests.factory.test_factory_campaign_health import fresh_cache as fresh_cache
@@ -215,6 +217,68 @@ async def test_recompute_uses_version_ones_cutoff_after_finish(db, world, client
     in_scope = next(metric for metric in body["snapshot"]["metrics"] if metric["name"] == "issues_in_scope")
     assert in_scope["value"] is None and "membership_read_after_cutoff" in in_scope["unknown_reasons"]
     assert (await snapshots._first(db, campaign.id)).payload == original
+
+
+async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, world, client, monkeypatch):
+    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+    campaign = await campaigns.start(db, world.team, "milestone:v4.4", started_at=START,
+                                     actor={"actor_kind": "operator"})
+    original = _snapshot(campaign).model_dump(mode="json")
+    merged_at = CUTOFF - timedelta(hours=1)
+    head, tree, root_attrs, nested_attrs = (digit * 40 for digit in "abcd")
+    scope = await db.get(TeamGithubScope, world.scopes["a1"])
+    scope.size_exclusion_globs = ["subprojects/**"]
+    cases = {
+        42: [GithubPullFile("app/main.c", 30), GithubPullFile("frontend/package-lock.json", 2000)],
+        43: [GithubPullFile("src/generated.c", 45), GithubPullFile("src/keep.c", 11),
+             GithubPullFile("dependencies/external.c", 70), GithubPullFile("subprojects/demo/local.c", 44)],
+    }
+    for (repo, issue), number, at in [
+        (("a1", 1), 42, merged_at), (("a1", 2), 43, merged_at),
+        (("a2", 3), 44, CUTOFF + timedelta(hours=1)),
+    ]:
+        await _record_merge_fixture(db, world.items[(repo, issue)], observed_at=at, fact_time=at,
+                                    artifact=f"o/{repo}/pull/{number}")
+    await _finish(db, campaign, original)
+    github = FakeGithub(
+        milestones={"a1": [{"number": 7, "title": "v4.4"}], "a2": [{"number": 2, "title": "v4.4"}]},
+        milestone_issues={("a1", 7): [_issue("a1", n, "closed", milestone=7) for n in (1, 2)],
+                          ("a2", 2): [_issue("a2", 3, "closed", milestone=2)]},
+    )
+
+    async def get_pull(owner, repo, number):
+        assert (owner, repo) == ("o", "a1")
+        files = cases[number]
+        return {"number": number, "state": "closed", "merged": True, "merged_at": merged_at.isoformat() + "Z",
+                "base": {"repo": {"full_name": "o/a1"}}, "head": {"sha": head},
+                "changed_files": len(files), "additions": sum(file.lines for file in files), "deletions": 0}
+
+    github.get_pull = AsyncMock(side_effect=get_pull)
+    github.list_pull_files = AsyncMock(side_effect=lambda owner, repo, number, changed_files: cases[number])
+    github.get_commit_snapshot = AsyncMock(return_value=GithubCommitSnapshot(head, tree))
+    github.get_recursive_tree = AsyncMock(return_value={
+        path: GithubTreeEntry(path, "100644", "blob", sha) for path, sha in
+        [(".gitattributes", root_attrs), ("src/.gitattributes", nested_attrs)]
+    })
+    blobs = {root_attrs: b"src/*.c linguist-generated=true\ndependencies/* linguist-vendored\n",
+             nested_attrs: b"keep.c -linguist-generated\n"}
+    github.get_attribute_blob = AsyncMock(side_effect=lambda owner, repo, sha: blobs[sha])
+    monkeypatch.setattr(campaigns_api, "github_client", github)
+
+    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
+                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    assert result.status_code == 204, result.text
+    data = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
+    assert data["snapshot_version"] == 2 and data["snapshot"]["as_of"] == original["as_of"]
+    assert (await snapshots._first(db, campaign.id)).payload == original
+    size = data["snapshot"]["size"]
+    assert size["lines"]["median"] == 20.5 and size["lines"]["largest"] == 30
+    assert [(row["all_lines"], row["counted_lines"], row["excluded_lines"], row["filtered"])
+            for row in size["pull_line_sizes"]] == [(2030, 30, 2000, True), (170, 11, 159, True)]
+    bands = {band["band"]: band["items"] for band in data["snapshot"]["item_time"]["bands"]}
+    assert bands == {"0-100": 2, "101-400": 0, "over-400": 0, "unknown": 0}
+    assert {call.args for call in github.get_pull.await_args_list} == {("o", "a1", 42), ("o", "a1", 43)}
+    assert all(call.args == ("o", "a1", head) for call in github.get_commit_snapshot.await_args_list)
 
 
 @pytest.mark.parametrize("cutoff", [None, "unreadable"])

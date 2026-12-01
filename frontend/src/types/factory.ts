@@ -551,6 +551,14 @@ export type SnapshotSize = {
   unknown_prs: number;
   lines: SnapshotSizeMeasure;
   files: SnapshotSizeMeasure;
+  pull_line_sizes?: {
+    artifact: string;
+    all_lines: number | null;
+    counted_lines: number | null;
+    excluded_lines: number | null;
+    filtered: boolean;
+    reason: string | null;
+  }[] | null;
   team_size: number | null;
   team_size_basis: string;
   model_changes: number | null;

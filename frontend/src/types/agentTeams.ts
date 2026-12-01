@@ -457,6 +457,7 @@ export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
   test_suites?: RepositoryTestSuite[]
   review_causes?: string[]
   design_review?: RepositoryDesignReviewSettings
+  size_exclusion_globs?: string[]
   id: number
   preset_id: number
   repo_owner: string
@@ -500,6 +501,7 @@ export interface TeamGithubScopeInput {
   test_suites?: RepositoryTestSuite[]
   review_causes?: string[] | null
   design_review?: RepositoryDesignReviewSettings
+  size_exclusion_globs?: string[]
   repo_owner: string
   repo_name: string
   repo_path: string
