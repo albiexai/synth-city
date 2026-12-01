@@ -1317,11 +1317,16 @@ def test_head_review_tool_sends_an_explicit_verdict_and_binds_server_identity(mo
     assert shim.synth_city_record_head_review(19, "attempt", "a" * 40, "accepted", "Accepted at the exact head",
         "https://github.com/o/r/pull/5#pullrequestreview-2")["ok"]
     shim.synth_city_record_head_review(19, "attempt", "a" * 40, "changes_required", "Needs correction",
-        "https://github.com/o/r/pull/5#pullrequestreview-3")
-    assert [row[1] for row in calls] == ["/github-work-items/19/head-reviews"] * 2
-    assert [row[2]["json"]["verdict"] for row in calls] == ["accepted", "changes_required"]
-    for _, _, kwargs in calls:
-        assert set(kwargs["json"]) == {"dispatch_nonce", "head_sha", "verdict", "summary", "evidence_url"}
+        "https://github.com/o/r/pull/5#pullrequestreview-3", cause="missing or wrong test")
+    corrections = [{"review_kind": "head", "review_id": 8, "regression_test": "tests/test_input.py"}]
+    shim.synth_city_record_head_review(19, "attempt", "b" * 40, "accepted", "Verified fix",
+        "https://github.com/o/r/pull/5#pullrequestreview-4", corrections=corrections)
+    assert [row[1] for row in calls] == ["/github-work-items/19/head-reviews"] * 3
+    assert [row[2]["json"]["verdict"] for row in calls] == ["accepted", "changes_required", "accepted"]
+    base = {"dispatch_nonce", "head_sha", "verdict", "summary", "evidence_url"}
+    assert [set(row[2]["json"]) for row in calls] == [base, base | {"cause"}, base | {"corrections"}]
+    assert calls[1][2]["json"]["cause"] == "missing or wrong test"
+    assert calls[2][2]["json"]["corrections"] == corrections
     import inspect
     assert inspect.signature(shim.synth_city_record_head_review).parameters["verdict"].default is inspect.Parameter.empty
 
@@ -1353,7 +1358,7 @@ def test_scope_amendment_and_negative_review_tools_bind_server_identity(monkeypa
         ["src/test.py"], ["edit_tests", "push_pr_head", "request_verification"], ["pytest -q"],
         ["No live factory"], 1, {}, "lease")["ok"]
     shim.synth_city_record_revision_review(19, 2, "attempt", "a" * 40, "Needs correction",
-        "https://github.com/o/r/pull/5#pullrequestreview-1")
+        "https://github.com/o/r/pull/5#pullrequestreview-1", cause="wrong result or data")
     shim.synth_city_withdraw_revision_review(19, 3, "attempt")
     shim.synth_city_end_submitted_revision(19, 3, "attempt", "Current negative review settled")
     shim.synth_city_record_revision_review(19, 2, "attempt", "a" * 40, "Accepted at the exact head",
@@ -1364,6 +1369,7 @@ def test_scope_amendment_and_negative_review_tools_bind_server_identity(monkeypa
         "/github-work-items/19/submitted-revision/end", "/github-work-items/19/revision-reviews",
         "/github-work-items/19/submitted-revision/settle-accepted"]
     assert calls[1][2]["json"]["verdict"] == "changes_required" and calls[4][2]["json"]["verdict"] == "accepted"
+    assert calls[1][2]["json"]["cause"] == "wrong result or data"
     assert calls[0][2]["json"]["phase"] == "implementation"
     for _, _, kwargs in calls:
         assert not {"owner_member_id", "reviewer_member_id", "leader_member_id", "origin_kind"} & kwargs["json"].keys()

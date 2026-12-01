@@ -125,6 +125,7 @@ function scopeToInput(scope: TeamGithubScope): TeamGithubScopeInput {
   return {
     repo_owner: scope.repo_owner,
     test_suites: scope.test_suites,
+    review_causes: scope.review_causes,
     repo_name: scope.repo_name,
     repo_path: scope.repo_path,
     dispatch_label: scope.dispatch_label,
@@ -195,9 +196,11 @@ export function ScopeDialog({
     setSaving(true)
     setErrorMessage(null)
     try {
+      const causes = form.review_causes?.map((cause) => cause.trim()).filter(Boolean)
       const input: TeamGithubScopeInput = {
         ...form,
         test_suites: form.test_suites && normalizeTestSuites(form.test_suites),
+        review_causes: causes?.length ? causes : null,
         design_review: {
           reference_heading: design.reference_heading.trim(),
           reference_label: design.reference_label?.trim() || null,
@@ -227,8 +230,8 @@ export function ScopeDialog({
         const changes = Object.fromEntries(
           Object.entries(input).filter(([key, value]) => key === 'test_suites'
             ? !sameTestSuites(input.test_suites, original.test_suites)
-            : key === 'design_review'
-              ? JSON.stringify(value) !== JSON.stringify(original.design_review)
+            : key === 'design_review' || key === 'review_causes'
+              ? JSON.stringify(value ?? null) !== JSON.stringify(original[key] ?? null)
               : value !== original[key as keyof TeamGithubScopeInput])
         ) as TeamGithubScopeUpdate
         if (Object.keys(changes).length > 0) await onSave(changes)
@@ -481,6 +484,16 @@ export function ScopeDialog({
           <p className="text-xs text-muted-foreground md:col-span-2">Disable to pause this repo without deleting it. The team&apos;s Autonomy switch must also be on.</p>
         </div>
         <TestSuiteEditor suites={form.test_suites} onChange={(test_suites) => update({ test_suites })} disabled={saving} />
+        <div className="space-y-2">
+          <Label htmlFor="review-causes">Blocking review causes</Label>
+          <Textarea id="review-causes" aria-describedby="review-causes-hint"
+            value={form.review_causes?.join('\n') ?? ''}
+            onChange={(event) => update({ review_causes: event.target.value.split('\n') })}
+            disabled={saving} />
+          <p id="review-causes-hint" className="text-sm text-muted-foreground">
+            Enter one cause per line. Clear the list to restore the defaults.
+          </p>
+        </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(null)}>Cancel</Button>
           <Button

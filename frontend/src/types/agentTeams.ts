@@ -455,6 +455,7 @@ export const DEFAULT_REPOSITORY_DESIGN_REVIEW: RepositoryDesignReviewSettings = 
 
 export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
   test_suites?: RepositoryTestSuite[]
+  review_causes?: string[]
   design_review?: RepositoryDesignReviewSettings
   id: number
   preset_id: number
@@ -497,6 +498,7 @@ export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
 
 export interface TeamGithubScopeInput {
   test_suites?: RepositoryTestSuite[]
+  review_causes?: string[] | null
   design_review?: RepositoryDesignReviewSettings
   repo_owner: string
   repo_name: string

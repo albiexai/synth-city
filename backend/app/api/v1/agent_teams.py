@@ -498,6 +498,8 @@ def _scope_auth_configured(scope: TeamGithubScope) -> bool:
 def _scope_response(
     scope: TeamGithubScope, auto_merges_last_24h: int | None = None
 ) -> TeamGithubScopeResponse:
+    from app.services.github_review_causes import effective_review_causes
+
     return TeamGithubScopeResponse(
         id=scope.id,
         preset_id=scope.preset_id,
@@ -510,6 +512,7 @@ def _scope_response(
         review_hold_label=scope.review_hold_label,
         delivery_policy=scope_policy(scope),
         test_suites=scope.test_suites or [],
+        review_causes=effective_review_causes(scope),
         design_review=GithubDesignReviewSettings.model_validate(scope.design_review or {}),
         delivery_policy_revision=scope.delivery_policy_revision,
         github_auth_mode=scope.github_auth_mode,
@@ -736,7 +739,8 @@ _SCOPE_CONFIGURATION_FIELDS = (
     *TeamGithubScopeSafetyBounds.model_fields,
     "merge_check_wait_minutes", "effort_extension_cap_minutes", "effort_extension_cap_percent",
     "preset_id", "repo_owner", "repo_name", "repo_path", "dispatch_label", "design_label", "design_review",
-    "merge_policy", "review_hold_label", "test_suites", "max_approval_rounds", "max_concurrent_dispatched", "max_verification_retries",
+    "merge_policy", "review_hold_label", "test_suites", "review_causes", "max_approval_rounds",
+    "max_concurrent_dispatched", "max_verification_retries",
     "max_auto_merges_per_day", "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "base_ref",
     "builds_out_of_tree", "build_dir_template",
     "build_command_hint", "max_build_parallelism", "github_auth_mode", "github_app_installation_id",
@@ -841,6 +845,8 @@ def _apply_scope_create(
         scope.merge_policy = request.merge_policy
     if "test_suites" in request.model_fields_set:
         scope.test_suites = [suite.model_dump(mode="json") for suite in request.test_suites]
+    if "review_causes" in request.model_fields_set:
+        scope.review_causes = request.review_causes
     if "design_review" in request.model_fields_set:
         scope.design_review = request.design_review.model_dump(mode="json") if request.design_review else None
     if "review_hold_label" in request.model_fields_set:
@@ -4216,7 +4222,8 @@ async def record_github_revision_review(item_id: int, request: GithubRevisionRev
         fact = await record_revision_review(db, item, revision_number=request.revision,
             dispatch_nonce=request.dispatch_nonce, head_sha=request.head_sha,
             reviewer_member_id=session.member_id, verdict=request.verdict, summary=request.summary,
-            evidence_url=request.evidence_url, actor=_session_actor(session))
+            evidence_url=request.evidence_url, actor=_session_actor(session),
+            cause=request.cause, corrections=request.corrections)
         return _revision_review_response(fact)
     except GithubApprovalError as exc:
         await db.rollback()
@@ -4322,6 +4329,7 @@ async def get_github_review_binding(item_id: int, session: MailAgentSession | No
     nonce is private: it is returned to the reviewer only and must never be published.
     """
     from app.services.github_head_acceptance_service import current_reviewer
+    from app.services.github_review_causes import blocking_reviews, effective_review_causes
     if session is None:
         raise HTTPException(status_code=401, detail='session_token_required')
     require_session_slot(session)
@@ -4344,7 +4352,8 @@ async def get_github_review_binding(item_id: int, session: MailAgentSession | No
         comparison = None
     return GithubReviewBindingResponse(work_item_id=item.id, pr_number=fresh.pr_number,
         dispatch_nonce=fresh.dispatch_nonce, active_scope_revision=fresh.active_scope_revision,
-        initial_path_comparison=comparison)
+        initial_path_comparison=comparison, review_causes=effective_review_causes(scope),
+        blocking_reviews=await blocking_reviews(db, fresh))
 
 
 @router.post('/github-work-items/{item_id}/head-reviews', response_model=GithubHeadReviewResponse)
@@ -4361,7 +4370,8 @@ async def record_github_head_review(item_id: int, request: GithubHeadReviewCreat
     try:
         fact = await record_head_review(db, item, dispatch_nonce=request.dispatch_nonce, head_sha=request.head_sha,
             reviewer_member_id=session.member_id, verdict=request.verdict, summary=request.summary,
-            evidence_url=request.evidence_url, actor=_session_actor(session))
+            evidence_url=request.evidence_url, actor=_session_actor(session),
+            cause=request.cause, corrections=request.corrections)
         return GithubHeadReviewResponse(**{key: getattr(fact, key) for key in GithubHeadReviewResponse.model_fields})
     except GithubApprovalError as exc:
         await db.rollback()

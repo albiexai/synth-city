@@ -1234,6 +1234,34 @@ async def test_legacy_scope_defaults_preserve_custom_settings_on_repeat_migratio
 
 
 @pytest.mark.asyncio
+async def test_review_cause_migration_preserves_legacy_verdicts_and_snapshots_on_repeat():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("CREATE TABLE team_github_scopes (id INTEGER PRIMARY KEY)"))
+            await conn.execute(text("INSERT INTO team_github_scopes VALUES (1)"))
+            tables = ("github_head_reviews", "github_revision_reviews")
+            for table in tables:
+                await conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, "
+                                        "work_item_id INTEGER NOT NULL, verdict VARCHAR NOT NULL)"))
+                await conn.execute(text(f"INSERT INTO {table} VALUES (1, 7, 'changes_required')"))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == (None,)
+            await conn.execute(text("UPDATE team_github_scopes SET review_causes='[\"Test gap\"]'"))
+            for table in tables:
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                assert (await conn.execute(query)).one() == ("changes_required", None, None, None, None)
+                await conn.execute(text(f"UPDATE {table} SET cause='Test gap', cause_options='[\"Test gap\"]'"))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == ('["Test gap"]',)
+            for table in tables:
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                assert (await conn.execute(query)).one() == ("changes_required", "Test gap", '["Test gap"]', None, None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_pr2_base_migration_does_not_invent_historical_attempt_identity():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:

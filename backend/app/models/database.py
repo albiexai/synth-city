@@ -280,6 +280,7 @@ class TeamGithubScope(Base):
     design_review: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     merge_policy: Mapped[str] = mapped_column(String, default="human", nullable=False)
     review_hold_label: Mapped[str | None] = mapped_column(String, nullable=True)
+    review_causes: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     delivery_policy: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}", nullable=False)
     # Legacy seeds can omit optional suite configuration. The scope API exposes an empty list in that case.
     test_suites: Mapped[list[dict] | None] = mapped_column(JSON, default=list, server_default="[]")
@@ -1234,7 +1235,14 @@ class GithubAttemptScopeRevision(Base):
     )
 
 
-class GithubRevisionReview(Base):
+class GithubReviewCauseColumns:
+    cause: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    cause_options: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    corrected_head_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    regression_test: Mapped[str | None] = mapped_column(String(400), nullable=True)
+
+
+class GithubRevisionReview(GithubReviewCauseColumns, Base):
     """Authenticated revision verdict bound to its watched PR head."""
 
     __tablename__ = "github_revision_reviews"
@@ -1256,7 +1264,7 @@ class GithubRevisionReview(Base):
     settlement_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
-class GithubHeadReview(Base):
+class GithubHeadReview(GithubReviewCauseColumns, Base):
     """Authenticated reviewer verdict bound to one PR head; the auto-merge gate reads it.
 
     It grants no source authority. A newer fact for the same work item, nonce, PR and head supersedes older ones.

@@ -2142,7 +2142,73 @@ class GithubScopeAmendmentCreate(GithubContinuationProposalCreate):
     withdrawn_paths: List[str] = Field(default_factory=list, max_length=64)
 
 
-class GithubRevisionReviewCreate(BaseModel):
+DEFAULT_REVIEW_CAUSES = (
+    "acceptance not met",
+    "missing or wrong test",
+    "wrong result or data",
+    "unsafe change (security, data loss)",
+    "regression from a later commit",
+    "plan or scope incomplete",
+    "claim the code does not support",
+    "other",
+)
+
+
+def _review_cause_name(value: str) -> str:
+    if any(ord(char) < 32 or ord(char) == 127 for char in value) or not value.strip():
+        raise ValueError("A review cause must be a nonempty single line.")
+    return value.strip()
+
+
+def _distinct_review_causes(values: list[str]) -> list[str]:
+    if len({value.casefold() for value in values}) != len(values):
+        raise ValueError("Review causes must be distinct.")
+    return values
+
+
+ReviewCauseName = Annotated[str, Field(min_length=1, max_length=120), AfterValidator(_review_cause_name)]
+ReviewCauseList = Annotated[list[ReviewCauseName], Field(min_length=1, max_length=32),
+                           AfterValidator(_distinct_review_causes)]
+
+
+class GithubReviewCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_kind: Literal["head", "revision"]
+    review_id: int = Field(gt=0)
+    regression_test: str | None = Field(default=None, max_length=400)
+
+    @field_validator("regression_test")
+    @classmethod
+    def _repository_relative(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        path, separator, test = value.strip().partition("::")
+        if (any(ord(char) < 32 or ord(char) == 127 for char in value) or "\\" in path or ":" in path
+                or any(part.lower() in {"", ".", "..", ".git"} for part in path.split("/"))
+                or separator and not test.strip()):
+            raise ValueError("Use a repository-relative regression test path.")
+        return value.strip()
+
+
+class GithubReviewCauseRequest(BaseModel):
+    cause: ReviewCauseName | None = None
+    corrections: list[GithubReviewCorrection] = Field(default_factory=list, max_length=32)
+
+
+class GithubReviewCauseResponse(BaseModel):
+    cause: str | None = None
+    cause_options: list[str] | None = None
+    corrected_head_sha: str | None = None
+    regression_test: str | None = None
+
+    @computed_field
+    @property
+    def cause_label(self) -> str:
+        return self.cause or "cause not recorded"
+
+
+class GithubRevisionReviewCreate(GithubReviewCauseRequest):
     dispatch_nonce: str = Field(min_length=1)
     revision: int = Field(ge=1)
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
@@ -2151,7 +2217,7 @@ class GithubRevisionReviewCreate(BaseModel):
     verdict: str = Field(default="changes_required", pattern=r"^(changes_required|accepted)$")
 
 
-class GithubHeadReviewCreate(BaseModel):
+class GithubHeadReviewCreate(GithubReviewCauseRequest):
     """An explicit reviewer verdict for the exact current head of a work item's PR; the verdict has no default."""
 
     dispatch_nonce: str = Field(min_length=1)
@@ -2173,6 +2239,12 @@ class InitialPathComparison(BaseModel):
     note: str | None
 
 
+class GithubBlockingReview(GithubReviewCauseResponse):
+    review_id: int
+    review_kind: Literal["head", "revision"]
+    head_sha: str
+
+
 class GithubReviewBindingResponse(BaseModel):
     """Current reviewer binding and optional first-plan comparison. Never a lease token."""
     work_item_id: int
@@ -2180,9 +2252,11 @@ class GithubReviewBindingResponse(BaseModel):
     dispatch_nonce: str
     active_scope_revision: int
     initial_path_comparison: InitialPathComparison | None = Field(default=None, exclude_if=lambda value: value is None)
+    review_causes: list[str] = Field(default_factory=lambda: list(DEFAULT_REVIEW_CAUSES))
+    blocking_reviews: list[GithubBlockingReview] = Field(default_factory=list)
 
 
-class GithubHeadReviewResponse(BaseModel):
+class GithubHeadReviewResponse(GithubReviewCauseResponse):
     id: int
     work_item_id: int
     pr_number: int
@@ -2206,7 +2280,7 @@ class GithubSubmittedRevisionEnd(GithubRevisionReviewWithdraw):
     reason: str = Field(min_length=1, max_length=12000)
 
 
-class GithubRevisionReviewResponse(BaseModel):
+class GithubRevisionReviewResponse(GithubReviewCauseResponse):
     id: int
     work_item_id: int
     revision_id: int
@@ -2998,6 +3072,7 @@ class TeamGithubScopeCreate(BaseModel):
     repo_name: str
     repo_path: str
     test_suites: RepositoryTestSuites = Field(default_factory=list)
+    review_causes: ReviewCauseList | None = None
     dispatch_label: str = "albiex-synth-city-ready"
     design_label: str = "albiex-synth-city-design"
     design_review: GithubDesignReviewSettings = Field(default_factory=GithubDesignReviewSettings)
@@ -3030,6 +3105,7 @@ class TeamGithubScopeUpdate(BaseModel):
     repo_name: Optional[str] = None
     repo_path: Optional[str] = None
     test_suites: RepositoryTestSuites = Field(default_factory=list)
+    review_causes: ReviewCauseList | None = None
     dispatch_label: Optional[str] = None
     design_label: Optional[str] = None
     design_review: GithubDesignReviewSettings | None = None
@@ -3108,6 +3184,7 @@ class TeamGithubScopeResponse(TeamGithubScopeSafetyBounds):
     repo_name: str
     repo_path: str
     test_suites: RepositoryTestSuites = Field(default_factory=list)
+    review_causes: list[str] = Field(default_factory=lambda: list(DEFAULT_REVIEW_CAUSES))
     dispatch_label: str
     design_label: str
     design_review: GithubDesignReviewSettings = Field(default_factory=GithubDesignReviewSettings)

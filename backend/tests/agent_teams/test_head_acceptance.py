@@ -22,6 +22,7 @@ from app.models.database import (
     GithubRequiredCheckWatch,
     MailTeamMember,
 )
+from app.models.schemas import DEFAULT_REVIEW_CAUSES
 from app.services import github_head_acceptance_service as acceptance
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_client import github_client
@@ -106,6 +107,64 @@ async def test_scope_verifier_roles_change_head_eligibility_without_allowing_the
     await db.commit()
     with pytest.raises(GithubApprovalError, match="current_independent_reviewer_required"):
         await case.record(HEAD_A, member=reviewer)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_blocking_head_review_keeps_its_causes_and_links_the_confirmed_correction(db, monkeypatch):
+    from app.models.schemas import GithubHeadReviewResponse, GithubReviewCorrection
+    from app.services.github_review_causes import blocking_reviews
+
+    case = await make_case(db, monkeypatch)
+    legacy = GithubHeadReview(
+        work_item_id=case.item.id, dispatch_nonce=case.item.dispatch_nonce, pr_number=case.item.pr_number,
+        head_sha="d" * 40, reviewer_member_id=case.verifier.id, verdict="changes_required",
+        summary="Earlier finding", evidence_url=EVIDENCE,
+    )
+    db.add(legacy)
+    case.scope.review_causes = ["Missing boundary case", "Incorrect data"]
+    await db.commit()
+    assert GithubHeadReviewResponse.model_validate(legacy, from_attributes=True).cause_label == "cause not recorded"
+    finding = await case.record(HEAD_A, verdict="changes_required", cause="Missing boundary case")
+    finding_id = finding.id
+    assert finding.cause == "Missing boundary case"
+    assert finding.cause_options == ["Missing boundary case", "Incorrect data"]
+
+    case.scope.review_causes = ["Updated cause"]
+    await db.commit()
+    replay = await case.record(HEAD_A, verdict="changes_required", cause="Missing boundary case")
+    assert replay.id == finding_id and replay.cause_options == ["Missing boundary case", "Incorrect data"]
+    with pytest.raises(GithubApprovalError, match="review_cause_not_in_scope"):
+        await case.record(HEAD_A, verdict="changes_required", cause="other")
+    for row in (case.scope, case.item, case.verifier, finding, legacy):
+        await db.refresh(row)
+    assert finding.status == "active"
+    waiting = {row.review_id: row for row in await blocking_reviews(db, case.item)}
+    assert waiting[legacy.id].cause_label == "cause not recorded"
+    assert waiting[finding_id].cause_options == ["Missing boundary case", "Incorrect data"]
+
+    case.move_head(HEAD_B)
+    correction = GithubReviewCorrection(review_kind="head", review_id=finding_id)
+    unrelated = GithubReviewCorrection(review_kind="head", review_id=999999)
+    with pytest.raises(GithubApprovalError, match="review_correction_not_in_attempt"):
+        await case.record(HEAD_B, corrections=[correction, unrelated])
+    for row in (case.scope, case.item, case.verifier, finding, legacy):
+        await db.refresh(row)
+    assert finding.corrected_head_sha is None
+    accepted = await case.record(HEAD_B, corrections=[correction])
+    assert finding.corrected_head_sha == HEAD_B and finding.regression_test is None
+    correction = correction.model_copy(update={"regression_test": "tests/test_data.py::test_boundary"})
+    replay = await case.record(HEAD_B, corrections=[correction])
+    assert replay.id == accepted.id and finding.regression_test == "tests/test_data.py::test_boundary"
+    assert finding.cause == "Missing boundary case" and finding.cause_options == ["Missing boundary case", "Incorrect data"]
+    assert finding_id not in {row.review_id for row in await blocking_reviews(db, case.item)}
+    assert legacy.corrected_head_sha is None
+
+    case.move_head("c" * 40)
+    with pytest.raises(GithubApprovalError, match="review_correction_conflict"):
+        await case.record("c" * 40, corrections=[correction])
+    await db.refresh(finding)
+    assert finding.corrected_head_sha == HEAD_B and finding.regression_test == "tests/test_data.py::test_boundary"
 
 
 @pytest.mark.invariant
@@ -666,7 +725,8 @@ async def test_the_gate_reports_a_mismatch_between_the_operation_identity_and_th
 
 from tests.agent_teams.test_scope_amendments import healthy_attempt, submitted_attempt  # noqa: E402,F401
 
-BINDING_KEYS = {"work_item_id", "pr_number", "dispatch_nonce", "active_scope_revision"}
+DEFAULT_CAUSE_BINDING = {"review_causes": list(DEFAULT_REVIEW_CAUSES), "blocking_reviews": []}
+BINDING_KEYS = {"work_item_id", "pr_number", "dispatch_nonce", "active_scope_revision", *DEFAULT_CAUSE_BINDING}
 
 
 async def _binding(item_id, session, db):
@@ -689,7 +749,7 @@ async def test_the_current_verifier_reads_exactly_the_review_binding(db, monkeyp
     binding = await _binding(case.item.id, FakeSession(case.verifier), db)
     assert set(binding) == BINDING_KEYS
     assert binding == {"work_item_id": case.item.id, "pr_number": 5, "dispatch_nonce": "nonce-1",
-                       "active_scope_revision": case.item.active_scope_revision}
+                       "active_scope_revision": case.item.active_scope_revision, **DEFAULT_CAUSE_BINDING}
 
 
 @pytest.mark.invariant
@@ -787,7 +847,7 @@ async def test_the_reviewer_named_on_the_current_watch_reads_exactly_the_binding
     a = submitted_attempt
     binding = await _binding(a.item.id, _reviewer_session(a), db)
     assert binding == {"work_item_id": a.item.id, "pr_number": 5, "dispatch_nonce": a.item.dispatch_nonce,
-                       "active_scope_revision": a.revision.revision}
+                       "active_scope_revision": a.revision.revision, **DEFAULT_CAUSE_BINDING}
     assert "lease" not in str(binding) and a.workspace.lease_token not in str(binding)
 
 
@@ -836,7 +896,7 @@ async def _check_the_named_reviewer_gets_the_first_plan_comparison_only_for_the_
 
     binding = await _binding(item.id, _reviewer_session(a), db)
     expected = {"work_item_id": item.id, "pr_number": 5, "dispatch_nonce": item.dispatch_nonce,
-                "active_scope_revision": 0}
+                "active_scope_revision": 0, **DEFAULT_CAUSE_BINDING}
     if stale is None:
         expected["initial_path_comparison"] = comparison
     assert binding == expected
