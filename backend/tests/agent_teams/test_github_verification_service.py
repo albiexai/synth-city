@@ -3750,6 +3750,60 @@ async def test_required_jobs_succeed_on_exact_candidate_before_promotion(db):
     assert item.dispatch_status == "ready_for_review" and item.last_verified_sha == "sha"
 
 
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_named_required_success_promotes_with_non_required_failures(db):
+    scope = await _scope(db)
+    slot, member = await _owner(db, scope)
+    item = await _item(
+        db, scope, dispatch_status="verifying", pr_number=5, owner_slot_id=slot.id,
+        delivery_policy={"required_checks": [{"name": "Full project tests"}]},
+    )
+    await db.commit()
+    required = {"name": "Full project tests", "head_sha": "sha", "app": {"slug": "github-actions"},
+                "status": "completed", "conclusion": "success"}
+    client = _Client(check_runs=[
+        required,
+        dict(required, name="CodeQL", conclusion="failure"),
+        dict(required, name="Advisory lint", status="in_progress", conclusion=None),
+        dict(required, app={"slug": "other-app"}, conclusion="failure"),
+        dict(required, head_sha="old", conclusion="failure"),
+    ])
+
+    await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    assert item.dispatch_status == "ready_for_review"
+    assert item.last_verified_sha == "sha" and item.retry_count == 0
+    assert "CodeQL" in item.status_note and "non-blocking" in item.status_note
+    notices = (await db.scalars(select(MailMessage).where(
+        MailMessage.recipient_member_id == member.id))).all()
+    assert any("CodeQL" in notice.body_markdown and "non-blocking" in notice.body_markdown for notice in notices)
+    assert await github_verification_service._head_is_green(scope, client, "sha", item=item)
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["required", "legacy"])
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_blocking_check_failure_charges_the_head_once(db, named):
+    scope = await _scope(db)
+    item = await _item(
+        db, scope, dispatch_status="verifying", pr_number=5,
+        delivery_policy={"required_checks": [{"name": "Full project tests"}] if named else []},
+    )
+    await db.commit()
+    client = _Client(check_runs=[{
+        "name": "Full project tests", "head_sha": "sha", "app": {"slug": "github-actions"},
+        "status": "completed", "conclusion": "failure",
+    }])
+
+    for _ in range(2):
+        await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    assert item.dispatch_status == "dispatched"
+    assert item.last_verified_sha == "sha" and item.retry_count == 1
+    assert "Full project tests" in item.status_note
+
+
 @pytest.mark.parametrize("phase", ["diagnostic", "implementation"])
 @pytest.mark.asyncio
 @pytest.mark.invariant
