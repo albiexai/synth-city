@@ -55,6 +55,7 @@ from app.models.database import (
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubCheckRunHistory,
+    GithubCommitStatusHistory,
     GithubHeadReview,
     GithubOwnerObservationPause,
     GithubRequiredCheckRecipient,
@@ -81,6 +82,7 @@ from app.services.github_rate_limit_history import campaign_rate_limit_time
 from app.services.retro_bottleneck_service import (
     BottleneckStage, CampaignBottleneckResponse, CampaignBottlenecks, RankingAttempt, build_bottlenecks,
 )
+from app.services.retro_ci_status import RequiredRunKey, STATUS_SOURCE, StatusRun, status_runs
 
 FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # v2 (#1395): missing delivery history is unknown; v3 (#1246): item time; v4 (#1419): where the time went
@@ -96,7 +98,8 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # change; the flow also counts merges per UTC day; the snapshot names its member actors (outside the digest); a check
 # row names its workflow file; a sample lists each unknown reason once; friction adds the median and the longest
 # decision wait
-CALCULATION_VERSION = "campaign-snapshot-v14"
+# v15 (#1765): exact-head commit status timing and CI source provenance.
+CALCULATION_VERSION = "campaign-snapshot-v15"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -548,6 +551,9 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
                GithubCheckRunHistory.started_at, GithubCheckRunHistory.completed_at)
         .where(GithubCheckRunHistory.scope_id.in_(scopes))
         .order_by(GithubCheckRunHistory.repository, GithubCheckRunHistory.check_run_id),
+        select(*GithubCommitStatusHistory.__table__.c)
+        .where(GithubCommitStatusHistory.scope_id.in_(scopes))
+        .order_by(*GithubCommitStatusHistory.__table__.primary_key.columns),
         select(GithubHeadReview.id, GithubHeadReview.verdict, GithubHeadReview.status, GithubHeadReview.created_at,
                GithubHeadReview.ended_at, GithubHeadReview.head_sha, GithubHeadReview.pr_number,
                GithubHeadReview.scope_revision, GithubHeadReview.reviewer_member_id)
@@ -975,7 +981,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     stages: dict[tuple[str, str, str], list] = {}
     ranking_attempts = []
     wait_durations: list[float] = []
-    placed_required_runs: Counter[tuple[str, int]] = Counter()
+    placed_required_runs: Counter[RequiredRunKey] = Counter()
     for attempt in attempts:
         wait_durations.extend((span.end - span.start).total_seconds() for span in attempt.intervals
                               if _is_decision_wait(span))
@@ -1650,7 +1656,8 @@ async def _scope_repositories(db) -> tuple[dict[int, str], dict[str, str]]:
 
 
 async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
-                           began: datetime, as_of: datetime, only: str | None = None) -> tuple[list[Row], int, bool]:
+                           began: datetime, as_of: datetime, only: str | None = None
+                           ) -> tuple[list[Row], list[StatusRun], int, int, bool]:
     """Use the tracked PR, earlier watched PRs and durable deliveries. A run has one recorded scope and PR."""
     items = (await db.execute(
         select(TeamGithubScope.id.label("scope_id"), TeamGithubScope.repo_owner, TeamGithubScope.repo_name,
@@ -1703,7 +1710,25 @@ async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
             runs.append(run)
         elif matching or run.pr_number is None:
             unknown += 1
-    return runs, unknown, future_process_evidence
+    statuses = GithubCommitStatusHistory
+    status_rows = (await db.execute(select(*statuses.__table__.c).where(
+        statuses.scope_id.in_(scopes), statuses.pr_number.in_({pr for _, pr in pulls}), statuses.observed_at <= as_of,
+    ))).all()
+    scoped_rows = []
+    for row in status_rows:
+        repo, scope_started = scopes[row.scope_id]
+        if row.repository.lower() == repo and row.observed_at >= scope_started and (only is None or repo == only):
+            scoped_rows.append(row)
+    status_attempts, unknown_statuses = [], 0
+    for status in status_runs(scoped_rows, as_of):
+        if (status.completed_at or status.observed_at) < began:
+            continue
+        candidates = pulls.get((status.scope_id, status.pr_number), set())
+        if candidates and candidates.issubset(members):
+            status_attempts.append(status)
+        elif not candidates.isdisjoint(members):
+            unknown_statuses += 1
+    return runs, status_attempts, unknown, unknown_statuses, future_process_evidence
 
 
 def _elapsed(start: datetime | None, end: datetime | None) -> float | None:
@@ -1718,15 +1743,16 @@ def _check_queue(run: Row) -> float | None:
     return _elapsed(run.job_created_at, run.started_at) if _is_actions(run) else None
 
 
-def _check_row(identity: CheckIdentity, runs: list[Row], gaps: list[str]) -> CheckMeasureRow:
-    source = "github_check_run_history"
+def _check_row(identity: CheckIdentity, runs: list[Row] | list[StatusRun], gaps: list[str],
+               *, source: str = "github_check_run_history") -> CheckMeasureRow:
     durations = [v for run in runs if (v := _elapsed(run.started_at, run.completed_at)) is not None and v >= 0]
-    queues = [v for run in runs if (v := _check_queue(run)) is not None and v >= 0]
+    from_status = source == STATUS_SOURCE
+    queues = [] if from_status else [v for run in runs if (v := _check_queue(run)) is not None and v >= 0]
     missing_runtime = len(runs) - len(durations)
     runtime_gaps = gaps + (["runtime_not_recorded"] if missing_runtime else [])
-    queue_gaps = gaps + (["ci_does_not_report_queue_time"] if identity.app_slug and not any(_is_actions(r) for r in runs)
+    queue_gaps = gaps + (["ci_does_not_report_queue_time"] if from_status or not any(_is_actions(r) for r in runs)
                          else ["queue_time_not_recorded"] if len(queues) < len(runs) else [])
-    paths = {run.workflow_path for run in runs}
+    paths = set() if from_status else {run.workflow_path for run in runs}
     return CheckMeasureRow(
         **identity.model_dump(), workflow_path=next(iter(paths)) if len(paths) == 1 else None,
         median_seconds=_retro_stat("median_seconds", "second", durations, source, runtime_gaps, missing=missing_runtime),
@@ -1738,9 +1764,10 @@ def _check_row(identity: CheckIdentity, runs: list[Row], gaps: list[str]) -> Che
                                   missing=len(runs) - len(queues)))
 
 
-def _check_outcomes(identity: CheckIdentity, runs: list[Row], gaps: list[str]) -> CheckOutcomeRow:
+def _check_outcomes(identity: CheckIdentity, runs: list[Row] | list[StatusRun], gaps: list[str],
+                    *, source: str = "github_check_run_history") -> CheckOutcomeRow:
     """One sequence per PR head, across observed policy changes and confined to one check app."""
-    heads: dict[tuple[int | None, str], list[Row]] = defaultdict(list)
+    heads: dict[tuple[int | None, str], list[Row | StatusRun]] = defaultdict(list)
     for run in runs:
         heads[run.pr_number, run.head_sha].append(run)
     reruns = sum(len(values) - 1 for values in heads.values())
@@ -1754,7 +1781,6 @@ def _check_outcomes(identity: CheckIdentity, runs: list[Row], gaps: list[str]) -
               or (failures and successes and min(failures) == max(successes))):
             incomplete += 1
     reasons = gaps + (["conclusion_or_order_not_recorded"] if incomplete else [])
-    source = "github_check_run_history"
     return CheckOutcomeRow(
         **identity.model_dump(),
         reruns=_retro_population_sample("reruns", "check_run", reruns, len(runs), source, gaps),
@@ -1811,8 +1837,8 @@ def _queue_under_load(runs: list[Row], gaps: list[str]) -> QueueLoadSection:
 
 
 async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went: TimeWentSection,
-                       placed_required_runs: Counter[tuple[str, int]], only: str | None = None) -> CiSection:
-    runs, unknown, future_process_evidence = await _campaign_checks(
+                       placed_required_runs: Counter[RequiredRunKey], only: str | None = None) -> CiSection:
+    runs, statuses, unknown, unknown_statuses, future_process_evidence = await _campaign_checks(
         db, campaign, members, facts, _naive_utc(campaign.started_at), as_of, only)
     check_gaps = gaps + _recording_gaps(coverage, "check_runs") + (["check_attribution_missing"] if unknown else [])
     ids_by_slug: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -1843,9 +1869,26 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
             if cohort:
                 output.append(_check_row(identity, cohort, check_gaps))
         outcomes.append(_check_outcomes(identity, checks, check_gaps))
+    status_groups: dict[tuple[str, str], list[StatusRun]] = defaultdict(list)
+    for status in statuses:
+        status_groups[status.repository, status.check_name].append(status)
+    status_gaps = gaps + (["check_attribution_missing"] if unknown_statuses else [])
+    for (repo, name), checks in sorted(status_groups.items()):
+        identity = CheckIdentity(repository=repo, check_name=name, app_id=None, app_slug=None)
+        group_gaps = status_gaps
+        if any(run.required is None for run in checks):
+            group_gaps = [*status_gaps, "commit_status_requirement_unknown"]
+        for is_required, output in ((True, required), (False, optional)):
+            cohort = [run for run in checks if run.required is is_required]
+            if cohort:
+                output.append(_check_row(identity, cohort, group_gaps, source=STATUS_SOURCE))
+        outcomes.append(_check_outcomes(identity, checks, status_gaps, source=STATUS_SOURCE))
+    unknown_requirements = sum(status.required is None for status in statuses)
+    if unknown_requirements:
+        status_gaps = [*status_gaps, "commit_status_requirement_unknown"]
     timed = [(row.median_seconds.value, row) for row in required if row.median_seconds.value is not None]
     slowest = max(timed, key=lambda pair: pair[0])[1] if timed else None
-    share_gaps = set(check_gaps) | set(time_went.unknown_reasons)
+    share_gaps = set(check_gaps) | set(status_gaps) | set(time_went.unknown_reasons)
     if not required:
         share_gaps.add("no_required_check_observations")
     if future_process_evidence:
@@ -1853,7 +1896,9 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
         share_gaps.add("required_check_evidence_after_cutoff")
     if any(row.median_seconds.unknown_count for row in required):
         share_gaps.add("required_check_runtime_not_recorded")
-    required_runs = Counter((run.repository.lower(), run.check_run_id) for run in runs if run.required)
+    required_runs: Counter[RequiredRunKey] = Counter(
+        (run.repository.lower(), run.check_run_id) for run in runs if run.required)
+    required_runs.update(status.key for status in statuses if status.required is True)
     if placed_required_runs != required_runs:
         share_gaps.add("required_checks_not_reconciled_with_attempt_intervals")
     total = time_went.total_seconds
@@ -1861,8 +1906,11 @@ async def _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time
     if total and not share_gaps and time_went.coverage == time_went.group_coverage["process"] == "full":
         share = sum(row.share_seconds for row in time_went.stages if row.stage == "required_check") / total
     return CiSection(
-        observed_checks=_retro_population_sample("observed_checks", "check_run", len(runs), len(runs),
-                                                 "github_check_run_history", check_gaps, missing=unknown + ambiguous_apps),
+        observed_checks=_retro_population_sample(
+            "observed_checks", "check_run", len(runs) + len(statuses), len(runs) + len(statuses),
+            "github_check_and_status_history" if statuses or unknown_statuses else "github_check_run_history",
+            [*check_gaps, *status_gaps], missing=unknown + ambiguous_apps + unknown_statuses,
+        ),
         required_checks=required, non_required_checks=optional, check_outcomes=outcomes, slowest_required_check=slowest,
         item_time_share=_sample("ci_item_time_share", "fraction", share, time_went.items, source="campaign_time_went",
                                 reasons=sorted(share_gaps) if share_gaps else

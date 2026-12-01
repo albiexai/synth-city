@@ -1,16 +1,32 @@
-import type { HealthCoverage, SnapshotCheckIdentity, SnapshotCheckMeasure, SnapshotCI, SnapshotMetric } from "@/types/factory";
+import type { HealthCoverage, SnapshotCheckMeasure, SnapshotCheckOutcome, SnapshotCI, SnapshotMetric } from "@/types/factory";
 import { withoutExpressions } from "../../actorNames";
 import { panel } from "../styles";
 import { SnapshotSample, SnapshotSampleValues } from "./SnapshotSample";
 
 const columns = "grid grid-cols-1 gap-3 text-sm sm:grid-cols-2";
-const checkKey = ({ repository, app_id, app_slug, check_name }: SnapshotCheckIdentity) =>
-  JSON.stringify([repository, app_id ?? app_slug, check_name]);
+const ACTIONS_APP_ID = 15368;
+type Check = SnapshotCheckMeasure | SnapshotCheckOutcome;
 
-const appText = (check: SnapshotCheckIdentity) =>
-  `${check.repository} · ${check.app_slug ?? (check.app_id === null ? "Unknown app" : "Check app")}${check.app_id !== null ? ` · App ID ${check.app_id}` : ""}`;
+function isCommitStatus(check: Check) {
+  const sample = "reruns" in check ? check.reruns : (check.median_seconds ?? check.runner_seconds);
+  return sample?.source === "github_commit_status_history";
+}
 
-function CheckName({ check }: { check: SnapshotCheckIdentity }) {
+function checkKey(check: Check) {
+  return JSON.stringify([check.repository, isCommitStatus(check), check.app_id ?? check.app_slug, check.check_name]);
+}
+
+function appText(check: Check) {
+  if (isCommitStatus(check)) return `${check.repository} · Commit status`;
+  const app = check.app_slug ?? (check.app_id === null ? "Unknown app" : "Check app");
+  const appId = check.app_id !== null ? ` · App ID ${check.app_id}` : "";
+  const source = check.app_id === ACTIONS_APP_ID && check.app_slug === "github-actions"
+    ? "GitHub Actions check run"
+    : "GitHub check run";
+  return `${check.repository} · ${app}${appId} · ${source}`;
+}
+
+function CheckName({ check }: { check: Check }) {
   return (
     <div className="space-y-1 wrap-anywhere">
       <h6 className="text-sm font-semibold">{withoutExpressions(check.check_name)}</h6>
@@ -56,7 +72,7 @@ function WorkflowRow({ workflow }: { workflow: Workflow }) {
       <li className="space-y-2 rounded border p-3">
         <CheckName check={first} />
         <dl className={columns}>
-          <SnapshotSample label="Total runner time" sample={first.runner_seconds} />
+          <SnapshotSample label={isCommitStatus(first) ? "Total status duration" : "Total runner time"} sample={first.runner_seconds} />
           <SnapshotSample label="Median queue time" sample={first.queue_seconds} />
         </dl>
       </li>
@@ -123,7 +139,8 @@ export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
       {ci == null ? <p className="text-sm text-muted-foreground">Unknown · CI was not recorded in this snapshot.</p> : (
         <>
           <dl className={columns}>
-            <SnapshotSample label="Observed check runs" sample={ci.observed_checks} />
+            <SnapshotSample label={ci.observed_checks.source === "github_check_and_status_history"
+              ? "Observed check runs and commit statuses" : "Observed check runs"} sample={ci.observed_checks} />
             <SnapshotSample label="CI share of item time" sample={ci.item_time_share} />
           </dl>
           <div className="space-y-2 rounded border p-3">

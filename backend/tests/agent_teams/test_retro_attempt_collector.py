@@ -28,6 +28,7 @@ from app.models.database import (
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubCheckRunHistory,
+    GithubCommitStatusHistory,
     GithubHeadReview,
     GithubRequiredCheckWatch,
     GithubRevisionReview,
@@ -597,6 +598,46 @@ async def test_a_check_of_the_same_commit_on_another_pr_is_not_this_pairs_head(d
     await _head(db, item, "nonce-a", "h2", _at(15), pr=6)  # the same commit, checked earlier on PR 6
     (attempt,) = (await _collect(db, team, as_of=60)).attempts
     assert [s for s in _spans(attempt) if s[1] == "building"] == [("active", "building", "owner", 10, 35)]
+
+
+async def test_a_required_commit_status_places_one_gate_interval_on_the_watched_head(db):
+    team, (item,) = await _team(db)
+    scope = await db.get(TeamGithubScope, item.scope_id)
+    scope.created_at = _at(-30)
+    await _dispatch(db, item, 1, T0, current_nonce="nonce-a")
+    await _watch(db, item, "nonce-a", "candidate", _at(3))
+
+    def event(number, state, created, *, observed=20, updated=None, requirement="required", pr=5, sha="candidate"):
+        return GithubCommitStatusHistory(
+            repository="example/repo", scope_id=item.scope_id, pr_number=pr, head_sha=sha,
+            status_id=number, context="ci/external", state=state, required_state=requirement,
+            created_at=_at(created), updated_at=_at(updated) if updated is not None else None,
+            observed_at=_at(observed),
+        )
+
+    db.add_all([
+        event(1, "pending", 4, observed=5, requirement="unknown"),
+        event(1, "pending", 4),
+        event(2, "pending", 6),
+        event(3, "success", 11, updated=12),
+        event(4, "pending", 2, pr=6),
+        event(5, "success", 13, pr=6),
+        event(6, "pending", 1, sha="different"),
+        event(7, "success", 9, sha="different"),
+        GithubCheckRunHistory(
+            repository="example/repo", scope_id=item.scope_id, pr_number=5, head_sha="candidate",
+            check_run_id=3, check_name="ci/external", app_id=404, app_slug="buildbot", required=True,
+            job_created_at=_at(1), started_at=_at(7), completed_at=_at(9), observed_at=_at(20),
+        ),
+    ])
+    (attempt,) = (await _collect(db, team, as_of=30)).attempts
+    assert [span for span in _spans(attempt) if span[1] == "required_check"] == [
+        ("process", "required_check", "example/repo[buildbot]:ci/external", 7, 9),
+        ("process", "required_check", "example/repo[commit status]:ci/external", 4, 12),
+    ]
+    assert attempt.placed_required_runs == {
+        ("example/repo", 3), ("example/repo", item.scope_id, 5, "candidate", 3),
+    }
 
 
 @pytest.mark.parametrize("family", ["effort", "pause", "ceiling"])

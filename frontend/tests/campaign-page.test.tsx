@@ -539,7 +539,7 @@ describe("CI and friction", () => {
   const seconds = (name: string, value: number | null, over = {}) =>
     metric(name, value, { counting_unit: "second", sample_count: 8, ...over });
   const check = (over = {}) => ({
-    repository: "team/app", app_id: 11, app_slug: "github-actions", check_name: "Pipeline",
+    repository: "team/app", app_id: 15368, app_slug: "github-actions", check_name: "Pipeline",
     median_seconds: seconds("median_seconds", 180), p85_seconds: seconds("p85_seconds", 240),
     queue_seconds: seconds("median_queue_seconds", 60), runner_seconds: seconds("runner_seconds", 600), ...over,
   });
@@ -549,9 +549,16 @@ describe("CI and friction", () => {
     const nonRequired = check({ repository: "team/site", app_id: 23, app_slug: "cloudflare-pages",
       queue_seconds: seconds("median_queue_seconds", null, { sample_count: 0, unknown_count: 8,
         unknown_reasons: ["ci_does_not_report_queue_time"], coverage: "unavailable" }) });
+    const commitStatus = check({
+      app_id: null, app_slug: null,
+      median_seconds: seconds("median_seconds", 300, { source: "github_commit_status_history" }),
+      p85_seconds: seconds("p85_seconds", 360, { source: "github_commit_status_history" }),
+      queue_seconds: seconds("median_queue_seconds", null, { source: "github_commit_status_history" }),
+    });
     const ci = {
       observed_checks: metric("observed_checks", 16, { counting_unit: "check_run", sample_count: 16 }),
-      required_checks: [required], non_required_checks: [nonRequired], slowest_required_check: required,
+      required_checks: source === "live" ? [required, commitStatus] : [required],
+      non_required_checks: [nonRequired], slowest_required_check: required,
       check_outcomes: [
         { ...required, reruns: metric("reruns", 2), flaky_heads: metric("flaky_heads", 1) },
         { ...nonRequired, reruns: metric("reruns", 0), flaky_heads: metric("flaky_heads", 0) },
@@ -575,11 +582,17 @@ describe("CI and friction", () => {
     expect(ciRegion.getByText(/Inferred from overlapping/)).toBeInTheDocument();
     expect(ciRegion.getByText("0 min")).toBeInTheDocument();
     const requiredList = within(ciRegion.getByRole("list", { name: "Required checks" }));
-    expect(requiredList.getByText(/team\/app · github-actions · App ID 11/)).toBeInTheDocument();
+    expect(requiredList.getByText("team/app · github-actions · App ID 15368 · GitHub Actions check run")).toBeInTheDocument();
     expect(requiredList.getByText("3 min")).toBeInTheDocument();
     expect(requiredList.getByText("4 min")).toBeInTheDocument();
+    if (source === "live") {
+      expect(requiredList.getByText("team/app · Commit status")).toBeInTheDocument();
+      expect(requiredList.getByText("5 min")).toBeInTheDocument();
+    } else {
+      expect(requiredList.queryByText(/Commit status/)).toBeNull();
+    }
     const optionalList = within(ciRegion.getByRole("list", { name: "Non-required checks" }));
-    expect(optionalList.getByText(/team\/site · cloudflare-pages · App ID 23/)).toBeInTheDocument();
+    expect(optionalList.getByText("team/site · cloudflare-pages · App ID 23 · GitHub check run")).toBeInTheDocument();
     expect(optionalList.getByText("10 min")).toBeInTheDocument();
     expect(optionalList.getByText("Unknown", { exact: true })).toBeInTheDocument();
     expect(optionalList.getByText(/n = 0 · unavailable coverage · 8 unknown · ci does not report queue time/)).toBeInTheDocument();
