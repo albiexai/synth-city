@@ -3,6 +3,7 @@ import askCreateRoute from '../../tests/fixtures/factory/campaign-ask-create-rou
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
+import { expectKeyboardReachable } from '../support/keyboard'
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
 // top bottlenecks with their evidence. The snapshot route is mocked. The page reads recorded data only and applies nothing.
@@ -704,3 +705,17 @@ for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [
     expect(await contrastFailures(page.getByRole('region', { name: "Agents' views" }))).toEqual([])
   })
 }
+
+// #1571 part 6: the tab strip and the CI page work by keyboard, with a visible focus mark, at 390 px.
+test('@active at 390 px the tab strip and the CI page work by keyboard with visible focus', async ({ page }) => {
+  await open(page, 390, 'dark', WITH_CI)
+  await expectKeyboardReachable(page, page.getByRole('navigation', { name: 'Campaign sections' }), 3)
+  await tabLink(page, 'Details').focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\?tab=details$/)
+  await page.getByRole('region', { name: 'CI' }).getByRole('link', { name: 'All CI checks ›' }).focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci$/)
+  await expect(page.getByRole('list', { name: 'Required checks' })).toBeVisible()
+  await expectKeyboardReachable(page, page.locator('main'), 3)
+})

@@ -8,7 +8,7 @@ import { reasonText, reasonsText } from "./campaignReasons";
 // #1663 part B: the parts that the Overview health card and the campaign headline tiles share. A line shows only when
 // its data is there. Unknown is never shown as zero.
 
-const NOTE = "block max-w-[75ch] text-xs text-muted-foreground wrap-anywhere";
+const NOTE = "block max-w-[60ch] text-xs text-muted-foreground wrap-anywhere";
 export const Note = ({ children }: { children: ReactNode }) => <span className={NOTE}>{children}</span>;
 
 /** The Overview health card ("card") and the headline tiles of the campaign page ("tile") keep their own type. */

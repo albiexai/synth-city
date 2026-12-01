@@ -27,7 +27,7 @@ export function Section({ id, title, summary, surface = "analysis", children }: 
         <h3 id={id} className="text-lg font-semibold wrap-anywhere">{title}</h3>
         {summary && <p className="text-sm text-muted-foreground wrap-anywhere">{summary}</p>}
       </div>
-      <div className={`min-w-0 space-y-3 [&_p]:max-w-[75ch] ${SURFACE[surface]}`}>{children}</div>
+      <div className={`min-w-0 space-y-3 [&_p]:max-w-[60ch] ${SURFACE[surface]}`}>{children}</div>
     </section>
   );
 }
