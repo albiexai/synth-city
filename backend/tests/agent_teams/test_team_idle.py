@@ -154,6 +154,8 @@ async def test_idle_is_visible_through_the_summary_http_response_and_clears(db,m
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://fixture') as client:
             url=f'/api/v1/agent-teams/presets/{team_id}/summary'
             first=await client.get(url);assert first.status_code==200
+            assert await db.get(GithubTeamProgress,team_id) is None
+            await GithubTeamIdleService().observe(db,team_id)
             saved=await db.get(GithubTeamProgress,team_id)
             assert saved is not None
             saved.last_progress_at=datetime.utcnow()-timedelta(minutes=31);await db.commit()

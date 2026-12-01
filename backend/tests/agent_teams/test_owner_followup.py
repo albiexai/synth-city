@@ -1,4 +1,5 @@
 """Durable owner settlement regressions. No native agents or GitHub writes."""
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -9,9 +10,11 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from sqlalchemy import func, select, text, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from test_github_coordination import team  # Reuse the isolated coordination seed.
 from tests.agent_teams.test_github_verification_service import _database
+from app.database import Base
 from app.models.coordination import OwnerFollowupRequest
 from app.models.database import (
     AgentPaneBinding, AgentTeamPreset, GithubApprovalRequest, GithubOwnerFollowup, GithubWorkItem,
@@ -80,7 +83,7 @@ async def _make_watched(db, team, monkeypatch):
         leader.team_slot_id: PrivateActivity("working", "native_turn_started", now, "leader-native", None, "leader-working"),
         owner.team_slot_id: PrivateActivity("working", "native_turn_started", now, "owner-native", None, "owner-working"),
     }
-    monkeypatch.setattr(module, "observe_private_team", AsyncMock(side_effect=lambda *_: dict(activities)))
+    monkeypatch.setattr(module, "observe_private_team", AsyncMock(side_effect=lambda *_, **_kwargs: dict(activities)))
     monkeypatch.setattr(module, "_DEBOUNCE", 0)
     monkeypatch.setattr(agent_mail_service, "sync_observed_sessions", AsyncMock())
     monkeypatch.setattr(agent_mail_service, "_last_auto_nudge_at", {})
@@ -595,7 +598,7 @@ async def test_public_projection_rechecks_after_async_observation(scenarios):
 async def _assert_public_projection_rechecks_after_async_observation(db, watched, monkeypatch, change):
     await capped_event(db, watched)
 
-    async def observe(*_args):
+    async def observe(*_args, **_kwargs):
         watch = await row(db, watched)
         if change == "assess":
             watch.state = "assessed"; watch.version += 1
@@ -622,6 +625,43 @@ async def test_public_projection_native_failure_is_unavailable(db, watched, monk
     monkeypatch.setattr(module, "observe_private_team", AsyncMock(side_effect=ValueError("activity_context_limit")))
     value, = await service.summary(db, watched.scope_id)
     assert value["current"] is False and value["history_reason"] == "observation_unavailable"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_public_projection_timeout_keeps_the_callers_session(tmp_path, monkeypatch):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'followup.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            seeded = await unwrap(team)(db, monkeypatch)
+            watched = await _make_watched(db, seeded, monkeypatch)
+            await capped_event(db, watched)
+            caller_connection = await db.connection()
+            caller_transaction = db.sync_session.get_transaction()
+            timed_out = asyncio.Event()
+
+            async def observe(observation_db, _preset_id, _limit, *, record_observation):
+                assert not record_observation
+                connection = await observation_db.connection()
+                assert connection.sync_connection.connection is not caller_connection.sync_connection.connection
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    timed_out.set()
+
+            monkeypatch.setattr(module, "observe_private_team", observe)
+            monkeypatch.setattr(module, "_SUMMARY_NATIVE_TIMEOUT_SECONDS", 0.1)
+            value, = await service.summary(db, watched.scope_id)
+
+            assert timed_out.is_set()
+            assert value["current"] is False and value["history_reason"] == "observation_unavailable"
+            assert db.sync_session.get_transaction() is caller_transaction
+            assert (await db.connection()) is caller_connection
+            assert await db.scalar(text("SELECT 1")) == 1
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.invariant

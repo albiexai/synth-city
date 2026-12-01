@@ -1,13 +1,18 @@
 """Retrospective check history from the real PR verification reader."""
 import json
+import sqlite3
 from datetime import datetime
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import database
+from app.models.database import GithubCheckRunHistory
+from app.services.github_check_history_service import _persist_rows
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_client import GithubClient
 from app.services.github_verification_service import github_verification_service
@@ -235,6 +240,55 @@ async def test_history_write_failure_does_not_change_verification(db, monkeypatc
         await github_verification_service._verify_item(db, scope, item, client)
     assert "github_check_history_write_failed" in caplog.text
     assert item.last_verified_sha == SHA
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy_attempts", [1, 3], ids=["recovers", "exhausts"])
+async def test_history_busy_replays_in_isolation_and_counts_attempts(tmp_path, caplog, busy_attempts):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'check-history.db'}")
+    table = GithubCheckRunHistory.__table__
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def configure(connection, _record):
+        database.configure_sqlite_connection(connection, busy_timeout_ms=1000)
+
+    attempts = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def busy(_connection, cursor, statement, _parameters, _context, _many):
+        if not statement.startswith("INSERT INTO github_check_run_history"):
+            return
+        cursor.execute("PRAGMA busy_timeout")
+        attempts.append(cursor.fetchone()[0])
+        if len(attempts) <= busy_attempts:
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise OperationalError(statement, None, error)
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(table.create)
+        async with async_sessionmaker(engine)() as caller:
+            caller_connection = await caller.connection()
+            transaction = caller.sync_session.get_transaction()
+            row = dict(repository="owner/repo", check_run_id=11, head_sha=SHA, scope_id=1,
+                       required=True, observed_at=datetime.utcnow())
+            await _persist_rows(caller, table, [row, row], "github_check_history")
+
+            assert (await caller.connection()) is caller_connection
+            assert caller.sync_session.get_transaction() is transaction
+            recovers = busy_attempts == 1
+            assert set(await history(caller)) == ({11} if recovers else set())
+            assert attempts == [250] * (2 if recovers else 3)
+            messages = [record.getMessage() for record in caplog.records]
+            assert sum(message.startswith("sqlite_busy route=github_check_history ") for message in messages) == busy_attempts
+            assert sum(message.startswith("github_check_history_write_failed ") for message in messages) == int(not recovers)
+            # The caller still holds its connection, so this borrows the recorder's connection again.
+            async with engine.connect() as restored:
+                assert (await restored.exec_driver_sql("PRAGMA busy_timeout")).scalar_one() == 1000
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.invariant

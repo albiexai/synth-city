@@ -67,7 +67,7 @@ class MailRequestStallService:
 
         fence: dict = {}
         native = await observe_team(db, preset_id, include_agent_status=False, persist_identities=False,
-                                    max_input_rows=256, input_fence=fence)
+                                    max_input_rows=256, input_fence=fence, record_input_waits=False)
         return {entry.slot_id: entry.state for entry in native.slots}, True, dict(fence)
 
     @staticmethod

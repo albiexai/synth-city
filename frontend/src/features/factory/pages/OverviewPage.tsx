@@ -68,9 +68,7 @@ export function OverviewPage() {
   const presets = (presetList.data?.presets ?? []).filter(
     (preset) => !teamId || String(preset.id) === teamId,
   );
-  // Repository and Assigned-harness filters (#1141, #1142). With either one set, Needs you, Progress and the team
-  // cards all read the same separately keyed, filtered summary of each matching team (one request for each team).
-  // Without them the page makes exactly the unfiltered reads it always made.
+  // Needs you, Progress and the team cards share the same filtered summaries.
   const needsQuery = new URLSearchParams();
   for (const key of ["scope_id", "provider"]) {
     const value = params.get(key);
@@ -94,14 +92,14 @@ export function OverviewPage() {
           (owningTeam === undefined || preset.id === owningTeam),
       )
     : presets;
-  const { states, refresh: refreshSummaries } = useObservations<AgentTeamSummary>(
-    needsFilter ? [] : presets.map((preset) => `agent-teams/presets/${preset.id}/summary`),
-  );
+  // Keep inactive team details on first load and Refresh. Pausing intake alone leaves recurring reads on.
   // A scoped read waits for the names, so a scope value that no repository has is never sent.
-  const { states: needsStates, refresh: refreshNeeds } = useObservations<AgentTeamSummary>(
-    needsFilter && ready ? matching.map((preset) => `agent-teams/presets/${preset.id}/summary?${needsFilter}`) : [],
+  const { states: needsReads, refresh: refreshSummaries } = useObservations<AgentTeamSummary>(
+    needsFilter && !ready ? [] : matching.map((preset) => ({
+      endpoint: `agent-teams/presets/${preset.id}/summary${needsFilter ? `?${needsFilter}` : ""}`,
+      poll: preset.autonomy_enabled,
+    })),
   );
-  const needsReads = needsFilter ? needsStates : states;
   const summaries = needsReads.map((item) => item.data);
   // Read campaign health only after the Overview loads. The first campaign for each team is the newest.
   const liveList = useObservation<CampaignListResponse>(
@@ -144,7 +142,7 @@ export function OverviewPage() {
   }, [detailsAsked, layoutPending]);
   // A failed read is not an empty list: say so instead of "Nothing needs you right now."
   // A failed refresh keeps the earlier data and sets the error, so the error alone decides.
-  const needsFailed = needsFilter !== "" && needsStates.some((item) => item.error !== null);
+  const needsFailed = needsFilter !== "" && needsReads.some((item) => item.error !== null);
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -159,7 +157,7 @@ export function OverviewPage() {
         <Button
           variant="outline"
           onClick={() => void Promise.all([
-            state.refresh(), presetList.refresh(), refreshSummaries(), refreshNeeds(),
+            state.refresh(), presetList.refresh(), refreshSummaries(),
             liveList.refresh(), refreshFallback(), refreshHealth(),
           ])}
         >

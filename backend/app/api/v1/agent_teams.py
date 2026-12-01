@@ -2554,7 +2554,7 @@ async def get_team_activity(preset_id: int, response: Response, db: AsyncSession
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     response.headers["Cache-Control"] = "no-store"
-    return await observe_team(db, preset_id)
+    return await observe_team(db, preset_id, record_input_waits=False)
 
 
 async def _check_preset_mail_write(

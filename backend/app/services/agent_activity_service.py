@@ -987,6 +987,7 @@ def private_binding_identity(provider: str, pane_pid: int, pane_start: str, cwd:
 
 async def observe_private_team(
     db: AsyncSession, preset_id: int, max_input_rows: int | None = None, *,
+    record_observation: bool = True,
     defer_records: Callable[[Callable[[AsyncSession], Awaitable[None]]], None] | None = None,
 ) -> dict[int, PrivateActivity]:
     inputs = await _team_inputs(db, preset_id, max_input_rows)
@@ -1038,10 +1039,11 @@ async def observe_private_team(
         await _save_codex_identities(target, inputs, captured, current)
         await _record_input_waits(target, preset_id, inputs, captured, current, now=now)
 
-    if defer_records is None:
-        await record(db)
-    else:
-        defer_records(record)
+    if record_observation:
+        if defer_records is None:
+            await record(db)
+        else:
+            defer_records(record)
     return values
 
 

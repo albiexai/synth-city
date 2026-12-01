@@ -17,6 +17,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import exists, func, select, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 
 from app.models.database import (
     AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest,
@@ -38,6 +40,7 @@ from app.utils import peer_process
 _SECRET = secrets.token_bytes(32)
 _TTL = 300
 _DEBOUNCE = 5
+_SUMMARY_NATIVE_TIMEOUT_SECONDS = 3
 _MAX_DELIVERY_ATTEMPTS = 3
 _ACTIVE = {"waiting", "pending", "notified", "delivered", "capped", "delivery_failed", "delivery_unknown"}
 
@@ -275,10 +278,17 @@ class GithubOwnerFollowupService:
             return result
         selected_issues = list(policy.issue_numbers)
         if activities is None:
+            bind = db.bind
+            engine = bind.engine if isinstance(bind, AsyncConnection) else bind
+            sessions = async_sessionmaker(engine, autoflush=False)
             try:
-                # One bounded observation for the whole team, within the existing UI deadline.
-                activities = await asyncio.wait_for(observe_private_team(db, scope.preset_id, 256), 3)
-            except (TimeoutError, ValueError, OSError):
+                async with sessions() as observation_db:
+                    # Cancellation can invalidate a connection. Isolate the read from the caller.
+                    async with asyncio.timeout(_SUMMARY_NATIVE_TIMEOUT_SECONDS):
+                        activities = await observe_private_team(
+                            observation_db, scope.preset_id, 256, record_observation=False,
+                        )
+            except (TimeoutError, ValueError, OSError, SQLAlchemyError):
                 for *_, value, _notifications, _attempts in candidates:
                     value["history_reason"] = "observation_unavailable"
                 return result
@@ -322,7 +332,7 @@ class GithubOwnerFollowupService:
         policy = await coordination.state(db, scope_id)
         if not policy or not policy.enabled or hold_code():
             return await self.summary(db, scope_id)
-        activities = await observe_private_team(db, scope.preset_id)
+        activities = await observe_private_team(db, scope.preset_id, record_observation=False)
         items = list((await db.scalars(select(GithubWorkItem).where(
             GithubWorkItem.scope_id == scope_id, GithubWorkItem.issue_number.in_(policy.issue_numbers),
             GithubWorkItem.dispatch_status == "dispatched").order_by(GithubWorkItem.id).limit(33))).all())
@@ -358,7 +368,7 @@ class GithubOwnerFollowupService:
                 or claims["leader"] != principal.id or claims["sequence"] != request.expected_sequence):
             raise CoordinationError("followup_read_changed")
         scope = await coordination.scope(db, scope_id)
-        activities = await observe_private_team(db, scope.preset_id)
+        activities = await observe_private_team(db, scope.preset_id, record_observation=False)
         context, guard, leader, owner, item, policy = await self.context(db, scope_id, request.work_item_id, activities)
         if leader.id != principal.id or claims["context"] != _digest(context) or claims["policy"] != policy.policy_revision:
             raise CoordinationError("followup_read_changed")
