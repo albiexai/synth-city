@@ -3,7 +3,7 @@ import { docsUrl } from '@/lib/constants'
 
 export function Footer() {
   return (
-    <footer className="border-t border-border/40 bg-background/50 px-4 py-2">
+    <footer className="border-t border-border/40 bg-background/50 px-4 py-1">
       <div className="flex items-center justify-between text-xs text-muted-foreground">
         <span className="flex flex-wrap items-center gap-x-3">
           <span>Synth City v{APP_VERSION}</span>
