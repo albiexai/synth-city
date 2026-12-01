@@ -23,7 +23,8 @@ active and an explicit unaccounted remainder, so the stages plus unaccounted equ
 recorded attempt is unknown, never zero time. #1564 splits the unaccounted remainder by why it is unaccounted: the
 item's own evidence that couldn't be placed in an attempt, a recorder that wasn't recording yet, or no recorded
 interval. Evidence bound to no item (a team wait) never explains an item's time. #1569 (part 1) adds the backlog
-queue before each member's first dispatch as a Flow measure, outside item time (C-2 option A).
+queue before each member's first dispatch as a Flow measure, outside item time (C-2 option A). #1852 (part 2)
+splits that queue at the dispatch limit by held workspace leases; what the ledger cannot prove is unknown.
 """
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
-from itertools import groupby
+from itertools import groupby, pairwise
 from statistics import median
 from typing import Literal
 
@@ -65,6 +66,7 @@ from app.models.database import (
     GithubRequiredCheckWatch,
     GithubRevisionReview,
     GithubWorkItem,
+    GithubWorkspace,
     MailExternalActor,
     MailMessage,
     MailReceipt,
@@ -102,7 +104,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # row names its workflow file; a sample lists each unknown reason once; friction adds the median and the longest
 # decision wait
 # v15 (#1765): exact-head commit status timing and CI source provenance.
-CALCULATION_VERSION = "campaign-snapshot-v17"
+CALCULATION_VERSION = "campaign-snapshot-v18"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -273,6 +275,16 @@ class PausedSpan(BaseModel):
 QUEUE_BASIS = "from admission (the later of the campaign start and item creation) to the first dispatch; outside item time"
 
 
+class QueueSplit(BaseModel):
+    """#1852: the queue's time by why it waited. At the limit: the held workspace leases filled the dispatch limit;
+    below it: a slot was free; paused: the limit was 0 or autonomy off; unknown: the ledger cannot prove which."""
+    at_limit_seconds: float
+    below_limit_seconds: float
+    paused_seconds: float
+    unknown_seconds: float
+    unknown_reasons: list[str]
+
+
 class QueueMeasure(BaseModel):
     """#1569 part 1: the backlog queue before each member's first dispatch, outside item time (C-2 option A)."""
     items: int  # members whose queue time is known
@@ -284,6 +296,7 @@ class QueueMeasure(BaseModel):
     coverage: str
     unknown_reasons: list[str]
     basis: str = QUEUE_BASIS
+    split: QueueSplit | None = None  # additive (#1852): None in versions before it
 
 
 class FlowSection(BaseModel):
@@ -546,13 +559,19 @@ async def _fingerprint(db, campaign: Campaign, *, scoped: bool = False) -> tuple
                                     .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
                                     .join(FactoryContextKey, _lifetime(campaign.team_context_key))
                                     .order_by(GithubWorkItem.id))).all())
+    # #1852 (V1 review 729): acquiring a workspace changes its row before any audit event, and the queue split reads it
+    leases = tuple((await db.execute(select(GithubWorkspace.id, GithubWorkspace.scope_id, GithubWorkspace.leased_item_id,
+                                            GithubWorkspace.leased_at, GithubWorkspace.released_at)
+                                     .join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id)
+                                     .join(FactoryContextKey, _lifetime(campaign.team_context_key))
+                                     .order_by(GithubWorkspace.id))).all())
     markers = tuple((entry.measure, entry.started_at) for entry in await upgrade.recorded_coverage(db, campaign))
     # Retiring the team ends the cache even with no repositories or work items (V1 review 6080664549).
     live = await audit.current_context_key(db, "team", campaign.preset_id) == campaign.team_context_key
     # #1246: installing the lifecycle coverage marker changes item time without any new event (V1 review 448).
     lifecycle = await audit.instrumentation_start(db)
     return (campaign.id, campaign.team_context_key, campaign.selector, campaign.status, campaign.started_at,
-            campaign.finished_at, live, events, scopes, items, markers, lifecycle, await _retro_rows(db, campaign),
+            campaign.finished_at, live, events, scopes, items, leases, markers, lifecycle, await _retro_rows(db, campaign),
             await _size_rows(db, campaign))
 
 
@@ -804,8 +823,17 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     rate_limit = await _rate_limited(db, coverage, started, as_of)
     marker = await audit.instrumentation_start(db)
     queue = queued_before_dispatch(collected, set(measured.members), started, as_of, marker and _naive_utc(marker))
+    scope_ids = {collected.item_scope[i.item_id] for i in queue if i.item_id in collected.item_scope}
+    split = None
+    if scope_ids:
+        limits, autonomy, leases = await _queue_split_inputs(db, campaign, scope_ids, as_of)
+        coverage_from = max(LEASE_AUDIT_SINCE, _naive_utc(marker)) if marker else as_of
+        measurable = [i for i in queue if i.reason in (None, "open_at_cutoff") and i.start is not None]
+        if measurable:  # V1 review 729: no measurable queue is unavailable, never four zero durations
+            split = _queue_split(split_queue(measurable, collected.item_scope, limits, autonomy, leases, coverage_from,
+                                             as_of))
     flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage,
-                       queued=_queue_measure(queue, measured.gaps))  # merge-history gaps don't bear on it
+                       queued=_queue_measure(queue, measured.gaps, split))  # merge-history gaps don't bear on it
     size = await _size(db, campaign, list(measured.members), measured.facts, coverage, as_of, gap_reasons, measured.coverage)
     scoped = {} if only is None else {"only": only}
     ci, time_went = measured.ci, measured.time_went
@@ -1271,7 +1299,151 @@ def queued_before_dispatch(collected: retro_attempt_collector.TeamAttempts, memb
     return found
 
 
-def _queue_measure(queue: list[QueuedInterval], gaps: list[str]) -> QueueMeasure:
+# #1852: workspace releases are audited from this date (github_workspace_service._release_acquisition), so held leases
+# are only provable from it on
+LEASE_AUDIT_SINCE = datetime(2026, 10, 7)
+
+
+@dataclass(frozen=True)
+class QueuePiece:
+    """#1852: a part of a member's queue, cut where the leases, the limit, a pause or the coverage change. #1853 ranks
+    the below-the-limit pieces."""
+    member: tuple[str, int]
+    start: datetime
+    end: datetime
+    kind: str  # at_limit, below_limit, paused or unknown
+    reason: str | None = None  # why an unknown piece is unknown
+
+
+@dataclass(frozen=True)
+class _Lease:
+    item: str  # the item lifetime's context key (V1 review 729: a deleted row keeps its ledger identity)
+    start: datetime | None  # leased_at; None when it was not recorded
+    occupied_from: datetime | None  # the item's first recorded dispatch inside the lease; None when there is none
+    end: datetime  # its release, or as_of while it is still held
+
+
+def _value_at(changes: list[tuple[datetime, object]], at: datetime):
+    """The after value of the latest recorded change at or before ``at``; None before the first one (Supervisor
+    instruction on #1852: never inferred from a later change or from the current setting)."""
+    value = None
+    for changed, after in changes:
+        if changed > at:
+            break
+        value = after
+    return value
+
+
+async def _queue_split_inputs(db, campaign: Campaign, scope_ids: set[int], as_of: datetime):
+    """Each scope's recorded dispatch-limit changes, the team's autonomy changes, and each scope's workspace leases:
+    released ones from their applied release (leased_at in its operation id), held ones from the workspace row."""
+    limits: dict[int, list[tuple[datetime, int]]] = defaultdict(list)
+    autonomy: list[tuple[datetime, bool]] = []
+    for row in (await db.execute(
+            select(FactoryAuditEvent.occurred_at, FactoryAuditEvent.scope_id, FactoryAuditEvent.team_context_key,
+                   FactoryAuditEvent.after_values)
+            .where(FactoryAuditEvent.event_kind == "policy_change", FactoryAuditEvent.action_outcome == "applied",
+                   FactoryAuditEvent.occurred_at <= as_of,
+                   or_(FactoryAuditEvent.scope_id.in_(scope_ids),
+                       FactoryAuditEvent.team_context_key == campaign.team_context_key))
+            .order_by(FactoryAuditEvent.occurred_at, FactoryAuditEvent.id))).all():
+        after, at = row.after_values or {}, _naive_utc(row.occurred_at)
+        if row.scope_id in scope_ids and isinstance(after.get("max_concurrent_dispatched"), int):
+            limits[row.scope_id].append((at, after["max_concurrent_dispatched"]))
+        if row.team_context_key == campaign.team_context_key and isinstance(after.get("autonomy_enabled"), bool):
+            autonomy.append((at, after["autonomy_enabled"]))
+    spans: dict[int, list[tuple[str, datetime | None, datetime]]] = defaultdict(list)
+    for row in (await db.execute(
+            select(FactoryAuditEvent.id, FactoryAuditEvent.occurred_at, FactoryAuditEvent.scope_id,
+                   FactoryAuditEvent.item_context_key, FactoryAuditEvent.operation_id)
+            .where(FactoryAuditEvent.event_kind == "workspace_release", FactoryAuditEvent.action_outcome == "applied",
+                   FactoryAuditEvent.scope_id.in_(scope_ids)))).all():
+        _, _, leased = (row.operation_id or "").rpartition(":leased_at:")
+        try:
+            start = _naive_utc(datetime.fromisoformat(leased))
+        except ValueError:
+            start = None
+        if start is None or start <= as_of:
+            spans[row.scope_id].append((row.item_context_key or f"release:{row.id}", start,
+                                        min(_naive_utc(row.occurred_at), as_of)))
+    held_keys = aliased(FactoryContextKey)
+    for row in (await db.execute(
+            select(GithubWorkspace.id, GithubWorkspace.scope_id, GithubWorkspace.leased_at, held_keys.context_key)
+            .outerjoin(held_keys, (held_keys.key_kind == "item") & (held_keys.numeric_id == GithubWorkspace.leased_item_id)
+                       & held_keys.retired_at.is_(None))
+            .where(GithubWorkspace.scope_id.in_(scope_ids), GithubWorkspace.leased_item_id.is_not(None)))).all():
+        start = _naive_utc(row.leased_at) if row.leased_at is not None else None  # V1 review 729: kept, unknown start
+        if start is None or start <= as_of:
+            spans[row.scope_id].append((row.context_key or f"workspace:{row.id}", start, as_of))
+    keys = {key for scope in spans.values() for key, _, _ in scope}
+    dispatches: dict[str, list[datetime]] = defaultdict(list)
+    if keys:
+        for row in (await db.execute(
+                select(FactoryAuditEvent.item_context_key, FactoryAuditEvent.occurred_at)
+                .where(FactoryAuditEvent.event_kind == "work_lifecycle", FactoryAuditEvent.item_context_key.in_(keys),
+                       FactoryAuditEvent.after_values["dispatch_status"].as_string() == "dispatched"))).all():
+            dispatches[row.item_context_key].append(_naive_utc(row.occurred_at))
+    leases: dict[int, list[_Lease]] = defaultdict(list)
+    for scope_id, found in spans.items():
+        for key, start, end in found:
+            first = min((at for at in dispatches.get(key, ()) if start is not None and start <= at <= end), default=None)
+            leases[scope_id].append(_Lease(key, start, first, end))
+    return limits, autonomy, leases  # query order: same-time events resolve by audit id (V1 review 729)
+
+
+def split_queue(queue: list[QueuedInterval], item_scope: dict[int, int], limits, autonomy, leases,
+                coverage_from: datetime, as_of: datetime) -> list[QueuePiece]:
+    """#1852: each queued interval (an open one up to ``as_of``) cut and classed by the Supervisor's held-lease rule.
+
+    A lease occupies a slot from its item's first recorded dispatch inside it to its release; the part before that
+    dispatch is unknown, since the acquisition itself is not audited. A limit or autonomy value is known only from a
+    recorded change at or before the instant. Unknown is never counted as at or below the limit."""
+    pieces = []
+    for interval in queue:
+        if interval.reason not in (None, "open_at_cutoff") or interval.start is None:
+            continue
+        end = interval.end if interval.end is not None else as_of
+        scope_id = item_scope.get(interval.item_id)
+        held = leases.get(scope_id, [])
+        changes = limits.get(scope_id, [])
+        edges = {interval.start, end, coverage_from} | {at for at, _ in changes} | {at for at, _ in autonomy} | {
+            t for lease in held for t in (lease.start, lease.occupied_from, lease.end) if t is not None}
+        cuts = sorted(t for t in edges if interval.start <= t <= end)
+        for left, right in pairwise(cuts):
+            limit, enabled = _value_at(changes, left), _value_at(autonomy, left)
+            if left < coverage_from:
+                kind, reason = "unknown", "before_lease_coverage"
+            elif any(lease.start is None and left < lease.end for lease in held):  # bounded by its release
+                kind, reason = "unknown", "lease_start_not_recorded"
+            elif limit is None:
+                kind, reason = "unknown", "limit_before_first_policy_change"
+            elif enabled is None:
+                kind, reason = "unknown", "autonomy_before_first_policy_change"
+            elif any(lease.start is not None and lease.start <= left and right <= (lease.occupied_from or lease.end)
+                     for lease in held):
+                kind, reason = "unknown", "lease_before_dispatch_record"
+            elif limit == 0 or not enabled:
+                kind, reason = "paused", None
+            else:
+                occupied = {lease.item for lease in held
+                            if lease.occupied_from is not None and lease.occupied_from <= left and right <= lease.end}
+                kind, reason = ("at_limit" if len(occupied) >= limit else "below_limit"), None
+            pieces.append(QueuePiece(interval.member, left, right, kind, reason))
+    return pieces
+
+
+def _queue_split(pieces: list[QueuePiece]) -> QueueSplit:
+    from app.services.retro_stage_engine import exact_seconds
+
+    sums: dict[str, Fraction] = defaultdict(Fraction)
+    for piece in pieces:
+        sums[piece.kind] += exact_seconds(piece.end - piece.start)
+    return QueueSplit(at_limit_seconds=float(sums["at_limit"]), below_limit_seconds=float(sums["below_limit"]),
+                      paused_seconds=float(sums["paused"]), unknown_seconds=float(sums["unknown"]),
+                      unknown_reasons=sorted({piece.reason for piece in pieces if piece.reason}))
+
+
+def _queue_measure(queue: list[QueuedInterval], gaps: list[str], split: QueueSplit | None = None) -> QueueMeasure:
     times = [(interval.end - interval.start).total_seconds() for interval in queue if interval.reason is None]
     unknown = [interval for interval in queue if interval.reason not in (None, "open_at_cutoff")]
     reasons = sorted({interval.reason for interval in unknown} | set(gaps))
@@ -1279,7 +1451,7 @@ def _queue_measure(queue: list[QueuedInterval], gaps: list[str]) -> QueueMeasure
         items=len(times), median_seconds=median(times) if times else None, p85_seconds=_p85(times) if times else None,
         small_sample=0 < len(times) < SMALL_SAMPLE, open=sum(i.reason == "open_at_cutoff" for i in queue),
         unknown=len(unknown), coverage=("partial" if reasons else "full") if times else "unavailable",
-        unknown_reasons=reasons)
+        unknown_reasons=reasons, split=split)
 
 
 async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list[str], membership: str,

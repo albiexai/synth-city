@@ -27,6 +27,7 @@ from app.models.database import (
     GithubRequiredCheckRecipient,
     GithubRequiredCheckWatch,
     GithubWorkItem,
+    GithubWorkspace,
     MailMessage,
     MailTeamMember,
     TeamGithubScope,
@@ -438,11 +439,171 @@ async def test_a_recompute_of_a_v16_frozen_version_keeps_its_cutoff_and_adds_the
     rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
                              .order_by(CampaignSnapshot.version))).all()
     assert [(row.version, row.calculation_version) for row in rows] == [
-        (1, "campaign-snapshot-v16"), (2, "campaign-snapshot-v17")]
+        (1, "campaign-snapshot-v16"), (2, snapshots.CALCULATION_VERSION)]
     assert rows[0].payload == old
     assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
     queued = rows[1].payload["flow"]["queued"]
     assert (queued["items"], queued["open"]) == (2, 1)  # A and B were dispatched; C is still queued at the cutoff
+
+
+# #1852: the queue split at the dispatch limit by held workspace leases
+async def _policy(db, world, minutes, *, limit=None, autonomy=None):
+    """A recorded configuration change: the scope's dispatch limit, the team's autonomy, or both."""
+    after = {**({"max_concurrent_dispatched": limit} if limit is not None else {}),
+             **({"autonomy_enabled": autonomy} if autonomy is not None else {})}
+    await audit.record_event(
+        db, event_kind="policy_change", source="agent_teams.update_github_scope", occurred_at=_m(minutes),
+        actor=audit.derive_actor(actor_kind="operator"), team_preset_id=world.team, scope_id=world.scopes["a1"],
+        after_values=after, operation_id=f"policy:{minutes}:{sorted(after)}", action_outcome="applied")
+
+
+async def _released(db, world, number, leased, released, *, dispatched=None):
+    """An item whose lease the ledger proves by its applied release; ``dispatched`` inside it starts occupancy."""
+    item = await _item(db, world, number, nonce=f"nonce-{number}", launch=True)
+    if dispatched is not None:
+        await _dispatch(db, item.id, dispatched, launch=item.launch_id)
+    await audit.record_event(
+        db, event_kind="workspace_release", source="test", occurred_at=_m(released),
+        actor=audit.derive_actor(actor_kind="system"), scope_id=world.scopes["a1"], item_id=item.id,
+        operation_id=f"workspace_release:workspace:{number}:leased_at:{_m(leased).isoformat()}",
+        action_outcome="applied")
+    return item
+
+
+async def _held(db, world, number, leased, dispatched, *, failed=None):
+    """An item still holding its workspace at the cutoff (an escalated or failed one keeps it too)."""
+    item = await _item(db, world, number, nonce=f"nonce-{number}", launch=True)
+    await _dispatch(db, item.id, dispatched, launch=item.launch_id)
+    if failed is not None:
+        await audit.record_event(
+            db, event_kind="work_lifecycle", source="test", occurred_at=_m(failed),
+            actor=audit.derive_actor(actor_kind="system"), item_id=item.id, after_values={"dispatch_status": "failed"},
+            context_snapshot={"launch_attempt": audit.launch_attempt_key(item.id, item.launch_id)},
+            action_outcome="applied")
+    db.add(GithubWorkspace(scope_id=world.scopes["a1"], path=f"/tmp/split-{number}", leased_item_id=item.id,
+                           leased_at=_m(leased), lease_token=f"synthetic-lease-{number}"))
+    await db.flush()
+    return item
+
+
+async def _queued_split(db, world, *, dispatched=180, as_of=240, cached=False):
+    """Member 10, admitted at the campaign start and dispatched at ``dispatched``: its queue split."""
+    if await db.scalar(select(GithubWorkItem.id).where(GithubWorkItem.issue_number == 10)) is None:
+        a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+        await _dispatch(db, a.id, dispatched, launch=a.launch_id)
+    return (await _build(db, world, [10], as_of=_m(as_of), cached=cached)).flow.queued.split
+
+
+@pytest.mark.parametrize("case", ["four_leased", "deleted_occupant"])
+async def test_a_full_team_holds_the_queue_at_the_limit(db, world, case):
+    await _recording(db)
+    await _policy(db, world, -60, limit=4, autonomy=True)
+    occupants = [await _released(db, world, n, leased=-30, released=freed, dispatched=-20)
+                 for n, freed in ((20, 180), (21, 300), (22, 300), (23, 300))]  # 4 of 4 leased; the first frees at 180
+    if case == "deleted_occupant":  # V1 review 729: its ledger lifetime still proves the lease
+        await db.delete(occupants[0])
+        await db.flush()
+    split = await _queued_split(db, world)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == (180 * MIN, 0, 0)
+
+
+@pytest.mark.parametrize("case", ["two_leased", "cached_then_leased"])
+async def test_a_free_slot_makes_the_wait_below_the_limit(db, world, case):
+    await _recording(db)
+    await _policy(db, world, -60, limit=4, autonomy=True)
+    for n in (20, 21):  # 2 of 4 leased through the wait
+        await _released(db, world, n, leased=-30, released=300, dispatched=-20)
+    item = await _item(db, world, 22, nonce="nonce-22", launch=True)  # not yet leased
+    split = await _queued_split(db, world, cached=True)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == (0, 180 * MIN, 0)
+    if case == "cached_then_leased":  # V1 review 729: a new lease changes only its workspace row, with no audit event
+        db.add(GithubWorkspace(scope_id=world.scopes["a1"], path="/tmp/split-22", leased_item_id=item.id,
+                               leased_at=_m(60), lease_token="synthetic-lease-22"))
+        await db.commit()
+        split = await _queued_split(db, world, cached=True)
+        assert (split.below_limit_seconds, split.unknown_seconds) == (60 * MIN, 120 * MIN)
+
+
+@pytest.mark.parametrize("case", ["escalated_still_leased", "pre_dispatch_lease", "held_without_start",
+                                  "undated_then_released"])
+async def test_a_held_lease_occupies_a_slot_only_from_its_recorded_dispatch(db, world, case):
+    """A failed or escalated item still holding its workspace occupies a slot; the part of a lease before its item's
+    recorded dispatch is unknown, since the acquisition is not audited (Supervisor instruction on #1852)."""
+    await _recording(db)
+    await _policy(db, world, -60, limit=3, autonomy=True)
+    for n in (20, 21):
+        await _released(db, world, n, leased=-30, released=300, dispatched=-20)
+    if case == "escalated_still_leased":
+        await _held(db, world, 22, leased=-30, dispatched=-20, failed=-10)
+        expected = (180 * MIN, 0, 0)
+    elif case == "pre_dispatch_lease":  # leased at 60, its dispatch recorded only at 120
+        await _held(db, world, 22, leased=60, dispatched=120)
+        expected = (60 * MIN, 60 * MIN, 60 * MIN)
+    elif case == "held_without_start":  # V1 review 729: a held workspace with no leased_at is kept, unknown
+        item = await _held(db, world, 22, leased=-30, dispatched=-20)
+        await db.execute(update(GithubWorkspace).where(GithubWorkspace.leased_item_id == item.id).values(leased_at=None))
+        expected = (0, 0, 180 * MIN)
+    else:  # V1 review 729: a release with no recorded start leaves the time after it known
+        item = await _item(db, world, 22, nonce="nonce-22", launch=True)
+        await audit.record_event(
+            db, event_kind="workspace_release", source="test", occurred_at=_m(60),
+            actor=audit.derive_actor(actor_kind="system"), scope_id=world.scopes["a1"], item_id=item.id,
+            operation_id="workspace_release:workspace:22:leased_at:None", action_outcome="applied")
+        expected = (0, 120 * MIN, 60 * MIN)
+    split = await _queued_split(db, world)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == expected
+    reasons = {"pre_dispatch_lease": ["lease_before_dispatch_record"], "held_without_start": ["lease_start_not_recorded"],
+               "undated_then_released": ["lease_start_not_recorded"]}
+    assert split.unknown_reasons == reasons.get(case, [])
+
+
+@pytest.mark.parametrize("case", ["change_mid_wait", "before_first_policy_change", "autonomy_tie"])
+async def test_the_limit_in_force_is_the_last_recorded_change(db, world, case):
+    await _recording(db)
+    if case == "change_mid_wait":
+        await _policy(db, world, -60, limit=4, autonomy=True)
+        await _policy(db, world, 90, limit=2)
+        expected = (90 * MIN, 90 * MIN, 0)  # 2 leased: below 4 until 90, at 2 after
+    elif case == "before_first_policy_change":  # the first recorded limit is at 90: before it, unknown
+        await _policy(db, world, -60, autonomy=True)
+        await _policy(db, world, 90, limit=4)
+        expected = (0, 90 * MIN, 90 * MIN)
+    else:  # V1 review 729: two changes at one instant resolve in audit order, the later one disabling autonomy
+        await _policy(db, world, -60, limit=4, autonomy=True)
+        await _policy(db, world, -30, autonomy=True)
+        await audit.record_event(
+            db, event_kind="policy_change", source="agent_teams.update_github_scope", occurred_at=_m(-30),
+            actor=audit.derive_actor(actor_kind="operator"), team_preset_id=world.team, scope_id=world.scopes["a1"],
+            after_values={"autonomy_enabled": False}, operation_id="policy:tie:off", action_outcome="applied")
+        expected = (0, 0, 0)
+    for n in (20, 21):
+        await _released(db, world, n, leased=-30, released=300, dispatched=-20)
+    split = await _queued_split(db, world)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == expected
+    if case == "before_first_policy_change":
+        assert split.unknown_reasons == ["limit_before_first_policy_change"]
+    if case == "autonomy_tie":
+        assert split.paused_seconds == 180 * MIN
+
+
+@pytest.mark.parametrize("case", ["lease_audit_starts_mid_wait", "no_marker"])
+async def test_the_queue_before_lease_coverage_is_unknown(db, world, monkeypatch, case):
+    if case == "no_marker":  # V1 review 729: no measurable queue is unavailable, never four zero durations
+        db.add(CampaignUpgradeCoverage(id=1, started_at=T0 - timedelta(days=3)))
+        db.add(GithubCheckRunHistoryCoverage(id=1, started_at=T0 - timedelta(days=3)))
+        await db.flush()
+        a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+        await _dispatch(db, a.id, 180, launch=a.launch_id)
+        queued = (await _build(db, world, [10], as_of=_m(240))).flow.queued
+        assert (queued.unknown, queued.split) == (1, None)
+        return
+    monkeypatch.setattr(snapshots, "LEASE_AUDIT_SINCE", _m(60))  # lease auditing begins an hour into the wait
+    await _recording(db)
+    await _policy(db, world, -60, limit=4, autonomy=True)
+    await _released(db, world, 20, leased=-30, released=300, dispatched=-20)
+    split = await _queued_split(db, world)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == (0, 120 * MIN, 60 * MIN)
+    assert split.unknown_reasons == ["before_lease_coverage"]
 
 
 async def test_check_runs_recorded_too_late_make_the_section_partial(db, world):
