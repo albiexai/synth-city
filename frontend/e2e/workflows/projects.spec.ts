@@ -30,11 +30,13 @@ test('@active discovers and tracks a seeded folder after a failed search', async
     await expect(saved).toHaveCount(0)
 
     await search.click()
-    await expect(page.getByText(name, { exact: true })).toBeVisible()
+    const discoveredName = page.getByText(name, { exact: true })
+    await expect(discoveredName).toBeVisible()
+    const resultRow = discoveredName.locator('xpath=ancestor::div[button][1]')
     const save = page.waitForResponse(response =>
       response.request().method() === 'POST' && /\/api\/v1\/projects$/.test(response.url()),
     )
-    await page.getByRole('button', { name: 'Add', exact: true }).click()
+    await resultRow.getByRole('button', { name: 'Add', exact: true }).click()
     const response = await save
     expect(response.ok()).toBe(true)
     const { id } = await response.json() as { id: number }
