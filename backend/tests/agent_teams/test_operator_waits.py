@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import event, select, text, update
 
 from app.config import settings
 from app.database import get_db
@@ -141,12 +141,27 @@ async def test_an_unreleased_hold_stays_open_with_its_age(client, db, monkeypatc
 @pytest.mark.invariant
 async def test_a_hold_cleared_without_a_release_ends_unattributed(client, db, monkeypatch):
     item, *_ = await _held(client, db, monkeypatch)
+    scope_id = item.scope_id
     await db.execute(update(GithubAttemptScopeRevision).where(GithubAttemptScopeRevision.work_item_id == item.id)
                      .values(status="cancelled", cancelled_at=datetime.utcnow()))
     await db.commit()
-    for _ in range(2):  # once
-        await waits.reconcile_operator_waits(db, scope_id=item.scope_id, now=datetime.utcnow())
-        await db.commit()
+    assert await waits.reconcile_operator_waits(db, scope_id=scope_id, now=datetime.utcnow())
+    await db.commit()
+
+    statements = []
+
+    def observe_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    connection = (await db.connection()).sync_connection
+    event.listen(connection, "before_cursor_execute", observe_statement)
+    try:
+        assert not await waits.reconcile_operator_waits(db, scope_id=scope_id, now=datetime.utcnow())
+    finally:
+        event.remove(connection, "before_cursor_execute", observe_statement)
+    assert len(statements) == 1
+    assert statements[0].lstrip().startswith("SELECT")
+    await db.commit()
     _start, end = await _events(db, HOLD)
     assert (end.actor_kind, end.after_values["wait_outcome"]) == ("system", "hold_cleared")
 
