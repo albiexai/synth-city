@@ -407,6 +407,32 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
+    async def get_issue_parent(self, owner: str, repo: str, number: int) -> dict | None:
+        """Read a native GitHub parent in the current repository scope."""
+        endpoint = f"/repos/{owner}/{repo}/issues/{number}/parent"
+        client = self._client()
+        try:
+            response = await client.get(endpoint, headers=self._headers())
+            self._require_expected_response(response, endpoint=endpoint, label="issue parent")
+            if response.status_code in {404, 410}:
+                return None
+            response.raise_for_status()
+            parent = self._json_object(response, "issue parent")
+            parent_number = parent.get("number")
+            url = parent.get("html_url")
+            if (
+                type(parent_number) is not int or parent_number <= 0 or parent_number == number
+                or not isinstance(url, str)
+                or re.fullmatch(r"https://github\.com/[^/]+/[^/]+/issues/[1-9][0-9]*", url) is None
+                or url.rsplit("/", 1)[-1] != str(parent_number) or "pull_request" in parent
+            ):
+                raise GithubClientResponseError("GitHub issue parent identity was invalid")
+            expected = f"https://github.com/{owner}/{repo}/issues/{parent_number}"
+            return parent if url.lower() == expected.lower() else None
+        finally:
+            if self._http is None:
+                await client.aclose()
+
     async def update_issue_difficulty_labels(
         self, owner: str, repo: str, number: int, *,
         previous: set[str], requested: str, token: str | None = None,

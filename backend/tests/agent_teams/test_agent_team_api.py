@@ -441,6 +441,10 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert scope["builds_out_of_tree"] is True
     assert scope["build_dir_template"] == "build-{issue_number}"
     assert scope["max_build_parallelism"] == 3
+    assert scope["design_review"] == {
+        "reference_heading": "Design", "reference_label": None,
+        "preview_command": None, "seed_command": None, "viewports": [1440, 390],
+    }
 
     list_response = await client.get(
         f"/api/v1/agent-teams/presets/{preset_id}/github-scopes"
@@ -448,6 +452,20 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert list_response.status_code == 200
     assert [item["id"] for item in list_response.json()["scopes"]] == [scope["id"]]
     assert list_response.json()["scopes"][0]["github_auth_mode"] == "app"
+    assert list_response.json()["scopes"][0]["design_review"] == scope["design_review"]
+
+    invalid_viewport = await client.patch(
+        f"/api/v1/agent-teams/github-scopes/{scope['id']}",
+        json={"design_review": {"viewports": [0]}},
+    )
+    assert invalid_viewport.status_code == 422
+    cli_review = {
+        "reference_heading": "Expected output",
+        "reference_label": "needs-output-review",
+        "preview_command": "./example-cli --help",
+        "seed_command": "./example-cli --load fixtures",
+        "viewports": [],
+    }
 
     update_response = await client.patch(
         f"/api/v1/agent-teams/github-scopes/{scope['id']}",
@@ -457,6 +475,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
             "max_build_parallelism": 4,
             "github_auth_mode": "ambient",
             "enabled": False,
+            "design_review": cli_review,
         },
     )
     assert update_response.status_code == 200
@@ -465,7 +484,10 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert update_response.json()["max_build_parallelism"] == 4
     assert update_response.json()["github_auth_mode"] == "ambient"
     assert update_response.json()["enabled"] is False
-    assert (await db.get(TeamGithubScope, scope["id"])).github_app_installation_id is None
+    assert update_response.json()["design_review"] == cli_review
+    stored_scope = await db.get(TeamGithubScope, scope["id"])
+    assert stored_scope.github_app_installation_id is None
+    assert stored_scope.design_review == cli_review
 
     item = GithubWorkItem(
         scope_id=scope["id"],

@@ -1732,3 +1732,64 @@ async def test_a_poll_goes_on_when_only_the_case_of_the_repository_changed(maker
     state = await _poll_while(maker, _same_repository_other_case)
     assert [item.issue_number for item in state.items] == [1]
     assert state.polled is not None
+
+
+@pytest.mark.asyncio
+async def test_poll_records_design_references_and_retries_unobserved_parents(db):
+    scope = await _make_scope(db, design_review={
+        "reference_heading": "Expected output",
+        "reference_label": "output-spec",
+        "viewports": [],
+    })
+    labels = [scope.dispatch_label]
+    cli_spec = "```text\n# example-cli\nUsage: example-cli [OPTIONS]\n```"
+    tracker = dict(_issue(90, []), body="## Expected output\nThe renderer draws two bars.", state="closed")
+    native = dict(_issue(91, []), body="## Expected output\nhttps://design.example/mockup")
+    client = _FakeClient(labeled=[
+        dict(_issue(1, labels), body="## Expected output\n[Mockup](https://design.example/layout)\n\n## Work\nOther."),
+        dict(_issue(2, labels), body=f"## Expected output\n{cli_spec}\n\n## Changes\nOther."),
+        _issue(3, labels + ["output-spec"]),
+        dict(_issue(4, labels), body="Parent: #90"),
+        dict(_issue(5, labels), body="Tracking issue: [Renderer plan](https://github.com/o/r/issues/90)"),
+        dict(_issue(6, labels), node_id="native-child"),
+        dict(_issue(7, labels), node_id="no-parent"),
+        dict(_issue(8, labels + [scope.design_label]), node_id="transient"),
+    ])
+    client.get_issue = AsyncMock(return_value=tracker)
+    retry_succeeded = False
+
+    async def get_parent(_owner, _repo, number):
+        if number == 8 and not retry_succeeded:
+            raise httpx.ReadTimeout("synthetic parent timeout")
+        return native if number in {6, 8} else None
+
+    client.get_issue_parent = AsyncMock(side_effect=get_parent)
+    await github_watcher_service.poll_scope(db, scope, client)
+    items = {item.issue_number: item for item in await db.scalars(select(GithubWorkItem))}
+    assert {number: item.dispatch_status for number, item in items.items()} == dict.fromkeys(range(1, 9), "pending")
+    assert items[8].issue_type == "design"
+
+    assert {
+        number: (item.design_reference["kind"], item.design_reference["value"], item.design_reference["rule"],
+                 item.design_reference["source_issue_number"], item.design_reference["inherited"])
+        for number, item in items.items() if item.design_reference
+    } == {
+        1: ("url", "https://design.example/layout", "heading", 1, False),
+        2: ("text", cli_spec, "heading", 2, False),
+        3: ("url", "https://github.com/o/r/issues/3", "label", 3, False),
+        4: ("text", "The renderer draws two bars.", "heading", 90, True),
+        5: ("text", "The renderer draws two bars.", "heading", 90, True),
+        6: ("url", "https://design.example/mockup", "heading", 91, True),
+    }
+    assert items[4].design_reference["source_issue_url"] == tracker["html_url"]
+    assert items[7].design_reference is None and items[7].design_reference_observed
+    assert items[8].design_reference is None and not items[8].design_reference_observed
+
+    retry_succeeded = True
+    client.get_issue_parent.reset_mock()
+    await github_watcher_service.poll_scope(db, scope, client)
+    await db.refresh(items[8])
+    assert items[8].design_reference_observed
+    assert items[8].design_reference == items[6].design_reference
+    client.get_issue.assert_awaited_once_with("o", "r", 90)
+    client.get_issue_parent.assert_awaited_once_with("o", "r", 8)

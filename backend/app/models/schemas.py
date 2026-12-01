@@ -2969,6 +2969,30 @@ class TeamGithubScopeSafetyBounds(BaseModel):
     max_companion_paths: _ScopeCompanionPaths = 32
 
 
+class GithubDesignReviewSettings(BaseModel):
+    """Repository-owned reference rules and preview instructions."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    reference_heading: str = Field(default="Design", min_length=1, max_length=128)
+    reference_label: str | None = Field(default=None, max_length=50)
+    preview_command: str | None = Field(default=None, max_length=4096)
+    seed_command: str | None = Field(default=None, max_length=4096)
+    viewports: list[Annotated[int, Field(strict=True, gt=0)]] = Field(default_factory=lambda: [1440, 390])
+
+    @field_validator("reference_heading")
+    @classmethod
+    def single_line_heading(cls, value: str) -> str:
+        if len(value.splitlines()) != 1:
+            raise ValueError("Reference heading must be a single line")
+        return value
+
+    @field_validator("reference_label", "preview_command", "seed_command", mode="before")
+    @classmethod
+    def blank_optional_value(cls, value: Any) -> Any:
+        return (value.strip() or None) if isinstance(value, str) else value
+
+
 class TeamGithubScopeCreate(BaseModel):
     repo_owner: str
     repo_name: str
@@ -2976,6 +3000,7 @@ class TeamGithubScopeCreate(BaseModel):
     test_suites: RepositoryTestSuites = Field(default_factory=list)
     dispatch_label: str = "albiex-synth-city-ready"
     design_label: str = "albiex-synth-city-design"
+    design_review: GithubDesignReviewSettings = Field(default_factory=GithubDesignReviewSettings)
     merge_policy: Literal["human", "auto"] = "human"
     review_hold_label: Optional[str] = None
     max_approval_rounds: _PositiveScopeCount = 3
@@ -3007,6 +3032,7 @@ class TeamGithubScopeUpdate(BaseModel):
     test_suites: RepositoryTestSuites = Field(default_factory=list)
     dispatch_label: Optional[str] = None
     design_label: Optional[str] = None
+    design_review: GithubDesignReviewSettings | None = None
     merge_policy: Optional[Literal["human", "auto"]] = None
     review_hold_label: Optional[str] = None
     max_approval_rounds: _PositiveScopeCount | None = None
@@ -3084,6 +3110,7 @@ class TeamGithubScopeResponse(TeamGithubScopeSafetyBounds):
     test_suites: RepositoryTestSuites = Field(default_factory=list)
     dispatch_label: str
     design_label: str
+    design_review: GithubDesignReviewSettings = Field(default_factory=GithubDesignReviewSettings)
     merge_policy: str
     review_hold_label: Optional[str] = None
     delivery_policy: FactoryDeliveryPolicy = Field(default_factory=FactoryDeliveryPolicy)

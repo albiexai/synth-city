@@ -345,6 +345,7 @@ async def test_compat_migration_adds_new_columns_to_legacy_db():
             "enabled BOOLEAN NOT NULL, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
         ))
         await conn.execute(text("CREATE TABLE github_work_items (id INTEGER PRIMARY KEY AUTOINCREMENT)"))
+        await conn.execute(text("INSERT INTO github_work_items DEFAULT VALUES"))
         await conn.execute(text("CREATE TABLE team_github_scopes (id INTEGER PRIMARY KEY AUTOINCREMENT)"))
         await conn.execute(text("INSERT INTO team_github_scopes DEFAULT VALUES"))
     async with engine.connect() as conn:
@@ -355,6 +356,16 @@ async def test_compat_migration_adds_new_columns_to_legacy_db():
         work_item_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(github_work_items)"))).fetchall()}
         scope_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(team_github_scopes)"))).fetchall()}
         assert (await conn.execute(text("SELECT test_suites FROM team_github_scopes"))).scalar_one() == "[]"
+        assert (await conn.execute(text("SELECT design_review FROM team_github_scopes"))).scalar_one() is None
+        row = (await conn.execute(text("SELECT design_reference, design_reference_observed FROM github_work_items"))).one()
+        assert tuple(row) == (None, 0)
+        observed_column = (await conn.execute(text(
+            "SELECT [notnull] FROM pragma_table_info('github_work_items') WHERE name = 'design_reference_observed'"
+        ))).scalar_one()
+        assert observed_column == 0
+        await conn.execute(text("UPDATE github_work_items SET design_reference_observed = NULL"))
+        explicit_null = await conn.execute(text("SELECT design_reference_observed FROM github_work_items"))
+        assert explicit_null.scalar_one() is None
     assert "autonomy_enabled" in preset_cols
     assert "area_labels" in slot_cols
     assert "expertise" in slot_cols

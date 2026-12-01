@@ -23,7 +23,9 @@ from app.models.database import (
     MailMessage,
     TeamGithubScope,
 )
+from app.models.schemas import GithubDesignReviewSettings
 from app.services.github_client import GithubClient, GithubClientResponseError, github_client
+from app.services.github_design_reference import observe_design_references
 from app.services.github_dispatch_difficulty import difficulty_from_labels, observe_issue_difficulty
 from app.services.github_dispatch_priority import priority_from_labels
 from app.services.github_dispatch_service import github_dispatch_service
@@ -453,22 +455,40 @@ class GithubWatcherService:
         client = client or github_client
         # #1337: the repository this poll reads. A scope PATCH can change it while the remote read waits.
         scope_id, polled_owner, polled_name = scope.id, scope.repo_owner, scope.repo_name
+        design_settings = scope.design_review
         label_read_started = datetime.utcnow()
         labeled = await client.list_issues_with_label(
             polled_owner, polled_name, scope.dispatch_label
         )
         open_labeled = {issue["number"]: issue for issue in labeled}
+        design_references = {}
+        if open_labeled:
+            already_observed = set(await db.scalars(select(GithubWorkItem.issue_number).where(
+                GithubWorkItem.scope_id == scope_id,
+                GithubWorkItem.issue_number.in_(open_labeled),
+                GithubWorkItem.milestone_replaced_at.is_(None),
+                GithubWorkItem.dispatch_status != "cancelled",
+                GithubWorkItem.design_reference_observed.is_(True),
+            )))
+            design_references = await observe_design_references(
+                client, polled_owner, polled_name, open_labeled, already_observed,
+                GithubDesignReviewSettings.model_validate(design_settings or {}),
+            )
         wait_observations, confirmed_wait_issues = await _wait_issue_observations(db, scope, client, open_labeled)
         if not await _lock_repository(db, scope):
             await db.rollback()
             return
         # Under the writer lock, read the scope again. A poll of a moved or removed scope writes nothing.
-        current = (await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
-                                    .where(TeamGithubScope.id == scope_id))).one_or_none()
+        current = (await db.execute(select(
+            TeamGithubScope.repo_owner, TeamGithubScope.repo_name, TeamGithubScope.design_review,
+        ).where(TeamGithubScope.id == scope_id))).one_or_none()
         if current is None or (current.repo_owner.lower(), current.repo_name.lower()) != (
                 polled_owner.lower(), polled_name.lower()):
             await db.rollback()
             return
+        # A settings change invalidates only the optional design observations.
+        if current.design_review != design_settings:
+            design_references.clear()
         routes = await milestone_routes(db, scope)
         milestone = routes.get(scope.preset_id)
         admission_candidates = set()
@@ -486,16 +506,23 @@ class GithubWatcherService:
             departure = deferral.current_updated_at if deferral is not None else None
             if departure is not None and _parse_gh_ts(issue["updated_at"]) == departure:
                 # GitHub timestamps have one-second resolution. Confirm an ambiguous return.
-                current = (await client.get_open_issues_by_number(
+                confirmed_issue = (await client.get_open_issues_by_number(
                     scope.repo_owner, scope.repo_name, [number]
                 )).get(number)
-                if (current is None or milestone_title(current) != title
-                        or _parse_gh_ts(current["updated_at"]) < departure
-                        or scope.dispatch_label not in {label["name"] for label in current.get("labels", [])}):
+                if (confirmed_issue is None or milestone_title(confirmed_issue) != title
+                        or _parse_gh_ts(confirmed_issue["updated_at"]) < departure
+                        or scope.dispatch_label not in {label["name"] for label in confirmed_issue.get("labels", [])}):
                     continue
             admission_candidates.add(number)
-            if await self._upsert_item(db, scope, issue, read_started_at=label_read_started, deferrals=deferrals):
+            admission = await self._upsert_item(
+                db, scope, issue, read_started_at=label_read_started, deferrals=deferrals,
+            )
+            if admission:
+                item, issue_is_current = admission
                 admitted.add(number)
+                if number in design_references and issue_is_current and not item.design_reference_observed:
+                    item.design_reference = design_references[number]
+                    item.design_reference_observed = True
         await _reconcile_milestone_waits(db, scope, routes, wait_observations, confirmed_wait_issues, admitted,
                                          repository=f"{polled_owner}/{polled_name}")
         # The admitted items are durable before any per-item completion runs: a later
@@ -547,7 +574,8 @@ class GithubWatcherService:
     async def _upsert_item(
         self, db: AsyncSession, scope: TeamGithubScope, issue: dict, *, read_started_at: datetime | None = None,
         deferrals: dict[int, _MilestoneDeferral] | None = None,
-    ) -> bool:
+    ) -> tuple[GithubWorkItem, bool] | None:
+        """Stage an admission and indicate whether its issue data is current."""
         label_names = {label["name"] for label in issue.get("labels", [])}
         issue_type = "design" if scope.design_label in label_names else "code"
         github_updated_at = _parse_gh_ts(issue["updated_at"])
@@ -556,7 +584,7 @@ class GithubWatcherService:
             deferrals = await _load_milestone_deferrals(db, scope, [number])
         deferral = deferrals.get(number)
         if deferral is not None and github_updated_at < deferral.latest_updated_at:
-            return False
+            return None
         existing = (
             await db.execute(
                 select(GithubWorkItem).where(
@@ -572,26 +600,25 @@ class GithubWatcherService:
                     or deferral is None or deferral.current_item_id != existing.id
                     or await db.scalar(select(GithubWorkspace.id).where(
                         GithubWorkspace.leased_item_id == existing.id)) is not None):
-                return False
+                return None
             existing.milestone_replaced_at = datetime.utcnow()
             await db.flush()
             existing = None
 
         if existing is None:
-            db.add(
-                GithubWorkItem(
-                    scope_id=scope.id,
-                    issue_number=number,
-                    issue_title=issue["title"],
-                    issue_url=issue["html_url"],
-                    github_updated_at=github_updated_at,
-                    issue_type=issue_type,
-                    dispatch_status="pending",
-                    dispatch_priority=priority_from_labels(label_names),
-                    issue_difficulty=difficulty_from_labels(label_names),
-                )
+            item = GithubWorkItem(
+                scope_id=scope.id,
+                issue_number=number,
+                issue_title=issue["title"],
+                issue_url=issue["html_url"],
+                github_updated_at=github_updated_at,
+                issue_type=issue_type,
+                dispatch_status="pending",
+                dispatch_priority=priority_from_labels(label_names),
+                issue_difficulty=difficulty_from_labels(label_names),
             )
-            return True
+            db.add(item)
+            return item, True
 
         if (
             existing.dispatch_status in _RECOVERABLE_STATUSES
@@ -606,10 +633,11 @@ class GithubWatcherService:
             existing.issue_type = issue_type
         existing.dispatch_priority = priority_from_labels(label_names)
         observe_issue_difficulty(existing, label_names, read_started_at=read_started_at)
+        issue_is_current = github_updated_at >= existing.github_updated_at
         existing.github_updated_at = github_updated_at
         existing.issue_title = issue["title"]
         existing.updated_at = datetime.utcnow()
-        return True
+        return existing, issue_is_current
 
     async def _recheck_active_items(
         self, db: AsyncSession, scope: TeamGithubScope, client: GithubClient, *, milestone=None

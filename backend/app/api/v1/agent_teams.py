@@ -82,6 +82,7 @@ from app.models.schemas import (
     GithubContinuationAckRequest,
     GithubContinuationRequestResponse,
     GithubScopeRevisionResponse,
+    GithubDesignReviewSettings,
     GithubWorkItemAbandonRequest,
     GithubWorkItemContinuationResponse,
     GithubWorkItemListResponse,
@@ -509,6 +510,7 @@ def _scope_response(
         review_hold_label=scope.review_hold_label,
         delivery_policy=scope_policy(scope),
         test_suites=scope.test_suites or [],
+        design_review=GithubDesignReviewSettings.model_validate(scope.design_review or {}),
         delivery_policy_revision=scope.delivery_policy_revision,
         github_auth_mode=scope.github_auth_mode,
         github_auth_configured=_scope_auth_configured(scope),
@@ -733,7 +735,7 @@ async def _scope_identity_in_use(db: AsyncSession, scope_id: int) -> bool:
 _SCOPE_CONFIGURATION_FIELDS = (
     *TeamGithubScopeSafetyBounds.model_fields,
     "merge_check_wait_minutes", "effort_extension_cap_minutes", "effort_extension_cap_percent",
-    "preset_id", "repo_owner", "repo_name", "repo_path", "dispatch_label", "design_label",
+    "preset_id", "repo_owner", "repo_name", "repo_path", "dispatch_label", "design_label", "design_review",
     "merge_policy", "review_hold_label", "test_suites", "max_approval_rounds", "max_concurrent_dispatched", "max_verification_retries",
     "max_auto_merges_per_day", "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "base_ref",
     "builds_out_of_tree", "build_dir_template",
@@ -839,6 +841,8 @@ def _apply_scope_create(
         scope.merge_policy = request.merge_policy
     if "test_suites" in request.model_fields_set:
         scope.test_suites = [suite.model_dump(mode="json") for suite in request.test_suites]
+    if "design_review" in request.model_fields_set:
+        scope.design_review = request.design_review.model_dump(mode="json") if request.design_review else None
     if "review_hold_label" in request.model_fields_set:
         scope.review_hold_label = (
             _clean_label(request.review_hold_label, "Review hold label")

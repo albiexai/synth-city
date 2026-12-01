@@ -6,6 +6,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import { DEFAULT_REPOSITORY_DESIGN_REVIEW } from '@/types/agentTeams'
 import type { TeamGithubScope, TeamGithubScopeUpdate } from '@/types/agentTeams'
 import {
   ContinuationPolicyDialog, ScopeDialog,
@@ -75,6 +76,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
   const [removalPending, setRemovalPending] = useState(false)
   const trigger = useRef<HTMLButtonElement | null>(null)
   const auth = authStatus(scope)
+  const design = scope.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW
 
   const remove = async (target: TeamGithubScope) => {
     setRemovalPending(true)
@@ -99,6 +101,13 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         <Row label="Ready for the team"><code>{scope.dispatch_label}</code></Row>
         <Row label="Needs design review"><code>{scope.design_label}</code></Row>
         <Row label="Branch"><code>{scope.base_ref === 'origin/HEAD' ? 'origin/HEAD (default branch)' : scope.base_ref}</code></Row>
+        <Row label="Design reference heading"><code>{design.reference_heading}</code></Row>
+        {design.reference_label && <Row label="Design reference label"><code>{design.reference_label}</code></Row>}
+        {design.preview_command && <Row label="Preview command"><code className="whitespace-pre-wrap">{design.preview_command}</code></Row>}
+        {design.seed_command && <Row label="Seed-data command"><code className="whitespace-pre-wrap">{design.seed_command}</code></Row>}
+        <Row label="Design review viewports">
+          {design.viewports.length ? design.viewports.map((width) => `${width} px`).join(', ') : 'None'}
+        </Row>
       </Section>
       <Section
         title="Merging and limits"
