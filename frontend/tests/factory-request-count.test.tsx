@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { RetrospectivesList } from "../src/features/factory/RetrospectivesList";
 import { OverviewPage } from "../src/features/factory/pages/OverviewPage";
@@ -139,7 +139,8 @@ it("polls only autonomy-enabled summaries and keeps reviews visible while intake
   renderRoute(<OverviewPage />, "/", "/");
   await settle();
   await settle();
-  expect(screen.getByRole("link", { name: "Retired crew" })).toHaveAttribute("href", "/teams/4");
+  const card = screen.getByRole("region", { name: "Team summary: Retired crew" });
+  expect(within(card).getByRole("link", { name: "Retired crew" })).toHaveAttribute("href", "/teams/4");
   expect(screen.getByRole("link", { name: /Open #47/ })).toHaveAttribute("href", "/work/10");
   const summaryPaths = () => requests.map(({ path }) => path).filter((path) => path.endsWith("/summary"));
   const activePaths = ["agent-teams/presets/1/summary", "agent-teams/presets/2/summary"];
