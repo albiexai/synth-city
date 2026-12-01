@@ -477,3 +477,146 @@ test('@active a large dataset pages, truncates long titles and fits, on Work, th
     await page.unrouteAll({ behavior: 'wait' })
   })
 })
+
+// #1827 (#1579 part 8b): partial data and a large real-shaped dataset on the Teams roster and team page, Repositories
+// and the campaign retrospective. The Teams and Repositories answers are the seeded ones, read once and edited; the
+// campaign is the v4.4 campaign's snapshot, because the seed has no campaign.
+type Preset = { id: number; name: string; leader_slot_id: number | null; slots: Body[]; [key: string]: unknown }
+type Repository = { scope_id: number; github: Body; team: Body; poll: Body; [key: string]: unknown }
+
+/** The member row of a team page, by the member's name. */
+function memberRow(page: Page, name: string) {
+  return page.locator('li').filter({ has: page.getByRole('button', { name: `Details for ${name}`, exact: true }) })
+}
+
+/**
+ * Open a team page on its Members tab. A team with repository scopes switches to Autonomy once its scopes answer, so
+ * wait for that answer first, then check that Members is the selected tab.
+ */
+async function openMembers(page: Page, teamId: number): Promise<void> {
+  const scopes = page.waitForResponse(response => response.url().includes(`/api/v1/agent-teams/presets/${teamId}/github-scopes`))
+  await page.goto(`/teams/${teamId}`)
+  await scopes
+  const members = page.getByRole('tab', { name: 'Members', exact: true })
+  await members.click()
+  await expect(members).toHaveAttribute('aria-selected', 'true')
+}
+
+/** The Repositories row of a repository, by its owner/name. */
+function repositoryRow(page: Page, fullName: string) {
+  return page.getByRole('table', { name: 'Repositories that Synth City watches' }).locator('tbody tr')
+    .filter({ has: page.locator(`[title="${fullName}"]`) })
+}
+
+test('@active partial data on Teams, Repositories and the campaign says what is not known, never zero', async ({ page }) => {
+  // Teams: a team with no Leader set, and a member with no role.
+  const presets = await (await page.request.get('/api/v1/agent-teams/presets')).json() as { presets: Preset[] }
+  const team = structuredClone(presets.presets[0])
+  team.leader_slot_id = null
+  const member = team.slots[0]
+  member.role = ''
+  const partialPresets = (route: Route) => route.fulfill({ json: { ...presets, presets: [team, ...presets.presets.slice(1)] } })
+  await atEachWidth(page, 'Team page', async () => {
+    await page.route(/\/api\/v1\/agent-teams\/presets$/, partialPresets)
+    await openMembers(page, team.id)
+    await expect(page.locator('main dl').getByText('none set', { exact: true })).toBeVisible()
+    await expect(memberRow(page, member.display_name as string).getByText('Unassigned', { exact: true })).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // Repositories: a repository that was never polled says Unknown in its own row.
+  let neverPolled = ''
+  const partialRepositories = await emptied(page, '/api/v1/factory/repositories', body => {
+    const [first] = body.repositories as Repository[]
+    first.poll = { ...first.poll, last_polled_at: null }
+    neverPolled = `${first.github.owner}/${first.github.name}`
+  })
+  const [, , , repositories, campaign] = SCREENS
+  await atEachWidth(page, repositories.name, async () => {
+    await page.route(repositories.read, partialRepositories)
+    await page.goto(repositories.route)
+    await expect(repositoryRow(page, neverPolled)).toHaveCount(1)
+    await expect(repositoryRow(page, neverPolled).getByText('Unknown', { exact: true })).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // The campaign: a snapshot that records no coverage and has no ranking says so.
+  const partialSnapshot = { ...campaignPage, snapshot: { ...campaignPage.snapshot, recorded_coverage: [], bottlenecks: null } }
+  await atEachWidth(page, campaign.name, async () => {
+    await page.route(campaign.read, route => route.fulfill({ json: partialSnapshot }))
+    await page.route(NO_ASKS, route => route.fulfill({ json: [] }))
+    await page.goto(campaign.route)
+    const main = page.locator('main')
+    await expect(main.getByText('Coverage: unknown — the snapshot records no coverage').first()).toBeVisible()
+    // The ranking is on the Analysis tab, whose link reads "Analysis" or "Analysis needs a look".
+    await main.getByRole('link', { name: /^Analysis/ }).click()
+    await expect(main.getByRole('region', { name: 'Top bottlenecks' }).getByText(/the snapshot has no ranking/).first()).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+})
+
+test('@active a large dataset pages, truncates long names and fits on Teams, Repositories and the campaign', async ({ page }) => {
+  const NAME_WORDS = 'a long name that a real team or repository can have when it names its product, area and owner in full'
+  // Teams: 30 teams with long names in the roster, and a team with 20 members.
+  const presets = await (await page.request.get('/api/v1/agent-teams/presets')).json() as { presets: Preset[] }
+  const team = structuredClone(presets.presets[0])
+  const slotTemplate = team.slots[0]
+  team.slots = Array.from({ length: 20 }, (_, index) => ({ ...structuredClone(slotTemplate), id: 90_000 + index, display_name: `Member ${index} with ${NAME_WORDS}` }))
+  team.leader_slot_id = null
+  const others = Array.from({ length: 29 }, (_, index) => ({ ...structuredClone(presets.presets[0]), id: 80_000 + index, name: `Team ${index} ${NAME_WORDS}` }))
+  const largePresets = (route: Route) => route.fulfill({ json: { ...presets, presets: [team, ...others] } })
+  await atEachWidth(page, 'Teams', async () => {
+    await page.route(/\/api\/v1\/agent-teams\/presets$/, largePresets)
+    await openMembers(page, team.id)
+    await expect(page.getByRole('navigation', { name: 'Saved teams' }).getByRole('button')).toHaveCount(30)
+    await expect(page.getByRole('button', { name: /^Details for Member \d+ with / })).toHaveCount(20)
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // Repositories: 50 of 500 watched repositories with long names, and the next page behind Load more.
+  const listed = await (await page.request.get('/api/v1/factory/repositories')).json() as Body
+  const template = (listed.repositories as Repository[])[0]
+  const repositoryRows = (from: number) => Array.from({ length: 50 }, (_, index) => {
+    const row = structuredClone(template)
+    row.scope_id = 70_000 + from + index
+    row.github = { ...row.github, name: `large-dataset-repository-${from + index}-${NAME_WORDS.replace(/\W+/g, '-')}` }
+    return row
+  })
+  const firstPage = { ...listed, repositories: repositoryRows(0), total: 500, has_more: true, next_cursor: 'e2e-repositories-2' }
+  const secondPage = { ...listed, repositories: repositoryRows(50), total: 500, has_more: true, next_cursor: 'e2e-repositories-3' }
+  const [, , , repositories, campaign] = SCREENS
+  const firstName = `${template.github.owner}/large-dataset-repository-0-${NAME_WORDS.replace(/\W+/g, '-')}`
+  await atEachWidth(page, repositories.name, async () => {
+    await page.route(repositories.read, route => route.fulfill({ json: firstPage }))
+    await page.route(/\/api\/v1\/factory\/repositories\?cursor=e2e-repositories-2/, route => route.fulfill({ json: secondPage }))
+    await page.goto(repositories.route)
+    const main = page.locator('main')
+    await expect(main.getByText(/^50 loaded \/ 500 matching/)).toBeVisible()
+    const name = repositories.data(page).locator(`[title="${firstName}"]`)
+    await expect(name).toHaveCount(1)
+    expect(await name.evaluate(element => element.scrollWidth > element.clientWidth), 'a long name is cut, not wrapped').toBe(true)
+    await expectNoSidewaysScroll(page)
+    await main.getByRole('button', { name: 'Load more', exact: true }).click()
+    await expect(main.getByText(/^100 loaded \/ 500 matching/)).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // The campaign: the v4.4 campaign's snapshot shows its top three bottlenecks and the others above the thresholds.
+  await atEachWidth(page, campaign.name, async () => {
+    await page.route(campaign.read, route => route.fulfill({ json: campaignPage }))
+    await page.route(NO_ASKS, route => route.fulfill({ json: [] }))
+    await page.goto(campaign.route)
+    await expect(campaign.data(page)).toBeVisible()
+    await page.locator('main').getByRole('link', { name: /^Analysis/ }).click()
+    const top = page.getByRole('region', { name: 'Top bottlenecks' })
+    await expect(top.getByRole('article')).toHaveCount(3)
+    await expect(top.getByText(/^Also above the thresholds/).first()).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+})
