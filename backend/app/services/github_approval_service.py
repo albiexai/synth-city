@@ -94,6 +94,7 @@ _LIVE_ATTEMPT_STATUSES = frozenset({"dispatched", "verifying", "ready_for_review
 def _settled_handoff_condition():
     return or_(GithubWorkItem.handoff_state.is_(None), GithubWorkItem.handoff_state == "accepted")
 _PATH_GLOB_CHARACTERS = frozenset("*?[]{}")
+_INITIAL_PLAN_PATH_FIELDS = ("allowed_paths", "paths", "intended_paths")
 # Frozen v1 hash domain: persisted lease hashes depend on these exact bytes.
 # Matching a hash does not renew a lease or bypass its HOLD/approval checks.
 _LEASE_HASH_DOMAIN = b"claude-deck:github-workspace-lease:v1\x00"
@@ -244,13 +245,13 @@ class GithubApprovalService:
     def initial_plan_paths(cls, metadata) -> list | None:
         """The approved file list of an initial plan, or ``None`` when it is missing, malformed or ambiguous.
 
-        ``allowed_paths`` is the canonical field and ``paths`` is accepted as an alias. Each field that is present
-        must be a non-empty list of strings. When both are present they must name the same files.
+        ``allowed_paths`` is canonical. Older plans may record ``paths`` or ``intended_paths``. Every field
+        that is present must be a non-empty list of strings and name the same files as the other fields.
         """
         if not isinstance(metadata, dict):
             return None
         lists = []
-        for key in ("allowed_paths", "paths"):
+        for key in _INITIAL_PLAN_PATH_FIELDS:
             if key not in metadata:
                 continue
             value = metadata[key]
@@ -259,12 +260,12 @@ class GithubApprovalService:
             lists.append(value)
         if not lists:
             return None
-        if len(lists) == 2:
+        if len(lists) > 1:
             try:
-                same = cls._canonical_paths(lists[0]) == cls._canonical_paths(lists[1])
+                canonical = cls._canonical_paths(lists[0])
+                if any(cls._canonical_paths(paths) != canonical for paths in lists[1:]):
+                    return None
             except GithubApprovalError:
-                return None
-            if not same:
                 return None
         return lists[0]
 
@@ -656,7 +657,7 @@ class GithubApprovalService:
         """Keep the named plan files separate from verified companions."""
         payload = root.payload or {}
         metadata = payload.get("plan_metadata")
-        if not isinstance(metadata, dict) or not {"allowed_paths", "paths"}.intersection(metadata):
+        if not isinstance(metadata, dict) or not any(key in metadata for key in _INITIAL_PLAN_PATH_FIELDS):
             return None
         paths = cls.initial_plan_paths(metadata)
         if paths is None:
