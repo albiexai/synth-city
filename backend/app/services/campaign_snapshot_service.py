@@ -79,6 +79,7 @@ from app.services import campaign_upgrade_service as upgrade
 from app.services import factory_audit_service as audit
 from app.services import retro_attempt_collector
 from app.services import retro_diagnosis_service as diagnosis
+from app.services.campaign_suite_metrics_service import CampaignSuiteGrowth, collect_campaign_suite_growth
 from app.services.factory_metrics_service import _coverage, _naive_utc
 from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.github_rate_limit_history import campaign_rate_limit_time
@@ -382,6 +383,7 @@ class CiSection(BaseModel):
     slowest_required_check: CheckMeasureRow | None
     item_time_share: FactoryMetricSample
     queue_under_load: QueueLoadSection
+    suite_growth: CampaignSuiteGrowth | None = None
 
 
 class OutsideMerge(BaseModel):
@@ -619,7 +621,8 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
 
 
 async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | None = None, observed_at: datetime | None = None,
-                         cached: bool = True, membership=None, repository: str | None = None) -> Snapshot:
+                         cached: bool = True, membership=None, repository: str | None = None,
+                         include_suite_growth: bool = True) -> Snapshot:
     """The campaign's snapshot up to ``as_of``; served from the cache while no record it reads has changed.
 
     Omit ``as_of`` for a current read that can reuse a fresh, matching live cutoff.
@@ -629,7 +632,11 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     never from a second read, and is not cached.
     ``repository`` (#1254) restricts the snapshot to one repository of the campaign, with every section recalculated
     for it. It has its own cache entry. A repository that the campaign does not watch raises RepositoryNotInCampaign.
+
+    Uncached builds with an explicit historical cutoff collect suite growth for a frozen version. A live ask can
+    opt out because its pinned version reflects a live observation rather than a campaign finish or recompute.
     """
+    collect_suite_growth = include_suite_growth and not cached and as_of is not None
     cached = cached and membership is None
     live_read = as_of is None and observed_at is None
     as_of = _naive_utc(as_of if as_of is not None else datetime.now(UTC))
@@ -661,7 +668,10 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     try:
         # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
         args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
-        snapshot = await _build(*args, **({} if repository is None else {"repository": repository}))
+        options = {} if repository is None else {"repository": repository}
+        if collect_suite_growth:
+            options["collect_suite_growth"] = True
+        snapshot = await _build(*args, **options)
     except BaseException as error:
         if future is not None:
             _building.pop(_cache_key(campaign, repository), None)
@@ -789,7 +799,7 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
 
 
 async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None,
-                 repository: str | None = None) -> Snapshot:
+                 repository: str | None = None, *, collect_suite_growth: bool = False) -> Snapshot:
     started = _naive_utc(campaign.started_at)
     if membership is None:
         membership = await campaigns.members(db, campaign, client)
@@ -809,6 +819,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     size = await _size(db, campaign, list(measured.members), measured.facts, coverage, as_of, gap_reasons, measured.coverage)
     scoped = {} if only is None else {"only": only}
     ci, time_went = measured.ci, measured.time_went
+    if collect_suite_growth:
+        ci.suite_growth = await _suite_growth(db, campaign, client, membership, measured, started, as_of)
     friction = await _friction_measures(db, campaign, measured.members, measured.facts, coverage, as_of, measured.gaps,
                                         measured.delivery_gaps, time_went, measured.wait_durations, rate_limit, **scoped)
     bottlenecks = diagnosis.diagnose(  # #1258, #1495
@@ -839,6 +851,30 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     snapshot.actor_labels = await _actor_labels(db, snapshot)
     snapshot._ready_to_finish = measured.ready_to_finish
     return snapshot
+
+
+async def _suite_growth(db, campaign, client, membership, measured, began, as_of) -> CampaignSuiteGrowth:
+    scopes = (await db.scalars(select(TeamGithubScope).join(FactoryContextKey, _lifetime(campaign.team_context_key))
+                               .where(TeamGithubScope.created_at <= as_of))).all()
+    by_repo = defaultdict(list)
+    for scope in scopes:
+        by_repo[f"{scope.repo_owner}/{scope.repo_name}".casefold()].append(scope)
+    names = {coverage.repo.casefold(): coverage.repo for coverage in membership.repositories}
+    merges, unknown = _friction_prs(measured.members, measured.facts, began, as_of)
+    # A recorded PR can be discovered after a historical cutoff. Its provider merge time still binds the immutable
+    # merge to the window. Membership acquired after the cutoff retains its independent coverage limitation.
+    for member in measured.members:
+        for at, artifact, _ in measured.facts.merges.get(member, ()):
+            pull = _pull_identity(artifact)
+            if pull and pull[0] == member[0] and began <= at <= as_of:
+                merges.setdefault(pull, (artifact, at))
+    checks = []
+    if any(scope.test_suites for scope in scopes):
+        checks, _, _, _, _ = await _campaign_checks(db, campaign, measured.members, measured.facts, began, as_of)
+    return await collect_campaign_suite_growth(
+        client, list(names.values()), by_repo, merges, checks, len(unknown), began, as_of,
+        membership_complete=measured.coverage == "full",
+    )
 
 
 _MEMBER_ACTOR = re.compile(r"member:([1-9]\d{0,18})")
@@ -2390,7 +2426,7 @@ async def ask_version(db, campaign: Campaign, client) -> CampaignSnapshot:
         if found is not None:
             return found
     snapshot = await build_snapshot(db, campaign, client, as_of=datetime.now(UTC).replace(tzinfo=None), cached=False,
-                                    membership=membership)
+                                    membership=membership, include_suite_growth=False)
     payload = snapshot.model_dump(mode="json")
     stored = f"incomplete:{uuid.uuid4().hex}"
     if fingerprint is not None:

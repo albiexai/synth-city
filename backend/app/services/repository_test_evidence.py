@@ -70,6 +70,8 @@ class RepositoryTestEvidence:
     artifact_id: int | None = None
     check_run_id: int | None = None
     limitations: tuple[str, ...] = ()
+    job_started_at: datetime | None = None
+    job_completed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -261,7 +263,8 @@ async def _source_blob(client: GithubClient, prefix: str, sha: str, token: str) 
 
 async def _count_source(
     client: GithubClient, owner: str, repo: str, prefix: str,
-    suite: RepositoryTestSuite, head_sha: str, token: str,
+    suite: RepositoryTestSuite, head_sha: str, token: str | None,
+    source_cache: dict[tuple[str, str], tuple[int, int]] | None,
 ) -> SuiteCounts:
     commit = await client.get_commit_snapshot(owner, repo, head_sha, token=token, max_response_bytes=2 * 1024 * 1024)
     tree = await client.get_recursive_tree(owner, repo, commit.tree_sha, token=token, max_response_bytes=_MAX_TREE_BYTES)
@@ -286,20 +289,29 @@ async def _count_source(
     total_bytes = definitions = 0
     for offset in range(0, len(shas), 4):
         batch = shas[offset:offset + 4]
+        cached = {sha: source_cache[(matcher.pattern, sha)] for sha in batch
+                  if source_cache is not None and (matcher.pattern, sha) in source_cache}
+        unread = [sha for sha in batch if sha not in cached]
         contents = await asyncio.gather(
-            *(_source_blob(client, prefix, sha, token) for sha in batch), return_exceptions=True,
+            *(_source_blob(client, prefix, sha, token) for sha in unread), return_exceptions=True,
         )
-        for sha, content in zip(batch, contents, strict=True):
+        for sha, content in zip(unread, contents, strict=True):
             if isinstance(content, BaseException):
                 raise content
-            total_bytes += len(content)
-            if total_bytes > MAX_SOURCE_BYTES:
-                raise EvidenceUnavailable("source_byte_limit")
             try:
                 lines = content.decode("utf-8-sig").splitlines()
             except UnicodeError:
                 raise EvidenceUnavailable("source_blob_encoding_unknown") from None
-            definitions += sum(bool(matcher.match(line)) for line in lines) * multiplicities[sha]
+            counted = (len(content), sum(bool(matcher.match(line)) for line in lines))
+            cached[sha] = counted
+            if source_cache is not None and len(source_cache) < 8192:
+                source_cache[matcher.pattern, sha] = counted
+        for sha in batch:
+            size, count = cached[sha]
+            total_bytes += size
+            if total_bytes > MAX_SOURCE_BYTES:
+                raise EvidenceUnavailable("source_byte_limit")
+            definitions += count * multiplicities[sha]
     return SuiteCounts(definitions)
 
 
@@ -310,9 +322,10 @@ async def observe_repository_test_evidence(
     suite: RepositoryTestSuite,
     head_sha: str,
     *,
-    token: str,
+    token: str | None,
     run_id: int | None = None,
     run_attempt: int | None = None,
+    source_cache: dict[tuple[str, str], tuple[int, int]] | None = None,
 ) -> RepositoryTestEvidence:
     """Observe one exact job, or static definitions at one exact commit."""
     if any(not _REPO_PART.fullmatch(part) or part in {".", ".."} for part in (owner, repo)):
@@ -335,8 +348,9 @@ async def observe_repository_test_evidence(
             repository, suite.workflow, suite.job, head_sha, source, counts,
             job_seconds=runtime, run_id=run_id, run_attempt=run_attempt,
             job_id=job.job_id if job else None, artifact_id=artifact_id,
-            check_run_id=job.check_run_id if job and source == "check_output" else None,
+            check_run_id=job.check_run_id if job else None,
             limitations=tuple(limitations),
+            job_started_at=job.start if job else None, job_completed_at=job.end if job else None,
         )
 
     async with client.test_evidence_session() as reader:
@@ -372,7 +386,7 @@ async def observe_repository_test_evidence(
         if suite.source_globs and suite.detector:
             try:
                 async with asyncio.timeout(60):
-                    counts = await _count_source(reader, owner, repo, prefix, suite, head_sha, token)
+                    counts = await _count_source(reader, owner, repo, prefix, suite, head_sha, token, source_cache)
                 return result("source", counts)
             except EvidenceUnavailable as exc:
                 limitations.append(str(exc))
