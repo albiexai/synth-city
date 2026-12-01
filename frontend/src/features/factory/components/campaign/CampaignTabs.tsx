@@ -76,12 +76,14 @@ export function coverageLine(snapshot: CampaignSnapshot): string {
   const unrecorded = gaps.filter((entry) => !entry.started_at || new Date(entry.started_at) > cutoff).length;
   const partial = gaps.length - unrecorded;
   if (gaps.length === 0) return "Coverage: full";
-  if (unrecorded === recorded.length) {
-    return `Coverage: not recorded — ${recorded.length === 1 ? "the recorded measure has" : `none of the ${recorded.length} recorded measures has`} data for this snapshot`;
+  const total = recorded.length;
+  if (unrecorded === total) {
+    return `Coverage: not recorded — ${total === 1 ? "the one recorded measure has no data" : `none of the ${total} recorded measures has data`} for this snapshot`;
   }
+  // The noun follows "of N"; the verb follows the count before it.
   const parts = [
-    partial > 0 && `${partial} of ${recorded.length} recorded ${partial === 1 ? "measure covers" : "measures cover"} only part of this campaign`,
-    unrecorded > 0 && `${unrecorded} of ${recorded.length} ${unrecorded === 1 ? "is" : "are"} not recorded`,
+    partial > 0 && `${partial} of ${total} recorded ${total === 1 ? "measure" : "measures"} ${partial === 1 ? "covers" : "cover"} only part of this campaign`,
+    unrecorded > 0 && `${unrecorded} of ${total} ${unrecorded === 1 ? "is" : "are"} not recorded`,
   ].filter(Boolean).join("; ");
   return `Coverage: partial — ${parts}`;
 }

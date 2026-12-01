@@ -1229,7 +1229,11 @@ describe("the campaign tabs", () => {
       { measure: "merge_path", started_at: null, covered: false, reason: "recording_not_installed" },
       { measure: "rate_limit_windows", started_at: "2026-11-29T00:00:00", covered: false, reason: null },
       { measure: "decision_waits", started_at: null, covered: true, reason: null }],
-      "Coverage: partial — 1 of 4 recorded measure covers only part of this campaign; 2 of 4 are not recorded"],
+      "Coverage: partial — 1 of 4 recorded measures covers only part of this campaign; 2 of 4 are not recorded"],
+    ["one measure that is not recorded has no data, it never says that it has", [{ measure: "check_runs", started_at: null, covered: false, reason: "recording_not_installed" }],
+      "Coverage: not recorded — the one recorded measure has no data for this snapshot"],
+    ["one measure that covers only part", [{ measure: "check_runs", started_at: "2026-11-27T00:00:00", covered: false, reason: null }],
+      "Coverage: partial — 1 of 1 recorded measure covers only part of this campaign"],
     ["the snapshot records no coverage", [], "Coverage: unknown — the snapshot records no coverage"],
   ] as [string, unknown[], string][])("says the coverage in one line: %s", async (_name, recorded, line) => {
     cleanup()
