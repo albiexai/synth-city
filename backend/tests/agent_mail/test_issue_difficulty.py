@@ -1,4 +1,5 @@
 """Authenticated difficulty writes through the normal Factory entry points."""
+import asyncio
 import json
 from datetime import datetime
 from types import SimpleNamespace
@@ -8,6 +9,9 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.database import Base
 
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubWorkItem, MailAgentSession, MailExternalActor, TeamGithubScope
 from app.services import github_issue_difficulty_service as difficulty_service
@@ -144,9 +148,11 @@ async def test_supervisor_revocation_during_label_read_prevents_the_write(client
 
     async def revoke_after_read(*args, **kwargs):
         labels = await read_labels(*args, **kwargs)
-        await db.execute(update(MailExternalActor).where(MailExternalActor.id == actor["id"]).values(
-            revoked_at=datetime.utcnow(), revoked_by="shared-operator-credential",
-        ))
+        async with async_sessionmaker(db.bind)() as writer:
+            await writer.execute(update(MailExternalActor).where(MailExternalActor.id == actor["id"]).values(
+                revoked_at=datetime.utcnow(), revoked_by="shared-operator-credential",
+            ))
+            await writer.commit()
         return labels
 
     monkeypatch.setattr(difficulty_service, "_read_labels", revoke_after_read)
@@ -370,3 +376,60 @@ async def test_override_keeps_existing_requested_label(client, difficulty_world)
     assert result.status_code == 200 and result.json()["difficulty"] == "low"
     assert w.writes == [("remove", "difficulty:high")]
     assert w.labels == {"bug", "ready", "difficulty:low"}
+
+
+@pytest.mark.parametrize("remote_phase", ["read", "write", "readback"])
+async def test_difficulty_github_io_allows_another_sqlite_writer(tmp_path, monkeypatch, remote_phase):
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'difficulty.db'}", connect_args={"timeout": 0.2},
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+    labels = set()
+
+    async def pause_at(phase):
+        if phase == remote_phase:
+            paused.set()
+            await resume.wait()
+
+    async def get_issue(*args, **kwargs):
+        await pause_at("readback" if labels else "read")
+        return {"state": "open", "labels": [{"name": label} for label in labels]}
+
+    async def set_labels(*args, requested, **kwargs):
+        await pause_at("write")
+        labels.add(requested)
+
+    monkeypatch.setattr(github_client, "get_issue", get_issue)
+    monkeypatch.setattr(github_client, "update_issue_difficulty_labels", set_labels)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sessions() as db:
+            item, _, _ = await _dispatch_approval_fixture(db)
+            scope = await db.get(TeamGithubScope, item.scope_id)
+            team = await db.get(AgentTeamPreset, scope.preset_id)
+            team.autonomy_enabled = True
+            item.issue_url = "https://github.com/o/approval/issues/91"
+            await db.commit()
+
+            request = asyncio.create_task(
+                difficulty_service.set_issue_difficulty(db, item.id, "medium", source="director")
+            )
+            try:
+                await asyncio.wait_for(paused.wait(), timeout=2)
+                async with sessions() as writer:
+                    await writer.execute(
+                        update(AgentTeamPreset).where(AgentTeamPreset.id == team.id).values(name="Concurrent writer")
+                    )
+                    await writer.commit()
+            finally:
+                resume.set()
+                result = await request
+
+            assert result.difficulty == "medium"
+            await db.refresh(team)
+            assert team.name == "Concurrent writer"
+    finally:
+        await engine.dispose()

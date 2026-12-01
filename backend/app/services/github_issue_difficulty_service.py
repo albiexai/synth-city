@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Literal
+from weakref import WeakValueDictionary
 
 import httpx
 from sqlalchemy import func, select
@@ -19,6 +20,9 @@ from app.services.github_coordination_service import CoordinationError, github_c
 from app.services.github_dispatch_difficulty import difficulty_from_labels, difficulty_labels, observe_issue_difficulty
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
 from app.services.github_watcher_service import _lock_repository
+
+
+_issue_writes: WeakValueDictionary[tuple[str, str, int], asyncio.Lock] = WeakValueDictionary()
 
 
 def _target(item: GithubWorkItem, scope: TeamGithubScope) -> tuple:
@@ -75,6 +79,57 @@ async def _actor(
     return audit.derive_actor(actor_kind="operator", via=via)
 
 
+async def _locked_target(
+    db: AsyncSession, work_item_id: int, snapshot: tuple, repository: SimpleNamespace,
+) -> tuple[GithubWorkItem, TeamGithubScope, AgentTeamPreset]:
+    if not await _lock_repository(db, repository):
+        raise CoordinationError("difficulty_target_changed")
+    item = await db.get(GithubWorkItem, work_item_id, populate_existing=True)
+    scope = await db.get(TeamGithubScope, item.scope_id, populate_existing=True) if item else None
+    if item is None or scope is None or _target(item, scope) != snapshot:
+        raise CoordinationError("difficulty_target_changed")
+    preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
+    if preset is None or not scope.enabled or not preset.autonomy_enabled:
+        raise CoordinationError("autonomy_off")
+    if preset.dispatch_paused:
+        raise CoordinationError("dispatch_paused")
+    if code := hold_code():
+        raise CoordinationError(code)
+    if (item.dispatch_status not in {"pending", "dispatched"} or item.ack_received_at
+            or item.pr_number is not None or item.milestone_replaced_at):
+        raise CoordinationError("difficulty_triage_required")
+    return item, scope, preset
+
+
+async def _issue_peers(db: AsyncSession, owner: str, repo: str, number: int, url: str) -> list[GithubWorkItem]:
+    return list(await db.scalars(select(GithubWorkItem).join(TeamGithubScope).where(
+        func.lower(TeamGithubScope.repo_owner) == owner.lower(),
+        func.lower(TeamGithubScope.repo_name) == repo.lower(),
+        GithubWorkItem.issue_number == number, func.lower(GithubWorkItem.issue_url) == url.lower(),
+        GithubWorkItem.milestone_replaced_at.is_(None),
+        GithubWorkItem.dispatch_status.not_in(TERMINAL_ITEMS),
+    ).execution_options(populate_existing=True)))
+
+
+async def _record_result(
+    db: AsyncSession, item_id: int, peers: list[GithubWorkItem], actor: dict,
+    proof: IssueDifficultyProvenance, previous: set[str], *, uncertain: bool,
+) -> None:
+    confirmed_at = datetime.utcnow()
+    confirmed_proof = {**proof.model_dump(), "confirmed_at": confirmed_at.isoformat()}
+    for peer in peers:
+        peer.issue_difficulty_provenance = None if uncertain else confirmed_proof
+        if not uncertain:
+            peer.issue_difficulty = proof.difficulty
+    before = difficulty_from_labels(previous) or "unset"
+    await audit.record_event(
+        db, event_kind="issue_difficulty_changed", source="issue_difficulty", occurred_at=confirmed_at,
+        item_id=item_id, actor=actor, action_outcome="uncertain" if uncertain else "applied",
+        sanitized_reason=(f"GitHub could not confirm the change from {before} to {proof.difficulty}."
+                          if uncertain else f"Difficulty changed from {before} to {proof.difficulty}."),
+    )
+
+
 async def set_issue_difficulty(
     db: AsyncSession, work_item_id: int, difficulty: CapabilityTier, *,
     source: Literal["leader", "director", "supervisor"],
@@ -94,40 +149,22 @@ async def set_issue_difficulty(
     _, _, owner, repo, auth_mode, installation, number, url, _ = snapshot
     if url.lower() != f"https://github.com/{owner}/{repo}/issues/{number}".lower():
         raise CoordinationError("difficulty_issue_mismatch")
-
-    # Drop the read snapshot before taking the same repository lock as the watcher.
     await db.rollback()
-    uncertain = False
-    async with db.begin():
-        if not await _lock_repository(db, SimpleNamespace(repo_owner=owner, repo_name=repo)):
-            raise CoordinationError("difficulty_target_changed")
-        item = await db.get(GithubWorkItem, work_item_id)
-        scope = await db.get(TeamGithubScope, item.scope_id) if item else None
-        if item is None or scope is None or _target(item, scope) != snapshot:
-            raise CoordinationError("difficulty_target_changed")
-        preset = await db.get(AgentTeamPreset, scope.preset_id)
-        if preset is None or not scope.enabled or not preset.autonomy_enabled:
-            raise CoordinationError("autonomy_off")
-        if preset.dispatch_paused:
-            raise CoordinationError("dispatch_paused")
-        if code := hold_code():
-            raise CoordinationError(code)
-        if (item.dispatch_status not in {"pending", "dispatched"} or item.ack_received_at
-                or item.pr_number is not None or item.milestone_replaced_at):
-            raise CoordinationError("difficulty_triage_required")
-        actor = await _actor(
-            db, source, scope, preset, session_id, session_hash, external_id, external_hash, via,
+
+    repository = SimpleNamespace(repo_owner=owner, repo_name=repo)
+
+    async def authorize() -> dict:
+        _, current_scope, preset = await _locked_target(db, work_item_id, snapshot, repository)
+        return await _actor(
+            db, source, current_scope, preset, session_id, session_hash, external_id, external_hash, via,
         )
 
-        peers = (await db.scalars(select(GithubWorkItem).join(TeamGithubScope).where(
-            func.lower(TeamGithubScope.repo_owner) == owner.lower(),
-            func.lower(TeamGithubScope.repo_name) == repo.lower(),
-            GithubWorkItem.issue_number == number, func.lower(GithubWorkItem.issue_url) == url.lower(),
-            GithubWorkItem.milestone_replaced_at.is_(None),
-            GithubWorkItem.dispatch_status.not_in(TERMINAL_ITEMS),
-        ))).all()
-        requested = f"difficulty:{difficulty}"
-        proof = IssueDifficultyProvenance(difficulty=difficulty, source=source, actor_reference=actor["actor_reference"])
+    # Only same-issue requests in this backend need to wait for the remote operation.
+    async with _issue_writes.setdefault((owner.lower(), repo.lower(), number), asyncio.Lock()):
+        async with db.begin():
+            await authorize()
+
+        read_started_at = datetime.utcnow()
         try:
             async with asyncio.timeout(4):
                 token = await _repository_token(owner, repo, auth_mode, installation)
@@ -135,52 +172,74 @@ async def set_issue_difficulty(
         except (GithubAppAuthError, GithubClientResponseError, httpx.HTTPError, TimeoutError):
             raise CoordinationError("difficulty_github_unavailable", 502) from None
 
-        # Commit fresh observations even when the Leader encounters an external override.
-        for peer in peers:
-            observe_issue_difficulty(peer, previous)
-        proofs = [peer.issue_difficulty_provenance for peer in peers if peer.issue_difficulty_provenance]
-        protected = source == "leader" and bool(previous) and (
-            not proofs or any(p["source"] != "leader" for p in proofs)
-        )
-        if not protected and (
-            previous != {requested} or not proofs
-            or any(p["source"] != source or p["actor_reference"] != proof.actor_reference for p in proofs)
-        ):
-            # Authentication and HOLD can change while GitHub serves the read.
-            actor = await _actor(
-                db, source, scope, preset, session_id, session_hash, external_id, external_hash, via,
+        requested = f"difficulty:{difficulty}"
+        async with db.begin():
+            actor = await authorize()
+            proof = IssueDifficultyProvenance(
+                difficulty=difficulty, source=source, actor_reference=actor["actor_reference"],
             )
-            if code := hold_code():
-                raise CoordinationError(code)
-            if previous != {requested}:
-                try:
-                    async with asyncio.timeout(4):
-                        try:
-                            await github_client.update_issue_difficulty_labels(
-                                owner, repo, number, previous=previous, requested=requested, token=token,
-                            )
-                        except (GithubClientResponseError, httpx.HTTPError):
-                            uncertain = True
-                        observed = await _read_labels(owner, repo, number, token)
-                        for peer in peers:
-                            observe_issue_difficulty(peer, observed)
-                        uncertain = uncertain or observed != {requested}
-                except (GithubClientResponseError, httpx.HTTPError, TimeoutError):
-                    uncertain = True
-            confirmed_proof = {**proof.model_dump(), "confirmed_at": datetime.utcnow().isoformat()}
+            peers = await _issue_peers(db, owner, repo, number, url)
+            if any(
+                peer.issue_difficulty_provenance
+                and peer.issue_difficulty_provenance.get("confirmed_at", "") > read_started_at.isoformat()
+                for peer in peers
+            ):
+                raise CoordinationError("difficulty_target_changed")
+
+            # Keep the observation even when the Leader encounters a protected override.
             for peer in peers:
-                peer.issue_difficulty_provenance = None if uncertain else confirmed_proof
-                if not uncertain:
-                    peer.issue_difficulty = difficulty
-            before = difficulty_from_labels(previous) or "unset"
-            await audit.record_event(
-                db, event_kind="issue_difficulty_changed", source="issue_difficulty", occurred_at=datetime.utcnow(),
-                item_id=item.id, actor=actor, action_outcome="uncertain" if uncertain else "applied",
-                sanitized_reason=(f"GitHub could not confirm the change from {before} to {difficulty}."
-                                  if uncertain else f"Difficulty changed from {before} to {difficulty}."),
+                observe_issue_difficulty(peer, previous)
+            proofs = {
+                peer.id: peer.issue_difficulty_provenance
+                for peer in peers if peer.issue_difficulty_provenance
+            }
+            protected = source == "leader" and bool(previous) and (
+                not proofs or any(value["source"] != "leader" for value in proofs.values())
             )
-    if protected:
-        raise CoordinationError("difficulty_override_protected")
-    if uncertain:
-        raise CoordinationError("difficulty_write_uncertain", 502)
-    return proof
+            if not protected and previous == {requested} and (
+                not proofs or any(
+                    value["source"] != source or value["actor_reference"] != proof.actor_reference
+                    for value in proofs.values()
+                )
+            ):
+                await _record_result(db, work_item_id, peers, actor, proof, previous, uncertain=False)
+
+        if protected:
+            raise CoordinationError("difficulty_override_protected")
+        if previous == {requested}:
+            return proof
+
+        if code := hold_code():
+            raise CoordinationError(code)
+        uncertain = False
+        observed = None
+        try:
+            async with asyncio.timeout(4):
+                try:
+                    await github_client.update_issue_difficulty_labels(
+                        owner, repo, number, previous=previous, requested=requested, token=token,
+                    )
+                except (GithubClientResponseError, httpx.HTTPError):
+                    uncertain = True
+                observed = await _read_labels(owner, repo, number, token)
+                uncertain = uncertain or observed != {requested}
+        except (GithubClientResponseError, httpx.HTTPError, TimeoutError):
+            uncertain = True
+
+        async with db.begin():
+            actor = await authorize()
+            peers = await _issue_peers(db, owner, repo, number, url)
+            # A newer confirmed operation must retain its provenance.
+            if any(
+                peer.issue_difficulty_provenance and peer.issue_difficulty_provenance != proofs.get(peer.id)
+                for peer in peers
+            ):
+                raise CoordinationError("difficulty_write_uncertain", 502)
+            if observed is not None:
+                for peer in peers:
+                    observe_issue_difficulty(peer, observed)
+            await _record_result(db, work_item_id, peers, actor, proof, previous, uncertain=uncertain)
+
+        if uncertain:
+            raise CoordinationError("difficulty_write_uncertain", 502)
+        return proof

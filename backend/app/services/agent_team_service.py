@@ -856,11 +856,37 @@ class AgentTeamService:
 
         for key, value in updates.items():
             setattr(slot, key, value)
+        provision_trust = trust_binding_changed and uses_agent_config(slot.provider)
         if trust_binding_changed:
-            await self._provision_slot_workspace_trust(slot)
-        slot.updated_at = datetime.utcnow()
-        preset.updated_at = datetime.utcnow()
+            slot.workspace_trust_status = "pending" if provision_trust else None
+            slot.workspace_trust_target = None
+        binding_path = slot.repo_path
+        updated_at = datetime.utcnow()
+        slot.updated_at = updated_at
+        preset.updated_at = updated_at
         await db.commit()
+
+        if provision_trust:
+            # Provision the committed binding without holding the SQLite writer.
+            binding = AgentTeamSlot(provider=candidate_provider, repo_path=binding_path)
+            await self._provision_slot_workspace_trust(binding)
+            await db.execute(
+                update(AgentTeamSlot)
+                .where(
+                    AgentTeamSlot.id == slot_id,
+                    AgentTeamSlot.provider == candidate_provider,
+                    AgentTeamSlot.repo_path == binding_path,
+                    AgentTeamSlot.updated_at == updated_at,
+                    AgentTeamSlot.workspace_trust_status == "pending",
+                )
+                .values(
+                    workspace_trust_status=binding.workspace_trust_status,
+                    workspace_trust_target=binding.workspace_trust_target,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            db.expire(slot)
         await db.refresh(preset)
         return await self._preset_response(db, preset)
 
