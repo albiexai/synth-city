@@ -85,6 +85,9 @@ describe('campaign reason codes', () => {
     expect(reasonText('no_native_session')).toBe('no usage log was found for this session')
     expect(reasonText('competing_binding')).toBe('more than one member claims the same session')
     expect(reasonText('session_files_ambiguous')).toBe('more than one file matches the session')
+    // session_mismatch can come before any log is read, so it points at no evidence. team_retired covers a deleted team too.
+    expect(reasonText('session_mismatch')).toBe('the session could not be matched to this member')
+    expect(reasonText('team_retired')).toBe('the original team is no longer available')
   })
 
   it('gives Size, Flow and the bottleneck stages the same chips and the shared wording, and keeps the full text', () => {

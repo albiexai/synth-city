@@ -47,9 +47,9 @@ const REASONS: Record<string, string> = {
   competing_binding: "more than one member claims the same session",
   no_native_session: "no usage log was found for this session",
   session_files_ambiguous: "more than one file matches the session",
-  session_mismatch: "the session log does not match the member's session or workspace",
+  session_mismatch: "the session could not be matched to this member",
   no_members: "the team has no members",
-  team_retired: "the team is no longer the one that ran this campaign",
+  team_retired: "the original team is no longer available",
 };
 
 // eslint-disable-next-line react-refresh/only-export-components
