@@ -26,7 +26,7 @@
     {"key":"usage","specs":["settings/usage.spec.ts"]}
   ],
   "routes": [
-    {"key":"/","specs":["lane-a/overview.spec.ts"],"gap":"Complete the main-screen state and large-dataset checks in #1579."},
+    {"key":"/","specs":["lane-a/overview.spec.ts","lane-a/main-screen-states.spec.ts"],"gap":"Complete the partial-data and large-dataset checks (#1824); empty, loading and error are in lane-a/main-screen-states.spec.ts."},
     {"key":"/agent-bridge","specs":["lane-e/new-session.spec.ts","lane-e/session-list.spec.ts","lane-e/team-lanes.spec.ts","workflows/bridge.spec.ts","workflows/providers.spec.ts"]},
     {"key":"/agent-mail","specs":["g0/routes.spec.ts","lane-d/conversations.spec.ts","lane-g/mail-auth-flow.spec.ts","workflows/mail.spec.ts"]},
     {"key":"/agent-mail/external-actors","gap":"Exercise creating an external actor through the UI and a rejected creation."},
@@ -68,8 +68,8 @@
     {"key":"/teams","specs":["lane-b/team-sources.spec.ts","g0/routes.spec.ts"],"gap":"Complete the main-screen state and large-dataset checks in #1579."},
     {"key":"/teams/:teamId","specs":["lane-b/team-page.spec.ts","lane-b/team-url.spec.ts"],"gap":"Complete the main-screen state and large-dataset checks in #1579."},
     {"key":"/usage","specs":["settings/usage.spec.ts"]},
-    {"key":"/work","specs":["lane-a/work-list.spec.ts","g1/filters.spec.ts","g1/work-mobile-390.spec.ts"],"gap":"Complete the main-screen state and large-dataset checks in #1579."},
-    {"key":"/work/:workItemId","specs":["lane-a/item-page.spec.ts","g0/invalid-id.spec.ts","lane-g/ci-unreadable.spec.ts"],"gap":"Complete the main-screen state and large-dataset checks in #1579."},
+    {"key":"/work","specs":["lane-a/work-list.spec.ts","g1/filters.spec.ts","g1/work-mobile-390.spec.ts","lane-a/main-screen-states.spec.ts"],"gap":"Complete the partial-data and large-dataset checks (#1824); empty, loading and error are in lane-a/main-screen-states.spec.ts."},
+    {"key":"/work/:workItemId","specs":["lane-a/item-page.spec.ts","g0/invalid-id.spec.ts","lane-g/ci-unreadable.spec.ts","lane-a/main-screen-states.spec.ts"],"gap":"Complete the partial-data and large-dataset checks (#1824); empty, loading and error are in lane-a/main-screen-states.spec.ts."},
     {"key":"/*","gap":"Open an unmatched URL and verify the fallback and recovery link."}
   ],
   "nativeSurfaces": [
