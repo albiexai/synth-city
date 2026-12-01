@@ -406,279 +406,7 @@ describe('empty sections', () => { // invariant
   })
 })
 
-describe('Progress', () => { // invariant
-  const campaign: TeamCampaignSummary = {
-    backlog_state: 'available',
-    done_count: 6,
-    latest_done: [{ title: 'Release notes', merged_at: '2026-10-12T11:35:00Z' }, { title: 'Website pages', merged_at: null }],
-    under_way_count: 2,
-    under_way: [
-      { title: 'Release files', owner_short_name: 'R2', state_phrase: 'building it' },
-      { title: 'Public docs', owner_short_name: null, state_phrase: 'waiting for you' },
-    ],
-    queued_count: 1,
-    queued: [{ title: 'Announce the release' }],
-    not_started_count: 3,
-    not_started_groups: [{ area: 'Audit', count: 2 }, { area: 'Other', count: 1 }],
-    decisions_ahead: [
-      { text: 'Approve publication.', state: 'now' },
-      { text: 'Approve promotion to the main branch', state: 'later' },
-      { text: 'Review the design', state: 'done' },
-    ],
-  }
-  const run = (over: Partial<TeamCampaignSummary> = {}, on = true) =>
-    serve({
-      presets: [preset(1, 'major-release-v3', on)],
-      summaries: { 1: summary({ campaign: { ...campaign, ...over } }) },
-      overview: overviewWith({}),
-    })
-
-  it('shows the header, an accessible bar, three columns and the decisions ahead', async () => {
-    run()
-    await open()
-    const card = screen.getByRole('article', { name: /Progress: Release Deck v3.0.1/ })
-    expect(within(card).getByText('of 12 done', { exact: false })).toBeInTheDocument()
-    expect(within(card).getByText('major-release-v3', { exact: false })).toHaveTextContent('parent issue #490')
-    expect(within(card).getByRole('img')).toHaveAttribute('aria-label', '6 done, 2 under way, 4 still to do, backlog known')
-    for (const name of ['Done', 'Under way', 'Still to do']) expect(within(card).getByRole('heading', { name: new RegExp(`^${name}`) })).toBeInTheDocument()
-    expect(within(card).getByText('R2 is building it')).toBeInTheDocument()
-    expect(within(card).getByText('Waiting for you')).toBeInTheDocument()
-    expect(within(card).getByText('3 not started')).toBeInTheDocument()
-    expect(within(card).getByText('Audit 2')).toBeInTheDocument()
-    expect(within(card).getByRole('link', { name: 'and 4 more ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
-    expect(within(card).getByText('Approve publication · now')).toBeInTheDocument()
-    expect(within(card).getByText('Approve promotion to the main branch · later')).toBeInTheDocument()
-    expect(within(card).queryByText(/Review the design/)).not.toBeInTheDocument()
-    expect(within(card).getByRole('link', { name: 'Parent issue #490 ›' })).toHaveAttribute('href', 'https://github.com/o/r/issues/490')
-  })
-
-  it('counts escalated and failed items as needing attention, never under way (#1129)', async () => {
-    run({ attention_count: 2 })
-    await open()
-    const card = screen.getByRole('article', { name: /Progress: Release Deck v3.0.1/ })
-    // Every item has one bucket: the two needing attention join the campaign total.
-    expect(within(card).getByText('of 14 done', { exact: false })).toBeInTheDocument()
-    expect(within(card).getByRole('img')).toHaveAttribute(
-      'aria-label', '6 done, 2 under way, 2 need attention, 4 still to do, backlog known')
-    expect(within(card).getByRole('heading', { name: /^Needs attention/ })).toHaveTextContent('2')
-    expect(within(card).getByRole('link', { name: 'View the 2 items that need attention ›' }))
-      .toHaveAttribute('href', '/work?team_id=1&category=attention')
-  })
-
-  it('reads a response without attention_count as none needing attention', async () => {
-    run({ attention_count: undefined })
-    await open()
-    const card = screen.getByRole('article', { name: /Progress: Release Deck v3.0.1/ })
-    expect(within(card).getByText('of 12 done', { exact: false })).toBeInTheDocument()
-    expect(within(card).queryByRole('heading', { name: /^Needs attention/ })).not.toBeInTheDocument()
-  })
-
-  it('says the team is paused when its autonomy is off', async () => {
-    run({ under_way_count: 0, under_way: [] }, false)
-    await open()
-    expect(screen.getByText('Paused. Nothing is under way.')).toBeInTheDocument()
-    expect(screen.getByText('3 not started · the team is paused')).toBeInTheDocument()
-  })
-
-  const unavailable = { backlog_state: 'backlog unavailable', not_started_count: null, not_started_groups: [] } as const
-
-  it('shows the last successful observation time beside the available backlog counts once stale', async () => {
-    run({ backlog_observed_at: stamp, backlog_stale: true })
-    await open()
-    const card = screen.getByRole('article', { name: /Progress:/ })
-    const note = within(card).getByText(/backlog as of/i)
-    expect(note.querySelector('time')).toHaveAttribute('dateTime', stamp)
-    expect(within(card).getByText('of 12 done', { exact: false })).toBeInTheDocument()
-  })
-
-  it('omits the as-of note for a fresh observation', async () => {
-    run({ backlog_observed_at: stamp, backlog_stale: false })
-    await open()
-    expect(screen.queryByText(/backlog as of/i)).not.toBeInTheDocument()
-  })
-
-  it('draws the bar over the known work when the backlog cannot be read, and says the backlog is unknown', async () => {
-    run({ ...unavailable, backlog_observed_at: stamp, backlog_stale: true })
-    await open()
-    const card = screen.getByRole('article', { name: /Progress:/ })
-    // 6 done, 2 under way and 1 queued are known; the total is not guessed.
-    expect(within(card).getByText('of 9 known items done', { exact: false })).toBeInTheDocument()
-    expect(within(card).getByText('backlog unknown')).toBeInTheDocument()
-    expect(within(card).queryByText(/backlog as of/i)).not.toBeInTheDocument()
-    const bar = within(card).getByRole('img')
-    expect(bar).toHaveAttribute('aria-label', '6 done, 2 under way, 1 still to do, backlog unknown')
-    // A dashed end marks the unknown remainder, so the bar never looks nearly complete.
-    expect(within(bar).getByTestId('unknown-remainder')).toBeInTheDocument()
-    expect(within(card).getByText(/The backlog cannot be read/)).toBeInTheDocument()
-    expect(within(card).queryByText(/not started/)).not.toBeInTheDocument()
-  })
-
-  it('keeps the known work at 80% of the bar and leaves the rest to the unknown remainder', async () => {
-    run({ ...unavailable, done_count: 4, under_way_count: 0, under_way: [], queued_count: 0, queued: [], campaign_status: 'active' })
-    await open()
-    const bar = within(screen.getByRole('article', { name: /Progress:/ })).getByRole('img')
-    const done = bar.querySelector('span.bg-primary') as HTMLElement
-    expect(done.style.width).toBe('80%')
-    expect(bar).toHaveAttribute('aria-label', '4 done, 0 under way, 0 still to do, backlog unknown')
-  })
-
-  it('draws no unknown remainder when the backlog is known, and fills the whole bar', async () => {
-    run()
-    await open()
-    const bar = within(screen.getByRole('article', { name: /Progress:/ })).getByRole('img')
-    expect(within(bar).queryByTestId('unknown-remainder')).not.toBeInTheDocument()
-    const widths = [...bar.querySelectorAll('span')].map((item) => Number.parseFloat((item as HTMLElement).style.width))
-    expect(widths.reduce((sum, value) => sum + value, 0)).toBeCloseTo(100)
-  })
-
-  it('draws no bar when nothing is known and the backlog cannot be read', async () => {
-    run({ ...unavailable, done_count: 0, latest_done: [], under_way_count: 0, under_way: [], queued_count: 0, queued: [], campaign_status: 'active' })
-    await open()
-    const card = screen.getByRole('article', { name: /Progress:/ })
-    expect(within(card).queryByRole('img')).not.toBeInTheDocument()
-    expect(within(card).getByText(/The backlog cannot be read/)).toBeInTheDocument()
-    expect(within(card).getByText('backlog unknown')).toBeInTheDocument()
-  })
-
-  // #1415: a card shows while the team's recorded campaign is active or finishing; finished ones are one line.
-  const team = (id: number, name: string, over: Partial<TeamCampaignSummary>, extra: Partial<AgentTeamSummary> = {}) => ({
-    preset: preset(id, name, id === 1),
-    summary: summary({ preset_id: id, description: name, campaign: { ...campaign, ...over }, ...extra }),
-  })
-  const serveTeams = (teams: ReturnType<typeof team>[]) => {
-    const options = {
-      presets: teams.map(t => t.preset),
-      summaries: Object.fromEntries(teams.map(t => [t.preset.id, t.summary])) as Record<number, AgentTeamSummary>,
-      overview: overviewWith({}),
-    }
-    serve(options)
-    return options
-  }
-  const finishedOnly = { under_way_count: 0, under_way: [], queued_count: 0, queued: [], not_started_count: 0,
-    not_started_groups: [], decisions_ahead: [], campaign_status: 'finished' as const, finished_campaign_count: 1 }
-
-  it('shows only the active campaign and one line for the finished ones', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active' }), team(2, 'synth-city-v4.3', finishedOnly),
-      team(3, 'synth-city-v4.2', finishedOnly), team(4, 'major-release-v3', finishedOnly)])
-    await open()
-    expect(screen.getAllByRole('article', { name: /^Progress:/ })).toHaveLength(1)
-    expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: /^Progress/ })).toHaveTextContent('1 campaign')
-    // Work filters one team at a time, so each contributing team gets its own link to its finished work.
-    const history = screen.getByTestId('finished-campaigns')
-    expect(history).toHaveTextContent(/^3 finished campaigns:/)
-    for (const [id, name] of [[2, 'synth-city-v4.3'], [3, 'synth-city-v4.2'], [4, 'major-release-v3']] as const) {
-      expect(within(history).getByRole('link', { name: `${name} ›` })).toHaveAttribute('href', `/work?team_id=${id}&category=finished`)
-    }
-  })
-
-  it('counts every recorded finish, and a new campaign never hides an earlier one', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active', finished_campaign_count: 1 }),
-      team(2, 'synth-city-v4.3', { ...finishedOnly, finished_campaign_count: 2 })])
-    await open()
-    expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    expect(screen.getByTestId('finished-campaigns')).toHaveTextContent(/^3 finished campaigns:/)
-    expect(screen.getByRole('link', { name: 'synth-city-v4.4 ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
-  })
-
-  it('keeps the page filters on the finished-work link', async () => {
-    // Teams with a Codex CLI slot, so the Assigned-harness filter keeps them (#1142).
-    const codex = (entry: ReturnType<typeof team>) => ({ ...entry, preset: { ...entry.preset, slots: [
-      { id: entry.preset.id * 10, display_name: 'B1', provider: 'codex-cli' } as unknown as AgentTeamPreset['slots'][number]] } })
-    serveTeams([codex(team(1, 'synth-city-v4.4', { campaign_status: 'active' })), codex(team(2, 'synth-city-v4.3', finishedOnly))])
-    await open('/?provider=codex-cli')
-    expect(screen.getByRole('link', { name: '1 finished campaign ›' }))
-      .toHaveAttribute('href', '/work?team_id=2&provider=codex-cli&category=finished')
-  })
-
-  it('hides a team without a campaign record whose only decision is already done', async () => {
-    serveTeams([team(2, 'old-team', { ...finishedOnly, campaign_status: null, finished_campaign_count: 0,
-      decisions_ahead: [{ text: 'Review the design', state: 'done' }] })])
-    await open()
-    expect(screen.queryByRole('article', { name: /Progress: old-team/ })).not.toBeInTheDocument()
-  })
-
-  it("links one finished campaign to its team's finished work", async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active' }), team(2, 'synth-city-v4.3', finishedOnly)])
-    await open()
-    expect(screen.getByRole('link', { name: '1 finished campaign ›' }))
-      .toHaveAttribute('href', '/work?team_id=2&category=finished')
-  })
-
-  it('shows a started campaign even before it has work, and reads the status, never the counts', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { ...finishedOnly, done_count: 0, latest_done: [], campaign_status: 'finishing' }),
-      team(2, 'synth-city-v4.3', { campaign_status: 'finished' })])
-    await open()
-    expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    expect(screen.queryByRole('article', { name: /Progress: synth-city-v4.3/ })).not.toBeInTheDocument()
-  })
-
-  it('shows a team without a campaign record while it has work under way, but not for done work alone', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: null }),
-      team(2, 'old-team', { ...finishedOnly, campaign_status: null, finished_campaign_count: 0 })])
-    await open()
-    expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    expect(screen.queryByRole('article', { name: /Progress: old-team/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: /finished campaign/ })).not.toBeInTheDocument()
-  })
-
-  it("keeps a finished team's attention item under Needs you without bringing its card back", async () => {
-    serveTeams([team(2, 'synth-city-v4.3', finishedOnly, { human_actions: [
-      { scope_id: 1, issue_number: 47, work_item_id: 9, kind: 'review_pr', state: 'requested', source: 'leader',
-        assessment_current: true, pull_request_number: 50 }] })])
-    await open()
-    expect(screen.getByRole('heading', { name: /^Needs you/ })).toBeInTheDocument()
-    expect(screen.queryByRole('article', { name: /^Progress:/ })).not.toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '1 finished campaign ›' })).toBeInTheDocument()
-  })
-
-  it('removes a card on the next refresh after its campaign finishes, and shows it again when one starts', async () => {
-    vi.useFakeTimers()
-    try {
-      const options = serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active' })])
-      await open()
-      expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-      options.summaries[1] = team(1, 'synth-city-v4.4', finishedOnly).summary
-      await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
-      await settle()
-      expect(screen.queryByRole('article', { name: /Progress: synth-city-v4.4/ })).not.toBeInTheDocument()
-      expect(screen.getByRole('link', { name: '1 finished campaign ›' })).toBeInTheDocument()
-      options.summaries[1] = team(1, 'synth-city-v4.4', { ...finishedOnly, campaign_status: 'active' }).summary
-      await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
-      await settle()
-      expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('hides a team without a campaign record that has only backlog or planned decisions (the Supervisor, 2026-11-27)', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active' }),
-      team(2, 'old-team', { ...finishedOnly, campaign_status: null, not_started_count: 4,
-        not_started_groups: [{ area: 'Other', count: 4 }], decisions_ahead: [{ text: 'Approve publication.', state: 'later' }],
-        dispatch_order: [] })])
-    await open()
-    expect(screen.queryByRole('article', { name: /Progress: old-team/ })).not.toBeInTheDocument()
-  })
-
-  it.each([
-    ['under way', { under_way_count: 1 }], ['queued', { queued_count: 1 }], ['needing attention', { attention_count: 1 }],
-    ['in the observed dispatch order', { dispatch_order: [{ title: 'Next', scope_id: 1, repository: 'o/r', issue_number: 7,
-      priority: null, dispatch_position: 1 }] }],
-  ])('shows a team without a campaign record while work is %s', async (_, over) => {
-    serveTeams([team(2, 'old-team', { ...finishedOnly, campaign_status: null, ...over })])
-    await open()
-    expect(screen.getByRole('article', { name: /Progress: old-team/ })).toBeInTheDocument()
-  })
-
-  it('omits a campaign with nothing to show', async () => {
-    serve({ presets: [preset(1, 'A', true)], summaries: { 1: summary() }, overview: overviewWith({}) })
-    await open()
-    expect(screen.queryByRole('heading', { name: /^Progress/ })).not.toBeInTheDocument()
-  })
-})
-
-// #1141, #1142: the Repository (scope_id) and Assigned-harness (provider) filters narrow Needs you, Progress and the
+// #1141, #1142: the Repository (scope_id) and Assigned-harness (provider) filters narrow Needs you and the
 // Teams cards. With a filter they all read the same separately keyed summary of each MATCHING team (one request for
 // each team); without one the page makes the unfiltered reads it always made.
 describe('Overview filters', () => { // invariant
@@ -724,7 +452,6 @@ describe('Overview filters', () => { // invariant
   const summaryReads = (requests: { path: string; query: URLSearchParams }[]) =>
     requests.filter((request) => /^agent-teams\/presets\/\d+\/summary$/.test(request.path))
   const needsYouList = () => screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
-  const progress = () => screen.queryAllByRole('article', { name: /^Progress:/ })
   const teamCards = () => screen.queryAllByRole('region', { name: /^Team summary:/ })
   const note = () => screen.queryByText(/Filtered by repository or harness/)
   const mine = (id: number, rows = [action(8, 47, 9)], done = 1) =>
@@ -738,12 +465,11 @@ describe('Overview filters', () => { // invariant
     expect([...new Set(reads.map((request) => request.path))].sort()).toEqual([
       'agent-teams/presets/1/summary', 'agent-teams/presets/2/summary'])
     expect(within(needsYouList()).getAllByRole('listitem')).toHaveLength(2)
-    expect(progress()).toHaveLength(2)
     expect(teamCards()).toHaveLength(2)
     expect(note()).not.toBeInTheDocument()
   })
 
-  it('a Repository filter reads only the owning team, with one filtered request, and narrows all three sections', async () => {
+  it('a Repository filter reads only the owning team, with one filtered request, and narrows Needs you and the team cards', async () => {
     const { requests } = serveFilters((id, query) => {
       expect(query.toString()).toBe('scope_id=8')
       return jsonResponse(mine(id))
@@ -757,8 +483,6 @@ describe('Overview filters', () => { // invariant
     expect(list.getAllByRole('listitem')).toHaveLength(1)
     expect(list.getByRole('link', { name: /Open #47/ })).toHaveAttribute('href', '/work/9')
     expect(list.queryByRole('link', { name: /Open #937/ })).not.toBeInTheDocument()
-    expect(progress()).toHaveLength(1)
-    expect(progress()[0].querySelector('strong')).toHaveTextContent('1')
     expect(teamCards()).toHaveLength(1)
     expect(within(teamCards()[0]).getByRole('link', { name: 'Release crew' })).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Second crew' })).not.toBeInTheDocument()
@@ -773,16 +497,14 @@ describe('Overview filters', () => { // invariant
     await open('/?provider=claude-code')
     expect(summaryReads(requests).map((request) => request.path)).toEqual(['agent-teams/presets/1/summary'])
     expect(within(needsYouList()).getByRole('link', { name: /Open #937/ })).toBeInTheDocument()
-    expect(progress()[0].querySelector('strong')).toHaveTextContent('2')
     expect(teamCards()).toHaveLength(1)
     expect(screen.queryByRole('link', { name: 'Second crew' })).not.toBeInTheDocument()
   })
 
-  it('a harness that no team has shows no team, no progress and no request, not a stale unfiltered card', async () => {
+  it('a harness that no team has shows no team and no request, not a stale unfiltered card', async () => {
     const { requests } = serveFilters(() => jsonResponse(summary()))
     await open('/?provider=antigravity-cli')
     expect(summaryReads(requests)).toEqual([])
-    expect(progress()).toHaveLength(0)
     expect(teamCards()).toHaveLength(0)
     expect(screen.getByText('No teams to show.')).toBeInTheDocument()
     expect(screen.getByText('Nothing needs you right now.')).toBeInTheDocument()
@@ -901,113 +623,6 @@ it('shows the paused intake reason and operator beside the running team on Overv
   expect(within(card).getByText('Dispatch paused')).toBeInTheDocument()
   expect(within(card).getByText(/Drain for checkpoint.*Set by Operator/)).toBeInTheDocument()
   expect(within(card).getByText('Running')).toBeInTheDocument()
-})
-
-// #1256: the campaign health block reads each live campaign's health after the overview loaded.
-describe('Campaign health on the Progress card', () => { // invariant
-  const live = { ...emptyCampaign, campaign_status: 'active' as const, done_count: 3 }
-  const health = {
-    schema_version: 1, campaign_id: 41, source: 'live', as_of: stamp,
-    item_time: { items: 5, timed: 5, coverage: 'full', unknown_reasons: [], bands: [
-      { band: '0-100', items: 5, timed: 5, median_seconds: 2280, p85_seconds: 4260, small_sample: false, coverage: 'full',
-        unknown_reasons: [] }] },
-    item_time_reason: null,
-    cost: { value_usd: null, coverage: 'unavailable', members_total: null, members_known: null, unknown_members: [],
-      prices_as_of: null, reasons: ['cost_not_recorded'] },
-    bottleneck: { window: 'last_four_hours', label: 'Last 4 hours', started_at: stamp, as_of: stamp, coverage: 'full',
-      unknown_reasons: [], items: 6, credited_seconds: 3600, state: 'ranked', stages: [{
-        key: 'k', group: 'waiting', stage: 'decision', actor: 'the Leader', credited_seconds: 3600, share: 0.5, items: 6,
-        median_seconds: 600, small_sample: false, coverage: 'full' }], largest_observed: null },
-    bottleneck_reason: null,
-  }
-  const serveHealth = (campaignRows: unknown[], healthResponse: () => Response, fallbackRows?: unknown[]) =>
-    fixtureFetch((path, query) => {
-      if (path === 'factory/overview') return jsonResponse(overviewWith({}))
-      if (path === 'agent-teams/presets') {
-        const presets = [preset(1, 'v4.4', true)]
-        if (fallbackRows) presets.push(preset(2, 'Another team', true))
-        return jsonResponse({ presets })
-      }
-      const summaryTeam = /^agent-teams\/presets\/([12])\/summary$/.exec(path)
-      if (summaryTeam) return jsonResponse(summary({
-        preset_id: Number(summaryTeam[1]), description: summaryTeam[1] === '1' ? 'v4.4' : 'Another team', campaign: live,
-      }))
-      if (path === 'factory/campaigns') {
-        const teamId = query.get('team_id')
-        const campaigns = teamId === null ? campaignRows : teamId === '1' ? fallbackRows ?? [] : []
-        return jsonResponse({ campaigns, has_more: teamId === null && Boolean(fallbackRows) })
-      }
-      if (path === 'factory/campaigns/41/health') return healthResponse()
-      if (path === 'factory/campaigns/42/health') return jsonResponse({ ...health, campaign_id: 42 })
-      if (path === 'factory/work-items') return jsonResponse({ ...work.empty.response })
-      return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
-    })
-
-  it('reads the live campaign of the team and shows its health block with the working link', async () => {
-    const { requests } = serveHealth([
-      { id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' },
-      { id: 99, team: { id: 1, name: 'v4.4' }, status: 'active' },
-    ], () => jsonResponse(health))
-    await open()
-    const block = within(screen.getByRole('group', { name: 'Campaign health' }))
-    expect(block.getByText('38 min')).toBeInTheDocument()
-    expect(block.getByText('Waiting for the Leader (decision)')).toBeInTheDocument()
-    expect(block.getByRole('link', { name: /Live retrospective/ })).toHaveAttribute('href', '/insights/retrospectives/41')
-    expect(requests.filter(r => r.path === 'factory/campaigns').map(r => r.query.toString()))
-      .toEqual(['limit=100&status=live'])
-    expect(requests.filter(r => r.path === 'factory/campaigns/41/health')).toHaveLength(1)
-    // The card keeps its counts.
-    expect(screen.getByRole('article', { name: /Progress: / })).toHaveTextContent('Your decisions ahead')
-  })
-
-  it('falls back only for a displayed team missing from a truncated global page (V1 review 489)', async () => {
-    const { requests } = serveHealth([{ id: 42, team: { id: 2, name: 'Another team' }, status: 'active' }],
-      () => jsonResponse(health), [{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }])
-    await open()
-    const lists = requests.filter(r => r.path === 'factory/campaigns')
-    expect(lists.map(r => r.query.toString())).toEqual(['limit=100&status=live', 'status=live&team_id=1&limit=5'])
-    for (const [team, campaign] of [['v4.4', 41], ['Another team', 42]] as const) {
-      const card = screen.getByRole('article', { name: `Progress: ${team}` })
-      expect(within(card).getByRole('link', { name: /Live retrospective/ }))
-        .toHaveAttribute('href', `/insights/retrospectives/${campaign}`)
-    }
-  })
-
-  it('reads the live campaign and the health again when Refresh is pressed after a failed health read (V1 review 489)', async () => {
-    let broken = true
-    const { requests } = serveHealth([{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }],
-      () => (broken ? jsonResponse({ detail: 'gone' }, 404) : jsonResponse(health)))
-    await open()
-    expect(within(screen.getByRole('group', { name: 'Campaign health' })).getByRole('note')).toHaveTextContent('could not be read')
-    const before = requests.filter(r => r.path === 'factory/campaigns/41/health').length
-    const listsBefore = requests.filter(r => r.path === 'factory/campaigns').length
-    broken = false
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
-    await settle()
-    await settle()
-    expect(requests.filter(r => r.path === 'factory/campaigns')).toHaveLength(listsBefore + 1)
-    expect(requests.filter(r => r.path === 'factory/campaigns/41/health').length).toBeGreaterThan(before)
-    expect(within(screen.getByRole('group', { name: 'Campaign health' })).getByText('38 min')).toBeInTheDocument()
-  })
-
-  it('shows no health block for a team with no live campaign, and asks for no health read', async () => {
-    const { requests } = serveHealth([], () => jsonResponse(health))
-    await open()
-    expect(requests.filter(r => r.path === 'factory/campaigns').map(r => r.query.toString()))
-      .toEqual(['limit=100&status=live'])
-    expect(screen.queryByRole('group', { name: 'Campaign health' })).not.toBeInTheDocument()
-    expect(requests.some(r => r.path.endsWith('/health'))).toBe(false)
-    expect(screen.getByRole('article', { name: /Progress: / })).toBeInTheDocument()
-  })
-
-  it('says the health could not be read when its read fails, and keeps the rest of the card', async () => {
-    serveHealth([{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }],
-      () => jsonResponse({ detail: 'gone' }, 404))
-    await open()
-    const block = within(screen.getByRole('group', { name: 'Campaign health' }))
-    expect(block.getByRole('note')).toHaveTextContent('could not be read')
-    expect(screen.getByRole('article', { name: /Progress: / })).toHaveTextContent('Your decisions ahead')
-  })
 })
 
 // #1647 part 2: one compact row for each team. The rows say what the reads establish and never show unknown as zero.

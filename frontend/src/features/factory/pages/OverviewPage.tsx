@@ -5,7 +5,7 @@ import { TeamSummaries } from "@/features/agent-teams/TeamSummaryCard";
 import type { AgentTeamPresetListResponse, AgentTeamSummary } from "@/types/agentTeams";
 import type { CampaignHealthResponse, CampaignListResponse, OverviewResponse, RepositoryListResponse } from "@/types/factory";
 import { ActiveWork } from "../components/overview/ActiveWork";
-import { CampaignProgress, type CampaignHealthRead } from "../components/overview/CampaignProgress";
+import type { CampaignHealthRead } from "../components/overview/CampaignProgress";
 import { NeedsYou } from "../components/overview/NeedsYou";
 import { OperationsFindings } from "../components/OperationsFindings";
 import { needsYouRows } from "../components/overview/needsYou";
@@ -186,7 +186,6 @@ export function OverviewPage() {
           )}
           {!(needsFailed && rows.length === 0) && <NeedsYou rows={rows} loading={summariesLoading} />}
           <TeamRows presets={matching} reads={needsReads} health={health} />
-          <CampaignProgress presets={matching} summaries={summaries} health={health} />
           <StatusTiles counts={state.data.counts} params={params} />
           {(!needsFilter || ready) && (
             <TeamSummaries
