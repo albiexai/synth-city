@@ -214,7 +214,7 @@ describe("AuditMetricsPage at the HTTP boundary", () => { // invariant
     fireEvent.click(within(summary).getByRole("button", { name: "About: Delivered" }));
     expect(within(summary).getByText(/a merged pull request, or a trusted acceptance/)).toBeInTheDocument();
     expect(within(summary).getByRole("link", { name: "audit and metrics guide" }))
-      .toHaveAttribute("href", expect.stringContaining("docs/guide/factory-audit-and-metrics.md"));
+      .toHaveAttribute("href", "https://albiex.org/docs/guide/factory-audit-and-metrics");
 
     expect(screen.getByText("note mount")).toBeInTheDocument();
     expect(screen.getByText(/reason mount/)).toBeInTheDocument();

@@ -61,6 +61,8 @@ for (const theme of THEMES) {
     test(`@active ${name} text meets AA contrast in the ${theme} theme`, async ({ page }) => {
       await useTheme(page, theme)
       await open(page, route, ready)
+      // #1818: the Documentation link is on screen, so the check below covers it.
+      await expect(page.getByRole('contentinfo').getByRole('link', { name: /^Documentation/ })).toBeVisible()
       const failures = await contrastFailures(page.locator('body'))
       expect(failures, describeFailures(failures)).toEqual([])
     })

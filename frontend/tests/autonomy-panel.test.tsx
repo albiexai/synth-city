@@ -195,7 +195,7 @@ describe('OperatorTokenDialog', () => { // invariant
     expect(within(dialog).getByText(/It is the value of/)).toHaveTextContent('OPERATOR_TOKEN')
     expect(within(dialog).getByText('Synth City needs the key to read audit events.')).toBeInTheDocument()
     expect(within(dialog).getByText('First time? Set up the key on the server').closest('details')).not.toHaveAttribute('open')
-    expect(within(dialog).getByRole('link', { name: 'installation guide', hidden: true })).toHaveAttribute('href', expect.stringContaining('docs/guide/installation.md'))
+    expect(within(dialog).getByRole('link', { name: 'installation guide', hidden: true })).toHaveAttribute('href', 'https://albiex.org/docs/guide/installation#configuration')
     withReason.unmount()
 
     render(<OperatorTokenDialog open value="" error={null} onValueChange={noop} onSubmit={noop} onCancel={noop} />)

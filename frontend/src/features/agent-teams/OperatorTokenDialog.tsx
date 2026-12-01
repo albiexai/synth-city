@@ -8,10 +8,10 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { SecretField } from '@/components/shared/SecretField'
-import { MODAL_SIZES } from '@/lib/constants'
+import { DOC_PATHS, MODAL_SIZES, docsUrl } from '@/lib/constants'
 import { SharedOperatorUserWarning } from './SharedOperatorUserWarning'
 
-const INSTALLATION_GUIDE_URL = 'https://github.com/albiexai/synth-city/blob/master/docs/guide/installation.md#configuration'
+const INSTALLATION_GUIDE_URL = docsUrl(DOC_PATHS.installationConfiguration)
 
 export function OperatorTokenDialog({
   open,
