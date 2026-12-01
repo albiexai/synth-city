@@ -184,6 +184,35 @@ async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(
     # V1 review: a project backup with no chosen project restores nothing, never into the home directory
     assert not no_project.success and no_project.message.startswith("project_path_required")
     assert (tmp_path / "linked-settings.json").read_text() == "outside\n"
+    # V2's ninth review: a folder renamed in under the staging name is refused, not changed or written to
+    from app.services import backup_service as service_module
+    real_mkdir = os.mkdir
+    planted = home / "planted-dir"
+    foreign_mode = []
+
+    def mkdir_then_swap(path, mode=0o777, *, dir_fd=None):
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        if str(path).startswith(".synth-city-restore-") and not planted.exists():
+            os.rename(path, home / "ours", src_dir_fd=dir_fd)  # our folder is moved away
+            planted.mkdir(mode=0o755)
+            (planted / "bait").write_text("x")
+            foreign_mode.append(planted.stat().st_mode & 0o7777)
+            os.rename(planted, path, dst_dir_fd=dir_fd)  # and a foreign folder takes its name
+            planted.mkdir()  # marks the swap as done
+
+    monkeypatch.setattr(service_module.os, "mkdir", mkdir_then_swap)
+    try:
+        service_module._write_member(service_module.RestoreRoot(home, from_request=False), home / "swap.md", b"x")
+        swapped = "written"
+    except OSError:
+        swapped = "refused"
+    monkeypatch.setattr(service_module.os, "mkdir", real_mkdir)
+    foreign = [p for p in home.glob(".synth-city-restore-*")]
+    assert swapped == "refused" and not (home / "swap.md").exists()
+    assert foreign and all(p.stat().st_mode & 0o7777 == foreign_mode[0] and [c.name for c in p.iterdir()] == ["bait"] for p in foreign)
+    for p in foreign:
+        (p / "bait").unlink()
+        p.rmdir()
     files = [entry for entry in staged if entry is not None]
     assert files and all(name.startswith(".synth-city-restore-") and mode == 0o700 for name, mode in files)
     assert not [p for p in home.rglob(".synth-city-restore-*")]  # every staging folder is removed

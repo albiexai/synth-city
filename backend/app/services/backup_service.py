@@ -218,11 +218,15 @@ def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
         # open it while its owner, group, ACL and mode are set, in any order (#1739 V1 review). Publication stays one
         # atomic rename within the same filesystem; the staging folder is removed afterwards.
         staging = f".synth-city-restore-{os.getpid()}-{os.urandom(4).hex()}"
-        os.mkdir(staging, 0o700, dir_fd=fd)
+        os.mkdir(staging, 0o700, dir_fd=fd)  # 0700 masks any ACL inherited from the folder's default
         sfd = os.open(staging, flags | nofollow, dir_fd=fd)
         try:
-            os.fchmod(sfd, 0o700)
-            _set_access_acl(sfd, None)  # no ACL inherited from a folder default on the staging folder itself
+            # Prove the opened folder is the one just made before anything goes into it: a folder renamed in under
+            # this name is refused, never changed or written to (#1739 V2 and V1 reviews).
+            made = os.fstat(sfd)
+            if not (stat.S_ISDIR(made.st_mode) and made.st_uid == os.geteuid() and made.st_mode & 0o077 == 0
+                    and made.st_nlink == 2 and not os.listdir(sfd)):
+                raise OSError(errno.EEXIST, "the restore staging folder is not the one just created")
             out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600, dir_fd=sfd)
             try:
                 with os.fdopen(out, "wb") as handle:
@@ -243,11 +247,13 @@ def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
                     pass
                 raise
         finally:
-            os.close(sfd)
             try:
-                os.rmdir(staging, dir_fd=fd)
-            except OSError:
+                current = os.stat(staging, dir_fd=fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) == (made.st_dev, made.st_ino):
+                    os.rmdir(staging, dir_fd=fd)  # only our own folder, by identity
+            except (OSError, NameError):
                 pass
+            os.close(sfd)
     finally:
         os.close(fd)
 
