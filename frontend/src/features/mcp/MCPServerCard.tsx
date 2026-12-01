@@ -20,7 +20,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Switch } from "@/components/ui/switch";
-import { useProjectContext } from "@/contexts/ProjectContext";
 import type { MCPServer, MCPTestConnectionResponse } from "@/types/mcp";
 import { toast } from "sonner";
 import { apiClient, buildEndpoint } from "@/lib/api";
@@ -29,6 +28,7 @@ import { getServerStatus } from "./mcpStatus";
 
 interface MCPServerCardProps {
   server: MCPServer;
+  projectPath?: string;
   onEdit: (server: MCPServer) => void;
   onDelete: (name: string, scope: string) => void;
   onTestComplete: () => void;
@@ -85,6 +85,7 @@ const STATUS_COLORS = {
 
 export function MCPServerCard({
   server,
+  projectPath,
   onEdit,
   onDelete,
   onTestComplete,
@@ -104,7 +105,6 @@ export function MCPServerCard({
     }
   }, [testResult]);
 
-  const { activeProject } = useProjectContext();
   const toolCount = testResult?.tools?.length || server.tool_count || 0;
   const resourceCount = testResult?.resource_count || server.resource_count || 0;
   const promptCount = testResult?.prompt_count || server.prompt_count || 0;
@@ -119,7 +119,7 @@ export function MCPServerCard({
     try {
       const endpoint = buildEndpoint(`mcp/servers/${encodeURIComponent(server.name)}/test`, {
         scope: server.scope,
-        project_path: activeProject?.path,
+        project_path: projectPath,
       });
       const response = await apiClient<MCPTestConnectionResponse>(endpoint, { method: "POST" });
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Plus, Server, Shield, Info, PlayCircle } from "lucide-react";
 import {
   Card,
@@ -64,8 +64,10 @@ import { toast } from "sonner";
 
 export function MCPServersPage() {
   const { selectedProviderId } = useProviderContext();
+  const { activeProject } = useProjectContext();
   if (selectedProviderId === "codex-cli") return <CodexMCPServersPage />;
-  return <ClaudeMCPServersPage />;
+  const projectPath = activeProject?.path;
+  return <ClaudeMCPServersPage key={projectPath ?? ""} activeProjectPath={projectPath} />;
 }
 
 function CodexMCPServersPage() {
@@ -124,10 +126,9 @@ function CodexMCPServersPage() {
   );
 }
 
-function ClaudeMCPServersPage() {
-  const { activeProject } = useProjectContext();
-  const activeProjectPath = activeProject?.path;
+function ClaudeMCPServersPage({ activeProjectPath }: { activeProjectPath?: string }) {
   const [servers, setServers] = useState<MCPServer[]>([]);
+  const serverRequest = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showWizard, setShowWizard] = useState(false);
@@ -163,21 +164,30 @@ function ClaudeMCPServersPage() {
   }, [approvalSettings]);
 
   const fetchServers = useCallback(async () => {
+    serverRequest.current?.abort();
+    const request = new AbortController();
+    serverRequest.current = request;
     setLoading(true);
     setError(null);
     try {
       const endpoint = buildEndpoint("mcp/servers", {
         project_path: activeProjectPath,
       });
-      const response = await apiClient<MCPServerListResponse>(endpoint);
-      setServers(response.servers);
+      const response = await apiClient<MCPServerListResponse>(endpoint, { signal: request.signal });
+      if (!request.signal.aborted) setServers(response.servers);
     } catch (err) {
+      if (request.signal.aborted) return;
       const message =
         err instanceof Error ? err.message : "Failed to load MCP servers";
+      setServers([]);
+      setEditing(null);
+      setDetailServer(null);
+      setShowDetail(false);
+      setShowTestAllConfirm(false);
       setError(message);
       toast.error(message);
     } finally {
-      setLoading(false);
+      if (!request.signal.aborted) setLoading(false);
     }
   }, [activeProjectPath]);
 
@@ -195,6 +205,7 @@ function ClaudeMCPServersPage() {
   useEffect(() => {
     fetchServers();
     fetchApprovalSettings();
+    return () => serverRequest.current?.abort();
   }, [fetchServers, fetchApprovalSettings]);
 
   const handleApprovalSettingsChange = async (defaultMode: string) => {
@@ -449,6 +460,7 @@ function ClaudeMCPServersPage() {
               <CardContent>
                 <MCPServerList
                   servers={managedServers}
+                  projectPath={activeProjectPath}
                   loading={false}
                   onEdit={() => {}}
                   onDelete={() => {}}
@@ -531,16 +543,19 @@ function ClaudeMCPServersPage() {
           </Collapsible>
 
           {/* Server List */}
-          <MCPServerList
-            servers={editableServers}
-            loading={loading}
-            onEdit={handleEditServer}
-            onDelete={handleDeleteServer}
-            onTestComplete={fetchServers}
-            onViewDetail={handleViewDetail}
-            onToggle={handleToggle}
-            approvalOverrides={approvalOverrides}
-          />
+          {!error && (
+            <MCPServerList
+              servers={editableServers}
+              projectPath={activeProjectPath}
+              loading={loading}
+              onEdit={handleEditServer}
+              onDelete={handleDeleteServer}
+              onTestComplete={fetchServers}
+              onViewDetail={handleViewDetail}
+              onToggle={handleToggle}
+              approvalOverrides={approvalOverrides}
+            />
+          )}
         </TabsContent>
 
         <TabsContent value="registry" className="mt-4">
@@ -551,6 +566,7 @@ function ClaudeMCPServersPage() {
       {/* Server Detail Dialog */}
       <MCPServerDetailDialog
         server={detailServer}
+        projectPath={activeProjectPath}
         open={showDetail}
         onOpenChange={(open) => {
           setShowDetail(open);

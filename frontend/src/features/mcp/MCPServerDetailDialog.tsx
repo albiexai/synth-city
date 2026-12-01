@@ -36,7 +36,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Label } from "@/components/ui/label";
-import { useProjectContext } from "@/contexts/ProjectContext";
 import { MODAL_SIZES } from "@/lib/constants";
 import { apiClient, buildEndpoint } from "@/lib/api";
 import { toast } from "sonner";
@@ -54,6 +53,7 @@ import type {
 
 interface MCPServerDetailDialogProps {
   server: MCPServer | null;
+  projectPath?: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onEdit: (server: MCPServer) => void;
@@ -849,6 +849,7 @@ function PromptsTab({
 // --- Main Dialog ---
 export function MCPServerDetailDialog({
   server,
+  projectPath,
   open,
   onOpenChange,
   onEdit,
@@ -862,7 +863,6 @@ export function MCPServerDetailDialog({
   const [testResult, setTestResult] =
     useState<MCPTestConnectionResponse | null>(null);
 
-  const { activeProject } = useProjectContext();
   if (!server) return null;
 
   const isEditable =
@@ -881,7 +881,7 @@ export function MCPServerDetailDialog({
     try {
       const endpoint = buildEndpoint(`mcp/servers/${encodeURIComponent(server.name)}/test`, {
         scope: server.scope,
-        project_path: activeProject?.path,
+        project_path: projectPath,
       });
       const response = await apiClient<MCPTestConnectionResponse>(endpoint, { method: "POST" });
       if (response && typeof response.success === "boolean") {
