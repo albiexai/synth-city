@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, get_args
 
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from mcp_shim.work_remaining_protocol import MAX_AGE
 
 from app.models.database import (
@@ -236,6 +237,14 @@ class AgentTeamSummaryService:
         return reasons
 
     async def summary(self, db, preset_id, scope_id=None, provider=None):
+        bind = db.bind
+        engine = bind.engine if isinstance(bind, AsyncConnection) else bind
+        sessions = async_sessionmaker(engine, autoflush=False)
+        # The revalidation reads reset their transaction. Keep that rollback off the caller's session.
+        async with sessions() as observation_db:
+            return await self._observe_summary(observation_db, preset_id, scope_id, provider)
+
+    async def _observe_summary(self, db, preset_id, scope_id, provider):
         started = datetime.now(timezone.utc)
         deadline = asyncio.get_running_loop().time() + self.observation_seconds
         matcher = await self._matcher(db, preset_id, scope_id, provider)

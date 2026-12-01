@@ -1,4 +1,5 @@
 """Retrospective check history from the real PR verification reader."""
+import asyncio
 import json
 import sqlite3
 from datetime import datetime
@@ -244,16 +245,18 @@ async def test_history_write_failure_does_not_change_verification(db, monkeypatc
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("busy_attempts", [1, 3], ids=["recovers", "exhausts"])
-async def test_history_busy_replays_in_isolation_and_counts_attempts(tmp_path, caplog, busy_attempts):
+@pytest.mark.parametrize("recovers", [True, False], ids=["recovers", "exhausts"])
+async def test_history_busy_replays_in_isolation_and_counts_attempts(tmp_path, caplog, recovers):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'check-history.db'}")
     table = GithubCheckRunHistory.__table__
+    configured_timeout = 3000
 
     @event.listens_for(engine.sync_engine, "connect")
     def configure(connection, _record):
-        database.configure_sqlite_connection(connection, busy_timeout_ms=1000)
+        database.configure_sqlite_connection(connection, busy_timeout_ms=configured_timeout)
 
     attempts = []
+    first_attempt = asyncio.Event()
 
     @event.listens_for(engine.sync_engine, "before_cursor_execute")
     def busy(_connection, cursor, statement, _parameters, _context, _many):
@@ -261,7 +264,8 @@ async def test_history_busy_replays_in_isolation_and_counts_attempts(tmp_path, c
             return
         cursor.execute("PRAGMA busy_timeout")
         attempts.append(cursor.fetchone()[0])
-        if len(attempts) <= busy_attempts:
+        first_attempt.set()
+        if not recovers:
             error = sqlite3.OperationalError("database is locked")
             error.sqlite_errorcode = sqlite3.SQLITE_BUSY
             raise OperationalError(statement, None, error)
@@ -269,24 +273,38 @@ async def test_history_busy_replays_in_isolation_and_counts_attempts(tmp_path, c
     try:
         async with engine.begin() as connection:
             await connection.run_sync(table.create)
-        async with async_sessionmaker(engine)() as caller:
+        async with async_sessionmaker(engine)() as caller, engine.connect() as locker:
             caller_connection = await caller.connection()
             transaction = caller.sync_session.get_transaction()
             row = dict(repository="owner/repo", check_run_id=11, head_sha=SHA, scope_id=1,
                        required=True, observed_at=datetime.utcnow())
-            await _persist_rows(caller, table, [row, row], "github_check_history")
+            if recovers:
+                await locker.exec_driver_sql("BEGIN IMMEDIATE")
+
+                async def release_lock():
+                    await asyncio.wait_for(first_attempt.wait(), timeout=5)
+                    # This spans the first attempt and the previous total retry window of 0.9 seconds.
+                    await asyncio.sleep(1.2)
+                    await locker.rollback()
+
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(release_lock())
+                    await _persist_rows(caller, table, [row, row], "github_check_history")
+            else:
+                await _persist_rows(caller, table, [row, row], "github_check_history")
 
             assert (await caller.connection()) is caller_connection
             assert caller.sync_session.get_transaction() is transaction
-            recovers = busy_attempts == 1
             assert set(await history(caller)) == ({11} if recovers else set())
-            assert attempts == [250] * (2 if recovers else 3)
+            busy_attempts = 1 if recovers else 3
+            assert len(attempts) == (2 if recovers else 3)
+            assert attempts[0] * 3 >= configured_timeout
             messages = [record.getMessage() for record in caplog.records]
             assert sum(message.startswith("sqlite_busy route=github_check_history ") for message in messages) == busy_attempts
             assert sum(message.startswith("github_check_history_write_failed ") for message in messages) == int(not recovers)
-            # The caller still holds its connection, so this borrows the recorder's connection again.
+            # The caller and locker still hold their connections, so borrow the recorder's again.
             async with engine.connect() as restored:
-                assert (await restored.exec_driver_sql("PRAGMA busy_timeout")).scalar_one() == 1000
+                assert (await restored.exec_driver_sql("PRAGMA busy_timeout")).scalar_one() == configured_timeout
     finally:
         await engine.dispose()
 

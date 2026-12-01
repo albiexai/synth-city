@@ -27,7 +27,7 @@ from app.services.sqlite_busy_retry import SqliteBusyExhausted, retry_when_busy
 logger = logging.getLogger(__name__)
 _STATUS_OBSERVATION_TIMEOUT_SECONDS = 5
 _STATUS_STATES = ("error", "failure", "pending", "success")
-_RECORDER_BUSY_TIMEOUT_MS = 250
+_RECORDER_BUSY_ATTEMPTS = 3
 
 
 def _insert_once(table: Table, dialect: str):
@@ -208,14 +208,16 @@ async def _persist_rows(db: AsyncSession, table: Table, rows: list[dict], log_pr
 
             result = await history_db.exec_driver_sql("PRAGMA busy_timeout")
             original_timeout = result.scalar_one()
-            limited_timeout = min(original_timeout, _RECORDER_BUSY_TIMEOUT_MS)
+            # Split the configured lock wait across full transaction attempts. Round up to
+            # preserve at least the existing wait window for a lock that outlasts one attempt.
+            attempt_timeout = (original_timeout + _RECORDER_BUSY_ATTEMPTS - 1) // _RECORDER_BUSY_ATTEMPTS
             try:
-                if limited_timeout < original_timeout:
-                    await history_db.exec_driver_sql(f"PRAGMA busy_timeout={limited_timeout}")
+                if attempt_timeout < original_timeout:
+                    await history_db.exec_driver_sql(f"PRAGMA busy_timeout={attempt_timeout}")
                 # The primary key makes the INSERT and commit safe to replay together.
-                await retry_when_busy(history_db, write, route=log_prefix)
+                await retry_when_busy(history_db, write, route=log_prefix, attempts=_RECORDER_BUSY_ATTEMPTS)
             finally:
-                if limited_timeout < original_timeout and not history_db.invalidated:
+                if attempt_timeout < original_timeout and not history_db.invalidated:
                     try:
                         await history_db.exec_driver_sql(f"PRAGMA busy_timeout={original_timeout}")
                     except SQLAlchemyError:
