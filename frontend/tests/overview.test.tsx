@@ -516,7 +516,7 @@ describe('Progress', () => { // invariant
   it('keeps the known work at 80% of the bar and leaves the rest to the unknown remainder', async () => {
     run({ ...unavailable, done_count: 4, under_way_count: 0, under_way: [], queued_count: 0, queued: [], campaign_status: 'active' })
     await open()
-    const bar = screen.getByRole('img')
+    const bar = within(screen.getByRole('article', { name: /Progress:/ })).getByRole('img')
     const done = bar.querySelector('span.bg-primary') as HTMLElement
     expect(done.style.width).toBe('80%')
     expect(bar).toHaveAttribute('aria-label', '4 done, 0 under way, 0 still to do, backlog unknown')
@@ -525,7 +525,7 @@ describe('Progress', () => { // invariant
   it('draws no unknown remainder when the backlog is known, and fills the whole bar', async () => {
     run()
     await open()
-    const bar = screen.getByRole('img')
+    const bar = within(screen.getByRole('article', { name: /Progress:/ })).getByRole('img')
     expect(within(bar).queryByTestId('unknown-remainder')).not.toBeInTheDocument()
     const widths = [...bar.querySelectorAll('span')].map((item) => Number.parseFloat((item as HTMLElement).style.width))
     expect(widths.reduce((sum, value) => sum + value, 0)).toBeCloseTo(100)
@@ -534,9 +534,10 @@ describe('Progress', () => { // invariant
   it('draws no bar when nothing is known and the backlog cannot be read', async () => {
     run({ ...unavailable, done_count: 0, latest_done: [], under_way_count: 0, under_way: [], queued_count: 0, queued: [], campaign_status: 'active' })
     await open()
-    expect(screen.queryByRole('img')).not.toBeInTheDocument()
-    expect(screen.getByText(/The backlog cannot be read/)).toBeInTheDocument()
-    expect(screen.getByText('backlog unknown')).toBeInTheDocument()
+    const card = screen.getByRole('article', { name: /Progress:/ })
+    expect(within(card).queryByRole('img')).not.toBeInTheDocument()
+    expect(within(card).getByText(/The backlog cannot be read/)).toBeInTheDocument()
+    expect(within(card).getByText('backlog unknown')).toBeInTheDocument()
   })
 
   // #1415: a card shows while the team's recorded campaign is active or finishing; finished ones are one line.
@@ -1006,5 +1007,44 @@ describe('Campaign health on the Progress card', () => { // invariant
     const block = within(screen.getByRole('group', { name: 'Campaign health' }))
     expect(block.getByRole('note')).toHaveTextContent('could not be read')
     expect(screen.getByRole('article', { name: /Progress: / })).toHaveTextContent('Your decisions ahead')
+  })
+})
+
+// #1647 part 2: one compact row for each team. The rows say what the reads establish and never show unknown as zero.
+describe('team rows', () => { // invariant
+  it('words each team by what is known: a readable backlog, an unreadable one, no campaign, a failed read, and attention only above 0', async () => {
+    const known = { ...emptyCampaign, done_count: 6, under_way_count: 2, queued_count: 1, not_started_count: 3 }
+    const unreadable: TeamCampaignSummary = { ...known, backlog_state: 'backlog unavailable', not_started_count: null }
+    const attention = [{ code: 'human_review' as const }, { code: 'team_idle' as const }]
+    const summaries: Record<number, AgentTeamSummary | null> = {
+      1: summary({ campaign: known, attention }),
+      2: summary({ campaign: unreadable }),
+      3: summary({ campaign: undefined }),
+      4: null,
+    }
+    fixtureFetch((path) => {
+      if (path === 'factory/overview') return jsonResponse(overviewWith({}))
+      if (path === 'agent-teams/presets') {
+        return jsonResponse({ presets: [1, 2, 3, 4].map((id) => preset(id, `team-${id}`, id !== 3)) })
+      }
+      const match = /^agent-teams\/presets\/(\d+)\/summary$/.exec(path)
+      if (match) {
+        const found = summaries[Number(match[1])]
+        return found ? jsonResponse(found) : jsonResponse({ detail: 'gone' }, 500)
+      }
+      return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
+    })
+    await open()
+    const rows = within(screen.getByRole('heading', { name: 'Teams at a glance' }).closest('section')!).getAllByRole('listitem')
+    expect(rows).toHaveLength(4)
+    expect(rows[0]).toHaveTextContent('6 of 12 done · 2 under way')
+    expect(rows[0]).toHaveTextContent('2 need attention')
+    expect(rows[1]).toHaveTextContent('6 of 9 known items done · 2 under way')
+    expect(rows[1]).toHaveTextContent('backlog unknown')
+    expect(rows[1]).not.toHaveTextContent('need attention')
+    expect(rows[2]).toHaveTextContent('No active campaign')
+    expect(rows[2]).not.toHaveTextContent('need attention')
+    expect(rows[3]).toHaveTextContent('Could not be read')
+    expect(rows[3]).not.toHaveTextContent(/\d+ of \d+|need attention/)
   })
 })

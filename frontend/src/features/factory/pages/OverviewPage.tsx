@@ -11,6 +11,7 @@ import { OperationsFindings } from "../components/OperationsFindings";
 import { needsYouRows } from "../components/overview/needsYou";
 import { StatusLine } from "../components/overview/StatusLine";
 import { StatusTiles } from "../components/overview/StatusTiles";
+import { TeamRow, TeamRows } from "../components/overview/TeamRows";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor, destination, panel } from "../components/styles";
@@ -184,6 +185,7 @@ export function OverviewPage() {
             </p>
           )}
           {!(needsFailed && rows.length === 0) && <NeedsYou rows={rows} loading={summariesLoading} />}
+          <TeamRows presets={matching} reads={needsReads} health={health} />
           <CampaignProgress presets={matching} summaries={summaries} health={health} />
           <StatusTiles counts={state.data.counts} params={params} />
           {(!needsFilter || ready) && (
@@ -192,6 +194,9 @@ export function OverviewPage() {
               onOverview
               filterQuery={needsFilter}
               onlyIds={needsFilter ? matching.map((preset) => preset.id) : null}
+              headerFor={matching.length === 1
+                ? () => <TeamRow as="div" preset={matching[0]} read={needsReads[0]} health={health[matching[0].id]} />
+                : undefined}
             />
           )}
           <ActiveWork query={query} viewAll={workLink(params, "open")} />

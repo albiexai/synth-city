@@ -143,3 +143,12 @@ export function escalationReasonLabel(reason?: string | null) {
   if (!reason) return 'Unknown reason'
   return escalationReasonLabels[reason] ?? reason.replaceAll('_', ' ')
 }
+
+// Who acts next, in plain words. Shared by the team card and the Overview team rows.
+export const NEXT_ACTOR_TEXT = {
+  owner: 'The owner agent',
+  leader: 'The Leader',
+  operator: 'You',
+  controller: 'Synth City',
+  reviewer: 'The reviewer',
+} as const
