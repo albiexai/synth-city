@@ -175,8 +175,8 @@ def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
 
     ``destination`` is the checked real path inside ``root``. Each parent folder is created and opened with
     no-follow below the root handle, so a folder swapped for a link after the check is refused. The file is written
-    to a fresh temporary name and atomically replaced into place, so an existing file is never truncated and a hard
-    link elsewhere is unchanged. A replacement keeps the existing file's owner, group and ordinary permission bits
+    in a private (0700) staging folder next to the target and atomically renamed into place, so an existing file is
+    never truncated, a hard link elsewhere is unchanged, and nobody else can open it while its metadata is set. A replacement keeps the existing file's owner, group and ordinary permission bits
     (never setuid, setgid or sticky); when the owner or group cannot be kept, the original stays and the member is
     reported as skipped. A new file is private (0600).
     """
@@ -214,30 +214,40 @@ def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
                     acl = _read_access_acl_fd(old)
             finally:
                 os.close(old)
-        temporary = f".{name}.synth-city-restore-{os.getpid()}-{os.urandom(4).hex()}"
-        out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600, dir_fd=fd)
+        # Stage the replacement inside a private 0700 folder next to the target, so nobody but this process can
+        # open it while its owner, group, ACL and mode are set, in any order (#1739 V1 review). Publication stays one
+        # atomic rename within the same filesystem; the staging folder is removed afterwards.
+        staging = f".synth-city-restore-{os.getpid()}-{os.urandom(4).hex()}"
+        os.mkdir(staging, 0o700, dir_fd=fd)
+        sfd = os.open(staging, flags | nofollow, dir_fd=fd)
         try:
-            with os.fdopen(out, "wb") as handle:
-                # While the file is still private (created 0600, so an inherited default ACL is masked to nothing),
-                # give it exactly the old access ACL, or none. Then owner and group, then the ordinary mode bits, which
-                # with an ACL only restate the old mask. No step grants more than the original policy (#1739 V1 review).
-                # A failure keeps the original file and reports the member as skipped.
-                _set_access_acl(handle.fileno(), acl)
-                if owner is not None:
-                    current = os.fstat(handle.fileno())
-                    if (current.st_uid, current.st_gid) != owner:
-                        os.fchown(handle.fileno(), *owner)
-                os.fchmod(handle.fileno(), mode)
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
-        except BaseException:
+            os.fchmod(sfd, 0o700)
+            _set_access_acl(sfd, None)  # no ACL inherited from a folder default on the staging folder itself
+            out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600, dir_fd=sfd)
             try:
-                os.unlink(temporary, dir_fd=fd)
+                with os.fdopen(out, "wb") as handle:
+                    if owner is not None:
+                        current = os.fstat(handle.fileno())
+                        if (current.st_uid, current.st_gid) != owner:
+                            os.fchown(handle.fileno(), *owner)
+                    _set_access_acl(handle.fileno(), acl)
+                    os.fchmod(handle.fileno(), mode)
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(name, name, src_dir_fd=sfd, dst_dir_fd=fd)
+            except BaseException:
+                try:
+                    os.unlink(name, dir_fd=sfd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(sfd)
+            try:
+                os.rmdir(staging, dir_fd=fd)
             except OSError:
                 pass
-            raise
     finally:
         os.close(fd)
 
