@@ -18,7 +18,7 @@ const WARNING = 'Host agent CLIs are not visible from this container. Run Albiex
 interface Box { name: string; left: number; right: number; top: number; bottom: number }
 
 /** Serve /api/v1/status in the given state. `unloaded` holds the answer until `release()`. */
-async function serveStatus(page: Page, state: StatusState): Promise<() => void> {
+async function serveStatus(page: Page, state: StatusState): Promise<() => Promise<void>> {
   let release = () => {}
   const held = new Promise<void>(resolve => { release = resolve })
   await page.route('**/api/v1/status', async route => {
@@ -40,7 +40,12 @@ async function serveStatus(page: Page, state: StatusState): Promise<() => void> 
     }
     await route.fulfill({ response, json: body })
   })
-  return release
+  return async () => {
+    if (state !== 'unloaded') return
+    release()
+    // Let the held handler finish using its response before the page context can close.
+    await page.unrouteAll({ behavior: 'wait' })
+  }
 }
 
 /** The visible items of the header: the logo, the subtitle and the badges. The toggle has its own box. */
@@ -142,7 +147,7 @@ for (const width of [390, 320]) {
           await openHeader(page, state)
           await expectOneRowWithoutOverlap(page, width)
         } finally {
-          release()
+          await release()
         }
       })
     }
@@ -215,7 +220,7 @@ test.describe('at 1440 px', () => {
           await expect(page.locator('header').getByRole('button', { name: new RegExp(WARNING_LABEL) })).toContainText(WARNING_LABEL)
         }
       } finally {
-        release()
+        await release()
       }
     })
   }
