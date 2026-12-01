@@ -17,7 +17,8 @@ from app.config import settings
 from app.database import get_db
 from app.main import app
 from app.models.database import (
-    FactoryAuditEvent, GithubAttemptScopeRevision, GithubOwnerObservationPause, GithubWorkItem, MailAgentSession,
+    FactoryAuditEvent, FactoryContextKey, GithubAttemptScopeRevision, GithubOwnerObservationPause, GithubWorkItem,
+    MailAgentSession,
 )
 from app.services import decision_wait_service as waits
 from app.services import factory_audit_service as audit
@@ -142,6 +143,22 @@ async def test_an_unreleased_hold_stays_open_with_its_age(client, db, monkeypatc
 async def test_a_hold_cleared_without_a_release_ends_unattributed(client, db, monkeypatch):
     item, *_ = await _held(client, db, monkeypatch)
     scope_id = item.scope_id
+    (current_start,) = await _events(db, HOLD)
+    current_key = current_start.item_context_key
+    retired_key = f"item:{item.id}:retired"
+    previous_start = current_start.fact_time - timedelta(days=1)
+    # A retained start can still name the same numeric item and request IDs.
+    db.add(FactoryContextKey(
+        key_kind="item", numeric_id=item.id, context_key=retired_key,
+        created_at=previous_start, retired_at=current_start.fact_time,
+    ))
+    await audit.record_event(
+        db, event_kind=waits.HOLD_STARTED, source="test", occurred_at=previous_start,
+        fact_source=current_start.fact_source, fact_time=previous_start,
+        item_id=item.id, request_id=current_start.request_id, item_context_key=retired_key,
+        actor=audit.derive_actor(actor_kind="system"), after_values=current_start.after_values,
+        operation_id=current_start.operation_id, action_outcome="applied",
+    )
     await db.execute(update(GithubAttemptScopeRevision).where(GithubAttemptScopeRevision.work_item_id == item.id)
                      .values(status="cancelled", cancelled_at=datetime.utcnow()))
     await db.commit()
@@ -162,7 +179,9 @@ async def test_a_hold_cleared_without_a_release_ends_unattributed(client, db, mo
     assert len(statements) == 1
     assert statements[0].lstrip().startswith("SELECT")
     await db.commit()
-    _start, end = await _events(db, HOLD)
+    ends = await _events(db, (waits.HOLD_ENDED,))
+    assert [end.item_context_key for end in ends] == [current_key]
+    end = ends[0]
     assert (end.actor_kind, end.after_values["wait_outcome"]) == ("system", "hold_cleared")
 
 
