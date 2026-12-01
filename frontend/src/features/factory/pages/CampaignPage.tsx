@@ -106,7 +106,7 @@ function notRecorded(missing: { name: string; why: string | null }[]) {
 
 /** #1565 item 15: one plain sentence that says, for the measures not recorded for all of this campaign, when their
  * recording began (grouped by that time) or why they are not recorded, and what that does to the figures. */
-function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
+function recordingNote(snapshot: CampaignSnapshot): string | null {
   const gaps = snapshot.recorded_coverage.filter((entry) => !entry.covered);
   if (gaps.length === 0) return null;
   const began = new Map<string, string[]>();
@@ -130,7 +130,7 @@ function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
   const effect = began.size === 0 ? "show unknown" : missing.length === 0 ? "cover only the time since"
     : "cover only the time since or show unknown";
   const sentence = `${parts}, so the figures that use them ${effect}.`;
-  return <p role="note" className="rounded border p-3 text-sm wrap-anywhere">{sentence.charAt(0).toUpperCase()}{sentence.slice(1)}</p>;
+  return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}`;
 }
 
 /** One tab's sections. The other tabs stay mounted and hidden, so a disclosure, a selection or an open dialog keeps its
@@ -150,8 +150,7 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
     <div className="flex min-w-0 flex-col gap-7">
       <Panel name="overview" show={tab}>
         {atTop}
-        <CoverageLine snapshot={snapshot} />
-        <Recording snapshot={snapshot} />
+        <CoverageLine snapshot={snapshot} note={recordingNote(snapshot)} />
         <CampaignTiles snapshot={snapshot} teamWide={repositoryView} />
         <CampaignSize size={snapshot.size} />
       </Panel>
