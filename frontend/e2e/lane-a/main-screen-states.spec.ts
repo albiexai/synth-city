@@ -273,3 +273,151 @@ test('@active an empty factory, list or campaign says so, and a missing item, ca
     await expectNoSidewaysScroll(page)
   })
 })
+
+// #1824 (#1579 part 7b): partial data and a large real-shaped dataset on the Overview, Work and the item page. The
+// answers are the seeded ones, read once and edited, so every row has the real shape.
+const CI_UNREADABLE = {
+  code: 'required_ci_unreadable', label: 'Required CI cannot be read', since: '2026-12-01T09:00:00Z',
+  reason: 'permission_missing', next_steps: [],
+}
+const LONG_WORDS = 'with a long title that a real issue can have when it names the screen, the read, the state and the fix in full, for every team that reads it on a phone or on a wide desktop'
+
+type Body = Record<string, unknown>
+type Row = { item: Body; owner: unknown; [key: string]: unknown }
+
+/** `count` rows shaped like `template`, with their own ids and issue numbers and a long title. */
+function rows(template: Row, from: number, count: number): Row[] {
+  return Array.from({ length: count }, (_, index) => {
+    const n = from + index
+    const row = structuredClone(template)
+    Object.assign(row.item, { id: 10_000 + n, issue_number: 5_000 + n, issue_title: `Large dataset row ${n} ${LONG_WORDS}` })
+    return row
+  })
+}
+
+test('@active partial data says what is not known, never zero', async ({ page }) => {
+  const [overview, work, item] = SCREENS
+  // The Overview: three items in an unknown state, and one team summary that did not read every item.
+  const presets = await (await page.request.get('/api/v1/agent-teams/presets')).json() as { presets: { id: number }[] }
+  const teamId = presets.presets[0].id
+  const summaryRead = new RegExp(`/api/v1/agent-teams/presets/${teamId}/summary(\\?|$)`)
+  const overviewRoutes: [RegExp, (route: Route) => Promise<void>][] = [
+    [overview.read, await emptied(page, '/api/v1/factory/overview', body => { (body.counts as Record<string, number>).unknown = 3 })],
+    [summaryRead, await emptied(page, `/api/v1/agent-teams/presets/${teamId}/summary`, body => {
+      Object.assign(body, { coverage_complete: false, coverage_reason: [] })
+    })],
+  ]
+  await atEachWidth(page, overview.name, async () => {
+    for (const [pattern, handler] of overviewRoutes) await page.route(pattern, handler)
+    await page.goto(overview.route)
+    await expect(page.getByRole('link', { name: /^Unknown\s*3$/ })).toHaveAttribute('href', /category=unknown/)
+    await expect(page.locator('main').getByText('This summary may be incomplete: Synth City did not read every item.').first()).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // Work: one row whose required CI cannot be read, and one row with no owner. Each check reads its own row, because
+  // the seed already has other unassigned rows.
+  let ciIssue = 0
+  let unownedIssue = 0
+  const partialWork = await emptied(page, '/api/v1/factory/work-items?category=open', body => {
+    const [first, second] = body.items as Row[]
+    first.item.required_ci_unreadable = CI_UNREADABLE
+    second.owner = null
+    ciIssue = first.item.issue_number as number
+    unownedIssue = second.item.issue_number as number
+  })
+  const workRow = (issue: number) => work.data(page).locator('tbody tr').filter({ has: page.locator(`[title^="#${issue} "]`) })
+  await atEachWidth(page, work.name, async () => {
+    await page.route(work.read, partialWork)
+    await page.goto(work.route)
+    await expect(workRow(ciIssue)).toHaveCount(1)
+    await expect(workRow(ciIssue).getByText('CI unreadable', { exact: true })).toHaveAttribute('title', 'Required CI cannot be read')
+    await expect(workRow(unownedIssue)).toHaveCount(1)
+    await expect(workRow(unownedIssue).getByText('Unassigned', { exact: true })).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // The item page: a state that was reported as unknown, and an owner whose harness is not known.
+  const partialItem = await emptied(page, '/api/v1/factory/work-items/1', body => {
+    const projection = body.work_item as Body
+    projection.category = 'unknown'
+    projection.owner = { configured_provider: null, member_id: null, name: 'Seeded builder', provider_label: null, slot_id: 1 }
+  })
+  await atEachWidth(page, item.name, async () => {
+    await page.route(item.read, partialItem)
+    await page.goto(item.route)
+    const main = page.locator('main')
+    await expect(main.getByText('Unknown state retained as reported; execution is not inferred.', { exact: true })).toBeVisible()
+    // The owner closes the status line: "… · repository · team · owner (harness)".
+    await expect(main.locator('p').filter({ hasText: /· Seeded builder \(harness unknown\)$/ }).first()).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+})
+
+test('@active a large dataset pages, truncates long titles and fits, on Work, the Overview and the item page', async ({ page }) => {
+  const [overview, work, item] = SCREENS
+  // Work: 50 of 5000 open items per page, with long titles, and a second page behind Load more.
+  const open = await (await page.request.get('/api/v1/factory/work-items?category=open')).json() as Body
+  const template = (open.items as Row[])[0]
+  const firstPage = { ...open, items: rows(template, 0, 50), total: 5_000, has_more: true, next_cursor: 'e2e-page-2' }
+  const secondPage = { ...open, items: rows(template, 50, 50), total: 5_000, has_more: true, next_cursor: 'e2e-page-3' }
+  const pages = (route: Route) => route.fulfill({ json: route.request().url().includes('cursor=e2e-page-2') ? secondPage : firstPage })
+  await atEachWidth(page, work.name, async () => {
+    await page.route(work.read, pages)
+    await page.goto(work.route)
+    const main = page.locator('main')
+    await expect(main.getByText(/^50 loaded \/ 5000 matching/)).toBeVisible()
+    const title = work.data(page).locator('[title^="#5000 Large dataset row 0 "]')
+    await expect(title).toHaveAttribute('title', `#5000 Large dataset row 0 ${LONG_WORDS} · ${(template.repository as Body).display_name}`)
+    expect(await title.evaluate(element => element.scrollWidth > element.clientWidth), 'a long title is cut, not wrapped').toBe(true)
+    await expectNoSidewaysScroll(page)
+    await main.getByRole('button', { name: 'Load more', exact: true }).click()
+    await expect(main.getByText(/^100 loaded \/ 5000 matching/)).toBeVisible()
+    await expect(work.data(page).locator('[title^="#5099 Large dataset row 99 "]')).toHaveCount(1)
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // The Overview: of many active and review items it shows the latest 8 and a link to all work.
+  const active = { ...open, items: rows(template, 100, 8), total: 40, has_more: true, next_cursor: 'e2e-active-2' }
+  const review = { ...open, items: rows(template, 200, 8), total: 40, has_more: true, next_cursor: 'e2e-review-2' }
+  const activeWork = (route: Route) => route.fulfill({ json: route.request().url().includes('category=review') ? review : active })
+  await atEachWidth(page, overview.name, async () => {
+    await page.route(/\/api\/v1\/factory\/work-items\?(.*&)?category=(active|review)&limit=8/, activeWork)
+    await page.goto(overview.route)
+    const section = page.locator('section[aria-labelledby="active-work-heading"]')
+    await expect(section.getByRole('heading', { name: /^Active work\s*8$/ })).toBeVisible()
+    await expect(section.locator('tbody tr')).toHaveCount(8)
+    await expect(section.getByRole('link', { name: 'All work ›', exact: true })).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // The item page: a long title is shown in full. Its text is in the DOM and nothing inside the heading clips it, so
+  // every boxed element of the heading fits its own width and height, and the heading stays inside the viewport.
+  const longTitle = `Large dataset item ${LONG_WORDS}`
+  const longItem = await emptied(page, '/api/v1/factory/work-items/1', body => {
+    ((body.work_item as Body).item as Body).issue_title = longTitle
+  })
+  await atEachWidth(page, item.name, async () => {
+    await page.route(item.read, longItem)
+    await page.goto(item.route)
+    const heading = page.getByRole('heading', { name: /#101/ }).first()
+    await expect(heading).toBeVisible()
+    await expect(heading).toContainText(longTitle)
+    const clipped = await heading.evaluate(root => [root, ...root.querySelectorAll('*')]
+      .filter(element => element.clientWidth > 0)
+      .filter(element => element.scrollWidth > element.clientWidth + 1 || element.scrollHeight > element.clientHeight + 1)
+      .map(element => element.tagName.toLowerCase()))
+    expect(clipped, 'heading elements whose text does not fit their box').toEqual([])
+    const box = await heading.boundingBox()
+    expect(box, 'the heading has a box').not.toBeNull()
+    expect(box!.x, 'the heading starts inside the viewport').toBeGreaterThanOrEqual(0)
+    expect(box!.x + box!.width, 'the heading ends inside the viewport').toBeLessThanOrEqual(page.viewportSize()!.width)
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+})
