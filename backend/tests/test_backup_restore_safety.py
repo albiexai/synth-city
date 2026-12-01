@@ -213,6 +213,23 @@ async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(
     for p in foreign:
         (p / "bait").unlink()
         p.rmdir()
+    # V1's and V2's tenth review: an empty foreign folder renamed in is refused and also left in place
+    empty_swap = []
+
+    def mkdir_then_swap_empty(path, mode=0o777, *, dir_fd=None):
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        if str(path).startswith(".synth-city-restore-") and not empty_swap:
+            os.rename(path, home / "ours-2", src_dir_fd=dir_fd)
+            real_mkdir(home / "empty-foreign", 0o755)
+            os.rename(home / "empty-foreign", path, dst_dir_fd=dir_fd)
+            empty_swap.append(path)
+
+    monkeypatch.setattr(service_module.os, "mkdir", mkdir_then_swap_empty)
+    with pytest.raises(OSError):
+        service_module._write_member(service_module.RestoreRoot(home, from_request=False), home / "swap2.md", b"x")
+    monkeypatch.setattr(service_module.os, "mkdir", real_mkdir)
+    assert (home / empty_swap[0]).is_dir() and not (home / "swap2.md").exists()
+    (home / empty_swap[0]).rmdir()
     files = [entry for entry in staged if entry is not None]
     assert files and all(name.startswith(".synth-city-restore-") and mode == 0o700 for name, mode in files)
     assert not [p for p in home.rglob(".synth-city-restore-*")]  # every staging folder is removed
