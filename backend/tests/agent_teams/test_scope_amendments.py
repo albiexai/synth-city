@@ -472,6 +472,40 @@ async def test_initial_path_gate_merges_in_scope_head_with_base_only_files(db, h
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_stale_initial_fence_refuses_recorded_attempt_before_fallback(db, healthy_attempt, monkeypatch):
+    from app.models.database import GithubMergeAttempt
+    from app.services import github_merge_attempt_service as merge_attempts
+
+    a = healthy_attempt
+    client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    service = github_verification_service
+    begin = AsyncMock(wraps=merge_attempts.begin)
+    fallback = AsyncMock()
+    fence_read = AsyncMock(return_value=False)
+    read_approval = service._approval_gate_reason
+
+    async def approval_reason(*args):
+        if begin.await_count:
+            monkeypatch.setattr(db, "scalar", fence_read)
+            return "approval is no longer current"
+        return await read_approval(*args)
+
+    monkeypatch.setattr(merge_attempts, "begin", begin)
+    monkeypatch.setattr(service, "_approval_gate_reason", approval_reason)
+    monkeypatch.setattr(service, "_fallback_to_human_merge", fallback)
+
+    await service.process_scope(db, a.scope, client=client)
+
+    begin.assert_awaited_once()
+    fence_read.assert_awaited_once()
+    fallback.assert_not_awaited()
+    assert client.merge_calls == 0
+    (attempt,) = (await db.scalars(select(GithubMergeAttempt))).all()
+    assert (attempt.status, attempt.reason) == ("refused", "authority_changed")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_initial_path_gate_holds_extra_file_until_approved_amendment(db, healthy_attempt, monkeypatch):
     from app.services.github_ci_watch_service import github_ci_watch_service
 
