@@ -647,7 +647,9 @@ export type CampaignAsk = {
   role: "leader" | "supervisor" | "verifier";
   agent_key: string;
   agent_label: string;
-  status: "open" | "answered";
+  // "superseded": the finish or the freeze closed the request without a reply. A reply that came later is still in ``reply``.
+  status: "open" | "answered" | "superseded";
+  kind?: "director" | "finish"; // #1575: a finish request is one of the campaign's finish run
   director_question: string | null;
   created_at: string;
   referenced_version_id: number;

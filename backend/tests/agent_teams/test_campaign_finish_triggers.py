@@ -299,7 +299,38 @@ async def test_freeze_seals_missing_asks_and_allows_a_fresh_ask(db, team, client
     assert refused.value.code == "campaign_ask_not_found"
     new_ask = await _ask(db, team, client=github)
     assert new_ask.id != leader.id
-    assert [view.id for view in await asks.list_asks(db, campaign, github)] == [new_ask.id]
+    # #1575: the sealed requests stay in the list, closed, and the fresh ask follows them.
+    listed = await asks.list_asks(db, campaign, github)
+    assert [view.id for view in listed] == [*run.request_ids, new_ask.id]
+    assert [view.status for view in listed] == ["superseded"] * len(run.request_ids) + ["open"]
+
+
+@pytest.mark.invariant
+async def test_every_ask_is_listed_with_its_kind_and_a_late_reply_does_not_reopen_a_closed_request(db, team, client, github):
+    campaign = team.campaign
+    director = await _ask(db, team, client=github, director_question="How many tests did the campaign add?")
+    await _answer(db, director.id, team.leader, "Forty.")
+    assert (await start(client, campaign)).json()["status"] == "finished"
+    run = await run_for(db, campaign)
+    roots = [await db.get(MailMessage, request_id) for request_id in run.request_ids]
+    leader_finish = next(root.id for root in roots if root.recipient_member_id == team.leader.id)
+    supervisor_finish = next(root.id for root in roots if root.recipient_member_id is None)
+    # Mail refuses an answer to a closed context request, so a Leader or verifier reply cannot arrive late. The Supervisor's
+    # ask is a team notice with its own reply path, and that path accepts a late reply.
+    with pytest.raises(ValueError, match="superseded context requests cannot be answered"):
+        await _answer(db, leader_finish, team.leader, "A view that came after the freeze.")
+    await _supervisor_reply(db, supervisor_finish, team.actor, "A process view that came after the freeze.")
+    listed = {view.id: view for view in await asks.list_asks(db, campaign, github)}
+    assert set(listed) == {director.id, *run.request_ids}
+    assert (listed[director.id].kind, listed[director.id].status) == ("director", "answered")
+    assert listed[director.id].director_question == "How many tests did the campaign add?"
+    assert {listed[request_id].kind for request_id in run.request_ids} == {"finish"}
+    # The reply is kept, but the request stays closed: Record a lesson is not offered for it.
+    assert listed[supervisor_finish].reply is not None and listed[supervisor_finish].status == "superseded"
+    assert {listed[request_id].status for request_id in run.request_ids if request_id != supervisor_finish} == {"superseded"}
+    with pytest.raises(asks.AskError) as refused:
+        await asks.record_lesson(db, campaign, supervisor_finish, text="Late lesson", actor=OPERATOR)
+    assert refused.value.code == "campaign_ask_not_found"
 
 
 @pytest.mark.parametrize("sender_type,delivery_prefix", [("member", ""), ("system", "other:")])
