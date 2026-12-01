@@ -280,7 +280,7 @@ const CI_UNREADABLE = {
   code: 'required_ci_unreadable', label: 'Required CI cannot be read', since: '2026-12-01T09:00:00Z',
   reason: 'permission_missing', next_steps: [],
 }
-const LONG_WORDS = 'with a long title that a real issue can have when it names the screen, the read, the state and the fix in full'
+const LONG_WORDS = 'with a long title that a real issue can have when it names the screen, the read, the state and the fix in full, for every team that reads it on a phone or on a wide desktop'
 
 type Body = Record<string, unknown>
 type Row = { item: Body; owner: unknown; [key: string]: unknown }
@@ -316,17 +316,25 @@ test('@active partial data says what is not known, never zero', async ({ page })
     await page.unrouteAll({ behavior: 'wait' })
   })
 
-  // Work: one row whose required CI cannot be read, and one row with no owner.
+  // Work: one row whose required CI cannot be read, and one row with no owner. Each check reads its own row, because
+  // the seed already has other unassigned rows.
+  let ciIssue = 0
+  let unownedIssue = 0
   const partialWork = await emptied(page, '/api/v1/factory/work-items?category=open', body => {
     const [first, second] = body.items as Row[]
     first.item.required_ci_unreadable = CI_UNREADABLE
     second.owner = null
+    ciIssue = first.item.issue_number as number
+    unownedIssue = second.item.issue_number as number
   })
+  const workRow = (issue: number) => work.data(page).locator('tbody tr').filter({ has: page.locator(`[title^="#${issue} "]`) })
   await atEachWidth(page, work.name, async () => {
     await page.route(work.read, partialWork)
     await page.goto(work.route)
-    await expect(work.data(page).getByText('CI unreadable', { exact: true }).first()).toHaveAttribute('title', 'Required CI cannot be read')
-    await expect(work.data(page).getByText('Unassigned', { exact: true }).first()).toBeVisible()
+    await expect(workRow(ciIssue)).toHaveCount(1)
+    await expect(workRow(ciIssue).getByText('CI unreadable', { exact: true })).toHaveAttribute('title', 'Required CI cannot be read')
+    await expect(workRow(unownedIssue)).toHaveCount(1)
+    await expect(workRow(unownedIssue).getByText('Unassigned', { exact: true })).toBeVisible()
     await expectNoSidewaysScroll(page)
     await page.unrouteAll({ behavior: 'wait' })
   })
@@ -388,15 +396,27 @@ test('@active a large dataset pages, truncates long titles and fits, on Work, th
     await page.unrouteAll({ behavior: 'wait' })
   })
 
-  // The item page: a long title is shown in full, and nothing scrolls sideways.
-  const longTitle = `Large dataset item ${LONG_WORDS}, ${LONG_WORDS}`
+  // The item page: a long title is shown in full. Its text is in the DOM and nothing inside the heading clips it, so
+  // every boxed element of the heading fits its own width and height, and the heading stays inside the viewport.
+  const longTitle = `Large dataset item ${LONG_WORDS}`
   const longItem = await emptied(page, '/api/v1/factory/work-items/1', body => {
     ((body.work_item as Body).item as Body).issue_title = longTitle
   })
   await atEachWidth(page, item.name, async () => {
     await page.route(item.read, longItem)
     await page.goto(item.route)
-    await expect(page.getByRole('heading', { name: /#101/ }).first()).toContainText(longTitle)
+    const heading = page.getByRole('heading', { name: /#101/ }).first()
+    await expect(heading).toBeVisible()
+    await expect(heading).toContainText(longTitle)
+    const clipped = await heading.evaluate(root => [root, ...root.querySelectorAll('*')]
+      .filter(element => element.clientWidth > 0)
+      .filter(element => element.scrollWidth > element.clientWidth + 1 || element.scrollHeight > element.clientHeight + 1)
+      .map(element => element.tagName.toLowerCase()))
+    expect(clipped, 'heading elements whose text does not fit their box').toEqual([])
+    const box = await heading.boundingBox()
+    expect(box, 'the heading has a box').not.toBeNull()
+    expect(box!.x, 'the heading starts inside the viewport').toBeGreaterThanOrEqual(0)
+    expect(box!.x + box!.width, 'the heading ends inside the viewport').toBeLessThanOrEqual(page.viewportSize()!.width)
     await expectNoSidewaysScroll(page)
     await page.unrouteAll({ behavior: 'wait' })
   })
