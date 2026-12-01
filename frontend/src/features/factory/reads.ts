@@ -11,16 +11,26 @@ export interface ReadState<T> {
   // A permanent error: polling stopped until a manual refresh.
   stopped: boolean;
 }
-const POLL_MS = 5000;
-// #1173: a team summary changes slowly and can take about 2 s to build, so it is read less often.
-const SUMMARY_POLL_MS = 15000;
-const SUMMARY_ENDPOINT = /^agent-teams\/presets\/\d+\/summary(\?|$)/;
-// #1256: a campaign's health builds on a snapshot with a short cache, so it is read as slowly as a summary.
-const HEALTH_ENDPOINT = /^factory\/campaigns\/\d+\/(health|snapshot(\?repository=[^&]*)?)$/;
-// Ask staleness is computed against the campaign snapshot, so use its polling cadence.
-const CAMPAIGN_ASKS_ENDPOINT = /^agent-teams\/campaigns\/\d+\/asks$/;
-function isSummaryEndpoint(endpoint: string) {
-  return SUMMARY_ENDPOINT.test(endpoint) || HEALTH_ENDPOINT.test(endpoint) || CAMPAIGN_ASKS_ENDPOINT.test(endpoint);
+// #1648: three read cadences, and no read at all while the tab is hidden. What the Director must see first (what
+// needs them and the operations findings) is read every 15 s. Any other live read is read every 30 s. What changes
+// rarely (the repositories and the teams) is read every 60 s.
+const NEEDS_YOU_MS = 15000;
+const LIVE_MS = 30000;
+const SLOW_MS = 60000;
+const SUMMARY_ENDPOINT = /^agent-teams\/presets\/(\d+)\/summary(\?|$)/;
+const FINDINGS_ENDPOINT = /^health\/findings(\?|$)/;
+const SLOW_ENDPOINT = /^(factory\/repositories|agent-teams\/presets)(\?|$)/;
+// The reads that return a list of rows (the lists of a page). After a write the lists on screen are read again.
+// A cursor list is a list too. This pattern names the reads that go through useObservation.
+// A campaign's own reads: its health, its snapshots (also one repository's) and its asks. A write that names the
+// campaign (a URL agent-teams/campaigns/{id}/... or factory/campaigns/{id}/...) reads these again, and only these.
+const CAMPAIGN_READ = /^(?:factory|agent-teams)\/campaigns\/(\d+)\/(?:health|snapshot|asks)(?:\/|\?|$)/;
+const LIST_ENDPOINT =
+  /^(agent-teams\/presets|factory\/(repositories|campaigns|work-items|milestone-states)|agent-mail\/(messages|team)|agent-bridge\/sessions|health\/findings|agent-teams\/presets\/\d+\/(github-work-items|github-scopes))(\?|$)/;
+function cadenceFor(endpoint: string) {
+  if (SUMMARY_ENDPOINT.test(endpoint) || FINDINGS_ENDPOINT.test(endpoint)) return NEEDS_YOU_MS;
+  if (SLOW_ENDPOINT.test(endpoint)) return SLOW_MS;
+  return LIVE_MS;
 }
 const RETRY_MS = [5000, 10000, 30000, 60000];
 // The request will fail again until the URL or the server data changes.
@@ -50,7 +60,7 @@ class Observation<T> {
   stale = false;
   constructor(endpoint: string) {
     this.endpoint = endpoint;
-    this.pollMs = isSummaryEndpoint(endpoint) ? SUMMARY_POLL_MS : POLL_MS;
+    this.pollMs = cadenceFor(endpoint);
   }
   publish(state: ReadState<T>) {
     this.state = state;
@@ -148,11 +158,52 @@ class Observation<T> {
   snapshot = () => this.state;
 }
 const observations = new Map<string, Observation<unknown>>();
-// #1173: after a write the user made, every summary that is on screen is read again from the server at once.
-onApiWrite(() => {
+// #1173, #1648: after a write the user made, what the write touched is read again at once: every list on screen
+// (the cursor lists and the reads that match LIST_ENDPOINT) and the summary of the team that the write names (a URL
+// agent-teams/presets/{id}/...) and the reads of the campaign that the write names. A write that names no team or
+// campaign refreshes no summary and no campaign read: nothing is guessed. No other read is refreshed by a write; it
+// keeps its cadence. Writes in a burst are combined: the first one reads at once, and the writes in the next second
+// make one more read.
+const BURST_MS = 1000;
+let burstTimer: ReturnType<typeof setTimeout> | null = null;
+let trailing: Set<string> | null = null;
+// What a write names: "team:7" or "campaign:41". A write that names neither gives nothing.
+function written(endpoint?: string) {
+  const team = endpoint?.match(/^agent-teams\/presets\/(\d+)(\/|\?|$)/);
+  if (team) return `team:${team[1]}`;
+  const campaign = endpoint?.match(/^(?:factory|agent-teams)\/campaigns\/(\d+)(\/|\?|$)/);
+  return campaign ? `campaign:${campaign[1]}` : null;
+}
+function refreshAfterWrite(named: Set<string>) {
   observations.forEach((observation) => {
-    if (isSummaryEndpoint(observation.endpoint) && observation.listeners.size) void observation.refreshNow();
+    if (!observation.listeners.size) return;
+    const summary = observation.endpoint.match(SUMMARY_ENDPOINT);
+    const campaign = observation.endpoint.match(CAMPAIGN_READ);
+    if (
+      LIST_ENDPOINT.test(observation.endpoint) ||
+      (summary && named.has(`team:${summary[1]}`)) ||
+      (campaign && named.has(`campaign:${campaign[1]}`))
+    ) void observation.refreshNow();
   });
+  lists.forEach((list) => list.refreshNow());
+}
+function endBurst() {
+  burstTimer = null;
+  if (!trailing) return;
+  const teams = trailing;
+  trailing = null;
+  refreshAfterWrite(teams);
+  burstTimer = setTimeout(endBurst, BURST_MS);
+}
+onApiWrite((endpoint) => {
+  const named = written(endpoint);
+  if (burstTimer) {
+    trailing ??= new Set();
+    if (named !== null) trailing.add(named);
+    return;
+  }
+  refreshAfterWrite(named === null ? new Set() : new Set([named]));
+  burstTimer = setTimeout(endBurst, BURST_MS);
 });
 // A null endpoint holds the read until the caller can build a valid URL.
 const IDLE: ReadState<never> = {
@@ -304,7 +355,7 @@ class CursorList<T> {
       });
       if (!cursor) {
         this.failures = 0;
-        this.schedule(POLL_MS);
+        this.schedule(LIVE_MS);
       }
     } catch (error) {
       if (
@@ -322,7 +373,8 @@ class CursorList<T> {
           retrying,
           stopped,
         });
-        if (!cursor) this.schedule(retrying ? retryDelay(this.failures) : null);
+        // An automatic retry is never sooner than the cadence of the list.
+        if (!cursor) this.schedule(retrying ? Math.max(retryDelay(this.failures), LIVE_MS) : null);
       }
     }
   }
@@ -343,11 +395,24 @@ class CursorList<T> {
       this.state.refreshing ||
       document.visibilityState !== "visible"
     ) {
-      this.schedule(POLL_MS);
+      this.schedule(LIVE_MS);
       return;
     }
     this.publish({ ...this.state, refreshing: true });
     void this.fetchPage(null, this.generation, ++this.firstRequest);
+  };
+  // #1648: a write the user made. A list that the user paged into only says that it is old, as for the work lists.
+  // Any other list drops a first page in flight (it may hold data from before the write) and reads again. A hidden
+  // tab makes no request: it reads once when the tab shows again.
+  refreshNow = () => {
+    if (!this.listeners.size || this.state.stopped) return;
+    if (this.state.paused) {
+      this.markDirty();
+      return;
+    }
+    this.firstRequest++;
+    if (this.state.refreshing) this.publish({ ...this.state, refreshing: false });
+    this.poll();
   };
   more = () => {
     const cursor = this.state.data?.next_cursor;
@@ -442,4 +507,7 @@ export function markWorkListsDirty() {
 export function resetFactoryReads() {
   observations.clear();
   lists.clear();
+  if (burstTimer) clearTimeout(burstTimer);
+  burstTimer = null;
+  trailing = null;
 }
