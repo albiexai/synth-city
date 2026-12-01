@@ -18,7 +18,7 @@ export function statusSentence(data: OverviewResponse, teams: number | null) {
   const blockedOn = Math.max(0, automation.intake_blocked_scopes - automation.paused_scopes);
   if (automation.enabled_scopes > 0 && blockedOn > 0) {
     const on = automation.enabled_scopes;
-    return { tone: "warn", text: `Intake is blocked for ${blockedOn} of ${on} ${on === 1 ? "repository that is" : "repositories that are"} on.` };
+    return { tone: "warn", text: `Intake is blocked for ${blockedOn} of ${on} enabled repository ${on === 1 ? "scope" : "scopes"}.` };
   }
   if (automation.enabled_scopes === 0) {
     const all = automation.configured_scopes === 1 ? "The" : "All";

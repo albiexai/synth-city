@@ -222,8 +222,8 @@ describe('the status line warnings (#1795)', () => { // invariant
 
   it('counts only the blocked repositories that are on, so the count is never above those that are on', async () => {
     const cases: [Record<string, unknown>, RegExp | null, RegExp][] = [
-      [{ configured_scopes: 4, enabled_scopes: 2, paused_scopes: 2, intake_blocked_scopes: 3 }, /Intake is blocked for 1 of 2 repositories that are on\./, /Factory running/],
-      [{ configured_scopes: 1, enabled_scopes: 1, paused_scopes: 0, intake_blocked_scopes: 1 }, /Intake is blocked for 1 of 1 repository that is on\./, /Factory running/],
+      [{ configured_scopes: 4, enabled_scopes: 2, paused_scopes: 2, intake_blocked_scopes: 3 }, /Intake is blocked for 1 of 2 enabled repository scopes\./, /Factory running/],
+      [{ configured_scopes: 1, enabled_scopes: 1, paused_scopes: 0, intake_blocked_scopes: 1 }, /Intake is blocked for 1 of 1 enabled repository scope\./, /Factory running/],
       [{ configured_scopes: 3, enabled_scopes: 0, paused_scopes: 3, intake_blocked_scopes: 3 }, null, /Factory (idle and )?paused/],
       [{ configured_scopes: 3, enabled_scopes: 2, paused_scopes: 1, intake_blocked_scopes: 1 }, null, /Factory running/],
     ]
@@ -253,10 +253,33 @@ describe('the status line warnings (#1795)', () => { // invariant
     expect(button).toHaveAttribute('aria-controls', 'automation-details')
     expect(button).toHaveAttribute('aria-expanded', 'false')
     expect(details).not.toHaveAttribute('open')
-    fireEvent.click(button)
-    await waitFor(() => expect(details).toHaveAttribute('open'))
-    expect(button).toHaveAttribute('aria-expanded', 'true')
-    expect(screen.getByText('Automation details', { selector: 'summary' })).toHaveFocus()
+    // The content above the summary changes size after the press (the team sections load): the summary is kept in view,
+    // until the person scrolls.
+    const resized: (() => void)[] = []
+    class Observer {
+      constructor(private callback: () => void) { resized.push(this.callback) }
+      observe() {}
+      disconnect() { resized.splice(resized.indexOf(this.callback), 1) }
+    }
+    const scrolled = vi.fn()
+    vi.stubGlobal('ResizeObserver', Observer)
+    Element.prototype.scrollIntoView = scrolled
+    try {
+      fireEvent.click(button)
+      await waitFor(() => expect(details).toHaveAttribute('open'))
+      expect(button).toHaveAttribute('aria-expanded', 'true')
+      expect(screen.getByText('Automation details', { selector: 'summary' })).toHaveFocus()
+      const first = scrolled.mock.calls.length
+      resized.forEach((callback) => callback())
+      expect(scrolled.mock.calls.length).toBeGreaterThan(first)
+      fireEvent.wheel(window)
+      const kept = scrolled.mock.calls.length
+      resized.forEach((callback) => callback())
+      expect(scrolled.mock.calls.length).toBe(kept)
+    } finally {
+      vi.unstubAllGlobals()
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+    }
   })
 
   it('keeps recovery-only and stopped before blocked intake, and offers no button when nothing is wrong', async () => {

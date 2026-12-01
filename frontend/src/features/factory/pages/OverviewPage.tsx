@@ -20,6 +20,8 @@ import { FactoryFilters } from "../filters";
 import { useFactoryFilters } from "../filterOptions";
 import { useObservation, useObservations } from "../reads";
 
+const PERSON_INPUT = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+
 export function OverviewPage() {
   const { params, ready } = useFactoryFilters();
   const query = factoryQuery(params);
@@ -33,8 +35,24 @@ export function OverviewPage() {
   const detailsSummary = useRef<HTMLElement>(null);
   useEffect(() => {
     if (detailsAsked === 0) return;
-    detailsSummary.current?.focus();
-    detailsSummary.current?.scrollIntoView?.({ block: "nearest" });
+    const summary = detailsSummary.current;
+    if (!summary) return;
+    summary.focus();
+    const reveal = () => summary.scrollIntoView?.({ block: "nearest" });
+    reveal();
+    // The team sections above load after the press and push the summary down. Keep it in view while the layout settles,
+    // until the person scrolls, touches or types, and for 5 seconds at most.
+    const area = summary.closest("section");
+    const observer = typeof ResizeObserver === "undefined" || !area ? null : new ResizeObserver(reveal);
+    if (observer && area) observer.observe(area);
+    const stop = () => {
+      observer?.disconnect();
+      window.clearTimeout(timer);
+      for (const type of PERSON_INPUT) window.removeEventListener(type, stop);
+    };
+    const timer = window.setTimeout(stop, 5000);
+    for (const type of PERSON_INPUT) window.addEventListener(type, stop, { passive: true });
+    return stop;
   }, [detailsAsked]);
   // The same reads as the team cards below, so they add no request.
   const teamId = params.get("team_id");
