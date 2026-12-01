@@ -12,7 +12,7 @@ import type { CampaignHealthRead } from "./CampaignProgress";
 // team cards and the Progress section already make. Unknown is never shown as zero: a summary that is not read says so.
 function Progress({ summary, retrospective }: { summary: AgentTeamSummary; retrospective?: number }) {
   const campaign = summary.campaign;
-  if (!campaign || !campaignShown(campaign)) return <span className="text-muted-foreground">No active campaign</span>;
+  if (!campaign || !campaignShown(campaign)) return <span className="text-sm text-muted-foreground">No active campaign</span>;
   const { text, backlogUnknown } = campaignProgress(campaign);
   return (
     <div className="min-w-0 space-y-1">
@@ -31,18 +31,23 @@ export function TeamRow({ preset, read, health, as: Tag = "li" }: {
 }) {
   const summary = read?.data ?? null;
   const attention = summary?.attention.length ?? 0;
+  // A refresh that failed keeps the last good data on screen. The row says so: it does not look current.
+  const stale = summary !== null && Boolean(read?.error);
+  // The parts wrap by the space the row has, not by the width of the window: the row is also the header of a half-width card.
   return (
-    <Tag className={`grid min-w-0 gap-x-4 gap-y-2 sm:grid-cols-[minmax(10rem,1fr)_minmax(12rem,2fr)_auto] ${Tag === "li" ? "py-3 first:pt-0 last:pb-0" : ""}`}>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
+    <Tag className={`flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 ${Tag === "li" ? "py-3 first:pt-0 last:pb-0" : ""}`}>
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
         <Link className={`${anchor} font-semibold wrap-anywhere`} to={`/teams/${preset.id}`}>{preset.name}</Link>
         <span className={`rounded border px-2 text-xs font-medium ${preset.autonomy_enabled ? "border-primary/60 text-primary" : "text-muted-foreground"}`}>
           {preset.autonomy_enabled ? "Running" : "Paused"}
         </span>
       </div>
-      {summary ? <Progress summary={summary} retrospective={health?.campaignId} /> : (
-        <span className="text-sm text-muted-foreground">{read?.error ? "Could not be read" : "Not read yet"}</span>
-      )}
-      <div className="flex flex-wrap items-center gap-2 text-sm sm:justify-end">
+      <div className="min-w-0 flex-1 basis-48">
+        {summary ? <Progress summary={summary} retrospective={health?.campaignId} /> : (
+          <span className="text-sm text-muted-foreground">{read?.error ? "Could not be read" : "Not read yet"}</span>
+        )}
+      </div>
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 text-sm">
         {attention > 0 && (
           <span className="rounded-full bg-amber-500 px-2 text-xs font-semibold text-black">{attention} need attention</span>
         )}
@@ -53,6 +58,11 @@ export function TeamRow({ preset, read, health, as: Tag = "li" }: {
           </span>
         )}
       </div>
+      {stale && (
+        <p className="basis-full text-xs text-amber-800 dark:text-amber-300">
+          May be out of date: the last refresh of this team failed, so the figures are from an earlier read.
+        </p>
+      )}
     </Tag>
   );
 }

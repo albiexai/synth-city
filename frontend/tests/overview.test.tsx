@@ -1012,7 +1012,7 @@ describe('Campaign health on the Progress card', () => { // invariant
 
 // #1647 part 2: one compact row for each team. The rows say what the reads establish and never show unknown as zero.
 describe('team rows', () => { // invariant
-  it('words each team by what is known: a readable backlog, an unreadable one, no campaign, a failed read, and attention only above 0', async () => {
+  it('words each team by what is known: a readable backlog, an unreadable one, no campaign, a failed read, a stale read, and attention only above 0', async () => {
     const known = { ...emptyCampaign, done_count: 6, under_way_count: 2, queued_count: 1, not_started_count: 3 }
     const unreadable: TeamCampaignSummary = { ...known, backlog_state: 'backlog unavailable', not_started_count: null }
     const attention = [{ code: 'human_review' as const }, { code: 'team_idle' as const }]
@@ -1022,6 +1022,7 @@ describe('team rows', () => { // invariant
       3: summary({ campaign: undefined }),
       4: null,
     }
+    let refreshFails = false
     fixtureFetch((path) => {
       if (path === 'factory/overview') return jsonResponse(overviewWith({}))
       if (path === 'agent-teams/presets') {
@@ -1029,6 +1030,7 @@ describe('team rows', () => { // invariant
       }
       const match = /^agent-teams\/presets\/(\d+)\/summary$/.exec(path)
       if (match) {
+        if (refreshFails && match[1] === '1') return jsonResponse({ detail: 'down' }, 503)
         const found = summaries[Number(match[1])]
         return found ? jsonResponse(found) : jsonResponse({ detail: 'gone' }, 500)
       }
@@ -1046,5 +1048,14 @@ describe('team rows', () => { // invariant
     expect(rows[2]).not.toHaveTextContent('need attention')
     expect(rows[3]).toHaveTextContent('Could not be read')
     expect(rows[3]).not.toHaveTextContent(/\d+ of \d+|need attention/)
+    expect(rows[0]).not.toHaveTextContent('out of date')
+    // A refresh that fails keeps the last good figures, and only that team's row says they may be old.
+    refreshFails = true
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await settle()
+    await settle()
+    expect(rows[0]).toHaveTextContent('6 of 12 done · 2 under way')
+    expect(rows[0]).toHaveTextContent('May be out of date')
+    expect(rows[1]).not.toHaveTextContent('out of date')
   })
 })
