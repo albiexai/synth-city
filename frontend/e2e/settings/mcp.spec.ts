@@ -3,6 +3,14 @@ import { atDesktopAndPhone } from './support'
 
 test('@active updates a seeded MCP server and shows its failed connection', async ({ page }) => {
   await atDesktopAndPhone(page, 'mcp', async viewport => {
+    const project = page.getByLabel('Project', { exact: true })
+    const folderOption = project.locator('optgroup[label="Team members\' folders"] option').first()
+    await expect(folderOption).toBeAttached()
+    const folder = await folderOption.getAttribute('value')
+    expect(folder, 'a seeded team folder').toBeTruthy()
+    await project.selectOption(folder!)
+    await expect(project).toHaveValue(folder!)
+
     const server = page.getByRole('button', { name: 'View details for project-notes' })
     const edit = page.getByRole('dialog', { name: 'Edit MCP Server' })
     const args = edit.getByLabel('Arguments', { exact: true })
@@ -25,8 +33,22 @@ test('@active updates a seeded MCP server and shows its failed connection', asyn
     await expect(args).toHaveValue(`--index ${after}`)
     await edit.getByRole('button', { name: 'Cancel' }).click()
 
-    await server.getByRole('button', { name: 'Test', exact: true }).click()
+    const expectScopedTest = async (click: () => Promise<void>) => {
+      const [request] = await Promise.all([
+        page.waitForRequest(request => request.method() === 'POST' &&
+          new URL(request.url()).pathname === '/api/v1/mcp/servers/project-notes/test'),
+        click(),
+      ])
+      expect(new URL(request.url()).searchParams.get('project_path')).toBe(folder)
+    }
+
+    await expectScopedTest(() => server.getByRole('button', { name: 'Test', exact: true }).click())
     await expect(page.getByText('Connection failed', { exact: true })).toBeVisible()
     await expect(server.getByRole('alert')).toContainText('project-notes-indexer')
+
+    await server.press('Enter')
+    const detail = page.getByRole('dialog', { name: 'project-notes' })
+    await expectScopedTest(() => detail.getByRole('button', { name: 'Test Connection', exact: true }).click())
+    await expect(detail.getByRole('alert')).toContainText('project-notes-indexer')
   })
 })

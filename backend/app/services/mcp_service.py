@@ -35,6 +35,10 @@ from app.utils.path_utils import (
 )
 
 
+class MCPConfigConflict(ValueError):
+    """The selected server or masked value cannot be resolved safely."""
+
+
 class MCPService:
     """Service for managing MCP server configurations."""
 
@@ -58,15 +62,19 @@ class MCPService:
     def _restore_masked_values(
         cls, supplied: Dict[str, str], stored: Dict[str, str], *, headers: bool,
     ) -> Dict[str, str]:
-        if headers:
-            stored = {key.lower(): value for key, value in stored.items()}
         resolved = {}
         for key, value in supplied.items():
-            stored_key = key.lower() if headers else key
             if value != cls._MASKED:
                 resolved[key] = value
-            elif stored_key in stored:
-                resolved[key] = stored[stored_key]
+            elif key in stored:
+                resolved[key] = stored[key]
+            elif headers:
+                matches = [stored_value for stored_key, stored_value in stored.items()
+                           if stored_key.lower() == key.lower()]
+                if len(matches) > 1:
+                    raise MCPConfigConflict("ambiguous_mcp_header")
+                if matches:
+                    resolved[key] = matches[0]
         return resolved
 
     def _create_mcp_server(
@@ -85,42 +93,17 @@ class MCPService:
         )
 
     @staticmethod
-    def _read_user_mcp_config(project_path: Optional[str] = None) -> Dict[str, Any]:
-        """
-        Read MCP configuration from user-level ~/.claude.json.
+    def _user_mcp_locations(
+        config: Dict[str, Any], project_path: Optional[str],
+    ) -> tuple[Dict[str, Any], Dict[str, Any]]:
+        """Return the global and selected project entries in the user config."""
+        project = (config.get("projects") or {}).get(project_path) or {}
+        return config.get("mcpServers") or {}, project.get("mcpServers") or {}
 
-        MCP servers can be defined in two places:
-        1. Top-level mcpServers (global to all projects)
-        2. Per-project in projects[path].mcpServers
-
-        Args:
-            project_path: Optional project path to read project-specific servers.
-                         If None, only reads global servers.
-
-        Returns:
-            Dict of MCP server configurations
-        """
-        user_config_path = get_claude_user_config_file()
-        config = read_json_file(user_config_path)
-
-        if not config:
-            return {}
-
-        servers = {}
-
-        # Read top-level mcpServers (global)
-        if "mcpServers" in config:
-            servers.update(config.get("mcpServers", {}))
-
-        # Read project-specific mcpServers only if a project is active
-        if project_path:
-            projects = config.get("projects", {})
-            if project_path in projects:
-                project_config = projects[project_path]
-                project_servers = project_config.get("mcpServers", {})
-                servers.update(project_servers)
-
-        return servers
+    def _read_user_mcp_config(self) -> Dict[str, Any]:
+        config = read_json_file(get_claude_user_config_file()) or {}
+        global_servers, _ = self._user_mcp_locations(config, None)
+        return global_servers
 
     @staticmethod
     def _read_project_mcp_config(project_path: Optional[str] = None) -> Dict[str, Any]:
@@ -374,9 +357,12 @@ class MCPService:
             servers.append(server)
 
         # Read user-level servers (including project-specific from ~/.claude.json)
-        user_servers = self._read_user_mcp_config(project_path)
-        for name, config in user_servers.items():
-            servers.append(self._create_mcp_server(name, config, "user"))
+        user_config = read_json_file(get_claude_user_config_file()) or {}
+        global_servers, scoped_servers = self._user_mcp_locations(user_config, project_path)
+        for name, config in (global_servers | scoped_servers).items():
+            server = self._create_mcp_server(name, config, "user")
+            server.source = "project" if name in scoped_servers else None
+            servers.append(server)
 
         # Read project-level servers
         project_servers = self._read_project_mcp_config(project_path)
@@ -427,7 +413,11 @@ class MCPService:
         if scope == "managed":
             return self._read_managed_mcp_config().get(name), "enterprise"
         if scope == "user":
-            return self._read_user_mcp_config().get(name), None
+            config = read_json_file(get_claude_user_config_file()) or {}
+            global_servers, scoped_servers = self._user_mcp_locations(config, project_path)
+            if name in scoped_servers:
+                return scoped_servers[name], "project"
+            return global_servers.get(name), None
         if scope == "project":
             return self._read_project_mcp_config(project_path).get(name), None
         if scope == "plugin":
@@ -485,6 +475,8 @@ class MCPService:
         server: MCPServerUpdate,
         scope: str,
         project_path: Optional[str] = None,
+        *,
+        config_origin: Optional[str] = None,
     ) -> Optional[MCPServer]:
         """
         Update an existing MCP server configuration.
@@ -494,21 +486,30 @@ class MCPService:
             server: Updated server configuration
             scope: Server scope ("user" or "project")
             project_path: Optional path to project directory
+            config_origin: The displayed user config location, when supplied by the editor
 
         Returns:
             Updated MCPServer object or None if not found
         """
-        # Read existing servers
+        source = None
         if scope == "user":
-            servers = self._read_user_mcp_config()
+            config_path = get_claude_user_config_file()
+            document = read_json_file(config_path) or {}
+            global_servers, scoped_servers = self._user_mcp_locations(document, project_path)
+            source = "project" if name in scoped_servers else None
+            if config_origin is not None and config_origin != (source or "global"):
+                raise MCPConfigConflict("mcp_server_origin_changed")
+            servers = scoped_servers if source else global_servers
         else:
+            if config_origin is not None:
+                raise MCPConfigConflict("mcp_server_origin_changed")
             servers = self._read_project_mcp_config(project_path)
 
         if name not in servers:
             return None
 
         # Update config with non-None values
-        config = servers[name]
+        config = servers[name].copy()
         for field in ("type", "command", "args", "url", "headers", "env"):
             value = getattr(server, field)
             if value is not None:
@@ -520,11 +521,13 @@ class MCPService:
 
         # Write updated config
         if scope == "user":
-            await self._write_user_mcp_config(servers)
+            await write_json_file(config_path, document)
         else:
             await self._write_project_mcp_config(servers, project_path)
 
-        return self._create_mcp_server(name, config, scope)
+        updated = self._create_mcp_server(name, config, scope)
+        updated.source = source
+        return updated
 
     async def remove_server(
         self, name: str, scope: str, project_path: Optional[str] = None

@@ -20,9 +20,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Switch } from "@/components/ui/switch";
+import { useProjectContext } from "@/contexts/ProjectContext";
 import type { MCPServer, MCPTestConnectionResponse } from "@/types/mcp";
 import { toast } from "sonner";
-import { apiClient } from "@/lib/api";
+import { apiClient, buildEndpoint } from "@/lib/api";
 import { CLICKABLE_CARD } from "@/lib/constants";
 import { getServerStatus } from "./mcpStatus";
 
@@ -103,6 +104,7 @@ export function MCPServerCard({
     }
   }, [testResult]);
 
+  const { activeProject } = useProjectContext();
   const toolCount = testResult?.tools?.length || server.tool_count || 0;
   const resourceCount = testResult?.resource_count || server.resource_count || 0;
   const promptCount = testResult?.prompt_count || server.prompt_count || 0;
@@ -115,10 +117,11 @@ export function MCPServerCard({
     setTesting(true);
     setTestResult(null);
     try {
-      const response = await apiClient<MCPTestConnectionResponse>(
-        `mcp/servers/${encodeURIComponent(server.name)}/test?scope=${server.scope}`,
-        { method: "POST" }
-      );
+      const endpoint = buildEndpoint(`mcp/servers/${encodeURIComponent(server.name)}/test`, {
+        scope: server.scope,
+        project_path: activeProject?.path,
+      });
+      const response = await apiClient<MCPTestConnectionResponse>(endpoint, { method: "POST" });
 
       if (response && typeof response.success === "boolean") {
         setTestResult(response);

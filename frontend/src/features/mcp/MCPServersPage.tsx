@@ -131,7 +131,8 @@ function ClaudeMCPServersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showWizard, setShowWizard] = useState(false);
-  const [editingServer, setEditingServer] = useState<MCPServer | null>(null);
+  const [editing, setEditing] = useState<{ server: MCPServer; projectPath?: string } | null>(null);
+  const editingServer = editing?.server ?? null;
   const [approvalSettingsOpen, setApprovalSettingsOpen] = useState(false);
   const [approvalSettings, setApprovalSettings] =
     useState<MCPServerApprovalSettings | null>(null);
@@ -270,6 +271,10 @@ function ClaudeMCPServersPage() {
     }
   };
 
+  const handleEditServer = (server: MCPServer) => {
+    setEditing({ server, projectPath: activeProjectPath });
+  };
+
   const handleUpdateServer = async (
     name: string,
     scope: string,
@@ -278,7 +283,8 @@ function ClaudeMCPServersPage() {
     try {
       const endpoint = buildEndpoint(`mcp/servers/${name}`, {
         scope,
-        project_path: activeProjectPath,
+        project_path: editing?.projectPath,
+        config_origin: scope === "user" ? editingServer?.source ?? "global" : undefined,
       });
       await apiClient<MCPServer>(endpoint, {
         method: "PUT",
@@ -286,7 +292,7 @@ function ClaudeMCPServersPage() {
       });
 
       toast.success(`MCP server "${name}" updated successfully`);
-      setEditingServer(null);
+      setEditing(null);
       await fetchServers();
     } catch (err) {
       const message =
@@ -528,7 +534,7 @@ function ClaudeMCPServersPage() {
           <MCPServerList
             servers={editableServers}
             loading={loading}
-            onEdit={setEditingServer}
+            onEdit={handleEditServer}
             onDelete={handleDeleteServer}
             onTestComplete={fetchServers}
             onViewDetail={handleViewDetail}
@@ -552,7 +558,7 @@ function ClaudeMCPServersPage() {
         }}
         onEdit={(server) => {
           setShowDetail(false);
-          setEditingServer(server);
+          handleEditServer(server);
         }}
         onDelete={(name, scope) => {
           handleDeleteServer(name, scope);
@@ -610,7 +616,7 @@ function ClaudeMCPServersPage() {
       {/* Edit Server Dialog */}
       <Dialog
         open={!!editingServer}
-        onOpenChange={(open) => !open && setEditingServer(null)}
+        onOpenChange={(open) => !open && setEditing(null)}
       >
         <DialogContent className="max-w-2xl">
           <DialogHeader>
@@ -623,7 +629,7 @@ function ClaudeMCPServersPage() {
             <MCPServerForm
               server={editingServer}
               onSave={handleUpdateServer}
-              onCancel={() => setEditingServer(null)}
+              onCancel={() => setEditing(null)}
             />
           )}
         </DialogContent>

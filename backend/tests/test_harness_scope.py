@@ -444,6 +444,72 @@ async def test_mcp_masks_secrets_preserves_them_on_save_and_uses_them_for_connec
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
+async def test_mcp_project_user_entry_keeps_its_origin_and_exact_header_variants(homes, client, monkeypatch):
+    from app.services import mcp_service as mcp_module
+
+    monkeypatch.setattr(settings, "harness_agent_user", AGENT)
+    scope_header = {HEADER: AGENT}
+    project = str(homes.agent / "fixture-project")
+    config_path = homes.agent / ".claude.json"
+    global_entry = {"type": "http", "url": "https://global.example.test/mcp",
+                    "headers": {"Authorization": "Bearer fixture-global"}}
+    project_headers = {"Authorization": "Bearer fixture-first", "authorization": "Bearer fixture-second"}
+    project_entry = {"type": "http", "url": "https://project.example.test/mcp", "headers": project_headers}
+    config_path.write_text(json.dumps({
+        "mcpServers": {"same": global_entry},
+        "projects": {project: {"mcpServers": {"same": project_entry}}},
+    }))
+
+    collection = "/api/v1/mcp/servers"
+    detail = f"{collection}/same"
+    params = {"scope": "user", "project_path": project}
+    listed = await client.get(collection, params={"project_path": project}, headers=scope_header)
+    single = await client.get(detail, params=params, headers=scope_header)
+    assert listed.status_code == single.status_code == 200
+    entry, = [server for server in listed.json()["servers"] if server["name"] == "same" and server["scope"] == "user"]
+    assert entry["source"] == single.json()["source"] == "project"
+    assert entry["url"] == single.json()["url"] == project_entry["url"]
+    masked_headers = dict.fromkeys(project_headers, "***MASKED***")
+    assert entry["headers"] == single.json()["headers"] == masked_headers
+
+    save_params = {**params, "config_origin": entry["source"]}
+    updated_url = "https://project.example.test/updated"
+    saved = await client.put(detail, params=save_params, headers=scope_header,
+                             json={"headers": masked_headers, "url": updated_url})
+    assert saved.status_code == 200 and saved.json()["headers"] == masked_headers
+    persisted = config_path.read_text()
+    raw = json.loads(persisted)
+    assert raw["mcpServers"]["same"] == global_entry
+    assert raw["projects"][project]["mcpServers"]["same"] == {**project_entry, "url": updated_url}
+
+    ambiguous = await client.put(detail, params=save_params, headers=scope_header,
+                                 json={"headers": {"AUTHORIZATION": "***MASKED***"}})
+    assert (ambiguous.status_code, ambiguous.json()["detail"]) == (409, "ambiguous_mcp_header")
+    changed = await client.put(detail, params={**save_params, "project_path": f"{project}-other"},
+                               headers=scope_header, json={"url": updated_url})
+    assert (changed.status_code, changed.json()["detail"]) == (409, "mcp_server_origin_changed")
+    assert config_path.read_text() == persisted
+
+    requests = []
+
+    def receive(request):
+        requests.append(request)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(mcp_module, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(receive), **kwargs),
+        TimeoutException=httpx.TimeoutException, RequestError=httpx.RequestError,
+    ))
+    monkeypatch.setattr(mcp_module.CredentialsService, "get_mcp_token", lambda *_: None)
+    connected = await client.post(f"{detail}/test", params=params, headers=scope_header)
+    assert connected.status_code == 200 and connected.json()["success"]
+    request, = requests
+    assert str(request.url) == updated_url
+    assert request.headers.get_list("authorization") == list(project_headers.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_controllers_own_cache_key_is_unchanged(homes):
     from app.services.mcp_service import MCPService
 
