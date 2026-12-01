@@ -641,17 +641,21 @@ describe("CI and friction", () => {
   });
 
   // #1571 part 4: the summary on the retrospective names the flakiest check: the most flaky heads, the first on a tie.
-  // Nothing recorded is "none recorded", and records that are not complete are "unknown", never zero.
+  // Nothing recorded is "none recorded", and records that are not complete are "unknown", never zero. A winner of an
+  // incomplete population is only the most observed so far, with its sample size and coverage.
+  type Outcome = [name: string, heads: number | null, coverage?: string];
   it.each([
-    ["the most flaky heads", [["Alpha", 1], ["Beta", 3]], "Beta", /3 flaky heads/],
-    ["the first of a tie", [["Alpha", 2], ["Beta", 2]], "Alpha", /2 flaky heads/],
-    ["none recorded when no check has a flaky head", [["Alpha", 0], ["Beta", 0]], null, /None recorded/],
-    ["unknown when the counts are not recorded", [["Alpha", null], ["Beta", null]], null, /Unknown/],
-  ] as [string, [string, number | null][], string | null, RegExp][])("names the flakiest check: %s", async (_name, flaky, expected, line) => {
+    ["the most flaky heads", [["Alpha", 1], ["Beta", 3]], "Beta", /3 flaky heads/, false],
+    ["the first of a tie", [["Alpha", 2], ["Beta", 2]], "Alpha", /2 flaky heads/, false],
+    ["none recorded when no check has a flaky head", [["Alpha", 0], ["Beta", 0]], null, /None recorded/, false],
+    ["unknown when the counts are not recorded", [["Alpha", null], ["Beta", null]], null, /Unknown/, false],
+    ["most observed so far when another count is not recorded", [["Alpha", 2], ["Beta", null]], "Alpha", /2 flaky heads[\s\S]*n = 63 · full coverage · 1 check has no recorded count/, true],
+    ["most observed so far when the winner's own count is partial", [["Alpha", 1], ["Beta", 4, "partial"]], "Beta", /4 flaky heads[\s\S]*n = 63 · partial coverage/, true],
+  ] as [string, Outcome[], string | null, RegExp, boolean][])("names the flakiest check: %s", async (_name, flaky, expected, line, incomplete) => {
     cleanup();
     resetFactoryReads();
-    const outcome = ([name, heads]: [string, number | null]) => ({
-      ...check({ check_name: name }), reruns: metric("reruns", 0), flaky_heads: metric("flaky_heads", heads),
+    const outcome = ([name, heads, coverage]: Outcome) => ({
+      ...check({ check_name: name }), reruns: metric("reruns", 0), flaky_heads: metric("flaky_heads", heads, coverage ? { coverage } : {}),
     });
     open(page({ snapshot: snapshot({ ci: {
       observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
@@ -665,6 +669,55 @@ describe("CI and friction", () => {
     expect(flakiest).toHaveTextContent(line);
     if (expected) expect(flakiest).toHaveTextContent(expected);
     else expect(flakiest).not.toHaveTextContent(/Alpha|Beta/);
+    if (incomplete) expect(flakiest).toHaveTextContent("Most observed so far");
+    else expect(flakiest).not.toHaveTextContent("Most observed so far");
+  });
+
+  // #1571 part 4: a bottleneck names a check by its identity, "owner/repo[app]:name". The CI page marks exactly the checks
+  // of that identity: the name holds punctuation, two repositories can use one name, and an older bare name marks by name.
+  it.each([
+    ["a qualified identity with punctuation", "org/app[build-app]:Compile: release", ["org/app"]],
+    ["the same name in the other repository", "org/web[build-app]:Compile: release", ["org/web"]],
+    ["a bare older name", "Compile: release", ["org/app", "org/web"]],
+    ["an identity that no check has", "org/app[other-app]:Compile: release", []],
+  ] as [string, string, string[]][])("marks the linked required check: %s", async (_name, linked, marked) => {
+    cleanup();
+    resetFactoryReads();
+    const required = ["org/app", "org/web"].map((repository) => check({ repository, app_slug: "build-app", check_name: "Compile: release" }));
+    open(page({ snapshot: snapshot({ ci: {
+      observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
+      required_checks: required, non_required_checks: [], slowest_required_check: null, check_outcomes: [],
+      item_time_share: metric("ci_item_time_share", 0.19, { counting_unit: "fraction" }),
+      queue_under_load: { quiet_queue_seconds: seconds("quiet_queue_seconds", 0), loaded_queue_seconds: seconds("loaded_queue_seconds", 0) },
+    } }) }), `/insights/retrospectives/41/ci?check=${encodeURIComponent(linked)}`);
+    mount();
+    const list = await screen.findByRole("list", { name: "Required checks" });
+    const current = [...list.querySelectorAll('[aria-current="true"]')].map((item) => item.textContent ?? "");
+    expect(current).toHaveLength(marked.length);
+    marked.forEach((repository, index) => expect(current[index]).toContain(repository));
+  });
+
+  // #1571 part 4: a pinned snapshot has no CI page of its own, so its recorded per-check detail follows the summary, from
+  // the pinned snapshot, and it offers no link to the live page.
+  it("shows the recorded per-check CI detail of a pinned snapshot in place", async () => {
+    cleanup();
+    resetFactoryReads();
+    window.history.replaceState({}, "", "/insights/retrospectives/41?version=7");
+    const pinnedCi = {
+      observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
+      required_checks: [check({ check_name: "Pinned gate" })], non_required_checks: [], slowest_required_check: null,
+      check_outcomes: [{ ...check({ check_name: "Pinned gate" }), reruns: metric("reruns", 2), flaky_heads: metric("flaky_heads", 1) }],
+      item_time_share: metric("ci_item_time_share", 0.19, { counting_unit: "fraction" }),
+      queue_under_load: { quiet_queue_seconds: seconds("quiet_queue_seconds", 0), loaded_queue_seconds: seconds("loaded_queue_seconds", 0) },
+    };
+    fixtureFetch((requested) => requested === "factory/campaigns/41/snapshot/versions/7"
+      ? jsonResponse({ snapshot_version_id: 7, snapshot_version: 3, calculation_version: "v4.4.2", cutoff: AS_OF, snapshot: snapshot({ ci: pinnedCi }) })
+      : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }));
+    mount();
+    const detail = await screen.findByRole("region", { name: "CI checks" });
+    expect(within(within(detail).getByRole("list", { name: "Required checks" })).getByText("Pinned gate")).toBeInTheDocument();
+    expect(within(detail).getByRole("list", { name: "Check outcomes" })).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "CI" })).queryByRole("link", { name: /All CI checks/ })).not.toBeInTheDocument();
   });
 
   it("labels CI and friction unknown on a snapshot that lacks the sections", async () => { // invariant

@@ -9,7 +9,7 @@ import { AgentViews } from "../components/campaign/AgentViews";
 import { AskDialog, FROZEN_ASK, type AskRole } from "../components/campaign/AskDialog";
 import { LessonDialog } from "../components/campaign/LessonDialog";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
-import { CampaignCI } from "../components/campaign/CampaignCI";
+import { CampaignCI, CampaignCIDetail } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignLessons } from "../components/campaign/CampaignLessons";
@@ -145,6 +145,8 @@ function SnapshotSections({ snapshot, diagnosis, repositoryView = false, teamId,
       {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
       <CampaignFlow snapshot={snapshot} teamId={teamId} />
       <CampaignCI ci={snapshot.ci} detail={ciPage} />
+      {/* A pinned snapshot has no page of its own: its recorded detail follows the summary, from the pinned snapshot. */}
+      {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline />}
       <CampaignFriction friction={snapshot.friction} />
       <CampaignSize size={snapshot.size} />
     </>
@@ -219,6 +221,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
             diagnosis={data.source === "frozen"
               ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
               : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
+                  repository={data.scope?.kind === "repository" ? data.scope.repository : null}
                   onAsk={around.ask?.open} supervisor={around.ask?.supervisor} verifiers={around.ask?.verifiers} />} />
           {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
             verifiers={around.ask?.verifiers} />}

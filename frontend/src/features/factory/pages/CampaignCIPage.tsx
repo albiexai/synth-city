@@ -1,14 +1,14 @@
 import { useEffect } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { CampaignPageResponse } from "@/types/factory";
-import { CampaignCIDetail, checkAnchor } from "../components/campaign/CampaignCI";
+import { CampaignCIDetail } from "../components/campaign/CampaignCI";
 import { reasonText } from "../components/campaign/campaignReasons";
 import { ReadStatus } from "../components/ReadStatus";
 import { anchor } from "../components/styles";
 import { useObservation } from "../reads";
 
 // #1571 part 4: the per-check CI detail of a campaign, on its own page. It reads the same snapshot as the campaign page,
-// so it adds no backend read and shows the same figures. ``?check=`` marks one required check (from a bottleneck card),
+// so it adds no backend read and shows the same figures. ``?check=`` marks the required check that a bottleneck card names,
 // and ``?repository=`` keeps the repository view of the page that linked here.
 const positiveId = /^[1-9]\d{0,18}$/;
 
@@ -26,7 +26,7 @@ export function CampaignCIPage() {
   // The marked check comes into view once the page has its figures.
   const ready = Boolean(data?.snapshot?.ci);
   useEffect(() => {
-    if (ready && linked) document.getElementById(checkAnchor(linked))?.scrollIntoView?.({ block: "center" });
+    if (ready && linked) document.querySelector('[aria-current="true"]')?.scrollIntoView?.({ block: "center" });
   }, [ready, linked]);
   return (
     <section className="space-y-4">

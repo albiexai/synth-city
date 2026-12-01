@@ -53,8 +53,20 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
   await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
 }
 
+// #1571 part 4: the per-check CI detail has its own page. This snapshot has one required check, named like a bottleneck stage.
+const ciMetric = (name: string, value: number, over = {}) => metric(name, value, { counting_unit: 'second', sample_count: 12, ...over })
+const ciCheck = (name: string) => ({ repository: 'o/app', app_id: 15368, app_slug: 'github-actions', check_name: name,
+  median_seconds: ciMetric('median', 3420), p85_seconds: ciMetric('p85', 3900), queue_seconds: ciMetric('queue', 30), runner_seconds: ciMetric('runner', 9000) })
+const WITH_CI = { ...SNAPSHOT, snapshot: { ...SNAPSHOT.snapshot, ci: {
+  observed_checks: metric('observed_checks', 640, { counting_unit: 'check_run' }),
+  item_time_share: metric('ci_item_time_share', 0.19, { counting_unit: 'fraction' }),
+  slowest_required_check: ciCheck('e2e'), required_checks: [ciCheck('e2e')], non_required_checks: [],
+  check_outcomes: [{ ...ciCheck('e2e'), reruns: metric('reruns', 4), flaky_heads: metric('flaky_heads', 3) }],
+  queue_under_load: { quiet_queue_seconds: ciMetric('quiet', 20), loaded_queue_seconds: ciMetric('loaded', 140) },
+} } }
+
 test('@active the page shows the header, the five tiles and the top three bottlenecks, and without the Director key no Ask or Finish control', async ({ page }) => {
-  await open(page, 1440, 'light')
+  await open(page, 1440, 'light', WITH_CI)
   await expect(page.getByRole('heading', { name: /label:release-candidate/ })).toBeVisible()
   const tiles = page.getByRole('group', { name: 'Headline' })
   for (const name of ['Merged against scope', 'Item time, dispatch to merge', 'Cost so far (API-equivalent)', 'Hand merges', 'Waits on a decision']) {
@@ -66,6 +78,13 @@ test('@active the page shows the header, the five tiles and the top three bottle
   await expect(top).toContainText('Also above the thresholds: Review: V1')
   await expect(page.getByRole('button', { name: /ask|finish/i })).toHaveCount(0)
   await expect(page.getByRole('region', { name: "Agents' views" })).toContainText('No asks are available to display.')
+  // #1571 part 4: the summary shows the flakiest check and links to the CI page; a required-check card links to its check there.
+  await expect(page.getByRole('region', { name: 'CI' })).toContainText('Flakiest check')
+  await page.getByRole('region', { name: 'Top bottlenecks' }).getByRole('link', { name: 'Open this check in CI' }).first().click()
+  await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci\?check=/)
+  const required = page.getByRole('list', { name: 'Required checks' })
+  await expect(required).toBeVisible()
+  await expect(required.locator('[aria-current="true"]')).toHaveCount(1)
 })
 
 test('@active Copy evidence copies the text that the card shows, and the settings link has no value', async ({ page }) => {

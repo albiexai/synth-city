@@ -10,9 +10,17 @@ const columns = "grid grid-cols-1 gap-3 text-sm sm:grid-cols-2";
 const checkKey = ({ repository, app_id, app_slug, check_name }: SnapshotCheckIdentity) =>
   JSON.stringify([repository, app_id ?? app_slug, check_name]);
 
-// The anchor of a required check on the CI page: the page marks and scrolls to the one that a bottleneck card names.
+/**
+ * A check's identity as the collector records it in a bottleneck stage: "owner/repo[app]:check name", with the app part
+ * only when an app is recorded. The check name may hold punctuation, so the identity is built, never split (#1571 part 4).
+ */
 // eslint-disable-next-line react-refresh/only-export-components
-export const checkAnchor = (name: string) => `check-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+export const checkIdentity = ({ repository, app_slug, check_name }: SnapshotCheckIdentity) =>
+  `${repository}${app_slug ? `[${app_slug}]` : ""}:${check_name}`;
+const QUALIFIED = /^[^\s/]+\/[^\s[:]+(\[[^\]]+\])?:/;
+/** A link names a check by its identity. An older, bare name marks every check of that name. */
+const isLinked = (check: SnapshotCheckIdentity, linked?: string | null) =>
+  Boolean(linked) && (QUALIFIED.test(linked!) ? checkIdentity(check) === linked : check.check_name === linked);
 
 const appText = (check: SnapshotCheckIdentity) =>
   `${check.repository} · ${check.app_slug ?? (check.app_id === null ? "Unknown app" : "Check app")}${check.app_id !== null ? ` · App ID ${check.app_id}` : ""}`;
@@ -108,8 +116,8 @@ function CheckTimings({ checks, required, coverage, linked }: { checks: Snapshot
         <ul className="space-y-2" aria-label={label}>
           {!required && workflows(checks).map((workflow) => <WorkflowRow key={workflow.key} workflow={workflow} />)}
           {required && checks.map((check) => (
-            <li key={checkKey(check)} id={checkAnchor(check.check_name)} aria-current={check.check_name === linked ? "true" : undefined}
-              className={`space-y-2 border-t pt-3 ${check.check_name === linked ? "rounded border-2 border-primary/60 p-3" : ""}`}>
+            <li key={checkKey(check)} aria-current={isLinked(check, linked) ? "true" : undefined}
+              className={`space-y-2 border-t pt-3 ${isLinked(check, linked) ? "rounded border-2 border-primary/60 p-3" : ""}`}>
               <CheckName check={check} />
               <dl className={columns}>
                 <SnapshotSample label="Median runtime" sample={check.median_seconds} />
@@ -132,22 +140,32 @@ function checkCounts(ci: SnapshotCI): string | undefined {
   return coverage === "full" ? text : coverage === "partial" ? `${text}, as observed` : undefined;
 }
 
+type Flakiest =
+  | { kind: "none" | "unknown" }
+  | { kind: "found"; check: SnapshotCheckOutcome; heads: SnapshotMetric; complete: boolean; missing: number };
+
 /**
- * The check with the most flaky heads (the first one on a tie). A count of zero for every check is "none recorded" only
- * when the records are complete. A check whose count is not recorded is never read as zero (#1571 part 4).
+ * The check with the most flaky heads (the first one on a tie). The ranking is complete only when every check's count is
+ * recorded in full and the check records are complete. Otherwise the winner is only the most observed so far. A count
+ * that is not recorded is never read as zero (#1571 part 4).
  */
-function flakiest(ci: SnapshotCI): { check: SnapshotCheckOutcome; heads: number; coverage: string } | "none" | "unknown" {
-  const counted = ci.check_outcomes.filter((outcome) => outcome.flaky_heads.value !== null);
-  if (counted.length === 0) return ci.check_outcomes.length === 0 && ci.observed_checks.coverage === "full" ? "none" : "unknown";
+function flakiest(ci: SnapshotCI): Flakiest {
+  const all = ci.check_outcomes;
+  const counted = all.filter((outcome) => outcome.flaky_heads.value !== null);
+  const complete = counted.length === all.length && counted.every((outcome) => outcome.flaky_heads.coverage === "full")
+    && ci.observed_checks.coverage === "full";
+  if (counted.length === 0) return { kind: all.length === 0 && complete ? "none" : "unknown" };
   const best = counted.reduce((top, outcome) => (outcome.flaky_heads.value! > top.flaky_heads.value! ? outcome : top));
-  if (best.flaky_heads.value! > 0) return { check: best, heads: best.flaky_heads.value!, coverage: best.flaky_heads.coverage };
-  const complete = counted.length === ci.check_outcomes.length && counted.every((outcome) => outcome.flaky_heads.coverage === "full");
-  return complete && ci.observed_checks.coverage === "full" ? "none" : "unknown";
+  if (best.flaky_heads.value! > 0) {
+    return { kind: "found", check: best, heads: best.flaky_heads, complete, missing: all.length - counted.length };
+  }
+  return { kind: complete ? "none" : "unknown" };
 }
 
 /** The CI summary of the retrospective. The per-check detail is on its own page (``detail``). */
 export function CampaignCI({ ci, detail }: { ci?: SnapshotCI | null; detail?: string | null }) {
   const worst = ci ? flakiest(ci) : null;
+  const found = worst?.kind === "found" ? worst : null;
   return (
     <Section id="campaign-ci" title="CI" surface="detail" summary={ci ? checkCounts(ci) : undefined}>
       {ci == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_ci"]} /></p> : (
@@ -167,14 +185,18 @@ export function CampaignCI({ ci, detail }: { ci?: SnapshotCI | null; detail?: st
           </div>
           <div className="space-y-2 border-t pt-3">
             <h4 className="text-sm font-semibold">Flakiest check</h4>
-            {worst === "none" && <p className="text-sm text-muted-foreground">None recorded.</p>}
-            {worst === "unknown" && <p className="text-sm text-muted-foreground">Unknown · outcome records are incomplete.</p>}
-            {worst !== null && typeof worst === "object" && (
+            {worst?.kind === "none" && <p className="text-sm text-muted-foreground">None recorded.</p>}
+            {worst?.kind === "unknown" && <p className="text-sm text-muted-foreground">Unknown · outcome records are incomplete.</p>}
+            {found && (
               <>
-                <CheckName check={worst.check} />
+                {!found.complete && <p className="text-xs text-muted-foreground">Most observed so far · the ranking is incomplete.</p>}
+                <CheckName check={found.check} />
                 <p className="text-sm font-semibold">
-                  {worst.heads} flaky {worst.heads === 1 ? "head" : "heads"}
-                  {worst.coverage !== "full" && <span className="font-normal text-muted-foreground"> · {worst.coverage} coverage</span>}
+                  {found.heads.value} flaky {found.heads.value === 1 ? "head" : "heads"}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  n = {found.heads.sample_count} · {found.heads.coverage} coverage
+                  {found.missing > 0 && ` · ${found.missing} ${found.missing === 1 ? "check has" : "checks have"} no recorded count`}
                 </p>
               </>
             )}
@@ -187,9 +209,11 @@ export function CampaignCI({ ci, detail }: { ci?: SnapshotCI | null; detail?: st
 }
 
 /** The per-check CI detail, on its own page. ``linked`` is the required check that a bottleneck card pointed to. */
-export function CampaignCIDetail({ ci, linked }: { ci?: SnapshotCI | null; linked?: string | null }) {
+export function CampaignCIDetail({ ci, linked, inline = false }: { ci?: SnapshotCI | null; linked?: string | null; inline?: boolean }) {
+  // ``inline``: a pinned snapshot has no page of its own, so its detail follows the summary on the same page.
   return (
-    <Section id="campaign-ci" title="CI" surface="detail" summary={ci ? checkCounts(ci) : undefined}>
+    <Section id={inline ? "campaign-ci-detail" : "campaign-ci"} title={inline ? "CI checks" : "CI"} surface="detail"
+      summary={ci ? checkCounts(ci) : undefined}>
       {ci == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_ci"]} /></p> : (
         <>
           <div className="space-y-2">
