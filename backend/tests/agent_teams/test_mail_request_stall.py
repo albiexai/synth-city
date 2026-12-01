@@ -1035,8 +1035,24 @@ async def test_three_incoherent_attempts_fail_closed(db, monkeypatch):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ValueError("activity_context_limit"), OSError("read failed"), "timeout"])
-async def test_a_failed_early_projection_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
+@pytest.mark.parametrize("failures", [[ValueError("activity_context_limit"), OSError("read failed")], ["timeout"]],
+                         ids=["errors", "timeout"])
+async def test_a_failed_early_projection_capture_is_untrusted_and_never_replaced(tmp_path, monkeypatch, failures):
+    # Scenario: The projection's first native capture fails (ValueError, OSError) or times out.
+    # The two injected errors enter the same first-capture handler and share this case; the timeout is its own case.
+    # Each injection runs on its own database and patches (was 3 parametrized cases).
+    case = _case_a_failed_early_projection_capture_is_untrusted_and_never_replaced
+    for n, failure in enumerate(failures):
+        async with fresh_db(tmp_path / f"v{n}") as db:
+            with monkeypatch.context() as mp:
+                try:
+                    await case(db, mp, failure)
+                except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                    error.add_note(f"case: {case.__name__}, failure: {failure!r}")
+                    raise
+
+
+async def _case_a_failed_early_projection_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
     team, people = await bound_fixture(db, monkeypatch, pid=19506)
     service = MailRequestStallService()
     if failure == "timeout":
@@ -1181,8 +1197,24 @@ async def test_a_session_replaced_between_the_summarys_native_await_and_the_stal
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ValueError("activity_context_limit"), OSError("read failed"), "timeout"])
-async def test_a_failed_early_summary_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
+@pytest.mark.parametrize("failures", [[ValueError("activity_context_limit"), OSError("read failed")], ["timeout"]],
+                         ids=["errors", "timeout"])
+async def test_a_failed_early_summary_capture_is_untrusted_and_never_replaced(tmp_path, monkeypatch, failures):
+    # Scenario: The summary's first native capture fails (ValueError, OSError) or times out.
+    # The two injected errors enter the same first-capture handler and share this case; the timeout is its own case.
+    # Each injection runs on its own database and patches (was 3 parametrized cases).
+    case = _case_a_failed_early_summary_capture_is_untrusted_and_never_replaced
+    for n, failure in enumerate(failures):
+        async with fresh_db(tmp_path / f"v{n}") as db:
+            with monkeypatch.context() as mp:
+                try:
+                    await case(db, mp, failure)
+                except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                    error.add_note(f"case: {case.__name__}, failure: {failure!r}")
+                    raise
+
+
+async def _case_a_failed_early_summary_capture_is_untrusted_and_never_replaced(db, monkeypatch, failure):
     from app.services.mail_request_stall_service import mail_request_stall_service
 
     team, people = await bound_fixture(db, monkeypatch, pid=19603)
