@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Annotated, Any, Dict, List, Literal, Optional, get_args
 from pydantic import AfterValidator, BaseModel as PydanticBaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from app.models.api_model import ApiModel as BaseModel, naive_utc_confirmation
+from app.models.repository_test_suites import RepositoryTestSuite, RepositoryTestSuites
 from app.config import settings
 from mcp_shim.work_remaining_protocol import public_generation
 
@@ -2756,6 +2757,7 @@ class SetupPreflightRequest(BaseModel):
     design_label: str = Field(min_length=1, max_length=100)
     dispatch_auth_mode: Literal["token", "github_app"]
     base_ref: str = Field(default="origin/HEAD", min_length=1, max_length=255)
+    include_suite_suggestions: bool = False
 
 
 class SetupPreflightCheck(BaseModel):
@@ -2769,6 +2771,7 @@ class SetupPreflightResponse(BaseModel):
     observed_at: datetime
     checked_at: datetime
     checks: Dict[str, SetupPreflightCheck]
+    test_suite_suggestions: list[RepositoryTestSuite] = Field(default_factory=list)
     # Allowlisted configuration key names mapped to boolean presence only.
     # Never include values, key-file paths, hashes, or raw environment output.
     configuration_presence: Dict[str, bool] = Field(default_factory=dict)
@@ -2970,6 +2973,7 @@ class TeamGithubScopeCreate(BaseModel):
     repo_owner: str
     repo_name: str
     repo_path: str
+    test_suites: RepositoryTestSuites = Field(default_factory=list)
     dispatch_label: str = "albiex-synth-city-ready"
     design_label: str = "albiex-synth-city-design"
     merge_policy: Literal["human", "auto"] = "human"
@@ -3000,6 +3004,7 @@ class TeamGithubScopeUpdate(BaseModel):
     repo_owner: Optional[str] = None
     repo_name: Optional[str] = None
     repo_path: Optional[str] = None
+    test_suites: RepositoryTestSuites = Field(default_factory=list)
     dispatch_label: Optional[str] = None
     design_label: Optional[str] = None
     merge_policy: Optional[Literal["human", "auto"]] = None
@@ -3076,6 +3081,7 @@ class TeamGithubScopeResponse(TeamGithubScopeSafetyBounds):
     repo_owner: str
     repo_name: str
     repo_path: str
+    test_suites: RepositoryTestSuites = Field(default_factory=list)
     dispatch_label: str
     design_label: str
     merge_policy: str

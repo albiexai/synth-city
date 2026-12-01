@@ -156,6 +156,20 @@ describe('RepositorySettings', () => {
     }, 'test-token'))
   })
 
+  it('clears the last saved test suite explicitly from scope settings', async () => {
+    setOperatorToken('test-token')
+    const user = userEvent.setup()
+    const suite = { name: 'Native', workflow: 'CMake', job: 'Google Test' }
+    render(<RepositorySettings {...settingsProps({ scope: { ...scope, test_suites: [suite] } })} />)
+
+    await user.click(screen.getByRole('button', { name: EDIT }))
+    expect(screen.getByLabelText('Workflow name')).toHaveValue('CMake')
+    expect(screen.getByLabelText('Job name')).toHaveValue('Google Test')
+    await user.click(screen.getByRole('button', { name: 'Remove Native' }))
+    await user.click(screen.getByRole('button', { name: 'Save repo' }))
+    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { test_suites: [] }, 'test-token'))
+  })
+
   // invariant
   it("does not request credentials or PATCH when changes are absent or normalize to the saved scope", async () => {
     clearOperatorToken()

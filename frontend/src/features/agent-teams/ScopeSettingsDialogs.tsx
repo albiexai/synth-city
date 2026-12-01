@@ -19,6 +19,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { MODAL_SIZES } from '@/lib/constants'
+import { invalidTestSuites, normalizeTestSuites, sameTestSuites, TestSuiteEditor } from './TestSuiteEditor'
 import type {
   TeamGithubContinuationPolicyUpdate,
   TeamGithubMergePolicy,
@@ -119,6 +120,7 @@ const emptyScope: TeamGithubScopeInput = {
 function scopeToInput(scope: TeamGithubScope): TeamGithubScopeInput {
   return {
     repo_owner: scope.repo_owner,
+    test_suites: scope.test_suites,
     repo_name: scope.repo_name,
     repo_path: scope.repo_path,
     dispatch_label: scope.dispatch_label,
@@ -180,6 +182,7 @@ export function ScopeDialog({
     try {
       const input: TeamGithubScopeInput = {
         ...form,
+        test_suites: form.test_suites && normalizeTestSuites(form.test_suites),
         max_approval_rounds: parsedLimit(numberInputs.max_approval_rounds, 'max approval rounds', 1),
         max_concurrent_dispatched: parsedLimit(numberInputs.max_concurrent_dispatched, 'max concurrent dispatched', 1),
         max_verification_retries: parsedLimit(numberInputs.max_verification_retries, 'max verification retries', 0),
@@ -198,7 +201,9 @@ export function ScopeDialog({
       if (state?.mode === 'edit' && state.scope) {
         const original = scopeToInput(state.scope)
         const changes = Object.fromEntries(
-          Object.entries(input).filter(([key, value]) => value !== original[key as keyof TeamGithubScopeInput])
+          Object.entries(input).filter(([key, value]) => key === 'test_suites'
+            ? !sameTestSuites(input.test_suites, original.test_suites)
+            : value !== original[key as keyof TeamGithubScopeInput])
         ) as TeamGithubScopeUpdate
         if (Object.keys(changes).length > 0) await onSave(changes)
       } else {
@@ -396,11 +401,12 @@ export function ScopeDialog({
           </label>
           <p className="text-xs text-muted-foreground md:col-span-2">Disable to pause this repo without deleting it. The team&apos;s Autonomy switch must also be on.</p>
         </div>
+        <TestSuiteEditor suites={form.test_suites} onChange={(test_suites) => update({ test_suites })} disabled={saving} />
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(null)}>Cancel</Button>
           <Button
             onClick={submit}
-            disabled={saving || !form.repo_owner.trim() || !form.repo_name.trim() || !form.repo_path.trim()}
+            disabled={saving || invalidTestSuites(form.test_suites) || !form.repo_owner.trim() || !form.repo_name.trim() || !form.repo_path.trim()}
           >
             {saving ? 'Saving' : 'Save repo'}
           </Button>

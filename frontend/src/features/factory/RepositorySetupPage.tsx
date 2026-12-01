@@ -17,7 +17,8 @@ import {
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from "@/features/agent-teams/operatorAuth";
 import { OperatorTokenDialog } from "@/features/agent-teams/AutonomyPanel";
 import { useOptionalProjectContext } from "@/contexts/ProjectContext";
-import type { AgentTeamPreset, AgentTeamPresetInput, AgentTeamLaunchPlan, AgentTeamSlotInput, TeamGithubMergePolicy, TeamGithubScope } from "@/types/agentTeams";
+import type { AgentTeamPreset, AgentTeamPresetInput, AgentTeamLaunchPlan, AgentTeamSlotInput, RepositoryTestSuite, TeamGithubMergePolicy, TeamGithubScope } from "@/types/agentTeams";
+import { invalidTestSuites, normalizeTestSuites, sameTestSuites, TestSuiteEditor } from "../agent-teams/TestSuiteEditor";
 import { CharterField } from "./CharterField";
 import { charterTemplateValues, findUnresolved, type CharterRole } from "./charterTemplates";
 import { AUTO_MERGE_OWNER_REQUIREMENT, AUTO_MERGE_VERIFIER_REQUIREMENT, autoMergeSetupBlocker, VERIFIER_ROLE } from "./autoMergeReadiness";
@@ -29,12 +30,13 @@ type SlotRoute = { areaLabels: string; expertise: string; charter?: string };
 const LEADER_KEY = "\nleader";
 const VERIFIER_KEY = "\nverifier";
 type Check = { status: "ready" | "blocked" | "unknown"; code: string; remedy: string };
-type Preflight = { status: "ready" | "blocked" | "unknown"; observed_at: string; checked_at?: string; checks: Record<string, Check>; configuration_presence?: Record<string, boolean>; host_guidance?: string[] };
+type Preflight = { status: "ready" | "blocked" | "unknown"; observed_at: string; checked_at?: string; checks: Record<string, Check>; configuration_presence?: Record<string, boolean>; host_guidance?: string[]; test_suite_suggestions?: RepositoryTestSuite[] };
 type Draft = {
   owner: string; repo: string; path: string; dispatch: string; design: string; baseRef: string;
   authMode: "token" | "github_app"; teamMode: "existing" | "new"; teamId: number | "";
   teamName: string; leaderName: string; workerNames: string; provider: string;
   mergePolicy: TeamGithubMergePolicy;
+  testSuites?: RepositoryTestSuite[];
 };
 type Recovery = {
   kind: "team" | "scope";
@@ -96,6 +98,7 @@ function scopeMatchesDraft(scope: TeamGithubScope, draft: Draft) {
     scope.base_ref === draft.baseRef.trim() &&
     scope.github_auth_mode === (draft.authMode === "github_app" ? "app" : "ambient") &&
     (scope.merge_policy ?? "human") === draft.mergePolicy &&
+    (draft.testSuites === undefined || sameTestSuites(scope.test_suites, draft.testSuites)) &&
     (draft.mergePolicy === "human" || scope.max_auto_merges_per_day === DEFAULT_AUTO_MERGE_CAP);
 }
 
@@ -268,7 +271,7 @@ export function RepositorySetupPage() {
     ...JSON.parse(normalized(draft)),
     teamMode: draft.teamMode, teamId: draft.teamId, teamName: draft.teamName,
     leaderName: draft.leaderName, workerNames: draft.workerNames, provider: draft.provider,
-    mergePolicy: draft.mergePolicy, slotRouting,
+    mergePolicy: draft.mergePolicy, slotRouting, testSuites: draft.testSuites,
   });
   // A templated charter must be resolved before the team is created. Only new teams carry charters.
   const unresolvedCharters = draft.teamMode === "new"
@@ -419,7 +422,14 @@ export function RepositorySetupPage() {
 
   const update = (patch: Partial<Draft>) => {
     currentKey.current = normalized({ ...draft, ...patch });
-    setDraft((current) => ({ ...current, ...patch }));
+    setDraft((current) => {
+      const next = { ...current, ...patch };
+      if (next.owner.trim().toLowerCase() !== current.owner.trim().toLowerCase() ||
+          next.repo.trim().toLowerCase() !== current.repo.trim().toLowerCase()) {
+        next.testSuites = undefined;
+      }
+      return next;
+    });
     setLaunchPlan(null);
     setActivationSnapshot(null);
     setScopeOverlaps([]);
@@ -440,7 +450,7 @@ export function RepositorySetupPage() {
     try {
       const value = await withOperatorToken((operatorToken) => apiClient<Preflight>("factory/setup-preflight", {
         method: "POST", headers: { "X-Synth-City-Operator-Token": operatorToken },
-        body: JSON.stringify({ repo_owner: draft.owner.trim(), repo_name: draft.repo.trim(), repo_path: draft.path.trim(), dispatch_label: draft.dispatch.trim(), design_label: draft.design.trim(), dispatch_auth_mode: draft.authMode, base_ref: draft.baseRef.trim() }),
+        body: JSON.stringify({ repo_owner: draft.owner.trim(), repo_name: draft.repo.trim(), repo_path: draft.path.trim(), dispatch_label: draft.dispatch.trim(), design_label: draft.design.trim(), dispatch_auth_mode: draft.authMode, base_ref: draft.baseRef.trim(), include_suite_suggestions: true }),
       }), "to check access to this repository");
       if (currentKey.current !== checkedKey) return;
       setKeyNeeded(null);
@@ -481,7 +491,7 @@ export function RepositorySetupPage() {
   }
 
   async function saveSetup() {
-    if (recovery || !confirmSave || (draft.teamMode === "existing" && !draft.teamId)) return;
+    if (recovery || !confirmSave || invalidTestSuites(draft.testSuites) || (draft.teamMode === "existing" && !draft.teamId)) return;
     const requestedIntent = currentSaveIntent.current;
     const intentChanged = () => currentSaveIntent.current !== requestedIntent;
     const saveToken = await requestOperatorToken(null, "to save this setup");
@@ -634,6 +644,7 @@ export function RepositorySetupPage() {
               max_auto_merges_per_day: draft.mergePolicy === "auto" ? DEFAULT_AUTO_MERGE_CAP : 0,
               base_ref: draft.baseRef.trim(), github_auth_mode: draft.authMode === "github_app" ? "app" : "ambient",
               builds_out_of_tree: false, max_build_parallelism: 1, enabled: false,
+              ...(draft.testSuites === undefined ? {} : { test_suites: normalizeTestSuites(draft.testSuites) }),
             }, operatorToken)).catch((cause: unknown) => {
               if (!(cause instanceof SaveIntentChangedError) && !isDefiniteCreateNonWrite(cause)) {
                 anyUncertainCreateAttempt = true;
@@ -1006,13 +1017,15 @@ export function RepositorySetupPage() {
       <Button onClick={() => setStep(4)}>Review setup</Button>
     </div>}
     {step === 4 && <div className={panelClass}><h3 className="font-semibold">Review</h3><p>Repository: {draft.owner}/{draft.repo}</p><p>Checkout: {draft.path}</p><p>Base: {draft.baseRef}</p>
+      <TestSuiteEditor suites={draft.testSuites} suggestions={currentPreflight?.test_suite_suggestions}
+        onChange={(testSuites) => update({ testSuites })} disabled={busy || Boolean(recovery)} />
       {draft.mergePolicy === "auto" ? <>
         <p>Automatic merge, up to {DEFAULT_AUTO_MERGE_CAP} per day.</p>
         <p>{draft.teamMode === "new"
           ? `${draftTeamSlots(draft, slotRouting).find((slot) => slot.role === VERIFIER_ROLE)?.display_name} will be added as a separate verifier slot.`
           : AUTO_MERGE_VERIFIER_REQUIREMENT}</p>
       </> : <p>Human review and merge. {AUTO_MERGE_VERIFIER_REQUIREMENT}</p>}
-      <p>Labels: {draft.dispatch} / {draft.design}</p><p>Authentication: {draft.authMode}; credentials are not stored in this draft.</p><p>Preflight: {currentPreflight?.status ?? "not checked or stale"}. Saving remains disabled and does not need ready checks.</p>{currentPreflight && <p className="text-sm">Configuration presence, boolean only: {Object.entries(currentPreflight.configuration_presence ?? {}).map(([name, present]) => `${name}: ${present ? "present" : "missing"}`).join(", ") || "not reported"}.</p>}{(currentPreflight?.host_guidance ?? []).length > 0 && <div className="text-sm"><p className="font-medium">Host procedure</p><ol className="list-decimal pl-5">{(currentPreflight?.host_guidance ?? []).map((line) => <li key={line}>{line}</li>)}</ol></div>}<p className="text-sm">Runtime recovery-only restrictions are separate from credential readiness. Activation needs every required check ready in a fresh observation.</p><p>Team: {draft.teamMode === "existing" ? presets.find((item) => item.id === draft.teamId)?.name ?? "Select a team" : draft.teamName || "New team"}; Leader: {draft.teamMode === "new" ? draft.leaderName : "preserved"}; worker slots: {draft.teamMode === "new" ? draft.workerNames.split("\n").filter((name) => name.trim()).length : "preserved"}.</p><p>Potential overlap: {matchingOverlap.map((item) => `team ${item.preset_id}/scope ${item.id}`).join(", ") || "none found"}.</p>{unresolvedCharters.length > 0 && <p role="status" className="rounded border border-amber-500/60 p-2 text-sm">Save is blocked. Replace every placeholder, or clear the charter, in the Routing or Policy step: {unresolvedCharters.map((item) => `${item.member} (${item.names.map((name) => `{{${name}}}`).join(", ")})`).join("; ")}.</p>}<label className="flex gap-2 text-sm"><input type="checkbox" checked={confirmSave} onChange={(e) => setConfirmSave(e.target.checked)} />Save configuration only. Keep launch, team activation, scope activation, and merge decisions separate.</label><div className="flex flex-wrap gap-2"><Button disabled={busy || Boolean(recovery) || !confirmSave || unresolvedCharters.length > 0 || (draft.teamMode === "existing" && !draft.teamId)} onClick={() => void saveSetup()}>{busy ? "Saving…" : "Save configuration"}</Button><Link className="self-center underline" to="/teams">Manage teams</Link></div></div>}
+      <p>Labels: {draft.dispatch} / {draft.design}</p><p>Authentication: {draft.authMode}; credentials are not stored in this draft.</p><p>Preflight: {currentPreflight?.status ?? "not checked or stale"}. Saving remains disabled and does not need ready checks.</p>{currentPreflight && <p className="text-sm">Configuration presence, boolean only: {Object.entries(currentPreflight.configuration_presence ?? {}).map(([name, present]) => `${name}: ${present ? "present" : "missing"}`).join(", ") || "not reported"}.</p>}{(currentPreflight?.host_guidance ?? []).length > 0 && <div className="text-sm"><p className="font-medium">Host procedure</p><ol className="list-decimal pl-5">{(currentPreflight?.host_guidance ?? []).map((line) => <li key={line}>{line}</li>)}</ol></div>}<p className="text-sm">Runtime recovery-only restrictions are separate from credential readiness. Activation needs every required check ready in a fresh observation.</p><p>Team: {draft.teamMode === "existing" ? presets.find((item) => item.id === draft.teamId)?.name ?? "Select a team" : draft.teamName || "New team"}; Leader: {draft.teamMode === "new" ? draft.leaderName : "preserved"}; worker slots: {draft.teamMode === "new" ? draft.workerNames.split("\n").filter((name) => name.trim()).length : "preserved"}.</p><p>Potential overlap: {matchingOverlap.map((item) => `team ${item.preset_id}/scope ${item.id}`).join(", ") || "none found"}.</p>{unresolvedCharters.length > 0 && <p role="status" className="rounded border border-amber-500/60 p-2 text-sm">Save is blocked. Replace every placeholder, or clear the charter, in the Routing or Policy step: {unresolvedCharters.map((item) => `${item.member} (${item.names.map((name) => `{{${name}}}`).join(", ")})`).join("; ")}.</p>}<label className="flex gap-2 text-sm"><input type="checkbox" checked={confirmSave} onChange={(e) => setConfirmSave(e.target.checked)} />Save configuration only. Keep launch, team activation, scope activation, and merge decisions separate.</label><div className="flex flex-wrap gap-2"><Button disabled={busy || Boolean(recovery) || !confirmSave || invalidTestSuites(draft.testSuites) || unresolvedCharters.length > 0 || (draft.teamMode === "existing" && !draft.teamId)} onClick={() => void saveSetup()}>{busy ? "Saving…" : "Save configuration"}</Button><Link className="self-center underline" to="/teams">Manage teams</Link></div></div>}
     {step === 5 && team && scope && <div className={panelClass}><h3 className="font-semibold">Saved configuration</h3><p>Team {team.name} (#{team.id}) is {team.autonomy_enabled ? "active" : "paused"}. Repository record #{scope.id} is {scope.enabled ? "enabled" : "disabled"}.</p><p>Saving did not launch workers or activate this scope.</p>
       <section className="space-y-2 rounded border p-3" aria-live="polite"><h4 className="font-semibold">Saved-stage preflight</h4>
         {preflight ? (<>

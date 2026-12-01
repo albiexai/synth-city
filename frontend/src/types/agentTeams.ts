@@ -422,7 +422,23 @@ export interface TeamGithubScopeSafetyBounds {
   max_companion_paths?: number
 }
 
+export type RepositoryTestDetector =
+  | 'pytest' | 'unittest' | 'javascript' | 'playwright' | 'google_test' | 'catch2'
+  | 'check' | 'go' | 'rust' | 'junit' | 'xunit' | 'regex'
+
+export interface RepositoryTestSuite {
+  name: string
+  workflow: string
+  job: string
+  report_glob?: string | null
+  artifact_glob?: string | null
+  source_globs?: string[]
+  detector?: RepositoryTestDetector | null
+  source_regex?: string | null
+}
+
 export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
+  test_suites?: RepositoryTestSuite[]
   id: number
   preset_id: number
   repo_owner: string
@@ -463,6 +479,7 @@ export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
 }
 
 export interface TeamGithubScopeInput {
+  test_suites?: RepositoryTestSuite[]
   repo_owner: string
   repo_name: string
   repo_path: string
