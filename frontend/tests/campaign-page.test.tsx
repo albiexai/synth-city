@@ -771,6 +771,8 @@ describe("CI and friction", () => {
     expect(within(within(detail).getByRole("list", { name: "Required checks" })).getByText("Pinned gate")).toBeInTheDocument();
     expect(within(detail).getByRole("list", { name: "Check outcomes" })).toBeInTheDocument();
     expect(within(screen.getByRole("region", { name: "CI" })).queryByRole("link", { name: /All CI checks/ })).not.toBeInTheDocument();
+    // #1839: the pinned page has no Overview tab, so its Overview heading stays visible.
+    expect(screen.getByRole("heading", { level: 3, name: "Overview" })).not.toHaveClass("sr-only");
   });
 
   it("labels CI and friction unknown on a snapshot that lacks the sections", async () => { // invariant
@@ -1334,5 +1336,34 @@ describe("the campaign page for any project", () => {
       const heading = section.querySelector("h3")?.textContent ?? ""
       expect((section.textContent ?? "").replace(heading, "").trim(), `the ${heading} section has content`).not.toBe("")
     }
+  })
+})
+
+// #1571 part 7a (#1839): the Overview keeps its Recording notice and the per-member costs behind a disclosure, so the tiles and
+// Size fit in the first screen. Both stay in the page for a keyboard and a screen reader: a summary opens each one.
+describe("the Overview disclosures", () => {
+  const entry = { measure: "rate_limit_windows", started_at: "2026-11-20T00:00:00", covered: false, reason: "before_recording" }
+  const cost = { value_usd: 412.4, coverage: "partial", members_total: 7, members_known: 6,
+    unknown_members: [{ member: "B3", reason: "harness_not_read" }], prices_as_of: "2026-11-15", reasons: [] }
+  it.each([
+    ["the Recording notice sits behind the coverage line", { recorded_coverage: [entry] }, () => screen.getByRole("note", { hidden: true }),
+      (line: HTMLElement) => line.closest("summary"), "Recording began during this campaign"],
+    ["the per-member costs sit behind a Per-member details summary in the cost tile", { cost }, () => within(tile("Cost so far (API-equivalent)")).getByText(/B3 unknown/),
+      () => within(tile("Cost so far (API-equivalent)")).getByText("Per-member details").closest("summary"), "B3 unknown"],
+  ] as [string, Record<string, unknown>, () => HTMLElement, (line: HTMLElement) => Element | null, string][])("%s", async (_name, over, body, summaryOf, text) => {
+    open(page({ snapshot: snapshot(over) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    // The tabbed Overview says Overview in its tab, so its heading is for assistive technology only.
+    expect(screen.getByRole("heading", { level: 3, name: "Overview" })).toHaveClass("sr-only")
+    const content = body()
+    expect(content).toHaveTextContent(text)
+    const details = content.closest("details")
+    expect(details, "the text is the body of a details element").not.toBeNull()
+    expect(details).not.toHaveAttribute("open")
+    const summary = summaryOf(screen.queryByText(/^Coverage: /) as HTMLElement)
+    expect(summary?.parentElement).toBe(details)
+    fireEvent.click(summary!)
+    expect(details).toHaveAttribute("open")
   })
 })

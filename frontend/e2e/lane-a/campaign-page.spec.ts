@@ -749,3 +749,18 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
   await expect(changes).toHaveCount(11)
   await expect(page.getByRole('button', { name: 'Show fewer' })).toBeFocused()
 })
+
+// #1571 part 7a (#1839): at 1440x900 on the v4.4 campaign the headline tiles and the Size section are in the first screen. The
+// Recording notice stays behind the coverage line, and Enter opens it.
+test('@active at 1440 px the tiles and Size are in the first screen, and the Recording notice opens by keyboard', async ({ page }) => {
+  await open(page, 1440, 'light', v44)
+  await expect(page.getByRole('group', { name: 'Headline' })).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('heading', { name: 'Size', exact: true })).toBeInViewport({ ratio: 1 })
+  const summary = page.locator('summary', { hasText: /^Coverage: / })
+  const notice = page.getByRole('note')
+  await expect(notice).toBeHidden()
+  await summary.focus()
+  await page.keyboard.press('Enter')
+  await expect(notice).toBeVisible()
+  await expect(notice).toContainText('Recording began during this campaign')
+})

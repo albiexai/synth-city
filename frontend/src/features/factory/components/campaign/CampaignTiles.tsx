@@ -144,11 +144,12 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
   );
 }
 
-export function CampaignTiles({ snapshot, teamWide = false }: { snapshot: CampaignSnapshot; teamWide?: boolean }) {
+/** ``hideTitle``: the Overview tab already names the section. A pinned snapshot has no tabs and keeps the heading in view. */
+export function CampaignTiles({ snapshot, teamWide = false, hideTitle = false }: { snapshot: CampaignSnapshot; teamWide?: boolean; hideTitle?: boolean }) {
   const cost = snapshot.cost ?? { value_usd: null, coverage: "unavailable" as const, members_total: null, members_known: null,
     unknown_members: [], prices_as_of: null, reasons: ["cost_not_recorded"] };
   return (
-    <Section id="campaign-overview" title="Overview" surface="bare">
+    <Section id="campaign-overview" title="Overview" surface="bare" hideTitle={hideTitle}>
       <div role="group" aria-label="Headline" className="grid grid-cols-2 gap-3 xl:grid-cols-5">
         <Merged snapshot={snapshot} />
         <ItemTime snapshot={snapshot} />
