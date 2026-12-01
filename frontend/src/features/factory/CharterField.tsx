@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { DOC_PATHS, docsUrl } from "@/lib/constants";
 import { Textarea } from "@/components/ui/textarea";
 import {
   appendTemplate,
@@ -11,7 +12,7 @@ import {
 
 // #1309: one charter field with Start from a template. Part A (#1113) owns the templates and the resolver.
 // The page is on the release branch. It is not on master until the release merges there.
-const CHARTER_DOCS_URL = "https://github.com/albiexai/synth-city/blob/release/v4.4/docs/features/charter-templates.md";
+const CHARTER_DOCS_URL = docsUrl(DOC_PATHS.charterTemplates);
 
 interface CharterFieldProps {
   role: CharterRole;

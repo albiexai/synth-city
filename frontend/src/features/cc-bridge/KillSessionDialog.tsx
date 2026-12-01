@@ -11,7 +11,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
-import { MODAL_SIZES } from '@/lib/constants'
+import { DOC_PATHS, MODAL_SIZES, docsUrl } from '@/lib/constants'
 import { ApiHttpError } from '@/lib/api'
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from '@/features/agent-teams/operatorAuth'
 import { SharedOperatorUserWarning } from '@/features/agent-teams/SharedOperatorUserWarning'
@@ -121,7 +121,7 @@ export function KillSessionDialog({
               value={operatorTokenInput}
               onChange={(event) => setOperatorTokenInput(event.target.value)}
             />
-            <p className="text-xs text-muted-foreground">Use the token configured in the <a className="underline" href="https://github.com/albiexai/synth-city/blob/master/docs/guide/installation.md#configuration" target="_blank" rel="noreferrer">backend environment file</a>; an agent session token cannot terminate another session.</p>
+            <p className="text-xs text-muted-foreground">Use the token configured in the <a className="underline" href={docsUrl(DOC_PATHS.installationConfiguration)} target="_blank" rel="noreferrer">backend environment file</a>; an agent session token cannot terminate another session.</p>
             <SharedOperatorUserWarning />
           </div>
         )}

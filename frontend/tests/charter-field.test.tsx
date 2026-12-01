@@ -107,9 +107,9 @@ describe("CharterField", () => {
     // The field links to the charter templates docs page.
     render(<Harness />);
     const link = screen.getByRole("link", { name: /charter templates/i });
-    // The page is published on the release branch. A link to master returns 404 until the release is merged there.
-    expect(link).toHaveAttribute("href", "https://github.com/albiexai/synth-city/blob/release/v4.4/docs/features/charter-templates.md");
-    expect(link.getAttribute("href")).not.toContain("/master/");
+    // The page is on the docs site (#1818), so no branch name is in the link.
+    expect(link).toHaveAttribute("href", "https://albiex.org/docs/features/charter-templates");
+    expect(link.getAttribute("href")).not.toContain("github.com");
     expect(link).toHaveAttribute("target", "_blank");
   });
 });
