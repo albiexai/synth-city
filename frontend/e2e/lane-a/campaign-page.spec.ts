@@ -738,16 +738,40 @@ test('@active at 390 px the tab strip and the CI page work by keyboard with visi
 // whole list of changes by keyboard with focus on the button.
 test('@active at 1440 px the Analysis tab is about four screens, and Show all opens the changes by keyboard', async ({ page }) => {
   await open(page, 1440, 'light', v44)
-  await tabLink(page, 'Analysis').click()
-  const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
-  expect(screens, 'Analysis is at most 4.1 screens').toBeLessThanOrEqual(4.1)
-  const changes = page.getByRole('list', { name: 'Changes' }).getByRole('listitem')
-  await expect(changes).toHaveCount(3)
-  const showAll = page.getByRole('button', { name: /^Show all \d+ changes$/ })
-  await showAll.focus()
-  await page.keyboard.press('Enter')
-  await expect(changes).toHaveCount(11)
-  await expect(page.getByRole('button', { name: 'Show fewer' })).toBeFocused()
+  for (const width of [1440, 390]) {
+    if (width !== 1440) {
+      await page.setViewportSize({ width, height: 844 })
+      await page.goto('/insights/retrospectives/41?tab=analysis')
+    }
+    await tabLink(page, 'Analysis').click()
+    if (width === 1440) {
+      const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
+      expect(screens, 'Analysis is at most 4.1 screens').toBeLessThanOrEqual(4.1)
+    }
+    const changes = page.getByRole('list', { name: 'Changes' }).getByRole('listitem')
+    await expect(changes).toHaveCount(3)
+    // The focused button stays inside the visible part of the scroll panel (main), as the list opens and closes.
+    const inPanel = async (button: import('@playwright/test').Locator) => {
+      const fits = await button.evaluate(element => {
+        const box = element.getBoundingClientRect()
+        const panel = document.querySelector('main')!.getBoundingClientRect()
+        return box.top >= panel.top && box.bottom <= panel.bottom
+      })
+      expect(fits, `the focused button is inside the visible panel at ${width} px`).toBe(true)
+    }
+    const showAll = page.getByRole('button', { name: /^Show all \d+ changes$/ })
+    await showAll.focus()
+    await inPanel(showAll)
+    await page.keyboard.press('Enter')
+    await expect(changes).toHaveCount(11)
+    const showFewer = page.getByRole('button', { name: 'Show fewer' })
+    await expect(showFewer).toBeFocused()
+    await inPanel(showFewer)
+    await page.keyboard.press('Enter')
+    await expect(changes).toHaveCount(3)
+    await expect(showAll).toBeFocused()
+    await inPanel(showAll)
+  }
 })
 
 // #1571 part 7a (#1839): at 1440x900 on the v4.4 campaign the headline tiles and the Size section are in the first screen. The

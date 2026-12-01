@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Link } from "react-router-dom";
 import { Bar, BarChart, CartesianGrid, ReferenceArea, ReferenceLine, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/button";
@@ -156,6 +156,7 @@ const SHOWN = 3;
 
 function Changes({ markers }: { markers: Marker[] }) {
   const [all, setAll] = useState(false);
+  const listId = useId();
   const listed = markers.filter((marker) => !small(marker.before) && !small(marker.after));
   const first = listed.slice(0, SHOWN);
   const shown = all ? markers : first;
@@ -166,17 +167,18 @@ function Changes({ markers }: { markers: Marker[] }) {
     ? `${hidden} ${hidden === 1 ? "change" : "changes"} with fewer than 5 items on a side ${hidden === 1 ? "is" : "are"} hidden.`
     : smallOnes === 0 ? `${hidden} more ${hidden === 1 ? "change is" : "changes are"} hidden.`
       : `${hidden} changes are hidden, ${smallOnes} of them with fewer than 5 items on a side.`;
+  // The control sits above the list: the list grows and shrinks below it, so a focused button stays where it is (#1848).
   return (
     <>
-      {shown.length > 0 && <ul aria-label="Changes" className="space-y-2"><CampaignChangeComparisons markers={shown} /></ul>}
       {hidden > 0 && (
         <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
           {!all && <span>{why}</span>}
-          <Button variant="outline" size="sm" className="min-h-11" aria-expanded={all} onClick={() => setAll((value) => !value)}>
+          <Button variant="outline" size="sm" className="min-h-11" aria-expanded={all} aria-controls={listId} onClick={() => setAll((value) => !value)}>
             {all ? "Show fewer" : markers.length === 1 ? "Show the change" : `Show all ${markers.length} changes`}
           </Button>
         </div>
       )}
+      {shown.length > 0 && <ul id={listId} aria-label="Changes" className="space-y-2"><CampaignChangeComparisons markers={shown} /></ul>}
     </>
   );
 }
