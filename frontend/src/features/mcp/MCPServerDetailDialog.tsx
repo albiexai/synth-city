@@ -57,7 +57,7 @@ interface MCPServerDetailDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onEdit: (server: MCPServer) => void;
-  onDelete: (name: string, scope: string) => void;
+  onDelete: (server: MCPServer) => void;
   onTestComplete: () => void;
   approvalSettings: MCPServerApprovalSettings | null;
   onApprovalChange: (serverName: string, mode: string | null) => void;
@@ -920,7 +920,7 @@ export function MCPServerDetailDialog({
         `Are you sure you want to delete the MCP server "${server.name}"?`
       )
     ) {
-      onDelete(server.name, server.scope);
+      onDelete(server);
       onOpenChange(false);
     }
   };

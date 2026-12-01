@@ -313,11 +313,12 @@ function ClaudeMCPServersPage({ activeProjectPath }: { activeProjectPath?: strin
     }
   };
 
-  const handleDeleteServer = async (name: string, scope: string) => {
+  const handleDeleteServer = async ({ name, scope, source }: MCPServer) => {
     try {
-      const endpoint = buildEndpoint(`mcp/servers/${name}`, {
+      const endpoint = buildEndpoint(`mcp/servers/${encodeURIComponent(name)}`, {
         scope,
         project_path: activeProjectPath,
+        config_origin: scope === "user" && source !== "project" ? "global" : "project",
       });
       await apiClient(endpoint, {
         method: "DELETE",
@@ -576,8 +577,8 @@ function ClaudeMCPServersPage({ activeProjectPath }: { activeProjectPath?: strin
           setShowDetail(false);
           handleEditServer(server);
         }}
-        onDelete={(name, scope) => {
-          handleDeleteServer(name, scope);
+        onDelete={(server) => {
+          handleDeleteServer(server);
           setShowDetail(false);
           setDetailServer(null);
         }}

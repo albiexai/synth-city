@@ -530,37 +530,48 @@ class MCPService:
         return updated
 
     async def remove_server(
-        self, name: str, scope: str, project_path: Optional[str] = None
+        self, name: str, scope: str, project_path: Optional[str] = None,
+        *, config_origin: Optional[str] = None,
     ) -> bool:
-        """
-        Remove an MCP server from configuration.
+        """Remove one entry. User scope also accepts the UI's project-local origin."""
+        if scope not in ("user", "project", "local"):
+            raise ValueError("Server scope must be 'user', 'project', or 'local'")
+        if config_origin not in (None, "global", "project"):
+            raise ValueError("Configuration origin must be 'global' or 'project'")
+        if scope != "user" and config_origin == "global":
+            raise MCPConfigConflict("The global MCP origin belongs to user scope")
+        if (scope != "user" or config_origin == "project") and not project_path:
+            raise ValueError("project_path is required for a project or local MCP origin")
 
-        Args:
-            name: Server name
-            scope: Server scope ("user" or "project")
-            project_path: Optional path to project directory
-
-        Returns:
-            True if removed, False if not found
-        """
-        # Read existing servers
-        if scope == "user":
-            servers = self._read_user_mcp_config()
+        if scope == "project":
+            config_path = get_project_mcp_config_file(project_path)
+            document = read_json_file(config_path) or {}
+            servers = document.get("mcpServers") or {}
         else:
-            servers = self._read_project_mcp_config(project_path)
+            config_path = get_claude_user_config_file()
+            document = read_json_file(config_path) or {}
+            global_servers, local_servers = self._user_mcp_locations(document, project_path)
+            if scope == "local" or config_origin == "project":
+                servers = local_servers
+            elif config_origin == "global":
+                servers = global_servers
+            elif project_path:
+                if name in global_servers and name in local_servers:
+                    raise MCPConfigConflict("MCP server origin is ambiguous. Specify config_origin=global or project.")
+                servers = local_servers if name in local_servers else global_servers
+            else:
+                projects = document.get("projects") or {}
+                if any(name in (entry.get("mcpServers") or {}) for entry in projects.values()
+                       if isinstance(entry, dict)):
+                    raise MCPConfigConflict("Specify config_origin and the project_path for a project-local MCP server.")
+                servers = global_servers
 
         if name not in servers:
             return False
 
-        # Remove server
         del servers[name]
-
-        # Write updated config
-        if scope == "user":
-            await self._write_user_mcp_config(servers)
-        else:
-            await self._write_project_mcp_config(servers, project_path)
-
+        if not await write_json_file(config_path, document):
+            raise OSError("Could not write MCP configuration")
         return True
 
     async def test_connection(

@@ -30,7 +30,7 @@ interface MCPServerCardProps {
   server: MCPServer;
   projectPath?: string;
   onEdit: (server: MCPServer) => void;
-  onDelete: (name: string, scope: string) => void;
+  onDelete: (server: MCPServer) => void;
   onTestComplete: () => void;
   onViewDetail: (server: MCPServer) => void;
   onToggle: (server: MCPServer, enabled: boolean) => void;
@@ -148,7 +148,7 @@ export function MCPServerCard({
   const handleDelete = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (confirm(`Are you sure you want to delete the MCP server "${server.name}"?`)) {
-      onDelete(server.name, server.scope);
+      onDelete(server);
     }
   };
 

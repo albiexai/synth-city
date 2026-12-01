@@ -68,5 +68,21 @@ test('@active updates a seeded MCP server and scopes its connection actions', as
     await page.getByRole('button', { name: 'Refresh', exact: true }).click()
     await expect(server).toBeVisible()
     await expectScopedTest(() => server.getByRole('button', { name: 'Test', exact: true }).click(), otherFolder)
+
+    if (viewport === 'phone') {
+      await server.press('Enter')
+      page.once('dialog', dialog => dialog.accept())
+      const [removed] = await Promise.all([
+        page.waitForResponse(response => response.request().method() === 'DELETE' &&
+          new URL(response.url()).pathname === '/api/v1/mcp/servers/project-notes'),
+        detail.getByRole('button', { name: 'Delete', exact: true }).click(),
+      ])
+      const params = new URL(removed.url()).searchParams
+      expect(params.get('scope')).toBe('user')
+      expect(params.get('config_origin')).toBe('global')
+      expect(params.get('project_path')).toBe(otherFolder)
+      expect(removed.status()).toBe(204)
+      await expect(server).toHaveCount(0)
+    }
   })
 })
