@@ -5,9 +5,10 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -248,6 +249,8 @@ async def _check_work_item_gate_observes_long_codex_activity(db, monkeypatch, tm
     await db.flush()
     active_work.owner_slot_id = worker.id
     await db.commit()
+    team_id, owner_slot_id, worker_slot_id = team.id, candidate.owner_slot_id, worker.id
+    gate_item_id = candidate.id if complete else active_work.id
 
     observed = datetime.now(timezone.utc)
     rollout = {"log": tmp_path / "long.jsonl", "cwd": tmp_path, "now": observed}
@@ -263,19 +266,18 @@ async def _check_work_item_gate_observes_long_codex_activity(db, monkeypatch, tm
         inputs = await activity._team_inputs(db, preset_id, 256)
         kwargs["input_fence"].update({entry[0]: entry for entry in inputs})
         return SimpleNamespace(slots=[
-            AgentActivityObservation(slot_id=candidate.owner_slot_id, state="idle", reason="native_turn_completed"),
-            AgentActivityObservation(slot_id=worker.id, state=state, reason=reason, observed_at=timestamp),
+            AgentActivityObservation(slot_id=owner_slot_id, state="idle", reason="native_turn_completed"),
+            AgentActivityObservation(slot_id=worker_slot_id, state=state, reason=reason, observed_at=timestamp),
         ], valid_until=observed + timedelta(seconds=60))
 
     monkeypatch.setattr(activity, "observe_team", native)
     summary, _ = service(monkeypatch)
-    global_summary = await summary.summary(db, team.id)
+    global_summary = await summary.summary(db, team_id)
     assert global_summary.coverage_complete is complete
-    gate_item = candidate if complete else active_work
-    gate = await summary.for_work_item(db, team.id, gate_item.id)
+    gate = await summary.for_work_item(db, team_id, gate_item_id)
     assert gate.coverage_complete is complete
     assert [(row.code, row.slot_id) for row in gate.coverage_reason] == (
-        [] if complete else [("native_unknown", worker.id)])
+        [] if complete else [("native_unknown", worker_slot_id)])
 
 
 async def bind_quiet_summary_member(
@@ -465,11 +467,12 @@ async def test_summary_reports_missing_progress_and_dispatch_coverage(db, monkey
             return {"complete": False, "actions": []}
 
     team, _, items = await seed(db)
-    summary, _ = service(monkeypatch, {items[0].id: None}, attention=Incomplete())
+    item_id = items[0].id
+    summary, _ = service(monkeypatch, {item_id: None}, attention=Incomplete())
     result = await summary.summary(db, team.id)
     assert not result.coverage_complete
     assert ("dispatch_incomplete", None) in [(entry.code, entry.work_item_id) for entry in result.coverage_reason]
-    assert ("progress_missing", items[0].id) in [(entry.code, entry.work_item_id) for entry in result.coverage_reason]
+    assert ("progress_missing", item_id) in [(entry.code, entry.work_item_id) for entry in result.coverage_reason]
 
 
 @pytest.mark.invariant
@@ -683,6 +686,92 @@ async def test_supervisor_summary_is_additive_sanitized_and_clock_derived(db, mo
     assert result.remaining_work.state == "known"
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_leased_team_summary_get_is_read_only_and_scheduler_records_observations(db, monkeypatch):
+    from app.api.v1 import agent_teams
+    from app.database import get_db
+    from app.main import app
+    from app.models.database import GithubTeamProgress, MailExternalActor
+    from app.models.github_work_progress import GithubWorkProgressSnapshot
+    from app.services.github_dispatch_scheduler import GithubDispatchScheduler
+    from app.services.github_work_progress_service import github_work_progress_service
+
+    team, scope, (item,) = await seed(db)
+    team_id, item_id = team.id, item.id
+    now = datetime.now(timezone.utc)
+    actor = MailExternalActor(actor_key="sqlite-summary", display_name="Supervisor", kind="external_tool",
+                              token_hash="fixture-only")
+    db.add(actor)
+    await db.flush()
+    team.supervisor_actor_id = actor.id
+    team.supervisor_observed_status = "healthy"
+    team.supervisor_checked_at = (now - timedelta(minutes=10)).replace(tzinfo=None)
+    team.supervisor_next_check_at = (now - timedelta(minutes=1)).replace(tzinfo=None)
+    item.dispatch_head_ref = "deck/fixture"
+    item.ack_received_at = now.replace(tzinfo=None)
+    db.add(GithubWorkspace(scope_id=scope.id, path="/fixture/work", leased_item_id=item_id,
+                           leased_at=now.replace(tzinfo=None), lease_token="fixture-lease"))
+    await db.commit()
+
+    def observe(slot_id, *_args, **_kwargs):
+        return AgentActivityObservation(slot_id=slot_id, state="working", reason="native_turn_started",
+                                        observed_at=now)
+
+    wait_recorder = AsyncMock(return_value=False)
+    monkeypatch.setattr(activity, "_observe", observe)
+    monkeypatch.setattr(activity, "_record_input_waits", wait_recorder)
+    progress_read = AsyncMock(return_value=(GithubPublicationObservation(state="unavailable"), None))
+    monkeypatch.setattr(github_work_progress_service, "_observe_progress", progress_read)
+    monkeypatch.setattr(github_operator_attention_service, "summary", Attention().summary)
+    monkeypatch.setattr(agent_teams, "agent_team_summary_service", AgentTeamSummaryService(attention=Attention()))
+    for module_name in ("agent_team_summary_service", "github_team_idle_service", "github_work_progress_service"):
+        monkeypatch.setattr(f"app.services.{module_name}.hold_code", lambda: None)
+
+    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    async def override():
+        async with sessions() as request_db:
+            yield request_db
+
+    async def read_summary():
+        with pytest.MonkeyPatch.context() as overrides:
+            overrides.setitem(app.dependency_overrides, get_db, override)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
+                response = await client.get(f"/api/v1/agent-teams/presets/{team_id}/summary")
+        assert response.status_code == 200
+        return response.json()
+
+    writes = []
+
+    def capture_writes(_connection, _cursor, statement, _parameters, _context, _many):
+        operation = statement.lstrip().split(maxsplit=1)[0].upper()
+        if operation in {"INSERT", "UPDATE", "DELETE"}:
+            writes.append(operation)
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", capture_writes)
+    try:
+        result = await read_summary()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_writes)
+    assert result["coverage_complete"] is True
+    assert result["supervisor_observation"]["status"] == "late"
+    assert writes == []
+    wait_recorder.assert_not_awaited()
+    progress_read.assert_awaited_once()
+    assert await db.get(GithubTeamProgress, team_id) is None
+    assert await db.get(GithubWorkProgressSnapshot, item_id) is None
+    await db.rollback()
+
+    await GithubDispatchScheduler()._record_team_observation(db, team_id)
+    wait_recorder.assert_awaited_once()
+    assert (await db.get(AgentTeamPreset, team_id, populate_existing=True)).supervisor_observed_status == "late"
+    assert (await db.get(GithubTeamProgress, team_id)).fingerprint != "unknown"
+    await github_work_progress_service.summary(db, item_id)
+    assert await db.get(GithubWorkProgressSnapshot, item_id) is not None
+
+
 @pytest.mark.asyncio
 async def test_team_ci_signal_has_safe_context_and_clears_without_authority_changes(db, monkeypatch):
     team, scope, items = await seed(db, ("verifying", "verifying", "merged"))
@@ -720,13 +809,14 @@ async def test_work_item_gate_keeps_only_its_own_unreadable_ci(db, monkeypatch):
     unrelated.checks_unavailable_since = datetime.utcnow() - timedelta(minutes=20)
     unrelated.checks_unavailable_reason = "api_error"
     await db.commit()
+    team_id, candidate_id, unrelated_id = team.id, candidate.id, unrelated.id
 
     summary, _ = service(monkeypatch)
-    whole = await summary.summary(db, team.id)
-    scoped = await summary.for_work_item(db, team.id, candidate.id)
-    blocked = await summary.for_work_item(db, team.id, unrelated.id)
+    whole = await summary.summary(db, team_id)
+    scoped = await summary.for_work_item(db, team_id, candidate_id)
+    blocked = await summary.for_work_item(db, team_id, unrelated_id)
     assert not scoped.required_ci_unreadable
-    assert [row.work_item_id for row in blocked.required_ci_unreadable] == [unrelated.id]
+    assert [row.work_item_id for row in blocked.required_ci_unreadable] == [unrelated_id]
     assert blocked.required_ci_unreadable == whole.required_ci_unreadable
     assert scoped.coverage_complete == whole.coverage_complete
 
@@ -993,6 +1083,7 @@ async def test_inspection_reason_survives_the_unfinished_item_limit(db, monkeypa
     item.escalation_reason = "leader_ack_timeout"
     item.pr_number = 42
     await db.commit()
+    item_id = item.id
 
     class CurrentInspection(InspectionAttention):
         async def summary(self, db, preset_id):
@@ -1002,7 +1093,7 @@ async def test_inspection_reason_survives_the_unfinished_item_limit(db, monkeypa
     summary, _ = service(monkeypatch, attention=CurrentInspection())
     result = await summary.summary(db, team.id)
     (action,) = result.human_actions
-    assert action.work_item_id == item.id
+    assert action.work_item_id == item_id
     assert action.escalation_reason == "leader_ack_timeout"
     assert not result.coverage_complete
 
@@ -1019,6 +1110,7 @@ async def test_inspection_scope_does_not_narrow_a_provider_only_campaign(db, mon
     stopped.escalation_reason = "leader_ack_timeout"
     stopped.pr_number = 42
     await db.commit()
+    scope_id = scope.id
 
     class CurrentInspection(InspectionAttention):
         async def summary(self, db, preset_id):
@@ -1028,7 +1120,7 @@ async def test_inspection_scope_does_not_narrow_a_provider_only_campaign(db, mon
     summary, _ = service(monkeypatch, attention=CurrentInspection())
     result = await summary.needs_you(db, team.id, provider="codex-cli")
     (action,) = result.human_actions
-    assert action.scope_id == scope.id
+    assert action.scope_id == scope_id
     assert action.escalation_reason == "leader_ack_timeout"
     assert result.campaign.under_way_count == 1
     assert result.campaign.attention_count == 1

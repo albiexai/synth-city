@@ -62,7 +62,7 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 }
 
 // Display only: the card grants no approval, retry or merge action.
-export function TeamSummaryCard({ presetId, name, running, showChecked = true, compact = false, slotNames, query, dispatchPause }: {
+export function TeamSummaryCard({ presetId, name, running, showChecked = true, compact = false, slotNames, query, dispatchPause, poll = true }: {
   presetId: number
   // The Overview's Repository and Assigned-harness filter (#1142): the card then reads the same filtered summary.
   query?: string
@@ -76,8 +76,11 @@ export function TeamSummaryCard({ presetId, name, running, showChecked = true, c
   // Member names by slot id, for the "waiting for input" row.
   slotNames?: Record<number, string>
   dispatchPause?: DispatchPauseState
+  poll?: boolean
 }) {
-  const state = useObservation<AgentTeamSummary>(`agent-teams/presets/${presetId}/summary${query ? `?${query}` : ''}`)
+  const state = useObservation<AgentTeamSummary>(
+    `agent-teams/presets/${presetId}/summary${query ? `?${query}` : ''}`, poll,
+  )
   const summary = state.data
   const unreadable = summary?.required_ci_unreadable ?? []
   const waiting = (summary?.waiting_input ?? []).filter((entry) => entry.label === 'Waiting for input')
@@ -272,6 +275,7 @@ export function TeamSummaries({ teamId, onOverview = false, filterQuery = '', on
             name={preset.name}
             running={preset.autonomy_enabled}
             dispatchPause={preset}
+            poll={!onOverview || preset.autonomy_enabled}
             showChecked={!onOverview}
             compact={onOverview}
             query={filterQuery || undefined}

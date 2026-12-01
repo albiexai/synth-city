@@ -1,4 +1,4 @@
-import { act, cleanup } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { RetrospectivesList } from "../src/features/factory/RetrospectivesList";
 import { OverviewPage } from "../src/features/factory/pages/OverviewPage";
@@ -33,7 +33,7 @@ const health: CampaignHealthResponse = {
   },
 };
 
-function summary(presetId: number): AgentTeamSummary {
+function summary(presetId: number, intakePaused = false): AgentTeamSummary {
   const campaign: TeamCampaignSummary = {
     campaign_status: presetId === release.id ? "active" : null, backlog_state: "available",
     done_count: 0, latest_done: [], under_way_count: 0, under_way: [], queued_count: 0, queued: [],
@@ -41,16 +41,22 @@ function summary(presetId: number): AgentTeamSummary {
   };
   return {
     preset_id: presetId, description: "", parent_issue_url: "", supervisor: "none", checked_at: stamp,
-    valid_until: stamp, coverage_complete: true, hold_code: null, attention: [], human_actions: [],
+    valid_until: stamp, coverage_complete: true, hold_code: null, attention: [],
+    human_actions: intakePaused ? [{
+      scope_id: 2, issue_number: 47, work_item_id: 10, kind: "review_pr", state: "requested",
+      assessment_current: true, source: "leader",
+    }] : [],
     remaining_work: { state: "known", unfinished_items: 0, reported_items: 0, confidence: "unknown", reason: "complete" },
     next_actors: [], next_actor_coverage_complete: true, campaign,
   };
 }
 
-function serve(teamCount: number) {
+function serve(teamCount: number, intakePausedTeam?: number, retiredSummaryFails = () => false) {
   const teams = seed.slice(0, teamCount);
   const presets: AgentTeamPreset[] = teams.map(({ id, name }) => ({
-    id, name, created_at: stamp, updated_at: stamp, autonomy_enabled: id === release.id, slots: [],
+    id, name, created_at: stamp, updated_at: stamp, slots: [],
+    autonomy_enabled: id === release.id || id === intakePausedTeam,
+    dispatch_paused: id === intakePausedTeam,
   }));
   return fixtureFetch((path, query) => {
     switch (path) {
@@ -83,7 +89,11 @@ function serve(teamCount: number) {
         return jsonResponse(health);
       default: {
         const match = path.match(/^agent-teams\/presets\/(\d+)\/summary$/);
-        if (match) return jsonResponse(summary(Number(match[1])));
+        if (match) {
+          const id = Number(match[1]);
+          if (id === 4 && retiredSummaryFails()) return jsonResponse({ detail: "unavailable" }, 503);
+          return jsonResponse(summary(id, id === intakePausedTeam));
+        }
         throw new Error(`Unexpected request in the fixture: ${path}`);
       }
     }
@@ -99,7 +109,7 @@ afterEach(() => {
 
 it.each([
   { page: "Overview", teams: 1, total: 20, campaignLists: 2 },
-  { page: "Overview", teams: 3, total: 28, campaignLists: 2 },
+  { page: "Overview", teams: 3, total: 20, campaignLists: 2 },
   { page: "Campaigns", teams: 1, total: 3, campaignLists: 2 },
   { page: "Campaigns", teams: 3, total: 3, campaignLists: 2 },
 ])("polls $page with $teams team(s) within its measured request count", async ({ page, teams, total, campaignLists }) => {
@@ -119,4 +129,32 @@ it.each([
   expect(polls.every(({ method }) => method === "GET")).toBe(true);
   expect(polls.filter(({ path }) => path === "factory/campaigns")).toHaveLength(campaignLists);
   expect(polls).toHaveLength(total);
+});
+
+it("polls only autonomy-enabled summaries and keeps reviews visible while intake is paused", async () => {
+  vi.useFakeTimers({ now: new Date(stamp) });
+  await visibility("visible");
+  let retiredFailed = false;
+  const { requests } = serve(3, 2, () => retiredFailed);
+  renderRoute(<OverviewPage />, "/", "/");
+  await settle();
+  await settle();
+  expect(screen.getByRole("link", { name: "Retired crew" })).toHaveAttribute("href", "/teams/4");
+  expect(screen.getByRole("link", { name: /Open #47/ })).toHaveAttribute("href", "/work/10");
+  const summaryPaths = () => requests.map(({ path }) => path).filter((path) => path.endsWith("/summary"));
+  const activePaths = ["agent-teams/presets/1/summary", "agent-teams/presets/2/summary"];
+  const allPaths = [...activePaths, "agent-teams/presets/4/summary"];
+  expect(summaryPaths().sort()).toEqual(allPaths);
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(minute); });
+  const polled = summaryPaths().slice(allPaths.length);
+  expect([...new Set(polled)].sort()).toEqual(activePaths);
+
+  retiredFailed = true;
+  const beforeRefresh = summaryPaths().length;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await settle();
+  expect(summaryPaths().slice(beforeRefresh).sort()).toEqual(allPaths);
+  await act(async () => { await vi.advanceTimersByTimeAsync(minute); });
+  expect([...new Set(summaryPaths().slice(beforeRefresh + allPaths.length))].sort()).toEqual(activePaths);
 });

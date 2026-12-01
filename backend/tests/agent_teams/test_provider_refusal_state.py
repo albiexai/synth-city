@@ -252,11 +252,6 @@ async def test_the_summary_lists_a_refusal_but_does_not_treat_it_as_an_external_
                 from tests.agent_teams.test_mail_request_stall import _Attention, fake_native, make_team
 
                 monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-                async def no_supervisor(db, preset_id, now=None):
-                    return None
-
-                monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
                 team, people = await make_team(db)
                 await db.commit()
                 fake_native(monkeypatch, people)

@@ -1747,11 +1747,6 @@ async def test_the_team_summary_shows_the_request_on_both_surfaces(db, monkeypat
     from app.services.agent_team_summary_service import AgentTeamSummaryService
 
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
     team, people = await make_team(db)
     request = await add_request(db, people[0], people[1])
     await db.commit()
@@ -1775,11 +1770,6 @@ async def test_the_team_summary_labels_an_incomplete_view_with_its_reason(db, mo
     from app.services.agent_team_summary_service import AgentTeamSummaryService
 
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
@@ -1795,11 +1785,6 @@ async def summary_for(db, monkeypatch, people, team, attention=None, **service_a
     from app.services.agent_team_summary_service import AgentTeamSummaryService
 
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
     started = asyncio.get_running_loop().time()
     summary = await AgentTeamSummaryService(attention=attention or _Attention(), **service_args).summary(
         db, team.id)

@@ -12,7 +12,7 @@ from sqlalchemy import Table
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.models.database import (
     GithubCheckRunHistory, GithubCheckRunHistoryCoverage, GithubCommitStatusHistory, GithubWorkItem, TeamGithubScope,
@@ -22,10 +22,12 @@ from app.services.github_check_observation import (
     ACTIONS_APP_ID, GithubCheckObservationError, RawCheckObservation, capture_raw_check_observation,
 )
 from app.services.github_client import GithubClient, GithubClientResponseError
+from app.services.sqlite_busy_retry import SqliteBusyExhausted, retry_when_busy
 
 logger = logging.getLogger(__name__)
 _STATUS_OBSERVATION_TIMEOUT_SECONDS = 5
 _STATUS_STATES = ("error", "failure", "pending", "success")
+_RECORDER_BUSY_ATTEMPTS = 3
 
 
 def _insert_once(table: Table, dialect: str):
@@ -191,9 +193,35 @@ async def _persist_rows(db: AsyncSession, table: Table, rows: list[dict], log_pr
     bind = db.bind
     if not rows or bind is None:
         return
-    # A separate transaction preserves the observation even when verification rolls back.
+    engine = bind.engine if isinstance(bind, AsyncConnection) else bind
+    statement = _insert_once(table, engine.dialect.name)
+    # Keep recorder transactions independent of verification, including connection-bound callers.
     try:
-        async with async_sessionmaker(bind).begin() as history_db:
-            await history_db.execute(_insert_once(table, bind.dialect.name), rows)
-    except SQLAlchemyError as exc:
+        async with engine.connect() as history_db:
+            async def write():
+                await history_db.execute(statement, rows)
+                await history_db.commit()
+
+            if engine.dialect.name != "sqlite":
+                await write()
+                return
+
+            result = await history_db.exec_driver_sql("PRAGMA busy_timeout")
+            original_timeout = result.scalar_one()
+            # Split the configured lock wait across full transaction attempts. Round up to
+            # preserve at least the existing wait window for a lock that outlasts one attempt.
+            attempt_timeout = (original_timeout + _RECORDER_BUSY_ATTEMPTS - 1) // _RECORDER_BUSY_ATTEMPTS
+            try:
+                if attempt_timeout < original_timeout:
+                    await history_db.exec_driver_sql(f"PRAGMA busy_timeout={attempt_timeout}")
+                # The primary key makes the INSERT and commit safe to replay together.
+                await retry_when_busy(history_db, write, route=log_prefix, attempts=_RECORDER_BUSY_ATTEMPTS)
+            finally:
+                if attempt_timeout < original_timeout and not history_db.invalidated:
+                    try:
+                        await history_db.exec_driver_sql(f"PRAGMA busy_timeout={original_timeout}")
+                    except SQLAlchemyError:
+                        await history_db.invalidate()
+                        raise
+    except (SQLAlchemyError, SqliteBusyExhausted) as exc:
         logger.warning("%s_write_failed error_type=%s", log_prefix, type(exc).__name__)

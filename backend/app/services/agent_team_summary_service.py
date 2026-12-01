@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, get_args
 
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from mcp_shim.work_remaining_protocol import MAX_AGE
 
 from app.models.database import (
@@ -30,7 +31,7 @@ from app.services.github_work_progress_service import github_work_progress_servi
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services import required_ci_attention
 from app.services.agent_team_supervisor_service import (
-    active_team_key_subquery, clean_note, observe_supervisor, supervisor_observation, team_needs_no_supervision,
+    active_team_key_subquery, clean_note, supervisor_observation, team_needs_no_supervision,
 )
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
 
@@ -116,7 +117,7 @@ class _FilterMatch:
 class AgentTeamSummaryService:
     def __init__(self, *, progress=None, attention=None, campaign=None, observation_seconds=8, item_limit=64):
         self.read_progress = progress.summary if progress is not None else partial(
-            github_work_progress_service.summary, validity_seconds=_SUMMARY_VALIDITY_SECONDS)
+            github_work_progress_service.summary, validity_seconds=_SUMMARY_VALIDITY_SECONDS, record_snapshot=False)
         self.attention = attention or github_operator_attention_service
         self.campaign = campaign or agent_team_campaign_service
         self.observation_seconds = min(8, max(0.001, observation_seconds))
@@ -236,9 +237,16 @@ class AgentTeamSummaryService:
         return reasons
 
     async def summary(self, db, preset_id, scope_id=None, provider=None):
+        bind = db.bind
+        engine = bind.engine if isinstance(bind, AsyncConnection) else bind
+        sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+        # The revalidation reads reset their transaction. Keep that rollback off the caller's session.
+        async with sessions() as observation_db:
+            return await self._observe_summary(observation_db, preset_id, scope_id, provider)
+
+    async def _observe_summary(self, db, preset_id, scope_id, provider):
         started = datetime.now(timezone.utc)
         deadline = asyncio.get_running_loop().time() + self.observation_seconds
-        await observe_supervisor(db, preset_id, now=started)
         matcher = await self._matcher(db, preset_id, scope_id, provider)
         initial = await self._snapshot(db, preset_id, scope_id, provider)
         if initial is None:
@@ -297,7 +305,7 @@ class AgentTeamSummaryService:
             from app.services.agent_activity_service import counts_as_external_wait, observe_team, _team_inputs
             native = await bounded(lambda: observe_team(db, preset_id, include_agent_status=False,
                 persist_identities=False, max_input_rows=256, input_fence=native_fence,
-                validity_seconds=_SUMMARY_VALIDITY_SECONDS), stall_deadline)
+                record_input_waits=False, validity_seconds=_SUMMARY_VALIDITY_SECONDS), stall_deadline)
             stall_time_left = max(0, stall_deadline - loop.time())
             native_known = all(entry.state != "unknown" for entry in native.slots)
             leased_owner_slots = {item.owner_slot_id for item in items if item.lease_token}
@@ -467,11 +475,12 @@ class AgentTeamSummaryService:
         idle = []
         try:
             idle = await bounded(lambda: github_team_idle_service.observe(db, preset_id, now=now,
+                record=False,
                 coverage_complete=not coverage and min(expires) > now and waiting_input is not None and native_known,
                 # The summary lists a provider refusal, but it is not a wait on someone else (#1091).
                 external_wait=any(counts_as_external_wait(w.reason) for w in (waiting_input or []))
                 or any(a.state not in {"resolved", "historical"} for a in human_actions)))
-        except (TimeoutError, OSError, ValueError):
+        except (TimeoutError, OSError, ValueError, OperationalError):
             if db.in_transaction():
                 await db.rollback()
         # Unanswered explicit requests (#752): its own bounded, read-only view. It reuses the native
