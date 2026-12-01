@@ -1,16 +1,20 @@
 """#1254 part 1: the per-repository snapshot read behind the campaign page's repository picker."""
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy import func, select
 
 from app.api.v1 import factory as factory_api
+from app.database import get_db
+from app.main import app
 from app.models.database import (
     AgentTeamLaunch, Campaign, CampaignSnapshot, FactoryContextKey, GithubRequiredCheckWatch, GithubWorkItem,
 )
 from app.services import campaign_snapshot_service as snapshots
-from tests.agent_teams.test_campaign_record import _issue, db, world  # noqa: F401  (fixtures)
+from tests.agent_teams.test_campaign_record import _issue, db, fresh_world, world  # noqa: F401  (fixtures)
 from app.models.database import MailTeamMember
 from app.services import factory_audit_service as audit
 from tests.agent_teams.test_campaign_snapshot import (  # noqa: F401  (the two-repository campaign and its recorders)
@@ -36,6 +40,20 @@ def github(monkeypatch):
 def _counts(data):
     by_name = {m["name"]: m for m in data["snapshot"]["metrics"]}
     return tuple(by_name[name]["value"] for name in ("issues_in_scope", "merged", "closed_without_delivery"))
+
+
+@asynccontextmanager
+async def _client_for(session):
+    """An HTTP client of its own on ``session``, as the ``client`` fixture gives each test."""
+    async def use_session():
+        yield session
+
+    app.dependency_overrides[get_db] = use_session
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 async def _read(client, campaign, repository=None):
@@ -452,8 +470,30 @@ async def test_a_frozen_row_with_an_empty_repository_name_never_refuses_a_name(d
     assert (await _read(client, campaign, "o/zzz")).json()["reason"] == "repository_view_not_stored"
 
 
-@pytest.mark.parametrize("name", ["o", "o/a/2", "o/", "/a2", "o/a 2", "o/" + "x" * 300])
-async def test_a_frozen_list_with_a_malformed_repository_name_never_refuses_a_name(db, world, client, name):
+# Names that fail the owner/name pattern, and the one name that fails only the length limit.
+MALFORMED_NAMES = {
+    "pattern": ["o", "o/a/2", "o/", "/a2", "o/a 2"],
+    "length": ["o/" + "x" * 300],
+}
+
+
+@pytest.mark.parametrize("group", list(MALFORMED_NAMES))
+async def test_a_frozen_list_with_a_malformed_repository_name_never_refuses_a_name(tmp_path, monkeypatch, group):
+    # Scenario: every name of the group, each on its own database, GitHub fake and client (was 6 parametrized cases).
+    case = _case_a_frozen_list_with_a_malformed_repository_name_never_refuses_a_name
+    for n, name in enumerate(MALFORMED_NAMES[group]):
+        async with fresh_world(tmp_path, f"v{n}") as (db, world):
+            with monkeypatch.context() as mp:
+                mp.setattr(factory_api, "github_client", _client())
+                async with _client_for(db) as client:
+                    try:
+                        await case(db, world, client, name)
+                    except Exception as error:  # any failure, including a 404 read whose body has no "source"
+                        error.add_note(f"case: {case.__name__}, group: {group}, name: {name!r}")
+                        raise
+
+
+async def _case_a_frozen_list_with_a_malformed_repository_name_never_refuses_a_name(db, world, client, name):
     campaign = await _campaign(db, world)
     await _freeze(db, campaign, [_repo("o/a1"), _repo(name)])  # complete rows, but one is not an owner/name identity
     data = (await _read(client, campaign, "o/a2")).json()
