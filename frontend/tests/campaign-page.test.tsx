@@ -135,6 +135,25 @@ describe("the sections", () => {
   })
 })
 
+describe("the CI header", () => {
+  it("states a count only as far as the snapshot records the check history", async () => { // invariant
+    const ci = (coverage: string) => ({
+      observed_checks: metric("observed_checks", coverage === "unavailable" ? null : 0, { coverage }),
+      item_time_share: metric("ci_share", null, { coverage }), slowest_required_check: null,
+      queue_under_load: { quiet_queue_seconds: metric("quiet", null), loaded_queue_seconds: metric("loaded", null) },
+      required_checks: [], non_required_checks: [], check_outcomes: [],
+    })
+    for (const [coverage, header] of [["unavailable", "CI"], ["partial", "CI0 required checks · 0 other, as observed"], ["full", "CI0 required checks · 0 other"]]) {
+      cleanup()
+      resetFactoryReads()
+      open(page({ snapshot: snapshot({ ci: ci(coverage) }) }))
+      mount()
+      const section = await screen.findByRole("region", { name: "CI" })
+      expect(section.children[0].textContent, coverage).toBe(header)
+    }
+  })
+})
+
 describe("where the time went", () => {
   const section = () => screen.findByRole("region", { name: "Where the time went" })
   const stageRow = (name: RegExp) => screen.getByRole("row", { name })

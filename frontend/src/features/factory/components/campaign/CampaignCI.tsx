@@ -116,10 +116,17 @@ function CheckTimings({ checks, required, coverage }: { checks: SnapshotCheckMea
   );
 }
 
+/** The header's counts follow the snapshot's own coverage: a count that is not fully recorded is never shown as exact. */
+function checkCounts(ci: SnapshotCI): string | undefined {
+  const required = ci.required_checks.length;
+  const text = `${required} required ${required === 1 ? "check" : "checks"} · ${ci.non_required_checks.length} other`;
+  const coverage = ci.observed_checks.coverage;
+  return coverage === "full" ? text : coverage === "partial" ? `${text}, as observed` : undefined;
+}
+
 export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
   return (
-    <Section id="campaign-ci" title="CI" surface="detail"
-      summary={ci ? `${ci.required_checks.length} required ${ci.required_checks.length === 1 ? "check" : "checks"} · ${ci.non_required_checks.length} other` : undefined}>
+    <Section id="campaign-ci" title="CI" surface="detail" summary={ci ? checkCounts(ci) : undefined}>
       {ci == null ? <p className="text-sm text-muted-foreground">Unknown · CI was not recorded in this snapshot.</p> : (
         <>
           <dl className={columns}>
