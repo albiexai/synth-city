@@ -4,11 +4,9 @@ import { act, cleanup, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TeamSummaryCard } from '../src/features/agent-teams/TeamSummaryCard'
 import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
-import { OverviewPage } from '../src/features/factory/pages/OverviewPage'
 import { fetchAgentTeamPresets } from '../src/features/agent-teams/api'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import type { AgentTeamPreset, AgentTeamSummary } from '../src/types/agentTeams'
-import overview from './fixtures/factory/v1-p04/overview.json'
 import { fixtureFetch, jsonResponse, renderRoute, settle } from './helpers/factory'
 
 // Format any thrown value, including a string or null, so a collect-all handler cannot throw itself.
@@ -145,25 +143,6 @@ describe('team summary card', () => { // invariant
   const find = (card: HTMLElement, text: string | RegExp) =>
     typeof text === 'string' ? within(card).getByText(text, { exact: false }) : within(card).getByText(text)
   type Scenario = (typeof cases)[number]
-  async function showsOnTheOverview({ data, expects }: Scenario) {
-    fixtureFetch((path, query) => {
-      if (path === 'agent-teams/presets') return jsonResponse({ presets: [preset] })
-      if (path === 'agent-teams/presets/1/summary') return jsonResponse(data)
-      if (path === 'factory/overview') return jsonResponse(overview.normal.response)
-      if (path === 'factory/repositories' && query.get('limit') === '100') return jsonResponse({ repositories: [] })
-      return jsonResponse({ items: [], rows: [], total: 0, has_more: false, generated_at: stamp })
-    })
-    renderRoute(<OverviewPage />, '/', '/')
-    await settle()
-    await settle()
-    const card = screen.getByRole('region', { name: 'Team summary: Release crew' })
-    expect(within(card).getByRole('link', { name: 'Release crew' })).toHaveAttribute('href', '/teams/1')
-    for (const text of expects) expect(find(card, text)).toBeInTheDocument()
-    expect(within(card).getByRole('link', { name: '#490' })).toHaveAttribute('href', ISSUE)
-    expect(within(card).getByText('None, not required.')).toBeInTheDocument()
-    expect(within(card).getByText(/^Observed$/).querySelector('time'))
-      .toHaveAttribute('datetime', data.checked_at)
-  }
   async function showsOnTheTeamPage({ data, expects }: Scenario) {
     vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [preset] })
     fixtureFetch((path) => path === 'agent-teams/presets/1/summary'
@@ -195,17 +174,15 @@ describe('team summary card', () => { // invariant
     expect(failures).toEqual([])
   }
 
-  // Unknown, incomplete, truncation, present, absent and HOLD scenarios: one separate test per surface.
+  // Unknown, incomplete, truncation, present, absent and HOLD scenarios: one test on the team page. The Overview shows team rows, not cards (#1647 part 3b).
   const sharedMode = ['a team with no semantic progress', 'a team with an unanswered request']
   for (const scenario of cases.filter((row) => !sharedMode.includes(row.name))) {
     describe(scenario.name, () => { // invariant
-      it('renders on the Overview', () => showsOnTheOverview(scenario))
       it('renders at the top of the team page', () => showsOnTheTeamPage(scenario))
     })
   }
-  // Two scenarios of one mode share a collect-all test per surface.
+  // Two scenarios of one mode share a collect-all test.
   const looped = cases.filter((row) => sharedMode.includes(row.name))
-  it('renders no semantic progress and an unanswered request on the Overview', () => collectAll(looped, showsOnTheOverview))
   it('renders no semantic progress and an unanswered request at the top of the team page', () => collectAll(looped, showsOnTheTeamPage))
 
   it('shows Unknown when the server says unknown, and never an estimate', async () => {
@@ -284,4 +261,11 @@ it('shows the complete observed queue for each repository name without promising
     }
   }
   expect(failures).toEqual([])
+})
+
+// #1647 part 3b: the Teams page row keeps its link to the team's finished campaigns, built by the same component as the Overview's.
+it('keeps the link to the finished campaigns on the Teams page row', () => {
+  const data = summary({ campaign: { ...noWork.campaign!, campaign_status: 'finished', finished_campaign_count: 2 } })
+  render(<MemoryRouter><CampaignProgress presets={[preset]} summaries={[data]} /></MemoryRouter>)
+  expect(screen.getByRole('link', { name: '2 finished campaigns ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
 })

@@ -108,8 +108,8 @@ afterEach(() => {
 });
 
 it.each([
-  { page: "Overview", teams: 1, total: 20, campaignLists: 2 },
-  { page: "Overview", teams: 3, total: 20, campaignLists: 2 },
+  { page: "Overview", teams: 1, total: 16, campaignLists: 2 },
+  { page: "Overview", teams: 3, total: 16, campaignLists: 2 },
   { page: "Campaigns", teams: 1, total: 3, campaignLists: 2 },
   { page: "Campaigns", teams: 3, total: 3, campaignLists: 2 },
 ])("polls $page with $teams team(s) within its measured request count", async ({ page, teams, total, campaignLists }) => {
@@ -139,8 +139,8 @@ it("polls only autonomy-enabled summaries and keeps reviews visible while intake
   renderRoute(<OverviewPage />, "/", "/");
   await settle();
   await settle();
-  const card = screen.getByRole("region", { name: "Team summary: Retired crew" });
-  expect(within(card).getByRole("link", { name: "Retired crew" })).toHaveAttribute("href", "/teams/4");
+  const rows = within(screen.getByRole("heading", { name: "Teams at a glance" }).closest("section")!);
+  expect(rows.getByRole("link", { name: "Retired crew" })).toHaveAttribute("href", "/teams/4");
   expect(screen.getByRole("link", { name: /Open #47/ })).toHaveAttribute("href", "/work/10");
   const summaryPaths = () => requests.map(({ path }) => path).filter((path) => path.endsWith("/summary"));
   const activePaths = ["agent-teams/presets/1/summary", "agent-teams/presets/2/summary"];

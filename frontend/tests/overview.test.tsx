@@ -452,8 +452,11 @@ describe('Overview filters', () => { // invariant
   const summaryReads = (requests: { path: string; query: URLSearchParams }[]) =>
     requests.filter((request) => /^agent-teams\/presets\/\d+\/summary$/.test(request.path))
   const needsYouList = () => screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
-  const teamCards = () => screen.queryAllByRole('region', { name: /^Team summary:/ })
-  const note = () => screen.queryByText(/Filtered by repository or harness/)
+  // The team rows (#1647 part 2) are the Overview's teams: one list item for each team that the filters keep.
+  const teamCards = () => {
+    const heading = screen.queryByRole('heading', { name: 'Teams at a glance' })
+    return heading ? within(heading.closest('section')!).queryAllByRole('listitem') : []
+  }
   const mine = (id: number, rows = [action(8, 47, 9)], done = 1) =>
     summary({ preset_id: id, human_actions: rows, campaign: campaign(done) })
 
@@ -466,10 +469,9 @@ describe('Overview filters', () => { // invariant
       'agent-teams/presets/1/summary', 'agent-teams/presets/2/summary'])
     expect(within(needsYouList()).getAllByRole('listitem')).toHaveLength(2)
     expect(teamCards()).toHaveLength(2)
-    expect(note()).not.toBeInTheDocument()
   })
 
-  it('a Repository filter reads only the owning team, with one filtered request, and narrows Needs you and the team cards', async () => {
+  it('a Repository filter reads only the owning team, with one filtered request, and narrows Needs you and the team rows', async () => {
     const { requests } = serveFilters((id, query) => {
       expect(query.toString()).toBe('scope_id=8')
       return jsonResponse(mine(id))
@@ -484,9 +486,8 @@ describe('Overview filters', () => { // invariant
     expect(list.getByRole('link', { name: /Open #47/ })).toHaveAttribute('href', '/work/9')
     expect(list.queryByRole('link', { name: /Open #937/ })).not.toBeInTheDocument()
     expect(teamCards()).toHaveLength(1)
-    expect(within(teamCards()[0]).getByRole('link', { name: 'Release crew' })).toBeInTheDocument()
+    expect(within(teamCards()[0]).getByRole('link', { name: 'Release crew' })).toHaveAttribute('href', '/teams/1')
     expect(screen.queryByRole('link', { name: 'Second crew' })).not.toBeInTheDocument()
-    expect(note()).toBeInTheDocument()
   })
 
   it('an Assigned-harness filter keeps the teams with a slot of that harness and sends the provider', async () => {
@@ -501,7 +502,7 @@ describe('Overview filters', () => { // invariant
     expect(screen.queryByRole('link', { name: 'Second crew' })).not.toBeInTheDocument()
   })
 
-  it('a harness that no team has shows no team and no request, not a stale unfiltered card', async () => {
+  it('a harness that no team has shows no team and no request, not a stale unfiltered row', async () => {
     const { requests } = serveFilters(() => jsonResponse(summary()))
     await open('/?provider=antigravity-cli')
     expect(summaryReads(requests)).toEqual([])
@@ -611,20 +612,6 @@ describe('Overview filters', () => { // invariant
 
 
 
-it('shows the paused intake reason and operator beside the running team on Overview', async () => { // invariant
-  serve({
-    presets: [{ ...preset(1, 'Release crew', true), dispatch_paused: true,
-      dispatch_pause_reason: 'Drain for checkpoint', dispatch_paused_by: 'operator' }],
-    summaries: { 1: summary() },
-    overview: overviewWith({}),
-  })
-  await open()
-  const card = screen.getByRole('region', { name: 'Team summary: Release crew' })
-  expect(within(card).getByText('Dispatch paused')).toBeInTheDocument()
-  expect(within(card).getByText(/Drain for checkpoint.*Set by Operator/)).toBeInTheDocument()
-  expect(within(card).getByText('Running')).toBeInTheDocument()
-})
-
 // #1647 part 2: one compact row for each team. The rows say what the reads establish and never show unknown as zero.
 describe('team rows', () => { // invariant
   it('words each team by what is known: a readable backlog, an unreadable one, no campaign, a failed read, a stale read, and attention only above 0', async () => {
@@ -633,7 +620,7 @@ describe('team rows', () => { // invariant
     const attention = [{ code: 'human_review' as const }, { code: 'team_idle' as const }]
     const summaries: Record<number, AgentTeamSummary | null> = {
       1: summary({ campaign: known, attention }),
-      2: summary({ campaign: unreadable }),
+      2: summary({ campaign: unreadable, coverage_complete: false }),
       3: summary({ campaign: undefined }),
       4: null,
     }
@@ -659,6 +646,9 @@ describe('team rows', () => { // invariant
     expect(rows[1]).toHaveTextContent('6 of 9 known items done · 2 under way')
     expect(rows[1]).toHaveTextContent('backlog unknown')
     expect(rows[1]).not.toHaveTextContent('need attention')
+    // A summary that did not read every item says so, as the team card did.
+    expect(rows[1]).toHaveTextContent('This summary may be incomplete: Synth City did not read every item.')
+    expect(rows[0]).not.toHaveTextContent('may be incomplete')
     expect(rows[2]).toHaveTextContent('No active campaign')
     expect(rows[2]).not.toHaveTextContent('need attention')
     expect(rows[3]).toHaveTextContent('Could not be read')
@@ -674,3 +664,41 @@ describe('team rows', () => { // invariant
     expect(rows[1]).not.toHaveTextContent('out of date')
   })
 })
+
+// #1647 part 3b: the link to the finished campaigns stays on the Overview when the Progress section and the team cards go. Work
+// filters one team at a time, so each team with finished campaigns has its own link, and the page filters stay on it.
+describe('finished campaigns', () => {
+  const crew = (id: number, name: string, provider?: string): AgentTeamPreset => ({
+    ...preset(id, name, true),
+    slots: provider ? [{ id: id * 10, display_name: `${name} slot`, provider } as unknown as AgentTeamPreset['slots'][number]] : [],
+  })
+  const finished = (count: number) => summary({ campaign: { ...emptyCampaign, campaign_status: 'finished', finished_campaign_count: count } })
+  const paragraph = () => screen.getByTestId('finished-campaigns')
+
+  it("links one finished campaign to its own team's finished work", async () => {
+    serve({ presets: [crew(1, 'Release crew')], summaries: { 1: finished(1) }, overview: overviewWith({}) })
+    await open()
+    expect(within(paragraph()).getByRole('link', { name: '1 finished campaign ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
+  })
+
+  it('keeps the page filters on the link', async () => {
+    serve({ presets: [crew(1, 'Release crew', 'codex-cli')], summaries: { 1: finished(2) }, overview: overviewWith({}) })
+    await open('/?provider=codex-cli')
+    expect(within(paragraph()).getByRole('link', { name: '2 finished campaigns ›' }))
+      .toHaveAttribute('href', '/work?team_id=1&provider=codex-cli&category=finished')
+  })
+
+  it('gives each team with finished campaigns its own link, and none to a team without one', async () => {
+    serve({
+      presets: [crew(1, 'team-1'), crew(2, 'team-2'), crew(3, 'team-3')],
+      summaries: { 1: finished(2), 2: finished(0), 3: finished(1) }, overview: overviewWith({}),
+    })
+    await open()
+    const links = within(paragraph())
+    expect(paragraph()).toHaveTextContent('3 finished campaigns:')
+    expect(links.getByRole('link', { name: 'team-1 ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
+    expect(links.getByRole('link', { name: 'team-3 ›' })).toHaveAttribute('href', '/work?team_id=3&category=finished')
+    expect(links.queryByRole('link', { name: 'team-2 ›' })).not.toBeInTheDocument()
+  })
+})
+
