@@ -310,31 +310,55 @@ async def test_past_triage_states_refuse_before_github(client, db, difficulty_wo
     assert w.remote.authorization == []
 
 
-@pytest.mark.parametrize(("change_after_read", "error"), [
+@pytest.mark.parametrize(("authority_change", "before_write_error"), [
     ("session_ended", "leader_unavailable"),
     ("hold_placed", "operator_hold"),
 ])
+@pytest.mark.parametrize("phase", ["read", "write"])
 @pytest.mark.invariant
-async def test_difficulty_rechecks_authority_and_hold_after_github_read(
-    client, difficulty_world, monkeypatch, change_after_read, error,
+async def test_difficulty_handles_authority_change_during_github_io(
+    client, db, difficulty_world, monkeypatch, authority_change, before_write_error, phase,
 ):
     w = difficulty_world
-    read_finished = False
+    leader_id = w.leader.id
+    authority_changed = False
 
-    def finish_read():
-        nonlocal read_finished
-        read_finished = True
+    def change_authority():
+        nonlocal authority_changed
+        authority_changed = True
 
-    w.remote.on_read = finish_read
-    if change_after_read == "session_ended":
-        monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: not read_finished)
+    if phase == "read":
+        w.remote.on_read = change_authority
     else:
-        monkeypatch.setattr(difficulty_service, "hold_code", lambda: "operator_hold" if read_finished else None)
+        update_labels = github_client.update_issue_difficulty_labels
+
+        async def change_authority_after_write(*args, **kwargs):
+            await update_labels(*args, **kwargs)
+            change_authority()
+
+        monkeypatch.setattr(github_client, "update_issue_difficulty_labels", change_authority_after_write)
+
+    if authority_change == "session_ended":
+        monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: not authority_changed)
+    else:
+        monkeypatch.setattr(difficulty_service, "hold_code", lambda: "operator_hold" if authority_changed else None)
 
     result = await write(client, w.mail_path, w.leader_headers, "medium")
-    assert result.status_code == 409 and result.json()["detail"] == error
-    assert read_finished and w.writes == []
-    assert w.labels == {"bug", "ready"}
+    assert authority_changed
+    if phase == "read":
+        assert result.status_code == 409 and result.json()["detail"] == before_write_error
+        assert w.writes == [] and w.labels == {"bug", "ready"}
+    else:
+        assert result.status_code == 502 and result.json()["detail"] == "difficulty_write_uncertain"
+        assert w.writes == [("add", ["difficulty:medium"])]
+        assert w.labels == {"bug", "ready", "difficulty:medium"}
+        await db.refresh(w.item)
+        assert w.item.issue_difficulty == "medium"
+        assert w.item.issue_difficulty_provenance is None
+        event = (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "issue_difficulty_changed",
+        ))).one()
+        assert event.action_outcome == "uncertain" and event.actor_member_id == leader_id
 
 
 @pytest.mark.invariant

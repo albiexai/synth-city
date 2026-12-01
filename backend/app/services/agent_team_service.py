@@ -861,9 +861,7 @@ class AgentTeamService:
             slot.workspace_trust_status = "pending" if provision_trust else None
             slot.workspace_trust_target = None
         binding_path = slot.repo_path
-        updated_at = datetime.utcnow()
-        slot.updated_at = updated_at
-        preset.updated_at = updated_at
+        slot.updated_at = preset.updated_at = datetime.utcnow()
         await db.commit()
 
         if provision_trust:
@@ -876,7 +874,6 @@ class AgentTeamService:
                     AgentTeamSlot.id == slot_id,
                     AgentTeamSlot.provider == candidate_provider,
                     AgentTeamSlot.repo_path == binding_path,
-                    AgentTeamSlot.updated_at == updated_at,
                     AgentTeamSlot.workspace_trust_status == "pending",
                 )
                 .values(

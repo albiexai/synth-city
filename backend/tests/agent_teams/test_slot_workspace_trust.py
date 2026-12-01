@@ -366,7 +366,14 @@ async def test_duplicate_codex_slot_prepares_trust_and_retries_a_distinct_dispat
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_slot_trust_provisioning_allows_a_second_binding_to_commit(tmp_path, integrated_helper, helper, monkeypatch):
+@pytest.mark.parametrize(("change_binding", "slow_failure"), [
+    (True, False),
+    (False, False),
+    (False, True),
+], ids=["new-binding", "rename-ready", "rename-failed"])
+async def test_slot_trust_provisioning_allows_a_second_update_to_commit(
+    tmp_path, integrated_helper, helper, monkeypatch, change_binding, slow_failure,
+):
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{tmp_path / 'slot-trust.db'}", connect_args={"timeout": 0.2},
     )
@@ -383,6 +390,8 @@ async def test_slot_trust_provisioning_allows_a_second_binding_to_commit(tmp_pat
         if folder == str(slow_path):
             loop.call_soon_threadsafe(paused.set)
             assert resume.wait(timeout=5)
+            if slow_failure:
+                raise helper.AgentConfigError()
         if folder == str(newer_path):
             raise helper.AgentConfigError()
         return True
@@ -407,16 +416,24 @@ async def test_slot_trust_provisioning_allows_a_second_binding_to_commit(tmp_pat
                     assert current is not None
                     pending_binding = (current.repo_path, current.workspace_trust_status)
                     await writer.rollback()
-                    newer = await agent_team_service.update_slot(
-                        writer, slot_id, AgentTeamSlotUpdate(repo_path=str(newer_path)),
+                    update_request = (
+                        AgentTeamSlotUpdate(repo_path=str(newer_path)) if change_binding
+                        else AgentTeamSlotUpdate(display_name="Renamed")
                     )
+                    newer = await agent_team_service.update_slot(writer, slot_id, update_request)
             finally:
                 resume.set()
                 first = await request
 
             assert pending_binding == (str(slow_path), "pending")
-            assert newer.slots[0].workspace_trust_status == "failed"
-            assert first.slots[0].repo_path == str(newer_path)
-            assert first.slots[0].workspace_trust_status == "failed"
+            if change_binding:
+                assert newer.slots[0].workspace_trust_status == "failed"
+                assert first.slots[0].repo_path == str(newer_path)
+                assert first.slots[0].workspace_trust_status == "failed"
+            else:
+                assert newer.slots[0].workspace_trust_status == "pending"
+                assert first.slots[0].display_name == "Renamed"
+                assert first.slots[0].repo_path == str(slow_path)
+                assert first.slots[0].workspace_trust_status == ("failed" if slow_failure else "ready")
     finally:
         await engine.dispose()

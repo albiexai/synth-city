@@ -112,8 +112,8 @@ async def _issue_peers(db: AsyncSession, owner: str, repo: str, number: int, url
 
 
 async def _record_result(
-    db: AsyncSession, item_id: int, peers: list[GithubWorkItem], actor: dict,
-    proof: IssueDifficultyProvenance, previous: set[str], *, uncertain: bool,
+    db: AsyncSession, item_id: int | None, peers: list[GithubWorkItem], actor: dict,
+    proof: IssueDifficultyProvenance, previous: set[str], *, uncertain: bool, context_changed: bool = False,
 ) -> None:
     confirmed_at = datetime.utcnow()
     confirmed_proof = {**proof.model_dump(), "confirmed_at": confirmed_at.isoformat()}
@@ -122,11 +122,16 @@ async def _record_result(
         if not uncertain:
             peer.issue_difficulty = proof.difficulty
     before = difficulty_from_labels(previous) or "unset"
+    if context_changed:
+        reason = f"Factory context changed while GitHub handled the change from {before} to {proof.difficulty}."
+    elif uncertain:
+        reason = f"GitHub could not confirm the change from {before} to {proof.difficulty}."
+    else:
+        reason = f"Difficulty changed from {before} to {proof.difficulty}."
     await audit.record_event(
         db, event_kind="issue_difficulty_changed", source="issue_difficulty", occurred_at=confirmed_at,
         item_id=item_id, actor=actor, action_outcome="uncertain" if uncertain else "applied",
-        sanitized_reason=(f"GitHub could not confirm the change from {before} to {proof.difficulty}."
-                          if uncertain else f"Difficulty changed from {before} to {proof.difficulty}."),
+        sanitized_reason=reason,
     )
 
 
@@ -227,18 +232,30 @@ async def set_issue_difficulty(
             uncertain = True
 
         async with db.begin():
-            actor = await authorize()
+            # The actor was authorized before the write. A later refusal cannot undo it.
+            context_changed = False
+            try:
+                await authorize()
+            except CoordinationError:
+                context_changed = True
             peers = await _issue_peers(db, owner, repo, number, url)
-            # A newer confirmed operation must retain its provenance.
             if any(
                 peer.issue_difficulty_provenance and peer.issue_difficulty_provenance != proofs.get(peer.id)
                 for peer in peers
             ):
-                raise CoordinationError("difficulty_write_uncertain", 502)
+                # Keep the newer operation's observation and proof, but audit this attempt too.
+                peers = []
+                context_changed = True
             if observed is not None:
                 for peer in peers:
                     observe_issue_difficulty(peer, observed)
-            await _record_result(db, work_item_id, peers, actor, proof, previous, uncertain=uncertain)
+            uncertain = uncertain or context_changed
+            audit_item_id: int | None = work_item_id
+            if context_changed:
+                audit_item_id = await db.scalar(select(GithubWorkItem.id).where(GithubWorkItem.id == work_item_id))
+            await _record_result(
+                db, audit_item_id, peers, actor, proof, previous, uncertain=uncertain, context_changed=context_changed,
+            )
 
         if uncertain:
             raise CoordinationError("difficulty_write_uncertain", 502)
