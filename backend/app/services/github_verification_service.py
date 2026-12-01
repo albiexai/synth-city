@@ -6,7 +6,7 @@ import hmac
 import logging
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 
 import httpx
@@ -1831,39 +1831,58 @@ class GithubVerificationService:
         discard a stale CI warning. ``statuses`` limits which revisions this caller
         may settle. A failed read is isolated to the item.
         """
-        item_id = item.id
+        item_state = inspect(item)
+        (item_id,) = item_state.identity  # ORM identity remains available after rollback.
+        settlement_started = False
+
+        def mark_settlement_started() -> None:
+            nonlocal settlement_started
+            settlement_started = True
+
         try:
-            if item.dispatch_status not in ("dispatched", "verifying") or item.active_scope_revision <= 0:
+            if item_state.expired_attributes:
+                await db.refresh(item)
+            if inspect(scope).expired_attributes:
+                await db.refresh(scope)
+            _, nonce, revision_number, status, phase = self._state_snapshot(item)
+            pr_number, base_ref = item.pr_number, item.dispatch_base_ref
+            if status not in ("dispatched", "verifying") or revision_number <= 0 or pr_number is None:
                 return
+            owner, repo = scope.repo_owner, scope.repo_name
             # The current revision by number, in one of the caller's states (#1080: a completed one too).
             revision = await db.scalar(select(GithubAttemptScopeRevision).where(
-                GithubAttemptScopeRevision.work_item_id == item.id,
-                GithubAttemptScopeRevision.dispatch_nonce == item.dispatch_nonce,
-                GithubAttemptScopeRevision.revision == item.active_scope_revision,
+                GithubAttemptScopeRevision.work_item_id == item_id,
+                GithubAttemptScopeRevision.dispatch_nonce == nonce,
+                GithubAttemptScopeRevision.revision == revision_number,
             ).execution_options(populate_existing=True))
             if (revision is None or revision.status not in statuses or revision.phase != "implementation"
-                    or item.attempt_phase != revision.phase):
+                    or phase != revision.phase):
                 return
-            pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
+            pull = await client.get_pull(owner, repo, int(pr_number))
             if self._classify_pull(pull) != "merged" or pull.get("merged") is not True:
                 head = self._head_sha(pull)
                 if required_ci_attention.stale_for_head(item, head):
                     await self._verify_settled_pull(scope, item, client, pull)
+                    settlement_started = True
                     await self._clear_stale_ci_signal(db, scope, item, head)
                 return
             expected_base = await self.normalize_base_ref(
-                scope, client, token=None, base_ref=item.dispatch_base_ref)
+                scope, client, token=None, base_ref=base_ref)
             self._verify_pull_identity(pull, scope, item, expected_base=expected_base)
-            await self._settle_merged_submitted(db, scope, item, client, revision, pull, source=source)
-        except TerminalRevisionContextChanged:
-            await db.rollback()
-            await db.refresh(scope)
+            await self._settle_merged_submitted(
+                db, scope, item, client, revision, pull, source=source, before_write=mark_settlement_started)
+        except TerminalRevisionContextChanged as caught_error:
+            await recover_session(db, caught_error, discard=True)
             logger.info("Terminal attempt changed; no merge transition recorded")
         except Exception as caught_error:
-            await recover_session(db, caught_error, discard=True)
+            # A failed observation can leave unrelated poll writes in a usable transaction.
+            await recover_session(db, caught_error, discard=settlement_started)
             logger.warning("Merged-PR check failed for work item %s; the item stays as it is", item_id,
                            exc_info=True)
-            await db.refresh(scope)
+            for row in (scope, item):
+                state = inspect(row)
+                if state.persistent and state.expired_attributes:
+                    await db.refresh(row)
 
     async def _settled_revision(
         self, db: AsyncSession, item: GithubWorkItem,
@@ -2313,6 +2332,7 @@ class GithubVerificationService:
         pull: dict,
         *,
         source: str,
+        before_write: Callable[[], None] | None = None,
     ) -> None:
         """A PR merged while a revision is active, submitted or positively settled: settle only at a head someone
         submitted or accepted.
@@ -2350,6 +2370,8 @@ class GithubVerificationService:
             return
         # The terminal writer first: it claims the loaded item identity, and nothing else can commit until this
         # transaction ends. Then the context the decision was made on must be unchanged.
+        if before_write is not None:
+            before_write()
         await lock_terminal_transition(db, item)
         await db.refresh(item)
         await db.refresh(scope)
