@@ -102,6 +102,22 @@ async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(
     if other_groups:
         os.chown(home / "CLAUDE.md", -1, other_groups[0])
     shared_gid = (home / "CLAUDE.md").stat().st_gid
+    # V1's sixth review: the replacement keeps the old access ACL exactly, and gains none from a folder default
+    import struct
+
+    def acl(*entries):
+        return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, uid) for tag, perm, uid in entries)
+
+    named = acl((0x01, 6, 0xFFFFFFFF), (0x02, 4, os.getuid() + 1), (0x04, 4, 0xFFFFFFFF), (0x10, 4, 0xFFFFFFFF),
+                (0x20, 0, 0xFFFFFFFF))
+    try:
+        os.setxattr(home / "CLAUDE.md", "system.posix_acl_access", named)
+        inherited = acl((0x01, 7, 0xFFFFFFFF), (0x02, 5, os.getuid() + 1), (0x04, 5, 0xFFFFFFFF), (0x10, 5, 0xFFFFFFFF),
+                        (0x20, 0, 0xFFFFFFFF))
+        os.setxattr(home, "system.posix_acl_default", inherited)  # a new inode in home would inherit it
+        acls = True
+    except OSError:
+        acls = False  # no ACL support on this filesystem
     manifest = {"created_at": "2026-12-01T00:00:00", "platform": "linux", "scope": "user", "contents": {"skills": [
         {"name": name, "path": name, "has_package_json": True, "has_install_script": True}
         for name in ("ok", "../../outside-skill", "linked", "a/b", ".")]}}
@@ -155,6 +171,10 @@ async def test_a_crafted_backup_restores_inside_the_target_and_skips_the_escape(
     # V1 review: a project backup with no chosen project restores nothing, never into the home directory
     assert not no_project.success and no_project.message.startswith("project_path_required")
     assert (tmp_path / "linked-settings.json").read_text() == "outside\n"
+    if acls:
+        assert os.getxattr(home / "CLAUDE.md", "system.posix_acl_access") == named
+        with pytest.raises(OSError):
+            os.getxattr(home / ".claude.json", "system.posix_acl_access")  # had none, inherits none
     claude_md = (home / "CLAUDE.md").stat()
     assert (claude_md.st_mode & 0o777, claude_md.st_gid) == (0o640, shared_gid)
     assert not any((home / "real-project").iterdir())

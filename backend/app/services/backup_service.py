@@ -141,6 +141,38 @@ class RestoreRoot:
         os.close(self.fd)
 
 
+_ACCESS_ACL = "system.posix_acl_access"
+
+
+def _read_access_acl(dir_fd: int, name: str) -> Optional[bytes]:
+    """The existing file's POSIX access ACL, or None when it has none or the platform has no ACLs."""
+    if not hasattr(os, "getxattr"):
+        return None
+    fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+    try:
+        return os.getxattr(fd, _ACCESS_ACL)
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA), errno.ENOTSUP, errno.EOPNOTSUPP):
+            return None
+        raise
+    finally:
+        os.close(fd)
+
+
+def _set_access_acl(fd: int, acl: Optional[bytes]) -> None:
+    """Give the open file exactly ``acl``: copy it, or remove an inherited one when the old file had none."""
+    if not hasattr(os, "setxattr"):
+        return
+    if acl is not None:
+        os.setxattr(fd, _ACCESS_ACL, acl)
+        return
+    try:
+        os.removexattr(fd, _ACCESS_ACL)
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA), errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+
+
 def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
     """Write one restored file through verified directory handles (#1739 review, CodeQL alerts 24 and 25).
 
@@ -169,8 +201,10 @@ def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
             existing = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             existing = None
+        acl = None
         if existing is not None and stat.S_ISREG(existing.st_mode):
             mode, owner = existing.st_mode & 0o777, (existing.st_uid, existing.st_gid)
+            acl = _read_access_acl(fd, name)
         else:
             mode, owner = 0o600, None
         temporary = f".{name}.synth-city-restore-{os.getpid()}-{os.urandom(4).hex()}"
@@ -182,6 +216,10 @@ def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
                     if (current.st_uid, current.st_gid) != owner:
                         os.fchown(handle.fileno(), *owner)  # PermissionError: the original is kept (below)
                 os.fchmod(handle.fileno(), mode)
+                # The replacement gets exactly the old access ACL, or none: an ACL inherited from the folder's
+                # default could grant named users or groups more than before (#1739 V1 review). A failure keeps the
+                # original file and reports the member as skipped.
+                _set_access_acl(handle.fileno(), acl)
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
