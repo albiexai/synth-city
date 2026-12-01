@@ -111,8 +111,8 @@ def _requests(campaign_id: int):
     return select(MailMessage).where(
         MailMessage.kind.in_(("context_request", "message")), MailMessage.thread_root_id.is_(None),
         MailMessage.sender_type == "system", MailMessage.delivery_key.startswith(KEY_PREFIX),
-        MailMessage.payload["kind"].as_string() == "campaign_ask",
-        MailMessage.payload["campaign_id"].as_integer() == campaign_id).order_by(MailMessage.id)
+        MailMessage.indexed_payload_key("kind").as_string() == "campaign_ask",
+        MailMessage.indexed_payload_key("campaign_id").as_integer() == campaign_id).order_by(MailMessage.id)
 
 
 async def read_pinned_snapshot(db: AsyncSession, campaign_id: int, version_id: int) -> PinnedCampaignSnapshot:
@@ -378,8 +378,8 @@ async def frozen_lesson_mail(db, version: CampaignSnapshot, request_ids: list[in
         select(MailMessage).where(
             MailMessage.thread_root_id.in_(list(roots)), MailMessage.sender_type == "system",
             MailMessage.delivery_key.startswith(LESSON_KEY_PREFIX), MailMessage.created_at <= cutoff,
-            MailMessage.payload["kind"].as_string() == "campaign_ask_lesson",
-            MailMessage.payload["campaign_id"].as_integer() == version.campaign_id,
+            MailMessage.indexed_payload_key("kind").as_string() == "campaign_ask_lesson",
+            MailMessage.indexed_payload_key("campaign_id").as_integer() == version.campaign_id,
         ).order_by(MailMessage.id))
     suggestions = [snapshots.FrozenLessonSuggestion(id=lesson.id, text=lesson.body_markdown) for lesson in lessons]
     return suggestions, views

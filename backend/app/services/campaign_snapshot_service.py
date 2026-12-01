@@ -1505,8 +1505,8 @@ async def _pr_sizes(db, campaign: Campaign, merged: dict[str, datetime],
 def _not_an_ask(campaign_id: int):
     """Neither one of the campaign's own asks (#1260) nor a message in an ask's thread: asking about a campaign must
     not change the Mail it measures (Supervisor decision, #1454)."""
-    asks = select(MailMessage.id).where(MailMessage.payload["kind"].as_string() == "campaign_ask",
-                                        MailMessage.payload["campaign_id"].as_integer() == campaign_id)
+    asks = select(MailMessage.id).where(MailMessage.indexed_payload_key("kind").as_string() == "campaign_ask",
+                                        MailMessage.indexed_payload_key("campaign_id").as_integer() == campaign_id)
     return and_(MailMessage.id.not_in(asks), or_(MailMessage.thread_root_id.is_(None),
                                                  MailMessage.thread_root_id.not_in(asks)))
 
