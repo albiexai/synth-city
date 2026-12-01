@@ -16,7 +16,7 @@ from app.database import get_db
 from app.models.provider_operations_schemas import ProviderOperations
 from app.services import provider_operations_service
 
-from app.models.schemas import CLIExecuteRequest, CLIResult
+from app.models.schemas import CLIResult
 from app.services.cli_executor import ProviderCLIExecutor
 from app.services.claude_install_version import UNKNOWN, read_installed_version
 from app.services.codex_history_service import CodexHistoryService
@@ -487,29 +487,6 @@ def _parse_codex_feature_rows(stdout: str) -> list[dict[str, Any]]:
             "enabled": enabled_token == "true",
         })
     return rows
-
-
-@router.post("/providers/{provider_id}/cli", response_model=CLIResult)
-def execute_provider_cli(provider_id: str, request: CLIExecuteRequest):
-    provider = _get_provider_or_404(provider_id)
-    executor = ProviderCLIExecutor(provider.id)
-
-    if not executor.validate_command(request.command):
-        raise _provider_error(
-            400,
-            "command_not_allowed",
-            (
-                f"Command '{request.command}' is not allowed. "
-                f"Allowed commands: {', '.join(executor.ALLOWED_COMMANDS)}"
-            ),
-            provider_id=provider.id,
-            operation=f"cli:{request.command}",
-        )
-
-    _require_provider_binary(executor, f"cli:{request.command}")
-
-    result = executor.execute(request.command, request.args)
-    return CLIResult(**_redact_cli_result(result))
 
 
 @router.get("/providers/{provider_id}/doctor")
