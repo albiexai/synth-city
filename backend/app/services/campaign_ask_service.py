@@ -466,7 +466,8 @@ async def _views(db, campaign: Campaign, requests: list[MailMessage], client=Non
             id=request.id, campaign_id=campaign.id, role=payload["role"], agent_key=payload["agent_key"],
             agent_label=payload["agent_key"] if referenced is None else await _label(db, payload),
             status="superseded" if request.request_status == "superseded" else "answered" if reply is not None else "open",
-            kind="finish" if request.id in finish_ids else "director", director_question=question,
+            kind="finish" if request.id in finish_ids else "director", role_question=_role_question(request.body_markdown),
+            director_question=question,
             created_at=request.created_at, referenced_version_id=payload["snapshot_version_id"],
             page_link=page_link(campaign.id, payload["snapshot_version_id"]),
             referenced_version=payload["snapshot_version"], calculation_version=payload["calculation_version"],
@@ -480,6 +481,14 @@ async def _views(db, campaign: Campaign, requests: list[MailMessage], client=Non
                 id=lesson.id, text=lesson.body_markdown, created_at=lesson.created_at,
                 snapshot_version_id=payload["snapshot_version_id"])))
     return views
+
+
+def _role_question(body: str) -> str | None:
+    """The standard question that the request stored, and nothing else of its body (#1575). The Director's own text is
+    appended after it, so the first heading is the standard one. An older body without the heading gives None."""
+    _, found, rest = body.partition("**Question**\n")
+    question = rest.partition("\n\n**The Director also asks**\n")[0].strip() if found else ""
+    return question or None
 
 
 async def _label(db, payload: dict) -> str:

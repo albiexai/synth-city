@@ -325,6 +325,11 @@ async def test_every_ask_is_listed_with_its_kind_and_a_late_reply_does_not_reope
     assert (listed[director.id].kind, listed[director.id].status) == ("director", "answered")
     assert listed[director.id].director_question == "How many tests did the campaign add?"
     assert {listed[request_id].kind for request_id in run.request_ids} == {"finish"}
+    # #1575: every ask shows the standard question that it stored, and only that section of its body.
+    assert listed[director.id].role_question == asks.ROLE_QUESTIONS["leader"]
+    assert all(listed[request_id].role_question == asks.ROLE_QUESTIONS[listed[request_id].role] for request_id in run.request_ids)
+    assert all("Key numbers" not in (view.role_question or "") and "Director" not in (view.role_question or "") for view in listed.values())
+    assert asks._role_question("A body in an older format, without the heading.") is None
     # The reply is kept, but the request stays closed: Record a lesson is not offered for it.
     assert listed[supervisor_finish].reply is not None and listed[supervisor_finish].status == "superseded"
     assert {listed[request_id].status for request_id in run.request_ids if request_id != supervisor_finish} == {"superseded"}

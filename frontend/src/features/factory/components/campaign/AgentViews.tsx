@@ -71,6 +71,9 @@ function AskBlock({ ask }: { ask: CampaignAsk }) {
         </section>
       )}
       <div className="text-muted-foreground"><Staleness ask={ask} /></div>
+      {ask.role_question && (
+        <p className="whitespace-pre-wrap wrap-anywhere"><span className="font-medium">Question: </span>{ask.role_question}</p>
+      )}
       {question && (
         <p className="whitespace-pre-wrap wrap-anywhere"><span className="font-medium">Director's question: </span>{question}</p>
       )}

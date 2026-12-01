@@ -2886,6 +2886,7 @@ class CampaignAskView(BaseModel):
     # is still in `reply`, but the request stays closed.
     status: Literal["open", "answered", "superseded"]
     kind: Literal["director", "finish"] = "director"  # a finish request is one of the campaign's finish run
+    role_question: str | None = None  # the standard question that the request stored for the role; None for an older format
     director_question: str | None
     created_at: datetime
     referenced_version_id: int

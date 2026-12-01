@@ -100,14 +100,15 @@ describe("the cards", () => { // invariant
 
   it("shows a Director question and the later finish lesson request of one Leader, each with its question and answer", async () => {
     const director = ask(20, "member:1", "L1", "leader", { kind: "director", created_at: "2026-11-28T07:11:00",
-      director_question: "How many tests did the campaign add?", reply: { ...LEADER.reply!, body: "Forty." } });
+      role_question: "Coordination and flow: what did the queue do?", director_question: "How many tests did the campaign add?", reply: { ...LEADER.reply!, body: "Forty." } });
     const finish = ask(21, "member:1", "L1", "leader", { kind: "finish", created_at: "2026-11-28T08:14:00",
-      reply: { ...LEADER.reply!, body: "The queue was the limit." } });
+      role_question: "Coordination and flow: what held items up?", reply: { ...LEADER.reply!, body: "The queue was the limit." } });
     serve([director, finish]);
     mount();
     const leader = await card("Leader's view");
     expect(within(await section()).getAllByRole("article")).toHaveLength(1);
-    for (const text of ["Your question", "How many tests did the campaign add?", "Forty.", "Finish lesson", "The queue was the limit."]) {
+    for (const text of ["Your question", "Question: Coordination and flow: what did the queue do?", "How many tests did the campaign add?", "Forty.",
+      "Finish lesson", "Question: Coordination and flow: what held items up?", "The queue was the limit."]) {
       expect(leader).toHaveTextContent(text);
     }
     expect(leader.textContent!.indexOf("Finish lesson")).toBeLessThan(leader.textContent!.indexOf("Your question"));
@@ -115,19 +116,24 @@ describe("the cards", () => { // invariant
 
   it("shows a request that the finish closed as closed, keeps a late reply, and offers no lesson for it", () => {
     const state = { error: null, refreshing: false, retrying: false, stopped: false, data: [
-      ask(30, "supervisor:6", "Supervisor", "supervisor", { kind: "finish", status: "superseded",
+      ask(30, "supervisor:6", "Supervisor", "supervisor", { kind: "finish", status: "superseded", role_question: "The factory and the process.",
         reply: { ...LEADER.reply!, body: "A process view after the freeze." } }),
       ask(31, "member:3", "V1", "verifier", { kind: "finish", status: "superseded", reply: null, created_at: "2026-11-28T08:00:00" }),
-      ask(32, "member:3", "V1", "verifier", { kind: "director", created_at: "2026-11-28T09:00:00" }),
+      ask(32, "member:3", "V1", "verifier", { kind: "director", created_at: "2026-11-28T09:00:00", director_question: null,
+        role_question: "Quality and rework: what was wrong in submissions?" }),
     ] };
     render(<MemoryRouter><AgentViews state={state} onRetry={() => undefined} wholeCampaign={false} onAsk={() => undefined}
       onLesson={() => undefined} supervisor /></MemoryRouter>);
     const supervisor = screen.getByRole("article", { name: "Supervisor's view" });
     expect(supervisor).toHaveTextContent("Closed · replied later");
     expect(supervisor).toHaveTextContent("A process view after the freeze.");
+    expect(supervisor).toHaveTextContent("Question: The factory and the process.");
     expect(within(supervisor).queryByRole("button", { name: /Record a lesson/ })).toBeNull();
     const verifier = screen.getByRole("article", { name: "V1's view" });
     expect(verifier).toHaveTextContent("Closed without a reply");
+    // A Director ask with no text of its own still shows the standard question that its request stored.
+    expect(verifier).toHaveTextContent("Question: Quality and rework: what was wrong in submissions?");
+    expect(verifier).not.toHaveTextContent("Director's question:");
     expect(within(verifier).getAllByRole("button", { name: /Record a lesson/ })).toHaveLength(1);
   });
 
