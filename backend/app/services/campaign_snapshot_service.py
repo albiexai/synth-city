@@ -20,7 +20,9 @@ for dispatch to the merge, or ``as_of`` while open, and before the first attempt
 differs from #1246's dispatch-to-merge median. One item's attempt windows are contiguous (each starts where the last
 ended), so their sum is the item's campaign time; the stage engine splits each into waiting on someone, process,
 active and an explicit unaccounted remainder, so the stages plus unaccounted equal item time. A member with no
-recorded attempt is unknown, never zero time.
+recorded attempt is unknown, never zero time. #1564 splits the unaccounted remainder by why it is unaccounted: the
+item's own evidence that couldn't be placed in an attempt, a recorder that wasn't recording yet, or no recorded
+interval. Evidence bound to no item (a team wait) never explains an item's time.
 """
 from __future__ import annotations
 
@@ -99,7 +101,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # row names its workflow file; a sample lists each unknown reason once; friction adds the median and the longest
 # decision wait
 # v15 (#1765): exact-head commit status timing and CI source provenance.
-CALCULATION_VERSION = "campaign-snapshot-v15"
+CALCULATION_VERSION = "campaign-snapshot-v16"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -194,6 +196,9 @@ class TimeWentSection(BaseModel):
     # #1565 audit A2: changes-required verdicts (exact-head and revision reviews) in the members' attempts, the rework
     # inside one attempt; None in versions before it and when no attempt is known
     changes_required: int | None = None
+    # #1564: the unaccounted time by reason; it sums to unaccounted_seconds. None in versions before it and when no
+    # attempt is known
+    unaccounted_by_reason: dict[str, float] | None = None
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
     _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
     _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
@@ -908,6 +913,46 @@ _LOST_GROUP = {source: "waiting" for source in ("dispatch", "decision", "effort"
     source: "active" for source in ("planning", "building", "approval_request")}
 
 
+def _unaccounted_by_reason(gapped: list[tuple[int, list[tuple[datetime, datetime]]]], lost: list,
+                           recorders: dict) -> dict[str, float]:
+    """#1564: each attempt's unaccounted spans by why they are unaccounted, summed exactly; the first rule that holds:
+
+    1. the item's own unattributed evidence covers the span: its reason (attempt_unproven, before_attempt_start, ...);
+    2. a recorder wasn't recording yet, or isn't installed: decision waits first, then check runs (the engine's group
+       precedence, waiting before process);
+    3. otherwise no recorded interval.
+    Evidence bound to no item (a team wait no attempt could take) never explains an item's time; it stays counted in
+    ``unattributed`` and its reason."""
+    from itertools import pairwise
+
+    from app.services.retro_stage_engine import exact_seconds
+
+    evidence: dict[int, list] = defaultdict(list)
+    for record in lost:
+        if record.item_id is not None and record.start is not None and record.end is not None \
+                and record.start < record.end:
+            evidence[record.item_id].append(record)
+    late: list[tuple[str, datetime | None]] = []  # the label, and when the recorder started (None: never)
+    for measure in ("decision_waits", "check_runs"):
+        entry = recorders.get(measure)
+        if entry is None or entry.started_at is None:
+            late.append((f"{measure}: {entry.reason if entry else 'recording_not_installed'}", None))
+        else:
+            late.append((f"{measure}: recording_started_late", _naive_utc(entry.started_at)))
+    sums: dict[str, Fraction] = defaultdict(Fraction)
+    for item_id, spans in gapped:
+        found = evidence.get(item_id, [])
+        for start, end in spans:
+            cuts = {start, end} | {t for record in found for t in (record.start, record.end) if start < t < end} | {
+                at for _, at in late if at is not None and start < at < end}
+            for left, right in pairwise(sorted(cuts)):
+                reason = next((record.reason for record in found if record.start <= left and right <= record.end),
+                              None) or next((label for label, at in late if at is None or right <= at),
+                                            "no_recorded_interval")
+                sums[reason] += exact_seconds(right - left)
+    return {reason: float(seconds) for reason, seconds in sorted(sums.items())}
+
+
 def _factory_time(attempt) -> tuple[Fraction, Fraction, int]:
     """#1497: the union of the attempt's factory-caused spans between dispatch and its limit, counted once, its time
     over that span, and how many spans it recorded there; exact, from recorded microseconds."""
@@ -981,12 +1026,14 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     stages: dict[tuple[str, str, str], list] = {}
     ranking_attempts = []
     wait_durations: list[float] = []
+    gapped: list[tuple[int, list[tuple[datetime, datetime]]]] = []  # #1564: each attempt's unaccounted spans
     placed_required_runs: Counter[RequiredRunKey] = Counter()
     for attempt in attempts:
         wait_durations.extend((span.end - span.start).total_seconds() for span in attempt.intervals
                               if _is_decision_wait(span))
         placed_required_runs.update(attempt.placed_required_runs)
         result = breakdown(attempt.window, attempt.intervals)
+        gapped.append((attempt.item_id, result.gaps))
         ranking_attempts.append(RankingAttempt(member_items[attempt.item_id], attempt.window, attempt.intervals, result))
         total, unaccounted, overlap = (total + result.total_seconds, unaccounted + result.unaccounted_seconds,
                                        overlap + result.overlap_seconds)
@@ -1039,7 +1086,8 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
                          coverage=group_coverage[g], basis=DISPATCH_BASIS if v[3] else None)
                 for (g, st, a), v in sorted(stages.items(), key=lambda kv: (GROUPS.index(kv[0][0]), kv[0][1:]))],
         coverage="unavailable" if not known else ("partial" if reasons else "full"), unknown_reasons=sorted(reasons),
-        changes_required=sum(a.changes_required for a in attempts) if known else None)
+        changes_required=sum(a.changes_required for a in attempts) if known else None,
+        unaccounted_by_reason=_unaccounted_by_reason(gapped, lost, recorders) if known else None)
     section._total_exact = total_exact if known else None
     section._factory_results = factory_results if known else None
     # The waiting denominator needs the whole population: every member timed, the membership read complete and no
