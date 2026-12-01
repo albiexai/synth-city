@@ -120,7 +120,7 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
         )}
       </Tile>
       <Tile name="Waits on a decision" figure={spoken(waits?.value == null ? null
-        : `${waits.value} waits${seconds?.value == null ? "" : `, ${formatDuration(seconds.value)}`}`, ["", waits?.coverage],
+        : `${waits.value} waits, ${seconds?.value == null ? "time unknown" : formatDuration(seconds.value)}`, ["", waits?.coverage],
         ["time", seconds?.value == null ? undefined : seconds.coverage])}>
         {friction === null ? none : (
           <>

@@ -386,6 +386,7 @@ describe("the five headline tiles", () => {
     await screen.findByRole("group", { name: "Headline" })
     expect(tile("Waits on a decision")).toHaveTextContent(/23/)
     expect(tile("Waits on a decision")).toHaveTextContent(/time unknown · wait attribution incomplete/)
+    expect(screen.getByRole("group", { name: "Waits on a decision: 23 waits, time unknown" })).toBeInTheDocument()
   })
 
   it("shows both friction tiles as unknown, never zero, for a version that has no friction section", async () => { // invariant
