@@ -1285,14 +1285,16 @@ describe("the campaign page for any project", () => {
   ] as [string, Record<string, unknown>, string | null, boolean][])("%s", async (_name, over, text, named) => {
     cleanup()
     resetFactoryReads()
-    open(tizonia(over))
+    open(tizonia(over), "/insights/retrospectives/41?tab=analysis")
     mount()
     await screen.findByRole("group", { name: "Headline" })
     const body = document.querySelector("main")!.textContent ?? ""
     if (text) expect(body).toContain(text)
     if (named) expect(body).toContain("tizonia/tizonia")
     expect(body).not.toMatch(MINE)
-    expect(screen.queryByRole("region", { name: "Repositories" })).not.toBeInTheDocument()
+    expect(screen.getByRole("link", { name: /^Analysis/ })).toHaveAttribute("aria-current", "page")
+    expect(screen.queryByRole("region", { name: "By repository" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("table")).not.toBeInTheDocument()
     // No section is only a heading: each has text of its own beyond its title.
     for (const section of document.querySelectorAll("main section[aria-labelledby]")) {
       const heading = section.querySelector("h3")?.textContent ?? ""

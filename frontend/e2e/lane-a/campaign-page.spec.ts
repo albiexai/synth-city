@@ -706,14 +706,27 @@ for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [
   })
 }
 
-// #1571 part 6: the tab strip and the CI page work by keyboard, with a visible focus mark, at 390 px.
+// #1571 part 6: the tab strip and the CI page work by keyboard, with a visible focus mark on the link that Enter activates, at 390 px.
+const tabTo = async (page: import('@playwright/test').Page, target: import('@playwright/test').Locator) => {
+  for (let presses = 0; presses < 80; presses++) {
+    if (await target.evaluate(element => element === document.activeElement)) break
+    await page.keyboard.press('Tab')
+  }
+  await expect(target, 'Tab reaches the link').toBeFocused()
+  const mark = await target.evaluate(element => {
+    const style = getComputedStyle(element)
+    return { outline: style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0, ring: style.boxShadow !== 'none' && style.boxShadow !== '' }
+  })
+  expect(mark.outline || mark.ring, 'the focused link shows a focus mark').toBe(true)
+  await expect(target).toBeInViewport()
+}
 test('@active at 390 px the tab strip and the CI page work by keyboard with visible focus', async ({ page }) => {
   await open(page, 390, 'dark', WITH_CI)
   await expectKeyboardReachable(page, page.getByRole('navigation', { name: 'Campaign sections' }), 3)
-  await tabLink(page, 'Details').focus()
+  await tabTo(page, tabLink(page, 'Details'))
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\?tab=details$/)
-  await page.getByRole('region', { name: 'CI' }).getByRole('link', { name: 'All CI checks ›' }).focus()
+  await tabTo(page, page.getByRole('region', { name: 'CI' }).getByRole('link', { name: 'All CI checks ›' }))
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci$/)
   await expect(page.getByRole('list', { name: 'Required checks' })).toBeVisible()
