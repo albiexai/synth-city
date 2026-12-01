@@ -49,6 +49,14 @@ def test_groups_and_unaccounted_add_up_to_the_window():
     assert sum(s.share_seconds for s in result.stages) == sum(result.groups.values())
 
 
+def test_the_unaccounted_spans_are_returned_and_add_up_to_the_unaccounted_time():
+    """#1564: the snapshot classes each uncovered span by its reason, so the engine returns the spans themselves."""
+    result = breakdown(_window(60), [_iv("active", "planning", "B3", 10, 20), _iv("process", "review", "V1", 30, 40),
+                                     _iv("process", "required_check", "e2e", 35, 45)])
+    assert result.gaps == [(T0, _at(10)), (_at(20), _at(30)), (_at(45), _at(60))]
+    assert sum((end - start).total_seconds() for start, end in result.gaps) == result.unaccounted_seconds == 35 * 60
+
+
 def test_an_open_attempt_ends_at_its_cutoff():
     """An attempt still open is measured to ``as_of``: an interval running past it is clipped, not dropped."""
     result = breakdown(_window(30), [_iv("process", "review", "V1", 20, 90)])
