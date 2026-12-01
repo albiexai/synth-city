@@ -67,15 +67,21 @@ export function OverviewPage() {
   );
   const needsReads = needsFilter ? needsStates : states;
   const summaries = needsReads.map((item) => item.data);
-  // #1256: each displayed team's live campaign (a read of recorded data only) and the health of each. One list read
-  // for each team, so a team past the first global page keeps its block (V1 review 489). They are read only after the
-  // overview itself loaded, so a failing overview stays one request. A failed or missing list adds no block.
-  const { states: liveStates, refresh: refreshLive } = useObservations<CampaignListResponse>(
-    state.data ? matching.map((preset) => `factory/campaigns?status=live&team_id=${preset.id}&limit=5`) : [],
+  // Read campaign health only after the Overview loads. The first campaign for each team is the newest.
+  const liveList = useObservation<CampaignListResponse>(
+    state.data && matching.length ? "factory/campaigns?limit=100&status=live" : null,
   );
   const liveByTeam = new Map<number, number>();
-  matching.forEach((preset, index) => {
-    const row = liveStates[index]?.data?.campaigns?.find((campaign) => campaign.team?.id === preset.id);
+  for (const campaign of liveList.data?.campaigns ?? []) {
+    if (campaign.team && !liveByTeam.has(campaign.team.id)) liveByTeam.set(campaign.team.id, campaign.id);
+  }
+  // A team missing from a truncated global page may have a live campaign on a later page (review 489).
+  const fallbackTeams = liveList.data?.has_more ? matching.filter((preset) => !liveByTeam.has(preset.id)) : [];
+  const { states: fallbackStates, refresh: refreshFallback } = useObservations<CampaignListResponse>(
+    fallbackTeams.map((preset) => `factory/campaigns?status=live&team_id=${preset.id}&limit=5`),
+  );
+  fallbackTeams.forEach((preset, index) => {
+    const row = fallbackStates[index]?.data?.campaigns?.find((campaign) => campaign.team?.id === preset.id);
     if (row) liveByTeam.set(preset.id, row.id);
   });
   const liveTeams = matching.filter((preset) => liveByTeam.has(preset.id));
@@ -105,7 +111,10 @@ export function OverviewPage() {
         </div>
         <Button
           variant="outline"
-          onClick={() => void Promise.all([state.refresh(), presetList.refresh(), refreshSummaries(), refreshNeeds(), refreshLive(), refreshHealth()])}
+          onClick={() => void Promise.all([
+            state.refresh(), presetList.refresh(), refreshSummaries(), refreshNeeds(),
+            liveList.refresh(), refreshFallback(), refreshHealth(),
+          ])}
         >
           Refresh
         </Button>
