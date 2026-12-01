@@ -1,15 +1,17 @@
 import type { CampaignCost, CampaignSnapshot, SnapshotMetric } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
+import { formatUsd } from "./campaignFormat";
 import { reasonsText, Unknown } from "./campaignReasons";
-import { Coverage, CostDetails, ItemTimeBands, Note } from "./CampaignMeasures";
+import { bandSummary, Coverage, CostDetails, ItemTimeBands, Note } from "./CampaignMeasures";
 import { Section } from "./SectionShell";
 
 // #1491 (#1253 piece 2): the five headline tiles of the live campaign page (design section 8). The page only shows
 // what the snapshot records. A number that is not recorded reads "unknown" with its reason, never zero.
 
-function Tile({ name, children }: { name: string; children: React.ReactNode }) {
+/** #1571 part 3: a tile is a group with one spoken name, "Merged against scope: 144 of 145, partial". */
+function Tile({ name, figure, children }: { name: string; figure: string; children: React.ReactNode }) {
   return (
-    <div className="min-w-0 space-y-1 rounded-lg border bg-card p-3">
+    <div role="group" aria-label={`${name}: ${figure}`} className="min-w-0 space-y-1 rounded-lg border bg-card p-3">
       <p className="text-xs font-medium text-muted-foreground">{name}</p>
       {children}
     </div>
@@ -21,6 +23,14 @@ const caveat = (metric: SnapshotMetric) =>
   metric.coverage === "full" ? "" : ` (${metric.coverage}${metric.unknown_count > 0 ? `, ${metric.unknown_count} unknown` : ""})`;
 
 const named = (snapshot: CampaignSnapshot, name: string) => snapshot.metrics.find((metric) => metric.name === name) ?? null;
+
+/**
+ * What a tile says aloud: its figure, or "unknown" (never zero), then the coverage of each part that is not full. A part
+ * after the first names itself ("time partial"), so the listener knows which number is partial.
+ */
+const spoken = (figure: string | null, ...parts: [label: string, coverage: string | undefined][]) =>
+  figure === null ? "unknown"
+    : [figure, ...parts.filter(([, coverage]) => coverage && coverage !== "full").map(([label, coverage]) => `${label} ${coverage}`.trim())].join(", ");
 
 /** A recorded count with its unknown outcomes: a partial count says how many are unknown. */
 const Count = ({ metric }: { metric: SnapshotMetric | null }) =>
@@ -48,7 +58,8 @@ function Merged({ snapshot }: { snapshot: CampaignSnapshot }) {
     closed?.value != null ? `${closed.value} closed without delivery${caveat(closed)}` : "closed without delivery: unknown",
   ].filter(Boolean);
   return (
-    <Tile name="Merged against scope">
+    <Tile name="Merged against scope" figure={spoken(merged?.value == null ? null
+      : `${merged.value} of ${scope?.value ?? "an unknown scope"}`, ["", merged?.coverage], ["scope", scope?.value == null ? undefined : scope.coverage])}>
       <Count metric={merged} />
       {merged?.value != null && (
         <span className="text-sm text-muted-foreground"> {scope?.value != null ? `of ${scope.value}` : "of an unknown scope"}</span>
@@ -64,11 +75,12 @@ function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
   const item = snapshot.item_time;
   const occupied = item?.bands.filter((row) => row.items > 0 || row.timed > 0) ?? [];
   return (
-    <Tile name="Item time, dispatch to merge">
+    <Tile name="Item time, dispatch to merge" figure={spoken(!item || occupied.length === 0 ? null : bandSummary(item), ["", item?.coverage],
+      ["some bands", item?.coverage === "full" ? occupied.find((row) => row.coverage !== "full")?.coverage : undefined])}>
       {!item || occupied.length === 0 ? (
         <Unknown reasons={item ? (item.unknown_reasons.length ? item.unknown_reasons : ["no_timed_items"]) : ["snapshot_without_item_time"]} />
       ) : (
-        <ItemTimeBands item={item} headline="text-lg" surface="tile" fallbackReasons={item.unknown_reasons} coverageBadge />
+        <ItemTimeBands item={item} headline="text-lg" surface="tile" fallbackReasons={item.unknown_reasons} coverageBadge collapse />
       )}
     </Tile>
   );
@@ -77,7 +89,7 @@ function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
 /** The cost headline (#1488) adds a ``cost`` section. Without it the tile reads unknown, with the reason. */
 function Cost({ cost, teamWide }: { cost: CampaignCost; teamWide: boolean }) {
   return (
-    <Tile name="Cost so far (API-equivalent)">
+    <Tile name="Cost so far (API-equivalent)" figure={spoken(cost.value_usd === null ? null : `about ${formatUsd(cost.value_usd)}`, ["", cost.coverage])}>
       <CostDetails cost={cost} headline="text-2xl" surface="tile" teamWide={teamWide} unknown={<Unknown reasons={cost.reasons} />} />
     </Tile>
   );
@@ -94,7 +106,8 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
   const spread = (sample: SnapshotMetric | null) => (sample?.value == null ? "unknown" : formatDuration(sample.value));
   return (
     <>
-      <Tile name="Hand merges">
+      <Tile name="Hand merges" figure={spoken(hand?.value == null ? null
+        : `${hand.value} of ${hand.sample_count} pull requests classified`, ["", hand?.coverage])}>
         {friction === null ? none : (
           <>
             <Count metric={hand} />
@@ -106,7 +119,9 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
           </>
         )}
       </Tile>
-      <Tile name="Waits on a decision">
+      <Tile name="Waits on a decision" figure={spoken(waits?.value == null ? null
+        : `${waits.value} waits, ${seconds?.value == null ? "time unknown" : formatDuration(seconds.value)}`, ["", waits?.coverage],
+        ["time", seconds?.value == null ? undefined : seconds.coverage])}>
         {friction === null ? none : (
           <>
             <Count metric={waits} />

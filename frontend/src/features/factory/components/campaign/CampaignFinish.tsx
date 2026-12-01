@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -17,13 +17,17 @@ import { MODAL_SIZES } from "@/lib/constants";
 import type { CampaignFinishState } from "@/types/factory";
 
 // #1502 (design §7): Synth City prompts when every member issue is finished; the Director finishes, after confirming
-// the open issues, which are frozen as open. The prompt is shown to everyone.
-export function FinishPrompt() {
+// the open issues, which are frozen as open. The prompt is shown to everyone. #1571 part 3: the Finish control sits in
+// the prompt (``children``), next to the words that ask for it.
+export function FinishPrompt({ children }: { children?: ReactNode }) {
   return (
-    <p role="status" aria-label="Ready to finish" className="rounded border border-primary/60 p-3 text-sm wrap-anywhere">
-      <strong>Every member issue is merged, closed, deferred or superseded.</strong> Finish the campaign to freeze its
-      retrospective.
-    </p>
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-primary/60 p-3 text-sm">
+      <p role="status" aria-label="Ready to finish" className="min-w-0 wrap-anywhere">
+        <strong>Every member issue is merged, closed, deferred or superseded.</strong> Finish the campaign to freeze its
+        retrospective.
+      </p>
+      {children}
+    </div>
   );
 }
 
@@ -101,7 +105,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
     <div className="space-y-2">
       {operatorTokenStored
         ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => void open()}>Finish campaign…</Button>
-        : <Button variant="outline" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
+        : <Button variant="ghost" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
       <AlertDialog open={preview !== null} onOpenChange={(next) => { if (!next) setPreview(null); }}>
         <AlertDialogContent className={MODAL_SIZES.SM}>
           <AlertDialogHeader>

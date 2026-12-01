@@ -327,6 +327,8 @@ describe("the five headline tiles", () => {
     const time = tile("Item time, dispatch to merge")
     expect(time).toHaveTextContent("38 min")
     expect(time).toHaveTextContent(/101-400 lines: unknown · delivery history missing · 0 of 1 timed/)
+    // #1571 part 3: one summary line gives each band's median or "unknown", and the details sit behind it.
+    expect(within(time).getByText("0-100 lines 38 min · 101-400 lines unknown").closest("details")).not.toHaveAttribute("open")
   })
 
   it("keeps every occupied band with its n and reason when no band has a timing", async () => { // invariant
@@ -373,6 +375,8 @@ describe("the five headline tiles", () => {
     expect(tile("Merged against scope")).toHaveTextContent(/1 closed without delivery \(partial, 2 unknown\)/)
     expect(tile("Merged against scope")).toHaveTextContent(/3 deferred(?! \()/) // a full count carries no note
     expect(tile("Waits on a decision")).toHaveTextContent(/6 h 48 min \(partial, 1 unknown\)/)
+    // The spoken name says which part is partial: the count is full, the time is not.
+    expect(screen.getByRole("group", { name: "Waits on a decision: 23 waits, 6 h 48 min, time partial" })).toBeInTheDocument()
   })
 
   it("says the wait time is unknown, with its reason, when the count is known and the duration is not", async () => { // invariant
@@ -382,6 +386,7 @@ describe("the five headline tiles", () => {
     await screen.findByRole("group", { name: "Headline" })
     expect(tile("Waits on a decision")).toHaveTextContent(/23/)
     expect(tile("Waits on a decision")).toHaveTextContent(/time unknown · wait attribution incomplete/)
+    expect(screen.getByRole("group", { name: "Waits on a decision: 23 waits, time unknown" })).toBeInTheDocument()
   })
 
   it("shows both friction tiles as unknown, never zero, for a version that has no friction section", async () => { // invariant
