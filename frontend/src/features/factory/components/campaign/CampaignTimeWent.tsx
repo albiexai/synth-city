@@ -1,7 +1,7 @@
 import { Fragment, useId } from "react";
 import { Link } from "react-router-dom";
 import type { HealthCoverage, SnapshotTimeWent, TimeWentStage } from "@/types/factory";
-import { actorText, isMemberActor, type ActorLabels } from "../../actorNames";
+import { actorText, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import { formatPercent } from "./campaignFormat";
@@ -31,8 +31,7 @@ function sentence(value: string) {
 }
 
 function actorLabel(actor: string, labels?: ActorLabels) {
-  if (isMemberActor(actor)) return actorText(actor, labels);
-  return ACTORS[actor] ?? (/^[a-z_]+$/.test(actor) ? sentence(actor) : actorText(actor));
+  return ACTORS[actor] ?? (/^[a-z_]+$/.test(actor) ? sentence(actor) : actorText(actor, labels));
 }
 
 function stageLabel(row: TimeWentStage, labels?: ActorLabels) {

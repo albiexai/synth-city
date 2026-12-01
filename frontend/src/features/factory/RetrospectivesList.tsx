@@ -42,10 +42,13 @@ function nameOf(selector: string) {
   return at < 0 ? { kind: 'selector', name: selector } : { kind: selector.slice(0, at), name: selector.slice(at + 1) }
 }
 
+/** The reasons of a measure: its list, else its single reason, else none. */
+const measureReasons = (measure: CampaignMeasure) => (measure.reasons?.length ? measure.reasons : measure.reason ? [measure.reason] : [])
+
 /** What a measure adds to its value: a partial number says how many outcomes are unknown and why. An unknown one says why. */
 function Note({ label, measure }: { label: string; measure: CampaignMeasure }) {
   const unknown = measure.unknown_count ?? 0
-  const reasons = reasonsText(measure.reasons?.length ? measure.reasons : measure.reason ? [measure.reason] : [])
+  const reasons = reasonsText(measureReasons(measure))
   if (measure.value === null) return <span className="block text-xs text-muted-foreground">{label}: unknown · {reasons}{unknown > 0 ? ` · ${unknown} unknown` : ''}</span>
   if (measure.coverage !== 'partial' && unknown === 0) return null
   return <span className="block text-xs text-muted-foreground">{label}: partial{unknown > 0 ? ` · ${unknown} unknown` : ''}{measure.reasons?.length ? ` · ${reasons}` : ''}</span>
@@ -58,7 +61,7 @@ function Merged({ merged, scope }: { merged: CampaignMeasure; scope: CampaignMea
     && (merged.unknown_count ?? 0) === (scope.unknown_count ?? 0) && merged.reasons?.join() === scope.reasons?.join()
   if (same) {
     // One line, with everything that the two measures share: all reasons, the coverage and the unknown count.
-    const shared = [reasonsText(merged.reasons?.length ? merged.reasons : merged.reason ? [merged.reason] : []),
+    const shared = [reasonsText(measureReasons(merged)),
       merged.coverage === 'partial' ? 'partial' : null, (merged.unknown_count ?? 0) > 0 ? `${merged.unknown_count} unknown` : null]
     return <span className="text-muted-foreground"><em>unknown</em> · {shared.filter(Boolean).join(' · ')}</span>
   }

@@ -17,7 +17,8 @@ import { ExternalActorsPage } from './features/agent-mail/ExternalActorsPage'
 import { AgentTeamsPage } from './features/agent-teams/AgentTeamsPage'
 import { RepositorySetupPage } from './features/factory/RepositorySetupPage'
 import { AuditMetricsPage } from './features/factory/AuditMetricsPanel'
-import { AuditAlias, InsightsIndexRedirect, InsightsPage, RetrospectivesTab } from './features/factory/InsightsPage'
+import { AuditAlias, InsightsIndexRedirect, InsightsPage } from './features/factory/InsightsPage'
+import { RetrospectivesList } from './features/factory/RetrospectivesList'
 import { CampaignPage } from './features/factory/pages/CampaignPage'
 import { NotFoundPage } from './components/shared/NotFoundPage'
 
@@ -38,7 +39,7 @@ function App() {
                 <Route path="audit" element={<AuditAlias />} />
                 <Route path="insights" element={<InsightsPage />}>
                   <Route index element={<InsightsIndexRedirect />} />
-                  <Route path="retrospectives" element={<RetrospectivesTab />} />
+                  <Route path="retrospectives" element={<RetrospectivesList />} />
                   <Route path="retrospectives/:campaignId" element={<CampaignPage />} />
                   <Route path="audit" element={<AuditMetricsPage />} />
                 </Route>

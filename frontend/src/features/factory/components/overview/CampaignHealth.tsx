@@ -61,7 +61,6 @@ export function CampaignHealth({
   campaignId,
   state,
 }: {
-  teamId: number; // the card passes it; the link follows the campaign, not the team
   campaignId: number;
   state: ReadState<CampaignHealthResponse>;
 }) {

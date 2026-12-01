@@ -171,7 +171,7 @@ function CampaignCard({ preset, summary, health }: { preset: AgentTeamPreset; su
           </ol>
         </div>
       )}
-      {health && <CampaignHealth teamId={preset.id} campaignId={health.campaignId} state={health.state} />}
+      {health && <CampaignHealth campaignId={health.campaignId} state={health.state} />}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dashed pt-3 text-sm">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-muted-foreground">Your decisions ahead:</span>

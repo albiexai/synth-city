@@ -84,13 +84,16 @@ export function OverviewPage() {
     const row = fallbackStates[index]?.data?.campaigns?.find((campaign) => campaign.team?.id === preset.id);
     if (row) liveByTeam.set(preset.id, row.id);
   });
-  const liveTeams = matching.filter((preset) => liveByTeam.has(preset.id));
+  const liveTeams = matching.flatMap((preset) => {
+    const campaignId = liveByTeam.get(preset.id);
+    return campaignId === undefined ? [] : [{ preset, campaignId }];
+  });
   const { states: healthStates, refresh: refreshHealth } = useObservations<CampaignHealthResponse>(
-    liveTeams.map((preset) => `factory/campaigns/${liveByTeam.get(preset.id)}/health`),
+    liveTeams.map(({ campaignId }) => `factory/campaigns/${campaignId}/health`),
   );
   const health: Record<number, CampaignHealthRead> = {};
-  liveTeams.forEach((preset, index) => {
-    health[preset.id] = { campaignId: liveByTeam.get(preset.id)!, state: healthStates[index] };
+  liveTeams.forEach(({ preset, campaignId }, index) => {
+    health[preset.id] = { campaignId, state: healthStates[index] };
   });
   const rows = needsYouRows(matching, summaries);
   const summariesLoading =
