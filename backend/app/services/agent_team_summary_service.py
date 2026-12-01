@@ -239,7 +239,7 @@ class AgentTeamSummaryService:
     async def summary(self, db, preset_id, scope_id=None, provider=None):
         bind = db.bind
         engine = bind.engine if isinstance(bind, AsyncConnection) else bind
-        sessions = async_sessionmaker(engine, autoflush=False)
+        sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
         # The revalidation reads reset their transaction. Keep that rollback off the caller's session.
         async with sessions() as observation_db:
             return await self._observe_summary(observation_db, preset_id, scope_id, provider)
