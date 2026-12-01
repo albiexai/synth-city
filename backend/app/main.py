@@ -1,7 +1,7 @@
 """FastAPI application entry point."""
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,7 +12,7 @@ from mcp_shim.environment_warning import warn_legacy_environment
 
 from app.api.v1.router import router as api_v1_router
 from app.config import settings
-from app.database import AsyncSessionLocal, init_db
+from app.database import AsyncSessionLocal, engine, init_db
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_rate_limit_history import GithubRateLimitHistory
@@ -29,10 +29,12 @@ async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     warn_legacy_environment()
     history = GithubRateLimitHistory(AsyncSessionLocal)
-    with history.install_on_startup():
-        await init_db()
-    previous_observer = github_rate_limit_service.window_observer
-    try:
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(engine.dispose)
+        cleanup.push_async_callback(history.close)
+        cleanup.callback(setattr, github_rate_limit_service, "window_observer", github_rate_limit_service.window_observer)
+        with history.install_on_startup():
+            await init_db()
         # Provider recovery needs the migrated database and retargeted backup index.
         # It must finish before cleanup or autonomous services start.
         from app.services.provider_upgrade import upgrade_providers
@@ -44,7 +46,11 @@ async def lifespan(app: FastAPI):
             logger.exception("Failed to clean up expired Agent Bridge attachments")
         if history.marker_id is not None:
             github_rate_limit_service.window_observer = history.observe
+        from app.services.cc_bridge.pty_relay import close_all_relays
+        cleanup.push_async_callback(close_all_relays)
+        cleanup.push_async_callback(github_dispatch_scheduler.shutdown)
         if settings.test_instance:
+            cleanup.push_async_callback(test_instance_campaign_poller.shutdown)
             # A test instance runs no autonomous dispatch and must not signal
             # tmux clients that belong to other servers on the host.
             logger.warning("Test instance: dispatch scheduler and relay cleanup are off")
@@ -57,16 +63,8 @@ async def lifespan(app: FastAPI):
             # Clean up any orphaned relay processes from previous runs
             from app.services.cc_bridge.pty_relay import cleanup_orphaned_relays
             cleanup_orphaned_relays()
-        async with campaign_finish_poller():
-            yield
-        from app.services.cc_bridge.pty_relay import close_all_relays
-        if settings.test_instance:
-            await test_instance_campaign_poller.shutdown()
-        await github_dispatch_scheduler.shutdown()
-        await close_all_relays()
-    finally:
-        github_rate_limit_service.window_observer = previous_observer
-        await history.close()
+        await cleanup.enter_async_context(campaign_finish_poller())
+        yield
 
 
 # Create FastAPI application

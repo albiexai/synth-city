@@ -1,9 +1,8 @@
 """Stuck states and silent background failures, found by the factory itself (#941).
 
 Detectors open a finding when a condition lasts long enough, keep it while it lasts, and resolve it when it
-clears. Each opened finding is shown through the API and in ``/health`` (as ``health: degraded`` with reason codes),
-and sent once to the operator: the Supervisor bound to the team. The finding and its notice are written in one
-transaction, so a failure leaves neither and the next poll tries again.
+clears. Each open finding appears through the API and in ``/health`` (as ``health: degraded`` with reason codes).
+A finding with a team is also sent once to its Supervisor. The finding and its notice share one transaction.
 
 Detection never breaks the work it watches: every public method catches its own failure, logs it and returns.
 Findings hold identifiers and counts only; no prompt, token or raw error text.
@@ -31,7 +30,9 @@ ITEM_SKIPPED = "item_skipped"
 ADMISSION_MISSING = "admission_missing"
 POLL_ROLLED_BACK = "poll_rolled_back"
 TEAM_SUMMARY_OVERLOAD = "team_summary_overload"
-KINDS = (ADMISSION_MISSING, ITEM_SKIPPED, POLL_ROLLED_BACK, TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
+CAMPAIGN_FINISH_POLL_FAILED = "campaign_finish_poll_failed"
+KINDS = (ADMISSION_MISSING, CAMPAIGN_FINISH_POLL_FAILED, ITEM_SKIPPED, POLL_ROLLED_BACK,
+         TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -331,6 +332,19 @@ class OperationsHealthService:
                     db, POLL_ROLLED_BACK, subject=f"repo:{owner}/{repo}"))
         except Exception:
             self._failed("poll success record")
+
+    async def record_campaign_finish_poll(self, failure: str | None) -> None:
+        """Expose a failed finish tick through operations health until a clean tick succeeds."""
+        kind = CAMPAIGN_FINISH_POLL_FAILED
+        subject = "poller:campaign_finish"
+        try:
+            async with self._session() as db:
+                if failure is None:
+                    await self._resolve(db, await self._open_findings(db, kind, subject=subject))
+                else:
+                    await self._open(db, kind=kind, subject=subject, detail=failure)
+        except Exception:  # noqa: BLE001  (diagnostics must leave the poller running)
+            self._failed("campaign finish poll finding")
 
     def note_team_summary_failure(self, preset_id: int, endpoint: str, kind: str, phase: str | None = None) -> None:
         """Record one failed observation or busy refusal without doing database work on the summary path."""

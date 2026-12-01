@@ -19,6 +19,7 @@ from app.services import decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
 from app.services.factory_delivery_policy import effective_policy
 from app.services.github_approval_service import github_approval_service
+from app.services.session_recovery import recover_session
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
 from app.utils.peer_process import process_is_confirmed_dead
 
@@ -301,36 +302,39 @@ async def handle_observation_gap(db, scope, item):
         observed = values.get(item.owner_slot_id) if values is not None else None
         # An unavailable read still needs the independent bound checks below.
         gap = values is None or (observed is not None and observed.state == "unknown" and observed.reason in _GAPS)
-        await _lock_item(db, item)
-        current, _workspace, session = await bound_authority(db, scope, item)
-        if current != expected or item.dispatch_status != "dispatched":
-            raise ValueError("observation_pause_context_changed")
-        if not gap:
-            return False
-        key = observation_wait_key(item)
-        if key is None:
-            raise ValueError("observation_pause_nudge_missing")
-        record = await db.scalar(select(GithubOwnerObservationPause).where(GithubOwnerObservationPause.wait_key == key))
-        now = datetime.utcnow()
-        if record is None:
-            record = GithubOwnerObservationPause(work_item_id=item.id, wait_key=key, authority_sha256=current,
-                deadline=now + timedelta(seconds=policy.owner_observation_wait_seconds))
-            db.add(record)
-        elif record.status != "waiting" or record.authority_sha256 != current:
-            return False
-        elif now >= record.deadline:
-            record.status = "paused"
-            record.paused_at = now
-            record.resume_deadline = now + timedelta(seconds=policy.owner_observation_resume_seconds)
-            item.dispatch_status = "escalated"
-            item.escalation_reason = REASON
-            item.status_note = "Native observation is unavailable. The approved owner is preserved. Inspect the recorded observation pause before resuming."
-            item.updated_at = now
-            # #1338: the owner now waits for the operator to resume this pause.
-            await decision_waits.record_pause_wait_started(
-                db, record, item_id=item.id, owner_member_id=session.member_id,
-                source="owner_observation_pause.handle_observation_gap")
+        # Native observation can stage its own records. Keep them outside the
+        # pause transaction, whose fence and writes belong to this item.
         await db.commit()
+        async with db.begin():
+            await _lock_item(db, item)
+            current, _workspace, session = await bound_authority(db, scope, item)
+            if current != expected or item.dispatch_status != "dispatched":
+                raise ValueError("observation_pause_context_changed")
+            if not gap:
+                return False
+            key = observation_wait_key(item)
+            if key is None:
+                raise ValueError("observation_pause_nudge_missing")
+            record = await db.scalar(select(GithubOwnerObservationPause).where(GithubOwnerObservationPause.wait_key == key))
+            now = datetime.utcnow()
+            if record is None:
+                record = GithubOwnerObservationPause(work_item_id=item.id, wait_key=key, authority_sha256=current,
+                    deadline=now + timedelta(seconds=policy.owner_observation_wait_seconds))
+                db.add(record)
+            elif record.status != "waiting" or record.authority_sha256 != current:
+                return False
+            elif now >= record.deadline:
+                record.status = "paused"
+                record.paused_at = now
+                record.resume_deadline = now + timedelta(seconds=policy.owner_observation_resume_seconds)
+                item.dispatch_status = "escalated"
+                item.escalation_reason = REASON
+                item.status_note = "Native observation is unavailable. The approved owner is preserved. Inspect the recorded observation pause before resuming."
+                item.updated_at = now
+                # #1338: the owner now waits for the operator to resume this pause.
+                await decision_waits.record_pause_wait_started(
+                    db, record, item_id=item.id, owner_member_id=session.member_id,
+                    source="owner_observation_pause.handle_observation_gap")
         if record.status == "paused" and record.notice_status == "pending":
             from app.services.github_dispatch_service import github_dispatch_service
             # Persist first. A failed external notice must not roll back the pause.
@@ -342,21 +346,21 @@ async def handle_observation_gap(db, scope, item):
                         "Do not restart, retry or propose new authority. Publish the operator action in the main issue."),
                     payload={"kind": "github_owner_observation_pause", "work_item_id": item.id, "pause_id": record.id})
                 record.notice_status = "sent"
-            except Exception:
-                await db.rollback()
-                await db.refresh(record)
-                # Rollback expires ORM rows. Restore callers' loaded context before return.
-                for row in list(db.identity_map.values()):
-                    if row is not record:
-                        await db.refresh(row)
+            except Exception as error:
+                await recover_session(db, error, discard=True)
                 record.notice_status = "uncertain"
             await db.commit()
         return True
-    except (OSError, ValueError):
-        # Checks and the item lock do not change authority. The enclosing monitor
-        # owns this transaction; avoid expiring its rows with a read-only rollback.
-        # The enclosing monitor must not escalate a context changed during its await.
+    except (OSError, ValueError) as error:
+        if inspected:
+            # Release any observation or notice writes and restore the monitor's loaded rows.
+            await recover_session(db, error, discard=True)
+        # The monitor must not escalate a context changed during its await.
         return inspected
+    except BaseException:
+        if inspected:
+            await db.rollback()
+        raise
 
 
 async def resume_observation_pause(db, item, scope, pause_id, reason, actor=None):

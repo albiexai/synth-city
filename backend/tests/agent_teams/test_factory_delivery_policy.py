@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from threading import Event
 from types import SimpleNamespace
 
@@ -838,6 +838,100 @@ async def observation_fixture(db, monkeypatch, tmp_path, initial=False):
     monkeypatch.setattr(github_dispatch_service, "_brief_delivered", lambda *_args: asyncio.sleep(0, result=True))
     await db.commit()
     return rows
+
+
+@pytest.mark.parametrize(
+    ("case", "handled"),
+    [
+        ("other_policy", False),
+        ("unbound_owner", False),
+        ("known_observation", False),
+        ("ended_wait", False),
+        ("different_wait_authority", False),
+        ("missing_nudge", True),
+        ("changed_item", True),
+        ("changed_authority", True),
+        ("unexpected_error", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_observation_gap_releases_writer_before_return(monkeypatch, tmp_path, case, handled):
+    from app.services import owner_observation_pause as pause
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'observation.db'}")
+    event.listen(engine.sync_engine, "connect", lambda conn, _: configure_sqlite_connection(conn, busy_timeout_ms=50))
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sessions() as db:
+            scope, item, _workspace, _revision, slot, *_rest, observed = await observation_fixture(
+                db, monkeypatch, tmp_path,
+            )
+            item_id = item.id
+            if case == "other_policy":
+                item.delivery_policy = FactoryDeliveryPolicy(owner_contact="native").model_dump()
+            elif case == "unbound_owner":
+                def unbound(*_args):
+                    raise ValueError("fixture owner unavailable")
+
+                monkeypatch.setattr(pause, "_process_identity", unbound)
+            elif case == "known_observation":
+                observed.state = "idle"
+            elif case in {"ended_wait", "different_wait_authority"}:
+                authority, *_ = await pause.bound_authority(db, scope, item)
+                db.add(GithubOwnerObservationPause(
+                    work_item_id=item_id, wait_key=pause.observation_wait_key(item),
+                    authority_sha256=authority if case == "ended_wait" else "stale",
+                    status="ended" if case == "ended_wait" else "waiting",
+                    deadline=datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=30),
+                ))
+            elif case == "missing_nudge":
+                item.continuation_nudged_at = None
+            elif case == "changed_item":
+                async def observe(*_args, **_kwargs):
+                    async with sessions.begin() as writer:
+                        await writer.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
+                            dispatch_status="completed"))
+                    return {slot.id: observed}
+
+                monkeypatch.setattr(pause.activity, "observe_poll_team", observe)
+            else:
+                bound_authority = pause.bound_authority
+                calls = 0
+
+                async def bound(*args):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        return await bound_authority(*args)
+                    if case == "unexpected_error":
+                        raise RuntimeError("fixture surprise under the write lock")
+                    _, workspace, session = await bound_authority(*args)
+                    return "changed", workspace, session
+
+                monkeypatch.setattr(pause, "bound_authority", bound)
+            await db.commit()
+
+            if handled is None:
+                with pytest.raises(RuntimeError, match="fixture surprise"):
+                    await pause.handle_observation_gap(db, scope, item)
+            else:
+                assert await pause.handle_observation_gap(db, scope, item) is handled
+                assert item.id == item_id
+
+            # Keep the first session open and never clean it up for the code under test.
+            # SQLite refuses this write after a short busy timeout if the previous lock survived.
+            async with sessions.begin() as writer:
+                result = await writer.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
+                    status_note="second writer finished"))
+                assert result.rowcount == 1
+        async with sessions() as reader:
+            item = await reader.get(GithubWorkItem, item_id)
+            assert item.status_note == "second writer finished"
+            assert item.dispatch_status == ("completed" if case == "changed_item" else "dispatched")
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.invariant
