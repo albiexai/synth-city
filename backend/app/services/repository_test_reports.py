@@ -225,15 +225,25 @@ def parse_junit_archive(data: bytes, report_glob: str) -> SuiteCounts | None:
         raise InvalidTestReport("Invalid ZIP data") from None
 
 
+_CHECK_LINE = re.compile(
+    r"test-suite: name=(.+) tests=([0-9]{1,9}) failed=([0-9]{1,9}) skipped=([0-9]{1,9})"
+)
+
+
 def parse_suite_check_summary(text: str, suite_name: str) -> SuiteCounts | None:
-    prefix = f"test-suite: name={suite_name} "
-    matching = [line for line in text.splitlines() if line.startswith(prefix)]
+    prefix = f"test-suite: name={suite_name} tests="
+    matching = []
+    for line in text.splitlines():
+        match = _CHECK_LINE.fullmatch(line)
+        if match and match[1] == suite_name:
+            matching.append(match)
+        elif match is None and line.startswith(prefix):
+            raise InvalidTestReport("Malformed test-suite check line")
     if not matching:
         return None
-    match = re.fullmatch(r"tests=([0-9]{1,9}) failed=([0-9]{1,9}) skipped=([0-9]{1,9})", matching[0][len(prefix):])
-    if len(matching) != 1 or match is None:
-        raise InvalidTestReport("Malformed or duplicate test-suite check line")
-    tests, failed, skipped = (int(value) for value in match.groups())
+    if len(matching) != 1:
+        raise InvalidTestReport("Duplicate test-suite check line")
+    tests, failed, skipped = (int(value) for value in matching[0].groups()[1:])
     if failed + skipped > tests:
         raise InvalidTestReport("Inconsistent check-line counters")
     return SuiteCounts(tests, failed=failed, skipped=skipped)

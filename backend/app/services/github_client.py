@@ -703,7 +703,7 @@ class GithubClient:
             raise GithubClientResponseError("Invalid GitHub test evidence endpoint")
 
     @staticmethod
-    async def _bounded_test_evidence_body(response: httpx.Response, max_bytes: int) -> bytes:
+    async def _read_bounded_test_bytes(response: httpx.Response, max_bytes: int) -> bytes:
         if response.headers.get("content-encoding", "identity").lower() != "identity":
             raise GithubClientResponseError("Unexpected content encoding for test evidence")
         try:
@@ -734,7 +734,7 @@ class GithubClient:
             ) as response:
                 response.raise_for_status()
                 self._require_expected_response(response, endpoint=endpoint, label="test evidence")
-                body = await self._bounded_test_evidence_body(response, max_bytes)
+                body = await self._read_bounded_test_bytes(response, max_bytes)
             value = json.loads(body)
             if not isinstance(value, dict):
                 raise GithubClientResponseError("GitHub test evidence is not an object")
@@ -782,7 +782,7 @@ class GithubClient:
             try:
                 if download.status_code != 200:
                     raise GithubClientResponseError("GitHub artifact storage download failed")
-                return await self._bounded_test_evidence_body(download, max_bytes)
+                return await self._read_bounded_test_bytes(download, max_bytes)
             finally:
                 await download.aclose()
         finally:

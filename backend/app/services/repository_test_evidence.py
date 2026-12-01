@@ -270,6 +270,8 @@ async def _count_source(
         if entry.mode in {"100644", "100755"}
         and any(matches_suite_glob(entry.path, glob) for glob in suite.source_globs)
     ]
+    if not entries:
+        raise EvidenceUnavailable("source_glob_unmatched")
     if len(entries) > MAX_SOURCE_FILES:
         raise EvidenceUnavailable("source_file_limit")
     matcher = (

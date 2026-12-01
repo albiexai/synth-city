@@ -13,7 +13,9 @@ from app.models.repository_test_suites import RepositoryTestSuite
 from app.services.github_client import GithubClient
 from app.services.repository_test_evidence import observe_repository_test_evidence
 from app.services import repository_test_reports as reports
-from app.services.repository_test_reports import InvalidTestReport, SuiteCounts, parse_junit_archive, parse_junit_xml
+from app.services.repository_test_reports import (
+    InvalidTestReport, SuiteCounts, parse_junit_archive, parse_junit_xml, parse_suite_check_summary,
+)
 
 
 _CTEST = b"""<testsuite name="Native" tests="3" failures="1" skipped="1" time="0.9">
@@ -57,7 +59,8 @@ class _Github:
     def __init__(self):
         self.archive = _zip([("reports/junit.xml", _CTEST)])
         self.mode = "report"
-        self.job_attempt = 2
+        self.overrides: dict[str, dict] = {}
+        self.duplicate_source = False
         self.downloads = []
         self.requests = []
         self.storage = "https://synthetic.blob.core.windows.net/results/archive.zip?fixture=synthetic"
@@ -76,11 +79,12 @@ class _Github:
             return httpx.Response(200, json={
                 "repository": {"id": 20, "full_name": "example/native"},
                 "id": 10, "run_attempt": 2, "head_sha": _HEAD, "name": _WORKFLOW, "status": "completed",
+                **self.overrides.get("run", {}),
             })
         if path == "/actions/runs/10/attempts/2/jobs":
             assert request.url.params["per_page"] == "100"
             common = {
-                "run_id": 10, "run_attempt": self.job_attempt, "head_sha": _HEAD, "workflow_name": _WORKFLOW,
+                "run_id": 10, "run_attempt": 2, "head_sha": _HEAD, "workflow_name": _WORKFLOW,
                 "status": "completed", "conclusion": "success",
             }
             jobs = [
@@ -88,6 +92,7 @@ class _Github:
                     **common, "id": 30, "name": _JOB, "started_at": "2026-01-01T12:00:00Z",
                     "completed_at": "2026-01-01T12:05:01Z",
                     "check_run_url": f"https://api.github.com{_PREFIX}/check-runs/31",
+                    **self.overrides.get("job", {}),
                 },
                 {
                     **common, "id": 40, "name": "CTest (shard 2)", "started_at": "2026-01-01T12:00:00Z",
@@ -103,7 +108,10 @@ class _Github:
             artifact = {
                 "id": 60, "name": "ctest-shard-1-attempt-2", "expired": False,
                 "created_at": "2026-01-01T12:04:59Z", "size_in_bytes": len(self.archive),
-                "workflow_run": {"id": 10, "repository_id": 20, "head_sha": _HEAD},
+                "workflow_run": {
+                    "id": 10, "repository_id": 20, "head_sha": _HEAD,
+                    **self.overrides.get("artifact", {}),
+                },
                 "digest": f"sha256:{sha256(self.archive).hexdigest()}",
             }
             old = {**artifact, "id": 61, "name": "ctest-shard-1-attempt-1", "created_at": "2026-01-01T11:04:59Z"}
@@ -121,16 +129,18 @@ class _Github:
             return httpx.Response(200, json={
                 "id": 31, "name": _JOB, "head_sha": _HEAD, "status": "completed",
                 "app": {"slug": "github-actions"}, "output": {"summary": summaries.get(self.mode, "CI output")},
+                **self.overrides.get("check", {}),
             })
         if path == f"/git/commits/{_HEAD}":
             return httpx.Response(200, json={"sha": _HEAD, "tree": {"sha": _TREE}})
         if path == f"/git/trees/{_TREE}":
-            return httpx.Response(200, json={
-                "sha": _TREE, "truncated": False, "tree": [
-                    {"path": "tests/unit.cpp", "mode": "100644", "type": "blob", "sha": _BLOB},
-                    {"path": "tests/alias.cpp", "mode": "120000", "type": "blob", "sha": "d" * 40},
-                ],
-            })
+            files = [
+                {"path": "tests/unit.cpp", "mode": "100644", "type": "blob", "sha": _BLOB},
+                {"path": "tests/alias.cpp", "mode": "120000", "type": "blob", "sha": "d" * 40},
+            ]
+            if self.duplicate_source:
+                files.append({**files[0], "path": "tests/duplicate.cpp"})
+            return httpx.Response(200, json={"sha": _TREE, "truncated": False, "tree": files})
         assert path == f"/git/blobs/{_BLOB}"
         return httpx.Response(200, json={
             "sha": _BLOB, "encoding": "base64", "size": len(_TEST_FILE),
@@ -190,6 +200,11 @@ async def test_exact_job_observes_report_then_check_then_source_with_own_runtime
     assert check.counts == SuiteCounts(8, failed=2, skipped=3)
     assert (check.job_seconds, check.check_run_id) == (301, 31)
     assert "artifact_unavailable" in check.limitations
+    summaries = (
+        "test-suite: name=Native tests tests=8 failed=2 skipped=3\n"
+        "test-suite: name=Native tests=5 failed=0 skipped=1"
+    )
+    assert parse_suite_check_summary(summaries, "Native") == SuiteCounts(5, failed=0, skipped=1)
 
     github.mode = "source"
     source = await _observe(github, suite)
@@ -214,7 +229,7 @@ async def test_ambiguous_artifacts_are_unknown_and_never_downloaded():
 
 
 @pytest.mark.asyncio
-async def test_zero_and_exact_attempt_requirements_and_unsafe_storage_redirect():
+async def test_zero_and_exact_identity_and_unsafe_storage_redirect():
     github = _Github()
     github.mode = "zero"
     zero = await _observe(github, _suite(source_globs=["tests/**/*.cpp"], detector="google_test"))
@@ -223,22 +238,51 @@ async def test_zero_and_exact_attempt_requirements_and_unsafe_storage_redirect()
     assert zero.job_seconds is None
     assert f"{_PREFIX}/git/commits/{_HEAD}" not in github.requests
 
-    github.job_attempt = 1
-    wrong_attempt = await _observe(github, _suite())
-    assert wrong_attempt.source == "unknown"
-    assert wrong_attempt.limitations == ("job_identity_or_time_unconfirmed",)
+    mismatches = (
+        ("run", {"repository": {"id": 20, "full_name": "other/native"}}, "run_identity_unconfirmed"),
+        ("run", {"head_sha": "f" * 40}, "run_identity_unconfirmed"),
+        ("run", {"name": "Other workflow"}, "run_identity_unconfirmed"),
+        ("job", {"run_attempt": 1}, "job_identity_or_time_unconfirmed"),
+        ("job", {"head_sha": "f" * 40}, "job_identity_or_time_unconfirmed"),
+        ("job", {"workflow_name": "Other workflow"}, "job_identity_or_time_unconfirmed"),
+        ("job", {"name": "Other job"}, "job_not_found"),
+        ("artifact", {"head_sha": "f" * 40}, "artifact_identity_unconfirmed"),
+        ("artifact", {"id": 11}, "artifact_identity_unconfirmed"),
+        ("artifact", {"repository_id": 21}, "artifact_identity_unconfirmed"),
+        ("check", {"head_sha": "f" * 40}, "job_check_identity_unconfirmed"),
+    )
+    for area, override, reason in mismatches:
+        github = _Github()
+        github.mode = "check" if area == "check" else "report"
+        github.overrides[area] = override
+        evidence = await _observe(github, _suite())
+        assert (evidence.source, evidence.counts, evidence.job_seconds) == ("unknown", None, None), (area, override)
+        assert reason in evidence.limitations
+        assert github.downloads == []
 
-    github.job_attempt = 2
-    github.mode = "report"
-    github.storage = "https://storage.example.invalid/archive.zip"
-    unsafe_redirect = await _observe(github, _suite())
-    assert unsafe_redirect.source == "unknown"
-    assert "report_unavailable" in unsafe_redirect.limitations
-    assert not github.downloads
+    for location in (
+        "https://storage.example.invalid/archive.zip",
+        "http://synthetic.blob.core.windows.net/results/archive.zip?fixture=synthetic",
+    ):
+        github = _Github()
+        github.storage = location
+        unsafe = await _observe(github, _suite())
+        assert unsafe.source == "unknown"
+        assert "report_unavailable" in unsafe.limitations
+        assert not github.downloads
 
-    static = await _observe(github, _suite(
-        source_globs=["tests/*.cpp"], detector="regex", source_regex=r"^TEST_F\(",
-    ), with_run=False)
+    github = _Github()
+    github.duplicate_source = True
+    suite = _suite(source_globs=["tests/*.cpp"], detector="regex", source_regex=r"^TEST_F\(")
+    static = await _observe(github, suite, with_run=False)
     assert static.source == "source"
-    assert static.counts == SuiteCounts(1)
+    assert static.counts == SuiteCounts(2)
     assert static.run_id is None and static.job_seconds is None
+    assert github.requests.count(f"{_PREFIX}/git/blobs/{_BLOB}") == 1
+
+    no_definitions = await _observe(github, suite.model_copy(update={"source_regex": "^NOT_A_TEST"}), with_run=False)
+    assert no_definitions.source == "source" and no_definitions.counts == SuiteCounts(0)
+    for glob in ("missing/*.cpp", "tests/alias.cpp"):
+        source_unknown = await _observe(github, suite.model_copy(update={"source_globs": [glob]}), with_run=False)
+        assert (source_unknown.source, source_unknown.counts) == ("unknown", None)
+        assert source_unknown.limitations == ("source_glob_unmatched",)

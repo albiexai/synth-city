@@ -71,7 +71,7 @@ The static detector counts matching source lines as test definitions. The built-
 | JUnit and xUnit | `@Test`, `[Fact]` and `[Test]` |
 | Custom regex | The configured line-start pattern |
 
-Use source globs that select the actual definitions. The static reader accepts up to 1,024 matching regular files, 512 KiB per file, and 48 MiB of source per observation. An incomplete read gives unknown evidence.
+Use source globs that select the actual definitions. The static reader accepts up to 1,024 matching regular files, 512 KiB per file, and 48 MiB of source per observation. An incomplete read or a glob that selects no regular file gives unknown evidence. A complete read of matching files can establish zero definitions.
 
 Read more about [GitHub Actions artifacts](https://docs.github.com/en/rest/actions/artifacts), [CTest JUnit output](https://cmake.org/cmake/help/latest/manual/ctest.1.html#cmdoption-ctest-output-junit), and [Google Test XML output](https://google.github.io/googletest/advanced.html#generating-an-xml-report).
 
