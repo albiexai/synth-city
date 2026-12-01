@@ -7,6 +7,7 @@ evidence, is unattributed with its reason, never placed by time. Mail and input 
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from types import SimpleNamespace
@@ -53,9 +54,10 @@ def _at(minutes: float) -> datetime:
     return T0 + timedelta(minutes=minutes)
 
 
-@pytest_asyncio.fixture
-async def db(tmp_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'retro.db'}")
+@asynccontextmanager
+async def _fresh_db(tmp_path, tag="retro"):
+    """A database of its own at ``tmp_path / f"{tag}.db"``, as the ``db`` fixture gives each test."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / f'{tag}.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:
@@ -63,6 +65,12 @@ async def db(tmp_path):
             yield session
     finally:
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path):
+    async with _fresh_db(tmp_path) as session:
+        yield session
 
 
 async def _team(db, items=1):
@@ -740,7 +748,8 @@ async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=
                 after={"awaited_role": "leader"})  # a hold on the same request is not a decision wait
 
 
-@pytest.mark.parametrize(("case", "facts"), [
+# Each row: (the correction's inputs, the expected wait facts); verbatim from the former parametrize list.
+DECISION_ROWS = [
     ({}, WaitFacts("continuation", "approved", "small")),  # two paths added to the approved set
     ({"kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small")),
     ({"allowed": ("a.py", "b.py", "c.py", "d.py")}, WaitFacts("continuation", "approved", "other")),  # three added
@@ -779,8 +788,44 @@ async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=
     ({"base": (), "initial_plan": ("rejected", {"allowed_paths": ["a.py"]}, "valid")},
      WaitFacts("continuation", "approved", "unknown")),
     # the wait-start event's recorded kind is kept: the amendment writer stores a continuation request
-    ({"recorded_kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small"))])
-async def test_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(db, case, facts):
+    ({"recorded_kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small")),
+]
+
+# A row shares a collected case only with rows of the same expected class from the same source.
+DECISION_GROUPS = {
+    "small_default": [0],
+    "small_from_revision_history": [11, 13],
+    "small_from_initial_plan": [18],
+    "scope_amendment_kind_requested_or_recorded": [1, 25],
+    "initial_plan_kind": [7],
+    "other_large_base_set": [2],
+    "other_large_from_revision_history": [12],
+    "other_large_from_initial_plan": [19],
+    "other_from_verdicts": [5, 6],
+    "other_rejected_status": [9],
+    "unknown_no_base_set": [3],
+    "unknown_no_revision": [4],
+    "unknown_pending_status": [8],
+    "unknown_path_set_timing": [10, 17],
+    "unknown_revision_history_failure": [14, 15, 16],
+    "unknown_initial_plan_binding_failure": [20, 21, 22, 23, 24],
+}
+
+
+@pytest.mark.parametrize("group", list(DECISION_GROUPS))
+async def test_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(tmp_path, group):
+    # Scenario: every row of the group, each on its own database (was 26 parametrized cases).
+    for n in DECISION_GROUPS[group]:
+        case, facts = DECISION_ROWS[n]
+        async with _fresh_db(tmp_path, f"v{n}") as db:
+            try:
+                await _case_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(db, case, facts)
+            except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                error.add_note(f"group: {group}, row {n}: {case!r}")
+                raise
+
+
+async def _case_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(db, case, facts):
     team, (item,) = await _team(db)
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
     await _correction(db, item, **case)
@@ -795,14 +840,38 @@ def test_a_wait_without_a_recorded_request_is_of_unknown_kind():
     assert _wait_facts(None, None, "approved", [], {}, _at(120)) == WaitFacts(None, "approved", "unknown")
 
 
-@pytest.mark.parametrize(("status", "as_of", "facts"), [
+# Each row: (the request's final status, the read's as_of, the expected wait facts); verbatim from the former
+# parametrize list.
+HISTORICAL_ROWS = [
     ("approved", 45, WaitFacts("continuation", None, "unknown")),  # neither the decision nor the outcome is known yet
     ("approved", 60, WaitFacts("continuation", "approved", "small")),
     ("rejected", 45, WaitFacts("continuation", None, "unknown")),  # V1 review 527: a later rejection isn't known yet
     ("rejected", 60, WaitFacts("continuation", "approved", "other")),
     ("superseded", 45, WaitFacts("continuation", None, "unknown")),  # nor a later withdrawal
-    ("superseded", 60, WaitFacts("continuation", "approved", "other"))])
-async def test_a_historical_read_never_shows_a_later_decision(db, status, as_of, facts):
+    ("superseded", 60, WaitFacts("continuation", "approved", "other")),
+]
+
+HISTORICAL_GROUPS = {
+    "before_the_decision": [0, 2, 4],
+    "after_approved": [1],
+    "after_rejected_or_superseded": [3, 5],
+}
+
+
+@pytest.mark.parametrize("group", list(HISTORICAL_GROUPS))
+async def test_a_historical_read_never_shows_a_later_decision(tmp_path, group):
+    # Scenario: every row of the group, each on its own database (was 6 parametrized cases).
+    for n in HISTORICAL_GROUPS[group]:
+        status, as_of, facts = HISTORICAL_ROWS[n]
+        async with _fresh_db(tmp_path, f"v{n}") as db:
+            try:
+                await _case_a_historical_read_never_shows_a_later_decision(db, status, as_of, facts)
+            except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                error.add_note(f"group: {group}, row {n}: {status} at {as_of}")
+                raise
+
+
+async def _case_a_historical_read_never_shows_a_later_decision(db, status, as_of, facts):
     """V1 reviews 523 and 527: the same persisted wait, opened at 40 and decided at 50, read on both sides of its end."""
     team, (item,) = await _team(db)
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
