@@ -42,6 +42,9 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
         if: steps.changes.outputs.run_suites != 'false'
+      - name: Lint frontend
+        if: steps.changes.outputs.run_suites != 'false'
+        run: npm run lint
       - run: npm run check:dark-pairs
         if: steps.changes.outputs.run_suites != 'false'
       - run: npm test
