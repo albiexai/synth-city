@@ -12,10 +12,25 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import Settings
+from app.database import Base
 from app.models.database import AgentTeamPreset, TeamGithubScope
 from app.services.agent_team_campaign_service import AgentTeamCampaignService
+
+
+@asynccontextmanager
+async def _fresh_db():
+    """An in-memory database of its own, as the agent_teams ``db`` fixture gives each test."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            yield session
+    finally:
+        await engine.dispose()
 
 
 def seed_backlog(tmp_path):
@@ -31,6 +46,7 @@ def seed_backlog(tmp_path):
     return data
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_offline_campaign_reads_fixed_seed_without_http(tmp_path, monkeypatch):
     from app.services.github_offline import OfflineCampaignClient
@@ -52,8 +68,23 @@ async def test_offline_campaign_reads_fixed_seed_without_http(tmp_path, monkeypa
         await client.list_milestones("other", "readable")
 
 
-@pytest.mark.parametrize("identity", [False, True])
-def test_offline_campaign_client_rejects_production(tmp_path, identity):
+@pytest.mark.invariant
+def test_offline_campaign_client_rejects_production(tmp_path):
+    # Scenario: a production config refuses the offline client without and with a test-instance root and token; each
+    # identity on its own directory and seed (was 2 parametrized cases).
+    case = _case_offline_campaign_client_rejects_production
+    for identity in (False, True):
+        row = f"identity: {identity}"
+        directory = tmp_path / f"identity-{identity}"
+        directory.mkdir()
+        try:
+            case(directory, identity)
+        except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+            error.add_note(f"case: {case.__name__}, {row}")
+            raise
+
+
+def _case_offline_campaign_client_rejects_production(tmp_path, identity):
     from app.services.github_offline import OfflineCampaignClient
 
     seed_backlog(tmp_path)
@@ -63,9 +94,25 @@ def test_offline_campaign_client_rejects_production(tmp_path, identity):
         OfflineCampaignClient.from_seed(config)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("identity", [False, True])
-async def test_production_cannot_start_campaign_loop(tmp_path, monkeypatch, identity):
+async def test_production_cannot_start_campaign_loop(tmp_path, monkeypatch):
+    # Scenario: a production config starts no offline client and no loop, without and with a test-instance root and
+    # token; each identity on its own directory and patches (was 2 parametrized cases).
+    case = _case_production_cannot_start_campaign_loop
+    for identity in (False, True):
+        row = f"identity: {identity}"
+        directory = tmp_path / f"identity-{identity}"
+        directory.mkdir()
+        with monkeypatch.context() as mp:
+            try:
+                await case(directory, mp, identity)
+            except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                error.add_note(f"case: {case.__name__}, {row}")
+                raise
+
+
+async def _case_production_cannot_start_campaign_loop(tmp_path, monkeypatch, identity):
     from app.services.github_offline import OfflineCampaignClient
     from app.services.test_instance_campaign_service import TestInstanceCampaignPoller
 
@@ -80,6 +127,7 @@ async def test_production_cannot_start_campaign_loop(tmp_path, monkeypatch, iden
     assert poll._client is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_test_poll_alone_fills_cache_and_expires_after_60_seconds(db, tmp_path, monkeypatch):
     from app.services.test_instance_campaign_service import TestInstanceCampaignPoller
@@ -170,9 +218,26 @@ async def test_background_poll_refreshes_and_shutdown_stops_it(db, tmp_path, mon
     assert campaign.refresh_scope.await_count == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("contents", [None, "invalid json"])
-async def test_missing_seed_is_unavailable_without_network(db, tmp_path, monkeypatch, contents):
+async def test_missing_seed_is_unavailable_without_network(tmp_path, monkeypatch):
+    # Scenario: no seed file, then a seed that is not JSON; each on its own directory, database and patches (was 2
+    # parametrized cases).
+    case = _case_missing_seed_is_unavailable_without_network
+    for n, (contents, named) in enumerate([(None, "missing seed"), ("invalid json", "invalid JSON seed")]):
+        row = f"contents: {named}"
+        directory = tmp_path / f"seed-{n}"
+        directory.mkdir()
+        async with _fresh_db() as db:
+            with monkeypatch.context() as mp:
+                try:
+                    await case(db, directory, mp, contents)
+                except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                    error.add_note(f"case: {case.__name__}, {row}")
+                    raise
+
+
+async def _case_missing_seed_is_unavailable_without_network(db, tmp_path, monkeypatch, contents):
     from app.services.test_instance_campaign_service import TestInstanceCampaignPoller
 
     if contents is not None:
