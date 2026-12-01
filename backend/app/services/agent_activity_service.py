@@ -16,7 +16,6 @@ import re
 import sqlite3
 import stat
 import subprocess
-import threading
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import closing
@@ -39,6 +38,7 @@ from app.models.schemas import (
 from app.services import decision_wait_service as decision_waits
 from app.services.pi_activity_service import observe_pi
 from app.services.provider_refusal_notice_service import send_provider_refusal_notices
+from app.services.team_observation_flight import TeamObservationFlights
 from app.services.claude_activity_service import observe_claude
 from app.services.muse_activity_service import discover_muse_session, observe_muse
 from app.services.antigravity_activity_worker import discover_antigravity_conversation, observe_antigravity
@@ -53,7 +53,7 @@ PROVIDER_USAGE_LIMIT = "provider_usage_limit"
 _MAX_PROCESS_DESCRIPTORS = 256
 _WORK_FRESHNESS_SECONDS = 180
 _STOPPED_STATES = {"T", "t", "Z", "X", "x"}
-_BOUNDED_PRIVATE_WORKERS = threading.BoundedSemaphore(1)
+_NATIVE_FLIGHTS = TeamObservationFlights(capacity=2)
 _PROC = Path("/proc")
 
 
@@ -731,18 +731,39 @@ def _inputs_from_rows(slots, options, members, bound_rows, identity: dict | None
             for slot in slots]
 
 
-async def _bounded_native_read(read):
-    if not _BOUNDED_PRIVATE_WORKERS.acquire(blocking=False):
-        raise ValueError("activity_observation_busy")
-    task = asyncio.create_task(asyncio.to_thread(read))
+class NativeObservationBusy(ValueError):
+    """The current team's input differs or the native worker pool is full."""
 
-    def finished(worker):
-        _BOUNDED_PRIVATE_WORKERS.release()
-        if not worker.cancelled():
-            worker.exception()
+    def __init__(self) -> None:
+        super().__init__("activity_observation_busy")
 
-    task.add_done_callback(finished)
-    return await asyncio.shield(task)
+
+async def _bounded_native_read(preset_id, key, read, *, wait_for_capacity=False):
+    while True:
+        task = _NATIVE_FLIGHTS.try_start(preset_id, key, lambda: asyncio.to_thread(read))
+        if task is not None:
+            # Keep the team slot until the worker ends even if every caller times out.
+            return await asyncio.shield(task)
+        if not wait_for_capacity:
+            raise NativeObservationBusy
+        await _NATIVE_FLIGHTS.wait_for_capacity(preset_id)
+
+
+async def _observe_team_inputs(preset_id, inputs, *, wait_for_capacity):
+    def read():
+        now = datetime.now(timezone.utc)
+        provenance = [{} for _ in inputs]
+        observed = [_observe(*entry, now, provenance=details) for entry, details in zip(inputs, provenance)]
+        try:
+            private = _private_activities(inputs, observed, provenance, now)
+        except (OSError, ValueError, RuntimeError) as error:
+            # Resolving a scheduler-only binding may fail after the public observation succeeded.
+            private = error
+        return now, observed, provenance, private
+
+    # Public and private callers share native work only on the same captured input. Each caller
+    # still revalidates its own database view and only uses the fields its response can disclose.
+    return await _bounded_native_read(preset_id, ("team", inputs), read, wait_for_capacity=wait_for_capacity)
 
 
 async def observe_team(db: AsyncSession, preset_id: int, *, include_agent_status: bool = True,
@@ -750,21 +771,17 @@ async def observe_team(db: AsyncSession, preset_id: int, *, include_agent_status
                        input_fence: dict | None = None, record_input_waits: bool = True,
                        validity_seconds: int = 15) -> AgentTeamActivityResponse:
     inputs = await _team_inputs(db, preset_id) if max_input_rows is None else await _team_inputs(db, preset_id, max_input_rows)
-    now = datetime.now(timezone.utc)
-    metadata = [{} for _ in inputs]
-    def read():
-        return [_observe(*entry, now, provenance=details) for entry, details in zip(inputs, metadata)]
-    observations = await asyncio.to_thread(read) if max_input_rows is None else await _bounded_native_read(read)
+    now, observations, metadata, _ = await _observe_team_inputs(
+        preset_id, inputs, wait_for_capacity=max_input_rows is None,
+    )
     refreshed = await _team_inputs(db, preset_id) if max_input_rows is None else await _team_inputs(db, preset_id, max_input_rows)
     current = {entry[0]: entry for entry in refreshed}
     if input_fence is not None:
         input_fence.update(current)
-    for entry, observation in zip(inputs, observations):
-        if current.get(entry[0]) != entry:
-            observation.state = "unknown"
-            observation.reason = "binding_changed"
-            observation.observed_at = None
-            observation.waiting_input = None
+    # The raw results can still be in use by another caller. Build caller-local binding changes.
+    observations = [observation if current.get(entry[0]) == entry else observation.model_copy(update={
+        "state": "unknown", "reason": "binding_changed", "observed_at": None, "waiting_input": None,
+    }) for entry, observation in zip(inputs, observations)]
     # #1149: status projections (GET /agent-bridge/sessions, Mail status reads) pass False, so a read never writes.
     notices_changed = record_input_waits and await _record_input_waits(db, preset_id, inputs, metadata, current, now=now)
     if persist_identities and await _save_codex_identities(db, inputs, metadata, current):
@@ -985,51 +1002,48 @@ def private_binding_identity(provider: str, pane_pid: int, pane_start: str, cwd:
     ).encode()).hexdigest()
 
 
+def _private_activities(inputs, observations, captured, now) -> dict[int, PrivateActivity]:
+    values = {}
+    for entry, observed, metadata in zip(inputs, observations, captured):
+        identity = None
+        binding_identity = None
+        pane_lifetime = None
+        if metadata.get("session_id") and metadata.get("pane_pid"):
+            identity = hashlib.sha256(json.dumps({key: metadata.get(key) for key in (
+                "provider", "session_id", "pane_pid", "pane_start", "native_pid", "native_start",
+            )}, sort_keys=True).encode()).hexdigest()
+            matching = [binding for binding in entry[3]
+                        if binding.pane_pid == metadata["pane_pid"] and binding.pane_start == metadata["pane_start"]
+                        and binding.native_pid == metadata.get("native_pid")]
+            if matching:
+                pane_lifetime = (metadata["pane_pid"], metadata["pane_start"])
+                binding_identity = private_binding_identity(
+                    entry[1], metadata["pane_pid"], metadata["pane_start"], matching[0].cwd,
+                    metadata.get("native_pid"), metadata.get("native_start"))
+        settled = (observed.state == "idle" and observed.reason == "native_turn_completed"
+                   and metadata.get("event_source") in {"agent_settled", "task_complete", "claude_end_turn"}
+                   and observed.observed_at is not None
+                   and 0 <= (now - observed.observed_at).total_seconds() <= _WORK_FRESHNESS_SECONDS)
+        values[entry[0]] = PrivateActivity(observed.state, observed.reason, observed.observed_at,
+                                           identity, metadata.get("event_id") if settled else None,
+                                           metadata.get("event_id"),
+                                           metadata.get("current_settlement_id") if observed.state == "idle" else None,
+                                           binding_identity, pane_lifetime)
+    return values
+
+
 async def observe_private_team(
     db: AsyncSession, preset_id: int, max_input_rows: int | None = None, *,
     record_observation: bool = True,
     defer_records: Callable[[Callable[[AsyncSession], Awaitable[None]]], None] | None = None,
 ) -> dict[int, PrivateActivity]:
     inputs = await _team_inputs(db, preset_id, max_input_rows)
-    now = datetime.now(timezone.utc)
-    captured = []
-
-    def observations():
-        values = {}
-        for entry in inputs:
-            metadata = {}
-            observed = _observe(*entry, now, provenance=metadata)
-            captured.append(metadata)
-            identity = None
-            binding_identity = None
-            pane_lifetime = None
-            if metadata.get("session_id") and metadata.get("pane_pid"):
-                identity = hashlib.sha256(json.dumps({key: metadata.get(key) for key in (
-                    "provider", "session_id", "pane_pid", "pane_start", "native_pid", "native_start",
-                )}, sort_keys=True).encode()).hexdigest()
-                matching = [binding for binding in entry[3]
-                            if binding.pane_pid == metadata["pane_pid"] and binding.pane_start == metadata["pane_start"]
-                            and binding.native_pid == metadata.get("native_pid")]
-                if matching:
-                    pane_lifetime = (metadata["pane_pid"], metadata["pane_start"])
-                    binding_identity = private_binding_identity(
-                        entry[1], metadata["pane_pid"], metadata["pane_start"], matching[0].cwd,
-                        metadata.get("native_pid"), metadata.get("native_start"))
-            settled = (observed.state == "idle" and observed.reason == "native_turn_completed"
-                       and metadata.get("event_source") in {"agent_settled", "task_complete", "claude_end_turn"}
-                       and observed.observed_at is not None
-                       and 0 <= (now - observed.observed_at).total_seconds() <= _WORK_FRESHNESS_SECONDS)
-            values[entry[0]] = PrivateActivity(observed.state, observed.reason, observed.observed_at,
-                                               identity, metadata.get("event_id") if settled else None,
-                                               metadata.get("event_id"),
-                                               metadata.get("current_settlement_id") if observed.state == "idle" else None,
-                                               binding_identity, pane_lifetime)
-        return values
-
-    if max_input_rows is None:
-        values = await asyncio.to_thread(observations)
-    else:
-        values = await _bounded_native_read(observations)
+    now, _, captured, observed_values = await _observe_team_inputs(
+        preset_id, inputs, wait_for_capacity=max_input_rows is None,
+    )
+    if isinstance(observed_values, Exception):
+        raise observed_values
+    values = observed_values.copy()
     current = {entry[0]: entry for entry in await _team_inputs(db, preset_id, max_input_rows)}
     for entry in inputs:
         if current.get(entry[0]) != entry:

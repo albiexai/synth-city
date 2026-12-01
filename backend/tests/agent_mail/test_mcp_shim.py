@@ -912,9 +912,13 @@ def test_team_summary_and_parent_link_tools_use_narrow_team_routes(monkeypatch):
     monkeypatch.setattr(shim, "_team_request", request)
     assert shim.synth_city_get_team_summary(12) == {"ok": True, "summary": {"preset_id": 12}}
     assert shim.synth_city_get_team_summary(12, work_item_id=19)["ok"]
+    assert shim.synth_city_get_team_summary(12, work_item_id=19, force=False)["ok"]
+    assert shim.synth_city_get_team_summary(12, force=True)["ok"]
     assert shim.synth_city_update_team_parent_issue(12, None)["ok"]
     assert requests == [("GET", "/presets/12/summary", {}),
+                        ("GET", "/presets/12/summary", {"params": {"work_item_id": 19, "force": True}}),
                         ("GET", "/presets/12/summary", {"params": {"work_item_id": 19}}),
+                        ("GET", "/presets/12/summary", {"params": {"force": True}}),
                         ("PATCH", "/presets/12", {"json": {"parent_issue_url": None}})]
     monkeypatch.setattr(shim, "_team_request", lambda *args, **kwargs: {"ok": False, "error": "blocked"})
     assert not shim.synth_city_get_team_summary(12)["ok"]

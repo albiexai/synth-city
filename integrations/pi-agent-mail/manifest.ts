@@ -415,7 +415,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_team_summary",
-    "description": "Read a team's outcome, parent link, existing attention signals, effort total and next actors.\n\n    For a PR's final hold check, pass its tracked work_item_id. Attention and human actions then keep\n    only that item and unbound signals. Team coverage, HOLD, and native waiting signals still apply.\n    Unknown or incomplete observations keep the total Unknown. This read grants no execution authority.\n    ",
+    "description": "Read a team's outcome, parent link, existing attention signals, effort total and next actors.\n\n    For a PR's final hold check, pass its tracked work_item_id. Attention and human actions then keep\n    only that item and unbound signals. Team coverage, HOLD, and native waiting signals still apply.\n    Scoped reads ask to bypass the cache by default. Set force=True to ask on any read; the server\n    allows one forced observation per team per ten seconds. Check the returned observation timestamp.\n    Unknown or incomplete observations keep the total Unknown. This read grants no execution authority.\n    ",
     "inputSchema": {
       "properties": {
         "preset_id": {
@@ -433,6 +433,18 @@ export const manifest = [
           ],
           "default": null,
           "title": "Work Item Id"
+        },
+        "force": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Force"
         }
       },
       "required": [

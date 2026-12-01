@@ -54,15 +54,13 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 }
 
 // Display only: the card grants no approval, retry or merge action.
-export function TeamSummaryCard({ presetId, name, running, showChecked = true, compact = false, slotNames, query, dispatchPause, poll = true, header }: {
+export function TeamSummaryCard({ presetId, name, running, compact = false, slotNames, query, dispatchPause, poll = true, header }: {
   presetId: number
   // The Overview's Repository and Assigned-harness filter (#1142): the card then reads the same filtered summary.
   query?: string
   name?: string
   // The team's autonomy switch. Shown as a plain word beside the name.
   running?: boolean
-  // The Overview states one update time for the page, so its cards hide this line.
-  showChecked?: boolean
   // The Overview leaves out a row that has nothing to say, such as "Parent issue: None set."
   compact?: boolean
   // Member names by slot id, for the "waiting for input" row.
@@ -232,7 +230,9 @@ export function TeamSummaryCard({ presetId, name, running, showChecked = true, c
               This summary may be incomplete: Synth City did not read every item.
             </p>
           )}
-          {showChecked && <p className="text-xs text-muted-foreground">Checked {formatServerTime(summary.checked_at)}</p>}
+          <p className="text-xs text-muted-foreground">
+            Observed <time dateTime={summary.checked_at}>{formatServerTime(summary.checked_at)}</time>
+          </p>
         </>
       )}
     </section>
@@ -272,7 +272,6 @@ export function TeamSummaries({ teamId, onOverview = false, filterQuery = '', on
             running={preset.autonomy_enabled}
             dispatchPause={preset}
             poll={!onOverview || preset.autonomy_enabled}
-            showChecked={!onOverview}
             compact={onOverview}
             header={headerFor?.(preset.id)}
             query={filterQuery || undefined}

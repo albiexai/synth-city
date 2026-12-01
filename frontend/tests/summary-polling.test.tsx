@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OverviewPage } from "../src/features/factory/pages/OverviewPage";
 import { resetFactoryReads, useObservation, useObservations } from "../src/features/factory/reads";
@@ -38,7 +38,10 @@ function stubServer() {
     return state.getStatus === 200 ? jsonResponse({ n: value }) : jsonResponse({ detail: "unavailable" }, state.getStatus);
   });
   vi.stubGlobal("fetch", fetch);
-  return { state, calls, held, gets: (path?: string) => calls.filter((c) => c.method === "GET" && (!path || c.path === path)) };
+  const gets = (path?: string) => calls.filter((call) => call.method === "GET" && (
+    !path || call.path === path || call.path === `${path}${path.includes("?") ? "&" : "?"}force=true`
+  ));
+  return { state, calls, held, gets };
 }
 
 function Summaries({ ids, query = "" }: { ids: number[]; query?: string }) {
@@ -141,6 +144,12 @@ describe("summary polling cadence", () => {
     await flush(60000);
     for (const id of [1, 2, 3]) {
       expect(requests.filter((r) => r.path === summaryUrl(id)).length).toBeLessThanOrEqual(5);
+      expect(requests.some((r) => r.path === summaryUrl(id) && r.query.get("force") === "true")).toBe(false);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Refresh", exact: true }));
+    await flush();
+    for (const id of [1, 2, 3]) {
+      expect(requests.filter((r) => r.path === summaryUrl(id) && r.query.get("force") === "true")).toHaveLength(1);
     }
   });
 });
@@ -188,6 +197,7 @@ describe("a write the user makes refreshes the summaries at once", () => {
     await new ApiClient().post("agent-teams/presets/1/leader", {});
     await flush();
     expect(server.gets(summaryUrl(1))).toHaveLength(2); // read B started after the write
+    expect(server.gets().at(-1)?.path).toBe(summaryUrl(1, "?force=true"));
     expect(screen.getByText("t1:2")).toBeInTheDocument();
 
     server.held.forEach((release) => release()); // read A answers late, with the old data

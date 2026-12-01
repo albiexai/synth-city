@@ -9190,7 +9190,8 @@ async def _check_leader_activity_requires_current_authenticated_bound_evidence(d
         session.last_seen_at = now
         await db.commit()
     if case == 'binding_changed':
-        async def changed(read):
+        async def changed(preset_id, key, read):
+            assert preset_id == preset.id and key[0] == 'leader'
             binding.pane_proc_start = 'replaced-start'
             await db.commit()
             return read()

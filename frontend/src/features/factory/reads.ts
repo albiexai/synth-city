@@ -55,6 +55,7 @@ class Observation<T> {
   failures = 0;
   generation = 0;
   promise: Promise<void> | null = null;
+  private forced = false;
   readonly endpoint: string;
   readonly pollMs: number;
   // A write finished while the tab was hidden: the shown data is older than the write. The next visible read fixes it.
@@ -90,14 +91,21 @@ class Observation<T> {
       this.publish({ ...this.state, refreshing: false });
       return Promise.resolve();
     }
-    return this.refresh();
+    return this.refreshFresh();
   };
-  refresh = () => {
-    if (this.promise) return this.promise;
+  refreshFresh = () => this.refresh(true);
+  private refresh = (force = false) => {
+    const forced = force && SUMMARY_ENDPOINT.test(this.endpoint);
+    if (this.promise) {
+      if (!forced || this.forced) return this.promise;
+      this.generation++;
+    }
     this.stale = false;
+    this.forced = forced;
     const generation = this.generation;
     this.publish({ ...this.state, refreshing: true });
-    const request: Promise<void> = apiClient<T>(this.endpoint)
+    const endpoint = forced ? `${this.endpoint}${this.endpoint.includes("?") ? "&" : "?"}force=true` : this.endpoint;
+    const request: Promise<void> = apiClient<T>(endpoint)
       .then((data) => {
         if (generation !== this.generation) return;
         this.failures = 0;
@@ -136,7 +144,7 @@ class Observation<T> {
     const initial = this.state.data === null && this.state.error === null;
     if (document.visibilityState === "visible" &&
         (this.stale || (!this.state.stopped && (this.pollingListeners.size > 0 || initial))))
-      void this.refresh();
+      void this.refresh(this.stale);
   };
   subscribe = (fn: () => void, poll = true) => {
     const wasPolling = this.pollingListeners.size > 0;
@@ -228,10 +236,10 @@ const IDLE: ReadState<never> = {
 const idleRead = {
   subscribe: () => () => undefined,
   snapshot: () => IDLE,
-  refresh: () => Promise.resolve(),
+  refreshFresh: () => Promise.resolve(),
 };
 export function useObservation<T>(endpoint: string | null, poll = true) {
-  let read: Pick<Observation<T>, "subscribe" | "snapshot" | "refresh">;
+  let read: Pick<Observation<T>, "subscribe" | "snapshot" | "refreshFresh">;
   if (endpoint === null) read = idleRead;
   else {
     if (!observations.has(endpoint))
@@ -240,7 +248,7 @@ export function useObservation<T>(endpoint: string | null, poll = true) {
   }
   const subscribe = useCallback((listener: () => void) => read.subscribe(listener, poll), [read, poll]);
   const state = useSyncExternalStore(subscribe, read.snapshot) as ReadState<T>;
-  return { ...state, refresh: read.refresh };
+  return { ...state, refresh: read.refreshFresh };
 }
 
 // Several reads at once, for a page that combines the same data as its cards.
@@ -276,7 +284,7 @@ export function useObservations<T>(endpoints: (string | { endpoint: string; poll
   }, [reads]);
   const states = useSyncExternalStore(subscribe, snapshot);
   const refresh = useCallback(
-    () => Promise.all(reads.map(({ read }) => read.refresh())).then(() => undefined),
+    () => Promise.all(reads.map(({ read }) => read.refreshFresh())).then(() => undefined),
     [reads],
   );
   return { states, refresh };
