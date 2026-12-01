@@ -20,6 +20,7 @@ from app.services.github_coordination_service import (
     CoordinationError, external_hold_code, github_coordination_service as service, hold_code,
 )
 from app.services.github_dispatch_service import github_dispatch_service
+from tests.agent_teams.test_github_verification_service import _database
 
 
 class Client:
@@ -51,6 +52,10 @@ def report(row, *, eligible=True):
 
 @pytest_asyncio.fixture
 async def team(db, monkeypatch):
+    return await _make_team(db, monkeypatch)
+
+
+async def _make_team(db, monkeypatch):
     from app.services.github_operator_attention_service import github_operator_attention_service
     from app.services.github_operator_context_service import github_operator_context_service
     monkeypatch.setattr(github_operator_attention_service, "_pr_cache", {})
@@ -251,7 +256,18 @@ async def test_budget_survives_config_edit_restart_and_fallback_is_bounded(db, t
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_unknown_backlog_is_not_reported_as_empty(db, team):
+async def test_unavailable_backlog_does_not_claim_empty():
+    for check in (
+        _exercise_unknown_backlog_is_not_reported_as_empty,
+        _exercise_wrong_repository_observation_is_unknown,
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                team = await _make_team(db, monkeypatch)
+                await check(db, team)
+
+
+async def _exercise_unknown_backlog_is_not_reported_as_empty(db, team):
     await service.reconcile(db, team.scope_id, team.client)
     del team.client.issues[8]
     await service.reconcile(db, team.scope_id, team.client)
@@ -259,9 +275,7 @@ async def test_unknown_backlog_is_not_reported_as_empty(db, team):
     assert summary["status"] == "backlog_unavailable" and summary["eligible_count"] is None
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_wrong_repository_observation_is_unknown(db, team):
+async def _exercise_wrong_repository_observation_is_unknown(db, team):
     team.client.issues[8]["repository_url"] = "https://api.github.com/repos/other/r"
     await service.reconcile(db, team.scope_id, team.client)
     assert (await service.summary(db, team.scope_id))["status"] == "backlog_unavailable"
@@ -378,20 +392,28 @@ async def test_policy_edit_immediately_invalidates_old_current_assessment(db, te
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["restart", "resume", "workspace"])
-async def test_local_authority_change_invalidates_summary_before_next_poll(db, team, monkeypatch, change):
-    await service.reconcile(db, team.scope_id, team.client)
-    row = await service.state(db, team.scope_id)
-    await service.assess(db, team.scope_id, team.leader, report(row), team.client)
-    if change == "restart":
-        monkeypatch.setattr("app.services.github_coordination_service._BOOT_ID", "next-fixture-boot")
-    elif change == "resume":
-        team.preset.updated_at = datetime.utcnow()
-    else:
-        team.free.dispatchable = False
-    await db.commit()
-    summary = await service.summary(db, team.scope_id)
-    assert summary["status"] == "stale" and summary["eligible_count"] is None
+async def test_local_authority_change_invalidates_summary_before_next_poll():
+    change_rows = ('restart', 'resume', 'workspace')
+    for change in change_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    team = await _make_team(db, monkeypatch)
+                    await service.reconcile(db, team.scope_id, team.client)
+                    row = await service.state(db, team.scope_id)
+                    await service.assess(db, team.scope_id, team.leader, report(row), team.client)
+                    if change == "restart":
+                        monkeypatch.setattr("app.services.github_coordination_service._BOOT_ID", "next-fixture-boot")
+                    elif change == "resume":
+                        team.preset.updated_at = datetime.utcnow()
+                    else:
+                        team.free.dispatchable = False
+                    await db.commit()
+                    summary = await service.summary(db, team.scope_id)
+                    assert summary["status"] == "stale" and summary["eligible_count"] is None
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
 
 
 @pytest.mark.invariant
@@ -535,8 +557,23 @@ async def test_owner_reconnect_reopens_capped_snapshot_with_debounce_and_daily_q
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["disconnect", "stale", "rebound", "dead", "heartbeat"])
-async def test_owner_availability_changes_invalidate_but_heartbeat_does_not(db, team, monkeypatch, change):
+@pytest.mark.parametrize("change_rows", [
+    pytest.param(('disconnect', 'stale', 'rebound', 'dead'), id="availability-changed"),
+    pytest.param(('heartbeat',), id="heartbeat-accepted"),
+])
+async def test_owner_availability_changes_invalidate_but_heartbeat_does_not(change_rows):
+    for change in change_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    team = await _make_team(db, monkeypatch)
+                    await _check_owner_availability_changes_invalidate_but_heartbeat_does_not(db, team, monkeypatch, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_owner_availability_changes_invalidate_but_heartbeat_does_not(db, team, monkeypatch, change):
     owner = await connected_owner(db, team)
     await service.reconcile(db, team.scope_id, team.client)
     row = await service.state(db, team.scope_id)
@@ -634,8 +671,20 @@ async def test_fresh_read_is_read_only_and_tokens_are_principal_only(db, team):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["poll", "correction"])
-async def test_fresh_read_uses_post_http_assessment_not_obsolete_summary(db, team, change):
+async def test_fresh_read_uses_post_http_assessment_not_obsolete_summary():
+    change_rows = ('poll', 'correction')
+    for change in change_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    team = await _make_team(db, monkeypatch)
+                    await _check_fresh_read_uses_post_http_assessment_not_obsolete_summary(db, team, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_fresh_read_uses_post_http_assessment_not_obsolete_summary(db, team, change):
     first = await fresh_report(db, team)
     await service.assess(db, team.scope_id, team.leader, first, team.client)
     correction = await fresh_report(db, team, eligible=False)
@@ -684,8 +733,20 @@ async def test_fresh_read_rejects_change_after_post_http_summary(db, team, monke
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["issue", "workspace", "policy", "session", "secret", "sequence", "expired"])
-async def test_signed_read_rejects_changed_context(db, team, monkeypatch, change):
+async def test_signed_read_rejects_changed_context():
+    change_rows = ('issue', 'workspace', 'policy', 'session', 'secret', 'sequence', 'expired')
+    for change in change_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    team = await _make_team(db, monkeypatch)
+                    await _check_signed_read_rejects_changed_context(db, team, monkeypatch, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_signed_read_rejects_changed_context(db, team, monkeypatch, change):
     receipt = await fresh_report(db, team)
     if change == "issue":
         team.client.issues[8]["updated_at"] = "2026-10-04T14:00:00Z"
@@ -877,28 +938,54 @@ async def test_final_gate_binds_unbound_action_to_current_admission(db, team, mo
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["head", "closed", "repo", "missing", "draft", "prerequisite"])
-async def test_human_pr_report_refuses_changed_identity_or_unassigned_evidence(db, team, change):
-    receipt = await human_report(db, team)
-    pull = await team.client.get_pull("o","r",38)
-    if change=="head": pull["head"]["sha"]="b"*40
-    elif change=="closed": pull["state"]="closed";pull["merged"]=True
-    elif change=="repo": pull["base"]["repo"]["full_name"]="other/repo"
-    elif change=="missing": pull={}
-    elif change=="draft":
-        pull["draft"]=True
-        receipt.entries[1].human_actions[0].kind="merge_pr"
-    else: receipt.entries[1].human_actions[1].prerequisite_issue_numbers=[99]
-    team.client.pulls[38]=pull
-    with pytest.raises(CoordinationError):
-        await service.assess(db, team.scope_id, team.leader, receipt, team.client)
-    assert (await service.state(db, team.scope_id)).assessment_revision==0
+async def test_human_pr_report_refuses_changed_identity_or_unassigned_evidence():
+    change_rows = ('head', 'closed', 'repo', 'missing', 'draft', 'prerequisite')
+    for change in change_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    team = await _make_team(db, monkeypatch)
+                    receipt = await human_report(db, team)
+                    pull = await team.client.get_pull("o","r",38)
+                    if change=="head": pull["head"]["sha"]="b"*40
+                    elif change=="closed": pull["state"]="closed";pull["merged"]=True
+                    elif change=="repo": pull["base"]["repo"]["full_name"]="other/repo"
+                    elif change=="missing": pull={}
+                    elif change=="draft":
+                        pull["draft"]=True
+                        receipt.entries[1].human_actions[0].kind="merge_pr"
+                    else: receipt.entries[1].human_actions[1].prerequisite_issue_numbers=[99]
+                    team.client.pulls[38]=pull
+                    with pytest.raises(CoordinationError):
+                        await service.assess(db, team.scope_id, team.leader, receipt, team.client)
+                    assert (await service.state(db, team.scope_id)).assessment_revision==0
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["head", "closed", "unavailable", "off", "hold", "correction"])
-async def test_attention_downgrades_changed_pr_or_local_authority_during_http(db, team, monkeypatch, tmp_path, change):
+@pytest.mark.parametrize("change_rows", [
+    pytest.param(('head',), id="head-changed"),
+    pytest.param(('closed',), id="resolved"),
+    pytest.param(('unavailable',), id="pr-unavailable"),
+    pytest.param(('off', 'hold', 'correction'), id="historical"),
+])
+async def test_attention_downgrades_changed_pr_or_local_authority_during_http(tmp_path_factory, change_rows):
+    for change in change_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    team = await _make_team(db, monkeypatch)
+                    await _check_attention_downgrades_changed_pr_or_local_authority_during_http(db, team, monkeypatch, tmp_path, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_attention_downgrades_changed_pr_or_local_authority_during_http(db, team, monkeypatch, tmp_path, change):
     from app.services.github_operator_attention_service import github_operator_attention_service as attention
     await service.assess(db, team.scope_id, team.leader, await human_report(db, team), team.client)
     attention._pr_cache.clear()
@@ -979,8 +1066,20 @@ async def test_attention_keeps_operator_checkpoint_visible_with_pending_revision
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["policy","fallback","nonce"])
-async def test_dispatch_attention_rechecks_all_classification_inputs_after_http(db, team, change):
+async def test_dispatch_attention_rechecks_all_classification_inputs_after_http():
+    change_rows = ('policy', 'fallback', 'nonce')
+    for change in change_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    team = await _make_team(db, monkeypatch)
+                    await _check_dispatch_attention_rechecks_all_classification_inputs_after_http(db, team, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_dispatch_attention_rechecks_all_classification_inputs_after_http(db, team, change):
     from app.services.github_operator_attention_service import github_operator_attention_service as attention
     scope=await service.scope(db,team.scope_id)
     if change=="fallback":scope.merge_policy="auto";team.item.status_note="Auto-merge blocked: fixture"
@@ -1054,8 +1153,28 @@ async def test_one_leader_can_assess_two_repositories_with_same_issue_numbers(db
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["start", "prepared", "handoff", "disable", "add_scope", "delete_scope"])
-async def test_sibling_capacity_or_scope_change_refuses_stale_assessment(db, team, change):
+async def test_sibling_changes_invalidate_signed_assessment():
+    await _exercise_sibling_capacity_or_scope_change_refuses_stale_assessment()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _database() as db:
+            team = await _make_team(db, monkeypatch)
+            await _exercise_sibling_uncertain_lease_change_refuses_stale_assessment(db, team)
+
+
+async def _exercise_sibling_capacity_or_scope_change_refuses_stale_assessment():
+    change_rows = ('start', 'prepared', 'handoff', 'disable', 'add_scope', 'delete_scope')
+    for change in change_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    team = await _make_team(db, monkeypatch)
+                    await _check_sibling_capacity_or_scope_change_refuses_stale_assessment(db, team, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_sibling_capacity_or_scope_change_refuses_stale_assessment(db, team, change):
     sibling, _client = await sibling_scope(db, team)
     receipt = await fresh_report(db, team)
     if change in {"start", "prepared", "handoff"}:
@@ -1115,7 +1234,18 @@ async def test_new_sibling_reservation_at_write_boundary_cannot_send_mail(db, te
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_team_scope_overflow_refuses_context(db, team):
+async def test_coordination_context_limit_prevents_notification():
+    for check in (
+        _exercise_team_scope_overflow_refuses_context,
+        _exercise_shared_reservation_overflow_refuses_context,
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                team = await _make_team(db, monkeypatch)
+                await check(db, team)
+
+
+async def _exercise_team_scope_overflow_refuses_context(db, team):
     for number in range(64):
         db.add(TeamGithubScope(preset_id=team.preset.id, repo_owner="o", repo_name=f"extra-{number}",
             repo_path=f"/tmp/extra-{number}", enabled=False))
@@ -1126,9 +1256,7 @@ async def test_team_scope_overflow_refuses_context(db, team):
     assert row.message_id is None and team.wake.await_count == 0
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_sibling_uncertain_lease_change_refuses_stale_assessment(db, team):
+async def _exercise_sibling_uncertain_lease_change_refuses_stale_assessment(db, team):
     sibling, _client = await sibling_scope(db, team)
     item = GithubWorkItem(scope_id=sibling.id, issue_number=7, issue_title="Uncertain", issue_url="v",
         github_updated_at=datetime.utcnow(), dispatch_status="escalated", escalation_reason="launch_outcome_unknown",
@@ -1144,9 +1272,7 @@ async def test_sibling_uncertain_lease_change_refuses_stale_assessment(db, team)
         await service.assess(db, team.scope_id, team.leader, receipt, team.client)
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_shared_reservation_overflow_refuses_context(db, team):
+async def _exercise_shared_reservation_overflow_refuses_context(db, team):
     sibling, _client = await sibling_scope(db, team)
     for number in range(65):
         db.add(GithubWorkItem(scope_id=sibling.id, issue_number=number + 100, issue_title="Reserved", issue_url="v",
