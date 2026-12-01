@@ -184,6 +184,7 @@ async def test_preserves_reader_reasons_without_an_invented_amount(
     models = [ModelUsage(reason.split(":", 1)[1], messages=1, cost_usd=None)] if reason.startswith("price_unknown:") else []
     report = CostReport(PricingService.PRICES_AS_OF, [MemberCost(str(slot.id), messages=len(models), models=models,
                                                                unknown_reasons=[reason])], [],
+                        members_priced=0, members_total=1,
                         unlisted=[UnlistedFolder([str(tmp_path / "work")], "native_log_unlisted")])
     monkeypatch.setattr(costs, "read_codex_usage", Mock(return_value=report))
     campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
@@ -209,7 +210,7 @@ async def test_the_cost_says_it_covers_the_current_session_and_dates_only_applie
     model = ModelUsage(MODEL, messages=3, input=10, cost_usd=0.25 if priced else None)
     report = CostReport(PricingService.PRICES_AS_OF, [MemberCost(
         str(slot.id), messages=3, models=[model], cost_usd=0.25 if priced else None,
-        unknown_reasons=[] if priced else [f"price_unknown:{MODEL}"])], [])
+        unknown_reasons=[] if priced else [f"price_unknown:{MODEL}"])], [], members_priced=int(priced), members_total=1)
     monkeypatch.setattr(costs, "read_codex_usage", Mock(return_value=report))
     campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
     cost = await costs.campaign_cost(db, campaign, T0.replace(tzinfo=UTC), END.replace(tzinfo=UTC))
@@ -297,7 +298,7 @@ async def test_unattributed_rejects_workspaces_overlapping_another_team(tmp_path
     workspace = tmp_path / "team" / "work"
     foreign = workspace.parent if overlap == "parent" else workspace / "other"
     usage = UnattributedUsage(str(workspace), SZ, 1, [ModelUsage("test", cost_usd=1.0)])
-    report = CostReport(PricingService.PRICES_AS_OF, [], [usage])
+    report = CostReport(PricingService.PRICES_AS_OF, [], [usage], 0, 0)
     section = costs._unattributed((report, report), [str(foreign)])
     assert section.model_dump() == {"events": None, "value_usd": None, "reasons": ["unattributed_workspace_shared"]}
 
@@ -308,7 +309,7 @@ async def test_unattributed_keeps_unknown_reasons_with_and_without_readable_usag
     reason = f"price_unknown:{MODEL}" if unpriced else "native_log_unreadable"
     models = [ModelUsage(MODEL, messages=1, cost_usd=None)] if unpriced else []
     usage = UnattributedUsage(str(tmp_path), SZ, len(models), models, [reason])
-    report = CostReport(PricingService.PRICES_AS_OF, [], [usage])
-    empty = CostReport(PricingService.PRICES_AS_OF, [], [])
+    report = CostReport(PricingService.PRICES_AS_OF, [], [usage], 0, 0)
+    empty = CostReport(PricingService.PRICES_AS_OF, [], [], 0, 0)
     section = costs._unattributed((report, empty), [])
     assert section.model_dump() == {"events": 1 if unpriced else None, "value_usd": None, "reasons": [reason]}

@@ -15,11 +15,10 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from app.services import _cost_reader_common as common
 from app.services import claude_cost_reader
 from app.services import codex_cost_reader as reader
 from app.services.pricing_service import PricingService
-from tests.agent_teams.test_claude_cost_reader import _counting_loads, _read_with_closed_descriptors
+from tests.agent_teams.test_claude_cost_reader import _read_with_closed_descriptors
 
 START = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
 END = START + timedelta(days=1)
@@ -189,7 +188,7 @@ def test_a_dated_price_prices_uncached_input_cached_input_and_output(team, monke
     assert member.cost_usd == pytest.approx(1000 * 2e-6 + 4000 * 1e-7 + 300 * 1e-5)
     assert member.unknown_reasons == []
     report = _read(home, [reader.CodexMember("B1", str(a), SA)])
-    assert report.prices_as_of == PricingService.PRICES_AS_OF
+    assert (report.members_priced, report.members_total, report.prices_as_of) == (1, 1, PricingService.PRICES_AS_OF)
 
 
 
@@ -459,7 +458,7 @@ def test_an_unsafe_or_unreadable_file_is_native_log_unreadable(tmp_path, monkeyp
 
 def _case_an_unsafe_or_unreadable_file_is_native_log_unreadable(team, case, monkeypatch):
     # #1565: group write is refused unless the group is the agent's own empty primary group; here it is shared
-    monkeypatch.setattr(common, "_private_group", lambda gid, uid: False)
+    monkeypatch.setattr(claude_cost_reader, "_private_group", lambda gid, uid: False)
     home, a, _ = team
     rows = [_event(START + timedelta(hours=1), (1, 0, 1, 0, 2))]
     kwargs, uid = {}, os.getuid()
@@ -497,7 +496,7 @@ def _case_a_rollout_writable_only_by_the_agents_own_private_group_is_read(team, 
     home, a, _ = team
     path = _rollout(home, SA, a, [_event(START + timedelta(hours=1), (7, 0, 1, 0, 8))], mode=mode)
     asked = []
-    monkeypatch.setattr(common, "_private_group", lambda gid, uid: asked.append((gid, uid)) or True)
+    monkeypatch.setattr(claude_cost_reader, "_private_group", lambda gid, uid: asked.append((gid, uid)) or True)
     [usage] = _member(_read(home, [reader.CodexMember("B1", str(a), SA)]), "B1").models
     assert usage.input == 7
     assert (path.stat().st_gid, os.getuid()) in asked
@@ -596,7 +595,7 @@ def test_an_unbound_rollout_without_window_usage_is_not_listed(team):
 
 @pytest.mark.invariant
 def test_an_unbound_rollout_that_cannot_be_read_leaves_the_team_s_unattributed_usage_unknown(team, monkeypatch):
-    monkeypatch.setattr(common, "_private_group", lambda gid, uid: False)  # #1565: a shared group
+    monkeypatch.setattr(claude_cost_reader, "_private_group", lambda gid, uid: False)  # #1565: a shared group
     home, a, _ = team
     _rollout(home, S1, a, [_event(START + timedelta(hours=1), (40, 0, 4, 0, 44))], mode=0o660)
     report = _read(home, [reader.CodexMember("B1", str(a), None)])
@@ -622,6 +621,7 @@ def test_a_claude_code_member_and_a_codex_member_are_each_read_by_their_own_harn
     report = _read(home, [claude, codex])
     assert _reason(report, "C1") == ["harness_not_read"]
     assert _member(report, "X1").models[0].input == 100
+    assert (report.members_total, report.members_priced) == (2, 0)
     claude_side = claude_cost_reader.read_claude_usage(
         START, END, [claude_cost_reader.ClaudeMember("C1", str(a), SA),
                      claude_cost_reader.ClaudeMember("X1", str(b), SB, provider="codex-cli")],
@@ -641,12 +641,18 @@ def test_a_window_edge_without_a_time_zone_is_refused(team):
 def test_an_unchanged_rollout_is_parsed_once_and_an_appended_event_is_counted(team, monkeypatch):
     home, a, _ = team
     path = _rollout(home, SA, a, [_event(START + timedelta(hours=1), (3000, 2500, 300, 50, 3300))])
-    calls = _counting_loads(monkeypatch)
+    calls = {"n": 0}
+    real = reader.json.loads
+
+    def loads(line, *args, **kwargs):
+        calls["n"] += 1
+        return real(line, *args, **kwargs)
+    monkeypatch.setattr(reader.json, "loads", loads)
     members = [reader.CodexMember("B1", str(a), SA)]
     first = _member(_read(home, members), "B1")
     parsed = calls["n"]
     assert parsed > 0 and first.messages == 1
-    second = _read_with_closed_descriptors(monkeypatch, lambda: _read(home, members))
+    second = _read_with_closed_descriptors(monkeypatch, reader, lambda: _read(home, members))
     assert _member(second, "B1").messages == 1
     assert calls["n"] == parsed  # nothing parsed again
     with path.open("a") as stream:
