@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignAsk } from "@/types/factory";
 import type { ReadState } from "../../reads";
-import { anchor, panel } from "../styles";
+import { anchor } from "../styles";
+import { Section } from "./SectionShell";
 import type { Verifier } from "../../useVerifiers";
 import { BOTTLENECK_EVIDENCE_LABEL, readAskQuestion } from "../../campaignAskEvidence";
 import type { AskRole } from "./AskDialog";
@@ -95,8 +96,8 @@ function AskBlock({ ask }: { ask: CampaignAsk }) {
 /** One agent: all its asks, newest first. The buttons belong to the newest ask. */
 function Card({ asks, action }: { asks: CampaignAsk[]; action?: ReactNode }) {
   return (
-    <article aria-label={title(asks[0])} className="min-w-0 space-y-3 rounded border p-3 text-sm">
-      <h5 className="font-medium wrap-anywhere">{title(asks[0])}</h5>
+    <article aria-label={title(asks[0])} className="min-w-0 space-y-3 border-t pt-3 text-sm">
+      <h4 className="font-medium wrap-anywhere">{title(asks[0])}</h4>
       {asks.map((ask, index) => (
         <div key={ask.id} className={index === 0 ? "min-w-0" : "min-w-0 border-t pt-3"}><AskBlock ask={ask} /></div>
       ))}
@@ -137,8 +138,7 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, sup
       .map((v): Row => ({ rank: RANK.verifier, label: v.label, role: "verifier", verifier: v })) : []),
   ].sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label));
   return (
-    <section aria-labelledby="agents-views" className={`${panel} min-w-0 space-y-3`}>
-      <h4 id="agents-views" className="font-semibold">Agents' views</h4>
+    <Section id="agents-views" title="Agents' views" surface="detail" summary={asks === null ? undefined : `${asks.length} ${asks.length === 1 ? "ask" : "asks"}`}>
       {wholeCampaign && <p className="text-sm text-muted-foreground">Asks cover the whole campaign, not the chosen repository.</p>}
       {asks === null ? (
         state.data === null && !state.error ? (
@@ -168,8 +168,8 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, sup
                   ? <AskButton ask={ask} name={name} onClick={() => onAsk(role, verifier)} /> : undefined;
                 const lesson = ask && onLesson ? <LessonButton ask={ask} onLesson={onLesson} /> : undefined;
                 return ask ? <Card key={ask.agent_key} asks={agentAsks ?? [ask]} action={action || lesson ? <div className="flex flex-wrap gap-2">{action}{lesson}</div> : undefined} /> : (
-                  <article key={`${role}:${verifier?.memberId ?? ""}`} aria-label={`${who}'s view`} className="min-w-0 space-y-2 rounded border p-3 text-sm">
-                    <h5 className="font-medium wrap-anywhere">{who}'s view</h5>
+                  <article key={`${role}:${verifier?.memberId ?? ""}`} aria-label={`${who}'s view`} className="min-w-0 space-y-2 border-t pt-3 text-sm">
+                    <h4 className="font-medium wrap-anywhere">{who}'s view</h4>
                     <p className="text-muted-foreground">Not asked yet</p>
                     {action}
                   </article>
@@ -179,6 +179,6 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, sup
           )}
         </>
       )}
-    </section>
+    </Section>
   );
 }

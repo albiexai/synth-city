@@ -1,6 +1,6 @@
 import type { HealthCoverage, SnapshotCheckIdentity, SnapshotCheckMeasure, SnapshotCI, SnapshotMetric } from "@/types/factory";
 import { withoutExpressions } from "../../actorNames";
-import { panel } from "../styles";
+import { Section } from "./SectionShell";
 import { SnapshotSample, SnapshotSampleValues } from "./SnapshotSample";
 
 const columns = "grid grid-cols-1 gap-3 text-sm sm:grid-cols-2";
@@ -13,7 +13,7 @@ const appText = (check: SnapshotCheckIdentity) =>
 function CheckName({ check }: { check: SnapshotCheckIdentity }) {
   return (
     <div className="space-y-1 wrap-anywhere">
-      <h6 className="text-sm font-semibold">{withoutExpressions(check.check_name)}</h6>
+      <h5 className="text-sm font-semibold">{withoutExpressions(check.check_name)}</h5>
       <p className="text-xs text-muted-foreground">{appText(check)}</p>
     </div>
   );
@@ -53,7 +53,7 @@ function WorkflowRow({ workflow }: { workflow: Workflow }) {
   const [first] = workflow.checks;
   if (workflow.path === null) {
     return (
-      <li className="space-y-2 rounded border p-3">
+      <li className="space-y-2 border-t pt-3">
         <CheckName check={first} />
         <dl className={columns}>
           <SnapshotSample label="Total runner time" sample={first.runner_seconds} />
@@ -64,7 +64,7 @@ function WorkflowRow({ workflow }: { workflow: Workflow }) {
   }
   const jobs = workflow.checks.length;
   return (
-    <li className="rounded border p-3">
+    <li className="border-t pt-3">
       <details>
         <summary className="cursor-pointer space-y-1 wrap-anywhere">
           <span className="text-sm font-semibold">{workflow.path}</span>
@@ -74,8 +74,8 @@ function WorkflowRow({ workflow }: { workflow: Workflow }) {
         </summary>
         <ul aria-label={`Jobs of ${workflow.path}`} className="mt-2 space-y-2">
           {workflow.checks.map((check) => (
-            <li key={checkKey(check)} className="space-y-1 rounded border p-2">
-              <h6 className="text-sm font-semibold wrap-anywhere">{withoutExpressions(check.check_name)}</h6>
+            <li key={checkKey(check)} className="space-y-1 border-t pt-2">
+              <h5 className="text-sm font-semibold wrap-anywhere">{withoutExpressions(check.check_name)}</h5>
               <dl className={columns}>
                 <SnapshotSample label="Total runner time" sample={check.runner_seconds} />
                 <SnapshotSample label="Median queue time" sample={check.queue_seconds} />
@@ -92,7 +92,7 @@ function CheckTimings({ checks, required, coverage }: { checks: SnapshotCheckMea
   const label = required ? "Required checks" : "Non-required checks";
   return (
     <div className="space-y-2">
-      <h5 className="text-sm font-semibold">{label}</h5>
+      <h4 className="text-sm font-semibold">{label}</h4>
       {checks.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           {coverage === "full" ? "No checks recorded in this group." : "Unknown · check records are incomplete."}
@@ -101,7 +101,7 @@ function CheckTimings({ checks, required, coverage }: { checks: SnapshotCheckMea
         <ul className="space-y-2" aria-label={label}>
           {!required && workflows(checks).map((workflow) => <WorkflowRow key={workflow.key} workflow={workflow} />)}
           {required && checks.map((check) => (
-            <li key={checkKey(check)} className="space-y-2 rounded border p-3">
+            <li key={checkKey(check)} className="space-y-2 border-t pt-3">
               <CheckName check={check} />
               <dl className={columns}>
                 <SnapshotSample label="Median runtime" sample={check.median_seconds} />
@@ -116,18 +116,25 @@ function CheckTimings({ checks, required, coverage }: { checks: SnapshotCheckMea
   );
 }
 
+/** The header's counts follow the snapshot's own coverage: a count that is not fully recorded is never shown as exact. */
+function checkCounts(ci: SnapshotCI): string | undefined {
+  const required = ci.required_checks.length;
+  const text = `${required} required ${required === 1 ? "check" : "checks"} · ${ci.non_required_checks.length} other`;
+  const coverage = ci.observed_checks.coverage;
+  return coverage === "full" ? text : coverage === "partial" ? `${text}, as observed` : undefined;
+}
+
 export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
   return (
-    <section aria-labelledby="campaign-ci" className={`${panel} min-w-0`}>
-      <h4 id="campaign-ci" className="font-semibold">CI</h4>
+    <Section id="campaign-ci" title="CI" surface="detail" summary={ci ? checkCounts(ci) : undefined}>
       {ci == null ? <p className="text-sm text-muted-foreground">Unknown · CI was not recorded in this snapshot.</p> : (
         <>
           <dl className={columns}>
             <SnapshotSample label="Observed check runs" sample={ci.observed_checks} />
             <SnapshotSample label="CI share of item time" sample={ci.item_time_share} />
           </dl>
-          <div className="space-y-2 rounded border p-3">
-            <h5 className="text-sm font-semibold">Slowest required check</h5>
+          <div className="space-y-2 border-t pt-3">
+            <h4 className="text-sm font-semibold">Slowest required check</h4>
             {ci.slowest_required_check === null ? <p className="text-sm text-muted-foreground">Unknown · no timed required check.</p> : (
               <>
                 <CheckName check={ci.slowest_required_check} />
@@ -135,8 +142,8 @@ export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
               </>
             )}
           </div>
-          <div className="space-y-2 rounded border p-3">
-            <h5 className="text-sm font-semibold">Queue under load</h5>
+          <div className="space-y-2 border-t pt-3">
+            <h4 className="text-sm font-semibold">Queue under load</h4>
             <p className="text-xs text-muted-foreground">
               Inferred from overlapping GitHub Actions checks in the same repository.
             </p>
@@ -148,7 +155,7 @@ export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
           <CheckTimings checks={ci.required_checks} required coverage={ci.observed_checks.coverage} />
           <CheckTimings checks={ci.non_required_checks} required={false} coverage={ci.observed_checks.coverage} />
           <div className="space-y-2">
-            <h5 className="text-sm font-semibold">Reruns and flaky heads</h5>
+            <h4 className="text-sm font-semibold">Reruns and flaky heads</h4>
             {ci.check_outcomes.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 {ci.observed_checks.coverage === "full" ? "No check outcomes recorded." : "Unknown · outcome records are incomplete."}
@@ -158,7 +165,7 @@ export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
                 <p className="text-xs text-muted-foreground">A flaky head had a failure followed by a pass for the same check.</p>
                 <ul className="space-y-2" aria-label="Check outcomes">
                   {ci.check_outcomes.map((check) => (
-                    <li key={checkKey(check)} className="space-y-2 rounded border p-3">
+                    <li key={checkKey(check)} className="space-y-2 border-t pt-3">
                       <CheckName check={check} />
                       <dl className={columns}>
                         <SnapshotSample label="Reruns" sample={check.reruns} />
@@ -172,6 +179,6 @@ export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
           </div>
         </>
       )}
-    </section>
+    </Section>
   );
 }

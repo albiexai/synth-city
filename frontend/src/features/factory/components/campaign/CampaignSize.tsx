@@ -1,5 +1,5 @@
 import type { SnapshotSize, SnapshotSizeMeasure } from "@/types/factory";
-import { panel } from "../styles";
+import { Section } from "./SectionShell";
 
 const reasons = (values: string[]) => values.join(", ").replaceAll("_", " ");
 
@@ -19,8 +19,7 @@ function Measure({ name, measure }: { name: string; measure: SnapshotSizeMeasure
 
 export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
   return (
-    <section aria-labelledby="campaign-size" className={`${panel} min-w-0`}>
-      <h4 id="campaign-size" className="font-semibold">Size</h4>
+    <Section id="campaign-size" title="Size" surface="overview">
       {size == null ? <p className="text-sm text-muted-foreground">Unknown · size was not recorded in this snapshot.</p> : (
         <>
           <p className="text-sm text-muted-foreground wrap-anywhere">
@@ -64,6 +63,6 @@ export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
           </dl>
         </>
       )}
-    </section>
+    </Section>
   );
 }

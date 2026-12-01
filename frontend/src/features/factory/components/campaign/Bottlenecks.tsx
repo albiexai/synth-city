@@ -8,6 +8,7 @@ import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
 import { ASK_ROLE, bottleneckStageLabel, stageName } from "./campaignFormat";
 import { UnrankedBottleneck } from "./CampaignMeasures";
+import { Section } from "./SectionShell";
 import { reasonsText } from "./campaignReasons";
 import type { Verifier } from "../../useVerifiers";
 
@@ -95,7 +96,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
     ? { to: teamId === null ? "/teams" : `/teams/${teamId}`, label: "Open the team's settings" }
     : { to: "/repositories", label: "Open repository settings" };
   return (
-    <article className="min-w-0 space-y-2 rounded-lg border bg-card p-3">
+    <article className="min-w-0 space-y-2 border-t pt-3 first:border-t-0 first:pt-0">
       <div className="flex min-w-0 items-start gap-2">
         <span aria-hidden="true" className="rounded-full border px-2 text-sm font-semibold">{rank}</span>
         <div className="min-w-0 space-y-1">
@@ -160,8 +161,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
 
   const largest = window?.largest_observed ?? null;
   return (
-    <section aria-labelledby="campaign-bottlenecks" className="space-y-3 rounded-lg border bg-card p-4">
-      <h3 id="campaign-bottlenecks" className="text-lg font-semibold">Top bottlenecks</h3>
+    <Section id="campaign-bottlenecks" title="Top bottlenecks">
       {section === null || window === null ? (
         <p className="text-sm text-muted-foreground"><em>unknown</em> · {reasonsText(["snapshot_without_bottlenecks"])}</p>
       ) : (
@@ -198,6 +198,6 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
           )}
         </>
       )}
-    </section>
+    </Section>
   );
 }

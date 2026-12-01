@@ -119,6 +119,41 @@ describe("the campaign page header", () => {
   })
 })
 
+describe("the sections", () => {
+  it("gives every section an h3 title outside its surface, and nests no card in a card", async () => {
+    open(page({ snapshot: snapshot({ time_went: timeWent() }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    const sections = [...document.querySelectorAll("section[aria-labelledby]")]
+    expect(sections.length).toBeGreaterThanOrEqual(6)
+    for (const section of sections) {
+      const title = within(section as HTMLElement).getAllByRole("heading", { level: 3 })[0]
+      expect(section.children[0].contains(title), `${title.textContent} sits in the header row`).toBe(true)
+    }
+    const nested = [...document.querySelectorAll(".bg-card")].filter((card) => card.parentElement?.closest(".bg-card"))
+    expect(nested.map((card) => card.textContent?.slice(0, 40))).toEqual([])
+  })
+})
+
+describe("the CI header", () => {
+  it("states a count only as far as the snapshot records the check history", async () => { // invariant
+    const ci = (coverage: string) => ({
+      observed_checks: metric("observed_checks", coverage === "unavailable" ? null : 0, { coverage }),
+      item_time_share: metric("ci_share", null, { coverage }), slowest_required_check: null,
+      queue_under_load: { quiet_queue_seconds: metric("quiet", null), loaded_queue_seconds: metric("loaded", null) },
+      required_checks: [], non_required_checks: [], check_outcomes: [],
+    })
+    for (const [coverage, header] of [["unavailable", "CI"], ["partial", "CI0 required checks · 0 other, as observed"], ["full", "CI0 required checks · 0 other"]]) {
+      cleanup()
+      resetFactoryReads()
+      open(page({ snapshot: snapshot({ ci: ci(coverage) }) }))
+      mount()
+      const section = await screen.findByRole("region", { name: "CI" })
+      expect(section.children[0].textContent, coverage).toBe(header)
+    }
+  })
+})
+
 describe("where the time went", () => {
   const section = () => screen.findByRole("region", { name: "Where the time went" })
   const stageRow = (name: RegExp) => screen.getByRole("row", { name })

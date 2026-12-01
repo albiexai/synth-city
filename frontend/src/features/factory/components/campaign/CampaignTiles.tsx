@@ -2,6 +2,7 @@ import type { CampaignCost, CampaignSnapshot, SnapshotMetric } from "@/types/fac
 import { formatDuration } from "../../auditSummary";
 import { reasonsText, Unknown } from "./campaignReasons";
 import { Coverage, CostDetails, ItemTimeBands, Note } from "./CampaignMeasures";
+import { Section } from "./SectionShell";
 
 // #1491 (#1253 piece 2): the five headline tiles of the live campaign page (design section 8). The page only shows
 // what the snapshot records. A number that is not recorded reads "unknown" with its reason, never zero.
@@ -132,11 +133,13 @@ export function CampaignTiles({ snapshot, teamWide = false }: { snapshot: Campai
   const cost = snapshot.cost ?? { value_usd: null, coverage: "unavailable" as const, members_total: null, members_known: null,
     unknown_members: [], prices_as_of: null, reasons: ["cost_not_recorded"] };
   return (
-    <div role="group" aria-label="Headline" className="grid grid-cols-2 gap-3 xl:grid-cols-5">
-      <Merged snapshot={snapshot} />
-      <ItemTime snapshot={snapshot} />
-      <Cost cost={cost} teamWide={teamWide} />
-      <Friction snapshot={snapshot} />
-    </div>
+    <Section id="campaign-overview" title="Overview" surface="bare">
+      <div role="group" aria-label="Headline" className="grid grid-cols-2 gap-3 xl:grid-cols-5">
+        <Merged snapshot={snapshot} />
+        <ItemTime snapshot={snapshot} />
+        <Cost cost={cost} teamWide={teamWide} />
+        <Friction snapshot={snapshot} />
+      </div>
+    </Section>
   );
 }
