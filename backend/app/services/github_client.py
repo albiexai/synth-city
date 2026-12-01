@@ -9,6 +9,8 @@ enforce that with a read-only token rather than relying on this module.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+import json
 from dataclasses import dataclass
 import re
 from time import monotonic
@@ -488,6 +490,24 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
+    async def _read_git_object(
+        self, endpoint: str, *, token: str, label: str,
+        params: dict[str, int | str] | None = None, max_response_bytes: int | None = None,
+    ) -> dict:
+        if max_response_bytes is not None:
+            return await self.read_test_evidence_object(
+                endpoint, token=token, params=params, max_bytes=max_response_bytes,
+            )
+        client = self._client()
+        try:
+            response = await client.get(endpoint, params=params, headers=self._headers(token))
+            response.raise_for_status()
+            self._require_expected_response(response, endpoint=endpoint, label=label)
+            return self._json_object(response, label)
+        finally:
+            if self._http is None:
+                await client.aclose()
+
     async def get_commit_snapshot(
         self,
         owner: str,
@@ -495,36 +515,23 @@ class GithubClient:
         sha: str,
         *,
         token: str,
+        max_response_bytes: int | None = None,
     ) -> GithubCommitSnapshot:
         requested_sha = self._git_sha(sha, "commit request")
         endpoint = f"/repos/{owner}/{repo}/git/commits/{requested_sha}"
-        client = self._client()
-        try:
-            response = await client.get(endpoint, headers=self._headers(token))
-            response.raise_for_status()
-            self._require_expected_response(
-                response,
-                endpoint=endpoint,
-                label="commit",
-            )
-            body = self._json_object(response, "commit")
-            response_sha = self._git_sha(body.get("sha"), "commit response")
-            if response_sha != requested_sha:
-                raise GithubClientResponseError(
-                    "GitHub commit response did not match the requested SHA"
-                )
-            tree = body.get("tree")
-            if not isinstance(tree, dict):
-                raise GithubClientResponseError(
-                    "GitHub commit response did not contain tree metadata"
-                )
-            return GithubCommitSnapshot(
-                sha=response_sha,
-                tree_sha=self._git_sha(tree.get("sha"), "commit tree"),
-            )
-        finally:
-            if self._http is None:
-                await client.aclose()
+        body = await self._read_git_object(
+            endpoint, token=token, label="commit", max_response_bytes=max_response_bytes,
+        )
+        response_sha = self._git_sha(body.get("sha"), "commit response")
+        if response_sha != requested_sha:
+            raise GithubClientResponseError("GitHub commit response did not match the requested SHA")
+        tree = body.get("tree")
+        if not isinstance(tree, dict):
+            raise GithubClientResponseError("GitHub commit response did not contain tree metadata")
+        return GithubCommitSnapshot(
+            sha=response_sha,
+            tree_sha=self._git_sha(tree.get("sha"), "commit tree"),
+        )
 
     async def is_commit_ancestor(
         self, owner: str, repo: str, ancestor: str, descendant: str, *, token: str,
@@ -605,70 +612,58 @@ class GithubClient:
         tree_sha: str,
         *,
         token: str,
+        max_response_bytes: int | None = None,
     ) -> dict[str, GithubTreeEntry]:
         requested_sha = self._git_sha(tree_sha, "tree request")
         endpoint = f"/repos/{owner}/{repo}/git/trees/{requested_sha}"
-        client = self._client()
-        try:
-            response = await client.get(
-                endpoint,
-                params={"recursive": "1"},
-                headers=self._headers(token),
+        body = await self._read_git_object(
+            endpoint, token=token, label="tree", params={"recursive": "1"},
+            max_response_bytes=max_response_bytes,
+        )
+        response_sha = self._git_sha(body.get("sha"), "tree response")
+        if response_sha != requested_sha:
+            raise GithubClientResponseError(
+                "GitHub tree response did not match the requested SHA"
             )
-            response.raise_for_status()
-            self._require_expected_response(
-                response,
-                endpoint=endpoint,
-                label="tree",
+        if body.get("truncated") is not False:
+            raise GithubClientResponseError(
+                "GitHub recursive tree response was truncated or inconclusive"
             )
-            body = self._json_object(response, "tree")
-            response_sha = self._git_sha(body.get("sha"), "tree response")
-            if response_sha != requested_sha:
+        raw_entries = body.get("tree")
+        if not isinstance(raw_entries, list):
+            raise GithubClientResponseError(
+                "GitHub tree response did not contain an entry list"
+            )
+        entries: dict[str, GithubTreeEntry] = {}
+        for raw_entry in raw_entries:
+            if not isinstance(raw_entry, dict):
                 raise GithubClientResponseError(
-                    "GitHub tree response did not match the requested SHA"
+                    "GitHub tree response contained a non-object entry"
                 )
-            if body.get("truncated") is not False:
+            path = self._git_path(raw_entry.get("path"))
+            mode = raw_entry.get("mode")
+            object_type = raw_entry.get("type")
+            if (
+                not isinstance(mode, str)
+                or not isinstance(object_type, str)
+                or mode not in _GIT_ENTRY_MODES.get(object_type, set())
+            ):
                 raise GithubClientResponseError(
-                    "GitHub recursive tree response was truncated or inconclusive"
+                    "GitHub tree entry mode or object type was invalid"
                 )
-            raw_entries = body.get("tree")
-            if not isinstance(raw_entries, list):
+            entry = GithubTreeEntry(
+                path=path,
+                mode=mode,
+                object_type=object_type,
+                sha=self._git_sha(raw_entry.get("sha"), "tree entry"),
+            )
+            existing = entries.get(path)
+            if existing is not None and existing != entry:
                 raise GithubClientResponseError(
-                    "GitHub tree response did not contain an entry list"
+                    "GitHub tree response contained conflicting duplicate paths"
                 )
-            entries: dict[str, GithubTreeEntry] = {}
-            for raw_entry in raw_entries:
-                if not isinstance(raw_entry, dict):
-                    raise GithubClientResponseError(
-                        "GitHub tree response contained a non-object entry"
-                    )
-                path = self._git_path(raw_entry.get("path"))
-                mode = raw_entry.get("mode")
-                object_type = raw_entry.get("type")
-                if (
-                    not isinstance(mode, str)
-                    or not isinstance(object_type, str)
-                    or mode not in _GIT_ENTRY_MODES.get(object_type, set())
-                ):
-                    raise GithubClientResponseError(
-                        "GitHub tree entry mode or object type was invalid"
-                    )
-                entry = GithubTreeEntry(
-                    path=path,
-                    mode=mode,
-                    object_type=object_type,
-                    sha=self._git_sha(raw_entry.get("sha"), "tree entry"),
-                )
-                existing = entries.get(path)
-                if existing is not None and existing != entry:
-                    raise GithubClientResponseError(
-                        "GitHub tree response contained conflicting duplicate paths"
-                    )
-                entries[path] = entry
-            return entries
-        finally:
-            if self._http is None:
-                await client.aclose()
+            entries[path] = entry
+        return entries
 
     async def get_repository(
         self,
@@ -685,6 +680,111 @@ class GithubClient:
             )
             response.raise_for_status()
             return self._json_object(response, "repository")
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    @asynccontextmanager
+    async def test_evidence_session(self):
+        """Share connections across the bounded reads of one suite observation."""
+        client = self._client()
+        try:
+            yield GithubClient(http=client, token=self._token)
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    @staticmethod
+    def _test_evidence_path(endpoint: str) -> None:
+        if (
+            re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", endpoint) is None
+            or any(part in {".", ".."} for part in endpoint.split("/"))
+        ):
+            raise GithubClientResponseError("Invalid GitHub test evidence endpoint")
+
+    @staticmethod
+    async def _read_bounded_test_bytes(response: httpx.Response, max_bytes: int) -> bytes:
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise GithubClientResponseError("Unexpected content encoding for test evidence")
+        try:
+            declared_size = int(response.headers.get("content-length", "0"))
+        except ValueError:
+            raise GithubClientResponseError("Invalid test evidence content length") from None
+        if not 0 <= declared_size <= max_bytes:
+            raise GithubClientResponseError("Test evidence exceeds the byte limit")
+        body = bytearray()
+        async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+            if len(body) + len(chunk) > max_bytes:
+                raise GithubClientResponseError("Test evidence exceeds the byte limit")
+            body.extend(chunk)
+        return bytes(body)
+
+    async def read_test_evidence_object(
+        self, endpoint: str, *, token: str, max_bytes: int = 2 * 1024 * 1024,
+        params: dict[str, int | str] | None = None,
+    ) -> dict:
+        """Read a bounded JSON object from the indicated GitHub repository endpoint."""
+        self._test_evidence_path(endpoint)
+        client = self._client()
+        try:
+            async with client.stream(
+                "GET", f"{_GITHUB_API}{endpoint}", params=params,
+                headers={**self._headers(token), "Accept-Encoding": "identity"},
+                follow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint=endpoint, label="test evidence")
+                body = await self._read_bounded_test_bytes(response, max_bytes)
+            value = json.loads(body)
+            if not isinstance(value, dict):
+                raise GithubClientResponseError("GitHub test evidence is not an object")
+            return value
+        except (ValueError, RecursionError):
+            raise GithubClientResponseError("Invalid JSON in GitHub test evidence") from None
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def download_test_artifact_zip(
+        self, endpoint: str, *, token: str, max_bytes: int,
+    ) -> bytes:
+        """Follow one validated signed storage redirect without authentication."""
+        self._test_evidence_path(endpoint)
+        client = self._client()
+        try:
+            async with client.stream(
+                "GET", f"{_GITHUB_API}{endpoint}", headers={**self._headers(token), "Accept-Encoding": "identity"},
+                follow_redirects=False,
+            ) as response:
+                self._require_expected_response(response, endpoint=endpoint, label="test artifact")
+                if response.status_code != 302:
+                    response.raise_for_status()
+                    raise GithubClientResponseError("GitHub did not issue an artifact redirect")
+                location = response.headers.get("location", "")
+            try:
+                url = urlsplit(location)
+                host = url.hostname or ""
+                allowed_host = (
+                    re.fullmatch(r"[a-z0-9]{3,24}\.blob\.core\.windows\.net", host)
+                    or host.endswith(".actions.githubusercontent.com")
+                )
+                safe = (
+                    url.scheme == "https" and url.netloc.lower() == host
+                    and allowed_host and url.path.startswith("/") and not url.fragment
+                )
+            except ValueError:
+                safe = False
+            if not safe:
+                raise GithubClientResponseError("Unsafe GitHub artifact storage location")
+            # Construct a request without the API client's headers or cookies.
+            request = httpx.Request("GET", location, headers={"Accept-Encoding": "identity"})
+            download = await client.send(request, auth=None, stream=True, follow_redirects=False)
+            try:
+                if download.status_code != 200:
+                    raise GithubClientResponseError("GitHub artifact storage download failed")
+                return await self._read_bounded_test_bytes(download, max_bytes)
+            finally:
+                await download.aclose()
         finally:
             if self._http is None:
                 await client.aclose()
