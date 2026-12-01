@@ -702,3 +702,30 @@ describe('finished campaigns', () => {
   })
 })
 
+// #1647 part 3b: the team cards used to show a failed or stale roster read. The Overview still does: it does not stay on
+// "Checking", and it does not call a roster that could not be read an empty list.
+describe('the team roster read', () => {
+  it.each([
+    ['fails at the first read', false],
+    ['fails on a refresh of a roster that was empty', true],
+  ])('says so when it %s, and never says No teams to show', async (_name, loadedFirst) => {
+    let failing = !loadedFirst
+    fixtureFetch((path) => {
+      if (path === 'factory/overview') return jsonResponse(overviewWith({}))
+      if (path === 'agent-teams/presets') return failing ? jsonResponse({ detail: 'roster down' }, 503) : jsonResponse({ presets: [] })
+      return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
+    })
+    await open()
+    if (loadedFirst) {
+      expect(screen.getByText('No teams to show.')).toBeInTheDocument()
+      failing = true
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await settle()
+      await settle()
+    }
+    expect(screen.getByText(/roster down/)).toBeInTheDocument()
+    if (loadedFirst) expect(screen.getByText(/Data may be out of date/)).toBeInTheDocument()
+    expect(screen.queryByText('No teams to show.')).not.toBeInTheDocument()
+  })
+})
+

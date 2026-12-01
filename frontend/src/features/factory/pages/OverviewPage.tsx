@@ -184,7 +184,8 @@ export function OverviewPage() {
           )}
           {!(needsFailed && rows.length === 0) && <NeedsYou rows={rows} loading={summariesLoading} />}
           <TeamRows presets={matching} reads={needsReads} health={health} />
-          {presetList.data && matching.length === 0 && <p>No teams to show.</p>}
+          <ReadStatus state={presetList} />
+          {presetList.data && !presetList.error && matching.length === 0 && <p>No teams to show.</p>}
           <StatusTiles counts={state.data.counts} params={params} />
           <details id="automation-details" open={automationOpen} onToggle={(event) => {
               const open = event.currentTarget.open;
