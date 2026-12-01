@@ -656,8 +656,44 @@ def bind_mail_sessions(s: Seeder, root: Path) -> None:
     s.conn.commit()
 
 
+def seed_native_settings(root: Path) -> None:
+    home = root / "home"
+    claude = home / ".claude"
+    claude.mkdir(parents=True, exist_ok=True)
+    status_script = claude / "project-status.sh"
+    status_script.write_text("#!/bin/sh\nprintf '%s\\n' 'Sample app | local'\n", encoding="utf-8")
+    status_script.chmod(0o700)
+    (claude / "settings.json").write_text(json.dumps({
+        "language": "en",
+        "permissions": {"deny": ["Read(./private/*.md)"]},
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "Write",
+                "hooks": [{
+                    # The settings editor persists an ID when it creates a hook.
+                    "id": "0d2a5dee-0fc6-4df8-9114-edc47cc705fa",
+                    "type": "command",
+                    "command": "printf 'Check generated docs\\n'",
+                }],
+            }],
+        },
+        "statusLine": {"type": "command", "command": str(status_script), "padding": 1},
+    }), encoding="utf-8")
+    (home / ".claude.json").write_text(json.dumps({
+        "mcpServers": {
+            "project-notes": {
+                "type": "stdio",
+                # The optional local indexer is absent so the connection fails without network I/O.
+                "command": str(root / "bin" / "project-notes-indexer"),
+                "args": ["--index", "./docs"],
+            },
+        },
+    }), encoding="utf-8")
+
+
 def seed_all(s: Seeder, *, root: Path) -> None:
     seed_core(s, root)
+    seed_native_settings(root)
     s.conn.commit()
     asyncio.run(reconcile_lane_g_revision())
     asyncio.run(seed_history())
