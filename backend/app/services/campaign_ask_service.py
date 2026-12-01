@@ -258,7 +258,8 @@ def page_link(campaign_id: int, version_id: int) -> str:
     return f"/insights/retrospectives/{campaign_id}?version={version_id}"
 
 
-async def _send_ask(db, preset_id, version, role, agent_key, member, supervisor, number, director_question=None):
+async def _send_ask(db, preset_id, version, role, agent_key, member, supervisor, number, director_question=None,
+                    *, finish=False):
     campaign_id = version.campaign_id
     payload = {"kind": "campaign_ask", "campaign_id": campaign_id, "snapshot_version_id": version.id,
                "snapshot_version": version.version, "calculation_version": version.calculation_version, "role": role,
@@ -274,8 +275,10 @@ async def _send_ask(db, preset_id, version, role, agent_key, member, supervisor,
     if role == "supervisor":
         # This exact payload is recognized by the bound Supervisor's inbox and reply path.
         payload["supervisor_actor_id"] = supervisor
-        row = MailMessage(kind="message", sender_type="system", audience_type="team_preset", audience_id=str(preset_id),
-                          subject=subject, body_markdown=body, payload=payload, delivery_key=key)
+        row = MailMessage(kind="context_request" if finish else "message", sender_type="system",
+                          audience_type="team_preset", audience_id=str(preset_id),
+                          subject=subject, body_markdown=body, payload=payload, delivery_key=key,
+                          request_status="pending" if finish else None)
         async with db.begin_nested():
             db.add(row)
             await db.flush()
@@ -315,7 +318,7 @@ async def send_finish_batch(db, preset_id: int, version: CampaignSnapshot) -> tu
             if await _unanswered(db, root):
                 root.request_status = "superseded"
         number = max((_key_number(root) for root in prior), default=0) + 1
-        request_ids.append(await _send_ask(db, preset_id, version, role, key, member, supervisor, number))
+        request_ids.append(await _send_ask(db, preset_id, version, role, key, member, supervisor, number, finish=True))
         if member is not None:
             recipients.add(member)
     return request_ids, recipients
@@ -349,8 +352,10 @@ async def finish_views(db, request_ids: list[int]) -> list[dict]:
             agent = await db.get(MailExternalActor, payload["supervisor_actor_id"])
         else:
             agent = await db.get(MailTeamMember, root.recipient_member_id)
+        answered = _valid_reply(root, await _thread(db, root)) is not None
+        status = "superseded" if root.request_status == "superseded" else "answered" if answered else "pending"
         views.append({"role": payload["role"], "name": agent.display_name if agent is not None else payload["agent_key"],
-                      "answered": _valid_reply(root, await _thread(db, root)) is not None})
+                      "answered": answered, "status": status})
     return views
 
 

@@ -1063,8 +1063,12 @@ describe("finishing the campaign", () => {
 // #1541 (design §7): while finishing, the status from #1530's read, the deadline and the Director's Freeze now.
 const FREEZE = "agent-teams/campaigns/41/finish/freeze-now"
 const TIME: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" }
-const VIEWS = [{ role: "leader", name: "L1", answered: true }, { role: "supervisor", name: "Supervisor", answered: true },
-  { role: "verifier", name: "V1", answered: true }, { role: "verifier", name: "V2", answered: false }]
+const VIEWS = [
+  { role: "leader", name: "L1", answered: true, status: "answered" },
+  { role: "supervisor", name: "Supervisor", answered: false, status: "pending" },
+  { role: "verifier", name: "V1", answered: true, status: "answered" },
+  { role: "verifier", name: "V2", answered: true, status: "answered" },
+]
 const FINISHING = { snapshot_taken_at: "2026-11-29T16:40:00", deadline_at: "2026-11-29T18:40:00", views: VIEWS }
 const finishingPage = (over: Record<string, unknown> = {}) =>
   page({ campaign: { ...page().campaign, status: "finishing" }, finishing: FINISHING, ...over })
@@ -1079,14 +1083,14 @@ function freezing(handler: (method: string, options?: RequestInit) => Response, 
 const frozen = () => jsonResponse({ campaign_id: 41 })
 
 describe("the finishing campaign", () => {
-  it("shows who has answered, with one verifier not received", async () => { // invariant
+  it("shows all four request states, with the Supervisor pending", async () => { // invariant
     freezing(() => frozen())
     mount()
     const status = await screen.findByRole("status", { name: "Finishing" })
-    expect(status).toHaveTextContent("3 of 4 views received. The page freezes when V2 answers, or at")
+    expect(status).toHaveTextContent("3 of 4 views received. The page freezes when Supervisor answers, or at")
     expect(within(status).getByRole("list", { name: "Views" }).querySelectorAll("li")).toHaveLength(4)
     expect(within(status).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      "L1 (Leader): answered", "Supervisor (Supervisor): answered", "V1 (Verifier): answered", "V2 (Verifier): not received yet"])
+      "L1 (Leader): answered", "Supervisor (Supervisor): pending", "V1 (Verifier): answered", "V2 (Verifier): answered"])
   })
 
   it("shows the snapshot time and the freeze deadline", async () => { // invariant
@@ -1099,7 +1103,8 @@ describe("the finishing campaign", () => {
 
   // V1 review 559: the issued deadline stays visible until the freeze, and a missing reply status stays unknown.
   it("all replies received shows the deadline, not an imminent freeze", async () => { // invariant
-    freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING, views: VIEWS.map((view) => ({ ...view, answered: true })) } }))
+    freezing(() => frozen(), finishingPage({ finishing: { ...FINISHING,
+      views: VIEWS.map((view) => ({ ...view, answered: true, status: "answered" })) } }))
     mount()
     const status = await screen.findByRole("status", { name: "Finishing" })
     expect(status).toHaveTextContent(`4 of 4 views received. The page freezes at ${formatServerTime(FINISHING.deadline_at, TIME)} at the latest.`)
@@ -1145,7 +1150,7 @@ describe("the finishing campaign", () => {
     mount()
     fireEvent.click(await screen.findByRole("button", { name: "Freeze now…" }))
     let dialog = await screen.findByRole("alertdialog", { name: "Freeze now?" })
-    expect(dialog).toHaveTextContent("The snapshot freezes at once. 1 view not received yet is shown as not received.")
+    expect(dialog).toHaveTextContent("The snapshot freezes at once. 1 request unanswered: Supervisor.")
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     expect(keyed.requests.filter((r) => r.path === FREEZE)).toHaveLength(0)

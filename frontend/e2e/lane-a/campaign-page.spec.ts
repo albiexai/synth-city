@@ -547,17 +547,18 @@ for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [
 // #1541: while finishing, the status from #1530's read, the deadline and the Director's Freeze now.
 const FINISHING = { ...SNAPSHOT, campaign: { ...SNAPSHOT.campaign, status: 'finishing' }, finishing: {
   snapshot_taken_at: '2026-11-29T16:40:00', deadline_at: '2026-11-29T18:40:00', views: [
-    { role: 'leader', name: 'L1', answered: true }, { role: 'supervisor', name: 'Supervisor', answered: true },
-    { role: 'verifier', name: 'V1', answered: true },
-    { role: 'verifier', name: 'the-release-candidate-integration-reviewer-long-name', answered: false }] } }
+    { role: 'leader', name: 'L1', answered: true, status: 'answered' },
+    { role: 'supervisor', name: 'Supervisor', answered: false, status: 'pending' },
+    { role: 'verifier', name: 'V1', answered: true, status: 'answered' },
+    { role: 'verifier', name: 'the-release-candidate-integration-reviewer-long-name', answered: false, status: 'pending' }] } }
 const FREEZE = /\/api\/v1\/agent-teams\/campaigns\/41\/finish\/freeze-now$/
 
 test('@active the Director freezes a finishing campaign at once, after the status shows who has not answered', async ({ page }) => {
   await open(page, 1440, 'light', FINISHING)
   const status = page.getByRole('status', { name: 'Finishing' })
-  await expect(status).toContainText('3 of 4 views received. The page freezes when the-release-candidate-integration-reviewer-long-name answers, or at')
-  await expect(status.getByRole('listitem')).toHaveText(['L1 (Leader): answered', 'Supervisor (Supervisor): answered',
-    'V1 (Verifier): answered', 'the-release-candidate-integration-reviewer-long-name (Verifier): not received yet'])
+  await expect(status).toContainText('2 of 4 views received. The page freezes when Supervisor and the-release-candidate-integration-reviewer-long-name answer, or at')
+  await expect(status.getByRole('listitem')).toHaveText(['L1 (Leader): answered', 'Supervisor (Supervisor): pending',
+    'V1 (Verifier): answered', 'the-release-candidate-integration-reviewer-long-name (Verifier): pending'])
   await expect(page.getByRole('button', { name: /^Freeze now/ })).toHaveCount(0)
   let key: string | null = null
   await page.route(FREEZE, async (route) => {
@@ -567,7 +568,8 @@ test('@active the Director freezes a finishing campaign at once, after the statu
   await enterDirectorKey(page)
   await page.getByRole('button', { name: 'Freeze now…' }).click()
   const dialog = page.getByRole('alertdialog', { name: 'Freeze now?' })
-  await expect(dialog).toContainText('The snapshot freezes at once. 1 view not received yet is shown as not received.')
+  await expect(dialog).toContainText('The snapshot freezes at once. 2 requests unanswered: Supervisor and the-release-candidate-integration-reviewer-long-name.')
+  expect(key).toBeNull()
   await dialog.getByRole('button', { name: 'Freeze now' }).click()
   await expect(page.getByRole('status', { name: 'Freeze now', exact: true })).toContainText('Frozen: the snapshot is final.')
   expect(key).toBe(DIRECTOR_KEY)

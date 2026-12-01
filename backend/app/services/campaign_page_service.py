@@ -62,6 +62,7 @@ class CampaignFinishingView(BaseModel):
     role: Literal["leader", "supervisor", "verifier"]
     name: str
     answered: bool  # a valid reply to the finish question, by the rule that the freeze uses
+    status: Literal["pending", "answered", "superseded"]
 
 
 class CampaignFinishingStatus(BaseModel):
