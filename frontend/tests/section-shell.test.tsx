@@ -20,7 +20,7 @@ describe("the section shell", () => {
       expect(body.contains(screen.getByText("3 things")), surface).toBe(false);
       if (cls) expect(body.className, surface).toContain(cls);
       else expect(body.className, surface).not.toContain("border");
-      expect(body.className, surface).toContain("max-w-[75ch]");
+      expect(body.className, surface).toContain("max-w-[60ch]");
     }
   });
 });
