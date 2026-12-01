@@ -18,6 +18,7 @@ import pytest
 from app.services import claude_cost_reader
 from app.services import codex_cost_reader as reader
 from app.services.pricing_service import PricingService
+from tests.agent_teams.test_claude_cost_reader import _read_with_closed_descriptors
 
 START = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
 END = START + timedelta(days=1)
@@ -651,7 +652,8 @@ def test_an_unchanged_rollout_is_parsed_once_and_an_appended_event_is_counted(te
     first = _member(_read(home, members), "B1")
     parsed = calls["n"]
     assert parsed > 0 and first.messages == 1
-    assert _member(_read(home, members), "B1").messages == 1
+    second = _read_with_closed_descriptors(monkeypatch, reader, lambda: _read(home, members))
+    assert _member(second, "B1").messages == 1
     assert calls["n"] == parsed  # nothing parsed again
     with path.open("a") as stream:
         stream.write(json.dumps(_event(START + timedelta(hours=2), (5000, 4000, 400, 60, 5400))) + "\n")

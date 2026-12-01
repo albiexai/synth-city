@@ -7,9 +7,11 @@ a dated price is unknown with a reason, never zero.
 """
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import os
+from contextlib import ExitStack
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -689,6 +691,34 @@ def _counting_loads(monkeypatch):
     return calls
 
 
+def _read_with_closed_descriptors(monkeypatch, provider, read):
+    opened = []
+
+    def open_session(path, flags):
+        descriptor = os.open(path, flags)
+        opened.append(descriptor)
+        return descriptor
+
+    with ExitStack() as retained, monkeypatch.context() as patch:
+        def keep_stream(descriptor, mode):
+            stream = os.fdopen(descriptor, mode)
+            retained.callback(stream.close)  # Keep a reference so garbage collection cannot hide a leaked stream.
+            return stream
+
+        patch.setattr(provider, "os", SimpleNamespace(
+            **{name: getattr(os, name) for name in
+               ("O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "fstat", "close", "listdir")},
+            open=open_session, fdopen=keep_stream,
+        ))
+        report = read()
+        assert opened
+        for descriptor in set(opened):
+            with pytest.raises(OSError) as exc:
+                os.fstat(descriptor)
+            assert exc.value.errno == errno.EBADF
+        return report
+
+
 @pytest.mark.invariant
 def test_an_unchanged_session_file_is_parsed_once_across_reads(team, monkeypatch):
     home, members = team
@@ -696,7 +726,7 @@ def test_an_unchanged_session_file_is_parsed_once_across_reads(team, monkeypatch
     first = _read(home, members)
     parsed = calls["n"]
     assert parsed > 0
-    second = _read(home, members)
+    second = _read_with_closed_descriptors(monkeypatch, reader, lambda: _read(home, members))
     assert calls["n"] == parsed  # the second read parsed nothing: every file came from the cache
     assert [(m.member, m.messages, m.cost_usd) for m in second.members] == \
         [(m.member, m.messages, m.cost_usd) for m in first.members]
