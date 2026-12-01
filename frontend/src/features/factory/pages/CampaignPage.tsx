@@ -132,8 +132,9 @@ function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
   return <p role="note" className="rounded border p-3 text-sm wrap-anywhere">{sentence.charAt(0).toUpperCase()}{sentence.slice(1)}</p>;
 }
 
-function SnapshotSections({ snapshot, diagnosis, repositoryView = false, teamId }: {
+function SnapshotSections({ snapshot, diagnosis, repositoryView = false, teamId, ciPage }: {
   snapshot: CampaignSnapshot; diagnosis: ReactNode; repositoryView?: boolean; teamId?: number;
+  ciPage?: string; // where the per-check CI detail is (#1571 part 4); none for a pinned snapshot
 }) {
   return (
     <>
@@ -143,7 +144,7 @@ function SnapshotSections({ snapshot, diagnosis, repositoryView = false, teamId 
       {diagnosis}
       {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
       <CampaignFlow snapshot={snapshot} teamId={teamId} />
-      <CampaignCI ci={snapshot.ci} />
+      <CampaignCI ci={snapshot.ci} detail={ciPage} />
       <CampaignFriction friction={snapshot.friction} />
       <CampaignSize size={snapshot.size} />
     </>
@@ -214,6 +215,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
       ) : (
         <>
           <SnapshotSections snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id}
+            ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}
             diagnosis={data.source === "frozen"
               ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
               : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}

@@ -73,8 +73,8 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
   ].join("\n");
 }
 
-function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false, verifiers, pinned, labels }: {
-  rank: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
+function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, isNew, onAsk, supervisor = false, verifiers, pinned, labels }: {
+  rank: number; campaignId: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
   teamId: number | null; isNew: boolean; onAsk?: BottleneckAsk; supervisor?: boolean; verifiers: Verifier[]; pinned: boolean;
   labels?: ActorLabels;
 }) {
@@ -121,6 +121,11 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" className="min-h-11" onClick={() => void copy()}>Copy evidence</Button>
         {copied && <span role="status" className="text-xs text-muted-foreground">Copied</span>}
+        {!pinned && stage.stage === "required_check" && (
+          <Link className={`${anchor} text-sm`} to={`/insights/retrospectives/${campaignId}/ci?check=${encodeURIComponent(stage.actor)}`}>
+            Open this check in CI
+          </Link>
+        )}
         {!pinned && <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>}
         {onAsk && (["leader", "supervisor"] as const).filter((role) => role === "leader" || supervisor).map((role) => (
           <Button key={role} variant="outline" size="sm" className={ASK_BUTTON} onClick={() => onAsk(role, body)}>
@@ -180,7 +185,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
               <div className="space-y-2">
                 {window.stages.slice(0, SHOWN).map((stage, index) => (
                   <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
-                    minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
+                    minItems={section.minimum_items} teamId={teamId} campaignId={campaignId} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
                     supervisor={supervisor} verifiers={verifiers} pinned={pinned} labels={labels} />
                 ))}
               </div>

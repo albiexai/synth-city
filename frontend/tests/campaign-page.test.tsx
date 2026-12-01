@@ -608,10 +608,24 @@ describe("CI and friction", () => {
       agent_errors: metric("agent_errors", 2, { coverage: "partial", unknown_count: 1,
         unknown_reasons: ["blocking_audit_event_unattributed"] }),
     });
-    open(page({ source, frozen_at: source === "frozen" ? AS_OF : null, snapshot: snapshot({ ci, friction: frictionData }) }));
+    const body = page({ source, frozen_at: source === "frozen" ? AS_OF : null, snapshot: snapshot({ ci, friction: frictionData }) });
+    open(body);
+    mount();
+    const frictionRegion = within(await screen.findByRole("region", { name: "Friction" }));
+    expect(frictionRegion.getByText("0 min")).toBeInTheDocument();
+    expect(frictionRegion.getByText(/partial coverage · 1 unknown · blocking audit event unattributed/)).toBeInTheDocument();
+    expect(frictionRegion.getByRole("link", { name: "team/app#23" })).toHaveAttribute("href", "https://github.com/team/app/pull/23");
+    expect(frictionRegion.getByText("Pull request link unavailable")).toBeInTheDocument();
+    expect(frictionRegion.getAllByRole("link")).toHaveLength(1);
+    // The summary keeps the share of item time; the per-check detail is on its own page.
+    expect(within(screen.getByRole("region", { name: "CI" })).getByText("19%")).toBeInTheDocument();
+
+    // #1571 part 4: the per-check CI detail is on its own page, with the same numbers.
+    cleanup();
+    resetFactoryReads();
+    open(body, "/insights/retrospectives/41/ci");
     mount();
     const ciRegion = within(await screen.findByRole("region", { name: "CI" }));
-    expect(ciRegion.getByText("19%")).toBeInTheDocument();
     expect(ciRegion.getByText(/Inferred from overlapping/)).toBeInTheDocument();
     expect(ciRegion.getByText("0 min")).toBeInTheDocument();
     const requiredList = within(ciRegion.getByRole("list", { name: "Required checks" }));
@@ -624,13 +638,33 @@ describe("CI and friction", () => {
     expect(optionalList.getByText("Unknown", { exact: true })).toBeInTheDocument();
     expect(optionalList.getByText(/n = 0 · unavailable coverage · 8 unknown · ci does not report queue time/)).toBeInTheDocument();
     expect(within(ciRegion.getByRole("list", { name: "Check outcomes" })).getAllByText("Flaky heads")).toHaveLength(2);
+  });
 
-    const frictionRegion = within(screen.getByRole("region", { name: "Friction" }));
-    expect(frictionRegion.getByText("0 min")).toBeInTheDocument();
-    expect(frictionRegion.getByText(/partial coverage · 1 unknown · blocking audit event unattributed/)).toBeInTheDocument();
-    expect(frictionRegion.getByRole("link", { name: "team/app#23" })).toHaveAttribute("href", "https://github.com/team/app/pull/23");
-    expect(frictionRegion.getByText("Pull request link unavailable")).toBeInTheDocument();
-    expect(frictionRegion.getAllByRole("link")).toHaveLength(1);
+  // #1571 part 4: the summary on the retrospective names the flakiest check: the most flaky heads, the first on a tie.
+  // Nothing recorded is "none recorded", and records that are not complete are "unknown", never zero.
+  it.each([
+    ["the most flaky heads", [["Alpha", 1], ["Beta", 3]], "Beta", /3 flaky heads/],
+    ["the first of a tie", [["Alpha", 2], ["Beta", 2]], "Alpha", /2 flaky heads/],
+    ["none recorded when no check has a flaky head", [["Alpha", 0], ["Beta", 0]], null, /None recorded/],
+    ["unknown when the counts are not recorded", [["Alpha", null], ["Beta", null]], null, /Unknown/],
+  ] as [string, [string, number | null][], string | null, RegExp][])("names the flakiest check: %s", async (_name, flaky, expected, line) => {
+    cleanup();
+    resetFactoryReads();
+    const outcome = ([name, heads]: [string, number | null]) => ({
+      ...check({ check_name: name }), reruns: metric("reruns", 0), flaky_heads: metric("flaky_heads", heads),
+    });
+    open(page({ snapshot: snapshot({ ci: {
+      observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
+      required_checks: [], non_required_checks: [], slowest_required_check: null, check_outcomes: flaky.map(outcome),
+      item_time_share: metric("ci_item_time_share", 0.19, { counting_unit: "fraction" }),
+      queue_under_load: { quiet_queue_seconds: seconds("quiet_queue_seconds", 0), loaded_queue_seconds: seconds("loaded_queue_seconds", 0) },
+    } }) }));
+    mount();
+    const ci = await screen.findByRole("region", { name: "CI" });
+    const flakiest = within(ci).getByText("Flakiest check").parentElement!;
+    expect(flakiest).toHaveTextContent(line);
+    if (expected) expect(flakiest).toHaveTextContent(expected);
+    else expect(flakiest).not.toHaveTextContent(/Alpha|Beta/);
   });
 
   it("labels CI and friction unknown on a snapshot that lacks the sections", async () => { // invariant

@@ -1,5 +1,7 @@
-import type { HealthCoverage, SnapshotCheckIdentity, SnapshotCheckMeasure, SnapshotCI, SnapshotMetric } from "@/types/factory";
+import { Link } from "react-router-dom";
+import type { HealthCoverage, SnapshotCheckIdentity, SnapshotCheckMeasure, SnapshotCheckOutcome, SnapshotCI, SnapshotMetric } from "@/types/factory";
 import { withoutExpressions } from "../../actorNames";
+import { anchor } from "../styles";
 import { Unknown } from "./campaignReasons";
 import { Section } from "./SectionShell";
 import { SnapshotSample, SnapshotSampleValues } from "./SnapshotSample";
@@ -7,6 +9,10 @@ import { SnapshotSample, SnapshotSampleValues } from "./SnapshotSample";
 const columns = "grid grid-cols-1 gap-3 text-sm sm:grid-cols-2";
 const checkKey = ({ repository, app_id, app_slug, check_name }: SnapshotCheckIdentity) =>
   JSON.stringify([repository, app_id ?? app_slug, check_name]);
+
+// The anchor of a required check on the CI page: the page marks and scrolls to the one that a bottleneck card names.
+// eslint-disable-next-line react-refresh/only-export-components
+export const checkAnchor = (name: string) => `check-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
 
 const appText = (check: SnapshotCheckIdentity) =>
   `${check.repository} · ${check.app_slug ?? (check.app_id === null ? "Unknown app" : "Check app")}${check.app_id !== null ? ` · App ID ${check.app_id}` : ""}`;
@@ -89,7 +95,7 @@ function WorkflowRow({ workflow }: { workflow: Workflow }) {
   );
 }
 
-function CheckTimings({ checks, required, coverage }: { checks: SnapshotCheckMeasure[]; required: boolean; coverage: string }) {
+function CheckTimings({ checks, required, coverage, linked }: { checks: SnapshotCheckMeasure[]; required: boolean; coverage: string; linked?: string | null }) {
   const label = required ? "Required checks" : "Non-required checks";
   return (
     <div className="space-y-2">
@@ -102,7 +108,8 @@ function CheckTimings({ checks, required, coverage }: { checks: SnapshotCheckMea
         <ul className="space-y-2" aria-label={label}>
           {!required && workflows(checks).map((workflow) => <WorkflowRow key={workflow.key} workflow={workflow} />)}
           {required && checks.map((check) => (
-            <li key={checkKey(check)} className="space-y-2 border-t pt-3">
+            <li key={checkKey(check)} id={checkAnchor(check.check_name)} aria-current={check.check_name === linked ? "true" : undefined}
+              className={`space-y-2 border-t pt-3 ${check.check_name === linked ? "rounded border-2 border-primary/60 p-3" : ""}`}>
               <CheckName check={check} />
               <dl className={columns}>
                 <SnapshotSample label="Median runtime" sample={check.median_seconds} />
@@ -125,7 +132,22 @@ function checkCounts(ci: SnapshotCI): string | undefined {
   return coverage === "full" ? text : coverage === "partial" ? `${text}, as observed` : undefined;
 }
 
-export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
+/**
+ * The check with the most flaky heads (the first one on a tie). A count of zero for every check is "none recorded" only
+ * when the records are complete. A check whose count is not recorded is never read as zero (#1571 part 4).
+ */
+function flakiest(ci: SnapshotCI): { check: SnapshotCheckOutcome; heads: number; coverage: string } | "none" | "unknown" {
+  const counted = ci.check_outcomes.filter((outcome) => outcome.flaky_heads.value !== null);
+  if (counted.length === 0) return ci.check_outcomes.length === 0 && ci.observed_checks.coverage === "full" ? "none" : "unknown";
+  const best = counted.reduce((top, outcome) => (outcome.flaky_heads.value! > top.flaky_heads.value! ? outcome : top));
+  if (best.flaky_heads.value! > 0) return { check: best, heads: best.flaky_heads.value!, coverage: best.flaky_heads.coverage };
+  const complete = counted.length === ci.check_outcomes.length && counted.every((outcome) => outcome.flaky_heads.coverage === "full");
+  return complete && ci.observed_checks.coverage === "full" ? "none" : "unknown";
+}
+
+/** The CI summary of the retrospective. The per-check detail is on its own page (``detail``). */
+export function CampaignCI({ ci, detail }: { ci?: SnapshotCI | null; detail?: string | null }) {
+  const worst = ci ? flakiest(ci) : null;
   return (
     <Section id="campaign-ci" title="CI" surface="detail" summary={ci ? checkCounts(ci) : undefined}>
       {ci == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_ci"]} /></p> : (
@@ -144,6 +166,33 @@ export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
             )}
           </div>
           <div className="space-y-2 border-t pt-3">
+            <h4 className="text-sm font-semibold">Flakiest check</h4>
+            {worst === "none" && <p className="text-sm text-muted-foreground">None recorded.</p>}
+            {worst === "unknown" && <p className="text-sm text-muted-foreground">Unknown · outcome records are incomplete.</p>}
+            {worst !== null && typeof worst === "object" && (
+              <>
+                <CheckName check={worst.check} />
+                <p className="text-sm font-semibold">
+                  {worst.heads} flaky {worst.heads === 1 ? "head" : "heads"}
+                  {worst.coverage !== "full" && <span className="font-normal text-muted-foreground"> · {worst.coverage} coverage</span>}
+                </p>
+              </>
+            )}
+          </div>
+          {detail && <Link className={`${anchor} text-sm`} to={detail}>All CI checks ›</Link>}
+        </>
+      )}
+    </Section>
+  );
+}
+
+/** The per-check CI detail, on its own page. ``linked`` is the required check that a bottleneck card pointed to. */
+export function CampaignCIDetail({ ci, linked }: { ci?: SnapshotCI | null; linked?: string | null }) {
+  return (
+    <Section id="campaign-ci" title="CI" surface="detail" summary={ci ? checkCounts(ci) : undefined}>
+      {ci == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_ci"]} /></p> : (
+        <>
+          <div className="space-y-2">
             <h4 className="text-sm font-semibold">Queue under load</h4>
             <p className="text-xs text-muted-foreground">
               Inferred from overlapping GitHub Actions checks in the same repository.
@@ -153,7 +202,7 @@ export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
               <SnapshotSample label="Median queue with three or more PRs" sample={ci.queue_under_load.loaded_queue_seconds} />
             </dl>
           </div>
-          <CheckTimings checks={ci.required_checks} required coverage={ci.observed_checks.coverage} />
+          <CheckTimings checks={ci.required_checks} required coverage={ci.observed_checks.coverage} linked={linked} />
           <CheckTimings checks={ci.non_required_checks} required={false} coverage={ci.observed_checks.coverage} />
           <div className="space-y-2">
             <h4 className="text-sm font-semibold">Reruns and flaky heads</h4>
