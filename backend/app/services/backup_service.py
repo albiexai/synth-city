@@ -4,6 +4,7 @@ import os
 import platform
 import re
 import shlex
+import stat
 import subprocess
 import zipfile
 from datetime import datetime
@@ -130,10 +131,18 @@ def _write_member(base: Path, destination: Path, data: bytes) -> None:
             os.close(fd)
             fd = child
         name = relative.parts[-1]
+        # The replacement starts private (0600) and takes the existing file's mode, so a restore never widens a
+        # secret file such as ~/.claude.json (#1739 V2 review). A new file keeps 0600.
+        try:
+            existing = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            mode = existing.st_mode & 0o7777 if stat.S_ISREG(existing.st_mode) else 0o600
+        except FileNotFoundError:
+            mode = 0o600
         temporary = f".{name}.synth-city-restore-{os.getpid()}-{os.urandom(4).hex()}"
-        out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644, dir_fd=fd)
+        out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600, dir_fd=fd)
         try:
             with os.fdopen(out, "wb") as handle:
+                os.fchmod(handle.fileno(), mode)
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
