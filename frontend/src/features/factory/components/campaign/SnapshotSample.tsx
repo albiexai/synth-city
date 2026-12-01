@@ -1,5 +1,6 @@
 import type { SnapshotMetric } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
+import { isTinyPercent } from "./campaignFormat";
 
 const percentage = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
 
@@ -12,7 +13,7 @@ function valueText(sample: SnapshotMetric): string {
     }
     return formatDuration(sample.value);
   }
-  if (sample.counting_unit === "fraction") return sample.value > 0 && sample.value < 0.001
+  if (sample.counting_unit === "fraction") return isTinyPercent(sample.value * 100)
     ? `<${percentage.format(0.001)}` : percentage.format(sample.value);
   return String(sample.value);
 }

@@ -20,11 +20,11 @@ function ItemTime({ data }: { data: CampaignHealthResponse }) {
   if (item.timed === 0 || bands.length === 0) {
     return <Unknown reasons={item.unknown_reasons.length ? item.unknown_reasons : ["no_timed_items"]} />;
   }
-  return <ItemTimeBands item={item} headline="text-base" />;
+  return <ItemTimeBands item={item} headline="text-base" surface="card" />;
 }
 
 function Cost({ cost }: { cost: HealthCost }) {
-  return <CostDetails cost={cost} headline="text-base" unknown={<Unknown reasons={cost.reasons} />} />;
+  return <CostDetails cost={cost} headline="text-base" surface="card" unknown={<Unknown reasons={cost.reasons} />} />;
 }
 
 function Bottleneck({ data }: { data: CampaignHealthResponse }) {

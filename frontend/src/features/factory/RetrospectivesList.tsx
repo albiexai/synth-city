@@ -4,6 +4,7 @@ import type { CampaignListResponse, CampaignMeasure, CampaignRepositoryCount, Ca
 import { RelativeTime } from './components/RelativeTime'
 import { ReadStatus } from './components/ReadStatus'
 import { CampaignStart } from './components/campaign/CampaignStart'
+import { CAMPAIGN_STATUS } from './components/campaign/campaignFormat'
 import { reasonText, reasonsText, Unknown } from './components/campaign/campaignReasons'
 import { anchor } from './components/styles'
 import { useFactoryFilters, type FilterOption } from './filterOptions'
@@ -106,7 +107,7 @@ function CampaignLine({ row, scopeId }: { row: CampaignRow; scopeId: string | nu
       </th>
       <td className={CELL} data-l="Status">
         <span className={`rounded border px-2 text-xs font-medium ${live ? 'border-primary/60 text-primary' : 'border-border text-muted-foreground'}`}>
-          {row.status === 'active' ? 'Live' : row.status === 'finishing' ? 'Finishing' : 'Finished'}
+          {CAMPAIGN_STATUS[row.status]}
         </span>
       </td>
       <td className={`${CELL} md:text-right`} data-l="Merged / in scope"><Merged merged={row.merged} scope={row.in_scope} /></td>

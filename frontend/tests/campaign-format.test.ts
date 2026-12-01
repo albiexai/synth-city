@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { HealthBottleneckStage } from '@/types/factory'
-import { bottleneckStageLabel, formatPercent, formatUsd, joinWithAnd } from '@/features/factory/components/campaign/campaignFormat'
+import { bottleneckStageLabel, formatPercent, formatUsd, isTinyPercent, joinWithAnd } from '@/features/factory/components/campaign/campaignFormat'
 
 // #1663 part B: the one implementation of each campaign formatter.
 const stage = (over: Partial<HealthBottleneckStage>): HealthBottleneckStage => ({
@@ -26,5 +26,7 @@ describe('the shared campaign formatters', () => {
 
   it('never rounds a share above zero down to 0%', () => {
     expect([0, 0.04, 0.1, 12.34].map(formatPercent)).toEqual(['0%', '<0.1%', '0.1%', '12.3%'])
+    // One threshold decision for both callers; the sample view passes its fraction times 100.
+    expect([0, 0.0004, 0.0009999, 0.001].map((fraction) => isTinyPercent(fraction * 100))).toEqual([false, true, true, false])
   })
 })

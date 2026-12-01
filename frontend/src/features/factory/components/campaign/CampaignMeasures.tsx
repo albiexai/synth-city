@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { CampaignCost, HealthBottleneckStage, HealthBottleneckWindow, HealthItemTime } from "@/types/factory";
+import type { CampaignCost, HealthBottleneckStage, HealthBottleneckWindow, HealthItemTime, HealthItemTimeBand } from "@/types/factory";
 import { type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { bottleneckStageLabel, formatUsd } from "./campaignFormat";
@@ -11,9 +11,12 @@ import { reasonText, reasonsText } from "./campaignReasons";
 const NOTE = "block text-xs text-muted-foreground wrap-anywhere";
 export const Note = ({ children }: { children: ReactNode }) => <span className={NOTE}>{children}</span>;
 
+/** The Overview health card ("card") and the headline tiles of the campaign page ("tile") keep their own type. */
+export type Surface = "card" | "tile";
+
 /** The recorded coverage, in its own word: partial or unavailable. Never "partial" for an unavailable figure. */
-export const Coverage = ({ coverage }: { coverage: string }) => (
-  <span className="rounded border px-1.5 text-xs text-muted-foreground">{coverage}</span>
+export const Coverage = ({ coverage, surface = "tile" }: { coverage: string; surface?: Surface }) => (
+  <span className={`rounded border px-1.5 text-xs ${surface === "card" ? "font-medium" : "text-muted-foreground"}`}>{coverage}</span>
 );
 
 /**
@@ -21,22 +24,31 @@ export const Coverage = ({ coverage }: { coverage: string }) => (
  * with no timed item says why. `headline` is the size of the median. `fallbackReasons` are the item-level reasons that
  * a band without its own reason shows.
  */
-export function ItemTimeBands({ item, headline, fallbackReasons = [], coverageBadge = false }: {
+export function ItemTimeBands({ item, headline, surface, fallbackReasons = [], coverageBadge = false }: {
   item: HealthItemTime;
   headline: "text-base" | "text-lg";
+  surface: Surface;
   fallbackReasons?: string[];
   coverageBadge?: boolean;
 }) {
+  const card = surface === "card";
   const bands = item.bands.filter((row) => row.timed > 0 || row.items > 0);
+  const unknownRow = (row: HealthItemTimeBand) => {
+    const text = (
+      <>
+        {row.band} lines: <em>unknown</em> · {reasonsText(row.unknown_reasons.length ? row.unknown_reasons : fallbackReasons)} · {row.timed} of {row.items} timed
+      </>
+    );
+    return card ? <span className="text-muted-foreground">{text}</span> : <Note>{text}</Note>;
+  };
   return (
     <>
       <ul className="space-y-1">
         {bands.map((row) => (
-          <li key={row.band} className="wrap-anywhere">
+          <li key={row.band} className={card ? "wrap-anywhere" : undefined}>
             {row.median_seconds === null || row.timed === 0 ? (
-              <Note>
-                {row.band} lines: <em>unknown</em> · {reasonsText(row.unknown_reasons.length ? row.unknown_reasons : fallbackReasons)} · {row.timed} of {row.items} timed
-              </Note>
+              // The card's unknown row keeps the card's text size; the tile's is a note.
+              unknownRow(row)
             ) : (
               <>
                 <strong className={headline}>{formatDuration(row.median_seconds)}</strong>{" "}
@@ -66,9 +78,10 @@ export function ItemTimeBands({ item, headline, fallbackReasons = [], coverageBa
  * What a cost covers, with the amount or without it: coverage is recorded even when the total is unknown. `headline`
  * is the size of the amount. `teamWide` says that the cost is not split by repository.
  */
-export function CostDetails({ cost, headline, teamWide = false, unknown }: {
+export function CostDetails({ cost, headline, surface, teamWide = false, unknown }: {
   cost: CampaignCost;
   headline: "text-base" | "text-2xl";
+  surface: Surface;
   teamWide?: boolean;
   unknown: ReactNode;
 }) {
@@ -84,7 +97,7 @@ export function CostDetails({ cost, headline, teamWide = false, unknown }: {
       {cost.value_usd === null ? unknown : (
         <>
           <strong className={headline}>≈ {formatUsd(cost.value_usd)}</strong>{" "}
-          {cost.coverage !== "full" && <Coverage coverage={cost.coverage} />}
+          {cost.coverage !== "full" && <Coverage coverage={cost.coverage} surface={surface} />}
         </>
       )}
       {line && <Note>{line}</Note>}
@@ -109,15 +122,17 @@ export function CostDetails({ cost, headline, teamWide = false, unknown }: {
  * A window with no ranked stage. An unknown ranking is not a negative result: it never says that no stage qualified
  * (V1 review 489). The largest stage that was observed follows, with `children` for what a surface adds to its line.
  */
-export function UnrankedBottleneck({ state, largest, labels, children }: {
+export function UnrankedBottleneck({ state, largest, labels, spaced = false, children }: {
   state: HealthBottleneckWindow["state"];
   largest: HealthBottleneckStage | null;
   labels?: ActorLabels;
+  /** The campaign page puts a gap between its headline and its line. The Overview card does not. */
+  spaced?: boolean;
   children?: ReactNode;
 }) {
   return (
-    <span className="block space-y-1 wrap-anywhere">
-      <strong className="block text-base">{state === "unknown" ? "Ranking unknown" : "None above the thresholds"}</strong>
+    <span className={spaced ? "block space-y-1 wrap-anywhere" : "wrap-anywhere"}>
+      <strong className={spaced ? "block text-base" : "text-base"}>{state === "unknown" ? "Ranking unknown" : "None above the thresholds"}</strong>
       {largest && (
         <span className="block text-xs text-muted-foreground">
           {state === "unknown" ? "Largest observed so far" : "Largest so far"}: {bottleneckStageLabel(largest, labels)}{children}

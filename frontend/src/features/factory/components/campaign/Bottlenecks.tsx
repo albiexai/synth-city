@@ -6,7 +6,7 @@ import { actorEvidence, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
-import { bottleneckStageLabel, stageName } from "./campaignFormat";
+import { ASK_ROLE, bottleneckStageLabel, stageName } from "./campaignFormat";
 import { UnrankedBottleneck } from "./CampaignMeasures";
 import { reasonsText } from "./campaignReasons";
 import type { Verifier } from "../../useVerifiers";
@@ -123,7 +123,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
         {!pinned && <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>}
         {onAsk && (["leader", "supervisor"] as const).filter((role) => role === "leader" || supervisor).map((role) => (
           <Button key={role} variant="outline" size="sm" className={ASK_BUTTON} onClick={() => onAsk(role, body)}>
-            Ask the {role === "leader" ? "Leader" : "Supervisor"} about this
+            Ask the {ASK_ROLE[role]} about this
           </Button>
         ))}
         {onAsk && verifiers.map((verifier) => (
@@ -192,7 +192,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
               )}
             </>
           ) : (
-            <UnrankedBottleneck state={window.state} largest={largest} labels={labels}>
+            <UnrankedBottleneck state={window.state} largest={largest} labels={labels} spaced>
               {largest && ` · ${formatDuration(largest.credited_seconds)} · ${shareText(largest.share, section.minimum_share, false)} of waiting and process time · ${items(largest.items)}${largest.small_sample ? " · small sample" : ""}`}
             </UnrankedBottleneck>
           )}

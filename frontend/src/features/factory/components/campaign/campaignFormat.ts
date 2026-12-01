@@ -34,9 +34,12 @@ export function bottleneckStageLabel(stage: HealthBottleneckStage, labels?: Acto
   return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${actor}`;
 }
 
-/** A share, in percent, to one decimal. A share above zero never reads as 0. */
+/** A share above zero and below 0.1 percent reads as "<0.1%", never as 0. The caller keeps its own number format. */
+export const isTinyPercent = (percent: number) => percent > 0 && percent < 0.1;
+
+/** A share, in percent, to one decimal. */
 export function formatPercent(percent: number): string {
-  return percent > 0 && percent < 0.1 ? "<0.1%" : `${Number(percent.toFixed(1))}%`;
+  return isTinyPercent(percent) ? "<0.1%" : `${Number(percent.toFixed(1))}%`;
 }
 
 export const CAMPAIGN_STATUS = { active: "Live", finishing: "Finishing", finished: "Finished" } as const;

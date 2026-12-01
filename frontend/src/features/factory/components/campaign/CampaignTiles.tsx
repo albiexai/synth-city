@@ -67,7 +67,7 @@ function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
       {!item || occupied.length === 0 ? (
         <Unknown reasons={item ? (item.unknown_reasons.length ? item.unknown_reasons : ["no_timed_items"]) : ["snapshot_without_item_time"]} />
       ) : (
-        <ItemTimeBands item={item} headline="text-lg" fallbackReasons={item.unknown_reasons} coverageBadge />
+        <ItemTimeBands item={item} headline="text-lg" surface="tile" fallbackReasons={item.unknown_reasons} coverageBadge />
       )}
     </Tile>
   );
@@ -77,7 +77,7 @@ function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
 function Cost({ cost, teamWide }: { cost: CampaignCost; teamWide: boolean }) {
   return (
     <Tile name="Cost so far (API-equivalent)">
-      <CostDetails cost={cost} headline="text-2xl" teamWide={teamWide} unknown={<Unknown reasons={cost.reasons} />} />
+      <CostDetails cost={cost} headline="text-2xl" surface="tile" teamWide={teamWide} unknown={<Unknown reasons={cost.reasons} />} />
     </Tile>
   );
 }
