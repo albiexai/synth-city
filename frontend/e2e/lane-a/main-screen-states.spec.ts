@@ -21,7 +21,7 @@ const SCREENS = [
     name: 'Overview', route: '/', read: /\/api\/v1\/factory\/overview(\?|$)/,
     loading: { name: 'Overview', exact: true },
     // A section that only renders with the data.
-    data: (page: Page) => page.getByRole('heading', { name: 'Repositories', exact: true }),
+    data: (page: Page) => page.getByRole('heading', { name: /^Needs you/ }),
   },
   {
     name: 'Work', route: '/work', read: /\/api\/v1\/factory\/work-items\?(.*&)?category=open(&|$)/,
@@ -413,8 +413,8 @@ test('@active partial data says what is not known, never zero', async ({ page })
   })
 })
 
-test('@active a large dataset pages, truncates long titles and fits, on Work, the Overview and the item page', async ({ page }) => {
-  const [overview, work, item] = SCREENS
+test('@active a large dataset pages, truncates long titles and fits, on Work and the item page', async ({ page }) => {
+  const [, work, item] = SCREENS
   // Work: 50 of 5000 open items per page, with long titles, and a second page behind Load more.
   const open = await (await page.request.get('/api/v1/factory/work-items?category=open')).json() as Body
   const template = (open.items as Row[])[0]
@@ -433,21 +433,6 @@ test('@active a large dataset pages, truncates long titles and fits, on Work, th
     await main.getByRole('button', { name: 'Load more', exact: true }).click()
     await expect(main.getByText(/^100 loaded \/ 5000 matching/)).toBeVisible()
     await expect(work.data(page).locator('[title^="#5099 Large dataset row 99 "]')).toHaveCount(1)
-    await expectNoSidewaysScroll(page)
-    await page.unrouteAll({ behavior: 'wait' })
-  })
-
-  // The Overview: of many active and review items it shows the latest 8 and a link to all work.
-  const active = { ...open, items: rows(template, 100, 8), total: 40, has_more: true, next_cursor: 'e2e-active-2' }
-  const review = { ...open, items: rows(template, 200, 8), total: 40, has_more: true, next_cursor: 'e2e-review-2' }
-  const activeWork = (route: Route) => route.fulfill({ json: route.request().url().includes('category=review') ? review : active })
-  await atEachWidth(page, overview.name, async () => {
-    await page.route(/\/api\/v1\/factory\/work-items\?(.*&)?category=(active|review)&limit=8/, activeWork)
-    await page.goto(overview.route)
-    const section = page.locator('section[aria-labelledby="active-work-heading"]')
-    await expect(section.getByRole('heading', { name: /^Active work\s*8$/ })).toBeVisible()
-    await expect(section.locator('tbody tr')).toHaveCount(8)
-    await expect(section.getByRole('link', { name: 'All work ›', exact: true })).toBeVisible()
     await expectNoSidewaysScroll(page)
     await page.unrouteAll({ behavior: 'wait' })
   })

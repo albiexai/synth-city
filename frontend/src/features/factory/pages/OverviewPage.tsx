@@ -1,22 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
-import { TeamSummaries } from "@/features/agent-teams/TeamSummaryCard";
 import type { AgentTeamPresetListResponse, AgentTeamSummary } from "@/types/agentTeams";
 import type { CampaignHealthResponse, CampaignListResponse, OverviewResponse, RepositoryListResponse } from "@/types/factory";
-import { ActiveWork } from "../components/overview/ActiveWork";
 import type { CampaignHealthRead } from "../components/overview/CampaignProgress";
 import { NeedsYou } from "../components/overview/NeedsYou";
 import { OperationsFindings } from "../components/OperationsFindings";
 import { needsYouRows } from "../components/overview/needsYou";
 import { StatusLine } from "../components/overview/StatusLine";
 import { StatusTiles } from "../components/overview/StatusTiles";
-import { TeamRow, TeamRows } from "../components/overview/TeamRows";
+import { TeamRows } from "../components/overview/TeamRows";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor, destination, panel } from "../components/styles";
 import { Time } from "../components/Time";
-import { factoryQuery, workLink } from "../filterHelpers";
+import { factoryQuery } from "../filterHelpers";
 import { FactoryFilters } from "../filters";
 import { useFactoryFilters } from "../filterOptions";
 import { useObservation, useObservations } from "../reads";
@@ -186,19 +184,9 @@ export function OverviewPage() {
           )}
           {!(needsFailed && rows.length === 0) && <NeedsYou rows={rows} loading={summariesLoading} />}
           <TeamRows presets={matching} reads={needsReads} health={health} />
+          <ReadStatus state={presetList} />
+          {presetList.data && !presetList.error && matching.length === 0 && <p>No teams to show.</p>}
           <StatusTiles counts={state.data.counts} params={params} />
-          {(!needsFilter || ready) && (
-            <TeamSummaries
-              teamId={teamId}
-              onOverview
-              filterQuery={needsFilter}
-              onlyIds={needsFilter ? matching.map((preset) => preset.id) : null}
-              headerFor={matching.length === 1
-                ? () => <TeamRow as="div" preset={matching[0]} read={needsReads[0]} health={health[matching[0].id]} />
-                : undefined}
-            />
-          )}
-          <ActiveWork query={query} viewAll={workLink(params, "open")} />
           <details id="automation-details" open={automationOpen} onToggle={(event) => {
               const open = event.currentTarget.open;
               setAutomationOpen(open);
@@ -276,17 +264,6 @@ export function OverviewPage() {
               </p>
             </div>
           )}
-          <section className="flex flex-wrap items-baseline justify-between gap-3">
-            <h3 className="text-lg font-semibold">Repositories</h3>
-            <p>
-              {state.data.automation.configured_scopes} watched ·{" "}
-              {state.data.automation.enabled_scopes} on ·{" "}
-              {state.data.automation.intake_blocked_scopes} need attention
-            </p>
-            <Link className={anchor} to="/repositories">
-              View all ›
-            </Link>
-          </section>
         </>
       )}
     </section>

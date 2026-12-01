@@ -5,9 +5,7 @@ import { anchor } from '@/features/factory/components/styles'
 import { requiredCiReason } from '@/features/factory/components/requiredCiReason'
 import { useObservation } from '@/features/factory/reads'
 import { formatServerTime } from '@/lib/serverTime'
-import type {
-  AgentTeamPresetListResponse, AgentTeamSummary, TeamRemainingWork,
-} from '@/types/agentTeams'
+import type { AgentTeamSummary, TeamRemainingWork } from '@/types/agentTeams'
 import { ACTION_TEXT, ATTENTION_TEXT, NEXT_ACTOR_TEXT, incompleteRequestText, teamCoverageReasonText, unansweredRequestText } from './summaryText'
 import { blockedText, waitingText } from './supervisorText'
 import { parseReminders, reminderAge } from './reminderText'
@@ -235,50 +233,6 @@ export function TeamSummaryCard({ presetId, name, running, compact = false, slot
           </p>
         </>
       )}
-    </section>
-  )
-}
-
-// One card for each team. A team filter limits the list to that team.
-export function TeamSummaries({ teamId, onOverview = false, filterQuery = '', onlyIds = null, headerFor }: {
-  teamId?: string | null
-  onOverview?: boolean
-  // The Overview's Repository and Assigned-harness filter, and the teams that it keeps (null: every team).
-  filterQuery?: string
-  onlyIds?: number[] | null
-  // A team's row for the Overview, in place of the card's name line (#1647 part 2).
-  headerFor?: (presetId: number) => React.ReactNode
-}) {
-  const state = useObservation<AgentTeamPresetListResponse>('agent-teams/presets')
-  const presets = (state.data?.presets ?? []).filter(
-    (preset) => (!teamId || String(preset.id) === teamId) && (onlyIds === null || onlyIds.includes(preset.id)),
-  )
-  return (
-    <section aria-label="Teams" className={onOverview ? 'space-y-2' : 'space-y-3'}>
-      <h3 className="text-lg font-semibold">Teams</h3>
-      {filterQuery && (
-        <p className="text-sm text-muted-foreground">
-          Filtered by repository or harness. Totals cover matching work only.
-        </p>
-      )}
-      <ReadStatus state={state} />
-      {state.data && presets.length === 0 && <p>No teams to show.</p>}
-      <div className="grid gap-4 lg:grid-cols-2">
-        {presets.map((preset) => (
-          <TeamSummaryCard
-            key={preset.id}
-            presetId={preset.id}
-            name={preset.name}
-            running={preset.autonomy_enabled}
-            dispatchPause={preset}
-            poll={!onOverview || preset.autonomy_enabled}
-            compact={onOverview}
-            header={headerFor?.(preset.id)}
-            query={filterQuery || undefined}
-            slotNames={Object.fromEntries(preset.slots.map((slot) => [slot.id, slot.display_name]))}
-          />
-        ))}
-      </div>
     </section>
   )
 }

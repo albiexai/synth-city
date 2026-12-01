@@ -6,10 +6,11 @@ import { Section } from "../campaign/SectionShell";
 import { anchor } from "../styles";
 import { campaignProgress, campaignShown } from "./campaign";
 import { CampaignBar } from "./CampaignBar";
+import { FinishedCampaigns } from "./FinishedCampaigns";
 import type { CampaignHealthRead } from "./CampaignProgress";
 
-// #1647 part 2: one compact row for each team. It answers "what is each team doing?" in one line, from the reads that the
-// team cards and the Progress section already make. Unknown is never shown as zero: a summary that is not read says so.
+// #1647 part 2: one compact row for each team. It answers "what is each team doing?" in one line, from the summary reads that
+// Needs you makes. Unknown is never shown as zero: a summary that is not read says so.
 function Progress({ summary, retrospective }: { summary: AgentTeamSummary; retrospective?: number }) {
   const campaign = summary.campaign;
   if (!campaign || !campaignShown(campaign)) return <span className="text-sm text-muted-foreground">No active campaign</span>;
@@ -25,9 +26,9 @@ function Progress({ summary, retrospective }: { summary: AgentTeamSummary; retro
   );
 }
 
-/** One team's row. ``Tag`` is a list item in the list and a plain block when one team's card takes it as its header. */
-export function TeamRow({ preset, read, health, as: Tag = "li" }: {
-  preset: AgentTeamPreset; read: ReadState<AgentTeamSummary> | undefined; health?: CampaignHealthRead; as?: "li" | "div";
+/** One team's row, a list item in the Overview's list. */
+export function TeamRow({ preset, read, health }: {
+  preset: AgentTeamPreset; read: ReadState<AgentTeamSummary> | undefined; health?: CampaignHealthRead;
 }) {
   const summary = read?.data ?? null;
   const attention = summary?.attention.length ?? 0;
@@ -35,7 +36,7 @@ export function TeamRow({ preset, read, health, as: Tag = "li" }: {
   const stale = summary !== null && Boolean(read?.error);
   // The parts wrap by the space the row has, not by the width of the window: the row is also the header of a half-width card.
   return (
-    <Tag className={`flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 ${Tag === "li" ? "py-3 first:pt-0 last:pb-0" : ""}`}>
+    <li className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 py-3 first:pt-0 last:pb-0">
       <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
         <Link className={`${anchor} font-semibold wrap-anywhere`} to={`/teams/${preset.id}`}>{preset.name}</Link>
         <span className={`rounded border px-2 text-xs font-medium ${preset.autonomy_enabled ? "border-primary/60 text-primary" : "text-muted-foreground"}`}>
@@ -58,12 +59,17 @@ export function TeamRow({ preset, read, health, as: Tag = "li" }: {
           </span>
         )}
       </div>
+      {summary && !summary.coverage_complete && (
+        <p className="basis-full text-xs text-muted-foreground">
+          This summary may be incomplete: Synth City did not read every item.
+        </p>
+      )}
       {stale && (
         <p className="basis-full text-xs text-amber-800 dark:text-amber-300">
           May be out of date: the last refresh of this team failed, so the figures are from an earlier read.
         </p>
       )}
-    </Tag>
+    </li>
   );
 }
 
@@ -72,13 +78,13 @@ export function TeamRows({ presets, reads, health }: {
   reads: ReadState<AgentTeamSummary>[];
   health?: Record<number, CampaignHealthRead>;
 }) {
-  // One team shows its row as the header of its own card, so the page does not grow (see OverviewPage).
-  if (presets.length < 2) return null;
+  if (presets.length === 0) return null;
   return (
     <Section id="team-rows-heading" title="Teams at a glance" summary={`${presets.length} ${presets.length === 1 ? "team" : "teams"}`} surface="overview">
       <ul className="divide-y">
         {presets.map((preset, index) => <TeamRow key={preset.id} preset={preset} read={reads[index]} health={health?.[preset.id]} />)}
       </ul>
+      <FinishedCampaigns presets={presets} summaries={reads.map((read) => read?.data)} />
     </Section>
   );
 }
