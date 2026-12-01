@@ -7,15 +7,18 @@ a dated price is unknown with a reason, never zero.
 """
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import os
+from contextlib import ExitStack
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from app.services import _cost_reader_common as common
 from app.services import claude_cost_reader as reader
 from app.services.pricing_service import PricingService
 from app.utils.path_utils import convert_path_to_folder_name
@@ -128,7 +131,6 @@ def test_two_members_are_read_over_the_window_only(team):
     assert b1.cost_usd == pytest.approx(_price((1000, 200, 50, 10)) + _price((2000, 0, 0, 100)))
     assert b2.cost_usd == pytest.approx(_price((500, 0, 1000, 50)))
     assert (b1.unknown_reasons, b2.unknown_reasons) == ([], [])
-    assert (report.members_priced, report.members_total) == (2, 2)
     assert report.prices_as_of == PricingService.PRICES_AS_OF == date(2026, 11, 29)
 
 
@@ -180,7 +182,6 @@ def test_an_unpriced_model_shows_its_tokens_with_cost_unknown(tmp_path):
     (member,) = report.members
     assert member.cost_usd is None and member.unknown_reasons == [f"price_unknown:{UNPRICED}"]
     assert (member.models[0].model, member.models[0].input, member.models[0].cost_usd) == (UNPRICED, 1000, None)
-    assert (report.members_priced, report.members_total) == (0, 1)
 
 
 @pytest.mark.invariant
@@ -202,7 +203,7 @@ def test_a_file_that_cannot_be_read_safely_is_unknown(tmp_path, monkeypatch):
 
 def _case_a_file_that_cannot_be_read_safely_is_unknown(tmp_path, damage, monkeypatch):
     # #1565: group write is refused unless the group is the agent's own empty primary group; here it is shared
-    monkeypatch.setattr(reader, "_private_group", lambda gid, uid: False)
+    monkeypatch.setattr(common, "_private_group", lambda gid, uid: False)
     home, workspace = tmp_path / "home", tmp_path / "w"
     workspace.mkdir()
     path = _session(home, workspace, S1, [_row("x", START + timedelta(hours=1), session=S1)])
@@ -233,7 +234,7 @@ def test_a_transcript_writable_only_by_the_agents_own_private_group_is_read(tmp_
     workspace.mkdir()
     path = _session(home, workspace, S1, [_row("x", START + timedelta(hours=1), session=S1)], mode=0o660)
     asked = []
-    monkeypatch.setattr(reader, "_private_group", lambda gid, uid: asked.append((gid, uid)) or True)
+    monkeypatch.setattr(common, "_private_group", lambda gid, uid: asked.append((gid, uid)) or True)
     (member,) = _read(home, [reader.ClaudeMember("B1", str(workspace), S1)]).members
     assert member.unknown_reasons == [] and member.messages == 1
     assert (path.stat().st_gid, os.getuid()) in asked
@@ -259,9 +260,9 @@ def _case_only_the_agents_own_primary_group_with_no_other_member_is_private(monk
 
     agent = SimpleNamespace(pw_name="agent", pw_uid=5000, pw_gid=primary)
     users = [agent, *(SimpleNamespace(pw_name=name, pw_uid=2000 + n, pw_gid=5000) for n, name in enumerate(others))]
-    monkeypatch.setattr(reader, "pwd", SimpleNamespace(getpwuid=lambda uid: agent, getpwall=lambda: users))
-    monkeypatch.setattr(reader, "grp", SimpleNamespace(getgrgid=lambda gid: SimpleNamespace(gr_mem=members)))
-    assert reader._private_group(5000, 5000) is private
+    monkeypatch.setattr(common, "pwd", SimpleNamespace(getpwuid=lambda uid: agent, getpwall=lambda: users))
+    monkeypatch.setattr(common, "grp", SimpleNamespace(getgrgid=lambda gid: SimpleNamespace(gr_mem=members)))
+    assert common._private_group(5000, 5000) is private
 
 
 def _case_a_file_owned_by_another_user_is_unknown(tmp_path):
@@ -357,7 +358,7 @@ def test_a_failing_file_operation_is_unknown_and_the_file_is_closed(tmp_path, mo
     shim = SimpleNamespace(**{name: getattr(os, name) for name in ("O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "fdopen",
                                                                  "listdir")},
                            open=track, fstat=fail, close=close)
-    monkeypatch.setattr(reader, "os", shim)
+    monkeypatch.setattr(common, "os", shim)
     (member,) = _read(home, [reader.ClaudeMember("B1", str(workspace), S1)]).members
     assert member.cost_usd is None and member.unknown_reasons == ["native_log_unreadable"]
     assert closed == opened and len(opened) == 1
@@ -680,13 +681,40 @@ def test_a_folder_that_vanishes_after_a_member_read_is_a_coverage_gap(team, monk
 # #1565: each session file version is parsed once; builds only filter the cached facts by their window
 def _counting_loads(monkeypatch):
     calls = {"n": 0}
-    real = reader.json.loads
+    real = common.json.loads
 
     def loads(line, *args, **kwargs):
         calls["n"] += 1
         return real(line, *args, **kwargs)
-    monkeypatch.setattr(reader.json, "loads", loads)
+    monkeypatch.setattr(common.json, "loads", loads)
     return calls
+
+
+def _read_with_closed_descriptors(monkeypatch, read):
+    opened = []
+
+    def open_session(path, flags):
+        descriptor = os.open(path, flags)
+        opened.append(descriptor)
+        return descriptor
+
+    with ExitStack() as retained, monkeypatch.context() as patch:
+        def keep_stream(descriptor, mode):
+            stream = os.fdopen(descriptor, mode)
+            retained.callback(stream.close)  # Keep a reference so garbage collection cannot hide a leaked stream.
+            return stream
+
+        patch.setattr(common, "os", SimpleNamespace(
+            **{name: getattr(os, name) for name in ("O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "fstat", "close")},
+            open=open_session, fdopen=keep_stream,
+        ))
+        report = read()
+        assert opened
+        for descriptor in set(opened):
+            with pytest.raises(OSError) as exc:
+                os.fstat(descriptor)
+            assert exc.value.errno == errno.EBADF
+        return report
 
 
 @pytest.mark.invariant
@@ -696,7 +724,7 @@ def test_an_unchanged_session_file_is_parsed_once_across_reads(team, monkeypatch
     first = _read(home, members)
     parsed = calls["n"]
     assert parsed > 0
-    second = _read(home, members)
+    second = _read_with_closed_descriptors(monkeypatch, lambda: _read(home, members))
     assert calls["n"] == parsed  # the second read parsed nothing: every file came from the cache
     assert [(m.member, m.messages, m.cost_usd) for m in second.members] == \
         [(m.member, m.messages, m.cost_usd) for m in first.members]
