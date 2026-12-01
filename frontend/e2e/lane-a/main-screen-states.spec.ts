@@ -257,7 +257,7 @@ test('@active an empty factory, list or campaign says so, and a missing item, ca
     await expectNoSidewaysScroll(page)
   })
 
-  // A team that is not there, once the team list has answered (while it loads the page cannot tell yet, see #1833).
+  // A team that is not there, once the team list has answered (while it loads the page says "Loading teams…", see the Teams test below).
   let teamLoaded = false
   await atEachWidth(page, 'Missing team', async () => {
     if (!teamLoaded) {
@@ -271,5 +271,61 @@ test('@active an empty factory, list or campaign says so, and a missing item, ca
     await expect(main.getByText('This team does not exist. Select a team from the list.', { exact: true })).toHaveCount(1)
     await expect(main.locator('header[aria-label^="Team:"]')).toHaveCount(0)
     await expectNoSidewaysScroll(page)
+  })
+})
+
+// #1833: the Teams page says "Loading teams…" while the list is read, shows a failed read as an alert with Retry (never as
+// "No teams saved."), and says "No teams saved." only when a read answered with no teams.
+test('@active the Teams page shows loading, a failed read with Retry, and the true empty state', async ({ page, guard }) => {
+  const read = /\/api\/v1\/agent-teams\/presets$/
+  const strip = page.getByRole('navigation', { name: 'Saved teams' })
+  const noTeams = page.locator('main').getByText('No teams saved.', { exact: true })
+  guard.expectStatus('GET', read, 503)
+
+  await atEachWidth(page, 'Teams loading', async () => {
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let arrived!: () => void
+    const requested = new Promise<void>(resolve => { arrived = resolve })
+    await page.route(read, async route => { arrived(); await held; await route.continue() })
+    await page.goto('/teams')
+    await requested
+    await expect(page.locator('main').getByText('Loading teams…', { exact: true })).toBeVisible()
+    await expect(noTeams).toHaveCount(0)
+    await expect(page.locator('main').getByText('Select or create a team.', { exact: true })).toHaveCount(0)
+    await expectNoSidewaysScroll(page)
+    release()
+    await expect(strip.getByRole('button').first()).toBeVisible()
+    await expect(page.locator('main').getByText('Loading teams…', { exact: true })).toHaveCount(0)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  await atEachWidth(page, 'Teams read fails, then Retry', async () => {
+    const message = 'Teams read unavailable'
+    await page.route(read, route => route.fulfill({ status: 503, json: { detail: { code: 'e2e_unavailable', message } } }))
+    const failed = page.waitForResponse(response => read.test(response.url()) && response.status() === 503)
+    await page.goto('/teams')
+    await failed
+    const alert = page.locator('main').getByRole('alert').filter({ hasText: message })
+    await expect(alert).toBeVisible()
+    await expect(noTeams).toHaveCount(0)
+    await expect(strip.getByRole('button')).toHaveCount(0)
+    await expectNoSidewaysScroll(page)
+    // Retry reads again, now with the real answer, and the roster appears.
+    await page.unrouteAll({ behavior: 'wait' })
+    await alert.getByRole('button', { name: 'Retry' }).click()
+    await expect(strip.getByRole('button').first()).toBeVisible()
+    await expect(alert).toHaveCount(0)
+  })
+
+  const noPresets = await emptied(page, '/api/v1/agent-teams/presets', body => { body.presets = [] })
+  await atEachWidth(page, 'Teams with no saved team', async () => {
+    await page.route(read, noPresets)
+    await page.goto('/teams')
+    await expect(noTeams).toBeVisible()
+    await expect(page.locator('main').getByRole('alert')).toHaveCount(0)
+    await expect(page.locator('main').getByText('Loading teams…', { exact: true })).toHaveCount(0)
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
   })
 })

@@ -409,3 +409,50 @@ describe('Claude model and effort', () => { // invariant
     }
   })
 })
+
+// #1833: the page never shows the empty roster as the result of a load or of a failure. A read that has not answered shows
+// "Loading…". A failed read shows its message with Retry, and keeps a roster that was shown before. Only a read that answered
+// with no teams says "No teams saved."
+describe('the saved teams while they load and when the read fails', () => { // invariant
+  const EMPTY_TEXT = /No teams saved\.|Select or create a team\.|This team does not exist/
+  type Scenario = [name: string, run: (user: ReturnType<typeof userEvent.setup>) => Promise<void>]
+  it.each<Scenario>([
+    ['while the first read has not answered', async () => {
+      vi.mocked(fetchAgentTeamPresets).mockReturnValue(new Promise(() => {}))
+      open('/teams/1')
+      expect(await screen.findByText('Loading teams…')).toBeInTheDocument()
+      expect(screen.getByText('Loading the team…')).toBeInTheDocument()
+      expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument()
+    }],
+    ['after a failed first read, with Retry that loads the roster', async (user) => {
+      vi.mocked(fetchAgentTeamPresets).mockRejectedValueOnce(new Error('Teams unavailable'))
+      open('/teams/1')
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('Teams unavailable')
+      expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument()
+      await user.click(within(alert).getByRole('button', { name: 'Retry' }))
+      expect(await screen.findByRole('heading', { name: 'major-release-v3' })).toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    }],
+    ['after a failed refresh, the roster stays and the alert says it may be old', async (user) => {
+      open('/teams/1')
+      await screen.findByRole('heading', { name: 'major-release-v3' })
+      vi.mocked(fetchAgentTeamPresets).mockRejectedValueOnce(new Error('Teams unavailable'))
+      await user.click(screen.getByRole('button', { name: 'Refresh' }))
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('Teams unavailable')
+      expect(alert).toHaveTextContent('may be out of date')
+      expect(screen.getByRole('heading', { name: 'major-release-v3' })).toBeInTheDocument()
+    }],
+    ['after a read that answered with no teams', async () => {
+      vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [] })
+      open('/teams/1')
+      expect(await screen.findByText('No teams saved.')).toBeInTheDocument()
+      expect(screen.getByText(/This team does not exist/)).toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.queryByText(/^Loading/)).not.toBeInTheDocument()
+    }],
+  ])('%s', async (_name, run) => {
+    await run(userEvent.setup())
+  })
+})
