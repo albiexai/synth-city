@@ -21,6 +21,9 @@ import { useFactoryFilters } from "../filterOptions";
 import { useObservation, useObservations } from "../reads";
 
 const PERSON_INPUT = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+// After every read that fills the sections above the details has answered, the last render needs a moment to land.
+const SETTLE_MS = 1500;
+const waiting = (read: { data: unknown; error: unknown }) => read.data === null && read.error === null;
 
 export function OverviewPage() {
   const { params, ready } = useFactoryFilters();
@@ -33,6 +36,7 @@ export function OverviewPage() {
   const [automationOpen, setAutomationOpen] = useState(false);
   const [detailsAsked, setDetailsAsked] = useState(0);
   const detailsSummary = useRef<HTMLElement>(null);
+  const stopKeepInView = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (detailsAsked === 0) return;
     const summary = detailsSummary.current;
@@ -40,18 +44,22 @@ export function OverviewPage() {
     summary.focus();
     const reveal = () => summary.scrollIntoView?.({ block: "nearest" });
     reveal();
-    // The team sections above load after the press and push the summary down. Keep it in view while the layout settles,
-    // until the person scrolls, touches or types, and for 5 seconds at most.
+    // The sections above the summary load after the press and push it down. Keep it in view while they load. There is
+    // no clock: it stops when the person scrolls, touches or types, when focus leaves the summary, when the details
+    // close, when the page goes away, or a moment after the last read has answered (the effect below).
     const area = summary.closest("section");
     const observer = typeof ResizeObserver === "undefined" || !area ? null : new ResizeObserver(reveal);
     if (observer && area) observer.observe(area);
+    const left = () => { if (document.activeElement !== summary) stop(); }; // not when only the window lost focus
     const stop = () => {
       observer?.disconnect();
-      window.clearTimeout(timer);
+      summary.removeEventListener("blur", left);
       for (const type of PERSON_INPUT) window.removeEventListener(type, stop);
+      stopKeepInView.current = null;
     };
-    const timer = window.setTimeout(stop, 5000);
+    summary.addEventListener("blur", left);
     for (const type of PERSON_INPUT) window.addEventListener(type, stop, { passive: true });
+    stopKeepInView.current = stop;
     return stop;
   }, [detailsAsked]);
   // The same reads as the team cards below, so they add no request.
@@ -126,6 +134,14 @@ export function OverviewPage() {
   const rows = needsYouRows(matching, summaries);
   const summariesLoading =
     presetList.data === null || needsReads.some((item) => item.data === null && item.error === null);
+  // Every read that fills the sections above the Automation details. A read that failed has answered.
+  const layoutPending = summariesLoading ||
+    (matching.length > 0 && (waiting(liveList) || fallbackStates.some(waiting) || healthStates.some(waiting)));
+  useEffect(() => {
+    if (detailsAsked === 0 || layoutPending) return;
+    const timer = window.setTimeout(() => stopKeepInView.current?.(), SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [detailsAsked, layoutPending]);
   // A failed read is not an empty list: say so instead of "Nothing needs you right now."
   // A failed refresh keeps the earlier data and sets the error, so the error alone decides.
   const needsFailed = needsFilter !== "" && needsStates.some((item) => item.error !== null);
@@ -181,7 +197,11 @@ export function OverviewPage() {
             />
           )}
           <ActiveWork query={query} viewAll={workLink(params, "open")} />
-          <details id="automation-details" open={automationOpen} onToggle={(event) => setAutomationOpen(event.currentTarget.open)}
+          <details id="automation-details" open={automationOpen} onToggle={(event) => {
+              const open = event.currentTarget.open;
+              setAutomationOpen(open);
+              if (!open) stopKeepInView.current?.();
+            }}
             className={`${panel} space-y-2 py-3`}>
             <summary ref={detailsSummary} className="cursor-pointer font-semibold">Automation details</summary>
             <p>

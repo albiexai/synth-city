@@ -282,6 +282,79 @@ describe('the status line warnings (#1795)', () => { // invariant
     }
   })
 
+  // A ResizeObserver stand-in: `resized` holds the callbacks of the observers that are still connected.
+  const keepInViewHarness = () => {
+    const resized: (() => void)[] = []
+    class Observer {
+      constructor(private callback: () => void) { resized.push(this.callback) }
+      observe() {}
+      disconnect() { const at = resized.indexOf(this.callback); if (at >= 0) resized.splice(at, 1) }
+    }
+    const scrolled = vi.fn()
+    vi.stubGlobal('ResizeObserver', Observer)
+    Element.prototype.scrollIntoView = scrolled
+    return {
+      resized, scrolled,
+      resize: () => [...resized].forEach((callback) => callback()),
+      restore: () => { vi.unstubAllGlobals(); vi.useRealTimers(); delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView },
+    }
+  }
+  const stoppedOverview = () => overviewWith({ configured_scopes: 2, enabled_scopes: 2, runtime: { ...runtime, scheduler_state: 'stopped' } })
+
+  it('keeps the summary in view for a team response that arrives after five seconds, and stops a moment after the last read', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let release!: () => void
+    const held = new Promise<Response>((resolve) => { release = () => resolve(jsonResponse(summary())) })
+    fixtureFetch((path) => {
+      if (path === 'factory/overview') return jsonResponse(stoppedOverview())
+      if (path === 'agent-teams/presets') return jsonResponse({ presets: one.presets })
+      if (/^agent-teams\/presets\/\d+\/summary$/.test(path)) return held
+      return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
+    })
+    await open()
+    const harness = keepInViewHarness()
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Automation details' }))
+      expect(screen.getByText('Automation details', { selector: 'summary' })).toHaveFocus()
+      await vi.advanceTimersByTimeAsync(6000) // longer than the old five second window, and the team summary is still pending
+      const before = harness.scrolled.mock.calls.length
+      harness.resize()
+      expect(harness.scrolled.mock.calls.length, 'a size change after six seconds still keeps the summary in view').toBeGreaterThan(before)
+      release()
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      harness.resize() // the reads have answered, the settle moment has not passed yet
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(harness.resized, 'the observer stops a moment after the last read').toHaveLength(0)
+    } finally {
+      harness.restore()
+    }
+  })
+
+  it('stops keeping the summary in view when the person scrolls, moves focus away, or closes the details', async () => {
+    for (const action of ['wheel', 'focus', 'close'] as const) {
+      cleanup()
+      resetFactoryReads()
+      serve({ ...one, overview: stoppedOverview() })
+      await open()
+      const harness = keepInViewHarness()
+      try {
+        const button = screen.getByRole('button', { name: 'Automation details' })
+        const details = screen.getByText('Automation details', { selector: 'summary' }).closest('details')!
+        fireEvent.click(button)
+        expect(harness.resized, `${action}: it keeps the summary in view after the press`).toHaveLength(1)
+        if (action === 'wheel') fireEvent.wheel(window)
+        if (action === 'focus') act(() => button.focus())
+        if (action === 'close') { details.removeAttribute('open'); fireEvent(details, new Event('toggle')) }
+        const kept = harness.scrolled.mock.calls.length
+        harness.resize()
+        expect(harness.resized, `${action}: the observer is disconnected`).toHaveLength(0)
+        expect(harness.scrolled.mock.calls.length, `${action}: a later size change does not scroll`).toBe(kept)
+      } finally {
+        harness.restore()
+      }
+    }
+  })
+
   it('keeps recovery-only and stopped before blocked intake, and offers no button when nothing is wrong', async () => {
     serve({ ...one, overview: overviewWith({ configured_scopes: 3, enabled_scopes: 2, paused_scopes: 0, intake_blocked_scopes: 2,
       runtime: { ...runtime, mode: 'recovery_only' } }) })
