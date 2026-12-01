@@ -70,18 +70,26 @@ describe("shared read cadence", () => {
   it("reads again after a write every list and only the summary of the team it names, and combines a burst", async () => {
     const server = stubServer();
     const others = ["agent-teams/presets", "factory/campaigns?status=live&team_id=1&limit=5", "factory/campaigns/41/health", "factory/overview"];
-    render(<Reads endpoints={["agent-teams/presets/1/summary", "agent-teams/presets/2/summary", ...others]} list />);
+    const summaries = ["agent-teams/presets/1/summary", "agent-teams/presets/2/summary"];
+    render(<Reads endpoints={[...summaries, ...others]} list />);
     await flush();
-    const counts = () => [server.reads("agent-teams/presets/1/summary"), server.reads("agent-teams/presets/2/summary"), ...others.map((path) => server.reads(path)), server.reads(LIST)];
+    const forcedReads = (path: string) => server.reads(`${path}?force=true`);
+    const counts = () => [
+      ...summaries.map((path) => server.reads(path) + forcedReads(path)),
+      ...others.map((path) => server.reads(path)),
+      server.reads(LIST),
+    ];
     expect(counts()).toEqual([1, 1, 1, 1, 1, 1, 1]);
     await new ApiClient().post("agent-teams/presets/1/leader", {});
     await flush();
     // team 1's summary, the teams list, the campaign list and the cursor list; not team 2, the campaign health or the overview
     expect(counts()).toEqual([2, 1, 2, 2, 1, 1, 2]);
+    expect(summaries.map(forcedReads)).toEqual([1, 0]);
     // three more writes inside the next second make one more read, not three
     await Promise.all([1, 2, 3].map(() => new ApiClient().post("agent-teams/presets/1/hold", {})));
     await flush(1100);
     expect(counts()).toEqual([3, 1, 3, 3, 1, 1, 3]);
+    expect(summaries.map(forcedReads)).toEqual([2, 0]);
   });
 
   it("reads again after a write only the reads of the campaign it names, and none after a write that names nothing", async () => {

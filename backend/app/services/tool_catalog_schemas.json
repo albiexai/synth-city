@@ -363,6 +363,18 @@
   },
   "synth_city_get_team_summary": {
     "properties": {
+      "force": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Force"
+      },
       "preset_id": {
         "title": "Preset Id",
         "type": "integer"
