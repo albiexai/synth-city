@@ -734,6 +734,46 @@ test('@active at 390 px the tab strip and the CI page work by keyboard with visi
   await expectKeyboardReachable(page, page.locator('main'), 3)
 })
 
+// #1571 part 7b (#1848): at 1440x900 on the v4.4 campaign the Analysis tab is at most about four screens, and Show all opens the
+// whole list of changes by keyboard with focus on the button.
+test('@active at 1440 px the Analysis tab is about four screens, and Show all opens the changes by keyboard', async ({ page }) => {
+  await open(page, 1440, 'light', v44)
+  for (const width of [1440, 390]) {
+    if (width !== 1440) {
+      await page.setViewportSize({ width, height: 844 })
+      await page.goto('/insights/retrospectives/41?tab=analysis')
+    }
+    await tabLink(page, 'Analysis').click()
+    if (width === 1440) {
+      const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
+      expect(screens, 'Analysis is at most 4.1 screens').toBeLessThanOrEqual(4.1)
+    }
+    const changes = page.getByRole('list', { name: 'Changes' }).getByRole('listitem')
+    await expect(changes).toHaveCount(3)
+    // The focused button stays inside the visible part of the scroll panel (main), as the list opens and closes.
+    const inPanel = async (button: import('@playwright/test').Locator) => {
+      const fits = await button.evaluate(element => {
+        const box = element.getBoundingClientRect()
+        const panel = document.querySelector('main')!.getBoundingClientRect()
+        return box.top >= panel.top && box.bottom <= panel.bottom
+      })
+      expect(fits, `the focused button is inside the visible panel at ${width} px`).toBe(true)
+    }
+    const showAll = page.getByRole('button', { name: /^Show all \d+ changes$/ })
+    await showAll.focus()
+    await inPanel(showAll)
+    await page.keyboard.press('Enter')
+    await expect(changes).toHaveCount(11)
+    const showFewer = page.getByRole('button', { name: 'Show fewer' })
+    await expect(showFewer).toBeFocused()
+    await inPanel(showFewer)
+    await page.keyboard.press('Enter')
+    await expect(changes).toHaveCount(3)
+    await expect(showAll).toBeFocused()
+    await inPanel(showAll)
+  }
+})
+
 // #1571 part 7a (#1839): at 1440x900 on the v4.4 campaign the headline tiles and the Size section are in the first screen. The
 // Recording notice stays behind the coverage line, and Enter opens it.
 test('@active at 1440 px the tiles and Size are in the first screen, and the Recording notice opens by keyboard', async ({ page }) => {
