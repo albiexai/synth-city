@@ -391,7 +391,7 @@ describe("the page states", () => {
     await waitFor(() => expect(screen.queryByText(/The latest read failed/)).not.toBeInTheDocument())
   })
 
-  it("reads the snapshot every 15 seconds, as the summaries are read, not every 5", async () => { // invariant
+  it("reads the snapshot every 30 seconds, as any live read, not every 15", async () => { // invariant
     vi.useFakeTimers()
     try {
       const fixture = open(page())
@@ -399,9 +399,9 @@ describe("the page states", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(100) })
       const reads = () => fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length
       expect(reads()).toBe(1)
-      await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(16000) })
       expect(reads()).toBe(1)
-      await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
       expect(reads()).toBe(2)
     } finally {
       vi.useRealTimers()

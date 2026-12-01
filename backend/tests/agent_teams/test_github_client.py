@@ -63,8 +63,18 @@ async def test_permission_403_does_not_pause_the_client():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [403, 429])
-async def test_rate_limit_resumes_at_the_later_deadline(monkeypatch, status):
+async def test_rate_limit_resumes_at_the_later_deadline():
+    status_rows = (403, 429)
+    for status in status_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                await _check_rate_limit_resumes_at_the_later_deadline(monkeypatch, status)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {status=}")
+            raise
+
+
+async def _check_rate_limit_resumes_at_the_later_deadline(monkeypatch, status):
     now = datetime(2026, 11, 18, tzinfo=timezone.utc)
     start = now
     monkeypatch.setattr(github_rate_limit_service, "_now", lambda: now)
@@ -94,8 +104,18 @@ async def test_rate_limit_resumes_at_the_later_deadline(monkeypatch, status):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("other_limited", [False, True])
-async def test_active_cooldown_survives_quota_cache_pressure(monkeypatch, other_limited):
+async def test_active_cooldown_survives_quota_cache_pressure():
+    other_limited_rows = (False, True)
+    for other_limited in other_limited_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                await _check_active_cooldown_survives_quota_cache_pressure(monkeypatch, other_limited)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {other_limited=}")
+            raise
+
+
+async def _check_active_cooldown_survives_quota_cache_pressure(monkeypatch, other_limited):
     now = datetime(2026, 11, 18, tzinfo=timezone.utc)
     reset = now + timedelta(minutes=10)
     store = GithubRateLimitService(now=lambda: now)
@@ -157,12 +177,32 @@ async def test_reordered_responses_preserve_the_current_window_and_lowest_count(
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", [
-    "ahead", "identical", "behind", "diverged", "wrong_common", "wrong_base",
-    "foreign_url", "missing_url", "malformed_url", "user_url", "missing_common",
-    "malformed_common", "unknown_status", "malformed_status", "foreign_endpoint",
+@pytest.mark.parametrize("case_rows", [
+    pytest.param(('ahead', 'identical'), id="ancestor"),
+    pytest.param(('behind', 'diverged', 'wrong_common'), id="not-ancestor"),
+    pytest.param((
+        'wrong_base',
+        'foreign_url',
+        'missing_url',
+        'malformed_url',
+        'user_url',
+        'missing_common',
+        'malformed_common',
+        'unknown_status',
+        'malformed_status',
+        'foreign_endpoint',
+    ), id="invalid-response"),
 ])
-async def test_exact_source_import_ancestry_response(case):
+async def test_exact_source_import_ancestry_response(case_rows):
+    for case in case_rows:
+        try:
+            await _check_exact_source_import_ancestry_response(case)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}")
+            raise
+
+
+async def _check_exact_source_import_ancestry_response(case):
     endpoint = f"/repos/owner/repo/compare/{COMMIT_SHA}...{TREE_SHA}"
     seen = []
     def handler(request):
@@ -199,11 +239,29 @@ async def test_exact_source_import_ancestry_response(case):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", [
-    "ahead", "identical", "behind", "diverged", "wrong_base", "foreign_url", "missing_url", "user_url",
-    "missing_common", "malformed_common", "unknown_status", "foreign_endpoint",
+@pytest.mark.parametrize("case_rows", [
+    pytest.param(('ahead', 'identical', 'behind', 'diverged'), id="merge-base"),
+    pytest.param((
+        'wrong_base',
+        'foreign_url',
+        'missing_url',
+        'user_url',
+        'missing_common',
+        'malformed_common',
+        'unknown_status',
+        'foreign_endpoint',
+    ), id="invalid-response"),
 ])
-async def test_exact_merge_base_response(case):
+async def test_exact_merge_base_response(case_rows):
+    for case in case_rows:
+        try:
+            await _check_exact_merge_base_response(case)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}")
+            raise
+
+
+async def _check_exact_merge_base_response(case):
     """#1030: the merge base of a base tip and a head, from a bound comparison response; anything else is refused."""
     endpoint = f"/repos/owner/repo/compare/{COMMIT_SHA}...{TREE_SHA}"
     seen = []
@@ -235,8 +293,28 @@ async def test_exact_merge_base_response(case):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["valid", "missing", "wrong_number", "boolean", "pull", "foreign_url", "foreign_endpoint", "malformed"])
-async def test_exact_progress_issue_endpoint(case):
+@pytest.mark.parametrize("case_rows", [
+    pytest.param(('valid',), id="issue-read"),
+    pytest.param(('missing',), id="issue-missing"),
+    pytest.param((
+        'wrong_number',
+        'boolean',
+        'pull',
+        'foreign_url',
+        'foreign_endpoint',
+        'malformed',
+    ), id="invalid-response"),
+])
+async def test_exact_progress_issue_endpoint(case_rows):
+    for case in case_rows:
+        try:
+            await _check_exact_progress_issue_endpoint(case)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}")
+            raise
+
+
+async def _check_exact_progress_issue_endpoint(case):
     seen = []
     def handler(request):
         seen.append(request)
@@ -262,8 +340,20 @@ async def test_exact_progress_issue_endpoint(case):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["closed", "open", "wrong_issue", "pull", "foreign_endpoint"])
-async def test_close_issue_uses_exact_issue_and_completed_state(case):
+@pytest.mark.parametrize("case_rows", [
+    pytest.param(('closed',), id="issue-closed"),
+    pytest.param(('open', 'wrong_issue', 'pull', 'foreign_endpoint'), id="issue-close-refused"),
+])
+async def test_close_issue_uses_exact_issue_and_completed_state(case_rows):
+    for case in case_rows:
+        try:
+            await _check_close_issue_uses_exact_issue_and_completed_state(case)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}")
+            raise
+
+
+async def _check_close_issue_uses_exact_issue_and_completed_state(case):
     def handler(request):
         assert request.method == "PATCH"
         assert request.url.path == "/repos/owner/repo/issues/7"
@@ -468,15 +558,29 @@ async def test_pull_pagination_accumulates_later_pages_and_preserves_query():
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "next_url",
-    [
-        "https://evil.example/repos/owner/repo/pulls?head=owner%3Ax&state=all&per_page=100",
-        "https://api.github.com/user?head=owner%3Ax&state=all&per_page=100",
-        "https://api.github.com/repos/owner/repo/pulls?head=other%3Ax&state=all&per_page=100",
-    ],
-)
-async def test_pull_pagination_rejects_unsafe_next_links(next_url):
+async def test_refuses_unsafe_pull_pagination():
+    for check in (
+        _exercise_pull_pagination_rejects_unsafe_next_links,
+        _exercise_pull_pagination_rejects_cycles,
+    ):
+        await check()
+
+
+async def _exercise_pull_pagination_rejects_unsafe_next_links():
+    next_url_rows = (
+        'https://evil.example/repos/owner/repo/pulls?head=owner%3Ax&state=all&per_page=100',
+        'https://api.github.com/user?head=owner%3Ax&state=all&per_page=100',
+        'https://api.github.com/repos/owner/repo/pulls?head=other%3Ax&state=all&per_page=100',
+    )
+    for next_url in next_url_rows:
+        try:
+            await _check_pull_pagination_rejects_unsafe_next_links(next_url)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {next_url=}")
+            raise
+
+
+async def _check_pull_pagination_rejects_unsafe_next_links(next_url):
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -503,9 +607,7 @@ async def test_pull_pagination_rejects_unsafe_next_links(next_url):
     assert calls == 1
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_pull_pagination_rejects_cycles():
+async def _exercise_pull_pagination_rejects_cycles():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -525,7 +627,15 @@ async def test_pull_pagination_rejects_cycles():
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_pull_fetch_rejects_malformed_json_as_an_upstream_response_error():
+async def test_rejects_malformed_pull_documents():
+    for check in (
+        _exercise_pull_fetch_rejects_malformed_json_as_an_upstream_response_error,
+        _exercise_pull_list_rejects_non_object_members,
+    ):
+        await check()
+
+
+async def _exercise_pull_fetch_rejects_malformed_json_as_an_upstream_response_error():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, request=request, content=b"{")
 
@@ -536,9 +646,7 @@ async def test_pull_fetch_rejects_malformed_json_as_an_upstream_response_error()
             await GithubClient(http=http).get_pull("owner", "repo", 7)
 
 
-@pytest.mark.invariant
-@pytest.mark.asyncio
-async def test_pull_list_rejects_non_object_members():
+async def _exercise_pull_list_rejects_non_object_members():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, request=request, json=[{"number": 1}, 2])
 
@@ -613,85 +721,70 @@ async def test_commit_and_recursive_tree_use_explicit_token_and_preserve_identit
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "body,match",
-    [
-        ({"sha": "short", "tree": {"sha": TREE_SHA}}, "SHA"),
-        ({"sha": COMMIT_SHA}, "tree metadata"),
-        ({"sha": COMMIT_SHA, "tree": {"sha": "short"}}, "SHA"),
-        ({"sha": "d" * 40, "tree": {"sha": TREE_SHA}}, "requested SHA"),
-    ],
-)
-async def test_commit_snapshot_rejects_inconclusive_payloads(body, match):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, request=request, json=body)
+async def test_commit_snapshot_rejects_inconclusive_payloads():
+    rows = (
+        ({'sha': 'short', 'tree': {'sha': TREE_SHA}}, 'SHA'),
+        ({'sha': COMMIT_SHA}, 'tree metadata'),
+        ({'sha': COMMIT_SHA, 'tree': {'sha': 'short'}}, 'SHA'),
+        ({'sha': 'd' * 40, 'tree': {'sha': TREE_SHA}}, 'requested SHA'),
+    )
+    for body, match in rows:
+        try:
+            def handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, request=request, json=body)
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="https://api.github.com"
-    ) as http:
-        with pytest.raises(GithubClientResponseError, match=match):
-            await GithubClient(http=http).get_commit_snapshot(
-                "owner", "repo", COMMIT_SHA, token="app-token"
-            )
-
-
-@pytest.mark.invariant
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "body,match",
-    [
-        ({"sha": TREE_SHA, "truncated": True, "tree": []}, "truncated"),
-        ({"sha": TREE_SHA, "truncated": False, "tree": [1]}, "non-object"),
-        (
-            {
-                "sha": TREE_SHA,
-                "truncated": False,
-                "tree": [
-                    {"path": "../x", "mode": "100644", "type": "blob", "sha": BLOB_SHA}
-                ],
-            },
-            "path",
-        ),
-        (
-            {
-                "sha": TREE_SHA,
-                "truncated": False,
-                "tree": [
-                    {"path": "x", "mode": "040000", "type": "blob", "sha": BLOB_SHA}
-                ],
-            },
-            "mode",
-        ),
-        (
-            {
-                "sha": TREE_SHA,
-                "truncated": False,
-                "tree": [
-                    {"path": "x", "mode": "100644", "type": "blob", "sha": BLOB_SHA},
-                    {"path": "x", "mode": "100755", "type": "blob", "sha": BLOB_SHA},
-                ],
-            },
-            "duplicate",
-        ),
-    ],
-)
-async def test_recursive_tree_rejects_unsafe_or_inconclusive_payloads(body, match):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, request=request, json=body)
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="https://api.github.com"
-    ) as http:
-        with pytest.raises(GithubClientResponseError, match=match):
-            await GithubClient(http=http).get_recursive_tree(
-                "owner", "repo", TREE_SHA, token="app-token"
-            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), base_url="https://api.github.com"
+            ) as http:
+                with pytest.raises(GithubClientResponseError, match=match):
+                    await GithubClient(http=http).get_commit_snapshot(
+                        "owner", "repo", COMMIT_SHA, token="app-token"
+                    )
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {body=}, {match=}")
+            raise
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["commit", "tree"])
-async def test_git_reads_reject_cross_origin_response_locations(kind):
+async def test_recursive_tree_rejects_unsafe_or_inconclusive_payloads():
+    rows = (
+        ({'sha': TREE_SHA, 'truncated': True, 'tree': []}, 'truncated'),
+        ({'sha': TREE_SHA, 'truncated': False, 'tree': [1]}, 'non-object'),
+        ({'sha': TREE_SHA, 'truncated': False, 'tree': [{'path': '../x', 'mode': '100644', 'type': 'blob', 'sha': BLOB_SHA}]}, 'path'),
+        ({'sha': TREE_SHA, 'truncated': False, 'tree': [{'path': 'x', 'mode': '040000', 'type': 'blob', 'sha': BLOB_SHA}]}, 'mode'),
+        ({'sha': TREE_SHA, 'truncated': False, 'tree': [{'path': 'x', 'mode': '100644', 'type': 'blob', 'sha': BLOB_SHA}, {'path': 'x', 'mode': '100755', 'type': 'blob', 'sha': BLOB_SHA}]}, 'duplicate'),
+    )
+    for body, match in rows:
+        try:
+            def handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, request=request, json=body)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), base_url="https://api.github.com"
+            ) as http:
+                with pytest.raises(GithubClientResponseError, match=match):
+                    await GithubClient(http=http).get_recursive_tree(
+                        "owner", "repo", TREE_SHA, token="app-token"
+                    )
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {body=}, {match=}")
+            raise
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_git_reads_reject_cross_origin_response_locations():
+    kind_rows = ('commit', 'tree')
+    for kind in kind_rows:
+        try:
+            await _check_git_reads_reject_cross_origin_response_locations(kind)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {kind=}")
+            raise
+
+
+async def _check_git_reads_reject_cross_origin_response_locations(kind):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "api.github.com":
             return httpx.Response(

@@ -87,10 +87,10 @@ describe("delivery read authority and filters", () => {
     );
     await settle();
     expect(requests).toHaveLength(1);
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     expect(requests).toHaveLength(2);
     await visibility("hidden");
-    await act(async () => vi.advanceTimersByTimeAsync(10000));
+    await act(async () => vi.advanceTimersByTimeAsync(60000));
     expect(requests).toHaveLength(2);
   });
 
@@ -168,7 +168,7 @@ describe("delivery read authority and filters", () => {
     renderRoute(<WorkPage />);
     await settle();
     fail = true;
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     expect(screen.getByRole("alert")).toHaveTextContent("Data may be out of date");
     expect(screen.getAllByText(/Fixture issue/)).toHaveLength(
       first.items.length,
@@ -342,7 +342,7 @@ describe("cursor browsing V26/V27", () => {
     await settle();
     expect(screen.getAllByText(/Navigation issue/)).toHaveLength(50);
     expect(screen.queryByText(/Updates are paused while you browse older results/)).not.toBeInTheDocument();
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     expect(
       requests.filter((r) => r.path === "factory/work-items").length,
     ).toBeGreaterThan(listReads);
@@ -382,7 +382,7 @@ describe("cursor browsing V26/V27", () => {
     });
     const { container } = renderRoute(<WorkPage />);
     await settle();
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     const load = screen.getByRole("button", { name: "Load more" });
     load.focus();
     container.scrollTop = 91;
@@ -412,7 +412,7 @@ describe("cursor browsing V26/V27", () => {
     await settle();
     expect(screen.getAllByText(/Derived issue/)).toHaveLength(50);
     expect(screen.queryByText(/Updates are paused while you browse older results/)).not.toBeInTheDocument();
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     expect(requests.length).toBeGreaterThan(reads);
   });
 });
@@ -759,11 +759,11 @@ describe("polling after errors", () => { // invariant
     await settle();
     const reads = requests.length;
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    await steps(5000);
+    await steps(30000);
     expect(requests.length).toBeGreaterThan(reads);
   });
 
-  it("backs off 5, 10, 30 and 60 seconds after a transient error, then resets", async () => {
+  it("keeps the 30 s poll as the floor of a retry, backs off to 60 s after a transient error, then resets", async () => {
     vi.useFakeTimers();
     let broken = true;
     const { requests } = fixtureFetch((path) =>
@@ -777,8 +777,8 @@ describe("polling after errors", () => { // invariant
     await settle();
     expect(screen.getByText("Retrying…")).toBeInTheDocument();
     for (const [wait, total] of [
-      [5000, 2],
-      [10000, 3],
+      [30000, 2],
+      [30000, 3],
       [30000, 4],
       [60000, 5],
       [60000, 6],
@@ -792,7 +792,7 @@ describe("polling after errors", () => { // invariant
     await steps(60000);
     expect(requests).toHaveLength(7);
     expect(screen.queryByText("Retrying…")).not.toBeInTheDocument();
-    await steps(5000);
+    await steps(30000);
     expect(requests).toHaveLength(8);
   });
 });

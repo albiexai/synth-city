@@ -247,7 +247,7 @@ describe("reads", () => { // invariant
     await waitFor(() => expect(reads()).toBe(before + 1));
   });
 
-  it("reads and polls the registered Ask list route every 15 seconds", async () => {
+  it("reads and polls the registered Ask list route every 30 seconds", async () => {
     vi.useFakeTimers();
     const fixture = serve();
     mount();
@@ -258,9 +258,9 @@ describe("reads", () => { // invariant
     expect(reads()).toEqual([expectedRead]);
     expect(screen.getByRole("article", { name: "Leader's view" })).toHaveTextContent("L1 says the queue was the limit.");
 
-    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(16000); });
     expect(reads()).toEqual([expectedRead]);
-    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
     expect(reads()).toEqual([expectedRead, expectedRead]);
   });
 });

@@ -85,11 +85,13 @@ describe("summary polling cadence", () => {
     expect(server.gets(summaryUrl(1, "?scope_id=3")).length).toBeLessThanOrEqual(5);
   });
 
-  it("keeps every other read at 5 s", async () => {
+  it("reads the teams list, which changes rarely, every 60 s", async () => {
     const server = stubServer();
     render(<Other />);
-    await flush(60000);
-    expect(server.gets("agent-teams/presets").length).toBeGreaterThanOrEqual(12);
+    await flush(59000);
+    expect(server.gets("agent-teams/presets")).toHaveLength(1);
+    await flush(2000);
+    expect(server.gets("agent-teams/presets")).toHaveLength(2);
   });
 
   it("makes no summary request while the tab is hidden, and reads each team at once when it is visible again", async () => {
@@ -162,12 +164,14 @@ describe("automatic retries keep the summary interval as a floor", () => {
     expect(server.gets(summaryUrl(1))).toHaveLength(4);
   });
 
-  it("keeps the 5 s retry of every other read", async () => {
+  it("keeps the 60 s interval of the teams list as the floor of its retry", async () => {
     const server = stubServer();
     server.state.getStatus = 503;
     render(<Other />);
     await flush();
     await flush(5000);
+    expect(server.gets("agent-teams/presets")).toHaveLength(1);
+    await flush(56000);
     expect(server.gets("agent-teams/presets")).toHaveLength(2);
   });
 });
@@ -201,7 +205,8 @@ describe("a write the user makes refreshes the summaries at once", () => {
       return actorFetch("external/agent-mail/messages", { method: "POST", body: "{}" });
     }],
   ];
-  it.each(writers)("refreshes every live summary after a successful write through %s", async (_name, write) => {
+  // #1648: only the summary of the team that the write names is read again. The other team keeps its data.
+  it.each(writers.slice(0, 2))("refreshes only the summary of the team that the write names, through %s", async (_name, write) => {
     const server = stubServer();
     render(<Summaries ids={[1, 2]} />);
     await flush();
@@ -209,8 +214,21 @@ describe("a write the user makes refreshes the summaries at once", () => {
     server.state.onWrite = () => { server.state.n = 2; };
     await write();
     await flush();
-    expect(server.gets()).toHaveLength(4);
+    expect(server.gets()).toHaveLength(3);
+    expect(server.gets(summaryUrl(1))).toHaveLength(2);
+    expect(server.gets(summaryUrl(2))).toHaveLength(1);
     expect(screen.getByText("t1:2")).toBeInTheDocument();
+    expect(screen.getByText("t2:1")).toBeInTheDocument();
+  });
+  it("refreshes no summary after a write that names no team, through actorFetch", async () => {
+    const server = stubServer();
+    render(<Summaries ids={[1, 2]} />);
+    await flush();
+    expect(server.gets()).toHaveLength(2);
+    server.state.onWrite = () => { server.state.n = 2; };
+    await writers[2][1]();
+    await flush();
+    expect(server.gets()).toHaveLength(2);
   });
 
   it("makes no request while the tab is hidden, drops the pre-write data, and reads each summary once when the tab is visible", async () => {
