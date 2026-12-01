@@ -73,8 +73,8 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
   ].join("\n");
 }
 
-function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false, verifiers, pinned, labels }: {
-  rank: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
+function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, repository, isNew, onAsk, supervisor = false, verifiers, pinned, labels }: {
+  rank: number; campaignId: number; repository: string | null; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
   teamId: number | null; isNew: boolean; onAsk?: BottleneckAsk; supervisor?: boolean; verifiers: Verifier[]; pinned: boolean;
   labels?: ActorLabels;
 }) {
@@ -121,6 +121,11 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" className="min-h-11" onClick={() => void copy()}>Copy evidence</Button>
         {copied && <span role="status" className="text-xs text-muted-foreground">Copied</span>}
+        {!pinned && stage.stage === "required_check" && (
+          <Link className={`${anchor} text-sm`} to={`/insights/retrospectives/${campaignId}/ci?check=${encodeURIComponent(stage.actor)}${repository ? `&repository=${encodeURIComponent(repository)}` : ""}`}>
+            Open this check in CI
+          </Link>
+        )}
         {!pinned && <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>}
         {onAsk && (["leader", "supervisor"] as const).filter((role) => role === "leader" || supervisor).map((role) => (
           <Button key={role} variant="outline" size="sm" className={ASK_BUTTON} onClick={() => onAsk(role, body)}>
@@ -142,9 +147,9 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
   );
 }
 
-export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, verifiers = [], pinned = false }: {
-  snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; onAsk?: BottleneckAsk;
-  supervisor?: boolean; verifiers?: Verifier[]; pinned?: boolean;
+export function Bottlenecks({ snapshot, campaignId, teamId, repository = null, onAsk, supervisor, verifiers = [], pinned = false }: {
+  snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; repository?: string | null; // the repository view that a CI link keeps
+  onAsk?: BottleneckAsk; supervisor?: boolean; verifiers?: Verifier[]; pinned?: boolean;
 }) {
   const section = snapshot.bottlenecks ?? null;
   const labels = snapshot.actor_labels;
@@ -180,7 +185,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
               <div className="space-y-2">
                 {window.stages.slice(0, SHOWN).map((stage, index) => (
                   <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
-                    minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
+                    minItems={section.minimum_items} teamId={teamId} campaignId={campaignId} repository={repository} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
                     supervisor={supervisor} verifiers={verifiers} pinned={pinned} labels={labels} />
                 ))}
               </div>

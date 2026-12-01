@@ -50,6 +50,7 @@
     {"key":"/insights/audit","specs":["lane-c/feed.spec.ts","lane-c/filters.spec.ts","lane-c/unlock.spec.ts"]},
     {"key":"/insights/retrospectives","specs":["lane-a/campaign-page.spec.ts"]},
     {"key":"/insights/retrospectives/:campaignId","specs":["lane-a/campaign-page.spec.ts"],"gap":"Complete the main-screen state and large-dataset checks in #1579."},
+    {"key":"/insights/retrospectives/:campaignId/ci","specs":["lane-a/campaign-page.spec.ts"]},
     {"key":"/mcp","specs":["g1/legacy-routes.spec.ts","lane-f/controls.spec.ts","settings/mcp.spec.ts"]},
     {"key":"/memory","specs":["settings/memory.spec.ts"]},
     {"key":"/output-styles","specs":["settings/output-styles.spec.ts"]},

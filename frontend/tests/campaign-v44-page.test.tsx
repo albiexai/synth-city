@@ -24,13 +24,14 @@ function page(edit: (snapshot: Json) => void = () => {}) {
   edit(body.snapshot);
   return body;
 }
-function open(body: unknown) {
-  window.history.replaceState({}, "", "/insights/retrospectives/1");
+function open(body: unknown, path = "/insights/retrospectives/1") {
+  window.history.replaceState({}, "", path);
   return fixtureFetch((requested) => requested === "factory/campaigns/1/snapshot"
     ? jsonResponse(body)
     : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }));
 }
 const mount = () => render(<ThemeProvider><App /></ThemeProvider>);
+const CI_PAGE = "/insights/retrospectives/1/ci"; // #1571 part 4: the per-check CI detail has its own page
 const region = async (name: string) => within(await screen.findByRole("region", { name }));
 const side = (items: number, median: number | null = items ? 3600 : null) =>
   ({ items, median_seconds: median, small_sample: items > 0 && items < 5 });
@@ -243,7 +244,7 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
   };
 
   it("shows one row per workflow with its jobs' runner time, expandable to the jobs", async () => { // invariant
-    open(page(withPaths));
+    open(page(withPaths), CI_PAGE);
     mount();
     const ci = await region("CI");
     const rows = within(ci.getByRole("list", { name: "Non-required checks" })).getAllByRole("listitem")
@@ -266,7 +267,7 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
         .find((row) => row.check_name === "Backend shard 2 of 4")!;
       shard.runner_seconds = { ...(shard.runner_seconds as Json), value: null, coverage: "unavailable", unknown_count: 238,
         unknown_reasons: ["runtime_not_recorded"] };
-    }));
+    }), CI_PAGE);
     mount();
     const backend = within((await region("CI")).getByRole("list", { name: "Non-required checks" })).getAllByRole("listitem")
       .find((row) => row.textContent?.includes(".github/workflows/ci.yml"))!;
@@ -281,7 +282,7 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
       const ci = snapshot.ci as { non_required_checks: Json[]; check_outcomes: Json[] };
       ci.non_required_checks[0].check_name = "E2E shard ${{ matrix.shard }} of ${{ strategy.job-total }}";
       ci.check_outcomes[0].check_name = "E2E shard ${{ matrix.shard }} of ${{ strategy.job-total }}";
-    }));
+    }), CI_PAGE);
     mount();
     const ci = await region("CI");
     expect(ci.getAllByText("E2E shard … of …").length).toBeGreaterThan(0);
