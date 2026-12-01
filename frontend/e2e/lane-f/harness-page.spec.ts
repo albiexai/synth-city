@@ -107,16 +107,21 @@ test('@active the summary counts the seeded native data and a tile opens its pag
 test('@active a summary source that cannot be read leaves every count out, never zero', async ({ page, guard }) => {
   guard.expectStatus('GET', HOOKS_READ, 503)
   await page.route(HOOKS_READ, route => route.fulfill({ status: 503, json: { detail: 'Unavailable' } }))
-  const failed = page.waitForResponse(response => HOOKS_READ.test(response.url()) && response.status() === 503)
-  await page.goto('/harnesses/claude-code/summary')
-  await expect(page).toHaveURL(/\/harnesses\/claude-code$/)
-  await failed
-  await page.waitForLoadState('networkidle')
-  await expect(page.getByRole('link', { name: 'Hooks', exact: true })).toBeVisible()
-  await expect(page.locator('main [data-plain="count"]')).toHaveCount(0)
-  await expect(page.locator('main').getByText(/^0 /)).toHaveCount(0)
-  // The other pages stay reachable.
-  await page.getByRole('link', { name: 'MCP servers', exact: true }).click()
-  await expect(page).toHaveURL(/\/harnesses\/claude-code\/mcp$/)
-  await expect(page.getByRole('heading', { name: 'MCP servers' }).first()).toBeVisible()
+  for (const { name, width, height } of VIEWPORTS) {
+    await test.step(`${name} (${width}px)`, async () => {
+      await page.setViewportSize({ width, height })
+      const failed = page.waitForResponse(response => HOOKS_READ.test(response.url()) && response.status() === 503)
+      await page.goto('/harnesses/claude-code/summary')
+      await expect(page).toHaveURL(/\/harnesses\/claude-code$/)
+      await failed
+      await page.waitForLoadState('networkidle')
+      await expect(page.getByRole('link', { name: 'Hooks', exact: true })).toBeVisible()
+      await expect(page.locator('main [data-plain="count"]')).toHaveCount(0)
+      await expect(page.locator('main').getByText(/^0 /)).toHaveCount(0)
+      // The other pages stay reachable.
+      await page.getByRole('link', { name: 'MCP servers', exact: true }).click()
+      await expect(page).toHaveURL(/\/harnesses\/claude-code\/mcp$/)
+      await expect(page.getByRole('heading', { name: 'MCP servers' }).first()).toBeVisible()
+    })
+  }
 })
