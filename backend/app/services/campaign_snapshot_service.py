@@ -622,7 +622,7 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
 
 async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | None = None, observed_at: datetime | None = None,
                          cached: bool = True, membership=None, repository: str | None = None,
-                         include_suite_growth: bool = True) -> Snapshot:
+                         include_suite_growth: bool | None = None) -> Snapshot:
     """The campaign's snapshot up to ``as_of``; served from the cache while no record it reads has changed.
 
     Omit ``as_of`` for a current read that can reuse a fresh, matching live cutoff.
@@ -633,10 +633,11 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     ``repository`` (#1254) restricts the snapshot to one repository of the campaign, with every section recalculated
     for it. It has its own cache entry. A repository that the campaign does not watch raises RepositoryNotInCampaign.
 
-    Uncached builds with an explicit historical cutoff collect suite growth for a frozen version. A live ask can
-    opt out because its pinned version reflects a live observation rather than a campaign finish or recompute.
+    Freeze and recompute opt in to suite growth. The staged finish supplies its own membership, cutoff and uncached
+    build. A live ask opts out even when it supplies an observation.
     """
-    collect_suite_growth = include_suite_growth and not cached and as_of is not None
+    staged_finish = membership is not None and as_of is not None and not cached
+    collect_suite_growth = staged_finish if include_suite_growth is None else include_suite_growth
     cached = cached and membership is None
     live_read = as_of is None and observed_at is None
     as_of = _naive_utc(as_of if as_of is not None else datetime.now(UTC))
@@ -2263,7 +2264,7 @@ async def freeze(db, campaign: Campaign, client, *, actor: dict, as_of: datetime
     if stored is not None:
         return Snapshot.model_validate(stored.payload)
     end = as_of or campaign.finished_at or datetime.now(UTC).replace(tzinfo=None)
-    snapshot = await build_snapshot(db, campaign, client, as_of=end, cached=False)
+    snapshot = await build_snapshot(db, campaign, client, as_of=end, cached=False, include_suite_growth=True)
     db.add(CampaignSnapshot(campaign_id=campaign_id, version=1, calculation_version=CALCULATION_VERSION,
                             payload=snapshot.model_dump(mode="json"), created_by=actor["actor_kind"]))
     try:
@@ -2302,7 +2303,8 @@ async def recompute(db, campaign: Campaign, client, *, actor: dict, as_of: datet
             raise campaigns.CampaignError("campaign_snapshot_cutoff_unavailable") from None
     now = datetime.now(UTC).replace(tzinfo=None)
     # GitHub is read now (V1 review 6080664549): today's membership is never attributed to an earlier cutoff.
-    snapshot = await build_snapshot(db, campaign, client, as_of=end, observed_at=observed_at or now, cached=False)
+    snapshot = await build_snapshot(db, campaign, client, as_of=end, observed_at=observed_at or now, cached=False,
+                                    include_suite_growth=True)
     if previous.payload.get("early_open_issues") is not None or previous.payload.get("lessons") is not None:
         frozen = Snapshot.model_validate(previous.payload)
         snapshot.early_open_issues = frozen.early_open_issues
@@ -2491,6 +2493,9 @@ def _comparable(value, as_of: str | None, later_marker: bool, path: tuple = ()):
         out = {}
         for key, item in value.items():
             if key == "as_of" or (path == ("bottlenecks", "last_four_hours") and key == "started_at"):
+                continue
+            if path == ("ci",) and key == "suite_growth":
+                # The live Ask comparison uses the measurements available on both versions.
                 continue
             if key == "unknown_reasons" and isinstance(item, list):
                 out[key] = [_generated_reason(text, as_of, later_marker) for text in item]

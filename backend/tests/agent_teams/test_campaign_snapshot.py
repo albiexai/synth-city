@@ -1931,6 +1931,7 @@ async def test_frozen_snapshot_adds_suite_growth_and_retains_original_payload(db
     frozen = await snapshots._first(db, campaign.id)
     old_payload = {**frozen.payload, "ci": dict(frozen.payload["ci"])}
     old_payload["ci"].pop("suite_growth")
+    assert snapshots.metrics_digest(frozen.payload) == snapshots.metrics_digest(old_payload)
     frozen.payload = old_payload
     await db.commit()  # represent a version frozen before suite growth existed
     assert snapshots.Snapshot.model_validate(old_payload).ci.suite_growth is None
