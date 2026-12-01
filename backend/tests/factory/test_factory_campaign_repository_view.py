@@ -400,6 +400,16 @@ async def test_a_frozen_snapshot_that_cannot_show_the_full_set_never_refuses_a_n
 
 
 # Review 534: a retired scope key never gives its evidence to the repository that now holds its numeric id.
+async def _retire_and_reuse(db, world, repo, reused_by):
+    """The scope's lifetime ends and its numeric id is reused by another repository's scope."""
+    key = (await db.execute(select(FactoryContextKey).where(
+        FactoryContextKey.key_kind == "scope", FactoryContextKey.numeric_id == world.scopes[repo],
+        FactoryContextKey.retired_at.is_(None)))).scalar_one()
+    key.retired_at = AS_OF
+    key.numeric_id = world.scopes[reused_by]  # the numeric id now names the other repository's scope
+    await db.commit()
+
+
 async def test_a_member_error_of_a_retired_scope_stays_unknown_in_every_repository_view(db, world):
     campaign = await _ci_campaign(db, world)
     db.add(MailTeamMember(id=61, identity_key="fixture-61", repo_id="a1", repo_path="/r", repo_name="a1", display_name="Member 61"))
