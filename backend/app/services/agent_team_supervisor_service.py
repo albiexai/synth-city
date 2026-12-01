@@ -396,7 +396,7 @@ CAMPAIGN_ASK_NOTICE_KEYS = frozenset({
     "request_token", "supervisor_actor_id"})
 
 
-def _is_campaign_ask_notice(root) -> bool:
+def _is_campaign_ask(root) -> bool:
     """#1260: the Director's ask of the Supervisor about a campaign; the reply is a message in its thread.
     ``root`` can be a stored message or its response, so the check reads only fields that both have."""
     payload = root.payload
@@ -408,14 +408,16 @@ def _is_campaign_ask_notice(root) -> bool:
 
 
 def is_supervisor_message(root) -> bool:
-    return (root.kind == "message" and root.audience_type == "team_preset"
+    if (root.audience_type != "team_preset" or root.thread_root_id is not None
+            or not isinstance(root.payload, dict) or "supervisor_actor_id" not in root.payload):
+        return False
+    if root.kind == "context_request":
+        return _is_campaign_ask(root)
+    return (root.kind == "message"
             and (root.sender_member_id is not None or _is_native_wait_notice(root)
                  or _is_leader_ack_wait_notice(root) or _is_auto_merge_not_fired_notice(root)
                  or _is_effort_ceiling_notice(root) or _is_operations_finding_notice(root) or _is_wake_followup_notice(root)
-                 or _is_provider_refusal_notice(root) or _is_issue_milestone_notice(root)
-                 or _is_campaign_ask_notice(root))
-            and root.thread_root_id is None
-            and isinstance(root.payload, dict) and "supervisor_actor_id" in root.payload)
+                 or _is_provider_refusal_notice(root) or _is_issue_milestone_notice(root) or _is_campaign_ask(root)))
 
 
 async def require_supervisor_thread(db, actor, root) -> None:
@@ -435,7 +437,7 @@ async def supervisor_inbox(db, actor, *, limit: int = 50):
     if not teams:
         raise PermissionError("supervisor_actor_not_bound")
     roots = (await db.scalars(select(MailMessage).where(
-        MailMessage.thread_root_id.is_(None), MailMessage.kind == "message",
+        MailMessage.thread_root_id.is_(None), MailMessage.kind.in_(("message", "context_request")),
         MailMessage.audience_type == "team_preset",
         MailMessage.audience_id.in_([str(team_id) for team_id in teams]),
         MailMessage.payload["supervisor_actor_id"].as_integer() == actor.id)

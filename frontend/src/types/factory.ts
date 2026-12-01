@@ -610,7 +610,12 @@ export type CampaignBottlenecksSection = {
 };
 // #1502: the Director-only finish preview and its result. Open issues are frozen as open when the campaign finishes.
 // #1541: #1530's read-only finishing status, set only for a finishing campaign's campaign-wide read.
-export type CampaignFinishingView = { role: "leader" | "supervisor" | "verifier"; name: string; answered: boolean };
+export type CampaignFinishingView = {
+  role: "leader" | "supervisor" | "verifier";
+  name: string;
+  answered: boolean;
+  status?: "pending" | "answered" | "superseded";
+};
 export type CampaignFinishingStatus = { snapshot_taken_at: string; deadline_at: string; views: CampaignFinishingView[] };
 export type CampaignOpenIssue = { repo: string; issue_number: number; title: string; state: string };
 export type CampaignFinishState = {

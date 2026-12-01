@@ -1643,6 +1643,15 @@ class AgentMailService:
                 await decision_waits.record_mail_wait_ended(
                     db, root.id, outcome="answered", answered_by_member_id=request.sender_member_id,
                     source="agent_mail_service._send_message")
+        elif sender_actor_id is not None and asked_version is not None and payload.get("kind") != "campaign_ask_lesson":
+            # The Supervisor answers through the actor reply route. Resolve its pending finish
+            # request atomically with the reply, leaving a request sealed by the freeze superseded.
+            await db.execute(update(MailMessage).where(
+                MailMessage.id == request.thread_root_id,
+                MailMessage.kind == "context_request",
+                MailMessage.request_status == "pending",
+                MailMessage.payload["supervisor_actor_id"].as_integer() == sender_actor_id,
+            ).values(request_status="answered"))
 
         return message, recipients
 

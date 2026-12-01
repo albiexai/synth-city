@@ -1,6 +1,7 @@
 """#1500: Mail and the four ways to publish a confirmed campaign snapshot."""
 import asyncio
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,7 +10,7 @@ import pytest_asyncio
 from sqlalchemy import select
 
 from app import main
-from app.models.database import MailAgentSession, MailMessage
+from app.models.database import AgentTeamPreset, MailAgentSession, MailMessage
 from app.services import campaign_ask_service as asks
 from app.services import campaign_finish_service as finish
 from app.services import campaign_snapshot_service as snapshots
@@ -63,6 +64,11 @@ async def final_for(db, campaign):
 @pytest.mark.invariant
 async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team, client, github, live_member):
     campaign = team.campaign
+    actor_token = "fixture-finish-supervisor-token"
+    team.actor.token_hash = sha256(actor_token.encode()).hexdigest()
+    await db.commit()
+    actor_headers = {"Authorization": f"Bearer {actor_token}"}
+    inbox_path = "/api/v1/external/agent-mail/supervisor-inbox"
     prior = await _ask(db, team, client=github)
     response = await start(client, campaign)
     assert response.status_code == 200 and response.json()["status"] == "finishing"
@@ -75,13 +81,24 @@ async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team,
         f"member:{team.v2.id}": "verifier", f"supervisor:{team.actor.id}": "supervisor",
     }
     assert len(roots) == 4 and all(root.payload["snapshot_version_id"] == stage_id for root in roots)
+    supervisor_id = keys[f"supervisor:{team.actor.id}"]
+    inbox = await client.get(inbox_path, headers=actor_headers)
+    assert inbox.status_code == 200, inbox.text
+    request, = inbox.json()
+    assert (request["id"], request["kind"], request["request_status"]) == (supervisor_id, "context_request", "pending")
+    with pytest.raises(PermissionError, match="thread_not_authorized"):
+        await agent_mail_service.require_member_thread(db, supervisor_id, team.leader.id)
     assert (await db.get(MailMessage, prior.id, populate_existing=True)).request_status == "superseded"
     assert (await start(client, campaign)).json() == response.json()
     assert list((await db.scalars(select(MailMessage.id).where(
         MailMessage.payload["snapshot_version_id"].as_integer() == stage_id))).all()) == run.request_ids
     for member in (team.leader, team.v1):
         await _answer(db, keys[f"member:{member.id}"], member)
-    await _supervisor_reply(db, keys[f"supervisor:{team.actor.id}"], team.actor)
+    reply_path = f"/api/v1/external/agent-mail/threads/{supervisor_id}/replies"
+    reply = await client.post(reply_path, headers=actor_headers, json={"body_markdown": "Process view."})
+    assert reply.status_code == 200, reply.text
+    inbox = await client.get(inbox_path, headers=actor_headers)
+    assert inbox.status_code == 200 and inbox.json()[0]["request_status"] == "answered"
     assert await finish.advance(db, campaign.id) is None
     await _answer(db, keys[f"member:{team.v2.id}"], team.v2)
     assert await finish.advance(db, campaign.id) is not None
@@ -315,8 +332,8 @@ async def test_every_ask_is_listed_with_its_kind_and_a_late_reply_does_not_reope
     roots = [await db.get(MailMessage, request_id) for request_id in run.request_ids]
     leader_finish = next(root.id for root in roots if root.recipient_member_id == team.leader.id)
     supervisor_finish = next(root.id for root in roots if root.recipient_member_id is None)
-    # Mail refuses an answer to a closed context request, so a Leader or verifier reply cannot arrive late. The Supervisor's
-    # ask is a team notice with its own reply path, and that path accepts a late reply.
+    # Member answers to closed requests are refused. The actor reply path keeps the Supervisor's late reply
+    # without reopening its superseded request.
     with pytest.raises(ValueError, match="superseded context requests cannot be answered"):
         await _answer(db, leader_finish, team.leader, "A view that came after the freeze.")
     await _supervisor_reply(db, supervisor_finish, team.actor, "A process view that came after the freeze.")
@@ -375,14 +392,21 @@ async def page(client, github, monkeypatch):
 
 
 @pytest.mark.invariant
-async def test_finishing_page_shows_one_unanswered_view_and_the_run_deadline(db, team, client, page, live_member):
+@pytest.mark.parametrize("with_supervisor", [True, False])
+async def test_finishing_page_shows_one_unanswered_view_and_the_run_deadline(
+        db, team, client, page, live_member, with_supervisor):
     campaign = team.campaign
+    if not with_supervisor:
+        preset = await db.get(AgentTeamPreset, team.world.team)
+        preset.supervisor_actor_id = None
+        await db.commit()
     assert (await start(client, campaign)).status_code == 200
     run = await run_for(db, campaign)
     roots = {root.payload["agent_key"]: root.id for root in [await db.get(MailMessage, i) for i in run.request_ids]}
     for member in (team.leader, team.v1):
         await _answer(db, roots[f"member:{member.id}"], member)
-    await _supervisor_reply(db, roots[f"supervisor:{team.actor.id}"], team.actor)
+    if with_supervisor:
+        await _supervisor_reply(db, roots[f"supervisor:{team.actor.id}"], team.actor)
     # V1 review 557: an ordinary note in V2's thread, on the pinned version, is not an answer (the freeze ignores it).
     note = await agent_mail_service.send_message(db, MailMessageCreate(
         kind="message", thread_root_id=roots[f"member:{team.v2.id}"], sender_member_id=team.v2.id,
@@ -392,11 +416,15 @@ async def test_finishing_page_shows_one_unanswered_view_and_the_run_deadline(db,
     staged = await finish.staged_snapshot(db, campaign.id)
     assert finishing["deadline_at"] == run.deadline_at.isoformat()
     assert finishing["snapshot_taken_at"] == staged.created_at.isoformat()
-    names = {f"member:{team.leader.id}": "L1", f"member:{team.v1.id}": "V1", f"member:{team.v2.id}": "V2",
-             f"supervisor:{team.actor.id}": "Supervisor"}
+    names = {f"member:{team.leader.id}": "L1", f"member:{team.v1.id}": "V1", f"member:{team.v2.id}": "V2"}
+    if with_supervisor:
+        names[f"supervisor:{team.actor.id}"] = "Supervisor"
+    assert roots.keys() == names.keys()
     roles = {key: (await db.get(MailMessage, request_id)).payload["role"] for key, request_id in roots.items()}
+    pending = f"member:{team.v2.id}"
     assert finishing["views"] == [
-        {"role": roles[key], "name": names[key], "answered": key != f"member:{team.v2.id}"} for key in roots]
+        {"role": roles[key], "name": names[key], "answered": key != pending,
+         "status": "pending" if key == pending else "answered"} for key in roots]
     # V1 review 557: a time limit that the Director changes while finishing reaches the page as the persisted deadline.
     default = run.deadline_at  # run_for refreshes this same object
     changed = await client.patch(path(campaign) + "/time-limit", json={"duration_seconds": 14400})

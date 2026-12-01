@@ -125,12 +125,12 @@ describe("the cards", () => { // invariant
     render(<MemoryRouter><AgentViews state={state} onRetry={() => undefined} wholeCampaign={false} onAsk={() => undefined}
       onLesson={() => undefined} supervisor /></MemoryRouter>);
     const supervisor = screen.getByRole("article", { name: "Supervisor's view" });
-    expect(supervisor).toHaveTextContent("Closed · replied later");
+    expect(supervisor).toHaveTextContent("Not answered before the freeze · replied later");
     expect(supervisor).toHaveTextContent("A process view after the freeze.");
     expect(supervisor).toHaveTextContent("Question: The factory and the process.");
     expect(within(supervisor).queryByRole("button", { name: /Record a lesson/ })).toBeNull();
     const verifier = screen.getByRole("article", { name: "V1's view" });
-    expect(verifier).toHaveTextContent("Closed without a reply");
+    expect(verifier).toHaveTextContent("Not answered before the freeze");
     // A Director ask with no text of its own still shows the standard question that its request stored.
     expect(verifier).toHaveTextContent("Question: Quality and rework: what was wrong in submissions?");
     expect(verifier).not.toHaveTextContent("Director's question:");

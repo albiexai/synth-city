@@ -29,9 +29,15 @@ function groupAsks(asks: CampaignAsk[]): CampaignAsk[][] {
   return [...groups.values()].map((group) => group.sort(newestFirst));
 }
 
-/** The request's own status. A closed request with a late reply keeps the reply, and stays closed. */
-const statusText = (ask: CampaignAsk) => ask.status === "answered" ? "Answered"
-  : ask.status === "superseded" ? (ask.reply ? "Closed · replied later" : "Closed without a reply") : "Open · waiting for a reply";
+/** A superseded finish request keeps its freeze-time status and any later reply. */
+function statusText(ask: CampaignAsk) {
+  if (ask.status === "answered") return "Answered";
+  if (ask.status === "open") return "Open · waiting for a reply";
+  if (ask.kind === "finish") {
+    return ask.reply ? "Not answered before the freeze · replied later" : "Not answered before the freeze";
+  }
+  return ask.reply ? "Closed · replied later" : "Closed without a reply";
+}
 
 function Staleness({ ask }: { ask: CampaignAsk }) {
   if (ask.state === "unknown" || ask.stale === null) {
