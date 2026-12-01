@@ -491,6 +491,7 @@ export type SnapshotTimeWent = {
   groups: Partial<Record<TimeWentGroup, number | null>>;
   group_coverage?: Partial<Record<TimeWentGroup, HealthCoverage>>;
   unaccounted_seconds: number | null;
+  unaccounted_by_reason?: Record<string, number> | null; // #1564: sums to unaccounted_seconds; absent before v16
   stages: TimeWentStage[];
   changes_required?: number | null; // #1565: changes-required review verdicts in the attempts; absent before v4.4.1
   coverage: HealthCoverage;

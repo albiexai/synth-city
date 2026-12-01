@@ -81,6 +81,9 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
   });
   const total = time.coverage === "unavailable" ? null : time.total_seconds;
   const remainder = { ...REMAINDER, seconds: total === null ? null : time.unaccounted_seconds, coverage: "full" as const };
+  // #1845: why the unaccounted time is unaccounted (#1564), largest first. Never a stage: no bar, share or average.
+  const reasons = total === null ? [] : Object.entries(time.unaccounted_by_reason ?? {})
+    .sort(([a, x], [b, y]) => y - x || a.localeCompare(b));
   const segments = [...groups, remainder];
   const plotted = segments.reduce((sum, segment) => sum + (segment.seconds ?? 0), 0);
   const exactTotal = time.coverage === "full" ? total : null;
@@ -165,6 +168,16 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
             <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{share(remainder.seconds, exactTotal)}</td>
             <td className="py-1.5 text-right">—</td>
           </tr>
+          {reasons.map(([reason, seconds]) => (
+            <tr key={reason} className="text-xs text-muted-foreground">
+              <th scope="row" className="py-1 pl-4 pr-2 text-left font-normal wrap-anywhere">{sentence(reason)}</th>
+              <td className="hidden sm:table-cell" />
+              <td />
+              <td className="py-1 pr-2 text-right tabular-nums">{duration(seconds)}</td>
+              <td className="hidden sm:table-cell" />
+              <td />
+            </tr>
+          ))}
         </tfoot>
       </table>
     </>
