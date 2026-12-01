@@ -43,10 +43,12 @@ def commit_status(status_id, state, name="build/external", created=CREATED, upda
     }
 
 
-def requirement(status, flag, sha=SHA):
+def requirement(status, flag, sha=SHA, repository="Owner/Repo", context=None):
     return {
-        "id": status["node_id"], "context": status["context"], "isRequired": flag,
-        "commit": {"oid": sha, "repository": {"nameWithOwner": "Owner/Repo"}},
+        "id": status["node_id"],
+        "context": status["context"] if context is None else context,
+        "isRequired": flag,
+        "commit": {"oid": sha, "repository": {"nameWithOwner": repository}},
     }
 
 
@@ -311,14 +313,14 @@ async def test_commit_status_replay_keeps_paginated_dated_events_and_check_runs(
 @pytest.mark.asyncio
 async def test_commit_status_requirement_needs_exact_native_evidence(db, monkeypatch):
     status = commit_status(501, "success")
-    classification = requirement(status, True, sha="b" * 40)
-    classification_available = False
+    statuses = [status]
+    classification = None
 
     def status_api(request):
         if request.url.path == STATUSES_PATH:
-            return httpx.Response(200, json=[status])
+            return httpx.Response(200, json=statuses)
         assert request.url.path == "/graphql"
-        if not classification_available:
+        if classification is None:
             return httpx.Response(403)
         return httpx.Response(200, json={"data": {"nodes": [classification]}})
 
@@ -328,15 +330,24 @@ async def test_commit_status_requirement_needs_exact_native_evidence(db, monkeyp
         await github_verification_service._verify_item(db, scope, item, client)
         original = await status_history(db)
         assert [row["required_state"] for row in original] == ["unknown"]
-        classification_available = True
-        await github_verification_service._verify_item(db, scope, item, client)
-        assert await status_history(db) == original
-        classification["commit"]["oid"] = SHA
+        mismatches = {
+            "commit SHA": requirement(status, True, sha="b" * 40),
+            "repository": requirement(status, True, repository="Other/Repo"),
+            "context name": requirement(status, True, context="other/build"),
+        }
+        for binding, classification in mismatches.items():
+            await github_verification_service._verify_item(db, scope, item, client)
+            assert await status_history(db) == original, binding
+
+        # The valid REST row is last so the GraphQL lookup uses its context for the shared node ID.
+        statuses.insert(0, {**status, "id": 502, "context": "other/build"})
+        classification = requirement(status, True)
         await github_verification_service._verify_item(db, scope, item, client)
     later = await status_history(db)
     assert later[:1] == original
-    assert [row["required_state"] for row in later] == ["unknown", "required"]
-    assert {row["status_id"] for row in later} == {501}
+    assert [(row["status_id"], row["required_state"]) for row in later] == [
+        (501, "unknown"), (501, "required"), (502, "unknown"),
+    ]
     assert item.last_verified_sha == SHA
 
 
