@@ -22,7 +22,8 @@ ended), so their sum is the item's campaign time; the stage engine splits each i
 active and an explicit unaccounted remainder, so the stages plus unaccounted equal item time. A member with no
 recorded attempt is unknown, never zero time. #1564 splits the unaccounted remainder by why it is unaccounted: the
 item's own evidence that couldn't be placed in an attempt, a recorder that wasn't recording yet, or no recorded
-interval. Evidence bound to no item (a team wait) never explains an item's time.
+interval. Evidence bound to no item (a team wait) never explains an item's time. #1569 (part 1) adds the backlog
+queue before each member's first dispatch as a Flow measure, outside item time (C-2 option A).
 """
 from __future__ import annotations
 
@@ -101,7 +102,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # row names its workflow file; a sample lists each unknown reason once; friction adds the median and the longest
 # decision wait
 # v15 (#1765): exact-head commit status timing and CI source provenance.
-CALCULATION_VERSION = "campaign-snapshot-v16"
+CALCULATION_VERSION = "campaign-snapshot-v17"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -269,6 +270,22 @@ class PausedSpan(BaseModel):
     end: datetime | None  # the resume; None while still paused at the cutoff
 
 
+QUEUE_BASIS = "from admission (the later of the campaign start and item creation) to the first dispatch; outside item time"
+
+
+class QueueMeasure(BaseModel):
+    """#1569 part 1: the backlog queue before each member's first dispatch, outside item time (C-2 option A)."""
+    items: int  # members whose queue time is known
+    median_seconds: float | None
+    p85_seconds: float | None
+    small_sample: bool
+    open: int  # admitted and not dispatched by the cutoff: still queued, so not in the median
+    unknown: int  # members whose queue time is unknown, with the reasons
+    coverage: str
+    unknown_reasons: list[str]
+    basis: str = QUEUE_BASIS
+
+
 class FlowSection(BaseModel):
     """#1453: merges per week and the change markers. Absent in snapshots frozen before v5."""
     merges: int  # members whose first merge in the campaign has a time
@@ -277,6 +294,7 @@ class FlowSection(BaseModel):
     days: list[DayRow] = []  # additive (#1565): an older payload reads back with none
     markers: list[ChangeMarker]  # #1565: pause and resume are not markers; they are ``paused`` spans
     paused: list[PausedSpan] = []  # additive (#1565): an older payload reads back with none
+    queued: QueueMeasure | None = None  # additive (#1569): None in versions before it
     marker_coverage: str  # partial when audit recording began after the campaign start, or isn't marked
     coverage: str
     unknown_reasons: list[str]
@@ -784,7 +802,10 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only)
     gap_reasons = measured.gaps + measured.delivery_gaps
     rate_limit = await _rate_limited(db, coverage, started, as_of)
-    flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage)
+    marker = await audit.instrumentation_start(db)
+    queue = queued_before_dispatch(collected, set(measured.members), started, as_of, marker and _naive_utc(marker))
+    flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage,
+                       queued=_queue_measure(queue, measured.gaps))  # merge-history gaps don't bear on it
     size = await _size(db, campaign, list(measured.members), measured.facts, coverage, as_of, gap_reasons, measured.coverage)
     scoped = {} if only is None else {"only": only}
     ci, time_went = measured.ci, measured.time_went
@@ -1199,7 +1220,64 @@ _MARKER_SOURCES = ("agent_teams.update_github_scope", "agent_teams.update_github
                    "agent_team_service.update_preset", "agent_team_service.update_work_settings")
 
 
-async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list[str], membership: str) -> FlowSection:
+@dataclass(frozen=True)
+class QueuedInterval:
+    """#1569: one member's backlog queue, from admission to its first dispatch. #1852 splits it at the limit."""
+    member: tuple[str, int]
+    item_id: int | None
+    start: datetime | None  # the admission: the later of the campaign start and the item's creation
+    end: datetime | None  # the first dispatch; None while still queued at the cutoff, or when unknown
+    reason: str | None  # None when known; open_at_cutoff while queued; else why it is unknown
+
+
+def queued_before_dispatch(collected: retro_attempt_collector.TeamAttempts, members: set[tuple[str, int]],
+                           campaign_start: datetime, as_of: datetime, marker: datetime | None) -> list[QueuedInterval]:
+    """Each member's queue before its first dispatch, which is where its item time starts (#1565), so the two never
+    overlap. A member first dispatched before its admission (before the campaign) has no queue in it and is left out,
+    and so is one admitted after the cutoff. An earlier dispatch that the ledger may not hold makes it unknown."""
+    rows: dict[tuple[str, int], list[int]] = defaultdict(list)
+    for item_id, key in collected.item_identity.items():
+        if key in members:
+            rows[key].append(item_id)
+    found = []
+    for key in sorted(members):
+        ids = rows.get(key, [])
+        readable = [item_id for item_id in ids if item_id in collected.item_created]
+        if any(item_id in collected.unstable_items for item_id in ids):
+            reason = "item_lifetime_changed_during_read"
+        elif not readable:
+            reason = "item_not_recorded"
+        elif len(readable) > 1:
+            reason = "several_item_rows"  # which row's admission starts the queue is not established
+        else:
+            (item_id,) = readable
+            start = max(campaign_start, collected.item_created[item_id])
+            end = collected.first_dispatched.get(item_id)
+            if start > as_of or (end is not None and end < start):
+                continue
+            if marker is None or marker > start:
+                found.append(QueuedInterval(key, item_id, start, None, "no_forward_coverage_marker" if marker is None
+                                            else "dispatch_before_instrumentation"))
+            else:
+                found.append(QueuedInterval(key, item_id, start, end, None if end is not None else "open_at_cutoff"))
+            continue
+        found.append(QueuedInterval(key, None, None, None, reason))
+    return found
+
+
+def _queue_measure(queue: list[QueuedInterval], gaps: list[str]) -> QueueMeasure:
+    times = [(interval.end - interval.start).total_seconds() for interval in queue if interval.reason is None]
+    unknown = [interval for interval in queue if interval.reason not in (None, "open_at_cutoff")]
+    reasons = sorted({interval.reason for interval in unknown} | set(gaps))
+    return QueueMeasure(
+        items=len(times), median_seconds=median(times) if times else None, p85_seconds=_p85(times) if times else None,
+        small_sample=0 < len(times) < SMALL_SAMPLE, open=sum(i.reason == "open_at_cutoff" for i in queue),
+        unknown=len(unknown), coverage=("partial" if reasons else "full") if times else "unavailable",
+        unknown_reasons=reasons)
+
+
+async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list[str], membership: str,
+                *, queued: QueueMeasure | None = None) -> FlowSection:
     """Merges per UTC ISO week and per UTC day, each member once in its first merge's, and before-and-after at each
     marker."""
     began = _naive_utc(campaign.started_at)
@@ -1238,7 +1316,7 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
                      | ({marker_gap} if marker_gap else set()))
     label = "unavailable" if membership == "unavailable" else ("partial" if reasons else "full")
     return FlowSection(merges=len(ends), unknown_merges=unknown_merges, weeks=weeks, days=days, markers=markers,
-                       paused=paused,
+                       paused=paused, queued=queued,
                        marker_coverage="partial" if marker_gap else "full", coverage=label, unknown_reasons=reasons)
 
 

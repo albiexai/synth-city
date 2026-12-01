@@ -105,6 +105,10 @@ class TeamAttempts:
     item_identity: dict[int, tuple[str, int]] = field(default_factory=dict)
     # items whose lifetime changed while they were read (V1 review 121): dropped, never another lifetime's evidence
     unstable_items: set[int] = field(default_factory=set)
+    # #1569: each item's admission (its row's creation) and its first dispatch by ``as_of``, shown or not. A row
+    # without a lifetime key was never dispatched: the dispatcher allocates the key at the first dispatch
+    item_created: dict[int, datetime] = field(default_factory=dict)
+    first_dispatched: dict[int, datetime] = field(default_factory=dict)
 
 
 def _naive(value: datetime | None) -> datetime | None:
@@ -255,6 +259,7 @@ async def collect_team_attempts(db, preset_id: int, *, campaign_start: datetime,
              r.repo_owner, r.repo_name, r.context_key) for r in (await db.execute(query.order_by(GithubWorkItem.id))).all()]
     out.item_identity = {row[0].id: (f"{row[1]}/{row[2]}".lower(), row[0].issue_number) for row in rows}
     keys = {row[0].id: row[3] for row in rows}
+    out.item_created = {row[0].id: _naive(row[0].created_at) for row in rows}
     seen = {row[0].id: (row[0].scope_id, row[0].issue_number, row[0].created_at) for row in rows}
     every: list[CollectedAttempt] = []  # shown or not: who was open when a wait began (V1 review 434)
     for row in rows:
@@ -345,6 +350,8 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     attempts: list[CollectedAttempt] = []
     # #1565: the first window starts at the first dispatch, never at admission (``item.created_at``)
     start = _naive(launches[0].occurred_at) if launches else None
+    if start is not None:
+        out.first_dispatched[item.id] = start
     for n, event in enumerate(launches):
         key, dispatched = event.context_snapshot["launch_attempt"], _naive(event.occurred_at)
         following = _naive(launches[n + 1].occurred_at) if n + 1 < len(launches) else as_of

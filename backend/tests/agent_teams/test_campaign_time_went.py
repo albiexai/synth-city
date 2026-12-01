@@ -364,11 +364,66 @@ async def test_a_recompute_of_an_earlier_frozen_version_keeps_its_cutoff_and_add
     rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
                              .order_by(CampaignSnapshot.version))).all()
     assert [(row.version, row.calculation_version) for row in rows] == [
-        (1, "campaign-snapshot-v15"), (2, "campaign-snapshot-v16")]
+        (1, "campaign-snapshot-v15"), (2, snapshots.CALCULATION_VERSION)]
     assert rows[0].payload == old
     assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
     reasons = rows[1].payload["time_went"]["unaccounted_by_reason"]
     assert reasons and sum(reasons.values()) == rows[1].payload["time_went"]["unaccounted_seconds"]
+
+
+# #1569 part 1: the backlog queue before the first dispatch, a Flow measure outside item time
+async def test_the_queue_before_the_first_dispatch_is_measured_and_adds_nothing_to_item_time(db, world):
+    await _recording(db)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)  # created before the campaign: admitted at its start
+    await _dispatch(db, a.id, 180, launch=a.launch_id)
+    snapshot = await _build(db, world, [10], as_of=_m(240))
+    queued = snapshot.flow.queued
+    assert (queued.items, queued.median_seconds, queued.open, queued.unknown, queued.coverage) == (
+        1, 180 * MIN, 0, 0, "full")
+    assert queued.basis == snapshots.QUEUE_BASIS
+    assert snapshot.time_went.total_seconds == 60 * MIN  # from the first dispatch to the cutoff only
+
+
+async def test_an_item_still_queued_at_the_cutoff_is_open_and_not_in_the_median(db, world):
+    await _recording(db)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 60, launch=a.launch_id)
+    await _item(db, world, 11)  # admitted, never dispatched by the cutoff: it has no lifetime key yet
+    queued = (await _build(db, world, [10, 11])).flow.queued
+    assert (queued.items, queued.median_seconds, queued.p85_seconds, queued.open, queued.unknown) == (
+        1, 60 * MIN, 60 * MIN, 1, 0)
+
+
+async def test_a_queue_that_may_hide_an_earlier_dispatch_is_unknown(db, world):
+    await _recording(db, marker=_m(30))  # the ledger is complete only from 30 minutes in; admission was at 0
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 60, launch=a.launch_id)
+    queued = (await _build(db, world, [10])).flow.queued
+    assert (queued.items, queued.median_seconds, queued.unknown, queued.coverage) == (0, None, 1, "unavailable")
+    assert "dispatch_before_instrumentation" in queued.unknown_reasons
+
+
+async def test_a_recompute_of_a_v16_frozen_version_keeps_its_cutoff_and_adds_the_queue(db, world):
+    """#1531: a recompute measures to version 1's cutoff; under v17 it carries the queue before dispatch."""
+    await _two_items(db, world)
+    snapshot = await _build(db, world, [10, 11, 12])
+    old = snapshot.model_dump(mode="json")
+    old["flow"].pop("queued")
+    old["calculation_version"] = "campaign-snapshot-v16"
+    campaign = await campaigns.current(db, world.team)
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v16",
+                            payload=old, created_by="operator"))
+    await db.commit()
+    labelled = [_issue("a1", number, state="closed") for number in (10, 11, 12)]
+    again = await snapshots.recompute(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR)
+    rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
+                             .order_by(CampaignSnapshot.version))).all()
+    assert [(row.version, row.calculation_version) for row in rows] == [
+        (1, "campaign-snapshot-v16"), (2, "campaign-snapshot-v17")]
+    assert rows[0].payload == old
+    assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
+    queued = rows[1].payload["flow"]["queued"]
+    assert (queued["items"], queued["open"]) == (2, 1)  # A and B were dispatched; C is still queued at the cutoff
 
 
 async def test_check_runs_recorded_too_late_make_the_section_partial(db, world):
