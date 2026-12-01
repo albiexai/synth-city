@@ -391,10 +391,19 @@ def _pull_summary(values: dict[CountUnit, list[PullGrowth]], total: int) -> list
     result = []
     for unit in _UNITS:
         pulls = values.get(unit, [])
-        bands = dict.fromkeys(("0", "1–5", "6–20", "over 20"), 0)
+        bands = dict.fromkeys(("below 0", "0", "1–5", "6–20", "over 20"), 0)
         for pull in pulls:
             count = pull.net_tests
-            band = "0" if count <= 0 else "1–5" if count <= 5 else "6–20" if count <= 20 else "over 20"
+            if count < 0:
+                band = "below 0"
+            elif count == 0:
+                band = "0"
+            elif count <= 5:
+                band = "1–5"
+            elif count <= 20:
+                band = "6–20"
+            else:
+                band = "over 20"
             bands[band] += 1
         rated = [pull for pull in pulls if pull.changed_lines is not None]
         lines = sum(pull.changed_lines for pull in rated)
