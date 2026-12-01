@@ -21,12 +21,11 @@ const words = (code: string) => code.replaceAll("_", " ");
 
 const newestFirst = (a: CampaignAsk, b: CampaignAsk) => (a.created_at === b.created_at ? b.id - a.id : a.created_at < b.created_at ? 1 : -1);
 
-/** The asks of each agent, newest first, with the agents ordered Leader, Supervisor, then verifiers by label. */
+/** The asks of each agent, newest first. The rows below order the agents: Leader, Supervisor, then verifiers by label. */
 function groupAsks(asks: CampaignAsk[]): CampaignAsk[][] {
   const groups = new Map<string, CampaignAsk[]>();
   for (const ask of asks) groups.set(ask.agent_key, [...(groups.get(ask.agent_key) ?? []), ask]);
-  return [...groups.values()].map((group) => group.sort(newestFirst))
-    .sort((a, b) => RANK[a[0].role] - RANK[b[0].role] || a[0].agent_label.localeCompare(b[0].agent_label));
+  return [...groups.values()].map((group) => group.sort(newestFirst));
 }
 
 /** The request's own status. A closed request with a late reply keeps the reply, and stays closed. */

@@ -28,7 +28,7 @@ describe('campaign reason codes', () => {
       bottleneck: null, bottleneck_reason: null,
     } as unknown as CampaignHealthResponse
     const state: ReadState<CampaignHealthResponse> = { data, error: null, refreshing: false, retrying: false, stopped: false }
-    render(<MemoryRouter><CampaignHealth teamId={9} campaignId={41} state={state} /></MemoryRouter>)
+    render(<MemoryRouter><CampaignHealth campaignId={41} state={state} /></MemoryRouter>)
     const block = screen.getByRole('group', { name: 'Campaign health' })
     expect(block).toHaveTextContent('unknown · no item has a recorded time')
     expect(block).toHaveTextContent('unknown · the cost is not recorded yet')
