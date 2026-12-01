@@ -140,11 +140,8 @@ export function validateFeatureMap(map, inventory, activeSpecs, specExists) {
       if (seen.has(entry.key)) problems.push(`${label}: duplicate entry`);
       if (!inventory[section].has(entry.key)) problems.push(`${label}: unknown entry`);
       seen.add(entry.key);
-      if (Object.keys(entry).some(key => !['key', 'specs', 'gap'].includes(key))) problems.push(`${label}: unexpected entry field`);
-      const hasGap = typeof entry.gap === 'string' && !!entry.gap.trim();
-      if (Object.hasOwn(entry, 'gap') && !hasGap) problems.push(`${label}: gap needs a description`);
-      if (!hasGap && !Object.hasOwn(entry, 'specs')) problems.push(`${label}: add specs or describe a gap`);
-      if (!Object.hasOwn(entry, 'specs')) continue;
+      const unexpected = Object.keys(entry).filter(key => key !== 'key' && key !== 'specs');
+      if (unexpected.length) problems.push(`${label}: unexpected entry field ${unexpected.join(', ')}`);
       if (!Array.isArray(entry.specs) || !entry.specs.length) {
         problems.push(`${label}: specs must be a nonempty list`);
         continue;
@@ -173,9 +170,8 @@ function main(args) {
   const problems = validateFeatureMap(map, inventory, specs, path =>
     statSync(join(testDir, path), { throwIfNoEntry: false })?.isFile() ?? false);
   if (problems.length) throw new Error(problems.join('\n'));
-  const gaps = sections.reduce((total, section) => total + map[section].filter(entry => entry.gap).length, 0);
   console.log(`Feature map covers ${inventory.features.size} feature directories, ${inventory.routes.size} routes, ` +
-    `and ${inventory.nativeSurfaces.size} native surfaces (${gaps} entries record coverage gaps).`);
+    `and ${inventory.nativeSurfaces.size} native surfaces.`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -1,4 +1,5 @@
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
+import { enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
 
@@ -16,22 +17,49 @@ test('@active opening the wizard shows no dialog', async ({ page }) => {
   await expect(page.getByRole('dialog')).toHaveCount(0)
 })
 
-test('@active step 1 can be completed without typing a path or a branch name', async ({ page }) => {
-  await page.goto('/repositories/new')
+test('@active repository setup saves a disabled scope and reports a rejected submission', async ({ page, guard }) => {
   const main = page.locator('main')
-  // The checkout path and the base branch are choices, not text inputs.
-  await expect(main.getByRole('textbox', { name: /path/i })).toHaveCount(0)
-  await expect(main.getByRole('textbox', { name: /branch/i })).toHaveCount(0)
-  // No endpoint reads the owner and name from a checkout, so the person gives
-  // them in the GitHub repository field. Nothing else is typed.
-  await main.getByRole('textbox', { name: /GitHub repository/i }).fill('example-org/sample-app')
-  const checkout = main.getByRole('combobox', { name: /checkout|folder|repository/i }).first()
-  await expect(checkout).toBeVisible()
-  await checkout.selectOption({ index: 1 })
-  const branch = main.getByRole('combobox', { name: /branch/i }).first()
-  await expect(branch).toBeVisible()
-  await main.getByRole('button', { name: /next|continue/i }).first().click()
-  await expect(main.getByText(/2\.\s*Team|Team and roles/).first()).toBeVisible()
+  const scopes = /\/api\/v1\/agent-teams\/presets\/1\/github-scopes$/
+  const savedId = 9101
+  const rejected = 'The repository setup was rejected.'
+  const submissions: { repo_name: string; enabled: boolean }[] = []
+  guard.expectStatus('POST', scopes, 422)
+  await page.route(scopes, route => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    const body = route.request().postDataJSON()
+    submissions.push({ repo_name: body.repo_name, enabled: body.enabled })
+    return body.repo_name === 'setup-rejected'
+      ? route.fulfill({ status: 422, json: { detail: rejected } })
+      : route.fulfill({ status: 201, json: { ...body, id: savedId, preset_id: 1 } })
+  })
+
+  const fillSetup = async (repo: string) => {
+    await page.goto('/repositories/new')
+    await expect(main.getByRole('textbox', { name: /path|branch/i })).toHaveCount(0)
+    await main.getByRole('textbox', { name: 'GitHub repository' }).fill(`example-org/${repo}`)
+    await main.getByRole('combobox', { name: 'Local checkout' }).selectOption({ index: 1 })
+    await expect(main.getByRole('combobox', { name: 'Branch', exact: true })).toHaveValue('origin/HEAD')
+    await main.getByRole('button', { name: 'Continue to configuration' }).click()
+    await main.getByRole('combobox', { name: 'Team setup' }).selectOption('existing')
+    await main.getByRole('combobox', { name: 'Team', exact: true }).selectOption('1')
+    await main.getByRole('button', { name: 'Continue', exact: true }).click()
+    await main.getByRole('button', { name: 'Skip optional steps' }).click()
+    await main.getByRole('checkbox', { name: /Save configuration only/ }).check()
+    await main.getByRole('button', { name: 'Save configuration', exact: true }).click()
+  }
+
+  await fillSetup('setup-accepted')
+  await enterDirectorKey(page)
+  await expect(main.getByRole('heading', { name: 'Saved configuration' })).toBeVisible()
+  await expect(main.getByText(`Repository record #${savedId} is disabled.`, { exact: false })).toBeVisible()
+
+  await fillSetup('setup-rejected')
+  await expect(main.getByRole('alert')).toHaveText(rejected)
+  await expect(main.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  expect(submissions).toEqual([
+    { repo_name: 'setup-accepted', enabled: false },
+    { repo_name: 'setup-rejected', enabled: false },
+  ])
 })
 
 test('@active a cancelled key dialog leaves a clear way to enter the key later', async ({ page }) => {
