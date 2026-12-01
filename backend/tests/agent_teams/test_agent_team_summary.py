@@ -167,7 +167,8 @@ def _prepare_observation_clock(monkeypatch):
 async def test_summary_reads_share_the_team_slot_and_cache_by_scope(db, monkeypatch):
     team, _, _ = await seed(db, ())
     summary, _ = service(monkeypatch)
-    observed = await summary.summary(db, team.id)
+    real_summary = summary.summary
+    observed = await real_summary(db, team.id)
     gate, entered = asyncio.Event(), asyncio.Event()
     clock = 0.0
     current_hold = None
@@ -228,6 +229,15 @@ async def test_summary_reads_share_the_team_slot_and_cache_by_scope(db, monkeypa
     current_hold = "hold"
     held = await summary._shared_summary(db, team.id)
     assert held.hold_code == "hold" and held.description == "Observation 6"
+
+    # A busy native worker is one failed summary observation even for a shared HTTP result.
+    clock = 20
+    monkeypatch.setattr(summary, "summary", real_summary)
+    monkeypatch.setattr(activity, "observe_team", AsyncMock(side_effect=activity.NativeObservationBusy))
+    busy.reset_mock()
+    native_busy = await summary._shared_summary(db, team.id, force=True)
+    assert not native_busy.coverage_complete
+    busy.assert_called_once_with(team.id, "team", "busy", "native")
 
 
 @pytest.mark.asyncio

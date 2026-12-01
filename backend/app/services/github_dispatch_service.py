@@ -4180,7 +4180,8 @@ class GithubDispatchService:
             session_identity = (session.id, session.last_seen_at, session.capability_token_hash)
             now = datetime.utcnow()
             observed = await asyncio.wait_for(activity._bounded_native_read(
-                lambda: activity._observe(*entry, now.replace(tzinfo=timezone.utc))), timeout=2.0)
+                preset_id, ("leader", entry), lambda: activity._observe(*entry, now.replace(tzinfo=timezone.utc)),
+            ), timeout=2.0)
             refreshed = await activity._team_inputs(db, preset_id, max_rows=128)
             if next((row for row in refreshed if row[0] == slot_id), None) != entry:
                 return False

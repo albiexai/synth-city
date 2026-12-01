@@ -49,7 +49,7 @@ _SUMMARY_ENDPOINTS = {
     "filtered": "repository/harness summary",
     "work_item": "work-item summary",
 }
-_SUMMARY_TIMEOUT_SOURCES = {"native", "dispatch", "pauses", "human_actions", "progress"}
+_SUMMARY_FAILURE_PHASES = {"native", "dispatch", "pauses", "human_actions", "progress"}
 
 
 class _SummaryFailureWindow:
@@ -75,7 +75,7 @@ class _SummaryFailureWindow:
         self.buckets[-1][1][endpoint, kind] += 1
         self.counts[endpoint, kind] += 1
         self.latest_error = "observation deadline exceeded" if kind == "timeout" else "observation busy"
-        if kind == "timeout" and phase in _SUMMARY_TIMEOUT_SOURCES:
+        if phase in _SUMMARY_FAILURE_PHASES:
             self.latest_error += f" ({phase})"
         if self.counts.total() >= _SUMMARY_FAILURE_THRESHOLD:
             self.overload_detail = self.detail(preset_id)

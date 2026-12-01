@@ -36,6 +36,7 @@ from app.services.agent_team_supervisor_service import (
     active_team_key_subquery, clean_note, supervisor_observation, team_needs_no_supervision,
 )
 from app.services.operations_health_service import operations_health_service
+from app.services.team_observation_flight import TeamObservationFlights
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
 
 if TYPE_CHECKING:
@@ -123,6 +124,7 @@ class _FilterMatch:
 class _PublicationFence:
     snapshot: tuple | None = None
     native: dict | None = None
+    native_busy: bool = False
 
 
 @dataclass
@@ -139,11 +141,6 @@ class TeamSummaryBusy(Exception):
 def _summary_engine(db):
     bind = db.bind
     return bind.engine if isinstance(bind, AsyncConnection) else bind
-
-
-def _consume_summary_error(task):
-    if not task.cancelled():
-        task.exception()
 
 
 def _incomplete_summary(result, reason, current_hold):
@@ -171,7 +168,7 @@ class AgentTeamSummaryService:
         self.observation_seconds = min(8, max(0.001, observation_seconds))
         self.item_limit = min(64, max(1, item_limit))
         self._cache = OrderedDict()
-        self._in_flight = {}
+        self._flights = TeamObservationFlights[_CachedSummary | None]()
         self._fresh_after = {}
         self._clock = lambda: asyncio.get_running_loop().time()
 
@@ -299,27 +296,26 @@ class AgentTeamSummaryService:
         scope_id, provider = key
         fence = _PublicationFence()
         try:
-            try:
-                args = {"scope_id": scope_id, "provider": provider} if key != (None, None) else {}
-                result = await self.summary(db, preset_id, publication=fence, **args)
-            except TimeoutError:
-                operations_health_service.note_team_summary_failure(preset_id, source, "timeout")
-                raise
-            if result is None:
-                return None
-            timeout = next((row for row in result.coverage_reason if row.code == "observation_timeout"), None)
-            if timeout is not None:
-                operations_health_service.note_team_summary_failure(preset_id, source, "timeout", timeout.source)
-            entry = _CachedSummary(result, fence, self._clock() + _SUMMARY_CACHE_SECONDS)
-            if _utc(result.valid_until) > datetime.now(timezone.utc):
-                cache_key = (team, key)
-                self._cache[cache_key] = entry
-                self._cache.move_to_end(cache_key)
-                if len(self._cache) > _SUMMARY_CACHE_ENTRIES:
-                    self._cache.popitem(last=False)
-            return entry
-        finally:
-            self._in_flight.pop(team, None)
+            args = {"scope_id": scope_id, "provider": provider} if key != (None, None) else {}
+            result = await self.summary(db, preset_id, publication=fence, **args)
+        except TimeoutError:
+            operations_health_service.note_team_summary_failure(preset_id, source, "timeout")
+            raise
+        if result is None:
+            return None
+        timeout = next((row for row in result.coverage_reason if row.code == "observation_timeout"), None)
+        if fence.native_busy:
+            operations_health_service.note_team_summary_failure(preset_id, source, "busy", "native")
+        elif timeout is not None:
+            operations_health_service.note_team_summary_failure(preset_id, source, "timeout", timeout.source)
+        entry = _CachedSummary(result, fence, self._clock() + _SUMMARY_CACHE_SECONDS)
+        if _utc(result.valid_until) > datetime.now(timezone.utc):
+            cache_key = (team, key)
+            self._cache[cache_key] = entry
+            self._cache.move_to_end(cache_key)
+            if len(self._cache) > _SUMMARY_CACHE_ENTRIES:
+                self._cache.popitem(last=False)
+        return entry
 
     async def _shared_summary(self, db, preset_id, *, scope_id=None, provider=None,
                               force=False, source="team", verify_cached=False):
@@ -343,20 +339,15 @@ class AgentTeamSummaryService:
                     return await self._verify_cached_summary(db, preset_id, entry)
                 return entry.result
 
-            pending = self._in_flight.get(team)
-            if pending is None:
-                if can_force:
+            pending = self._flights.get(team)
+            task = self._flights.try_start(team, key, lambda: self._collect_cached_summary(db, team, key, source))
+            if task is not None:
+                if pending is None and can_force:
                     self._fresh_after[team] = now + _SUMMARY_CACHE_SECONDS
-                task = asyncio.create_task(self._collect_cached_summary(db, team, key, source))
-                # Retrieve the exception even when the last HTTP client has canceled its wait.
-                task.add_done_callback(_consume_summary_error)
-                self._in_flight[team] = (key, task)
-                break
-            active_key, task = pending
-            if active_key == key:
                 break
             # A different filter cannot safely use this result. Wait for the team slot without canceling its read.
-            done, _ = await asyncio.wait((task,), timeout=max(0, wait_until - now))
+            assert pending is not None  # The summary only limits overlapping reads for the same team.
+            done, _ = await asyncio.wait((pending.task,), timeout=max(0, wait_until - now))
             if not done:
                 operations_health_service.note_team_summary_failure(preset_id, source, "busy")
                 raise TeamSummaryBusy
@@ -445,8 +436,11 @@ class AgentTeamSummaryService:
         stall_time_left = None
         source = "native"
         reading_item_id = None
+        from app.services.agent_activity_service import (
+            NativeObservationBusy, _team_inputs, counts_as_external_wait, observe_team,
+        )
+
         try:
-            from app.services.agent_activity_service import counts_as_external_wait, observe_team, _team_inputs
             native = await bounded(lambda: observe_team(db, preset_id, include_agent_status=False,
                 persist_identities=False, max_input_rows=256, input_fence=native_fence,
                 record_input_waits=False, validity_seconds=_SUMMARY_VALIDITY_SECONDS), stall_deadline)
@@ -538,6 +532,8 @@ class AgentTeamSummaryService:
                 coverage.append(TeamSummaryCoverageReason(code="fence_changed", source="native"))
         except (TimeoutError, OSError, ValueError, OperationalError) as error:
             _log_observation_error(preset_id, source, error)
+            if publication is not None and isinstance(error, NativeObservationBusy):
+                publication.native_busy = True
             waiting_input = None
             coverage.append(TeamSummaryCoverageReason(
                 code="observation_timeout" if isinstance(error, TimeoutError) else "observation_failed",

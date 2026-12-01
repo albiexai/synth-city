@@ -46,36 +46,60 @@ async def test_bounded_activity_inputs_refuse_each_complete_query_on_overflow():
 async def test_bounded_native_worker_keeps_capacity_after_response_timeout(monkeypatch):
     import asyncio
     import threading
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-    started, release = threading.Event(), threading.Event()
-    monkeypatch.setattr(activity, "_team_inputs", AsyncMock(return_value=[(1, "pi-cli", None, [], False)]))
 
-    def observe(*_args, **_kwargs):
-        started.set()
-        assert release.wait(2)
-        return SimpleNamespace(state="unknown", reason="fixture", observed_at=None)
+    started = {team: threading.Event() for team in (1, 2, 3)}
+    release = {team: threading.Event() for team in (1, 2, 3)}
+    calls = []
+    team_one_provider = "pi-cli"
 
+    async def inputs(_db, preset_id, *args):
+        provider = team_one_provider if preset_id == 1 else "pi-cli"
+        return [(preset_id, provider, None, [], False)]
+
+    def observe(slot_id, _provider, _session, _bindings, _duplicate, now, *, provenance):
+        calls.append(slot_id)
+        started[slot_id].set()
+        assert release[slot_id].wait(4)
+        return activity.AgentActivityObservation(
+            slot_id=slot_id, state="unknown", reason="observation_unavailable", observed_at=now,
+        )
+
+    monkeypatch.setattr(activity, "_team_inputs", inputs)
     monkeypatch.setattr(activity, "_observe", observe)
-    first = asyncio.create_task(activity.observe_private_team(None, 1, 256))
+    private = asyncio.create_task(activity.observe_private_team(None, 1, 256, record_observation=False))
     try:
-        assert await asyncio.to_thread(started.wait, 1)
+        assert await asyncio.to_thread(started[1].wait, 1)
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(first, .01)
-        with pytest.raises(ValueError, match="activity_observation_busy"):
-            await activity.observe_private_team(None, 1, 256)
+            await asyncio.wait_for(private, .01)
+
+        public = asyncio.create_task(activity.observe_team(None, 1, max_input_rows=256,
+            include_agent_status=False, persist_identities=False, record_input_waits=False))
+        other_team = asyncio.create_task(activity.observe_private_team(None, 2, 256, record_observation=False))
+        assert await asyncio.to_thread(started[2].wait, 1)
+        assert calls == [1, 2]
+        with pytest.raises(activity.NativeObservationBusy, match="activity_observation_busy"):
+            await activity.observe_private_team(None, 3, 256, record_observation=False)
+        team_one_provider = "codex-cli"
+        with pytest.raises(activity.NativeObservationBusy, match="activity_observation_busy"):
+            await activity.observe_private_team(None, 1, 256, record_observation=False)
+        team_one_provider = "pi-cli"
+        assert calls == [1, 2]
+
+        # When team 2 finishes, team 3 can occupy that slot while team 1 is still running.
+        release[2].set()
+        assert (await other_team)[2].state == "unknown"
+        third = asyncio.create_task(activity.observe_private_team(None, 3, 256, record_observation=False))
+        assert await asyncio.to_thread(started[3].wait, 1)
+        assert not public.done() and calls == [1, 2, 3]
+        release[1].set()
+        release[3].set()
+        assert (await public).slots[0].slot_id == 1
+        assert (await third)[3].state == "unknown"
     finally:
-        release.set()
-    # The capacity becomes available only after the actual native worker ends.
-    for _ in range(100):
-        if activity._BOUNDED_PRIVATE_WORKERS.acquire(blocking=False):
-            activity._BOUNDED_PRIVATE_WORKERS.release()
-            break
-        await asyncio.sleep(.01)
-    else:
-        pytest.fail("native worker did not release capacity")
-    result = await activity.observe_private_team(None, 1, 256)
-    assert result[1].state == "unknown"
+        for event in release.values():
+            event.set()
+    again = await activity.observe_private_team(None, 1, 256, record_observation=False)
+    assert again[1].state == "unknown" and calls == [1, 2, 3, 1]
 
 
 @pytest.fixture
