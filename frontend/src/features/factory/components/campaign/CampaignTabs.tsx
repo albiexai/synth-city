@@ -1,0 +1,75 @@
+import { Link, useSearchParams } from "react-router-dom";
+import { cn } from "@/lib/utils";
+import type { CampaignSnapshot } from "@/types/factory";
+
+// #1571 part 5: the campaign page has three tabs, chosen by ?tab= in the URL. A link opens the right tab, and Back returns
+// to the earlier one. Overview is the default and has no tab value in the URL.
+export type CampaignTab = "overview" | "analysis" | "details";
+const TABS: [CampaignTab, string][] = [["overview", "Overview"], ["analysis", "Analysis"], ["details", "Details"]];
+
+/** A value that is not a tab opens Overview. */
+// eslint-disable-next-line react-refresh/only-export-components
+export const tabFromValue = (value: string | null): CampaignTab => (value === "analysis" || value === "details" ? value : "overview");
+
+/**
+ * Which tabs have something to look at, from the snapshot's own fields and no new calculation. Analysis: a bottleneck is
+ * ranked above the thresholds. Details: a check has flaky heads. A field that is unknown marks nothing.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function needsALook(snapshot: CampaignSnapshot): Record<CampaignTab, boolean> {
+  const window = snapshot.bottlenecks?.whole_campaign;
+  return {
+    overview: false,
+    analysis: window?.state === "ranked" && window.stages.length > 0,
+    details: (snapshot.ci?.check_outcomes ?? []).some((outcome) => (outcome.flaky_heads.value ?? 0) > 0),
+  };
+}
+
+export function CampaignTabs({ tab, snapshot }: { tab: CampaignTab; snapshot: CampaignSnapshot }) {
+  const [params] = useSearchParams();
+  const marks = needsALook(snapshot);
+  const search = (value: CampaignTab) => {
+    const next = new URLSearchParams(params);
+    next.delete("tab");
+    if (value !== "overview") next.set("tab", value);
+    const text = next.toString();
+    return text ? `?${text}` : "";
+  };
+  return (
+    <nav aria-label="Campaign sections" className="flex flex-wrap gap-1 border-b">
+      {TABS.map(([value, name]) => (
+        <Link
+          key={value}
+          to={{ search: search(value) }}
+          aria-current={value === tab ? "page" : undefined}
+          className={cn(
+            "-mb-px min-h-11 border-b-2 px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+            value === tab ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {name}
+          {marks[value] && (
+            <>
+              <span aria-hidden="true" className="ml-1.5 inline-block h-2 w-2 rounded-full bg-amber-500" />
+              <span className="sr-only"> needs a look</span>
+            </>
+          )}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
+/** How much of the campaign the recorded measures cover. A snapshot that records no coverage is never "full". */
+// eslint-disable-next-line react-refresh/only-export-components
+export function coverageLine(snapshot: CampaignSnapshot): string {
+  const recorded = snapshot.recorded_coverage;
+  if (recorded.length === 0) return "Coverage: unknown — the snapshot records no coverage";
+  const partial = recorded.filter((entry) => !entry.covered).length;
+  if (partial === 0) return "Coverage: full";
+  return `Coverage: partial — ${partial} of ${recorded.length} recorded ${recorded.length === 1 ? "measure covers" : "measures cover"} only part of this campaign`;
+}
+
+export const CoverageLine = ({ snapshot }: { snapshot: CampaignSnapshot }) => (
+  <p className="text-sm font-medium">{coverageLine(snapshot)}</p>
+);

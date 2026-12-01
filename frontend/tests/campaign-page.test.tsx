@@ -740,7 +740,7 @@ describe("the frozen campaign page", () => {
       snapshot: snapshot({ calculation_version: "campaign-snapshot-v13", ...over }) });
   }
 
-  it("puts stored lessons in the bottlenecks position and shows both versions", async () => { // invariant
+  it("puts stored lessons at the start of Details and shows both versions", async () => { // invariant
     open(frozen(7, { lessons: {
       change_coverage: "full", timing_coverage: "partial", timing_unknown_reasons: ["merge_time_not_recorded"],
       changes: [{ at: AS_OF, source: "policy_change", fields: ["effort_limit"],
@@ -761,7 +761,8 @@ describe("the frozen campaign page", () => {
     expect(within(lessons).getByText("<b>Review the queue</b>")).toBeInTheDocument();
     expect(within(lessons).getByText("A recorded view.")).toBeInTheDocument();
     expect(within(lessons).getByText("Not received")).toBeInTheDocument();
-    expect(lessons.compareDocumentPosition(screen.getByRole("region", { name: "Flow" }))
+    // #1571 part 5: the lessons are the first section of the Details tab, before the CI summary.
+    expect(lessons.compareDocumentPosition(screen.getByRole("region", { name: "CI" }))
       & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
@@ -1158,5 +1159,72 @@ describe("the finishing campaign", () => {
     expect(unknown).toHaveTextContent("The outcome of Freeze now is unknown.")
     expect(unknown).not.toHaveTextContent(/refused|Frozen/)
     await waitFor(() => expect(fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length).toBeGreaterThan(reads))
+  })
+})
+
+// #1571 part 5: the page has three tabs, chosen by ?tab= in the URL. Overview is the default, and a value that is not a tab
+// opens it. A tab link keeps the other query values. A tab label carries a dot only when the snapshot's own field says
+// that something needs a look; an unknown field gives no dot.
+describe("the campaign tabs", () => {
+  const stageRow = { key: "waiting:decision:the Leader", group: "waiting", stage: "decision", actor: "the Leader", credited_seconds: 15120,
+    share: 0.27, items: 14, median_seconds: 540, small_sample: false, coverage: "full" }
+  const window = (state: string, stages: unknown[]) => ({ window: "whole_campaign", label: "Whole campaign", started_at: "2026-11-26T08:00:00",
+    as_of: AS_OF, coverage: "full", unknown_reasons: [], items: 41, credited_seconds: 55800, state, stages, largest_observed: null })
+  const bottlenecks = (state: string, stages: unknown[]) => ({ whole_campaign: window(state, stages),
+    last_four_hours: window(state, stages), minimum_share: 0.1, minimum_items: 5, new_since_last_visit: null })
+  const outcome = (heads: number | null) => ({ repository: "o/a1", app_id: 1, app_slug: "github-actions", check_name: "e2e",
+    reruns: metric("reruns", 0), flaky_heads: metric("flaky_heads", heads) })
+  const ci = (heads: number | null) => ({ observed_checks: metric("observed_checks", 4), item_time_share: metric("share", 0.1),
+    slowest_required_check: null, required_checks: [], non_required_checks: [], check_outcomes: [outcome(heads)],
+    queue_under_load: { quiet_queue_seconds: metric("quiet", 0), loaded_queue_seconds: metric("loaded", 0) } })
+
+  const BASE = "/insights/retrospectives/41"
+  type Case = [name: string, path: string, current: string, over: Record<string, unknown>, analysis: boolean, details: boolean]
+  it.each([
+    ["no tab opens Overview", BASE, "Overview", {}, false, false],
+    ["the analysis tab", `${BASE}?tab=analysis`, "Analysis", {}, false, false],
+    ["a value that is not a tab opens Overview", `${BASE}?tab=nothing`, "Overview", {}, false, false],
+    ["the details tab keeps the repository in every link", `${BASE}?tab=details&repository=o%2Fa1`, "Details", {}, false, false],
+    ["a ranked bottleneck marks Analysis", BASE, "Overview", { bottlenecks: bottlenecks("ranked", [stageRow]) }, true, false],
+    ["an unknown ranking marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("unknown", []) }, false, false],
+    ["no stage above the thresholds marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("none", []) }, false, false],
+    ["a flaky check marks Details", BASE, "Overview", { ci: ci(2) }, false, true],
+    ["a check with no flaky head marks nothing", BASE, "Overview", { ci: ci(0) }, false, false],
+    ["a flaky count that is not recorded marks nothing", BASE, "Overview", { ci: ci(null) }, false, false],
+  ] as Case[])("chooses the tab from the URL and marks a tab only when the snapshot says so: %s", async (_name, path, current, over, analysis, details) => {
+    cleanup()
+    resetFactoryReads()
+    open(page({ snapshot: snapshot({ bottlenecks: null, ci: null, ...over }) }), path)
+    mount()
+    const strip = await screen.findByRole("navigation", { name: "Campaign sections" })
+    const link = (name: string) => within(strip).getByRole("link", { name: new RegExp(`^${name}`) })
+    for (const name of ["Overview", "Analysis", "Details"]) {
+      if (name === current) expect(link(name)).toHaveAttribute("aria-current", "page")
+      else expect(link(name)).not.toHaveAttribute("aria-current")
+    }
+    const marked = (name: string) => /needs a look/.test(link(name).textContent ?? "")
+    expect([marked("Analysis"), marked("Details"), marked("Overview")]).toEqual([analysis, details, false])
+    if (path.includes("repository")) {
+      // The other query values stay, and the default tab has no tab value.
+      expect(link("Overview")).toHaveAttribute("href", `${BASE}?repository=o%2Fa1`)
+      expect(link("Analysis")).toHaveAttribute("href", `${BASE}?repository=o%2Fa1&tab=analysis`)
+    }
+  })
+
+  // The Overview says in one line how much of the campaign the recorded measures cover. No record is never "full".
+  it.each([
+    ["every measure covers the whole campaign", [{ measure: "check_runs", started_at: null, covered: true, reason: null }], "Coverage: full"],
+    ["two of three cover only part", [
+      { measure: "check_runs", started_at: "2026-11-27T00:00:00", covered: false, reason: null },
+      { measure: "merge_path", started_at: null, covered: false, reason: "recording_not_installed" },
+      { measure: "decision_waits", started_at: null, covered: true, reason: null }],
+      "Coverage: partial — 2 of 3 recorded measures cover only part of this campaign"],
+    ["the snapshot records no coverage", [], "Coverage: unknown — the snapshot records no coverage"],
+  ] as [string, unknown[], string][])("says the coverage in one line: %s", async (_name, recorded, line) => {
+    cleanup()
+    resetFactoryReads()
+    open(page({ snapshot: snapshot({ recorded_coverage: recorded }) }))
+    mount()
+    expect(await screen.findByText(line)).toBeInTheDocument()
   })
 })
