@@ -52,6 +52,14 @@ function timeLabel(seconds: number | null, coverage: HealthCoverage) {
   return duration(seconds);
 }
 
+// #1563: the totals are sums over the timed items, so each one also shows its average per item, which a reader can't
+// take for calendar time. An unknown total has no average, and a partial one stays a lower bound.
+function perItem(seconds: number | null, coverage: HealthCoverage, items: number) {
+  if (seconds === null || coverage === "unavailable" || items <= 0 || (coverage === "partial" && seconds === 0)) return null;
+  const average = `${duration(seconds / items)} per item`;
+  return coverage === "partial" ? `${average} (partial)` : average;
+}
+
 function share(seconds: number | null, total: number | null) {
   if (seconds === null || total === null || total <= 0) return "—";
   return formatPercent(100 * seconds / total);
@@ -69,7 +77,7 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
       ...row,
       seconds: seconds === null || row.coverage === "unavailable" ? null : row.share_seconds,
     }));
-    return { ...group, coverage, seconds, stages };
+    return { ...group, coverage, seconds, stages, average: perItem(seconds, coverage, time.items) };
   });
   const total = time.coverage === "unavailable" ? null : time.total_seconds;
   const remainder = { ...REMAINDER, seconds: total === null ? null : time.unaccounted_seconds, coverage: "full" as const };
@@ -84,12 +92,16 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
     <>
       {total !== null && <figure className="space-y-2">
         <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
-          {segments.map(({ label, color, seconds, coverage }) => (
-            <li key={label}><Swatch color={color} /><strong>{label}</strong> {timeLabel(seconds, coverage)}
-              {exactTotal !== null && exactTotal > 0 && coverage === "full" && seconds !== null
-                && <span className="text-muted-foreground"> · {share(seconds, exactTotal)}</span>}
-            </li>
-          ))}
+          {segments.map(({ label, color, seconds, coverage }) => {
+            const average = perItem(seconds, coverage, time.items);
+            return (
+              <li key={label}><Swatch color={color} /><strong>{label}</strong> {timeLabel(seconds, coverage)}
+                {exactTotal !== null && exactTotal > 0 && coverage === "full" && seconds !== null
+                  && <span className="text-muted-foreground"> · {share(seconds, exactTotal)}</span>}
+                {average && <span className="text-muted-foreground"> · {average}</span>}
+              </li>
+            );
+          })}
         </ul>
         {total > 0 && plotted > 0 && (
           <div role="img" aria-label="Recorded item time by group" className="flex h-3 overflow-hidden rounded bg-muted">
@@ -103,7 +115,7 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
         )}
       </figure>}
       <table className="w-full table-fixed text-sm [&_td]:align-top [&_th]:align-top">
-        <caption className="pb-2 text-left text-xs text-muted-foreground">Stage bars share one scale across groups.</caption>
+        <caption className="pb-2 text-left text-xs text-muted-foreground">Times are summed across items. Stage bars share one scale across groups.</caption>
         <thead>
           <tr className="border-b text-xs text-muted-foreground">
             <th scope="col" className="w-[34%] pb-2 pr-2 text-left sm:w-[23%]">Stage</th>
@@ -114,11 +126,13 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
             <th scope="col" className="w-[23%] pb-2 text-right wrap-anywhere sm:w-[10%]">Attempts</th>
           </tr>
         </thead>
-        {groups.map(({ key, label, color, seconds, coverage, stages }) => (
+        {groups.map(({ key, label, color, seconds, coverage, stages, average }) => (
           <tbody key={key}>
             <tr className="bg-muted/50">
               <th scope="rowgroup" colSpan={6} className="px-2 py-1.5 text-left">
-                <Swatch color={color} />{label}<span className="ml-2 font-normal text-muted-foreground">{timeLabel(seconds, coverage)}</span>
+                <Swatch color={color} />{label}<span className="ml-2 font-normal text-muted-foreground">
+                  {timeLabel(seconds, coverage)}{average && ` · ${average}`}
+                </span>
               </th>
             </tr>
             {stages.map((row) => (
@@ -165,7 +179,9 @@ export function CampaignTimeWent({ time, labels }: { time?: SnapshotTimeWent | n
     <Section id={heading} title="Where the time went" summary={<Link className={anchor} to="/insights/audit">Audit log</Link>}>
       {known && time ? (
         <p className="text-sm text-muted-foreground">
-          {time.items} {time.items === 1 ? "item" : "items"} · {time.attempts} {time.attempts === 1 ? "attempt" : "attempts"} · {duration(total)} of recorded item time
+          {duration(total)} of recorded item time, summed across {time.items} {time.items === 1 ? "item" : "items"}
+          {time.items > 0 && ` · ${duration(total / time.items)} per item on average`}
+          {" · "}{time.attempts} {time.attempts === 1 ? "attempt" : "attempts"}
         </p>
       ) : (
         <p className="text-sm text-muted-foreground">Unknown · {time ? "no item time was recorded" : "the snapshot has no item time breakdown"}.</p>

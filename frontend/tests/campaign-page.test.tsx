@@ -224,6 +224,40 @@ describe("where the time went", () => {
       expect(stageRow(/Unaccounted/)).toHaveTextContent("Unknown")
     }
   })
+
+  // #1563: the totals are sums over the items, so they say so and give each total its average per item.
+  const legend = (view: ReturnType<typeof within>, name: string) =>
+    view.getAllByRole("listitem").find((item) => item.textContent?.startsWith(name))
+
+  it("says the totals are summed across the items and gives each one its average per item", async () => {
+    open(page({ snapshot: snapshot({ time_went: timeWent({ items: 2, attempts: 3 }) }) }))
+    mount()
+    const view = within(await section())
+    expect(view.getByText("4 h of recorded item time, summed across 2 items · 2 h per item on average · 3 attempts")).toBeInTheDocument()
+    expect(legend(view, "Waiting on someone")).toHaveTextContent(/^Waiting on someone 1 h · 25% · 30 min per item$/)
+    expect(legend(view, "Process")).toHaveTextContent(/^Process 30 min · 12\.5% · 15 min per item$/)
+    expect(legend(view, "Active")).toHaveTextContent(/^Active 2 h · 50% · 1 h per item$/)
+    expect(legend(view, "Unaccounted")).toHaveTextContent(/^Unaccounted 30 min · 12\.5% · 15 min per item$/)
+    expect(stageRow(/^Waiting on someone/)).toHaveTextContent(/1 h · 30 min per item$/)
+    expect(stageRow(/^Active/)).toHaveTextContent(/2 h · 1 h per item$/)
+    expect(view.getByText("Times are summed across items. Stage bars share one scale across groups.")).toBeInTheDocument()
+  })
+
+  it("keeps a partial average a lower bound and gives an unknown or empty partial group no average", async () => {
+    open(page({ snapshot: snapshot({ time_went: timeWent({
+      items: 2, coverage: "partial", unknown_items: 1, unknown_reasons: ["check_runs: recording_not_installed"],
+      groups: { waiting: 3600, process: null, active: 0 },
+      group_coverage: { waiting: "partial", process: "unavailable", active: "partial" },
+    }) }) }))
+    mount()
+    const view = within(await section())
+    expect(legend(view, "Waiting on someone")).toHaveTextContent(/^Waiting on someone 1 h \(partial\) · 30 min per item \(partial\)$/)
+    expect(legend(view, "Process")).toHaveTextContent(/^Process Unknown$/)
+    expect(legend(view, "Active")).toHaveTextContent(/^Active Partial · no time recorded$/)
+    expect(stageRow(/^Process/)).not.toHaveTextContent(/per item/)
+    expect(stageRow(/^Active/)).not.toHaveTextContent(/per item/)
+    expect(view.getByText(/1 item has unknown time/)).toBeInTheDocument()
+  })
 })
 
 describe("the five headline tiles", () => {
