@@ -11,8 +11,9 @@ from datetime import UTC, datetime
 from typing import Iterable
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.models.database import FactoryAuditEvent, FactoryContextKey, GithubApprovalRequest, MailMessage, MailTeamMember
 from app.services import factory_audit_service as audit
@@ -101,6 +102,17 @@ async def _once(db: AsyncSession, operation_id: str, *, item_key: str | None = N
     if item_key is not None:
         query = query.where(FactoryAuditEvent.item_context_key == item_key)
     return (await db.scalar(query.limit(1))) is not None
+
+
+def _open_wait_start(start_kind: str, end_kind: str):
+    """Select starts with no matching end in the same item lifetime."""
+    end = aliased(FactoryAuditEvent)
+    suffix = func.substr(FactoryAuditEvent.operation_id, len(start_kind) + 2)
+    ended = select(end.id).where(
+        end.item_context_key == FactoryAuditEvent.item_context_key,
+        end.operation_id == literal(f"{end_kind}:") + suffix,
+    ).correlate(FactoryAuditEvent).exists()
+    return and_(FactoryAuditEvent.event_kind == start_kind, ~ended)
 
 
 async def record_mail_wait_started(db: AsyncSession, message: MailMessage, *, source: str) -> None:
@@ -247,11 +259,9 @@ async def open_ceiling_waits(db: AsyncSession, item_id: int) -> list[FactoryAudi
     item_key = await audit.current_context_key(db, "item", item_id)
     if item_key is None:
         return []
-    starts = (await db.scalars(select(FactoryAuditEvent).where(
-        FactoryAuditEvent.event_kind == CEILING_STARTED, FactoryAuditEvent.item_context_key == item_key)
-        .order_by(FactoryAuditEvent.id))).all()
-    return [start for start in starts if not await _once(
-        db, start.operation_id.replace(CEILING_STARTED, CEILING_ENDED, 1), item_key=item_key)]
+    return list((await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.item_context_key == item_key, _open_wait_start(CEILING_STARTED, CEILING_ENDED))
+        .order_by(FactoryAuditEvent.id))).all())
 
 
 async def record_ceiling_wait_ended(
@@ -280,26 +290,37 @@ async def _end_item_waits(
     item_key = await audit.current_context_key(db, "item", item_id)
     if item_key is None:
         return
-    starts = (await db.scalars(select(FactoryAuditEvent).where(
-        FactoryAuditEvent.event_kind == start_kind, FactoryAuditEvent.item_context_key == item_key,
-        True if notice_ids is None else FactoryAuditEvent.operation_id.in_(
-            [f"{start_kind}:message:{n}" for n in notice_ids])))).all()
-    label = end_kind.removesuffix("_ended").replace("_", " ")
+    query = select(FactoryAuditEvent).where(
+        FactoryAuditEvent.item_context_key == item_key, _open_wait_start(start_kind, end_kind))
+    if notice_ids is not None:
+        query = query.where(FactoryAuditEvent.operation_id.in_([f"{start_kind}:message:{n}" for n in notice_ids]))
+    starts = (await db.scalars(query.order_by(FactoryAuditEvent.id))).all()
     for started in starts:
-        operation_id = started.operation_id.replace(start_kind, end_kind, 1)
-        if await _once(db, operation_id, item_key=item_key):
-            continue
-        # An extension found after a notice it had already satisfied gives a zero-length episode, never a reversed
-        # one (V1, #1334): the end is never before the start.
-        ended = max(audit._naive(ended_at), started.fact_time or audit._naive(ended_at))
-        await audit.record_event(
-            db, event_kind=end_kind, source=source, occurred_at=datetime.utcnow(), fact_source="mail_messages",
-            fact_time=ended, item_id=started.item_id, item_context_key=item_key,
-            scope_context_key=started.scope_context_key, team_context_key=started.team_context_key, actor=actor,
-            after_values={"wait_message_id": started.after_values.get("wait_message_id"), "wait_outcome": outcome,
-                          **values}, before_values=before_values, context_snapshot=context_snapshot,
-            action_outcome="applied", sanitized_reason=f"{label} ended: {outcome}" + (f"; {detail}" if detail else ""),
-            operation_id=operation_id, correlation_id=correlation_id or operation_id)
+        await _record_wait_end_event(
+            db, started, end_kind, outcome=outcome, ended_at=ended_at, source=source, fact_source="mail_messages",
+            actor=actor, values={"wait_message_id": started.after_values.get("wait_message_id"), **values},
+            before_values=before_values, correlation_id=correlation_id, detail=detail,
+            context_snapshot=context_snapshot)
+
+
+async def _record_wait_end_event(
+    db: AsyncSession, started: FactoryAuditEvent, end_kind: str, *, outcome: str, ended_at: datetime,
+    source: str, fact_source: str | None, actor: dict, values: dict, request_id: int | None = None,
+    before_values: dict | None = None, correlation_id: str | None = None, detail: str | None = None,
+    context_snapshot: dict | None = None,
+) -> None:
+    operation_id = started.operation_id.replace(started.event_kind, end_kind, 1)
+    label = end_kind.removesuffix("_ended").replace("_", " ")
+    # A late discovery can give a zero-length episode, but the end never precedes the start (V1, #1334).
+    ended_at = audit._naive(ended_at)
+    await audit.record_event(
+        db, event_kind=end_kind, source=source, occurred_at=datetime.now(UTC), fact_source=fact_source,
+        fact_time=max(ended_at, started.fact_time or ended_at), item_id=started.item_id, request_id=request_id,
+        item_context_key=started.item_context_key, scope_context_key=started.scope_context_key,
+        team_context_key=started.team_context_key, actor=actor, before_values=before_values,
+        after_values={"wait_outcome": outcome, **values}, context_snapshot=context_snapshot,
+        action_outcome="applied", sanitized_reason=f"{label} ended: {outcome}" + (f"; {detail}" if detail else ""),
+        operation_id=operation_id, correlation_id=correlation_id or operation_id)
 
 
 async def record_hold_wait_started(db: AsyncSession, *, request_id: int, item_id: int, stage: str, source: str) -> None:
@@ -395,33 +416,34 @@ async def reconcile_operator_waits(db: AsyncSession, *, scope_id: int, now: date
     bound no later than the poll.
     Whether any end was written.
     """
-    from sqlalchemy import func
-
     from app.models.database import GithubAttemptScopeRevision, GithubWorkItem
     from app.services.github_terminal_revision_service import (
         TERMINAL_ITEMS,
         TERMINAL_REVISIONS,
     )
 
-    starts = (await db.scalars(select(FactoryAuditEvent).where(
-        FactoryAuditEvent.event_kind.in_((HOLD_STARTED, PAUSE_STARTED)),
-        FactoryAuditEvent.item_id.in_(select(GithubWorkItem.id).where(GithubWorkItem.scope_id == scope_id)))
-        .order_by(FactoryAuditEvent.id))).all()
+    starts = (await db.execute(
+        select(FactoryAuditEvent, GithubWorkItem.dispatch_status, GithubWorkItem.updated_at)
+        .join(GithubWorkItem, GithubWorkItem.id == FactoryAuditEvent.item_id)
+        .join(FactoryContextKey, and_(
+            FactoryContextKey.context_key == FactoryAuditEvent.item_context_key,
+            FactoryContextKey.key_kind == "item", FactoryContextKey.numeric_id == GithubWorkItem.id,
+            FactoryContextKey.retired_at.is_(None),
+        ))
+        .where(GithubWorkItem.scope_id == scope_id, or_(
+            _open_wait_start(HOLD_STARTED, HOLD_ENDED), _open_wait_start(PAUSE_STARTED, PAUSE_ENDED),
+        ))
+        .order_by(FactoryAuditEvent.id)
+    )).all()
     wrote = False
-    for start in starts:
-        item_key = await audit.current_context_key(db, "item", start.item_id)
+    for start, status, written in starts:
         start_kind = start.event_kind
         end_kind = HOLD_ENDED if start_kind == HOLD_STARTED else PAUSE_ENDED
-        suffix = start.operation_id.removeprefix(f"{start_kind}:")
-        if start.item_context_key != item_key or await _once(db, f"{end_kind}:{suffix}", item_key=item_key):
-            continue
-        status, written = (await db.execute(select(GithubWorkItem.dispatch_status, GithubWorkItem.updated_at)
-                                            .where(GithubWorkItem.id == start.item_id))).one()
         item_ended = status in TERMINAL_ITEMS
         # End-stopped records its event and cancels the item's revisions with one time.
         stopped = await db.scalar(select(func.min(FactoryAuditEvent.occurred_at)).where(
             FactoryAuditEvent.event_kind == "stopped_work_item_ended", FactoryAuditEvent.item_id == start.item_id,
-            FactoryAuditEvent.item_context_key == item_key))
+            FactoryAuditEvent.item_context_key == start.item_context_key)) if item_ended else None
         values = start.after_values or {}
         revision = None
         if start_kind == HOLD_STARTED:
@@ -452,9 +474,9 @@ async def reconcile_operator_waits(db: AsyncSession, *, scope_id: int, now: date
                 outcome, at, evidence = "item_terminal", ended_at or stopped or written, {"dispatch_status": status}
             else:
                 outcome, at, evidence = "hold_cleared", ended_at, {"recovery_checkpoint_stage": stage}
-        await _end_operator_wait(db, start_kind, end_kind, suffix, item_id=start.item_id, outcome=outcome,
-                                 ended_at=min(audit._naive(at), audit._naive(now)) if at else now,
-                                 source="decision_wait_service.reconcile_operator_waits", evidence=evidence)
+        await _record_operator_wait_end(
+            db, start, end_kind, outcome=outcome, ended_at=min(audit._naive(at), audit._naive(now)) if at else now,
+            source="decision_wait_service.reconcile_operator_waits", evidence=evidence)
         wrote = True
     return wrote
 
@@ -484,22 +506,23 @@ async def _end_operator_wait(
         return
     started = (await db.scalars(select(FactoryAuditEvent).where(
         FactoryAuditEvent.operation_id == f"{start_kind}:{suffix}",
-        FactoryAuditEvent.item_context_key == item_key).limit(1))).first()
-    operation_id = f"{end_kind}:{suffix}"
-    if started is None or await _once(db, operation_id, item_key=item_key):
+        FactoryAuditEvent.item_context_key == item_key, _open_wait_start(start_kind, end_kind)).limit(1))).first()
+    if started is None:
         return
-    key = "wait_request_id" if start_kind == HOLD_STARTED else "wait_pause_id"
-    ended = max(audit._naive(ended_at), started.fact_time or audit._naive(ended_at))
-    await audit.record_event(
-        db, event_kind=end_kind, source=source, occurred_at=datetime.now(UTC), fact_source=started.fact_source,
-        fact_time=ended, item_id=started.item_id, request_id=started.request_id, item_context_key=item_key,
-        scope_context_key=started.scope_context_key, team_context_key=started.team_context_key,
+    await _record_operator_wait_end(
+        db, started, end_kind, outcome=outcome, ended_at=ended_at, source=source, actor=actor, evidence=evidence)
+
+
+async def _record_operator_wait_end(
+    db: AsyncSession, started: FactoryAuditEvent, end_kind: str, *, outcome: str, ended_at: datetime, source: str,
+    actor: dict | None = None, evidence: dict | None = None,
+) -> None:
+    key = "wait_request_id" if started.event_kind == HOLD_STARTED else "wait_pause_id"
+    await _record_wait_end_event(
+        db, started, end_kind, outcome=outcome, ended_at=ended_at, source=source, fact_source=started.fact_source,
+        request_id=started.request_id,
         actor=actor or audit.derive_actor(actor_kind="system"),
-        after_values={key: (started.after_values or {}).get(key), "wait_outcome": outcome,
-                      "answered_by_member_id": None, **(evidence or {})},
-        action_outcome="applied",
-        sanitized_reason=f"{end_kind.removesuffix('_ended').replace('_', ' ')} ended: {outcome}",
-        operation_id=operation_id, correlation_id=operation_id)
+        values={key: (started.after_values or {}).get(key), "answered_by_member_id": None, **(evidence or {})})
 
 
 @dataclass(frozen=True)
