@@ -691,9 +691,40 @@ def seed_native_settings(root: Path) -> None:
     }), encoding="utf-8")
 
 
+def seed_native_content(root: Path) -> None:
+    claude = root / "home" / ".claude"
+    files = {
+        "commands/draft-release-note.md": (
+            "---\ndescription: Draft a release note from the change list.\n---\n"
+            "Group the changes by area and call out any migrations.\n"
+        ),
+        "CLAUDE.md": "# Project notes\n\nUse the changelog to prepare release notes.\n",
+        "skills/release-checklist/SKILL.md": (
+            "---\nname: release-checklist\n"
+            "description: Check a draft release against the publishing checklist.\n"
+            "requires:\n  bins:\n    - synth-e2e-release-linter\n---\n"
+            "Compare the draft notes with the changelog before publishing.\n"
+        ),
+        "agents/release-editor.md": (
+            "---\nname: release-editor\n"
+            "description: Review release notes for accuracy.\n---\n"
+            "Check each note against the corresponding change.\n"
+        ),
+        "output-styles/release-brief.md": (
+            "---\nname: release-brief\ndescription: Write concise release summaries.\n---\n"
+            "Use short bullets and identify any required follow-up.\n"
+        ),
+    }
+    for relative_path, content in files.items():
+        path = claude / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
 def seed_all(s: Seeder, *, root: Path) -> None:
     seed_core(s, root)
     seed_native_settings(root)
+    seed_native_content(root)
     s.conn.commit()
     asyncio.run(reconcile_lane_g_revision())
     asyncio.run(seed_history())

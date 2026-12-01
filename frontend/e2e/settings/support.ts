@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { Locator, Page, Route } from '@playwright/test'
 import { chooseUnlockEvents, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 
@@ -8,6 +8,7 @@ const viewports = [
 ] as const
 
 type Surface = 'config' | 'permissions' | 'hooks' | 'mcp' | 'statusline'
+  | 'commands' | 'memory' | 'skills' | 'agents' | 'output-styles'
 type Viewport = (typeof viewports)[number]['name']
 
 export async function atDesktopAndPhone(
@@ -26,5 +27,26 @@ export async function atDesktopAndPhone(
       await expect(page).toHaveURL(new RegExp(`/harnesses/claude-code/${surface}$`))
       await exercise(name)
     })
+  }
+}
+
+export async function expectRejectedSave(
+  page: Page,
+  endpoint: RegExp,
+  save: Locator,
+  detail: string,
+  message = detail,
+) {
+  const rejectWrite = (route: Route) => {
+    if (route.request().method() !== 'PUT') return route.fallback()
+    return route.fulfill({ status: 500, json: { detail } })
+  }
+
+  await page.route(endpoint, rejectWrite)
+  try {
+    await save.click()
+    await expect(page.getByText(message, { exact: true })).toBeVisible()
+  } finally {
+    await page.unroute(endpoint, rejectWrite)
   }
 }
