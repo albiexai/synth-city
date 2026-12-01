@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 import {
   Select,
   SelectContent,
@@ -20,7 +21,9 @@ import {
 } from '@/components/ui/select'
 import { MODAL_SIZES } from '@/lib/constants'
 import { invalidTestSuites, normalizeTestSuites, sameTestSuites, TestSuiteEditor } from './TestSuiteEditor'
+import { DEFAULT_REPOSITORY_DESIGN_REVIEW } from '@/types/agentTeams'
 import type {
+  RepositoryDesignReviewSettings,
   TeamGithubContinuationPolicyUpdate,
   TeamGithubMergePolicy,
   TeamGithubScope,
@@ -104,6 +107,7 @@ const emptyScope: TeamGithubScopeInput = {
   repo_path: '',
   dispatch_label: 'albiex-synth-city-ready',
   design_label: 'albiex-synth-city-design',
+  design_review: DEFAULT_REPOSITORY_DESIGN_REVIEW,
   merge_policy: 'human',
   max_approval_rounds: 3,
   max_concurrent_dispatched: 3,
@@ -125,6 +129,7 @@ function scopeToInput(scope: TeamGithubScope): TeamGithubScopeInput {
     repo_path: scope.repo_path,
     dispatch_label: scope.dispatch_label,
     design_label: scope.design_label,
+    design_review: scope.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW,
     merge_policy: scope.merge_policy === 'auto' ? 'auto' : 'human',
     max_approval_rounds: scope.max_approval_rounds,
     max_concurrent_dispatched: scope.max_concurrent_dispatched,
@@ -151,6 +156,8 @@ export function ScopeDialog({
   onReturnFocus: () => void
 }) {
   const [form, setForm] = useState<TeamGithubScopeInput>(emptyScope)
+  const [viewportInput, setViewportInput] = useState(DEFAULT_REPOSITORY_DESIGN_REVIEW.viewports.join(', '))
+  const design = form.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW
   const [numberInputs, setNumberInputs] = useState<Record<ScopeNumberKey, string>>({
     max_approval_rounds: '3',
     max_concurrent_dispatched: '3',
@@ -167,6 +174,7 @@ export function ScopeDialog({
     queueMicrotask(() => {
       const initial = state.scope ? scopeToInput(state.scope) : emptyScope
       setForm(initial)
+      setViewportInput((initial.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW).viewports.join(', '))
       setNumberInputs(Object.fromEntries(scopeNumberKeys.map((key) => [key, String(initial[key])])) as Record<ScopeNumberKey, string>)
       setErrorMessage(null)
     })
@@ -176,6 +184,13 @@ export function ScopeDialog({
     setForm((current) => ({ ...current, ...patch }))
   }
 
+  const updateDesign = (patch: Partial<RepositoryDesignReviewSettings>) => {
+    setForm((current) => ({
+      ...current,
+      design_review: { ...(current.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW), ...patch },
+    }))
+  }
+
   const submit = async () => {
     setSaving(true)
     setErrorMessage(null)
@@ -183,6 +198,15 @@ export function ScopeDialog({
       const input: TeamGithubScopeInput = {
         ...form,
         test_suites: form.test_suites && normalizeTestSuites(form.test_suites),
+        design_review: {
+          reference_heading: design.reference_heading.trim(),
+          reference_label: design.reference_label?.trim() || null,
+          preview_command: design.preview_command?.trim() || null,
+          seed_command: design.seed_command?.trim() || null,
+          viewports: viewportInput.trim()
+            ? viewportInput.split(',').map((width) => parsedLimit(width, 'review viewport width', 1, Number.MAX_SAFE_INTEGER))
+            : [],
+        },
         max_approval_rounds: parsedLimit(numberInputs.max_approval_rounds, 'max approval rounds', 1),
         max_concurrent_dispatched: parsedLimit(numberInputs.max_concurrent_dispatched, 'max concurrent dispatched', 1),
         max_verification_retries: parsedLimit(numberInputs.max_verification_retries, 'max verification retries', 0),
@@ -203,7 +227,9 @@ export function ScopeDialog({
         const changes = Object.fromEntries(
           Object.entries(input).filter(([key, value]) => key === 'test_suites'
             ? !sameTestSuites(input.test_suites, original.test_suites)
-            : value !== original[key as keyof TeamGithubScopeInput])
+            : key === 'design_review'
+              ? JSON.stringify(value) !== JSON.stringify(original.design_review)
+              : value !== original[key as keyof TeamGithubScopeInput])
         ) as TeamGithubScopeUpdate
         if (Object.keys(changes).length > 0) await onSave(changes)
       } else {
@@ -292,6 +318,59 @@ export function ScopeDialog({
             />
             <p className="text-xs text-muted-foreground">Add this alongside the dispatch label for design or documentation work. The Leader acknowledges the plan, and the PR always needs human review.</p>
           </div>
+          <fieldset className="grid gap-3 md:col-span-2 md:grid-cols-2">
+            <legend className="mb-2 text-sm font-medium">Design reference and preview</legend>
+            <div className="grid gap-2">
+              <Label htmlFor="scope-reference-heading">Issue reference heading</Label>
+              <Input
+                id="scope-reference-heading"
+                value={design.reference_heading}
+                maxLength={128}
+                onChange={(event) => updateDesign({ reference_heading: event.target.value })}
+              />
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="scope-reference-label">Issue reference label (optional)</Label>
+              <Input
+                id="scope-reference-label"
+                value={design.reference_label ?? ''}
+                maxLength={50}
+                onChange={(event) => updateDesign({ reference_label: event.target.value })}
+              />
+            </div>
+            <div className="grid gap-2 md:col-span-2">
+              <Label htmlFor="scope-preview-command">Preview command (optional)</Label>
+              <Textarea
+                id="scope-preview-command"
+                value={design.preview_command ?? ''}
+                maxLength={4096}
+                rows={2}
+                onChange={(event) => updateDesign({ preview_command: event.target.value })}
+              />
+            </div>
+            <div className="grid gap-2 md:col-span-2">
+              <Label htmlFor="scope-seed-command">Seed-data command (optional)</Label>
+              <Textarea
+                id="scope-seed-command"
+                value={design.seed_command ?? ''}
+                maxLength={4096}
+                rows={2}
+                onChange={(event) => updateDesign({ seed_command: event.target.value })}
+              />
+            </div>
+            <div className="grid gap-2 md:col-span-2">
+              <Label htmlFor="scope-review-viewports">Review viewport widths in pixels</Label>
+              <Input
+                id="scope-review-viewports"
+                value={viewportInput}
+                aria-describedby="scope-review-viewports-help"
+                onChange={(event) => setViewportInput(event.target.value)}
+              />
+              <p id="scope-review-viewports-help" className="text-xs text-muted-foreground">
+                Separate widths with commas. Leave blank for nonvisual output.
+              </p>
+            </div>
+          </fieldset>
           <div className="grid gap-2 md:col-span-2">
             <Label htmlFor="scope-merge-policy">Merge policy</Label>
             <Select

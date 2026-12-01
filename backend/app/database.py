@@ -1029,6 +1029,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy JSON DEFAULT '{}' NOT NULL"))
     if scope_columns and "test_suites" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN test_suites JSON DEFAULT '[]'"))
+    if scope_columns and "design_review" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN design_review JSON"))
     if scope_columns and "delivery_policy_revision" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy_revision INTEGER DEFAULT 1 NOT NULL"))
     if scope_columns and "max_concurrent_dispatched" not in scope_columns:
@@ -1142,6 +1144,12 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN dispatch_priority INTEGER"))
     if work_item_columns and "issue_difficulty" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN issue_difficulty VARCHAR"))
+    if work_item_columns and "design_reference" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN design_reference JSON"))
+    if work_item_columns and "design_reference_observed" not in work_item_columns:
+        await conn.execute(text(
+            "ALTER TABLE github_work_items ADD COLUMN design_reference_observed BOOLEAN DEFAULT 0 NOT NULL"
+        ))
     if work_item_columns and "issue_difficulty_provenance" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN issue_difficulty_provenance JSON"))
     if work_item_columns and "status_note" not in work_item_columns:

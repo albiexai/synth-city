@@ -813,3 +813,28 @@ async def _check_git_reads_reject_cross_origin_response_locations(kind):
                 await GithubClient(http=http).get_recursive_tree(
                     "owner", "repo", TREE_SHA, token="app-token"
                 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize(("status", "parent_url", "expected"), [
+    (200, "https://github.com/o/r/issues/20", "parent"),
+    (404, "https://github.com/o/r/issues/20", "absent"),
+    (200, "https://github.com/other/r/issues/20", "absent"),
+    (200, "https://github.com/o/r/issues/200", "invalid"),
+])
+async def test_native_parent_read_keeps_the_repository_and_issue_identity(status, parent_url, expected):
+    def handler(request):
+        assert request.url.path == "/repos/o/r/issues/7/parent"
+        return httpx.Response(status, json={"number": 20, "html_url": parent_url, "body": "Reference"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://api.github.com",
+    ) as http:
+        client = GithubClient(http=http)
+        if expected == "invalid":
+            with pytest.raises(GithubClientResponseError, match="parent identity"):
+                await client.get_issue_parent("o", "r", 7)
+        else:
+            parent = await client.get_issue_parent("o", "r", 7)
+            assert parent is None if expected == "absent" else parent["number"] == 20

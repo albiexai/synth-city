@@ -437,8 +437,25 @@ export interface RepositoryTestSuite {
   source_regex?: string | null
 }
 
+export interface RepositoryDesignReviewSettings {
+  reference_heading: string
+  reference_label: string | null
+  preview_command: string | null
+  seed_command: string | null
+  viewports: number[]
+}
+
+export const DEFAULT_REPOSITORY_DESIGN_REVIEW: RepositoryDesignReviewSettings = {
+  reference_heading: 'Design',
+  reference_label: null,
+  preview_command: null,
+  seed_command: null,
+  viewports: [1440, 390],
+}
+
 export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
   test_suites?: RepositoryTestSuite[]
+  design_review?: RepositoryDesignReviewSettings
   id: number
   preset_id: number
   repo_owner: string
@@ -480,6 +497,7 @@ export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
 
 export interface TeamGithubScopeInput {
   test_suites?: RepositoryTestSuite[]
+  design_review?: RepositoryDesignReviewSettings
   repo_owner: string
   repo_name: string
   repo_path: string
