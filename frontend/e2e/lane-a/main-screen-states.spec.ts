@@ -4,7 +4,7 @@ import { expect, test } from '../support/guard'
 // #1823 (#1579 part 7a): the empty, loading and error states of the Overview, Work and the item page, at desktop and
 // phone widths. Each screen shows its main read through ReadStatus: "Loading…" until the first answer, and after a
 // failed read an alert with the server's message and "Retrying…" (the retry waits 30 s, longer than a step). The item
-// page has no empty state: a missing item is "does not exist", which item-page.spec.ts covers.
+// page has no empty list; its empty case is a missing item, which says "does not exist" with the way back to Work.
 // Partial data and the large dataset are #1824.
 
 const VIEWPORTS = [
@@ -32,10 +32,21 @@ const SCREENS = [
   },
 ] as const
 
-/** The page is never wider than the viewport, so nothing needs a sideways scroll. */
-async function expectNoPageScroll(page: Page): Promise<void> {
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
-  expect(overflow, 'horizontal page overflow in px').toBeLessThanOrEqual(0)
+/**
+ * Nothing needs a sideways scroll: neither the page nor main#main-content, which MainLayout makes its own scroller
+ * (overflow-y-auto inside an overflow-hidden frame), so wide content scrolls inside main and never widens the page.
+ * A missing main fails the check.
+ */
+async function expectNoSidewaysScroll(page: Page): Promise<void> {
+  const overflow = await page.evaluate(() => {
+    const main = document.getElementById('main-content')
+    return {
+      page: document.documentElement.scrollWidth - window.innerWidth,
+      main: main ? main.scrollWidth - main.clientWidth : Number.NaN,
+    }
+  })
+  expect(overflow.page, 'horizontal page overflow in px').toBeLessThanOrEqual(0)
+  expect(overflow.main, 'horizontal overflow inside main#main-content in px').toBeLessThanOrEqual(0)
 }
 
 /** Each screen at each width, as one step. A step ends with unrouteAll({ behavior: 'wait' }), so a handler still
@@ -63,7 +74,7 @@ test('@active each main screen says Loading… until its first answer, then show
       await expect(page.getByRole('heading', screen.loading).first()).toBeVisible()
       await expect(page.locator('main').getByText('Loading…', { exact: true })).toBeVisible()
       await expect(screen.data(page)).toHaveCount(0)
-      await expectNoPageScroll(page)
+      await expectNoSidewaysScroll(page)
       release()
       await expect(screen.data(page).first()).toBeVisible()
       await expect(page.locator('main').getByText('Loading…', { exact: true })).toHaveCount(0)
@@ -87,7 +98,7 @@ test('@active a failed main read shows the server message and Retrying…, and n
       await expect(screen.data(page)).toHaveCount(0)
       // The Overview keeps its Refresh control while the read fails.
       if (screen.name === 'Overview') await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
-      await expectNoPageScroll(page)
+      await expectNoSidewaysScroll(page)
       await page.unrouteAll({ behavior: 'wait' })
     })
   }
@@ -116,7 +127,7 @@ const NO_WORK = (body: Record<string, unknown>) => {
   Object.assign(body, { items: [], total: 0, has_more: false, next_cursor: null })
 }
 
-test('@active an empty factory says so on the Overview and the Work list, with a way on', async ({ page }) => {
+test('@active an empty factory says so on the Overview and the Work list, and a missing item says so, each with a way on', async ({ page, guard }) => {
   const [overview, work] = SCREENS
   // The Overview with no repositories, no teams and no work.
   const overviewRoutes: [RegExp, (route: Route) => Promise<void>][] = [
@@ -137,7 +148,7 @@ test('@active an empty factory says so on the Overview and the Work list, with a
     await expect(page.getByRole('link', { name: 'Add a repository', exact: true })).toHaveAttribute('href', '/repositories/new')
     await expect(page.locator('main').getByText('Nothing needs you right now.', { exact: true })).toBeVisible()
     await expect(page.locator('main').getByText('No teams to show.', { exact: true })).toBeVisible()
-    await expectNoPageScroll(page)
+    await expectNoSidewaysScroll(page)
     await page.unrouteAll({ behavior: 'wait' })
   })
 
@@ -148,7 +159,27 @@ test('@active an empty factory says so on the Overview and the Work list, with a
     await expect(page.locator('main').getByText(/^No work matches these filters\. Clear filters to inspect the whole\s+factory\.$/)).toBeVisible()
     await expect(page.locator('main').getByText(/0 loaded \/ 0 matching/)).toBeVisible()
     await expect(work.data(page)).toHaveCount(0)
-    await expectNoPageScroll(page)
+    await expectNoSidewaysScroll(page)
     await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // The item page has no empty list: an item that is not there says so once, with the way back to Work.
+  const missing = /\/api\/v1\/factory\/work-items\/99999$/
+  guard.expectStatus('GET', missing, 404)
+  // One load, then a resize: the guard fails a repeated request after a 4xx, and a 4xx read is not retried.
+  let loaded = false
+  await atEachWidth(page, 'Missing work item', async () => {
+    if (!loaded) {
+      const answered = page.waitForResponse(response => missing.test(response.url()) && response.status() === 404)
+      await page.goto('/work/99999')
+      await answered
+      loaded = true
+    }
+    const main = page.locator('main')
+    await expect(main.getByText('This work item does not exist.', { exact: true })).toHaveCount(1)
+    await expect(main.getByRole('link', { name: 'Back to Work', exact: true })).toHaveAttribute('href', '/work')
+    await expect(main.getByRole('heading', { name: /#\d+/ })).toHaveCount(0)
+    await expect(main).not.toContainText(/404|resource_not_found/)
+    await expectNoSidewaysScroll(page)
   })
 })
