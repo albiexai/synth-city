@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { TeamSummaries } from "@/features/agent-teams/TeamSummaryCard";
@@ -26,6 +27,15 @@ export function OverviewPage() {
     ready ? `factory/overview${query ? `?${query}` : ""}` : null,
   );
   const filtered = Boolean(query);
+  // The status line opens the Automation details and moves focus to their summary.
+  const [automationOpen, setAutomationOpen] = useState(false);
+  const [detailsAsked, setDetailsAsked] = useState(0);
+  const detailsSummary = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (detailsAsked === 0) return;
+    detailsSummary.current?.focus();
+    detailsSummary.current?.scrollIntoView?.({ block: "nearest" });
+  }, [detailsAsked]);
   // The same reads as the team cards below, so they add no request.
   const teamId = params.get("team_id");
   const presetList = useObservation<AgentTeamPresetListResponse>("agent-teams/presets");
@@ -124,11 +134,18 @@ export function OverviewPage() {
       </div>
       <FactoryFilters />
       <ReadStatus state={state} />
+      {state.data && (
+        <StatusLine
+          data={state.data}
+          teams={presetList.data ? presets.length : null}
+          detailsOpen={automationOpen}
+          onDetails={() => { setAutomationOpen(true); setDetailsAsked((count) => count + 1); }}
+        />
+      )}
       {/* Read only after the overview itself loaded, so a failing overview stays one request. */}
       {state.data && <OperationsFindings />}
       {state.data && (
         <>
-          <StatusLine data={state.data} teams={presetList.data ? presets.length : null} />
           {needsFailed && (
             <p role="alert" className="rounded-lg border border-destructive px-4 py-2.5 text-sm">
               Could not read what needs you for these filters. Refresh to try again.
@@ -146,8 +163,9 @@ export function OverviewPage() {
             />
           )}
           <ActiveWork query={query} viewAll={workLink(params, "open")} />
-          <details className={`${panel} space-y-2 py-3`}>
-            <summary className="cursor-pointer font-semibold">Automation details</summary>
+          <details id="automation-details" open={automationOpen} onToggle={(event) => setAutomationOpen(event.currentTarget.open)}
+            className={`${panel} space-y-2 py-3`}>
+            <summary ref={detailsSummary} className="cursor-pointer font-semibold">Automation details</summary>
             <p>
               Runtime {state.data.automation.runtime.mode.replaceAll("_", " ")}{" "}
               · scheduler {state.data.automation.runtime.scheduler_state}

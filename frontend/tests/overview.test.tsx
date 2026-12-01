@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OverviewPage } from '../src/features/factory/pages/OverviewPage'
 import { resetFactoryReads } from '../src/features/factory/reads'
@@ -213,6 +213,64 @@ describe('status sentence', () => { // invariant
     const details = screen.getByText('Automation details').closest('details')!
     expect(details).not.toHaveAttribute('open')
     expect(within(details).getByText(/Intake: /)).toBeInTheDocument()
+  })
+})
+
+describe('the status line warnings (#1795)', () => { // invariant
+  const runtime = overview.normal.response.automation.runtime
+  const one = { presets: [preset(1, 'A', true)], summaries: { 1: summary() } }
+
+  it('counts only the blocked repositories that are on, so the count is never above those that are on', async () => {
+    const cases: [Record<string, unknown>, RegExp | null, RegExp][] = [
+      [{ configured_scopes: 4, enabled_scopes: 2, paused_scopes: 2, intake_blocked_scopes: 3 }, /Intake is blocked for 1 of 2 repositories that are on\./, /Factory running/],
+      [{ configured_scopes: 1, enabled_scopes: 1, paused_scopes: 0, intake_blocked_scopes: 1 }, /Intake is blocked for 1 of 1 repository that is on\./, /Factory running/],
+      [{ configured_scopes: 3, enabled_scopes: 0, paused_scopes: 3, intake_blocked_scopes: 3 }, null, /Factory (idle and )?paused/],
+      [{ configured_scopes: 3, enabled_scopes: 2, paused_scopes: 1, intake_blocked_scopes: 1 }, null, /Factory running/],
+    ]
+    for (const [automation, warning, other] of cases) {
+      cleanup()
+      resetFactoryReads()
+      serve({ ...one, overview: overviewWith(automation) })
+      await open()
+      if (warning) {
+        const line = screen.getByText(warning).closest('div')!
+        expect(line).toHaveClass('border-amber-500/60')
+        expect(screen.queryByText(other)).not.toBeInTheDocument()
+      } else {
+        expect(screen.queryByText(/Intake is blocked for/)).not.toBeInTheDocument()
+        expect(screen.getByText(other)).toBeInTheDocument()
+      }
+    }
+  })
+
+  it('opens the Automation details from the amber line and moves focus to their summary', async () => {
+    serve({ ...one, overview: overviewWith({ configured_scopes: 2, enabled_scopes: 2, runtime: { ...runtime, scheduler_state: 'stopped' } }) })
+    await open()
+    const line = screen.getByText('The scheduler is stopped.').closest('div')!
+    expect(line).toHaveClass('border-amber-500/60')
+    const button = within(line).getByRole('button', { name: 'Automation details' })
+    const details = screen.getByText('Automation details', { selector: 'summary' }).closest('details')!
+    expect(button).toHaveAttribute('aria-controls', 'automation-details')
+    expect(button).toHaveAttribute('aria-expanded', 'false')
+    expect(details).not.toHaveAttribute('open')
+    fireEvent.click(button)
+    await waitFor(() => expect(details).toHaveAttribute('open'))
+    expect(button).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText('Automation details', { selector: 'summary' })).toHaveFocus()
+  })
+
+  it('keeps recovery-only and stopped before blocked intake, and offers no button when nothing is wrong', async () => {
+    serve({ ...one, overview: overviewWith({ configured_scopes: 3, enabled_scopes: 2, paused_scopes: 0, intake_blocked_scopes: 2,
+      runtime: { ...runtime, mode: 'recovery_only' } }) })
+    await open()
+    expect(screen.getByText('Recovery-only mode.').closest('p')).toHaveTextContent('Recovery-only mode. Synth City blocks normal intake.')
+    expect(screen.queryByText(/Intake is blocked for/)).not.toBeInTheDocument()
+    cleanup()
+    resetFactoryReads()
+    serve({ ...one, overview: overviewWith({}) })
+    await open()
+    expect(screen.queryByRole('button', { name: 'Automation details' })).not.toBeInTheDocument()
+    expect(screen.getByText('Automation details').closest('details')).not.toHaveAttribute('open')
   })
 })
 
