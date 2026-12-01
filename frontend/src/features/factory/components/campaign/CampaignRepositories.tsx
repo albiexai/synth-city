@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { SnapshotRepositoryBottleneck, SnapshotRepositoryRow } from "@/types/factory";
-import { panel } from "../styles";
+import { Section } from "./SectionShell";
 import type { ActorLabels } from "../../actorNames";
 import { BottleneckStageLabel } from "./Bottlenecks";
 import { SnapshotSampleValues } from "./SnapshotSample";
@@ -44,8 +44,7 @@ function TopBottleneck({ ranking, labels }: { ranking?: SnapshotRepositoryBottle
 export function CampaignRepositories({ rows, labels }: { rows?: SnapshotRepositoryRow[]; labels?: ActorLabels }) {
   if (!rows || rows.length < 2) return null;
   return (
-    <section className={`${panel} min-w-0`} aria-labelledby="campaign-repositories">
-      <h4 id="campaign-repositories" className="font-semibold">By repository</h4>
+    <Section id="campaign-repositories" title="By repository" summary={`${rows.length} repositories`}>
       <table role="table" aria-labelledby="campaign-repositories" className="w-full text-left text-sm max-md:block md:table-fixed">
         <thead className="hidden bg-muted/50 md:table-header-group">
           <tr>
@@ -68,6 +67,6 @@ export function CampaignRepositories({ rows, labels }: { rows?: SnapshotReposito
           ))}
         </tbody>
       </table>
-    </section>
+    </Section>
   );
 }

@@ -119,6 +119,22 @@ describe("the campaign page header", () => {
   })
 })
 
+describe("the sections", () => {
+  it("gives every section an h3 title outside its surface, and nests no card in a card", async () => {
+    open(page({ snapshot: snapshot({ time_went: timeWent() }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    const sections = [...document.querySelectorAll("section[aria-labelledby]")]
+    expect(sections.length).toBeGreaterThanOrEqual(6)
+    for (const section of sections) {
+      const title = within(section as HTMLElement).getAllByRole("heading", { level: 3 })[0]
+      expect(section.children[0].contains(title), `${title.textContent} sits in the header row`).toBe(true)
+    }
+    const nested = [...document.querySelectorAll(".bg-card")].filter((card) => card.parentElement?.closest(".bg-card"))
+    expect(nested.map((card) => card.textContent?.slice(0, 40))).toEqual([])
+  })
+})
+
 describe("where the time went", () => {
   const section = () => screen.findByRole("region", { name: "Where the time went" })
   const stageRow = (name: RegExp) => screen.getByRole("row", { name })

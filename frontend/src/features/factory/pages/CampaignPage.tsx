@@ -187,7 +187,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
   }
   if (!data) return <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>;
   return (
-    <div className="space-y-4">
+    <div className="space-y-7">
       <Header data={head} onRefresh={onRefresh} picker={around.picker} finish />
       {around.repository && <RepositoryNote repository={around.repository} />}
       {data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository" && <FinishPrompt />}

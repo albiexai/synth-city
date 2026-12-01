@@ -5,6 +5,7 @@ import { actorText, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import { formatPercent } from "./campaignFormat";
+import { Section } from "./SectionShell";
 
 const GROUPS = [
   { key: "waiting", label: "Waiting on someone", color: "bg-amber-500 dark:bg-amber-400" },
@@ -161,11 +162,7 @@ export function CampaignTimeWent({ time, labels }: { time?: SnapshotTimeWent | n
   const total = time?.total_seconds;
   const known = total != null && time?.coverage !== "unavailable";
   return (
-    <section aria-labelledby={heading} className="min-w-0 space-y-3 rounded-lg border bg-card p-3 sm:p-4">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h3 id={heading} className="text-lg font-semibold">Where the time went</h3>
-        <Link className={`text-sm ${anchor}`} to="/insights/audit">Audit log</Link>
-      </div>
+    <Section id={heading} title="Where the time went" summary={<Link className={anchor} to="/insights/audit">Audit log</Link>}>
       {known && time ? (
         <p className="text-sm text-muted-foreground">
           {time.items} {time.items === 1 ? "item" : "items"} · {time.attempts} {time.attempts === 1 ? "attempt" : "attempts"} · {duration(total)} of recorded item time
@@ -188,6 +185,6 @@ export function CampaignTimeWent({ time, labels }: { time?: SnapshotTimeWent | n
             : `Review asked for changes ${time.changes_required} ${time.changes_required === 1 ? "time" : "times"} in ${time.attempts} ${time.attempts === 1 ? "attempt" : "attempts"}.`}
         </p>
       )}
-    </section>
+    </Section>
   );
 }
