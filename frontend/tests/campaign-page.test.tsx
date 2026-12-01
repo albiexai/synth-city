@@ -1243,3 +1243,46 @@ describe("the campaign tabs", () => {
     expect(await screen.findByText(line)).toBeInTheDocument()
   })
 })
+
+// #1571 part 6: a project that is not Synth City, a campaign with no CI records and a campaign with one repository. The page
+// states what the snapshot has and nothing else: no empty section, no Repositories section for one repository, and no
+// repository, label, workflow, suite or language name of Synth City.
+describe("the campaign page for any project", () => {
+  const tizonia = (over: Record<string, unknown> = {}) => page({
+    campaign: { id: 41, selector: "milestone:1.0", status: "active", started_at: "2026-11-26T08:00:00", finished_at: null, team: null },
+    snapshot: snapshot({
+      repositories: [{ repo: "tizonia/tizonia", issues: 12, complete: true, reason: null }],
+      ci: {
+        observed_checks: metric("observed_checks", 30, { counting_unit: "check_run" }), item_time_share: metric("share", 0.3, { counting_unit: "fraction" }),
+        slowest_required_check: { repository: "tizonia/tizonia", app_id: 7, app_slug: "travis", check_name: "build (gcc 13, autotools)",
+          median_seconds: metric("median", 600, { counting_unit: "second" }), p85_seconds: metric("p85", 900, { counting_unit: "second" }),
+          queue_seconds: metric("queue", 20, { counting_unit: "second" }), runner_seconds: metric("runner", 5000, { counting_unit: "second" }) },
+        required_checks: [], non_required_checks: [], check_outcomes: [],
+        queue_under_load: { quiet_queue_seconds: metric("quiet", 5, { counting_unit: "second" }), loaded_queue_seconds: metric("loaded", 9, { counting_unit: "second" }) },
+      },
+      ...over,
+    }),
+  })
+  const MINE = /synth-city|synth_city|release:v4|Product CI gate|Rename old-name|Backend shard|Python|TypeScript|pytest|vitest/i
+  it.each([
+    ["a project that is not Synth City shows its own names only", {}, "build (gcc 13, autotools)", true],
+    ["no CI records say unknown, not zero, and leave no empty section", { ci: null }, "unknown · the snapshot has no CI measures", false],
+    ["one repository has no Repositories section", { repositories: [{ repo: "tizonia/tizonia", issues: 12, complete: true, reason: null }] }, null, false],
+  ] as [string, Record<string, unknown>, string | null, boolean][])("%s", async (_name, over, text, named) => {
+    cleanup()
+    resetFactoryReads()
+    open(tizonia(over))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    const body = document.querySelector("main")!.textContent ?? ""
+    if (text) expect(body).toContain(text)
+    if (named) expect(body).toContain("tizonia/tizonia")
+    expect(body).not.toMatch(MINE)
+    expect(screen.queryByRole("region", { name: "Repositories" })).not.toBeInTheDocument()
+    // No section is only a heading: each has text of its own beyond its title.
+    for (const section of document.querySelectorAll("main section[aria-labelledby]")) {
+      const heading = section.querySelector("h3")?.textContent ?? ""
+      expect((section.textContent ?? "").replace(heading, "").trim(), `the ${heading} section has content`).not.toBe("")
+    }
+  })
+})
