@@ -88,6 +88,12 @@ export function coverageLine(snapshot: CampaignSnapshot): string {
   return `Coverage: partial — ${parts}`;
 }
 
-export const CoverageLine = ({ snapshot }: { snapshot: CampaignSnapshot }) => (
-  <p className="text-sm font-medium">{coverageLine(snapshot)}</p>
+/** The coverage line. The Recording notice, when there is one, is its body: a summary that opens it (#1839). */
+export const CoverageLine = ({ snapshot, note }: { snapshot: CampaignSnapshot; note?: string | null }) => (
+  note ? (
+    <details className="text-sm">
+      <summary className="min-h-6 w-fit cursor-pointer font-medium">{coverageLine(snapshot)}</summary>
+      <p role="note" className="mt-2 rounded border p-3 wrap-anywhere">{note}</p>
+    </details>
+  ) : <p className="text-sm font-medium">{coverageLine(snapshot)}</p>
 );

@@ -53,6 +53,20 @@ test('@active Teams lists the seeded teams', async ({ page }) => {
   await expect(page.getByText('Quiet team').first()).toBeVisible()
 })
 
+test('@active a legacy Teams link keeps its query and fragment', async ({ page }) => {
+  await page.goto('/agent-teams?from=legacy#roster')
+  await expect(page).toHaveURL(/\/teams\?from=legacy#roster$/)
+  await expect(page.getByRole('heading', heading('Teams'))).toBeVisible()
+  await expect(page.getByText('Release crew').first()).toBeVisible()
+})
+
+test('@active an unmatched URL offers a way back to Overview', async ({ page }) => {
+  await page.goto('/unmatched-feature-map-route')
+  await expect(page.getByRole('heading', heading('Page not found'))).toBeVisible()
+  await page.getByRole('link', { name: 'Back to Overview' }).click()
+  await expect(page.getByRole('heading', heading('Overview'))).toBeVisible()
+})
+
 test('@active a team shows its eight members', async ({ page }) => {
   await page.goto('/teams/1?tab=roster')
   await expect(page.getByRole('heading', heading('Teams'))).toBeVisible()

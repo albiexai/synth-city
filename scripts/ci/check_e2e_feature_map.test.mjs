@@ -18,7 +18,7 @@ const activeSpecs = activeSpecPaths({ version: 1, journeys: [['chromium', active
 const validMap = {
   features: [{ key: 'items', specs: [active] }],
   routes: [{ key: '/items', specs: [active] }],
-  nativeSurfaces: [{ key: 'history', gap: 'History needs a seeded read flow.' }],
+  nativeSurfaces: [{ key: 'history', specs: [active] }],
 };
 
 function validate(map) {
@@ -74,14 +74,16 @@ test('requires named specs to exist and appear in the active journey manifest', 
   assert.throws(() => activeSpecPaths({ version: 1, journeys: [['chromium']] }), /Invalid spec file/);
 });
 
-test('accepts documented gaps and rejects empty coverage claims', () => {
+test('requires active specs on every entry and rejects gap fields', () => {
   assert.deepEqual(validate(validMap), []);
-  assert.deepEqual(validate({ ...validMap, nativeSurfaces: [{ key: 'history', specs: [active], gap: 'Read flow remains open.' }] }), []);
+  assert.deepEqual(validate({ ...validMap, nativeSurfaces: [{ key: 'history', specs: [active], gap: 'Read flow remains open.' }] }), [
+    'nativeSurfaces "history": unexpected entry field gap',
+  ]);
   assert.deepEqual(validate({ ...validMap, nativeSurfaces: [{ key: 'history', gap: ' ', specs: [] }] }), [
-    'nativeSurfaces "history": gap needs a description',
+    'nativeSurfaces "history": unexpected entry field gap',
     'nativeSurfaces "history": specs must be a nonempty list',
   ]);
   assert.deepEqual(validate({ ...validMap, nativeSurfaces: [{ key: 'history' }] }), [
-    'nativeSurfaces "history": add specs or describe a gap',
+    'nativeSurfaces "history": specs must be a nonempty list',
   ]);
 });
