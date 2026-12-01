@@ -79,6 +79,61 @@ async def test_preflight_returns_allowlisted_ready_checks(client, monkeypatch, t
     assert all(item["remedy"] for item in body["checks"].values())
 
 
+@pytest.mark.asyncio
+async def test_setup_opt_in_uses_observed_jobs_and_never_gates_readiness(client, monkeypatch, tmp_path):
+    from app.services.github_client import GithubClient
+
+    checkout = _init_checkout(tmp_path / "synthetic-repo")
+    monkeypatch.setattr(settings, "github_token", PRIVATE)
+    request_paths = []
+    actions_available = True
+
+    def github(request):
+        path = request.url.path.removeprefix("/repos/example/synthetic-repo")
+        request_paths.append(path)
+        if path == "":
+            return httpx.Response(200, json={"default_branch": "main", "language": "Python"})
+        if path == "/labels":
+            return httpx.Response(200, json=[{"name": "dispatch"}, {"name": "design"}])
+        if path == "/actions/runs":
+            assert request.url.params["branch"] == "main"
+            assert request.url.params["status"] == "completed"
+            if not actions_available:
+                return httpx.Response(403)
+            return httpx.Response(200, json={"workflow_runs": [{"id": 7, "workflow_id": 13, "name": "CI"}]})
+        assert path == "/actions/runs/7/jobs"
+        return httpx.Response(200, json={"jobs": [
+            {"name": "Unit tests", "conclusion": "success"},
+            {"name": "Google Test", "conclusion": "failure"},
+            {"name": "Build", "conclusion": "success"},
+            {"name": "Skipped tests", "conclusion": "skipped"},
+        ]})
+
+    body = {
+        "repo_owner": "example", "repo_name": "synthetic-repo", "repo_path": str(checkout),
+        "dispatch_label": "dispatch", "design_label": "design", "dispatch_auth_mode": "token",
+    }
+    async with httpx.AsyncClient(base_url="https://api.github.com", transport=httpx.MockTransport(github)) as upstream:
+        monkeypatch.setattr("app.api.v1.factory.github_client", GithubClient(http=upstream, token=PRIVATE))
+        regular = await client.post("/api/v1/factory/setup-preflight", json=body)
+        assert regular.json()["test_suite_suggestions"] == []
+        assert not any(path.startswith("/actions/") for path in request_paths)
+
+        requested = {**body, "include_suite_suggestions": True}
+        response = await client.post("/api/v1/factory/setup-preflight", json=requested)
+        assert response.status_code == 200
+        assert response.json()["status"] == "ready"
+        assert [(suite["workflow"], suite["job"], suite["detector"])
+                for suite in response.json()["test_suite_suggestions"]] == [
+                    ("CI", "Unit tests", "pytest"), ("CI", "Google Test", "google_test"),
+                ]
+
+        actions_available = False
+        unavailable = await client.post("/api/v1/factory/setup-preflight", json=requested)
+        assert unavailable.json()["status"] == "ready"
+        assert unavailable.json()["test_suite_suggestions"] == []
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_presence_map_and_host_guidance_are_safe(client, monkeypatch, tmp_path):

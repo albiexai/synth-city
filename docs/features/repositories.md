@@ -31,6 +31,17 @@ Select **Set up a repository** (`/repositories/new`) for a guided configuration.
 
 An uncertain create or launch result is reconciled from fresh reads; the page does not repeat the request. Overlap detection is advisory; it is not an atomic ownership guarantee across scopes. Host credential and label procedures remain in [Autonomous GitHub dispatch](/autonomy).
 
+## Test suites
+
+In a repository's scope settings, open **Labels and routing**, then edit **Test suites**. In guided setup, **Check access and labels** can find suggestions from recent GitHub Actions jobs and the repository's language. Select **Add suggested** to put one in the draft. You can edit or remove it before saving. Setup also accepts a manually entered suite.
+
+- Give each suite a unique name and enter its workflow and job names as GitHub reports them.
+- Use an optional report file glob, such as `**/junit*.xml`, and an artifact name glob to identify the relevant archive when a run uploads several.
+- For a source count, enter repository-relative source globs and choose a detector. Options include pytest, unittest, Jest, Vitest, Mocha, Playwright, Google Test, Catch2, Check, Go, Rust, JUnit and xUnit.
+- For a custom detector, use a line-start pattern such as `^\s*TEST_F\(`. The limit is 160 characters. Use literals, character classes and at most one `*`, `+` or `?`. An ending `$` is optional.
+
+Remove every entry and save to clear a scope's suite configuration. API updates preserve the current list when `test_suites` is omitted. Send `[]` to clear it. An empty list means no suites are configured.
+
 ## Review hold label and effort ceiling
 
 Open a repository in [Teams](/features/agent-teams) and select **Edit** in **Review hold and effort limit**. The dialog edits two settings:

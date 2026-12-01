@@ -506,6 +506,41 @@ describe("guided repository setup", () => {
     expect(screen.getByRole("button", { name: "Save configuration" })).toBeEnabled();
   });
 
+  it("adds a suggested suite only through explicit selection and saves its edits", async () => {
+    const team = teamFixture(false);
+    const suite = { name: "Unit tests", workflow: "CI", job: "Unit tests", detector: "pytest", source_globs: ["**/test_*.py"] };
+    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [team] });
+    mocks.apiClient.mockResolvedValue({
+      status: "ready", observed_at: "2026-10-05T00:00:00Z", checks: {},
+      test_suite_suggestions: [suite],
+    });
+    mocks.createTeamGithubScope.mockImplementation(async (presetId, input) => ({ ...input, id: 55, preset_id: presetId }));
+    render(<MemoryRouter initialEntries={["/repositories/new?team_id=12"]}><RepositorySetupPage /></MemoryRouter>);
+
+    await waitFor(() => expect(mocks.fetchAgentTeamPresets).toHaveBeenCalled());
+    fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
+    fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
+    fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
+    await screen.findByText(/Current result/);
+    expect(JSON.parse(mocks.apiClient.mock.calls[0][1].body).include_suite_suggestions).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Continue to configuration" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Skip optional steps" }));
+
+    expect(screen.queryByLabelText("Suite name")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Add suggested Unit tests" }));
+    expect(screen.getByLabelText("Suite name")).toHaveValue("Unit tests");
+    fireEvent.change(screen.getByLabelText("Suite name"), { target: { value: "Python unit" } });
+    fireEvent.click(screen.getByLabelText(/Save configuration only/));
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+
+    await screen.findByRole("heading", { name: "Saved configuration" });
+    expect(mocks.createTeamGithubScope).toHaveBeenCalledWith(12, expect.objectContaining({
+      test_suites: [{ ...suite, name: "Python unit", report_glob: null, artifact_glob: null, source_regex: null }],
+    }), expect.any(String));
+  });
+
   async function runDraftToSavedSetup() {
     fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
     fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });

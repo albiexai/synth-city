@@ -279,6 +279,8 @@ class TeamGithubScope(Base):
     merge_policy: Mapped[str] = mapped_column(String, default="human", nullable=False)
     review_hold_label: Mapped[str | None] = mapped_column(String, nullable=True)
     delivery_policy: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}", nullable=False)
+    # Legacy seeds can omit optional suite configuration. The scope API exposes an empty list in that case.
+    test_suites: Mapped[list[dict] | None] = mapped_column(JSON, default=list, server_default="[]")
     delivery_policy_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     max_approval_rounds: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     max_concurrent_dispatched: Mapped[int] = mapped_column(Integer, default=3, nullable=False)

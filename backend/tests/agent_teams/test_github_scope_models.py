@@ -102,6 +102,68 @@ def test_scope_create_and_patch_share_setting_bounds():
             TeamGithubScopeUpdate(**{field: invalid})
 
 
+@pytest.mark.asyncio
+async def test_repository_suite_settings_round_trip_omit_and_clear(db):
+    from app.api.v1.agent_teams import _apply_scope_create, _scope_response
+
+    preset = AgentTeamPreset(name="CI configuration")
+    db.add(preset)
+    await db.flush()
+    scope = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="r", repo_path="/tmp/r")
+    db.add(scope)
+    await db.commit()
+    assert _scope_response(scope).test_suites == []
+
+    suite = {
+        "name": "Native tests", "workflow": "CMake", "job": "Google Test",
+        "report_glob": "**/junit*.xml", "artifact_glob": "ctest-*",
+        "source_globs": ["tests/**/*.cpp"], "detector": "google_test", "source_regex": None,
+    }
+    create = TeamGithubScopeCreate(repo_owner="o", repo_name="r", repo_path="/tmp/r", test_suites=[suite])
+    _apply_scope_create(scope, create, normalized_repo_path="/tmp/r")
+    await db.commit()
+    await db.refresh(scope)
+    assert _scope_response(scope).model_dump()["test_suites"] == [suite]
+
+    _apply_scope_create(scope, TeamGithubScopeUpdate(max_concurrent_dispatched=1))
+    await db.commit()
+    assert _scope_response(scope).model_dump()["test_suites"] == [suite]
+    _apply_scope_create(scope, TeamGithubScopeUpdate(test_suites=[]))
+    await db.commit()
+    await db.refresh(scope)
+    assert _scope_response(scope).test_suites == []
+
+    await db.execute(text("UPDATE team_github_scopes SET test_suites = NULL WHERE id = :id"), {"id": scope.id})
+    await db.commit()
+    await db.refresh(scope)
+    assert _scope_response(scope).test_suites == []
+
+
+def test_suite_settings_validate_globs_names_and_bounded_regex():
+    from app.models.repository_test_suites import compile_source_regex
+
+    suite = {
+        "name": "Native tests", "workflow": "CMake", "job": "Test",
+        "source_globs": ["tests/**/*.cc"], "detector": "regex", "source_regex": r"^\s*TEST_F\(",
+    }
+    patch = TeamGithubScopeUpdate(test_suites=[suite])
+    matcher = compile_source_regex(patch.test_suites[0].source_regex)
+    assert matcher.match("  TEST_F(Fixture, Example) {")
+    assert matcher.match("// TEST_F(Fixture, Example) {") is None
+    for invalid in (
+        None,
+        [suite, {**suite, "name": "native tests"}],
+        [{**suite, "source_regex": "TEST"}],
+        [{**suite, "source_regex": "^" + "x" * 160}],
+        [{**suite, "source_regex": r"^\s*TEST_.*"}],
+        [{**suite, "source_regex": r"^(TEST|CHECK)"}],
+        [{**suite, "source_globs": ["../tests/*"]}],
+        [{**suite, "artifact_glob": "ctest-*"}],
+    ):
+        with pytest.raises(ValidationError):
+            TeamGithubScopeUpdate(test_suites=invalid)
+
+
 def test_continuation_policy_rejects_invalid_caps():
     with pytest.raises(ValidationError):
         TeamGithubContinuationPolicyUpdate(
@@ -284,6 +346,7 @@ async def test_compat_migration_adds_new_columns_to_legacy_db():
         ))
         await conn.execute(text("CREATE TABLE github_work_items (id INTEGER PRIMARY KEY AUTOINCREMENT)"))
         await conn.execute(text("CREATE TABLE team_github_scopes (id INTEGER PRIMARY KEY AUTOINCREMENT)"))
+        await conn.execute(text("INSERT INTO team_github_scopes DEFAULT VALUES"))
     async with engine.connect() as conn:
         await _run_sqlite_compat_migrations(conn)
     async with engine.connect() as conn:
@@ -291,6 +354,7 @@ async def test_compat_migration_adds_new_columns_to_legacy_db():
         slot_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(agent_team_slots)"))).fetchall()}
         work_item_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(github_work_items)"))).fetchall()}
         scope_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(team_github_scopes)"))).fetchall()}
+        assert (await conn.execute(text("SELECT test_suites FROM team_github_scopes"))).scalar_one() == "[]"
     assert "autonomy_enabled" in preset_cols
     assert "area_labels" in slot_cols
     assert "expertise" in slot_cols

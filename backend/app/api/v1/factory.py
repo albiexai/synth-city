@@ -1,5 +1,6 @@
 """Local observational delivery reads; legacy protected remedies stay separate."""
 import asyncio
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ from app.api.v1.deps import operator_audit_actor, operator_write_context, requir
 from app.config import settings
 from app.models import factory_schemas as wire
 from app.models.database import Campaign
+from app.models.repository_test_suites import RepositoryTestSuite, TestDetector
 from app.models.schemas import (
     FactoryReviewAcceptanceDeclaration, SetupPreflightRequest, SetupPreflightResponse,
     SetupPreflightCheck,
@@ -77,6 +79,55 @@ def _github_rate_limited(exc: httpx.HTTPStatusError) -> bool:
     message = body.get("message", "") if isinstance(body, dict) else ""
     message = message.casefold() if isinstance(message, str) else ""
     return "rate limit" in message or "secondary rate" in message
+
+
+_FRAMEWORK_SIGNALS: tuple[tuple[str, TestDetector], ...] = (
+    (r"\bpytest\b", "pytest"), (r"\bunittest\b", "unittest"),
+    (r"\bplaywright\b", "playwright"), (r"\b(?:jest|vitest|mocha)\b", "javascript"),
+    (r"\b(?:gtest|google[ -]test)\b", "google_test"), (r"\bcatch2\b", "catch2"),
+    (r"\bgo test\b", "go"), (r"\bcargo test\b", "rust"),
+    (r"\bjunit\b", "junit"), (r"\bxunit\b", "xunit"),
+)
+_LANGUAGE_SIGNALS: dict[str, TestDetector] = {
+    "python": "pytest", "javascript": "javascript", "typescript": "javascript",
+    "go": "go", "rust": "rust", "java": "junit",
+}
+_SOURCE_GLOBS: dict[TestDetector, list[str]] = {
+    "pytest": ["**/test_*.py", "**/*_test.py"], "unittest": ["**/test_*.py"],
+    "javascript": ["**/*.test.*", "**/*.spec.*"], "playwright": ["**/*.spec.*"],
+    "google_test": ["**/*test*.cc", "**/*test*.cpp"], "catch2": ["**/*test*.cpp"],
+    "go": ["**/*_test.go"], "rust": ["**/*.rs"], "junit": ["**/*Test.java"],
+    "xunit": ["**/*Tests.cs"],
+}
+
+
+def _test_suite_suggestions(
+    jobs: list[tuple[str, str]], language: str,
+) -> list[RepositoryTestSuite]:
+    suggestions: list[RepositoryTestSuite] = []
+    observed: set[tuple[str, str]] = set()
+    for workflow, job in jobs:
+        workflow, job = workflow.strip(), job.strip()
+        key = workflow, job
+        if key in observed or not (1 <= len(workflow) <= 255 and 1 <= len(job) <= 255):
+            continue
+        observed.add(key)
+        detector = next((
+            name for pattern, name in _FRAMEWORK_SIGNALS if re.search(pattern, job, re.IGNORECASE)
+        ), None)
+        if detector is None and not re.search(r"\b(?:tests?|testing|ctest|specs?|e2e|end.to.end)\b", job, re.IGNORECASE):
+            continue
+        if detector is None:
+            detector = next((
+                name for pattern, name in _FRAMEWORK_SIGNALS if re.search(pattern, workflow, re.IGNORECASE)
+            ), _LANGUAGE_SIGNALS.get(language.casefold()))
+        suggestions.append(RepositoryTestSuite(
+            name=job, workflow=workflow, job=job, detector=detector,
+            source_globs=_SOURCE_GLOBS.get(detector, []) if detector else [],
+        ))
+        if len(suggestions) == 12:
+            break
+    return suggestions
 
 
 @router.post("/setup-preflight", response_model=SetupPreflightResponse)
@@ -299,6 +350,20 @@ async def setup_preflight(
         "Apply the documented backend restart when settings change, then repeat this check.",
         "Create missing labels on GitHub, then repeat this check.",
     ]
+    suggestions: list[RepositoryTestSuite] = []
+    if request.include_suite_suggestions and repository_info and checks["base_branch"].status == "ready":
+        branch = (repository_info.get("default_branch") if request.base_ref == "origin/HEAD"
+                  else request.base_ref.removeprefix("origin/"))
+        if isinstance(branch, str) and branch:
+            try:
+                jobs = await asyncio.wait_for(
+                    github_client.sample_workflow_jobs(request.repo_owner, request.repo_name, branch),
+                    timeout=4.0,
+                )
+            except (TimeoutError, httpx.HTTPError, GithubClientResponseError):
+                jobs = []
+            language = repository_info.get("language")
+            suggestions = _test_suite_suggestions(jobs, language if isinstance(language, str) else "")
     return SetupPreflightResponse(
         status=status,
         observed_at=checked_at,
@@ -306,6 +371,7 @@ async def setup_preflight(
         checks=checks,
         configuration_presence=configuration_presence,
         host_guidance=host_guidance,
+        test_suite_suggestions=suggestions,
     )
 
 

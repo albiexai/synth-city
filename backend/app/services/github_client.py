@@ -8,6 +8,7 @@ enforce that with a read-only token rather than relying on this module.
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import re
 from time import monotonic
@@ -684,6 +685,53 @@ class GithubClient:
             )
             response.raise_for_status()
             return self._json_object(response, "repository")
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def sample_workflow_jobs(
+        self, owner: str, repo: str, branch: str,
+    ) -> list[tuple[str, str]]:
+        """Observe a small job-name sample for optional setup suggestions."""
+        client = self._client()
+        prefix = f"/repos/{owner}/{repo}/actions"
+
+        async def sample(endpoint: str, key: str, params: dict[str, int | str]) -> list:
+            response = await client.get(endpoint, params=params, headers=self._headers())
+            response.raise_for_status()
+            self._require_expected_response(response, endpoint=endpoint, label="workflow sample")
+            values = self._json_object(response, "workflow sample").get(key)
+            if not isinstance(values, list):
+                raise GithubClientResponseError("GitHub workflow sample was not a list")
+            return values
+
+        try:
+            runs = await sample(f"{prefix}/runs", "workflow_runs", {
+                "branch": branch, "status": "completed", "per_page": 12,
+            })
+            workflows: dict[int, tuple[int, str]] = {}
+            for run in runs[:12]:
+                if not isinstance(run, dict):
+                    continue
+                run_id, workflow_id, name = run.get("id"), run.get("workflow_id"), run.get("name")
+                if type(run_id) is int and run_id > 0 and type(workflow_id) is int and isinstance(name, str):
+                    workflows.setdefault(workflow_id, (run_id, name))
+                if len(workflows) == 4:
+                    break
+            sources = list(workflows.values())
+            job_pages = await asyncio.gather(
+                *(sample(f"{prefix}/runs/{run_id}/jobs", "jobs", {"per_page": 50})
+                  for run_id, _ in sources),
+                return_exceptions=True,
+            )
+            return [
+                (workflow, job["name"])
+                for (_, workflow), jobs in zip(sources, job_pages, strict=True)
+                if isinstance(jobs, list)
+                for job in jobs[:50]
+                if isinstance(job, dict) and isinstance(job.get("name"), str)
+                and job.get("conclusion") in ("success", "failure")
+            ]
         finally:
             if self._http is None:
                 await client.aclose()
