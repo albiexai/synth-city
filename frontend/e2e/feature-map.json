@@ -13,7 +13,7 @@
     {"key":"hooks","specs":["settings/hooks.spec.ts"]},
     {"key":"mcp","specs":["settings/mcp.spec.ts"]},
     {"key":"memory","specs":["settings/memory.spec.ts"]},
-    {"key":"native-settings","specs":["lane-f/navigation.spec.ts","lane-f/harness-page.spec.ts"],"gap":"Exercise the primary flows for the native surfaces listed below."},
+    {"key":"native-settings","specs":["lane-f/navigation.spec.ts","lane-f/harness-page.spec.ts","settings/agents.spec.ts","settings/backup.spec.ts","settings/commands.spec.ts","settings/config.spec.ts","settings/context.spec.ts","settings/hooks.spec.ts","settings/mcp.spec.ts","settings/memory.spec.ts","settings/output-styles.spec.ts","settings/permissions.spec.ts","settings/plans.spec.ts","settings/plugins.spec.ts","settings/skills.spec.ts","settings/statusline.spec.ts","settings/usage.spec.ts","workflows/sessions.spec.ts"]},
     {"key":"output-styles","specs":["settings/output-styles.spec.ts"]},
     {"key":"permissions","specs":["settings/permissions.spec.ts"]},
     {"key":"plans","specs":["settings/plans.spec.ts"]},
@@ -40,7 +40,7 @@
     {"key":"/context","specs":["settings/context.spec.ts"]},
     {"key":"/harnesses","specs":["lane-f/harness-list.spec.ts","lane-f/loading.spec.ts"]},
     {"key":"/harnesses/:providerId","specs":["lane-f/harness-list.spec.ts","lane-f/harness-page.spec.ts","lane-d/harness-mail-setup.spec.ts"]},
-    {"key":"/harnesses/:providerId/:surface","specs":["lane-f/navigation.spec.ts","g0/routes.spec.ts"],"gap":"Exercise the primary flows for the native surfaces listed below."},
+    {"key":"/harnesses/:providerId/:surface","specs":["lane-f/navigation.spec.ts","g0/routes.spec.ts","settings/agents.spec.ts","settings/backup.spec.ts","settings/commands.spec.ts","settings/config.spec.ts","settings/context.spec.ts","settings/hooks.spec.ts","settings/mcp.spec.ts","settings/memory.spec.ts","settings/output-styles.spec.ts","settings/permissions.spec.ts","settings/plans.spec.ts","settings/plugins.spec.ts","settings/skills.spec.ts","settings/statusline.spec.ts","settings/usage.spec.ts","workflows/sessions.spec.ts"]},
     {"key":"/harnesses/:providerId/plans/:filename","specs":["settings/plans.spec.ts"]},
     {"key":"/harnesses/:providerId/sessions/:projectFolder/:sessionId","specs":["workflows/sessions.spec.ts"]},
     {"key":"/harnesses/:providerId/summary","specs":["lane-f/harness-page.spec.ts"]},
@@ -88,7 +88,7 @@
     {"key":"sessions","specs":["lane-f/navigation.spec.ts","workflows/sessions.spec.ts"]},
     {"key":"skills","specs":["lane-f/navigation.spec.ts","settings/skills.spec.ts"]},
     {"key":"statusline","specs":["lane-f/navigation.spec.ts","settings/statusline.spec.ts"]},
-    {"key":"summary","specs":["lane-f/harness-page.spec.ts"],"gap":"Exercise the seeded summary data and its read error."},
+    {"key":"summary","specs":["lane-f/harness-page.spec.ts"]},
     {"key":"usage","specs":["lane-f/navigation.spec.ts","settings/usage.spec.ts"]}
   ]
 }
