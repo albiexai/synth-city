@@ -301,6 +301,76 @@ async def test_unattributed_evidence_is_unknown_with_its_reason(db, world):
     assert "waiting: unattributed_evidence" in went.unknown_reasons
 
 
+# #1564: the unaccounted time by reason
+async def _unproven_request(db, item, created, decided):
+    """An approval request under a nonce that names no attempt: the item's own evidence, unattributed."""
+    for member in (60, 61):  # the request's leader and owner Mail identities
+        if await db.get(MailTeamMember, member) is None:
+            db.add(MailTeamMember(id=member, identity_key=f"m{member}", repo_id="r", repo_path="/r", repo_name="r",
+                                  display_name=f"M{member}"))
+    await db.flush()
+    db.add(GithubApprovalRequest(
+        work_item_id=item.id, request_kind="initial_plan", dispatch_nonce="nonce-unknown", approval_round=1,
+        owner_member_id=61, leader_member_id=60, request_fingerprint=f"fp-unknown-{created}", status="approved",
+        created_at=_m(created), decided_at=_m(decided)))
+    await db.flush()
+
+
+async def test_the_items_own_evidence_explains_its_unaccounted_time_and_a_team_wait_never_does(db, world):
+    await _recording(db)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 0, launch=a.launch_id)
+    await _unproven_request(db, a, 10, 30)
+    await audit.record_event(  # a team wait no attempt could take: bound to no item
+        db, event_kind="mail_wait_started", source="test", occurred_at=_m(40), fact_time=_m(40),
+        actor=audit.derive_actor(actor_kind="system"), team_preset_id=world.team,
+        after_values={"owner_member_id": 999, "awaited_member_id": 60}, operation_id="mail_wait_started:message:1",
+        action_outcome="applied")
+    went = (await _build(db, world, [10])).time_went
+    assert (went.total_seconds, went.unaccounted_seconds) == (180 * MIN, 180 * MIN)
+    assert went.unaccounted_by_reason == {"attempt_unproven": 20 * MIN, "no_recorded_interval": 160 * MIN}
+    assert sum(went.groups.values()) + sum(went.unaccounted_by_reason.values()) == went.total_seconds
+    # The team wait stays counted, with its reason, but explains none of the item's time.
+    assert went.unattributed == 2
+    assert {"attempt_unproven", "no_open_attempt"} <= set(went.unknown_reasons)
+
+
+async def test_time_before_a_recorder_started_is_unaccounted_because_it_was_not_recording(db, world):
+    await _marker(db, MARKER)
+    db.add(CampaignUpgradeCoverage(id=1, started_at=_m(20)))  # decision waits recorded from 20 minutes in
+    db.add(GithubCheckRunHistoryCoverage(id=1, started_at=T0 - timedelta(days=3)))
+    await db.flush()
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 0, launch=a.launch_id)
+    went = (await _build(db, world, [10])).time_went
+    assert went.group_coverage["waiting"] == "partial"
+    assert went.unaccounted_by_reason == {
+        "decision_waits: recording_started_late": 20 * MIN, "no_recorded_interval": 160 * MIN}
+
+
+async def test_a_recompute_of_an_earlier_frozen_version_keeps_its_cutoff_and_adds_the_breakdown(db, world):
+    """#1531: a recompute measures to version 1's cutoff; under v16 it carries the unaccounted time by reason."""
+    await _two_items(db, world)
+    snapshot = await _build(db, world, [10, 11, 12])
+    old = snapshot.model_dump(mode="json")
+    old["time_went"].pop("unaccounted_by_reason")
+    old["calculation_version"] = "campaign-snapshot-v15"
+    campaign = await campaigns.current(db, world.team)
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v15",
+                            payload=old, created_by="operator"))
+    await db.commit()
+    labelled = [_issue("a1", number, state="closed") for number in (10, 11, 12)]
+    again = await snapshots.recompute(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR)
+    rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
+                             .order_by(CampaignSnapshot.version))).all()
+    assert [(row.version, row.calculation_version) for row in rows] == [
+        (1, "campaign-snapshot-v15"), (2, "campaign-snapshot-v16")]
+    assert rows[0].payload == old
+    assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
+    reasons = rows[1].payload["time_went"]["unaccounted_by_reason"]
+    assert reasons and sum(reasons.values()) == rows[1].payload["time_went"]["unaccounted_seconds"]
+
+
 async def test_check_runs_recorded_too_late_make_the_section_partial(db, world):
     await _recording(db, checks=False)
     a = await _item(db, world, 10, nonce="nonce-a", launch=True)

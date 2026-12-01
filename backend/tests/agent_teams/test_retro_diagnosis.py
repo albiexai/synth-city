@@ -549,9 +549,9 @@ def test_a_frozen_v8_stage_without_a_diagnosis_reads_back_as_none():
     assert all(stage.diagnosis is None for stage in restored.whole_campaign.stages)
 
 
-def test_the_calculation_version_is_v15():
-    # v15 (#1765): exact-head commit status timing and CI source provenance.
-    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v15"
+def test_the_calculation_version_is_v16():
+    # v16 (#1564): the unaccounted time by reason. v15 (#1765): exact-head commit status timing and CI source provenance.
+    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v16"
 
 
 from tests.agent_teams.test_campaign_record import _issue, db, world  # noqa: F401  (fixtures)
