@@ -62,7 +62,7 @@ async def final_for(db, campaign):
 
 
 @pytest.mark.invariant
-async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team, client, github, live_member):
+async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team, client, github, live_member, page):
     campaign = team.campaign
     actor_token = "fixture-finish-supervisor-token"
     team.actor.token_hash = sha256(actor_token.encode()).hexdigest()
@@ -86,6 +86,15 @@ async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team,
     assert inbox.status_code == 200, inbox.text
     request, = inbox.json()
     assert (request["id"], request["kind"], request["request_status"]) == (supervisor_id, "context_request", "pending")
+    request_path = f"/api/v1/external/agent-mail/requests/{supervisor_id}"
+    receipt = await client.post(f"{request_path}/actor-ack", headers=actor_headers)
+    assert receipt.status_code == 200, receipt.text
+    assert (receipt.json()["request_status"], receipt.json()["answered"]) == ("pending", False)
+    status = await client.get(f"{request_path}/status", headers=actor_headers)
+    assert status.status_code == 200, status.text
+    assert (status.json()["request_status"], status.json()["answered"]) == ("pending", False)
+    views = (await page(campaign))["finishing"]["views"]
+    assert next(view["status"] for view in views if view["role"] == "supervisor") == "pending"
     with pytest.raises(PermissionError, match="thread_not_authorized"):
         await agent_mail_service.require_member_thread(db, supervisor_id, team.leader.id)
     assert (await db.get(MailMessage, prior.id, populate_existing=True)).request_status == "superseded"
@@ -97,8 +106,13 @@ async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team,
     reply_path = f"/api/v1/external/agent-mail/threads/{supervisor_id}/replies"
     reply = await client.post(reply_path, headers=actor_headers, json={"body_markdown": "Process view."})
     assert reply.status_code == 200, reply.text
+    receipt = await client.post(f"{request_path}/actor-ack", headers=actor_headers)
+    assert receipt.status_code == 200, receipt.text
+    assert (receipt.json()["request_status"], receipt.json()["answered"]) == ("answered", True)
     inbox = await client.get(inbox_path, headers=actor_headers)
     assert inbox.status_code == 200 and inbox.json()[0]["request_status"] == "answered"
+    views = (await page(campaign))["finishing"]["views"]
+    assert next(view["status"] for view in views if view["role"] == "supervisor") == "answered"
     assert await finish.advance(db, campaign.id) is None
     await _answer(db, keys[f"member:{team.v2.id}"], team.v2)
     assert await finish.advance(db, campaign.id) is not None
