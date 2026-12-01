@@ -10,24 +10,28 @@ import { BOTTLENECK_EVIDENCE_LABEL, readAskQuestion } from "../../campaignAskEvi
 import type { AskRole } from "./AskDialog";
 import { ASK_ROLE, STALE_NOTICE } from "./campaignFormat";
 
-// #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent shows
-// its latest ask, its reply marked as judgement, whether a newer snapshot version exists (stale), and its lesson. Unknown is never
-// "current". The list holds only the
-// asks that the read returned: a request that a finished campaign sealed unanswered is not in it (its outcome is in Lessons).
+// #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent. It lists
+// every ask of that agent, newest first (#1575): the Director's questions and the finish lesson requests. Each ask shows its
+// reply marked as judgement, whether a newer snapshot version exists (stale), and its lesson. Unknown is never "current".
+// A request that the finish or the freeze closed without a reply stays in the list, as closed.
 
 const RANK = { leader: 0, supervisor: 1, verifier: 2 } as const;
 const title = (ask: CampaignAsk) => `${ask.role === "verifier" ? ask.agent_label : ASK_ROLE[ask.role]}'s view`;
 const words = (code: string) => code.replaceAll("_", " ");
 
-/** The latest ask of each agent, ordered Leader, Supervisor, then verifiers by label. */
-function latestAsks(asks: CampaignAsk[]): CampaignAsk[] {
-  const latest = new Map<string, CampaignAsk>();
-  for (const ask of asks) {
-    const kept = latest.get(ask.agent_key);
-    if (!kept || ask.created_at > kept.created_at || (ask.created_at === kept.created_at && ask.id > kept.id)) latest.set(ask.agent_key, ask);
-  }
-  return [...latest.values()].sort((a, b) => RANK[a.role] - RANK[b.role] || a.agent_label.localeCompare(b.agent_label));
+const newestFirst = (a: CampaignAsk, b: CampaignAsk) => (a.created_at === b.created_at ? b.id - a.id : a.created_at < b.created_at ? 1 : -1);
+
+/** The asks of each agent, newest first, with the agents ordered Leader, Supervisor, then verifiers by label. */
+function groupAsks(asks: CampaignAsk[]): CampaignAsk[][] {
+  const groups = new Map<string, CampaignAsk[]>();
+  for (const ask of asks) groups.set(ask.agent_key, [...(groups.get(ask.agent_key) ?? []), ask]);
+  return [...groups.values()].map((group) => group.sort(newestFirst))
+    .sort((a, b) => RANK[a[0].role] - RANK[b[0].role] || a[0].agent_label.localeCompare(b[0].agent_label));
 }
+
+/** The request's own status. A closed request with a late reply keeps the reply, and stays closed. */
+const statusText = (ask: CampaignAsk) => ask.status === "answered" ? "Answered"
+  : ask.status === "superseded" ? (ask.reply ? "Closed · replied later" : "Closed without a reply") : "Open · waiting for a reply";
 
 function Staleness({ ask }: { ask: CampaignAsk }) {
   if (ask.state === "unknown" || ask.stale === null) {
@@ -45,13 +49,15 @@ function Staleness({ ask }: { ask: CampaignAsk }) {
   );
 }
 
-function Card({ ask, action }: { ask: CampaignAsk; action?: ReactNode }) {
+const KIND = { director: "Your question", finish: "Finish lesson" } as const;
+
+function AskBlock({ ask }: { ask: CampaignAsk }) {
   const { evidence, question } = readAskQuestion(ask.director_question);
   return (
-    <article aria-label={title(ask)} className="min-w-0 space-y-2 rounded border p-3 text-sm">
+    <div className="min-w-0 space-y-2">
       <div className="flex flex-wrap items-center gap-2">
-        <h5 className="font-medium wrap-anywhere">{title(ask)}</h5>
-        <span className="rounded border px-2 text-xs">{ask.status === "answered" ? "Answered" : "Open · waiting for a reply"}</span>
+        <span className="rounded border px-2 text-xs font-medium">{KIND[ask.kind ?? "director"]}</span>
+        <span className="rounded border px-2 text-xs">{statusText(ask)}</span>
         {ask.reply && <span className="rounded border px-2 text-xs">Judgement</span>}
       </div>
       <p className="text-muted-foreground wrap-anywhere">
@@ -65,6 +71,9 @@ function Card({ ask, action }: { ask: CampaignAsk; action?: ReactNode }) {
         </section>
       )}
       <div className="text-muted-foreground"><Staleness ask={ask} /></div>
+      {ask.role_question && (
+        <p className="whitespace-pre-wrap wrap-anywhere"><span className="font-medium">Question: </span>{ask.role_question}</p>
+      )}
       {question && (
         <p className="whitespace-pre-wrap wrap-anywhere"><span className="font-medium">Director's question: </span>{question}</p>
       )}
@@ -80,6 +89,18 @@ function Card({ ask, action }: { ask: CampaignAsk; action?: ReactNode }) {
           <p className="whitespace-pre-wrap wrap-anywhere">{ask.lesson.text}</p>
         </div>
       )}
+    </div>
+  );
+}
+
+/** One agent: all its asks, newest first. The buttons belong to the newest ask. */
+function Card({ asks, action }: { asks: CampaignAsk[]; action?: ReactNode }) {
+  return (
+    <article aria-label={title(asks[0])} className="min-w-0 space-y-3 rounded border p-3 text-sm">
+      <h5 className="font-medium wrap-anywhere">{title(asks[0])}</h5>
+      {asks.map((ask, index) => (
+        <div key={ask.id} className={index === 0 ? "min-w-0" : "min-w-0 border-t pt-3"}><AskBlock ask={ask} /></div>
+      ))}
       {action}
     </article>
   );
@@ -99,7 +120,7 @@ function LessonButton({ ask, onLesson }: { ask: CampaignAsk; onLesson: (ask: Cam
   return <Button variant="outline" size="sm" className="min-h-11" onClick={() => onLesson(ask)}>Record a lesson…</Button>;
 }
 
-type Row = { rank: number; label: string; ask?: CampaignAsk; role: AskRole; verifier?: Verifier };
+type Row = { rank: number; label: string; ask?: CampaignAsk; asks?: CampaignAsk[]; role: AskRole; verifier?: Verifier }; // ask: the newest
 
 export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, supervisor = false, verifiers = [] }: {
   state: ReadState<unknown>; onRetry: () => void; wholeCampaign: boolean; onAsk?: (role: AskRole, verifier?: Verifier) => void;
@@ -109,7 +130,7 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, sup
   // With Ask on, an agent that was not asked yet has a row too. Without it, an empty list says that nothing is available.
   // Design section 6: the Supervisor only for a team with a binding. A verifier only while the roster lists it. A card of an asked verifier stays readable either way.
   const rows: Row[] = asks === null ? [] : [
-    ...latestAsks(asks).map((ask): Row => ({ rank: RANK[ask.role], label: ask.agent_label, ask, role: ask.role,
+    ...groupAsks(asks).map(([ask, ...older]): Row => ({ rank: RANK[ask.role], label: ask.agent_label, ask, asks: [ask, ...older], role: ask.role,
       verifier: ask.role === "verifier" ? verifiers?.find((v) => `member:${v.memberId}` === ask.agent_key) : undefined })),
     ...(onAsk ? (["leader", "supervisor"] as const).filter((role) => (role === "leader" || supervisor) && !asks.some((ask) => ask.role === role))
       .map((role): Row => ({ rank: RANK[role], label: "", role })) : []),
@@ -141,13 +162,13 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, sup
             <p className="text-sm text-muted-foreground">No asks are available to display.</p>
           ) : (
             <div className="grid min-w-0 gap-3 md:grid-cols-2">
-              {rows.map(({ ask, role, verifier }) => {
+              {rows.map(({ ask, asks: agentAsks, role, verifier }) => {
                 const who = role === "verifier" ? verifier?.label : ASK_ROLE[role];
                 const name = role === "verifier" ? verifier?.label : `the ${ASK_ROLE[role]}`;
                 const action = onAsk && name && (role !== "supervisor" || supervisor)
                   ? <AskButton ask={ask} name={name} onClick={() => onAsk(role, verifier)} /> : undefined;
                 const lesson = ask && onLesson ? <LessonButton ask={ask} onLesson={onLesson} /> : undefined;
-                return ask ? <Card key={ask.agent_key} ask={ask} action={action || lesson ? <div className="flex flex-wrap gap-2">{action}{lesson}</div> : undefined} /> : (
+                return ask ? <Card key={ask.agent_key} asks={agentAsks ?? [ask]} action={action || lesson ? <div className="flex flex-wrap gap-2">{action}{lesson}</div> : undefined} /> : (
                   <article key={`${role}:${verifier?.memberId ?? ""}`} aria-label={`${who}'s view`} className="min-w-0 space-y-2 rounded border p-3 text-sm">
                     <h5 className="font-medium wrap-anywhere">{who}'s view</h5>
                     <p className="text-muted-foreground">Not asked yet</p>
