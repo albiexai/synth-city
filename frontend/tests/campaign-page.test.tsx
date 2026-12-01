@@ -1179,28 +1179,35 @@ describe("the campaign tabs", () => {
     queue_under_load: { quiet_queue_seconds: metric("quiet", 0), loaded_queue_seconds: metric("loaded", 0) } })
 
   const BASE = "/insights/retrospectives/41"
-  type Case = [name: string, path: string, current: string, over: Record<string, unknown>, analysis: boolean, details: boolean]
+  type Case = [name: string, path: string, current: string, over: Record<string, unknown>, analysis: boolean, details: boolean, pageOver?: Record<string, unknown>]
   it.each([
     ["no tab opens Overview", BASE, "Overview", {}, false, false],
     ["the analysis tab", `${BASE}?tab=analysis`, "Analysis", {}, false, false],
     ["a value that is not a tab opens Overview", `${BASE}?tab=nothing`, "Overview", {}, false, false],
     ["the details tab keeps the repository in every link", `${BASE}?tab=details&repository=o%2Fa1`, "Details", {}, false, false],
     ["a ranked bottleneck marks Analysis", BASE, "Overview", { bottlenecks: bottlenecks("ranked", [stageRow]) }, true, false],
+    ["a ranked bottleneck on a frozen page marks nothing, as the page omits the diagnosis", BASE, "Overview", { bottlenecks: bottlenecks("ranked", [stageRow]) }, false, false,
+      { source: "frozen", frozen_at: AS_OF }],
+    ["the Finish prompt is a section of Overview", BASE, "Overview", {}, false, false, { ready_to_finish: true }],
     ["an unknown ranking marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("unknown", []) }, false, false],
     ["no stage above the thresholds marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("none", []) }, false, false],
     ["a flaky check marks Details", BASE, "Overview", { ci: ci(2) }, false, true],
     ["a check with no flaky head marks nothing", BASE, "Overview", { ci: ci(0) }, false, false],
     ["a flaky count that is not recorded marks nothing", BASE, "Overview", { ci: ci(null) }, false, false],
-  ] as Case[])("chooses the tab from the URL and marks a tab only when the snapshot says so: %s", async (_name, path, current, over, analysis, details) => {
+  ] as Case[])("chooses the tab from the URL and marks a tab only when the snapshot says so: %s", async (_name, path, current, over, analysis, details, pageOver) => {
     cleanup()
     resetFactoryReads()
-    open(page({ snapshot: snapshot({ bottlenecks: null, ci: null, ...over }) }), path)
+    open(page({ ...pageOver, snapshot: snapshot({ bottlenecks: null, ci: null, ...over }) }), path)
     mount()
     const strip = await screen.findByRole("navigation", { name: "Campaign sections" })
     const link = (name: string) => within(strip).getByRole("link", { name: new RegExp(`^${name}`) })
     for (const name of ["Overview", "Analysis", "Details"]) {
       if (name === current) expect(link(name)).toHaveAttribute("aria-current", "page")
       else expect(link(name)).not.toHaveAttribute("aria-current")
+    }
+    // The Finish prompt is the first section of Overview, not of the header that every tab shares.
+    if (pageOver?.ready_to_finish) {
+      expect(screen.getByRole("status", { name: "Ready to finish" }).closest("[data-tab]")).toHaveAttribute("data-tab", "overview")
     }
     const marked = (name: string) => /needs a look/.test(link(name).textContent ?? "")
     expect([marked("Analysis"), marked("Details"), marked("Overview")]).toEqual([analysis, details, false])
@@ -1214,11 +1221,15 @@ describe("the campaign tabs", () => {
   // The Overview says in one line how much of the campaign the recorded measures cover. No record is never "full".
   it.each([
     ["every measure covers the whole campaign", [{ measure: "check_runs", started_at: null, covered: true, reason: null }], "Coverage: full"],
-    ["two of three cover only part", [
+    ["five measures with no recorder installed are not recorded, never partial", ["check_runs", "merge_path", "rate_limit_windows", "pull_request_facts", "decision_waits"]
+      .map((measure) => ({ measure, started_at: null, covered: false, reason: "recording_not_installed" })),
+      "Coverage: not recorded — none of the 5 recorded measures has data for this snapshot"],
+    ["a mix of covered, partial and not recorded (also a recorder that began after the cutoff)", [
       { measure: "check_runs", started_at: "2026-11-27T00:00:00", covered: false, reason: null },
       { measure: "merge_path", started_at: null, covered: false, reason: "recording_not_installed" },
+      { measure: "rate_limit_windows", started_at: "2026-11-29T00:00:00", covered: false, reason: null },
       { measure: "decision_waits", started_at: null, covered: true, reason: null }],
-      "Coverage: partial — 2 of 3 recorded measures cover only part of this campaign"],
+      "Coverage: partial — 1 of 4 recorded measure covers only part of this campaign; 2 of 4 are not recorded"],
     ["the snapshot records no coverage", [], "Coverage: unknown — the snapshot records no coverage"],
   ] as [string, unknown[], string][])("says the coverage in one line: %s", async (_name, recorded, line) => {
     cleanup()

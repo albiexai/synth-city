@@ -139,15 +139,17 @@ const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab 
   <div className={show === "all" || show === name ? "flex min-w-0 flex-col gap-7" : "hidden"} data-tab={name}>{children}</div>
 );
 
-function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, ciPage, tab = "all", asks }: {
+function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, ciPage, tab = "all", asks, atTop }: {
   snapshot: CampaignSnapshot; diagnosis: ReactNode; lessons?: ReactNode; repositoryView?: boolean; teamId?: number;
   ciPage?: string; // where the per-check CI detail is (#1571 part 4); none for a pinned snapshot
   tab?: CampaignTab | "all"; asks?: ReactNode;
+  atTop?: ReactNode; // the Finish prompt and the finishing status: the first section of Overview (#1571 section table)
 }) {
   return (
     // A flex column with a gap: a hidden panel leaves no space behind it.
     <div className="flex min-w-0 flex-col gap-7">
       <Panel name="overview" show={tab}>
+        {atTop}
         <CoverageLine snapshot={snapshot} />
         <Recording snapshot={snapshot} />
         <CampaignTiles snapshot={snapshot} teamWide={repositoryView} />
@@ -213,14 +215,21 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
     );
   }
   if (!data) return <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>;
-  return (
-    <div className="space-y-7">
-      <Header data={head} onRefresh={onRefresh} picker={around.picker} finish />
-      {around.repository && <RepositoryNote repository={around.repository} />}
+  // The Finish prompt and the finishing status, under the same campaign, repository and Director guards as before.
+  const finishing = (
+    <>
       {promptsFinish(data) && (
         <FinishPrompt><CampaignFinish key={data.campaign.id} campaignId={data.campaign.id} onRefresh={onRefresh} /></FinishPrompt>
       )}
       {data.finishing && data.campaign.status === "finishing" && data.scope?.kind !== "repository" && <FinishingStatus finishing={data.finishing} />}
+    </>
+  );
+  return (
+    <div className="space-y-7">
+      <Header data={head} onRefresh={onRefresh} picker={around.picker} finish />
+      {around.repository && <RepositoryNote repository={around.repository} />}
+      {/* With tabs, the prompt and the status are the first section of Overview (#1571); without a snapshot they stay here. */}
+      {data.snapshot === null && finishing}
       {notes}
       {state.error && (
         <p role="status" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
@@ -236,8 +245,8 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
         </p>
       ) : (
         <>
-          <CampaignTabs tab={tab} snapshot={data.snapshot} />
-          <SnapshotSections tab={tab} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id}
+          <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"} />
+          <SnapshotSections tab={tab} atTop={finishing} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id}
             asks={around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
             verifiers={around.ask?.verifiers} />}
             ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}

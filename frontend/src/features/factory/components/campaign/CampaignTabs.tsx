@@ -13,21 +13,22 @@ export const tabFromValue = (value: string | null): CampaignTab => (value === "a
 
 /**
  * Which tabs have something to look at, from the snapshot's own fields and no new calculation. Analysis: a bottleneck is
- * ranked above the thresholds. Details: a check has flaky heads. A field that is unknown marks nothing.
+ * ranked above the thresholds and the page shows that diagnosis (a frozen page omits it, so it never marks Analysis).
+ * Details: a check has flaky heads. A field that is unknown marks nothing.
  */
 // eslint-disable-next-line react-refresh/only-export-components
-export function needsALook(snapshot: CampaignSnapshot): Record<CampaignTab, boolean> {
+export function needsALook(snapshot: CampaignSnapshot, showsDiagnosis = true): Record<CampaignTab, boolean> {
   const window = snapshot.bottlenecks?.whole_campaign;
   return {
     overview: false,
-    analysis: window?.state === "ranked" && window.stages.length > 0,
+    analysis: showsDiagnosis && window?.state === "ranked" && window.stages.length > 0,
     details: (snapshot.ci?.check_outcomes ?? []).some((outcome) => (outcome.flaky_heads.value ?? 0) > 0),
   };
 }
 
-export function CampaignTabs({ tab, snapshot }: { tab: CampaignTab; snapshot: CampaignSnapshot }) {
+export function CampaignTabs({ tab, snapshot, showsDiagnosis = true }: { tab: CampaignTab; snapshot: CampaignSnapshot; showsDiagnosis?: boolean }) {
   const [params] = useSearchParams();
-  const marks = needsALook(snapshot);
+  const marks = needsALook(snapshot, showsDiagnosis);
   const search = (value: CampaignTab) => {
     const next = new URLSearchParams(params);
     next.delete("tab");
@@ -60,14 +61,29 @@ export function CampaignTabs({ tab, snapshot }: { tab: CampaignTab; snapshot: Ca
   );
 }
 
-/** How much of the campaign the recorded measures cover. A snapshot that records no coverage is never "full". */
+/**
+ * How much of the campaign the recorded measures cover. A measure is recorded for the whole campaign (covered), for part of
+ * it (its recorder began during the campaign) or not at all for this snapshot (no recorder, or one that began after the
+ * snapshot's cutoff). The backend lists every measure, also one that was never recorded, so the three are told apart.
+ * A snapshot that records no coverage is never "full".
+ */
 // eslint-disable-next-line react-refresh/only-export-components
 export function coverageLine(snapshot: CampaignSnapshot): string {
   const recorded = snapshot.recorded_coverage;
   if (recorded.length === 0) return "Coverage: unknown — the snapshot records no coverage";
-  const partial = recorded.filter((entry) => !entry.covered).length;
-  if (partial === 0) return "Coverage: full";
-  return `Coverage: partial — ${partial} of ${recorded.length} recorded ${recorded.length === 1 ? "measure covers" : "measures cover"} only part of this campaign`;
+  const cutoff = new Date(snapshot.as_of);
+  const gaps = recorded.filter((entry) => !entry.covered);
+  const unrecorded = gaps.filter((entry) => !entry.started_at || new Date(entry.started_at) > cutoff).length;
+  const partial = gaps.length - unrecorded;
+  if (gaps.length === 0) return "Coverage: full";
+  if (unrecorded === recorded.length) {
+    return `Coverage: not recorded — ${recorded.length === 1 ? "the recorded measure has" : `none of the ${recorded.length} recorded measures has`} data for this snapshot`;
+  }
+  const parts = [
+    partial > 0 && `${partial} of ${recorded.length} recorded ${partial === 1 ? "measure covers" : "measures cover"} only part of this campaign`,
+    unrecorded > 0 && `${unrecorded} of ${recorded.length} ${unrecorded === 1 ? "is" : "are"} not recorded`,
+  ].filter(Boolean).join("; ");
+  return `Coverage: partial — ${parts}`;
 }
 
 export const CoverageLine = ({ snapshot }: { snapshot: CampaignSnapshot }) => (
