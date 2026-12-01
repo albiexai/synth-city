@@ -41,6 +41,7 @@ from app.models.database import (
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubCheckRunHistory,
+    GithubCommitStatusHistory,
     GithubHeadReview,
     GithubOwnerObservationPause,
     GithubRequiredCheckRecipient,
@@ -53,6 +54,7 @@ from app.models.database import (
 )
 from app.services import factory_audit_service as audit
 from app.services.github_check_observation import ACTIONS_APP_ID
+from app.services.retro_ci_status import RequiredRunKey, StatusRun, status_actor, status_runs
 from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts
 
 # #1565 (the Director's decision for 4.4.1): an item's time starts at its first dispatch. Time before it, the backlog
@@ -86,7 +88,7 @@ class CollectedAttempt:
     intervals: list[StageInterval] = field(default_factory=list)
     owner_member_id: int | None = None
     opened_at: datetime | None = None  # the window's start before the campaign clip, for lookups at a wait's start
-    placed_required_runs: set[tuple[str, int]] = field(default_factory=set)
+    placed_required_runs: set[RequiredRunKey] = field(default_factory=set)
     # #1497: when the attempt reached its effort limit or ceiling (its first effort or ceiling wait), and its recorded
     # factory-caused spans (source, start, end) within its window, apart from the stage intervals
     limit_reached_at: datetime | None = None
@@ -438,8 +440,15 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             _place(out, period, attempt, "active", "planning", "owner", attempt.dispatched_at,
                    _naive(plans[0].created_at))
         repository = await _repository(db, item)
-        heads = await _head_times(db, item, repository, {(r.pr_number, r.head_sha) for r in mine["head_review"] + mine["check_watch"]}
-                                  | {(pr, v.head_sha) for pr, v in mine["revision_review"]})
+        watched = {(w.pr_number, w.head_sha) for w in mine["check_watch"]}
+        head_pairs = watched | {(r.pr_number, r.head_sha) for r in mine["head_review"]} | {
+            (pr, v.head_sha) for pr, v in mine["revision_review"]}
+        heads = await _head_times(db, item, repository, head_pairs)
+        statuses = await _commit_status_runs(db, item, repository, head_pairs, period[1])
+        for status in statuses:
+            if status.started_at is not None:
+                pair = status.pr_number, status.head_sha
+                heads[pair] = min(heads.get(pair, status.started_at), status.started_at)
         approved = next((r for r in plans if r.status == "approved" and r.decided_at), None)
         starts = ([(_naive(approved.decided_at), None)] if approved else []) + [
             (_naive(r.created_at), r.head_sha) for r in mine["head_review"] + [v for _, v in mine["revision_review"]]
@@ -449,10 +458,12 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             if following:
                 _place(out, period, attempt, "active", "building", "owner", begun, min(following))
         # Process: required checks per check, and review per verifier (#1418)
-        watched = {(w.pr_number, w.head_sha) for w in mine["check_watch"]}
         firsts = await _workflow_run_starts(db, item, repository, watched)
         for run in await _required_runs(db, item, repository, watched):
-            queued, ended = _naive(run.job_created_at or run.started_at), _naive(run.completed_at)
+            actions = run.app_id == ACTIONS_APP_ID and run.app_slug == "github-actions"
+            other_app = not actions and (run.app_id is not None or run.app_slug is not None)
+            queued = _naive(run.started_at if other_app else (run.job_created_at or run.started_at))
+            ended = _naive(run.completed_at)
             if queued is None or ended is None:
                 continue
             # #1565 audit W4: a required aggregator job (``needs:`` its shards) waits for its workflow run's first job
@@ -460,12 +471,12 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             # Keep the app separate from the name, which can contain punctuation.
             app = f"[{run.app_slug}]" if run.app_slug else ""
             actor = f"{run.repository}{app}:{run.check_name}"
-            before = len(attempt.intervals)
-            _place(out, period, attempt, "process", "required_check", actor, queued, ended)
-            if (len(attempt.intervals) > before
-                    or queued == ended and attempt.window.start <= queued <= attempt.window.end):
-                # Zero-length runs are evidenced at a point and add no interval to the stage engine.
-                attempt.placed_required_runs.add((run.repository.lower(), run.check_run_id))
+            _place_required_run(out, period, attempt, actor, queued, ended, (run.repository.lower(), run.check_run_id))
+        for status in statuses:
+            if (status.required is True and (status.pr_number, status.head_sha) in watched
+                    and status.started_at is not None and status.completed_at is not None):
+                _place_required_run(out, period, attempt, status_actor(status.repository, status.check_name),
+                                    status.started_at, status.completed_at, status.key)
         for watch in mine["check_watch"]:
             for member, noticed, verdict in await _reviews(db, watch, mine["head_review"], mine["revision_review"]):
                 _place(out, period, attempt, "process", "review", f"member:{member}", noticed, verdict)
@@ -601,6 +612,28 @@ async def _required_runs(db, item: _ItemRow, repository: str | None,
         GithubCheckRunHistory.required.is_(True),
         GithubCheckRunHistory.head_sha.in_({sha for _, sha in pairs})))).all()
     return [run for run in runs if (run.pr_number, run.head_sha) in pairs and run.conclusion != "skipped"]
+
+
+async def _commit_status_runs(db, item: _ItemRow, repository: str | None,
+                              pairs: set[tuple[int, str]], as_of: datetime) -> list[StatusRun]:
+    if not pairs or repository is None:
+        return []
+    status = GithubCommitStatusHistory
+    rows = (await db.execute(_columns(status).join(TeamGithubScope, TeamGithubScope.id == status.scope_id).where(
+        status.scope_id == item.scope_id, status.repository == repository, status.observed_at <= as_of,
+        status.observed_at >= TeamGithubScope.created_at, status.head_sha.in_({sha for _, sha in pairs}),
+    ))).all()
+    return status_runs((row for row in rows if (row.pr_number, row.head_sha) in pairs), as_of)
+
+
+def _place_required_run(out, period, attempt: CollectedAttempt, actor: str, started: datetime, ended: datetime,
+                        key: RequiredRunKey) -> None:
+    before = len(attempt.intervals)
+    _place(out, period, attempt, "process", "required_check", actor, started, ended)
+    if (len(attempt.intervals) > before
+            or started == ended and attempt.window.start <= started <= attempt.window.end):
+        # Zero-length runs are evidenced at a point and add no interval to the stage engine.
+        attempt.placed_required_runs.add(key)
 
 
 def _workflow_run(run) -> tuple | None:

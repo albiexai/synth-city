@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import type { HealthCoverage, SnapshotCheckIdentity, SnapshotCheckMeasure, SnapshotCheckOutcome, SnapshotCI, SnapshotMetric } from "@/types/factory";
+import type { HealthCoverage, SnapshotCheckMeasure, SnapshotCheckOutcome, SnapshotCI, SnapshotMetric } from "@/types/factory";
 import { withoutExpressions } from "../../actorNames";
 import { anchor } from "../styles";
 import { Unknown } from "./campaignReasons";
@@ -7,28 +7,46 @@ import { Section } from "./SectionShell";
 import { SnapshotSample, SnapshotSampleValues } from "./SnapshotSample";
 
 const columns = "grid grid-cols-1 gap-3 text-sm sm:grid-cols-2";
-const checkKey = ({ repository, app_id, app_slug, check_name }: SnapshotCheckIdentity) =>
-  JSON.stringify([repository, app_id ?? app_slug, check_name]);
+const ACTIONS_APP_ID = 15368;
+type Check = SnapshotCheckMeasure | SnapshotCheckOutcome;
+
+function isCommitStatus(check: Check) {
+  const sample = "reruns" in check ? check.reruns : (check.median_seconds ?? check.runner_seconds);
+  return sample?.source === "github_commit_status_history";
+}
 
 /**
- * A check's identity as the collector records it in a bottleneck stage: "owner/repo[app]:check name", with the app part
- * only when an app is recorded. The check name may hold punctuation, so the identity is built, never split (#1571 part 4).
+ * A check's identity as recorded in a bottleneck stage. Commit statuses use the collector's
+ * "commit status" source label. Check names may contain punctuation.
  */
 // eslint-disable-next-line react-refresh/only-export-components
-export const checkIdentity = ({ repository, app_slug, check_name }: SnapshotCheckIdentity) =>
-  `${repository}${app_slug ? `[${app_slug}]` : ""}:${check_name}`;
+export function checkIdentity(check: Check) {
+  const app = isCommitStatus(check) ? "commit status" : check.app_slug;
+  return `${check.repository}${app ? `[${app}]` : ""}:${check.check_name}`;
+}
 const QUALIFIED = /^[^\s/]+\/[^\s[:]+(\[[^\]]+\])?:/;
 /** A link names a check by its identity. An older, bare name marks every check of that name. */
-const isLinked = (check: SnapshotCheckIdentity, linked?: string | null) =>
+const isLinked = (check: Check, linked?: string | null) =>
   Boolean(linked) && (QUALIFIED.test(linked!) ? checkIdentity(check) === linked : check.check_name === linked);
 /** The identity has no App ID, so two checks that differ only by App ID share it. The link then names several checks. */
-const isAmbiguous = (checks: SnapshotCheckIdentity[], linked?: string | null) =>
+const isAmbiguous = (checks: Check[], linked?: string | null) =>
   Boolean(linked) && QUALIFIED.test(linked!) && checks.filter((check) => isLinked(check, linked)).length > 1;
 
-const appText = (check: SnapshotCheckIdentity) =>
-  `${check.repository} · ${check.app_slug ?? (check.app_id === null ? "Unknown app" : "Check app")}${check.app_id !== null ? ` · App ID ${check.app_id}` : ""}`;
+function checkKey(check: Check) {
+  return JSON.stringify([check.repository, isCommitStatus(check), check.app_id ?? check.app_slug, check.check_name]);
+}
 
-function CheckName({ check }: { check: SnapshotCheckIdentity }) {
+function appText(check: Check) {
+  if (isCommitStatus(check)) return `${check.repository} · Commit status`;
+  const app = check.app_slug ?? (check.app_id === null ? "Unknown app" : "Check app");
+  const appId = check.app_id !== null ? ` · App ID ${check.app_id}` : "";
+  const source = check.app_id === ACTIONS_APP_ID && check.app_slug === "github-actions"
+    ? "GitHub Actions check run"
+    : "GitHub check run";
+  return `${check.repository} · ${app}${appId} · ${source}`;
+}
+
+function CheckName({ check }: { check: Check }) {
   return (
     <div className="space-y-1 wrap-anywhere">
       <h5 className="text-sm font-semibold">{withoutExpressions(check.check_name)}</h5>
@@ -74,7 +92,7 @@ function WorkflowRow({ workflow }: { workflow: Workflow }) {
       <li className="space-y-2 border-t pt-3">
         <CheckName check={first} />
         <dl className={columns}>
-          <SnapshotSample label="Total runner time" sample={first.runner_seconds} />
+          <SnapshotSample label={isCommitStatus(first) ? "Total status duration" : "Total runner time"} sample={first.runner_seconds} />
           <SnapshotSample label="Median queue time" sample={first.queue_seconds} />
         </dl>
       </li>
@@ -110,7 +128,7 @@ function CheckTimings({ checks, required, coverage, linked }: { checks: Snapshot
   const label = required ? "Required checks" : "Non-required checks";
   // A qualified link that several checks share marks none of them: the page says so and leaves the choice to the reader.
   const ambiguous = required && isAmbiguous(checks, linked);
-  const marked = (check: SnapshotCheckIdentity) => required && !ambiguous && isLinked(check, linked);
+  const marked = (check: Check) => required && !ambiguous && isLinked(check, linked);
   return (
     <div className="space-y-2">
       <h4 className="text-sm font-semibold">{label}</h4>
@@ -183,7 +201,8 @@ export function CampaignCI({ ci, detail }: { ci?: SnapshotCI | null; detail?: st
       {ci == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_ci"]} /></p> : (
         <>
           <dl className={columns}>
-            <SnapshotSample label="Observed check runs" sample={ci.observed_checks} />
+            <SnapshotSample label={ci.observed_checks.source === "github_check_and_status_history"
+              ? "Observed check runs and commit statuses" : "Observed check runs"} sample={ci.observed_checks} />
             <SnapshotSample label="CI share of item time" sample={ci.item_time_share} />
           </dl>
           <div className="space-y-2 border-t pt-3">

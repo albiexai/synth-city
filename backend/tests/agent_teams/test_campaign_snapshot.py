@@ -22,6 +22,7 @@ from app.models.database import (
     CampaignUpgradeCoverage,
     GithubCheckRunHistory,
     GithubCheckRunHistoryCoverage,
+    GithubCommitStatusHistory,
     GithubMergeAttemptCoverage,
     GithubRequiredCheckWatch,
     GithubRateLimitHistoryCoverage,
@@ -1075,6 +1076,65 @@ def _ci_run(world, run_id, *, repo="a1", pr=101, head="a" * 40, name="Compile", 
         required=required, check_name=name, app_id=app_id, app_slug=app, conclusion=outcome, job_created_at=at(queued),
         started_at=at(started), completed_at=at(completed), observed_at=observed or at(completed or 1),
         workflow_path=workflow)
+
+
+def _commit_status(world, status_id, state, at, *, required="required", head="a" * 40, context="Compile",
+                   pr=101, observed=None):
+    when = T0 + timedelta(seconds=at)
+    return GithubCommitStatusHistory(
+        repository="o/a1", scope_id=world.scopes["a1"], pr_number=pr, head_sha=head, status_id=status_id,
+        required_state=required, context=context, state=state, created_at=when, updated_at=when,
+        observed_at=observed or when,
+    )
+
+
+async def test_new_commit_status_evidence_invalidates_the_cache_and_adds_ci_duration(db, world):
+    campaign = await _ci_campaign(db, world)
+    db.add_all([
+        _ci_run(world, 2),
+        _commit_status(world, 1, "pending", 5),
+    ])
+    await db.commit()
+    before = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    assert before.ci.required_checks[1].median_seconds.value is None
+    assert before.ci.required_checks[1].median_seconds.unknown_count == 1
+    assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is before
+    stored = before.model_dump(mode="json")
+
+    db.add_all([
+        _commit_status(world, 2, "success", 29, required="unknown"),
+        _commit_status(world, 2, "success", 29),
+        _commit_status(world, 3, "pending", 15, pr=999),
+    ])
+    await db.commit()
+    after = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    actions, status = after.ci.required_checks
+    assert actions == before.ci.required_checks[0]
+    assert (status.median_seconds.value, status.median_seconds.sample_count, status.median_seconds.source) == (
+        24, 1, "github_commit_status_history")
+    assert status.queue_seconds.value is None
+    assert "ci_does_not_report_queue_time" in status.queue_seconds.unknown_reasons
+    assert after.ci.observed_checks.value == 2
+    assert snapshots.Snapshot.model_validate(stored).model_dump(mode="json") == stored
+
+
+async def test_commit_statuses_with_unknown_requirements_or_missing_starts_stay_unknown(db, world):
+    campaign = await _ci_campaign(db, world)
+    db.add_all([
+        _commit_status(world, 1, "success", 31, context="Required without pending"),
+        _commit_status(world, 2, "pending", 5, context="Unknown requirement", required="unknown"),
+        _commit_status(world, 3, "success", 15, context="Unknown requirement", required="unknown"),
+        _commit_status(world, 4, "pending", 2, context="Required without pending", head="b" * 40),
+        _commit_status(world, 5, "pending", 2, context="Required without pending",
+                       observed=AS_OF + timedelta(seconds=1)),
+    ])
+    await db.commit()
+    result = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    (required,) = result.ci.required_checks
+    assert required.check_name == "Required without pending"
+    assert required.median_seconds.value is None and required.median_seconds.unknown_count == 2
+    assert result.ci.non_required_checks == []
+    assert "commit_status_requirement_unknown" in result.ci.observed_checks.unknown_reasons
 
 
 @pytest.mark.invariant
