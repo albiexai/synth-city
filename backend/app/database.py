@@ -1000,7 +1000,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     if scope_columns and "delivery_policy" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy JSON DEFAULT '{}' NOT NULL"))
     if scope_columns and "test_suites" not in scope_columns:
-        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN test_suites JSON DEFAULT '[]' NOT NULL"))
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN test_suites JSON DEFAULT '[]'"))
     if scope_columns and "delivery_policy_revision" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy_revision INTEGER DEFAULT 1 NOT NULL"))
     if scope_columns and "max_concurrent_dispatched" not in scope_columns:

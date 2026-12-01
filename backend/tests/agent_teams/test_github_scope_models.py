@@ -133,6 +133,11 @@ async def test_repository_suite_settings_round_trip_omit_and_clear(db):
     await db.refresh(scope)
     assert _scope_response(scope).test_suites == []
 
+    await db.execute(text("UPDATE team_github_scopes SET test_suites = NULL WHERE id = :id"), {"id": scope.id})
+    await db.commit()
+    await db.refresh(scope)
+    assert _scope_response(scope).test_suites == []
+
 
 def test_suite_settings_validate_globs_names_and_bounded_regex():
     from app.models.repository_test_suites import compile_source_regex
