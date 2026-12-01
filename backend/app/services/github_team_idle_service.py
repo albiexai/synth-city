@@ -142,7 +142,7 @@ class GithubTeamIdleService:
             # At most one evidence row per unfinished item (at most 64 items).
             # New mail for another item must not erase this item's authenticated actor.
             item_mail = (await db.execute(team_mail.where(or_(
-                MailMessage.payload['work_item_id'].as_integer() == item.id,
+                MailMessage.indexed_payload_key("work_item_id").as_integer() == item.id,
                 (MailMessage.audience_type == 'work_item') & (MailMessage.audience_id == str(item.id))))
                 .order_by(MailMessage.created_at.desc(), MailMessage.id.desc()).limit(1))).scalar_one_or_none()
             if item_mail and (evidence_at is None or item_mail.created_at > evidence_at):

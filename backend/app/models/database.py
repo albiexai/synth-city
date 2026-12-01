@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     event,
+    literal,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -1031,6 +1032,11 @@ class MailMessage(Base):
             sqlite_where=text("delivery_key IS NOT NULL"),
         ),
     )
+
+    @classmethod
+    def indexed_payload_key(cls, key: str):
+        """Render a fixed JSON path so SQLite can match its expression index."""
+        return cls.payload[literal(key, type_=JSON.JSONStrIndexType(), literal_execute=True)]
 
 
 class MailReceipt(Base):

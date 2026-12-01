@@ -796,6 +796,34 @@ async def _sqlite_migrate_snapshot_versions(conn) -> None:
         " (campaign_id, fingerprint, calculation_version) WHERE purpose = 'ask'"))
 
 
+async def _sqlite_migrate_hot_lookup_indexes(conn) -> None:
+    """#1717: index the existing Mail, check-history and lifetime-key lookups."""
+    indexes = {
+        "mail_agent_sessions": (
+            ("ix_mail_agent_sessions_capability_token_hash", {"capability_token_hash"}, "capability_token_hash"),
+        ),
+        "mail_messages": (
+            ("ix_mail_messages_work_item_payload", {"payload"}, """json_extract(payload, '$."work_item_id"')"""),
+            ("ix_mail_messages_audience", {"audience_type", "audience_id"}, "audience_type, audience_id"),
+            ("ix_mail_messages_campaign_payload", {"payload"},
+             """json_extract(payload, '$."kind"'), json_extract(payload, '$."campaign_id"')"""),
+        ),
+        "github_check_run_history": (
+            ("ix_github_check_run_history_scope_head", {"scope_id", "repository", "head_sha"},
+             "scope_id, repository, head_sha"),
+        ),
+        "factory_context_keys": (
+            ("ix_factory_context_keys_kind_numeric", {"key_kind", "numeric_id"}, "key_kind, numeric_id"),
+        ),
+    }
+    for table, lookups in indexes.items():
+        columns = await _sqlite_columns(conn, table)
+        for name, required, expressions in lookups:
+            if required <= columns:
+                await conn.exec_driver_sql(
+                    f"CREATE INDEX IF NOT EXISTS {_sqlite_ident(name)} ON {_sqlite_ident(table)} ({expressions})")
+
+
 async def _run_sqlite_compat_migrations(conn) -> None:
     reconcile_historical_approvals = (
         await _sqlite_approval_reconciliation_pending(conn)
@@ -1424,6 +1452,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await install_forward_coverage(conn)
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
+    await _sqlite_migrate_hot_lookup_indexes(conn)
     await conn.commit()
 
 

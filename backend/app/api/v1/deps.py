@@ -65,6 +65,13 @@ def require_current_mail_session(session: MailAgentSession) -> None:
         raise HTTPException(status_code=401, detail="session_token_stale")
 
 
+async def _session_for_capability(db: AsyncSession, token: str) -> MailAgentSession | None:
+    hashed = agent_mail_service.hash_capability_token(token)
+    candidates = await db.scalars(select(MailAgentSession).where(
+        MailAgentSession.capability_token_hash == hashed).order_by(MailAgentSession.id))
+    return next((session for session in candidates if hmac.compare_digest(session.capability_token_hash, hashed)), None)
+
+
 async def mail_session(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
@@ -75,14 +82,10 @@ async def mail_session(
             raise HTTPException(status_code=401, detail="session_token_required")
         return None
 
-    hashed = agent_mail_service.hash_capability_token(x_synth_city_session_token)
-    result = await db.execute(
-        select(MailAgentSession).where(MailAgentSession.capability_token_hash.is_not(None))
-    )
-    for session in result.scalars().all():
-        if hmac.compare_digest(session.capability_token_hash, hashed):
-            require_current_mail_session(session)
-            return session
+    session = await _session_for_capability(db, x_synth_city_session_token)
+    if session is not None:
+        require_current_mail_session(session)
+        return session
     raise HTTPException(status_code=401, detail="session_token_invalid")
 
 
@@ -101,13 +104,9 @@ async def close_mail_session(
 ) -> MailAgentSession:
     if not x_synth_city_session_token:
         raise HTTPException(status_code=401, detail="session_token_required")
-    hashed = agent_mail_service.hash_capability_token(x_synth_city_session_token)
-    sessions = (await db.execute(
-        select(MailAgentSession).where(MailAgentSession.capability_token_hash.is_not(None))
-    )).scalars().all()
-    for session in sessions:
-        if hmac.compare_digest(session.capability_token_hash, hashed):
-            return session
+    session = await _session_for_capability(db, x_synth_city_session_token)
+    if session is not None:
+        return session
     raise HTTPException(status_code=401, detail="session_token_invalid")
 
 
@@ -201,11 +200,7 @@ async def operator_write_context(
     session = None
     invalid = False
     if x_synth_city_session_token:
-        hashed = agent_mail_service.hash_capability_token(x_synth_city_session_token)
-        rows = await db.execute(
-            select(MailAgentSession).where(MailAgentSession.capability_token_hash.is_not(None)))
-        match = next((row for row in rows.scalars().all()
-                      if hmac.compare_digest(row.capability_token_hash, hashed)), None)
+        match = await _session_for_capability(db, x_synth_city_session_token)
         if match is not None and _attribution_session_is_current(match):
             session = match
         else:
