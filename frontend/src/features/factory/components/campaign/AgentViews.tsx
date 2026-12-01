@@ -8,6 +8,7 @@ import { anchor, panel } from "../styles";
 import type { Verifier } from "../../useVerifiers";
 import { BOTTLENECK_EVIDENCE_LABEL, readAskQuestion } from "../../campaignAskEvidence";
 import type { AskRole } from "./AskDialog";
+import { STALE_NOTICE } from "./campaignFormat";
 
 // #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent shows
 // its latest ask, its reply marked as judgement, whether a newer snapshot version exists (stale), and its lesson. Unknown is never
@@ -41,7 +42,7 @@ function Staleness({ ask }: { ask: CampaignAsk }) {
     : ask.metrics_unchanged === false ? "The recorded numbers have changed." : "The recorded numbers could not be compared.";
   return (
     <p>
-      <strong>Stale: the pinned snapshot is out of date.</strong> {compared}
+      <strong>{STALE_NOTICE}</strong> {compared}
     </p>
   );
 }

@@ -4,6 +4,7 @@ import type { HealthCoverage, SnapshotTimeWent, TimeWentStage } from "@/types/fa
 import { actorText, isMemberActor, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
+import { formatPercent } from "./campaignFormat";
 
 const GROUPS = [
   { key: "waiting", label: "Waiting on someone", color: "bg-amber-500 dark:bg-amber-400" },
@@ -53,8 +54,7 @@ function timeLabel(seconds: number | null, coverage: HealthCoverage) {
 
 function share(seconds: number | null, total: number | null) {
   if (seconds === null || total === null || total <= 0) return "—";
-  const percent = 100 * seconds / total;
-  return percent > 0 && percent < 0.1 ? "<0.1%" : `${Number(percent.toFixed(1))}%`;
+  return formatPercent(100 * seconds / total);
 }
 
 function Swatch({ color }: { color: string }) {

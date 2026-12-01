@@ -9,6 +9,7 @@ import { ApiHttpError, apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignAsk } from "@/types/factory";
+import { STALE_NOTICE } from "./campaignFormat";
 
 // #1537 (#1475 part 4): the Director records an answered ask's diagnosis as a lesson, once (#1260). It stays with the
 // ask, and the finish lists it in the frozen page's lessons. The text starts as the reply, for the Director to edit.
@@ -29,7 +30,7 @@ function pinNote(ask: CampaignAsk) {
   if (ask.state === "unknown" || ask.stale === null) {
     return `Unknown whether the pinned snapshot is current${ask.unknown_reason ? ` · ${ask.unknown_reason.replaceAll("_", " ")}` : ""}. ${pinned}`;
   }
-  return ask.stale ? `Stale: the pinned snapshot is out of date. ${pinned}` : pinned;
+  return ask.stale ? `${STALE_NOTICE} ${pinned}` : pinned;
 }
 
 export function LessonDialog({ campaignId, ask, frozen, onClose, onRecorded, onReread }: Props) {

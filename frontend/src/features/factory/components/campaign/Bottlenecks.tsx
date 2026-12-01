@@ -2,10 +2,12 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import type { CampaignSnapshot, HealthBottleneckStage, HealthBottleneckWindow } from "@/types/factory";
-import { actorEvidence, actorText, type ActorLabels } from "../../actorNames";
+import { actorEvidence, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
+import { bottleneckStageLabel, stageName } from "./campaignFormat";
+import { UnrankedBottleneck } from "./CampaignMeasures";
 import { reasonsText } from "./campaignReasons";
 import type { Verifier } from "../../useVerifiers";
 
@@ -17,16 +19,8 @@ const SHOWN = 3;
 const ASK_BUTTON = "h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere py-2 text-left";
 type BottleneckAsk = (role: AskRole, evidence: string, verifier?: Verifier) => void;
 
-const stageName = (stage: HealthBottleneckStage) => stage.stage.replaceAll("_", " ");
-// Two waits of one actor (a decision and an effort wait, say) are different stages: the label names both.
-const stageLabel = (stage: HealthBottleneckStage, labels?: ActorLabels) => {
-  const actor = actorText(stage.actor, labels);
-  if (stage.group === "waiting") return `Waiting for ${actor} (${stageName(stage)})`;
-  const name = stageName(stage);
-  return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${actor}`;
-};
 export function BottleneckStageLabel({ stage, labels }: { stage: HealthBottleneckStage; labels?: ActorLabels }) {
-  return <>{stageLabel(stage, labels)}</>;
+  return <>{bottleneckStageLabel(stage, labels)}</>;
 }
 
 const groupLabel = (stage: HealthBottleneckStage) => (stage.group === "waiting" ? "Waiting on someone" : "Process");
@@ -193,22 +187,14 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
               {window.stages.length > SHOWN && (
                 <p className="text-xs text-muted-foreground wrap-anywhere">
                   Also above the thresholds:{" "}
-                  {window.stages.slice(SHOWN).map((stage) => `${stageLabel(stage, labels)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share, true)} · ${items(stage.items)})`).join(" · ")}
+                  {window.stages.slice(SHOWN).map((stage) => `${bottleneckStageLabel(stage, labels)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share, true)} · ${items(stage.items)})`).join(" · ")}
                 </p>
               )}
             </>
           ) : (
-            <div className="space-y-1 wrap-anywhere">
-              {/* An unknown ranking is not a negative result: it never says that no stage qualified. */}
-              <strong className="block text-base">{window.state === "unknown" ? "Ranking unknown" : "None above the thresholds"}</strong>
-              {largest && (
-                <span className="block text-xs text-muted-foreground">
-                  {window.state === "unknown" ? "Largest observed so far" : "Largest so far"}: {stageLabel(largest, labels)} ·{" "}
-                  {formatDuration(largest.credited_seconds)} · {shareText(largest.share, section.minimum_share, false)} of waiting and process time · {items(largest.items)}
-                  {largest.small_sample && " · small sample"}
-                </span>
-              )}
-            </div>
+            <UnrankedBottleneck state={window.state} largest={largest} labels={labels}>
+              {largest && ` · ${formatDuration(largest.credited_seconds)} · ${shareText(largest.share, section.minimum_share, false)} of waiting and process time · ${items(largest.items)}${largest.small_sample ? " · small sample" : ""}`}
+            </UnrankedBottleneck>
           )}
         </>
       )}

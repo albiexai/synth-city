@@ -1,8 +1,8 @@
 import type { CampaignLessons as Lessons } from "@/types/factory";
 import { panel } from "../styles";
+import { ASK_ROLE } from "./campaignFormat";
 import { CampaignChangeComparisons } from "./CampaignFlow";
 
-const ROLES = { leader: "Leader", supervisor: "Supervisor", verifier: "Verifier" } as const;
 
 export function CampaignLessons({ lessons }: { lessons?: Lessons | null }) {
   return (
@@ -38,7 +38,7 @@ export function CampaignLessons({ lessons }: { lessons?: Lessons | null }) {
             {lessons.views.length === 0 && <p className="text-sm text-muted-foreground">No views recorded.</p>}
             {lessons.views.map((view) => (
               <article key={view.request_id} className="space-y-1 rounded border p-3 text-sm wrap-anywhere">
-                <h6 className="font-medium">{ROLES[view.role]} · {view.agent_label}</h6>
+                <h6 className="font-medium">{ASK_ROLE[view.role]} · {view.agent_label}</h6>
                 <p className="whitespace-pre-wrap">
                   {view.status === "not_received" ? "Not received" : view.body || "View text unavailable."}
                 </p>

@@ -79,7 +79,7 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(block.getByText('38 min')).toBeInTheDocument()
     expect(block.getByText(/0-100 lines · p85 1 h 11 min · n = 41/)).toBeInTheDocument()
     expect(block.getByText(/the cost is not recorded yet/)).toHaveTextContent('unknown')
-    expect(block.getByText('Waiting for the Leader')).toBeInTheDocument()
+    expect(block.getByText('Waiting for the Leader (decision)')).toBeInTheDocument()
     expect(block.getByText(/62% of waiting and process time · 9 items/)).toBeInTheDocument()
     expect(block.getByText(/^Last 4 hours/)).toBeInTheDocument()
     // The link opens the live page of this campaign (#1494).
@@ -130,7 +130,7 @@ describe('the Overview campaign health block (#1256)', () => {
       bottleneck: window({ state: 'below_thresholds', stages: [], largest_observed: largest }),
     })))!)
     expect(block.getByText('None above the thresholds')).toBeInTheDocument()
-    expect(block.getByText('Largest: Required check: e2e')).toBeInTheDocument()
+    expect(block.getByText('Largest so far: Required check: e2e')).toBeInTheDocument()
     expect(block.getByText(/8% of waiting and process time · 3 items · small sample/)).toBeInTheDocument()
   })
 
