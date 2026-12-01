@@ -6,7 +6,7 @@ import hmac
 import logging
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 
 import httpx
@@ -1834,6 +1834,11 @@ class GithubVerificationService:
         item_state = inspect(item)
         (item_id,) = item_state.identity  # ORM identity remains available after rollback.
         settlement_started = False
+
+        def mark_settlement_started() -> None:
+            nonlocal settlement_started
+            settlement_started = True
+
         try:
             if item_state.expired_attributes:
                 await db.refresh(item)
@@ -1864,8 +1869,8 @@ class GithubVerificationService:
             expected_base = await self.normalize_base_ref(
                 scope, client, token=None, base_ref=base_ref)
             self._verify_pull_identity(pull, scope, item, expected_base=expected_base)
-            settlement_started = True
-            await self._settle_merged_submitted(db, scope, item, client, revision, pull, source=source)
+            await self._settle_merged_submitted(
+                db, scope, item, client, revision, pull, source=source, before_write=mark_settlement_started)
         except TerminalRevisionContextChanged as caught_error:
             await recover_session(db, caught_error, discard=True)
             logger.info("Terminal attempt changed; no merge transition recorded")
@@ -2327,6 +2332,7 @@ class GithubVerificationService:
         pull: dict,
         *,
         source: str,
+        before_write: Callable[[], None] | None = None,
     ) -> None:
         """A PR merged while a revision is active, submitted or positively settled: settle only at a head someone
         submitted or accepted.
@@ -2364,6 +2370,8 @@ class GithubVerificationService:
             return
         # The terminal writer first: it claims the loaded item identity, and nothing else can commit until this
         # transaction ends. Then the context the decision was made on must be unchanged.
+        if before_write is not None:
+            before_write()
         await lock_terminal_transition(db, item)
         await db.refresh(item)
         await db.refresh(scope)

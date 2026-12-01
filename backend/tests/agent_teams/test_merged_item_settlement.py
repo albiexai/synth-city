@@ -684,15 +684,20 @@ async def _settlements(db):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_failed_merged_revision_read_after_rollback_keeps_the_other_item(db, monkeypatch, caplog):
+@pytest.mark.parametrize("fail_after_claim", [False, True], ids=["final-read", "after-claim"])
+async def test_merged_revision_failure_after_rollback_stays_local(db, monkeypatch, caplog, fail_after_claim):
     scope, failing, revision, client = await _dispatched_active(db)
     healthy = await _item(db, scope, issue_number=2, pr_number=6, dispatch_status="verifying",
                           dispatch_head_ref="deck/slot-1/issue-2/attempt")
     await db.commit()
     failing_id, healthy_id = failing.id, healthy.id
     revision_id = revision.id
+    original_title = healthy.issue_title
     healthy_pull = dict(client.pull, number=6, head=dict(client.pull["head"], ref=healthy.dispatch_head_ref))
     settle = github_verification_service._settle_merged_revision
+    read_count = 0
+    failure = (RuntimeError("failed after claiming the revision") if fail_after_claim
+               else httpx.ReadError("failed to confirm the merged PR"))
 
     async def settle_after_rollback(session, poll_scope, item, *args, **kwargs):
         if item.id == failing_id:
@@ -706,26 +711,37 @@ async def test_failed_merged_revision_read_after_rollback_keeps_the_other_item(d
         await settle(session, poll_scope, item, *args, **kwargs)
 
     async def get_pull(_owner, _repo, number):
-        if number == 5:
-            raise httpx.ReadError("failed to read the first PR")
-        return healthy_pull
+        nonlocal read_count
+        if number != 5:
+            return healthy_pull
+        read_count += 1
+        if read_count == 2 and not fail_after_claim:
+            raise failure
+        return dict(client.pull)
+
+    async def record_revision_outcome(_session, _item, claimed_revision, status, *, source):
+        assert claimed_revision.status == status == "completed"
+        raise failure
 
     monkeypatch.setattr(github_verification_service, "_settle_merged_revision", settle_after_rollback)
     monkeypatch.setattr(client, "get_pull", get_pull)
+    if fail_after_claim:
+        monkeypatch.setattr(github_verification_service, "_record_revision_outcome", record_revision_outcome)
     with caplog.at_level(logging.WARNING):
         await github_verification_service.process_scope(db, scope, client=client)
         await db.commit()
 
+    assert read_count == 2
     async with AsyncSession(db.bind) as check_db:
         assert (await check_db.get(GithubWorkItem, failing_id)).dispatch_status == "dispatched"
         assert (await check_db.get(GithubAttemptScopeRevision, revision_id)).status == "active"
         observed = await check_db.get(GithubWorkItem, healthy_id)
         assert observed.dispatch_status == "merged"
-        assert observed.issue_title == "staged change"
+        assert observed.issue_title == (original_title if fail_after_claim else "staged change")
     failures = [r for r in caplog.records if r.getMessage().startswith("Merged-PR check failed for work item")]
     assert len(failures) == 1
     assert failures[0].args == (failing_id,)
-    assert isinstance(failures[0].exc_info[1], httpx.ReadError)
+    assert failures[0].exc_info[1] is failure
 
 
 @pytest.mark.invariant
