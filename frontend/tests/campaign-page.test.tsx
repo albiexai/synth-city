@@ -241,6 +241,23 @@ describe("where the time went", () => {
     expect(stageRow(/^Waiting on someone/)).toHaveTextContent(/1 h · 30 min per item$/)
     expect(stageRow(/^Active/)).toHaveTextContent(/2 h · 1 h per item$/)
     expect(view.getByText("Times are summed across items. Stage bars share one scale across groups.")).toBeInTheDocument()
+    // #1845: a snapshot without the reasons (before v16) shows Unaccounted alone, with no empty breakdown
+    expect(view.getByRole("table").querySelectorAll("tfoot tr")).toHaveLength(1)
+  })
+
+  it("lists why the unaccounted time is unaccounted, largest first, never as a stage", async () => { // #1845
+    open(page({ snapshot: snapshot({ time_went: timeWent({
+      unaccounted_by_reason: { "decision_waits: recording_started_late": 600, no_recorded_interval: 1200 },
+    }) }) }))
+    mount()
+    const view = within(await section())
+    const rows = Array.from(view.getByRole("table").querySelectorAll("tfoot tr"))
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringMatching(/^Unaccounted30 min/), "No recorded interval20 min", "Decision waits: recording started late10 min"])
+    for (const row of rows.slice(1)) {
+      expect(row.querySelector("[style]")).toBeNull()  // no bar
+      expect(row.textContent).not.toMatch(/%|per item/)  // no share, no average
+    }
   })
 
   it("keeps a partial average a lower bound and gives an unknown or empty partial group no average", async () => {
