@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 
 import httpx
-from sqlalchemy import JSON, and_, exists, func, inspect, or_, select, update
+from sqlalchemy import JSON, Select, and_, exists, func, inspect, or_, select, update
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -3382,22 +3382,10 @@ class GithubVerificationService:
         if hold_note is not None:
             await self._record_readiness_hold(db, item, hold_note)
             return
-        acceptance_note = await self._acceptance_note(db, scope, item, fresh_pull, acceptance_identity)
-        if acceptance_note is not None:
-            await self._record_readiness_hold(db, item, acceptance_note)
-            return
-        approval_reason = await self._approval_gate_reason(db, scope, item, acceptance_identity)
-        if approval_reason is not None:
-            if initial_paths is not None and not await db.scalar(initial_fence):
-                return
-            await self._fallback_to_human_merge(
-                db, item, "Auto-merge blocked: distinct current-round leader approval is "
-                f"required ({approval_reason}).")
-            return
-        withdrawn = await self._settled_context_note(
-            db, scope, item, current_head, settled_began, superseded_ok=superseded_ok)
-        if withdrawn is not None:
-            await self._record_readiness_hold(db, item, withdrawn)
+        approval_fence = initial_fence if initial_paths is not None else None
+        if await self._ordinary_final_checks_stop(
+                db, scope, item, fresh_pull, acceptance_identity, current_head, settled_began,
+                superseded_ok=superseded_ok, initial_fence=approval_fence):
             return
         # #1310: the attempt is durable before each path's final checks, which stay the last before the call.
         attempt_id = await merge_attempts.begin(
@@ -3407,7 +3395,7 @@ class GithubVerificationService:
         if fence is None:
             if await self._ordinary_final_checks_stop(
                     db, scope, item, fresh_pull, acceptance_identity, current_head, settled_began,
-                    superseded_ok=superseded_ok, attempt_id=attempt_id):
+                    superseded_ok=superseded_ok, attempt_id=attempt_id, initial_fence=approval_fence):
                 return
         if initial_fence is not None:
             try:
@@ -3488,26 +3476,33 @@ class GithubVerificationService:
 
     async def _ordinary_final_checks_stop(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, pull: dict, acceptance_identity,
-        head: str, settled_began, *, superseded_ok: bool, attempt_id: int,
+        head: str, settled_began, *, superseded_ok: bool, attempt_id: int | None = None,
+        initial_fence: Select[tuple[bool]] | None = None,
     ) -> bool:
-        """#1310: the ordinary path's final authority checks, run again once the attempt is durable (V1 review
-        6074761059). Each keeps its handling; a stop refuses the attempt. Whether the merge must stop."""
+        """Check final authority and refuse an existing attempt if the merge must stop."""
         note = await self._acceptance_note(db, scope, item, pull, acceptance_identity)
         if note is not None:
             await self._record_readiness_hold(db, item, note)
-            await self._refuse_attempt(db, attempt_id, "acceptance_changed")
+            if attempt_id is not None:
+                await self._refuse_attempt(db, attempt_id, "acceptance_changed")
             return True
         reason = await self._approval_gate_reason(db, scope, item, acceptance_identity)
         if reason is not None:
+            if initial_fence is not None and not await db.scalar(initial_fence):
+                if attempt_id is not None:
+                    await self._refuse_attempt(db, attempt_id, "authority_changed")
+                return True
             await self._fallback_to_human_merge(
                 db, item, "Auto-merge blocked: distinct current-round leader approval is "
                 f"required ({reason}).")
-            await self._refuse_attempt(db, attempt_id, "approval_changed")
+            if attempt_id is not None:
+                await self._refuse_attempt(db, attempt_id, "approval_changed")
             return True
         withdrawn = await self._settled_context_note(db, scope, item, head, settled_began, superseded_ok=superseded_ok)
         if withdrawn is not None:
             await self._record_readiness_hold(db, item, withdrawn)
-            await self._refuse_attempt(db, attempt_id, "settlement_changed")
+            if attempt_id is not None:
+                await self._refuse_attempt(db, attempt_id, "settlement_changed")
             return True
         return False
 
