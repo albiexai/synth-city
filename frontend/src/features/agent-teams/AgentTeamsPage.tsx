@@ -974,7 +974,8 @@ export function AgentTeamsPage() {
 
     } catch (error) {
       // The page says so inline, with Retry, and keeps a roster that was shown before.
-      if (requestId === presetRequestIdRef.current) setLoadError(error instanceof Error ? error.message : 'Failed to load teams')
+      // A blank message still counts as a failure: the alert always has text.
+      if (requestId === presetRequestIdRef.current) setLoadError((error instanceof Error && error.message.trim()) || 'Failed to load teams')
     } finally {
       if (requestId === presetRequestIdRef.current) setLoading(false)
     }

@@ -434,6 +434,15 @@ describe('the saved teams while they load and when the read fails', () => { // i
       expect(await screen.findByRole('heading', { name: 'major-release-v3' })).toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     }],
+    ['after a failure whose message is blank, the alert has a fallback text and Retry', async (user) => {
+      vi.mocked(fetchAgentTeamPresets).mockRejectedValueOnce(new Error(''))
+      open('/teams/1')
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('Failed to load teams')
+      expect(screen.queryByText('Loading the team…')).not.toBeInTheDocument()
+      await user.click(within(alert).getByRole('button', { name: 'Retry' }))
+      expect(await screen.findByRole('heading', { name: 'major-release-v3' })).toBeInTheDocument()
+    }],
     ['after a failed refresh, the roster stays and the alert says it may be old', async (user) => {
       open('/teams/1')
       await screen.findByRole('heading', { name: 'major-release-v3' })
