@@ -765,43 +765,57 @@ describe('Campaign health on the Progress card', () => { // invariant
         median_seconds: 600, small_sample: false, coverage: 'full' }], largest_observed: null },
     bottleneck_reason: null,
   }
-  const serveHealth = (campaignRows: unknown[], healthResponse: () => Response) =>
+  const serveHealth = (campaignRows: unknown[], healthResponse: () => Response, fallbackRows?: unknown[]) =>
     fixtureFetch((path, query) => {
       if (path === 'factory/overview') return jsonResponse(overviewWith({}))
-      if (path === 'agent-teams/presets') return jsonResponse({ presets: [preset(1, 'v4.4', true)] })
-      if (/^agent-teams\/presets\/1\/summary$/.test(path)) return jsonResponse(summary({ campaign: live }))
+      if (path === 'agent-teams/presets') {
+        const presets = [preset(1, 'v4.4', true)]
+        if (fallbackRows) presets.push(preset(2, 'Another team', true))
+        return jsonResponse({ presets })
+      }
+      const summaryTeam = /^agent-teams\/presets\/([12])\/summary$/.exec(path)
+      if (summaryTeam) return jsonResponse(summary({
+        preset_id: Number(summaryTeam[1]), description: summaryTeam[1] === '1' ? 'v4.4' : 'Another team', campaign: live,
+      }))
       if (path === 'factory/campaigns') {
-        // One read for each displayed team, so a team beyond the first global page is still found.
-        expect(query.get('status')).toBe('live')
-        expect(query.get('team_id')).toBe('1')
-        return jsonResponse({ campaigns: campaignRows })
+        const teamId = query.get('team_id')
+        const campaigns = teamId === null ? campaignRows : teamId === '1' ? fallbackRows ?? [] : []
+        return jsonResponse({ campaigns, has_more: teamId === null && Boolean(fallbackRows) })
       }
       if (path === 'factory/campaigns/41/health') return healthResponse()
+      if (path === 'factory/campaigns/42/health') return jsonResponse({ ...health, campaign_id: 42 })
       if (path === 'factory/work-items') return jsonResponse({ ...work.empty.response })
       return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
     })
 
   it('reads the live campaign of the team and shows its health block with the working link', async () => {
-    const { requests } = serveHealth([{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }],
-      () => jsonResponse(health))
+    const { requests } = serveHealth([
+      { id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' },
+      { id: 99, team: { id: 1, name: 'v4.4' }, status: 'active' },
+    ], () => jsonResponse(health))
     await open()
     const block = within(screen.getByRole('group', { name: 'Campaign health' }))
     expect(block.getByText('38 min')).toBeInTheDocument()
     expect(block.getByText('Waiting for the Leader')).toBeInTheDocument()
     expect(block.getByRole('link', { name: /Live retrospective/ })).toHaveAttribute('href', '/insights/retrospectives/41')
+    expect(requests.filter(r => r.path === 'factory/campaigns').map(r => r.query.toString()))
+      .toEqual(['limit=100&status=live'])
     expect(requests.filter(r => r.path === 'factory/campaigns/41/health')).toHaveLength(1)
     // The card keeps its counts.
     expect(screen.getByRole('article', { name: /Progress: / })).toHaveTextContent('Your decisions ahead')
   })
 
-  it('asks for each displayed team on its own, so a team past the first global page keeps its block (V1 review 489)', async () => {
-    const { requests } = serveHealth([{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }],
-      () => jsonResponse(health))
+  it('falls back only for a displayed team missing from a truncated global page (V1 review 489)', async () => {
+    const { requests } = serveHealth([{ id: 42, team: { id: 2, name: 'Another team' }, status: 'active' }],
+      () => jsonResponse(health), [{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }])
     await open()
     const lists = requests.filter(r => r.path === 'factory/campaigns')
-    expect(lists).toHaveLength(1)
-    expect(lists[0].query.get('team_id')).toBe('1')
-    expect(screen.getByRole('group', { name: 'Campaign health' })).toBeInTheDocument()
+    expect(lists.map(r => r.query.toString())).toEqual(['limit=100&status=live', 'status=live&team_id=1&limit=5'])
+    for (const [team, campaign] of [['v4.4', 41], ['Another team', 42]] as const) {
+      const card = screen.getByRole('article', { name: `Progress: ${team}` })
+      expect(within(card).getByRole('link', { name: /Live retrospective/ }))
+        .toHaveAttribute('href', `/insights/retrospectives/${campaign}`)
+    }
   })
 
   it('reads the live campaign and the health again when Refresh is pressed after a failed health read (V1 review 489)', async () => {
@@ -811,10 +825,12 @@ describe('Campaign health on the Progress card', () => { // invariant
     await open()
     expect(within(screen.getByRole('group', { name: 'Campaign health' })).getByRole('note')).toHaveTextContent('could not be read')
     const before = requests.filter(r => r.path === 'factory/campaigns/41/health').length
+    const listsBefore = requests.filter(r => r.path === 'factory/campaigns').length
     broken = false
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
     await settle()
     await settle()
+    expect(requests.filter(r => r.path === 'factory/campaigns')).toHaveLength(listsBefore + 1)
     expect(requests.filter(r => r.path === 'factory/campaigns/41/health').length).toBeGreaterThan(before)
     expect(within(screen.getByRole('group', { name: 'Campaign health' })).getByText('38 min')).toBeInTheDocument()
   })
@@ -822,6 +838,8 @@ describe('Campaign health on the Progress card', () => { // invariant
   it('shows no health block for a team with no live campaign, and asks for no health read', async () => {
     const { requests } = serveHealth([], () => jsonResponse(health))
     await open()
+    expect(requests.filter(r => r.path === 'factory/campaigns').map(r => r.query.toString()))
+      .toEqual(['limit=100&status=live'])
     expect(screen.queryByRole('group', { name: 'Campaign health' })).not.toBeInTheDocument()
     expect(requests.some(r => r.path.endsWith('/health'))).toBe(false)
     expect(screen.getByRole('article', { name: /Progress: / })).toBeInTheDocument()
