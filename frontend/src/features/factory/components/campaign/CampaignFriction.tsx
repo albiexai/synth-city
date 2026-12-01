@@ -1,5 +1,6 @@
 import type { SnapshotFriction } from "@/types/factory";
 import { anchor } from "../styles";
+import { Unknown } from "./campaignReasons";
 import { Section } from "./SectionShell";
 import { SnapshotSample } from "./SnapshotSample";
 
@@ -8,7 +9,7 @@ const pullArtifact = /^([a-z\d][a-z\d-]*\/(?!\.{1,2}\/)[a-z\d_.-]+)\/pull\/([1-9
 export function CampaignFriction({ friction }: { friction?: SnapshotFriction | null }) {
   return (
     <Section id="campaign-friction" title="Friction" surface="detail">
-      {friction == null ? <p className="text-sm text-muted-foreground">Unknown · friction was not recorded in this snapshot.</p> : (
+      {friction == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_friction"]} /></p> : (
         <>
           <dl className="grid gap-3 text-sm sm:grid-cols-2">
             <SnapshotSample label="Hand merges" sample={friction.hand_merges} />

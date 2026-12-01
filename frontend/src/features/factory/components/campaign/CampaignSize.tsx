@@ -1,7 +1,7 @@
 import type { SnapshotSize, SnapshotSizeMeasure } from "@/types/factory";
 import { Section } from "./SectionShell";
 import { Coverage } from "./CampaignMeasures";
-import { reasonsText } from "./campaignReasons";
+import { reasonsText, Unknown } from "./campaignReasons";
 
 function Measure({ name, measure }: { name: string; measure: SnapshotSizeMeasure }) {
   return (
@@ -20,7 +20,7 @@ function Measure({ name, measure }: { name: string; measure: SnapshotSizeMeasure
 export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
   return (
     <Section id="campaign-size" title="Size" surface="overview">
-      {size == null ? <p className="text-sm text-muted-foreground">Unknown · size was not recorded in this snapshot.</p> : (
+      {size == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_size"]} /></p> : (
         <>
           <p className="text-sm text-muted-foreground wrap-anywhere">
             <Coverage coverage={size.coverage} /> coverage{size.unknown_reasons.length > 0 && ` · ${reasonsText(size.unknown_reasons)}`}

@@ -564,9 +564,9 @@ describe("flow and size", () => {
     open(page({ source: "frozen", snapshot: snapshot({ flow: null }) }));
     mount();
     const flow = await screen.findByRole("region", { name: "Flow" });
-    expect(flow).toHaveTextContent("Unknown · flow was not recorded");
+    expect(flow).toHaveTextContent("unknown · the snapshot has no flow measures");
     expect(within(flow).queryByRole("figure")).not.toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Size" })).toHaveTextContent("Unknown · size was not recorded");
+    expect(screen.getByRole("region", { name: "Size" })).toHaveTextContent("unknown · the snapshot has no size measures");
   });
 });
 
@@ -631,8 +631,8 @@ describe("CI and friction", () => {
   it("labels CI and friction unknown on a snapshot that lacks the sections", async () => { // invariant
     open(page({ source: "frozen", snapshot: snapshot({ friction: null }) }));
     mount();
-    expect(await screen.findByRole("region", { name: "CI" })).toHaveTextContent("Unknown · CI was not recorded");
-    expect(screen.getByRole("region", { name: "Friction" })).toHaveTextContent("Unknown · friction was not recorded");
+    expect(await screen.findByRole("region", { name: "CI" })).toHaveTextContent("unknown · the snapshot has no CI measures");
+    expect(screen.getByRole("region", { name: "Friction" })).toHaveTextContent("unknown · the snapshot has no friction measures");
   });
 });
 

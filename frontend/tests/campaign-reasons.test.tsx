@@ -2,7 +2,9 @@ import { MemoryRouter } from 'react-router-dom'
 import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Bottlenecks } from '../src/features/factory/components/campaign/Bottlenecks'
+import { CampaignCI } from '../src/features/factory/components/campaign/CampaignCI'
 import { CampaignFlow } from '../src/features/factory/components/campaign/CampaignFlow'
+import { CampaignFriction } from '../src/features/factory/components/campaign/CampaignFriction'
 import { Coverage, CostDetails } from '../src/features/factory/components/campaign/CampaignMeasures'
 import { CampaignSize } from '../src/features/factory/components/campaign/CampaignSize'
 import { reasonsText, reasonText, Unknown } from '../src/features/factory/components/campaign/campaignReasons'
@@ -55,7 +57,7 @@ describe('campaign reason codes', () => {
     const { container } = render(<Unknown reasons={['no_native_session']} />)
     const chip = screen.getByText('unknown')
     expect(chip).toHaveClass('border-dashed')
-    expect(container).toHaveTextContent('unknown · the member has no session recorded')
+    expect(container).toHaveTextContent('unknown · no usage log was found for this session')
     expect(container.querySelector('[title]')).toBeNull()
   })
 
@@ -76,7 +78,13 @@ describe('campaign reason codes', () => {
       const words = reasonText(code)
       expect(words, code).not.toContain('_')
       expect(words, code).not.toBe(code.replaceAll('_', ' '))
+      expect(words, code).not.toMatch(/\b(two|three|both)\b/) // a count in the wording is wrong when more than that many are involved
     }
+    // The diagnoses state only what the cost readers establish (V1 review 6126494925).
+    expect(reasonText('binding_unverified')).toBe("the member's session could not be verified")
+    expect(reasonText('no_native_session')).toBe('no usage log was found for this session')
+    expect(reasonText('competing_binding')).toBe('more than one member claims the same session')
+    expect(reasonText('session_files_ambiguous')).toBe('more than one file matches the session')
   })
 
   it('gives Size, Flow and the bottleneck stages the same chips and the shared wording, and keeps the full text', () => {
@@ -84,6 +92,17 @@ describe('campaign reason codes', () => {
     const size = { prs_merged: 2, prs_coverage: 'full', unknown_prs: 0, lines: measure, files: { ...measure, coverage: 'unavailable' },
       team_size: 6, model_changes: null, member_changes: null, changes_reason: 'slot_history_not_recorded',
       mail_messages: 3, mail_by_role: [], coverage: 'full', unknown_reasons: [] }
+    // A snapshot from before a section has the same dashed chip, and its explanation stays visible, in all five sections.
+    const old = { flow: null, bottlenecks: null, started_at: '2026-11-26T08:00:00', as_of: '2026-11-28T14:20:00' } as unknown as CampaignSnapshot
+    const sections = [<CampaignSize size={null} />, <MemoryRouter><CampaignFlow snapshot={old} /></MemoryRouter>,
+      <MemoryRouter><Bottlenecks snapshot={old} campaignId={41} teamId={null} pinned /></MemoryRouter>,
+      <CampaignFriction friction={null} />, <CampaignCI ci={null} />]
+    for (const section of sections) {
+      const { container: fallback } = render(section)
+      expect(screen.getByText('unknown')).toHaveClass('border-dashed')
+      expect(fallback).toHaveTextContent(/unknown · the snapshot has no (size|flow|friction|CI) measures|unknown · the snapshot has no ranking/)
+      cleanup()
+    }
     const { container } = render(<CampaignSize size={size as never} />)
     expect(container).toHaveTextContent('full coverage')
     expect(screen.getByText('partial')).toHaveClass('border-solid')
@@ -113,6 +132,6 @@ describe('campaign reason codes', () => {
     const { container } = render(<CostDetails cost={cost as never} headline="text-2xl" surface="tile" unknown={null} />)
     expect(screen.getByText('partial')).toHaveClass('border-solid')
     expect(container).toHaveTextContent('covers 1 of 2 members')
-    expect(container).toHaveTextContent("B4 unknown: binding unverified: the member's session could not be matched to a folder")
+    expect(container).toHaveTextContent("B4 unknown: the member's session could not be verified")
   })
 })
