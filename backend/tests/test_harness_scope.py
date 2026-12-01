@@ -364,6 +364,86 @@ async def test_the_mcp_cache_is_kept_apart_per_user_home(homes, client, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
+@pytest.mark.parametrize("scope,transport", [("user", "http"), ("project", "sse")])
+async def test_mcp_masks_secrets_preserves_them_on_save_and_uses_them_for_connections(
+    homes, client, monkeypatch, scope, transport,
+):
+    from app.services import mcp_service as mcp_module
+
+    monkeypatch.setattr(settings, "harness_agent_user", AGENT)
+    scope_header = {HEADER: AGENT}
+    project = homes.agent / "fixture-project"
+    project.mkdir()
+    config_path = (homes.agent / ".claude.json") if scope == "user" else project / ".mcp.json"
+    url = "https://mcp.example.test/mcp"
+    secret_headers = {
+        "Authorization": "Bearer fixture-auth",
+        "COOKIE": "fixture-cookie",
+        "X-Api-Key": "fixture-key",
+        "X-Session-Token": "fixture-token",
+        "X-Client-Secret": "fixture-secret",
+        "X-Password": "fixture-password",
+    }
+    headers = {**secret_headers, "X-Trace": "fixture-trace"}
+    env = {"TOKEN": "fixture-env-token", "MODE": "fixture-mode"}
+    config_path.write_text(json.dumps({"mcpServers": {"remote": {
+        "type": transport, "url": url, "headers": headers, "env": env,
+    }}}))
+
+    collection = "/api/v1/mcp/servers"
+    detail = f"{collection}/remote"
+    project_param = {"project_path": str(project)} if scope == "project" else {}
+    params = {"scope": scope, **project_param}
+    masked = "***MASKED***"
+    expected_headers = {**dict.fromkeys(secret_headers, masked), "X-Trace": headers["X-Trace"]}
+    expected_env = {"TOKEN": masked, "MODE": env["MODE"]}
+
+    listed = await client.get(collection, params=project_param, headers=scope_header)
+    assert listed.status_code == 200
+    entry = next(server for server in listed.json()["servers"] if server["name"] == "remote" and server["scope"] == scope)
+    single = await client.get(detail, params=params, headers=scope_header)
+    assert single.status_code == 200
+    for server in (entry, single.json()):
+        assert server["headers"] == expected_headers
+        assert server["env"] == expected_env
+
+    saved_headers = {key.lower(): value for key, value in entry["headers"].items()}
+    update = await client.put(detail, params=params, headers=scope_header,
+                              json={"headers": saved_headers, "env": entry["env"]})
+    assert update.status_code == 200
+    assert update.json()["headers"] == saved_headers and update.json()["env"] == expected_env
+    raw = json.loads(config_path.read_text())["mcpServers"]["remote"]
+    assert raw["headers"] == {key.lower(): value for key, value in headers.items()}
+    assert raw["env"] == env
+
+    requests = []
+
+    def receive(request):
+        requests.append(request)
+        if transport == "sse":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"})
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(mcp_module, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(receive), **kwargs),
+        TimeoutException=httpx.TimeoutException, RequestError=httpx.RequestError,
+    ))
+    monkeypatch.setattr(mcp_module.CredentialsService, "get_mcp_token", lambda *_: None)
+    connected = await client.post(f"{detail}/test", params=params, headers=scope_header)
+    assert connected.status_code == 200 and connected.json()["success"]
+    request, = requests
+    assert str(request.url) == url
+    assert {key: request.headers[key] for key in headers} == headers
+
+    cleared = await client.put(detail, params=params, headers=scope_header,
+                               json={"headers": {}, "env": {"TOKEN": "fixture-rotated"}})
+    assert cleared.status_code == 200
+    raw = json.loads(config_path.read_text())["mcpServers"]["remote"]
+    assert raw["headers"] == {} and raw["env"] == {"TOKEN": "fixture-rotated"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_controllers_own_cache_key_is_unchanged(homes):
     from app.services.mcp_service import MCPService
 

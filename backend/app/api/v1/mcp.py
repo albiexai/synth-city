@@ -52,7 +52,7 @@ async def get_mcp_server(
     project_path: Optional[str] = Query(None, description="Optional project path"),
 ):
     """Get a specific MCP server configuration."""
-    server = await mcp_service.get_server(name, scope)
+    server = await mcp_service.get_server(name, scope, project_path)
     if not server:
         raise HTTPException(status_code=404, detail=f"Server '{name}' not found in '{scope}' scope")
     return server

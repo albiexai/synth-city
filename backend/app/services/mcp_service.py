@@ -38,22 +38,36 @@ from app.utils.path_utils import (
 class MCPService:
     """Service for managing MCP server configurations."""
 
-    SENSITIVE_PATTERNS = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
+    _MASKED = "***MASKED***"
+    _SENSITIVE_PATTERNS = ("key", "token", "secret", "password")
 
-    @staticmethod
-    def _mask_sensitive_env(env: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
-        """Mask sensitive environment variables containing KEY, TOKEN, or SECRET."""
-        if not env:
-            return env
+    @classmethod
+    def _mask_sensitive_values(
+        cls, values: Optional[Dict[str, str]], *, headers: bool = False,
+    ) -> Optional[Dict[str, str]]:
+        if values is None:
+            return None
+        names = {"authorization", "cookie"} if headers else set()
+        patterns = cls._SENSITIVE_PATTERNS if headers else (*cls._SENSITIVE_PATTERNS, "credential")
+        return {
+            key: cls._MASKED if key.lower() in names or any(pattern in key.lower() for pattern in patterns) else value
+            for key, value in values.items()
+        }
 
-        masked = {}
-        for key, value in env.items():
-            if any(pattern in key.upper() for pattern in MCPService.SENSITIVE_PATTERNS):
-                masked[key] = "***MASKED***"
-            else:
-                masked[key] = value
-
-        return masked
+    @classmethod
+    def _restore_masked_values(
+        cls, supplied: Dict[str, str], stored: Dict[str, str], *, headers: bool,
+    ) -> Dict[str, str]:
+        if headers:
+            stored = {key.lower(): value for key, value in stored.items()}
+        resolved = {}
+        for key, value in supplied.items():
+            stored_key = key.lower() if headers else key
+            if value != cls._MASKED:
+                resolved[key] = value
+            elif stored_key in stored:
+                resolved[key] = stored[stored_key]
+        return resolved
 
     def _create_mcp_server(
         self, name: str, config: Dict[str, Any], scope: str
@@ -66,8 +80,8 @@ class MCPService:
             command=config.get("command"),
             args=config.get("args"),
             url=config.get("url"),
-            headers=config.get("headers"),
-            env=self._mask_sensitive_env(config.get("env")),
+            headers=self._mask_sensitive_values(config.get("headers"), headers=True),
+            env=self._mask_sensitive_values(config.get("env")),
         )
 
     @staticmethod
@@ -406,44 +420,32 @@ class MCPService:
 
         return servers
 
-    async def get_server(self, name: str, scope: str) -> Optional[MCPServer]:
-        """
-        Get a specific MCP server configuration.
-
-        Args:
-            name: Server name
-            scope: Server scope ("user", "project", "plugin", or "managed")
-
-        Returns:
-            MCPServer object or None if not found
-        """
+    def _get_server_config(
+        self, name: str, scope: str, project_path: Optional[str] = None,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Read raw scoped configuration and its display source."""
         if scope == "managed":
-            servers = self._read_managed_mcp_config()
-            if name not in servers:
-                return None
-            server = self._create_mcp_server(name, servers[name], scope)
-            server.source = "enterprise"
-            return server
-        elif scope == "user":
-            servers = self._read_user_mcp_config()
-            if name not in servers:
-                return None
-            return self._create_mcp_server(name, servers[name], scope)
-        elif scope == "project":
-            servers = self._read_project_mcp_config()
-            if name not in servers:
-                return None
-            return self._create_mcp_server(name, servers[name], scope)
-        elif scope == "plugin":
-            plugin_servers = self._read_plugin_mcp_servers()
-            for plugin_server in plugin_servers:
+            return self._read_managed_mcp_config().get(name), "enterprise"
+        if scope == "user":
+            return self._read_user_mcp_config().get(name), None
+        if scope == "project":
+            return self._read_project_mcp_config(project_path).get(name), None
+        if scope == "plugin":
+            for plugin_server in self._read_plugin_mcp_servers():
                 if plugin_server["name"] == name:
-                    server = self._create_mcp_server(name, plugin_server["config"], scope)
-                    server.source = plugin_server.get("plugin_name")
-                    return server
+                    return plugin_server["config"], plugin_server.get("plugin_name")
+        return None, None
+
+    async def get_server(
+        self, name: str, scope: str, project_path: Optional[str] = None,
+    ) -> Optional[MCPServer]:
+        """Get a server with its sensitive configuration masked for display."""
+        config, source = self._get_server_config(name, scope, project_path)
+        if config is None:
             return None
-        else:
-            return None
+        server = self._create_mcp_server(name, config, scope)
+        server.source = source
+        return server
 
     async def add_server(
         self, server: MCPServerCreate, project_path: Optional[str] = None
@@ -510,6 +512,8 @@ class MCPService:
         for field in ("type", "command", "args", "url", "headers", "env"):
             value = getattr(server, field)
             if value is not None:
+                if field in ("headers", "env"):
+                    value = self._restore_masked_values(value, config.get(field) or {}, headers=field == "headers")
                 config[field] = value
 
         servers[name] = config
@@ -571,29 +575,33 @@ class MCPService:
         Returns:
             Dictionary with success status and message
         """
-        # Get server config
-        server = await self.get_server(name, scope)
-        if not server:
+        config, _ = self._get_server_config(name, scope, project_path)
+        if config is None:
             return {"success": False, "message": f"Server '{name}' not found"}
 
+        server_type = config.get("type", "stdio")
+        command = config.get("command")
+        args = config.get("args")
+        url = config.get("url")
+
         # Test based on type
-        if server.type == "stdio":
+        if server_type == "stdio":
             # Check if command exists
-            if not server.command:
+            if not command:
                 return {"success": False, "message": "No command specified for stdio server"}
 
             # First check if command exists
-            command_path = shutil.which(server.command)
+            command_path = shutil.which(command)
             if not command_path:
                 return {
                     "success": False,
-                    "message": f"Command '{server.command}' not found in PATH",
+                    "message": f"Command '{command}' not found in PATH",
                 }
 
             # Try to actually start the MCP server and send initialize
             process = None
             try:
-                cmd = [server.command] + (server.args or [])
+                cmd = [command] + (args or [])
                 process = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.PIPE,
@@ -613,7 +621,7 @@ class MCPService:
                     },
                 }
                 request_str = json.dumps(init_request)
-                is_npx = server.command == "npx"
+                is_npx = command == "npx"
 
                 # For npx commands, wait for server to be ready by monitoring stderr
                 if is_npx:
@@ -791,12 +799,12 @@ class MCPService:
                         }
 
                         # Cache the result if database session is provided
-                        if db and server:
+                        if db:
                             config_dict = {
-                                "type": server.type,
-                                "command": server.command,
-                                "args": server.args,
-                                "url": server.url,
+                                "type": server_type,
+                                "command": command,
+                                "args": args,
+                                "url": url,
                             }
                             config_hash = self._compute_config_hash(config_dict)
                             await self.update_server_cache(name, scope, result, config_hash, db)
@@ -808,7 +816,7 @@ class MCPService:
 
                     return {
                         "success": True,
-                        "message": f"Server responded (command: {server.command})",
+                        "message": f"Server responded (command: {command})",
                     }
 
                 except asyncio.TimeoutError:
@@ -833,7 +841,7 @@ class MCPService:
             except FileNotFoundError:
                 return {
                     "success": False,
-                    "message": f"Command '{server.command}' not found",
+                    "message": f"Command '{command}' not found",
                 }
             except Exception as e:
                 return {
@@ -849,19 +857,19 @@ class MCPService:
                     except Exception:
                         process.kill()
 
-        elif server.type == "http":
+        elif server_type == "http":
             # MCP Streamable HTTP: POST JSON-RPC to the server URL
-            if not server.url:
+            if not url:
                 return {"success": False, "message": "No URL specified for http server"}
 
             try:
                 # Include stored OAuth token if available
                 headers = {
-                    **(server.headers or {}),
+                    **(config.get("headers") or {}),
                     "Accept": "application/json, text/event-stream",
                 }
                 creds_svc = CredentialsService()
-                token = creds_svc.get_mcp_token(server.name, server.url)
+                token = creds_svc.get_mcp_token(name, url)
                 if token:
                     headers["Authorization"] = f"Bearer {token}"
 
@@ -878,7 +886,7 @@ class MCPService:
                         },
                     }
                     response = await client.post(
-                        server.url, json=init_request, headers=headers,
+                        url, json=init_request, headers=headers,
                         follow_redirects=True, timeout=10.0,
                     )
 
@@ -913,7 +921,7 @@ class MCPService:
                     async def _http_jsonrpc(method: str, req_id: int, timeout_s: float = 10.0):
                         req = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": {}}
                         r = await client.post(
-                            server.url, json=req, headers=headers,
+                            url, json=req, headers=headers,
                             follow_redirects=True, timeout=timeout_s,
                         )
                         if r.status_code < 400:
@@ -1000,7 +1008,7 @@ class MCPService:
 
                     # Cache the result
                     if db:
-                        config_dict = {"type": server.type, "url": server.url}
+                        config_dict = {"type": server_type, "url": url}
                         config_hash = self._compute_config_hash(config_dict)
                         await self.update_server_cache(name, scope, result, config_hash, db)
 
@@ -1013,24 +1021,24 @@ class MCPService:
             except Exception as e:
                 return {"success": False, "message": f"Unexpected error: {str(e)}"}
 
-        elif server.type == "sse":
+        elif server_type == "sse":
             # Test SSE (Server-Sent Events) connection
-            if not server.url:
+            if not url:
                 return {"success": False, "message": "No URL specified for SSE server"}
 
             try:
                 # Include stored OAuth token if available
                 creds_svc = CredentialsService()
-                token = creds_svc.get_mcp_token(server.name, server.url)
+                token = creds_svc.get_mcp_token(name, url)
 
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     # SSE servers should respond to GET with text/event-stream
                     # First try a HEAD request to check availability
-                    headers = {**(server.headers or {}), "Accept": "text/event-stream"}
+                    headers = {**(config.get("headers") or {}), "Accept": "text/event-stream"}
                     if token:
                         headers["Authorization"] = f"Bearer {token}"
                     response = await client.get(
-                        server.url,
+                        url,
                         headers=headers,
                         follow_redirects=True,
                         timeout=5.0,
@@ -1062,7 +1070,7 @@ class MCPService:
                 return {"success": False, "message": f"Unexpected error: {str(e)}"}
 
         else:
-            return {"success": False, "message": f"Unknown server type: {server.type}"}
+            return {"success": False, "message": f"Unknown server type: {server_type}"}
 
     def get_approval_settings(self) -> MCPServerApprovalSettings:
         """
