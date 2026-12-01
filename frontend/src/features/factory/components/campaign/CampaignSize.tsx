@@ -1,7 +1,7 @@
 import type { SnapshotSize, SnapshotSizeMeasure } from "@/types/factory";
 import { Section } from "./SectionShell";
-
-const reasons = (values: string[]) => values.join(", ").replaceAll("_", " ");
+import { Coverage } from "./CampaignMeasures";
+import { reasonsText } from "./campaignReasons";
 
 function Measure({ name, measure }: { name: string; measure: SnapshotSizeMeasure }) {
   return (
@@ -9,9 +9,9 @@ function Measure({ name, measure }: { name: string; measure: SnapshotSizeMeasure
       <dt className="font-medium">{name}</dt>
       <dd>Median {measure.median ?? "unknown"} · largest {measure.largest ?? "unknown"}</dd>
       <dd className="text-muted-foreground wrap-anywhere">
-        n = {measure.items} · {measure.coverage} coverage
+        n = {measure.items} · <Coverage coverage={measure.coverage} /> coverage
         {measure.unknown > 0 && ` · ${measure.unknown} unknown`}
-        {measure.unknown_reasons.length > 0 && ` · ${reasons(measure.unknown_reasons)}`}
+        {measure.unknown_reasons.length > 0 && ` · ${reasonsText(measure.unknown_reasons)}`}
       </dd>
     </div>
   );
@@ -23,7 +23,7 @@ export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
       {size == null ? <p className="text-sm text-muted-foreground">Unknown · size was not recorded in this snapshot.</p> : (
         <>
           <p className="text-sm text-muted-foreground wrap-anywhere">
-            {size.coverage} coverage{size.unknown_reasons.length > 0 && ` · ${reasons(size.unknown_reasons)}`}
+            <Coverage coverage={size.coverage} /> coverage{size.unknown_reasons.length > 0 && ` · ${reasonsText(size.unknown_reasons)}`}
           </p>
           <dl className="grid gap-3 text-sm sm:grid-cols-2">
             <div>
@@ -44,7 +44,7 @@ export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
               <dt className="font-medium">Model and member changes</dt>
               <dd>{size.model_changes ?? "Unknown"} model · {size.member_changes ?? "unknown"} member</dd>
               {(size.model_changes === null || size.member_changes === null) && (
-                <dd className="text-muted-foreground wrap-anywhere">{reasons([size.changes_reason])}</dd>
+                <dd className="text-muted-foreground wrap-anywhere">{reasonsText([size.changes_reason])}</dd>
               )}
             </div>
             <div>

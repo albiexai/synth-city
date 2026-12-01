@@ -14,10 +14,17 @@ export const Note = ({ children }: { children: ReactNode }) => <span className={
 /** The Overview health card ("card") and the headline tiles of the campaign page ("tile") keep their own type. */
 export type Surface = "card" | "tile";
 
-/** The recorded coverage, in its own word: partial or unavailable. Never "partial" for an unavailable figure. */
-export const Coverage = ({ coverage, surface = "tile" }: { coverage: string; surface?: Surface }) => (
-  <span className={`rounded border px-1.5 text-xs ${surface === "card" ? "font-medium" : "text-muted-foreground"}`}>{coverage}</span>
-);
+/**
+ * The recorded coverage, in its own word. The word always shows, so colour carries nothing (#1803). Full is plain text.
+ * Partial is a chip with a solid outline. Unavailable is a chip with a dashed outline, like "unknown": nothing is known.
+ * Never "partial" for an unavailable figure.
+ */
+export const Coverage = ({ coverage, surface = "tile" }: { coverage: string; surface?: Surface }) =>
+  coverage === "full" ? <>{coverage}</> : (
+    <span
+      className={`rounded border px-1.5 text-xs ${coverage === "partial" ? "border-solid" : "border-dashed"} ${surface === "card" ? "font-medium" : "text-muted-foreground"}`}
+    >{coverage}</span>
+  );
 
 /**
  * The bands of an item-time figure: the median of each occupied band with its p85, its sample and its coverage; a band

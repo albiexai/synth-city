@@ -7,7 +7,7 @@ import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
 import { ASK_ROLE, bottleneckStageLabel, stageName } from "./campaignFormat";
-import { UnrankedBottleneck } from "./CampaignMeasures";
+import { Coverage, UnrankedBottleneck } from "./CampaignMeasures";
 import { Section } from "./SectionShell";
 import { reasonsText } from "./campaignReasons";
 import type { Verifier } from "../../useVerifiers";
@@ -114,7 +114,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
           <p className="text-xs text-muted-foreground">
             median {formatDuration(stage.median_seconds)} per item
             {stage.small_sample && " · small sample"}
-            {` · coverage ${stage.coverage}`}
+            {" · coverage "}<Coverage coverage={stage.coverage} />
           </p>
         </div>
       </div>
@@ -168,7 +168,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
         <>
           <p className="text-xs text-muted-foreground">
             {window.label}
-            {window.coverage !== "full" && ` · ${window.coverage}`}
+            {window.coverage !== "full" && <> · <Coverage coverage={window.coverage} /></>}
             {window.unknown_reasons.length > 0 && ` · ${reasonsText(window.unknown_reasons)}`}
           </p>
           <p className="text-xs text-muted-foreground">
