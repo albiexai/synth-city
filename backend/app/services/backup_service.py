@@ -108,6 +108,46 @@ def _restore_destination(target: Path, member: str) -> Tuple[Optional[Path], str
     return destination, ""
 
 
+def _write_member(base: Path, destination: Path, data: bytes) -> None:
+    """Write one restored file through verified directory handles (#1739 review, CodeQL alerts 24 and 25).
+
+    ``destination`` is the checked real path inside the real ``base``. Each parent folder is created and opened with
+    no-follow, so a directory swapped for a link after the check is refused. The file is written to a fresh temporary
+    name and atomically replaced into place, so an existing file is never truncated: a hard link or a link elsewhere
+    to the old file is left unchanged.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    relative = destination.relative_to(base)
+    fd = os.open(base, flags)
+    try:
+        for part in relative.parts[:-1]:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        name = relative.parts[-1]
+        temporary = f".{name}.synth-city-restore-{os.getpid()}-{os.urandom(4).hex()}"
+        out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644, dir_fd=fd)
+        try:
+            with os.fdopen(out, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(fd)
+
+
 CODEX_RESTORE_REFUSAL_MESSAGE = (
     "Codex backups are export-only; automatic restore is not supported because "
     "exports intentionally exclude auth, history, cache, and local SQLite state."
@@ -552,6 +592,7 @@ class BackupService:
         extra_files: Optional[Dict[str, str]] = None,
         file_overrides: Optional[Dict[Path, str]] = None,
         provider_inventory: Optional[Dict[str, Any]] = None,
+        project_home_relative: Optional[str] = None,
     ) -> Tuple[Path, int, BackupManifest]:
         """
         Create a zip archive from the given paths.
@@ -571,6 +612,9 @@ class BackupService:
 
         # Generate manifest
         manifest = self._generate_manifest(paths, scope, extra_files, provider_inventory)
+        if project_home_relative:
+            # #1739 review: a full backup records where its project files sit, so restore can route them.
+            manifest.contents.backup_policy["full_project_home_relative"] = project_home_relative
 
         with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
             # Add manifest.json first
@@ -665,6 +709,7 @@ class BackupService:
             extra_files=extra_files,
             file_overrides=file_overrides,
             provider_inventory=provider_inventory,
+            project_home_relative=self._project_home_relative(scope, project_path),
         )
 
         backup = Backup(
@@ -782,6 +827,21 @@ class BackupService:
             plan.manual_steps.append(
                 "Download and review the redacted Codex export before manually copying files into CODEX_HOME."
             )
+
+        # #1739 review: say up front when a requested project portion cannot be restored.
+        if backup.scope == "project" and not project_path:
+            plan.warnings.append(RestorePlanWarning(
+                type="project_required", severity="error",
+                message="Choose a registered project: a project backup restores only into a chosen project."))
+        elif backup.scope == "full" and not project_path:
+            plan.warnings.append(RestorePlanWarning(
+                type="project_required", severity="warning",
+                message="Choose a registered project to restore this backup's project files; "
+                        "without one, only the user configuration is restored."))
+        elif backup.scope == "full" and not self._full_backup_project_prefix(backup):
+            plan.warnings.append(RestorePlanWarning(
+                type="project_unknown", severity="warning",
+                message="This full backup does not record its project, so its project files are not restored."))
 
         # Check platform compatibility
         if manifest and manifest.platform != current_platform:
@@ -1025,6 +1085,7 @@ class BackupService:
 
         result = RestoreResult(success=True, message="", dry_run=options.dry_run)
         manifest = self.get_manifest_from_backup(backup.file_path)
+        project_prefix = self._full_backup_project_prefix(backup)
 
         # Extract the archive
         with zipfile.ZipFile(archive_path, "r") as zf:
@@ -1051,7 +1112,25 @@ class BackupService:
 
                 # Determine the full target path. Codebase audit 2026-11-30 (WS-3 CRIT-2): a member name that is
                 # absolute or uses .. or a symlink to leave the target is skipped, never written (Zip Slip).
-                member_target, why = _restore_destination(target_path, member)
+                # A full backup stores its project files under the project's home-relative path. They restore into
+                # the chosen registered project, never by the home allowlist (#1739 review).
+                member_base, member_name = target_path, member
+                if project_prefix and Path(member).parts[:len(project_prefix)] == project_prefix:
+                    if not project_path:
+                        result.files_skipped += 1
+                        result.manual_steps.append(
+                            f"Skipped {member!r}: it belongs to the backup's project; choose a registered project "
+                            "to restore the project files into.")
+                        continue
+                    member_base = Path(project_path)
+                    member_name = str(Path(*Path(member).parts[len(project_prefix):]))
+                elif backup.scope == "full" and not project_prefix and not _restorable_path(Path(member)):
+                    result.files_skipped += 1
+                    result.manual_steps.append(
+                        f"Skipped {member!r}: this full backup does not record its project, so project files are "
+                        "not restored.")
+                    continue
+                member_target, why = _restore_destination(member_base, member_name)
                 if member_target is None:
                     result.files_skipped += 1
                     result.manual_steps.append(f"Skipped {member!r}: {why}.")
@@ -1061,13 +1140,15 @@ class BackupService:
                     result.files_restored += 1
                     continue
 
-                # Ensure parent directory exists
-                member_target.parent.mkdir(parents=True, exist_ok=True)
-
-                # Extract the file
+                # Extract the file through verified directory handles, atomically (#1739 review).
                 with zf.open(member) as source:
-                    with open(member_target, "wb") as dest:
-                        dest.write(source.read())
+                    data = source.read()
+                try:
+                    _write_member(Path(os.path.realpath(member_base)), member_target, data)
+                except OSError as exc:
+                    result.files_skipped += 1
+                    result.manual_steps.append(f"Skipped {member!r}: it could not be written safely ({exc.strerror}).")
+                    continue
 
                 result.files_restored += 1
 
@@ -1101,6 +1182,25 @@ class BackupService:
         )
 
         return result
+
+    @staticmethod
+    def _project_home_relative(scope: str, project_path: Optional[str]) -> Optional[str]:
+        """For a full backup, the project's path relative to home: the prefix its project members get in the archive."""
+        if scope != "full" or not project_path:
+            return None
+        try:
+            return str(Path(project_path).relative_to(get_user_home()))
+        except ValueError:
+            return None
+
+    def _full_backup_project_prefix(self, backup) -> Tuple[str, ...]:
+        """The archive prefix of a full backup's project files, from its manifest, or () when it is not recorded."""
+        if backup.scope != "full":
+            return ()
+        manifest = self.get_manifest_from_backup(backup.file_path)
+        recorded = (manifest.contents.backup_policy or {}).get("full_project_home_relative") if manifest else None
+        parts = Path(recorded).parts if isinstance(recorded, str) and recorded else ()
+        return () if (not parts or ".." in parts or Path(recorded).is_absolute()) else parts
 
     @staticmethod
     def _skill_dir(skills_dir: Path, name: str) -> Optional[Path]:
