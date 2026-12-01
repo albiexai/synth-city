@@ -375,6 +375,8 @@ describe("the five headline tiles", () => {
     expect(tile("Merged against scope")).toHaveTextContent(/1 closed without delivery \(partial, 2 unknown\)/)
     expect(tile("Merged against scope")).toHaveTextContent(/3 deferred(?! \()/) // a full count carries no note
     expect(tile("Waits on a decision")).toHaveTextContent(/6 h 48 min \(partial, 1 unknown\)/)
+    // The spoken name says which part is partial: the count is full, the time is not.
+    expect(screen.getByRole("group", { name: "Waits on a decision: 23 waits, 6 h 48 min, time partial" })).toBeInTheDocument()
   })
 
   it("says the wait time is unknown, with its reason, when the count is known and the duration is not", async () => { // invariant

@@ -24,9 +24,13 @@ const caveat = (metric: SnapshotMetric) =>
 
 const named = (snapshot: CampaignSnapshot, name: string) => snapshot.metrics.find((metric) => metric.name === name) ?? null;
 
-/** What a figure says aloud: its value, or "unknown", then its coverage when it is not full. Never zero for unknown. */
-const spoken = (value: string | null, coverage: string) =>
-  value === null ? "unknown" : coverage === "full" ? value : `${value}, ${coverage}`;
+/**
+ * What a tile says aloud: its figure, or "unknown" (never zero), then the coverage of each part that is not full. A part
+ * after the first names itself ("time partial"), so the listener knows which number is partial.
+ */
+const spoken = (figure: string | null, ...parts: [label: string, coverage: string | undefined][]) =>
+  figure === null ? "unknown"
+    : [figure, ...parts.filter(([, coverage]) => coverage && coverage !== "full").map(([label, coverage]) => `${label} ${coverage}`.trim())].join(", ");
 
 /** A recorded count with its unknown outcomes: a partial count says how many are unknown. */
 const Count = ({ metric }: { metric: SnapshotMetric | null }) =>
@@ -55,7 +59,7 @@ function Merged({ snapshot }: { snapshot: CampaignSnapshot }) {
   ].filter(Boolean);
   return (
     <Tile name="Merged against scope" figure={spoken(merged?.value == null ? null
-      : `${merged.value} of ${scope?.value ?? "an unknown scope"}`, merged?.coverage ?? "unavailable")}>
+      : `${merged.value} of ${scope?.value ?? "an unknown scope"}`, ["", merged?.coverage], ["scope", scope?.value == null ? undefined : scope.coverage])}>
       <Count metric={merged} />
       {merged?.value != null && (
         <span className="text-sm text-muted-foreground"> {scope?.value != null ? `of ${scope.value}` : "of an unknown scope"}</span>
@@ -71,7 +75,8 @@ function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
   const item = snapshot.item_time;
   const occupied = item?.bands.filter((row) => row.items > 0 || row.timed > 0) ?? [];
   return (
-    <Tile name="Item time, dispatch to merge" figure={spoken(!item || occupied.length === 0 ? null : bandSummary(item), item?.coverage ?? "unavailable")}>
+    <Tile name="Item time, dispatch to merge" figure={spoken(!item || occupied.length === 0 ? null : bandSummary(item), ["", item?.coverage],
+      ["some bands", item?.coverage === "full" ? occupied.find((row) => row.coverage !== "full")?.coverage : undefined])}>
       {!item || occupied.length === 0 ? (
         <Unknown reasons={item ? (item.unknown_reasons.length ? item.unknown_reasons : ["no_timed_items"]) : ["snapshot_without_item_time"]} />
       ) : (
@@ -84,7 +89,7 @@ function ItemTime({ snapshot }: { snapshot: CampaignSnapshot }) {
 /** The cost headline (#1488) adds a ``cost`` section. Without it the tile reads unknown, with the reason. */
 function Cost({ cost, teamWide }: { cost: CampaignCost; teamWide: boolean }) {
   return (
-    <Tile name="Cost so far (API-equivalent)" figure={spoken(cost.value_usd === null ? null : `about ${formatUsd(cost.value_usd)}`, cost.coverage)}>
+    <Tile name="Cost so far (API-equivalent)" figure={spoken(cost.value_usd === null ? null : `about ${formatUsd(cost.value_usd)}`, ["", cost.coverage])}>
       <CostDetails cost={cost} headline="text-2xl" surface="tile" teamWide={teamWide} unknown={<Unknown reasons={cost.reasons} />} />
     </Tile>
   );
@@ -102,7 +107,7 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
   return (
     <>
       <Tile name="Hand merges" figure={spoken(hand?.value == null ? null
-        : `${hand.value} of ${hand.sample_count} pull requests classified`, hand?.coverage ?? "unavailable")}>
+        : `${hand.value} of ${hand.sample_count} pull requests classified`, ["", hand?.coverage])}>
         {friction === null ? none : (
           <>
             <Count metric={hand} />
@@ -115,7 +120,8 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
         )}
       </Tile>
       <Tile name="Waits on a decision" figure={spoken(waits?.value == null ? null
-        : `${waits.value} waits${seconds?.value == null ? "" : `, ${formatDuration(seconds.value)}`}`, waits?.coverage ?? "unavailable")}>
+        : `${waits.value} waits${seconds?.value == null ? "" : `, ${formatDuration(seconds.value)}`}`, ["", waits?.coverage],
+        ["time", seconds?.value == null ? undefined : seconds.coverage])}>
         {friction === null ? none : (
           <>
             <Count metric={waits} />
