@@ -1148,7 +1148,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN design_reference JSON"))
     if work_item_columns and "design_reference_observed" not in work_item_columns:
         await conn.execute(text(
-            "ALTER TABLE github_work_items ADD COLUMN design_reference_observed BOOLEAN DEFAULT 0 NOT NULL"
+            "ALTER TABLE github_work_items ADD COLUMN design_reference_observed BOOLEAN DEFAULT 0"
         ))
     if work_item_columns and "issue_difficulty_provenance" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN issue_difficulty_provenance JSON"))

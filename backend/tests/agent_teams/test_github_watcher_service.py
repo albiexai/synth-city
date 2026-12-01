@@ -722,10 +722,7 @@ async def _assert_milestone_wait_clears_when_team_admits_issue(db, monkeypatch, 
     refused_upsert = AsyncMock(return_value=False)
     monkeypatch.setattr(skipped, "_upsert_item", refused_upsert)
     await skipped.poll_scope(db, destination, client)
-    refused_upsert.assert_awaited_once_with(
-        db, destination, issue, read_started_at=ANY, deferrals={},
-        design_reference=None, design_reference_observed=True,
-    )
+    refused_upsert.assert_awaited_once_with(db, destination, issue, read_started_at=ANY, deferrals={})
     assert await db.scalar(select(GithubWorkItem)) is None
     assert await _milestone_wait_titles(db) == {home.id: "V9", destination.id: "V9"}
 

@@ -411,7 +411,7 @@ class GithubWorkItem(Base):
     issue_url: Mapped[str] = mapped_column(String, nullable=False)
     github_updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     design_reference: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
-    design_reference_observed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    design_reference_observed: Mapped[bool | None] = mapped_column(Boolean, default=False, server_default="0")
     issue_type: Mapped[str] = mapped_column(String, default="code", nullable=False)
     dispatch_status: Mapped[str] = mapped_column(String, default="pending", nullable=False)
     # A milestone return gets a new item while its predecessor remains addressable.
