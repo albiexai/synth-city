@@ -19,6 +19,7 @@ from app.models.factory_schemas import (
     TeamWaitingInput,
 )
 from app.models.schemas import SupervisorObservation
+from app.services.agent_activity_service import _team_inputs
 from app.services.agent_team_summary_service import AgentTeamSummaryService, agent_team_summary_service
 
 NOW = datetime.now(timezone.utc)
@@ -289,13 +290,15 @@ async def test_pr_guard_ignores_other_items_and_keeps_team_coverage(db, world, c
                                   "valid_until": observed_at + timedelta(seconds=30),
                                   "human_actions": actions, "attention": attention})
 
-    async def summary(db, preset_id, **filters):
+    async def summary(db, preset_id, *, publication):
+        publication.snapshot = await agent_team_summary_service._snapshot(db, preset_id)
+        publication.native = {row[0]: row for row in await _team_inputs(db, preset_id, 256)}
         return full
 
     monkeypatch.setattr(agent_team_summary_service, "summary", summary)
     url = f"/api/v1/agent-teams/presets/{ids['team']}/summary"
     plain = (await client.get(url)).json()
-    scoped_response = await client.get(url, params={"work_item_id": items["i1"]})
+    scoped_response = await client.get(url, params={"work_item_id": items["i1"], "force": "true"})
     assert scoped_response.status_code == 200
     scoped = scoped_response.json()
     assert scoped["attention"] == ([plain["attention"][-1]] if own_attention else [])
@@ -303,6 +306,17 @@ async def test_pr_guard_ignores_other_items_and_keeps_team_coverage(db, world, c
     for field in ("coverage_complete", "next_actor_coverage_complete", "valid_until", "hold_code", "waiting_input"):
         assert scoped[field] == plain[field]
     assert (await client.get(url, params={"work_item_id": items["ib"]})).status_code == 404
+
+    params = {"work_item_id": items["i1"], "force": "true"}
+    cached = (await client.get(url, params=params)).json()
+    assert cached == scoped
+    world.i1.dispatch_status = "verifying"
+    await db.commit()
+    changed = (await client.get(url, params=params)).json()
+    assert changed["checked_at"] == scoped["checked_at"]
+    assert not changed["coverage_complete"]
+    assert changed["remaining_work"]["state"] == "unknown"
+    assert "source_changed" in {reason["code"] for reason in changed["coverage_reason"]}
 
 
 @pytest.mark.asyncio
@@ -407,6 +421,7 @@ async def test_http_filters_are_validated_and_optional(db, world, client, monkey
     assert (await client.get(url, params={"provider": ""})).status_code == 422
     assert (await client.get(url, params={"scope_id": 999999})).status_code == 404
     assert (await client.get(url, params={"scope_id": 0})).status_code == 422
+    assert (await client.get(url, params={"force": "invalid"})).status_code == 422
     assert (await client.get("/api/v1/agent-teams/presets/999999/summary",
                              params={"scope_id": world.ids["a1"]})).status_code == 404
 

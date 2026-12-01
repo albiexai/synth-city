@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
@@ -33,6 +35,7 @@ from app.services import required_ci_attention
 from app.services.agent_team_supervisor_service import (
     active_team_key_subquery, clean_note, supervisor_observation, team_needs_no_supervision,
 )
+from app.services.operations_health_service import operations_health_service
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
 
 if TYPE_CHECKING:
@@ -47,6 +50,8 @@ _LEGACY_OBSERVATION_PAUSE_REASON = "owner_observation_pause"
 _INSPECTION_REASONS = ESCALATION_REASONS | {_LEGACY_OBSERVATION_PAUSE_REASON}
 _ACTIVITY_REASONS = frozenset(get_args(TeamSummaryActivityReason))
 _SUMMARY_VALIDITY_SECONDS = 30
+_SUMMARY_CACHE_SECONDS = 10
+_SUMMARY_CACHE_ENTRIES = 128
 logger = logging.getLogger(__name__)
 
 
@@ -114,6 +119,49 @@ class _FilterMatch:
         return scope is None and work_item_id is None and self.provider in self.slots.values()
 
 
+@dataclass
+class _PublicationFence:
+    snapshot: tuple | None = None
+    native: dict | None = None
+
+
+@dataclass
+class _CachedSummary:
+    result: AgentTeamSummaryResponse
+    fence: _PublicationFence
+    expires_at: float
+
+
+class TeamSummaryBusy(Exception):
+    """The request spent its observation budget waiting for another scope."""
+
+
+def _summary_engine(db):
+    bind = db.bind
+    return bind.engine if isinstance(bind, AsyncConnection) else bind
+
+
+def _consume_summary_error(task):
+    if not task.cancelled():
+        task.exception()
+
+
+def _incomplete_summary(result, reason, current_hold):
+    coverage = list(result.coverage_reason)
+    if not any(row.code == reason for row in coverage):
+        coverage.append(TeamSummaryCoverageReason(code=reason))
+    return result.model_copy(update={
+        "coverage_complete": False, "coverage_reason": coverage,
+        "hold_code": current_hold, "next_actor_coverage_complete": False,
+        "waiting_input": None,
+        "remaining_work": result.remaining_work.model_copy(update={
+            "state": "unknown", "confidence": "unknown",
+            "effort_low_minutes": None, "effort_high_minutes": None,
+            "reason": "context_changed" if reason == "source_changed" else "observation_incomplete",
+        }),
+    })
+
+
 class AgentTeamSummaryService:
     def __init__(self, *, progress=None, attention=None, campaign=None, observation_seconds=8, item_limit=64):
         self.read_progress = progress.summary if progress is not None else partial(
@@ -122,6 +170,10 @@ class AgentTeamSummaryService:
         self.campaign = campaign or agent_team_campaign_service
         self.observation_seconds = min(8, max(0.001, observation_seconds))
         self.item_limit = min(64, max(1, item_limit))
+        self._cache = OrderedDict()
+        self._in_flight = {}
+        self._fresh_after = {}
+        self._clock = lambda: asyncio.get_running_loop().time()
 
     async def _matcher(self, db, preset_id, scope_id, provider):
         if scope_id is None and provider is None:
@@ -236,15 +288,107 @@ class AgentTeamSummaryService:
                 reasons[key] = row.escalation_reason
         return reasons
 
-    async def summary(self, db, preset_id, scope_id=None, provider=None):
-        bind = db.bind
-        engine = bind.engine if isinstance(bind, AsyncConnection) else bind
-        sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    async def summary(self, db, preset_id, scope_id=None, provider=None, *, publication=None):
+        sessions = async_sessionmaker(_summary_engine(db), expire_on_commit=False, autoflush=False)
         # The revalidation reads reset their transaction. Keep that rollback off the caller's session.
         async with sessions() as observation_db:
-            return await self._observe_summary(observation_db, preset_id, scope_id, provider)
+            return await self._observe_summary(observation_db, preset_id, scope_id, provider, publication)
 
-    async def _observe_summary(self, db, preset_id, scope_id, provider):
+    async def _collect_cached_summary(self, db, team, key, source):
+        _, preset_id = team
+        scope_id, provider = key
+        fence = _PublicationFence()
+        try:
+            try:
+                args = {"scope_id": scope_id, "provider": provider} if key != (None, None) else {}
+                result = await self.summary(db, preset_id, publication=fence, **args)
+            except TimeoutError:
+                operations_health_service.note_team_summary_failure(preset_id, source, "timeout")
+                raise
+            if result is None:
+                return None
+            timeout = next((row for row in result.coverage_reason if row.code == "observation_timeout"), None)
+            if timeout is not None:
+                operations_health_service.note_team_summary_failure(preset_id, source, "timeout", timeout.source)
+            entry = _CachedSummary(result, fence, self._clock() + _SUMMARY_CACHE_SECONDS)
+            if _utc(result.valid_until) > datetime.now(timezone.utc):
+                cache_key = (team, key)
+                self._cache[cache_key] = entry
+                self._cache.move_to_end(cache_key)
+                if len(self._cache) > _SUMMARY_CACHE_ENTRIES:
+                    self._cache.popitem(last=False)
+            return entry
+        finally:
+            self._in_flight.pop(team, None)
+
+    async def _shared_summary(self, db, preset_id, *, scope_id=None, provider=None,
+                              force=False, source="team", verify_cached=False):
+        team = (_summary_engine(db), preset_id)
+        key = (scope_id, provider)
+        cache_key = (team, key)
+        wait_until = self._clock() + self.observation_seconds
+        while True:
+            now = self._clock()
+            for old_team, expires_at in tuple(self._fresh_after.items()):
+                if expires_at <= now:
+                    del self._fresh_after[old_team]
+            entry = self._cache.get(cache_key)
+            current_hold = hold_code()
+            can_force = force and team not in self._fresh_after
+            if (entry is not None and not can_force and entry.expires_at > now
+                    and _utc(entry.result.valid_until) > datetime.now(timezone.utc)
+                    and entry.result.hold_code == current_hold):
+                self._cache.move_to_end(cache_key)
+                if verify_cached and entry.result.coverage_complete:
+                    return await self._verify_cached_summary(db, preset_id, entry)
+                return entry.result
+
+            pending = self._in_flight.get(team)
+            if pending is None:
+                if can_force:
+                    self._fresh_after[team] = now + _SUMMARY_CACHE_SECONDS
+                task = asyncio.create_task(self._collect_cached_summary(db, team, key, source))
+                # Retrieve the exception even when the last HTTP client has canceled its wait.
+                task.add_done_callback(_consume_summary_error)
+                self._in_flight[team] = (key, task)
+                break
+            active_key, task = pending
+            if active_key == key:
+                break
+            # A different filter cannot safely use this result. Wait for the team slot without canceling its read.
+            done, _ = await asyncio.wait((task,), timeout=max(0, wait_until - now))
+            if not done:
+                operations_health_service.note_team_summary_failure(preset_id, source, "busy")
+                raise TeamSummaryBusy
+
+        observed = await asyncio.shield(task)
+        if observed is None:
+            return None
+        result = observed.result
+        current_hold = hold_code()
+        if current_hold != result.hold_code:
+            return _incomplete_summary(result, "source_changed", current_hold)
+        return result
+
+    async def _verify_cached_summary(self, db, preset_id, entry):
+        from app.services.agent_activity_service import _team_inputs
+
+        result = entry.result
+        deadline = self._clock() + self.observation_seconds
+        try:
+            snapshot = await asyncio.wait_for(self._snapshot(db, preset_id), timeout=self.observation_seconds)
+            if snapshot is None:
+                return None
+            if snapshot != entry.fence.snapshot:
+                return _incomplete_summary(result, "source_changed", hold_code())
+            native = await asyncio.wait_for(_team_inputs(db, preset_id, 256), timeout=max(0, deadline - self._clock()))
+            if {row[0]: row for row in native} != entry.fence.native:
+                return _incomplete_summary(result, "source_changed", hold_code())
+        except (TimeoutError, OSError, ValueError, OperationalError):
+            return _incomplete_summary(result, "observation_failed", hold_code())
+        return result
+
+    async def _observe_summary(self, db, preset_id, scope_id, provider, publication=None):
         started = datetime.now(timezone.utc)
         deadline = asyncio.get_running_loop().time() + self.observation_seconds
         matcher = await self._matcher(db, preset_id, scope_id, provider)
@@ -566,6 +710,9 @@ class AgentTeamSummaryService:
         if valid_until <= datetime.now(timezone.utc):
             coverage.append(TeamSummaryCoverageReason(code="window_expired"))
         complete = not coverage
+        if publication is not None and complete:
+            publication.snapshot = published
+            publication.native = native_fence
         return AgentTeamSummaryResponse(preset_id=preset_id, description=final_team.description,
             parent_issue_url=final_team.parent_issue_url, checked_at=now, valid_until=valid_until,
             coverage_complete=complete, coverage_reason=coverage, hold_code=published_hold, attention=attention,
@@ -576,14 +723,17 @@ class AgentTeamSummaryService:
             remaining_work=remaining, next_actors=[actor for actor in _ACTORS if actor in actors],
             next_actor_coverage_complete=complete and len(observations) == total, campaign=campaign)
 
-    async def for_work_item(self, db, preset_id, work_item_id):
+    async def for_work_item(self, db, preset_id, work_item_id, *, force=None):
         """Keep this item's CI warnings and relevant blockers over the same team observation."""
         tracked_items = select(GithubWorkItem.id, GithubWorkItem.scope_id, GithubWorkItem.issue_number).join(
             TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id).where(
                 TeamGithubScope.preset_id == preset_id)
         if (await db.execute(tracked_items.where(GithubWorkItem.id == work_item_id))).one_or_none() is None:
             return None
-        result = await self.summary(db, preset_id)
+        if force is None:
+            result = await self.summary(db, preset_id)
+        else:
+            result = await self._shared_summary(db, preset_id, force=force, source="work_item", verify_cached=True)
         if result is None:
             return None
         # A Leader-reported action can carry a tracked issue's identity before it carries the work item id.
@@ -625,17 +775,24 @@ class AgentTeamSummaryService:
                 updates["hold_code"] = current_hold
         return result.model_copy(update=updates)
 
-    async def needs_you(self, db, preset_id, *, scope_id=None, provider=None):
+    async def needs_you(self, db, preset_id, *, scope_id=None, provider=None, force=None):
         """The summary narrowed to a repository and an assigned harness (#1141, #1142).
 
         The work-based parts (unfinished items, remaining work, next actors, the campaign, the human actions)
         are narrowed where they are built. The lists that come from team-wide services (reminders, waiting
         members, the supervisor row, the stored attention rows) are trimmed here by the same rule.
         """
-        if scope_id is None and provider is None:
-            return await self.summary(db, preset_id)
+        unfiltered = scope_id is None and provider is None
+        if unfiltered:
+            if force is None:
+                return await self.summary(db, preset_id)
+            return await self._shared_summary(db, preset_id, force=force)
         match = await self._matcher(db, preset_id, scope_id, provider)
-        result = await self.summary(db, preset_id, scope_id=scope_id, provider=provider)
+        if force is None:
+            result = await self.summary(db, preset_id, scope_id=scope_id, provider=provider)
+        else:
+            result = await self._shared_summary(db, preset_id, scope_id=scope_id, provider=provider,
+                                                force=force, source="filtered")
         if result is None:
             return None
         visible = match.visible

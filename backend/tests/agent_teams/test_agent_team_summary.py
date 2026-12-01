@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -21,7 +21,7 @@ from app.models.github_work_progress_schemas import GithubPublicationObservation
 from app.models.schemas import AgentActivityObservation, NativeInputWait
 from app.services import agent_activity_service as activity
 from app.services.agent_team_campaign_service import agent_team_campaign_service
-from app.services.agent_team_summary_service import AgentTeamSummaryService
+from app.services.agent_team_summary_service import AgentTeamSummaryService, TeamSummaryBusy
 from app.services.github_operator_attention_service import github_operator_attention_service
 from app.services.github_operator_context_service import bind_attempt
 from tests.agent_teams.test_native_activity import _codex_long_turn
@@ -160,6 +160,74 @@ def _prepare_observation_clock(monkeypatch):
     monkeypatch.setattr(mail_request_stall_service, "capture_baseline", AsyncMock(return_value=(None, None)))
     monkeypatch.setattr(mail_request_stall_service, "observe", AsyncMock(return_value=UnansweredRequestView()))
     return clock
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_summary_reads_share_the_team_slot_and_cache_by_scope(db, monkeypatch):
+    team, _, _ = await seed(db, ())
+    summary, _ = service(monkeypatch)
+    observed = await summary.summary(db, team.id)
+    gate, entered = asyncio.Event(), asyncio.Event()
+    clock = 0.0
+    current_hold = None
+    calls = []
+
+    async def observe(db, preset_id, scope_id=None, provider=None, *, publication):
+        calls.append((preset_id, scope_id, provider))
+        entered.set()
+        await gate.wait()
+        return observed.model_copy(update={
+            "description": f"Observation {len(calls)}", "hold_code": current_hold,
+        })
+
+    monkeypatch.setattr(summary, "summary", observe)
+    monkeypatch.setattr(summary, "_clock", lambda: clock)
+    monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: current_hold)
+    readers = [asyncio.create_task(summary._shared_summary(db, team.id)) for _ in range(20)]
+    await entered.wait()
+    await asyncio.sleep(0)
+    assert calls == [(team.id, None, None)]
+    gate.set()
+    first, *others = await asyncio.gather(*readers)
+    assert all(result is first for result in others)
+    assert first.checked_at == observed.checked_at
+    assert await summary._shared_summary(db, team.id) is first
+
+    forced = await summary._shared_summary(db, team.id, force=True)
+    assert forced.description == "Observation 2"
+    assert await summary._shared_summary(db, team.id, force=True) is forced
+    filtered = await summary._shared_summary(db, team.id, scope_id=41)
+    assert filtered.description == "Observation 3"
+    assert await summary._shared_summary(db, team.id, scope_id=41, force=True) is filtered
+    assert await summary._shared_summary(db, team.id) is forced
+
+    # An expired result or changed HOLD must not serve a pre-existing gate.
+    clock = 10
+    gate.clear()
+    entered.clear()
+    canceled = asyncio.create_task(summary._shared_summary(db, team.id, force=True))
+    await entered.wait()
+    monkeypatch.setattr(summary, "observation_seconds", 0.001)
+    busy = Mock()
+    monkeypatch.setattr("app.services.agent_team_summary_service.operations_health_service.note_team_summary_failure", busy)
+    with pytest.raises(TeamSummaryBusy):
+        await summary._shared_summary(db, team.id, scope_id=42, source="filtered")
+    busy.assert_called_once_with(team.id, "filtered", "busy")
+    monkeypatch.setattr(summary, "observation_seconds", 8)
+    survivor = asyncio.create_task(summary._shared_summary(db, team.id, force=True))
+    other_scope = asyncio.create_task(summary._shared_summary(db, team.id, provider="codex-cli"))
+    await asyncio.sleep(0)
+    canceled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await canceled
+    assert len(calls) == 4
+    gate.set()
+    renewed, provider = await asyncio.gather(survivor, other_scope)
+    assert renewed.description == "Observation 4" and provider.description == "Observation 5"
+    current_hold = "hold"
+    held = await summary._shared_summary(db, team.id)
+    assert held.hold_code == "hold" and held.description == "Observation 6"
 
 
 @pytest.mark.asyncio

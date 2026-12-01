@@ -111,6 +111,57 @@ async def _notices(ops):
         return [m for m in rows if (m.payload or {}).get("notice") == "operations_finding"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.invariant
+async def test_summary_timeouts_open_a_team_finding_and_clear_after_recovery(ops, monkeypatch):
+    from app.services import agent_team_summary_service as summary_module
+
+    seeded = await _seed(ops)
+    summary = summary_module.AgentTeamSummaryService()
+    failure = TimeoutError("private timeout detail")
+    clock = 0.0
+
+    async def timed_out(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(summary, "summary", timed_out)
+    monkeypatch.setattr(ops.service, "_summary_clock", lambda: clock)
+    monkeypatch.setattr(summary_module, "operations_health_service", ops.service)
+    async with ops.maker() as db:
+        for index in range(10):
+            clock = index * 20
+            with pytest.raises(TimeoutError):
+                await summary._shared_summary(db, seeded.preset_id, source="team")
+            if index == 8:
+                assert (await ops.service.health())["health"] == "ok"
+
+    assert (await ops.service.health())["reasons"] == ["team_summary_overload"]
+    (finding,) = await _findings(ops, "team_summary_overload", "open")
+    assert finding.subject == f"team:{seeded.preset_id}"
+    assert f"Team {seeded.preset_id}" in finding.detail
+    assert "10 timeouts and 0 busy refusals" in finding.detail
+    assert "team summary (10)" in finding.detail
+    assert "Latest error: observation deadline exceeded" in finding.detail
+    assert "private timeout detail" not in finding.detail
+    assert len(await _notices(ops)) == 1
+
+    clock = 190
+    ops.service.note_team_summary_failure(seeded.preset_id, "work_item", "busy")
+    clock = 200
+    assert (await ops.service.health())["health"] == "degraded"
+    (finding,) = await _findings(ops, "team_summary_overload", "open")
+    assert "10 timeouts and 1 busy refusals" in finding.detail
+    assert "work-item summary (1)" in finding.detail and "Latest error: observation busy" in finding.detail
+    assert len(await _notices(ops)) == 1
+
+    # The second failure leaves the five-minute window at 320. Ten minutes below threshold ends at 920.
+    clock = 905
+    assert (await ops.service.health())["health"] == "degraded"
+    clock = 920
+    assert (await ops.service.health())["health"] == "ok"
+    assert len(await _findings(ops, "team_summary_overload", "resolved")) == 1
+
+
 # ---- detector 1: still verifying after the PR merged ----
 
 @pytest.mark.invariant

@@ -1,6 +1,6 @@
 """Stuck states and silent background failures, found by the factory itself (#941).
 
-Four detectors open a finding when a condition lasts long enough, keep it while it lasts, and resolve it when it
+Detectors open a finding when a condition lasts long enough, keep it while it lasts, and resolve it when it
 clears. Each opened finding is shown through the API and in ``/health`` (as ``health: degraded`` with reason codes),
 and sent once to the operator: the Supervisor bound to the team. The finding and its notice are written in one
 transaction, so a failure leaves neither and the next poll tries again.
@@ -10,8 +10,11 @@ Findings hold identifiers and counts only; no prompt, token or raw error text.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
@@ -27,7 +30,8 @@ VERIFYING_AFTER_MERGE = "verifying_after_merge"
 ITEM_SKIPPED = "item_skipped"
 ADMISSION_MISSING = "admission_missing"
 POLL_ROLLED_BACK = "poll_rolled_back"
-KINDS = (ADMISSION_MISSING, ITEM_SKIPPED, POLL_ROLLED_BACK, VERIFYING_AFTER_MERGE)
+TEAM_SUMMARY_OVERLOAD = "team_summary_overload"
+KINDS = (ADMISSION_MISSING, ITEM_SKIPPED, POLL_ROLLED_BACK, TEAM_SUMMARY_OVERLOAD, VERIFYING_AFTER_MERGE)
 
 # Fixed thresholds. They are code constants, not settings: a finding that depends on an operator remembering to
 # tune it is another silent failure.
@@ -36,6 +40,61 @@ SKIPPED_POLLS = 5                   # verification skipped the same item this ma
 MISSING_ADMISSION_POLLS = 3         # a labeled ready issue had no work item for this many polls in a row
 SWEEP_LIMIT = 8                     # PR reads per poll for the merged check
 NOTICE_SUBJECT = "Operations finding"
+_SUMMARY_WINDOW = 300
+_SUMMARY_FAILURE_THRESHOLD = 10
+_SUMMARY_RECOVERY = 600
+_SUMMARY_SWEEP_INTERVAL = 15
+_SUMMARY_ENDPOINTS = {
+    "team": "team summary",
+    "filtered": "repository/harness summary",
+    "work_item": "work-item summary",
+}
+_SUMMARY_TIMEOUT_SOURCES = {"native", "dispatch", "pauses", "human_actions", "progress"}
+
+
+class _SummaryFailureWindow:
+    def __init__(self) -> None:
+        # Per-second buckets bound memory even when a large burst of callers is refused.
+        self.buckets: deque[tuple[int, Counter[tuple[str, str]]]] = deque()
+        self.counts: Counter[tuple[str, str]] = Counter()
+        self.latest_error = ""
+        self.recovery_at: int | None = None
+        self.overload_detail: str | None = None
+
+    def prune(self, now: float) -> None:
+        while self.buckets and self.buckets[0][0] <= now - _SUMMARY_WINDOW:
+            _, expired = self.buckets.popleft()
+            self.counts.subtract(expired)
+        self.counts = +self.counts
+
+    def add(self, now: float, preset_id: int, endpoint: str, kind: str, phase: str | None) -> None:
+        self.prune(now)
+        tick = int(now)
+        if not self.buckets or self.buckets[-1][0] != tick:
+            self.buckets.append((tick, Counter()))
+        self.buckets[-1][1][endpoint, kind] += 1
+        self.counts[endpoint, kind] += 1
+        self.latest_error = "observation deadline exceeded" if kind == "timeout" else "observation busy"
+        if kind == "timeout" and phase in _SUMMARY_TIMEOUT_SOURCES:
+            self.latest_error += f" ({phase})"
+        if self.counts.total() >= _SUMMARY_FAILURE_THRESHOLD:
+            self.overload_detail = self.detail(preset_id)
+            count = 0
+            for observed, bucket in reversed(self.buckets):
+                count += bucket.total()
+                if count >= _SUMMARY_FAILURE_THRESHOLD:
+                    self.recovery_at = observed + _SUMMARY_WINDOW + _SUMMARY_RECOVERY
+                    break
+
+    def detail(self, preset_id: int) -> str:
+        endpoints: Counter[str] = Counter()
+        kinds: Counter[str] = Counter()
+        for (endpoint, kind), count in self.counts.items():
+            endpoints[endpoint] += count
+            kinds[kind] += count
+        busiest = ", ".join(f"{endpoint} ({count})" for endpoint, count in endpoints.most_common())
+        return (f"Team {preset_id} had {kinds['timeout']} timeouts and {kinds['busy']} busy refusals in five minutes. "
+                f"Busiest /agent-teams summary reads: {busiest}. Latest error: {self.latest_error}.")
 
 
 class OperationsHealthService:
@@ -44,6 +103,10 @@ class OperationsHealthService:
         # finding, never invent one.
         self._skips: dict[tuple[int, int], int] = {}      # (scope id, work item id) -> polls in a row
         self._missing: dict[tuple[int, int], int] = {}    # (scope id, issue number) -> polls in a row
+        self._summary_windows: dict[int, _SummaryFailureWindow] = {}
+        self._summary_clock = monotonic
+        self._summary_sweep_after = 0.0
+        self._summary_sweep = asyncio.Lock()
         self._sweep_cursor: dict[int, int] = {}           # scope id -> last work item id the merged sweep read
         # Every write uses a session of its own, never the caller's: detection cannot discard the poll's pending
         # writes, and it cannot hold SQLite's single write lock against them. Tests replace this factory.
@@ -112,6 +175,8 @@ class OperationsHealthService:
     async def _preset_id(db: AsyncSession, finding: OperationsFinding, scope_id: int | None) -> int | None:
         if scope_id is not None:
             return await db.scalar(select(TeamGithubScope.preset_id).where(TeamGithubScope.id == scope_id))
+        if finding.kind == TEAM_SUMMARY_OVERLOAD:
+            return int(finding.subject.removeprefix("team:"))
         if finding.kind == POLL_ROLLED_BACK and finding.subject.startswith("repo:"):
             owner, _, repo = finding.subject.removeprefix("repo:").partition("/")
             return await db.scalar(
@@ -267,10 +332,68 @@ class OperationsHealthService:
         except Exception:
             self._failed("poll success record")
 
+    def note_team_summary_failure(self, preset_id: int, endpoint: str, kind: str, phase: str | None = None) -> None:
+        """Record one failed observation or busy refusal without doing database work on the summary path."""
+        now = self._summary_clock()
+        window = self._summary_windows.setdefault(preset_id, _SummaryFailureWindow())
+        was_overloaded = window.recovery_at is not None and now < window.recovery_at
+        window.add(now, preset_id, _SUMMARY_ENDPOINTS[endpoint], kind, phase)
+        if not was_overloaded and window.recovery_at is not None and now < window.recovery_at:
+            self._summary_sweep_after = now
+
+    async def _sweep_team_summary_failures(self) -> None:
+        if self._summary_clock() < self._summary_sweep_after:
+            return
+        async with self._summary_sweep:
+            now = self._summary_clock()
+            if now < self._summary_sweep_after:
+                return
+            self._summary_sweep_after = now + _SUMMARY_SWEEP_INTERVAL
+            try:
+                async with self._session() as db:
+                    findings = {row.subject: row for row in await self._open_findings(db, TEAM_SUMMARY_OVERLOAD)}
+                    wall_now = datetime.now(timezone.utc).replace(tzinfo=None)
+                    resolved = []
+                    for preset_id, window in tuple(self._summary_windows.items()):
+                        window.prune(now)
+                        subject = f"team:{preset_id}"
+                        finding = findings.pop(subject, None)
+                        recovery_at = window.recovery_at
+                        if recovery_at is not None and now < recovery_at:
+                            self._summary_sweep_after = min(self._summary_sweep_after, recovery_at)
+                            # Keep the last over-threshold detail visible during the recovery interval, even
+                            # if the first health read came after the sample count dropped below threshold.
+                            detail = window.overload_detail
+                            still_overloaded = window.counts.total() >= _SUMMARY_FAILURE_THRESHOLD
+                            if detail and (finding is None or finding.detail != detail or (
+                                still_overloaded and wall_now - finding.last_seen_at >= timedelta(minutes=1)
+                            )):
+                                await self._open(db, kind=TEAM_SUMMARY_OVERLOAD, subject=subject, detail=detail)
+                        elif recovery_at is not None:
+                            if finding is not None:
+                                resolved.append(finding)
+                            elif not window.counts:
+                                del self._summary_windows[preset_id]
+                        elif finding is not None:
+                            findings[subject] = finding
+                        elif not window.counts:
+                            del self._summary_windows[preset_id]
+                    # After restart the samples are gone. Allow the last observed window to clear first.
+                    resolved.extend(row for row in findings.values() if (
+                        wall_now - row.last_seen_at >= timedelta(seconds=_SUMMARY_WINDOW + _SUMMARY_RECOVERY)
+                    ))
+                    await self._resolve(db, resolved)
+            except OperationalError as error:
+                if "no such table" not in str(error.orig).lower():
+                    self._failed("team summary overload sweep")
+            except Exception:
+                self._failed("team summary overload sweep")
+
     # ---- reading ---------------------------------------------------------------------------------------
 
     async def health(self) -> dict:
         """health, reasons and open_findings for /health. Unreadable findings are themselves degraded."""
+        await self._sweep_team_summary_failures()
         result = await self._findings_health()
         quota = github_rate_limit_service.polling_status()
         if quota is not None:

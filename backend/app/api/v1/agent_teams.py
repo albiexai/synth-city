@@ -31,7 +31,7 @@ from app.api.v1.deps import (
 from app.config import settings
 from app.database import get_db
 from app.models.factory_schemas import AgentTeamSummaryResponse
-from app.services.agent_team_summary_service import agent_team_summary_service
+from app.services.agent_team_summary_service import TeamSummaryBusy, agent_team_summary_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.models.database import (
     AgentTeamSlot,
@@ -2526,24 +2526,29 @@ async def get_team_summary(
     scope_id: int | None = Query(None, ge=1),
     provider: str | None = Query(None, min_length=1, max_length=64),
     work_item_id: int | None = Query(None, ge=1),
+    force: bool = False,
     db: AsyncSession = Depends(get_db),
 ):
     response.headers["Cache-Control"] = "no-store"
-    if work_item_id is not None:
-        if scope_id is not None or provider is not None:
-            raise HTTPException(status_code=422, detail="invalid_filter")
-        result = await agent_team_summary_service.for_work_item(db, preset_id, work_item_id)
-        if result is None:
-            raise HTTPException(status_code=404, detail="resource_not_found")
-        return result
-    # Optional Needs-you filters (#1141): the same checks as the factory filters. Without them the read is unchanged.
+    if work_item_id is not None and (scope_id is not None or provider is not None):
+        raise HTTPException(status_code=422, detail="invalid_filter")
+    # Optional Needs-you filters (#1141) use the same checks as the factory filters.
     if provider is not None and provider not in {p.id for p in get_providers()}:
         raise HTTPException(status_code=422, detail="invalid_filter")
     if scope_id is not None and await db.get(TeamGithubScope, scope_id) is None:
         raise HTTPException(status_code=404, detail="resource_not_found")
-    result = await agent_team_summary_service.needs_you(db, preset_id, scope_id=scope_id, provider=provider)
+    try:
+        if work_item_id is not None:
+            result = await agent_team_summary_service.for_work_item(db, preset_id, work_item_id, force=force)
+        else:
+            result = await agent_team_summary_service.needs_you(
+                db, preset_id, scope_id=scope_id, provider=provider, force=force)
+    except (TeamSummaryBusy, TimeoutError) as error:
+        detail = "observation_busy" if isinstance(error, TeamSummaryBusy) else "observation_timeout"
+        raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "10"}) from error
     if result is None:
-        raise HTTPException(status_code=404, detail="preset_not_found")
+        detail = "resource_not_found" if work_item_id is not None else "preset_not_found"
+        raise HTTPException(status_code=404, detail=detail)
     return result
 
 
