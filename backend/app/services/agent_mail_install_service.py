@@ -1284,7 +1284,7 @@ async def uninstall_claude_code(db: AsyncSession) -> AgentMailInstallStatus:
     for hook in _installed_mail_hooks():
         hook_service.remove_hook(hook.id, hook.scope)
     if await mcp_service.get_server(MCP_SERVER_NAME, "user") is not None:
-        await mcp_service.remove_server(MCP_SERVER_NAME, "user")
+        await mcp_service.remove_server(MCP_SERVER_NAME, "user", config_origin="global")
     return await get_install_status()
 
 

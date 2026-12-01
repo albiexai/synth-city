@@ -509,6 +509,71 @@ async def test_mcp_project_user_entry_keeps_its_origin_and_exact_header_variants
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("scope", "origin", "removed"), [
+    ("user", "global", "global"),
+    ("user", "project", "local"),
+    ("local", None, "local"),
+    ("project", "project", "project"),
+])
+async def test_mcp_delete_changes_only_the_named_origin(homes, client, monkeypatch, scope, origin, removed):
+    monkeypatch.setattr(settings, "harness_agent_user", AGENT)
+    project = homes.agent / "delete-fixture"
+    project.mkdir()
+    user_config = homes.agent / ".claude.json"
+    project_config = project / ".mcp.json"
+    global_entry = {"command": "global-tool"}
+    local_entry = {"command": "local-tool"}
+    project_entry = {"command": "project-tool"}
+    user_document = {
+        "mcpServers": {"same": global_entry, "keep": {"command": "keep-tool"}},
+        "projects": {str(project): {"mcpServers": {"same": local_entry}, "allowedTools": []}},
+    }
+    project_document = {"mcpServers": {"same": project_entry}}
+    user_config.write_text(json.dumps(user_document))
+    project_config.write_text(json.dumps(project_document))
+    params = {"scope": scope, "project_path": str(project)}
+    if origin is not None:
+        params["config_origin"] = origin
+    request = {"params": params, "headers": {HEADER: AGENT}}
+
+    deleted = await client.delete("/api/v1/mcp/servers/same", **request)
+    assert deleted.status_code == 204
+    missing = await client.delete("/api/v1/mcp/servers/same", **request)
+    assert missing.status_code == 404
+
+    expected_maps = {
+        "global": user_document["mcpServers"],
+        "local": user_document["projects"][str(project)]["mcpServers"],
+        "project": project_document["mcpServers"],
+    }
+    del expected_maps[removed]["same"]
+    assert json.loads(user_config.read_text()) == user_document
+    assert json.loads(project_config.read_text()) == project_document
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_project_path", [False, True])
+async def test_mcp_delete_refuses_ambiguous_user_origin(homes, client, monkeypatch, with_project_path):
+    monkeypatch.setattr(settings, "harness_agent_user", AGENT)
+    project = str(homes.agent / "delete-fixture")
+    config = homes.agent / ".claude.json"
+    persisted = json.dumps({
+        "mcpServers": {"same": {"command": "global-tool"}},
+        "projects": {project: {"mcpServers": {"same": {"command": "local-tool"}}}},
+    })
+    config.write_text(persisted)
+    params = {"scope": "user"}
+    if with_project_path:
+        params["project_path"] = project
+
+    refused = await client.delete("/api/v1/mcp/servers/same", params=params, headers={HEADER: AGENT})
+
+    assert refused.status_code == 409
+    assert "config_origin" in refused.json()["detail"]
+    assert config.read_text() == persisted
+
+
+@pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_the_controllers_own_cache_key_is_unchanged(homes):
     from app.services.mcp_service import MCPService
