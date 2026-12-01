@@ -106,6 +106,8 @@ async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
         })
     elif variant == "without_paths":
         plan_metadata = {}
+    elif variant == "intended_paths":
+        plan_metadata = {"intended_paths": ["src/base.py"]}
     response = await agent_mail.request_work_item_approval(MailApprovalRequestCreate(
         work_item_id=item.id, dispatch_nonce=item.dispatch_nonce, summary="Initial closed scope",
         plan_metadata=plan_metadata), session, db)
@@ -2134,6 +2136,24 @@ async def test_acknowledged_initial_plan_is_a_valid_amendment_baseline(db, healt
     revision, request, created = await github_approval_service.create_scope_amendment_request(
         db, a.item, a.scope, **amendment(a))
     assert created and request.status == "pending" and revision.status == "proposed"
+    assert revision.allowed_paths == ["src/added.py", "src/base.py"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("healthy_attempt", ["intended_paths"], indirect=True)
+async def test_amendment_accepts_an_acknowledged_plan_stored_with_intended_paths(db, healthy_attempt):
+    a = healthy_attempt
+    root = await acknowledge_initial_root(db, a)
+    assert root.payload["plan_metadata"] == {"intended_paths": ["src/base.py"]}
+    await open_pull(db, a, "release/v4.1")
+
+    revision, request, created = await github_approval_service.create_scope_amendment_request(
+        db, a.item, a.scope, **amendment(a))
+
+    assert created and request.status == "pending" and revision.status == "proposed"
+    assert revision.amendment_base_paths == ["src/base.py"]
+    assert revision.amendment_added_paths == ["src/added.py"]
     assert revision.allowed_paths == ["src/added.py", "src/base.py"]
 
 

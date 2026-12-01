@@ -8,7 +8,10 @@ import type {
   CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, SnapshotMarkerSide, SnapshotPausedSpan,
 } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
-import { anchor, panel } from "../styles";
+import { anchor } from "../styles";
+import { Coverage } from "./CampaignMeasures";
+import { reasonsText, Unknown } from "./campaignReasons";
+import { Section } from "./SectionShell";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
@@ -108,12 +111,12 @@ export function CampaignChangeComparisons({ markers }: { markers: Marker[] }) {
   return markers.map((marker) => {
     const { at, fields, changes, before, after, straddling, unknown } = marker;
     return (
-      <li key={markerKey(marker)} className="space-y-2 rounded border p-3 text-sm">
-        <h6 className="font-medium wrap-anywhere">
+      <li key={markerKey(marker)} className="space-y-2 border-t pt-3 text-sm">
+        <h5 className="font-medium wrap-anywhere">
           {fields.map((field) => (
             <span key={field} className="block">{changeText(field, changes?.find((change) => change.field === field))}</span>
           ))}
-        </h6>
+        </h5>
         <p className="text-xs text-muted-foreground">{formatServerTime(at)} · Median item time</p>
         <dl className="grid grid-cols-2 gap-2">
           <Comparison label="Before" side={before} />
@@ -136,7 +139,7 @@ function PausedSpans({ spans, asOf }: { spans: SnapshotPausedSpan[]; asOf: strin
   return (
     <ul aria-label="Paused" className="space-y-1 text-sm">
       {spans.map(({ field, start, end }) => (
-        <li key={`${field}-${start}`} className="rounded border border-dashed px-3 py-2 wrap-anywhere">
+        <li key={`${field}-${start}`} className="border-t border-dashed pt-2 wrap-anywhere">
           Paused · {PAUSED[field] ?? field.replaceAll("_", " ")} · {end === null
             ? <>since {formatServerTime(start)} · still paused at the snapshot ({formatDuration((parseServerTime(asOf).getTime() - parseServerTime(start).getTime()) / 1000)})</>
             : <>{formatServerTime(start)} to {formatServerTime(end)} · {formatDuration((parseServerTime(end).getTime() - parseServerTime(start).getTime()) / 1000)}</>}
@@ -174,12 +177,11 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
     campaignTeam: String(teamId), campaignFrom: snapshot.started_at, campaignTo: snapshot.as_of,
   });
   return (
-    <section aria-labelledby="campaign-flow" className={`${panel} min-w-0`}>
-      <h4 id="campaign-flow" className="font-semibold">Flow</h4>
-      {flow == null ? <p className="text-sm text-muted-foreground">Unknown · flow was not recorded in this snapshot.</p> : (
+    <Section id="campaign-flow" title="Flow">
+      {flow == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_flow"]} /></p> : (
         <>
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
-            <p>{flow.coverage === "unavailable" ? "Unknown" : `${flow.merges} observed merges`} · {flow.coverage} coverage</p>
+            <p>{flow.coverage === "unavailable" ? "Unknown" : `${flow.merges} observed merges`} · <Coverage coverage={flow.coverage} /> coverage</p>
             {audit && <Link className={anchor} to={`/insights/audit?${audit}#events`}>Audit log for configuration changes</Link>}
           </div>
           {flow.unknown_merges > 0 && (
@@ -188,16 +190,16 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
             </p>
           )}
           {flow.unknown_reasons.length > 0 && (
-            <p className="text-sm text-muted-foreground wrap-anywhere">{flow.unknown_reasons.join(", ").replaceAll("_", " ")}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">{reasonsText(flow.unknown_reasons)}</p>
           )}
           <Throughput flow={flow} startedAt={snapshot.started_at} asOf={snapshot.as_of} />
-          <h5 className="text-sm font-semibold">Before and after each change</h5>
+          <h4 className="text-sm font-semibold">Before and after each change</h4>
           {flow.marker_coverage !== "full" && <p className="text-sm text-muted-foreground">Change marker coverage is {flow.marker_coverage}.</p>}
           {flow.markers.length === 0 && <p className="text-sm text-muted-foreground">No configuration changes recorded.</p>}
           <Changes markers={flow.markers} />
           {(flow.paused ?? []).length > 0 && <PausedSpans spans={flow.paused ?? []} asOf={snapshot.as_of} />}
         </>
       )}
-    </section>
+    </Section>
   );
 }

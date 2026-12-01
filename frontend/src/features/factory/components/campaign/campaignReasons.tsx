@@ -7,6 +7,9 @@ const REASONS: Record<string, string> = {
   snapshot_invalid: "the stored snapshot cannot be read",
   snapshot_without_item_time: "the snapshot has no item time",
   snapshot_without_bottlenecks: "the snapshot has no ranking",
+  snapshot_without_size: "the snapshot has no size measures",
+  snapshot_without_flow: "the snapshot has no flow measures",
+  snapshot_without_ci: "the snapshot has no CI measures",
   snapshot_without_friction: "the snapshot has no friction measures",
   snapshot_without_repository_counts: "the snapshot has no repository counts",
   no_timed_items: "no item has a recorded time",
@@ -27,6 +30,26 @@ const REASONS: Record<string, string> = {
   delivery_after_cutoff: "a delivery after the cutoff",
   delivery_history_missing: "delivery history missing",
   delivery_identity_unknown: "delivery identity unknown",
+  // The codes that the snapshot, cost and list services write (#1803). Each one reads as a sentence part, not a code.
+  ambiguous_tracking: "more than one work item tracks one issue at once, so its time is not counted",
+  item_lifetime_changed_during_read: "an item changed while it was read",
+  no_attempt_recorded: "no attempt is recorded for the item",
+  no_forward_coverage_marker: "no marker shows when recording began",
+  dispatch_before_instrumentation: "an earlier dispatch may be missing",
+  conclusion_or_order_not_recorded: "a check run has no recorded conclusion, or the order of its runs is unclear",
+  merge_time_not_recorded: "the merge time is not recorded",
+  membership_unavailable: "the issues in scope could not be read",
+  rate_limit_history_incomplete: "the rate limit history is incomplete",
+  slot_history_not_recorded: "slot changes are not recorded yet",
+  no_observations: "nothing was observed",
+  change_comparison_not_recorded: "no before-and-after comparison is recorded",
+  binding_unverified: "the member's session could not be verified",
+  competing_binding: "more than one member claims the same session",
+  no_native_session: "no usage log was found for this session",
+  session_files_ambiguous: "more than one file matches the session",
+  session_mismatch: "the session could not be matched to this member",
+  no_members: "the team has no members",
+  team_retired: "the original team is no longer available",
 };
 
 // eslint-disable-next-line react-refresh/only-export-components
@@ -37,10 +60,11 @@ export const reasonText = (reason: string) => REASONS[reason] ?? reason.replaceA
 export const reasonsText = (reasons: string[]) =>
   reasons.length ? [...new Set(reasons.map(reasonText))].join(", ") : "not recorded";
 
+/** "unknown" is a dashed chip and its reason is visible text beside it, never a hover text (#1803). Dashed means nothing is known. */
 export function Unknown({ reasons }: { reasons: string[] }) {
   return (
     <span className="text-muted-foreground">
-      <em>unknown</em> · {reasonsText(reasons)}
+      <em className="rounded border border-dashed px-1.5 text-xs not-italic">unknown</em> · {reasonsText(reasons)}
     </span>
   );
 }

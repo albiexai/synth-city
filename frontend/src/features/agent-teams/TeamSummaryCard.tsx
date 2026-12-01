@@ -8,7 +8,7 @@ import { formatServerTime } from '@/lib/serverTime'
 import type {
   AgentTeamPresetListResponse, AgentTeamSummary, TeamRemainingWork,
 } from '@/types/agentTeams'
-import { ACTION_TEXT, ATTENTION_TEXT, incompleteRequestText, teamCoverageReasonText, unansweredRequestText } from './summaryText'
+import { ACTION_TEXT, ATTENTION_TEXT, NEXT_ACTOR_TEXT, incompleteRequestText, teamCoverageReasonText, unansweredRequestText } from './summaryText'
 import { blockedText, waitingText } from './supervisorText'
 import { parseReminders, reminderAge } from './reminderText'
 import { SupervisorStatus } from './SupervisorStatus'
@@ -19,14 +19,6 @@ const HOLD_TEXT: Record<NonNullable<AgentTeamSummary['hold_code']>, string> = {
   recovery_only: 'This team is in recovery-only mode. Synth City admits no new work.',
   hold_unavailable: 'Synth City could not read the HOLD state of this team.',
 }
-
-const ACTORS = {
-  owner: 'The owner agent',
-  leader: 'The Leader',
-  operator: 'You',
-  controller: 'Synth City',
-  reviewer: 'The reviewer',
-} as const
 
 const UNKNOWN_REASON: Record<TeamRemainingWork['reason'], string> = {
   complete: 'Synth City read every item.',
@@ -62,22 +54,25 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 }
 
 // Display only: the card grants no approval, retry or merge action.
-export function TeamSummaryCard({ presetId, name, running, showChecked = true, compact = false, slotNames, query, dispatchPause }: {
+export function TeamSummaryCard({ presetId, name, running, compact = false, slotNames, query, dispatchPause, poll = true, header }: {
   presetId: number
   // The Overview's Repository and Assigned-harness filter (#1142): the card then reads the same filtered summary.
   query?: string
   name?: string
   // The team's autonomy switch. Shown as a plain word beside the name.
   running?: boolean
-  // The Overview states one update time for the page, so its cards hide this line.
-  showChecked?: boolean
   // The Overview leaves out a row that has nothing to say, such as "Parent issue: None set."
   compact?: boolean
   // Member names by slot id, for the "waiting for input" row.
   slotNames?: Record<number, string>
   dispatchPause?: DispatchPauseState
+  poll?: boolean
+  // The Overview's team row (#1647 part 2). It stands in for the name line, which it repeats, so the card gains no height.
+  header?: React.ReactNode
 }) {
-  const state = useObservation<AgentTeamSummary>(`agent-teams/presets/${presetId}/summary${query ? `?${query}` : ''}`)
+  const state = useObservation<AgentTeamSummary>(
+    `agent-teams/presets/${presetId}/summary${query ? `?${query}` : ''}`, poll,
+  )
   const summary = state.data
   const unreadable = summary?.required_ci_unreadable ?? []
   const waiting = (summary?.waiting_input ?? []).filter((entry) => entry.label === 'Waiting for input')
@@ -92,7 +87,7 @@ export function TeamSummaryCard({ presetId, name, running, showChecked = true, c
       aria-label={name ? `Team summary: ${name}` : 'Team summary'}
       className={`space-y-3 rounded-lg border bg-card text-sm ${compact ? 'p-3' : 'p-4'}`}
     >
-      {name && (
+      {header ?? (name && (
         <h4 className="flex flex-wrap items-center gap-2 text-base font-semibold">
           <Link className={anchor} to={`/teams/${presetId}`}>{name}</Link>
           {running !== undefined && (
@@ -105,7 +100,7 @@ export function TeamSummaryCard({ presetId, name, running, showChecked = true, c
             </span>
           )}
         </h4>
-      )}
+      ))}
       {dispatchPause && <DispatchPauseNotice pause={dispatchPause} />}
       <ReadStatus state={state} />
       {summary && (
@@ -202,7 +197,7 @@ export function TeamSummaryCard({ presetId, name, running, showChecked = true, c
             <Row label="Remaining">{remainingText(summary.remaining_work)}</Row>
             <Row label="Next actor">
               {summary.next_actors.length
-                ? summary.next_actors.map((actor) => ACTORS[actor]).join(', ')
+                ? summary.next_actors.map((actor) => NEXT_ACTOR_TEXT[actor]).join(', ')
                 : summary.next_actor_coverage_complete ? 'None.' : 'Unknown.'}
             </Row>
             {actions.length > 0 && (
@@ -235,7 +230,9 @@ export function TeamSummaryCard({ presetId, name, running, showChecked = true, c
               This summary may be incomplete: Synth City did not read every item.
             </p>
           )}
-          {showChecked && <p className="text-xs text-muted-foreground">Checked {formatServerTime(summary.checked_at)}</p>}
+          <p className="text-xs text-muted-foreground">
+            Observed <time dateTime={summary.checked_at}>{formatServerTime(summary.checked_at)}</time>
+          </p>
         </>
       )}
     </section>
@@ -243,12 +240,14 @@ export function TeamSummaryCard({ presetId, name, running, showChecked = true, c
 }
 
 // One card for each team. A team filter limits the list to that team.
-export function TeamSummaries({ teamId, onOverview = false, filterQuery = '', onlyIds = null }: {
+export function TeamSummaries({ teamId, onOverview = false, filterQuery = '', onlyIds = null, headerFor }: {
   teamId?: string | null
   onOverview?: boolean
   // The Overview's Repository and Assigned-harness filter, and the teams that it keeps (null: every team).
   filterQuery?: string
   onlyIds?: number[] | null
+  // A team's row for the Overview, in place of the card's name line (#1647 part 2).
+  headerFor?: (presetId: number) => React.ReactNode
 }) {
   const state = useObservation<AgentTeamPresetListResponse>('agent-teams/presets')
   const presets = (state.data?.presets ?? []).filter(
@@ -272,8 +271,9 @@ export function TeamSummaries({ teamId, onOverview = false, filterQuery = '', on
             name={preset.name}
             running={preset.autonomy_enabled}
             dispatchPause={preset}
-            showChecked={!onOverview}
+            poll={!onOverview || preset.autonomy_enabled}
             compact={onOverview}
+            header={headerFor?.(preset.id)}
             query={filterQuery || undefined}
             slotNames={Object.fromEntries(preset.slots.map((slot) => [slot.id, slot.display_name]))}
           />

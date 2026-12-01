@@ -161,6 +161,8 @@ describe('team summary card', () => { // invariant
     for (const text of expects) expect(find(card, text)).toBeInTheDocument()
     expect(within(card).getByRole('link', { name: '#490' })).toHaveAttribute('href', ISSUE)
     expect(within(card).getByText('None, not required.')).toBeInTheDocument()
+    expect(within(card).getByText(/^Observed$/).querySelector('time'))
+      .toHaveAttribute('datetime', data.checked_at)
   }
   async function showsOnTheTeamPage({ data, expects }: Scenario) {
     vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [preset] })

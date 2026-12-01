@@ -9,6 +9,7 @@ const viewports = [
 
 type Surface = 'config' | 'permissions' | 'hooks' | 'mcp' | 'statusline'
   | 'commands' | 'memory' | 'skills' | 'agents' | 'output-styles'
+  | 'plugins' | 'backup' | 'usage' | 'context' | 'plans'
 type Viewport = (typeof viewports)[number]['name']
 
 export async function atDesktopAndPhone(
@@ -37,16 +38,28 @@ export async function expectRejectedSave(
   detail: string,
   message = detail,
 ) {
-  const rejectWrite = (route: Route) => {
-    if (route.request().method() !== 'PUT') return route.fallback()
+  await withFailedRequest(page, 'PUT', endpoint, detail, async () => {
+    await save.click()
+    await expect(page.getByText(message, { exact: true })).toBeVisible()
+  })
+}
+
+export async function withFailedRequest(
+  page: Page,
+  method: string,
+  endpoint: RegExp,
+  detail: string,
+  exercise: () => Promise<void>,
+) {
+  const reject = (route: Route) => {
+    if (route.request().method() !== method) return route.fallback()
     return route.fulfill({ status: 500, json: { detail } })
   }
 
-  await page.route(endpoint, rejectWrite)
+  await page.route(endpoint, reject)
   try {
-    await save.click()
-    await expect(page.getByText(message, { exact: true })).toBeVisible()
+    await exercise()
   } finally {
-    await page.unroute(endpoint, rejectWrite)
+    await page.unroute(endpoint, reject)
   }
 }

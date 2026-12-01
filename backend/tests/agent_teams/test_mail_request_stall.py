@@ -1449,20 +1449,24 @@ def record_cost(service):
     return spent
 
 
-@pytest.mark.asyncio
-async def test_legacy_cleared_rows_still_do_not_hide_new_request(db):
-    team, people = await make_team(db)
-    await answered_roots(db, people, 64)
-    newer = await add_request(db, people[0], people[1], age=THRESHOLD + 1)
-    await db.commit()
-    view = await observe(db, team, states(people))
-    assert ids(view) == [newer.id] and view.complete is True and view.reason is None
-
-
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answered", [64, 100, 127])
-async def test_the_listing_is_complete_exactly_while_the_shared_cost_fits(db, answered):
+async def test_the_listing_is_complete_exactly_while_the_shared_cost_fits(tmp_path, monkeypatch):
+    # Scenario: 64 and 100 answered roots, then 127, the most whose rows still fit the shared budget (2 x 127 = 254 of
+    # 256); each count on its own database and patches (was 3 parametrized cases). The 64 case also covers the former
+    # test_legacy_cleared_rows_still_do_not_hide_new_request, whose setup and assertion it contains.
+    case = _case_the_listing_is_complete_exactly_while_the_shared_cost_fits
+    for n, (answered, named) in enumerate([(64, "64"), (100, "100"), (127, "127, the budget boundary")]):
+        async with fresh_db(tmp_path / f"v{n}") as db:
+            with monkeypatch.context():
+                try:
+                    await case(db, answered)
+                except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                    error.add_note(f"case: {case.__name__}, answered: {named}")
+                    raise
+
+
+async def _case_the_listing_is_complete_exactly_while_the_shared_cost_fits(db, answered):
     team, people = await make_team(db)
     await answered_roots(db, people, answered)
     newer = await add_request(db, people[0], people[1], age=THRESHOLD + 1)
@@ -1622,8 +1626,21 @@ async def test_rows_that_share_a_timestamp_across_a_page_boundary_are_neither_sk
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("page", [1, 2, 3, 65])
-async def test_the_page_size_never_changes_the_view(db, monkeypatch, page):
+async def test_the_page_size_never_changes_the_view(tmp_path, monkeypatch):
+    # Scenario: page sizes 1 (the minimum), 2 and 3, then 65 (one past the 64-candidate window); each on its own
+    # database and patches (was 4 parametrized cases).
+    case = _case_the_page_size_never_changes_the_view
+    for n, (page, named) in enumerate([(1, "1, the minimum"), (2, "2"), (3, "3"), (65, "65, past the window")]):
+        async with fresh_db(tmp_path / f"v{n}") as db:
+            with monkeypatch.context() as mp:
+                try:
+                    await case(db, mp, page)
+                except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                    error.add_note(f"case: {case.__name__}, page: {named}")
+                    raise
+
+
+async def _case_the_page_size_never_changes_the_view(db, monkeypatch, page):
     from app.services import mail_request_stall_service as module
 
     team, people = await make_team(db)
@@ -1730,11 +1747,6 @@ async def test_the_team_summary_shows_the_request_on_both_surfaces(db, monkeypat
     from app.services.agent_team_summary_service import AgentTeamSummaryService
 
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
     team, people = await make_team(db)
     request = await add_request(db, people[0], people[1])
     await db.commit()
@@ -1758,11 +1770,6 @@ async def test_the_team_summary_labels_an_incomplete_view_with_its_reason(db, mo
     from app.services.agent_team_summary_service import AgentTeamSummaryService
 
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
@@ -1778,11 +1785,6 @@ async def summary_for(db, monkeypatch, people, team, attention=None, **service_a
     from app.services.agent_team_summary_service import AgentTeamSummaryService
 
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: None)
-
-    async def no_supervisor(db, preset_id, now=None):
-        return None
-
-    monkeypatch.setattr("app.services.agent_team_summary_service.observe_supervisor", no_supervisor)
     started = asyncio.get_running_loop().time()
     summary = await AgentTeamSummaryService(attention=attention or _Attention(), **service_args).summary(
         db, team.id)

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ from typing import TYPE_CHECKING, get_args
 
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from mcp_shim.work_remaining_protocol import MAX_AGE
 
 from app.models.database import (
@@ -30,8 +33,10 @@ from app.services.github_work_progress_service import github_work_progress_servi
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services import required_ci_attention
 from app.services.agent_team_supervisor_service import (
-    active_team_key_subquery, clean_note, observe_supervisor, supervisor_observation, team_needs_no_supervision,
+    active_team_key_subquery, clean_note, supervisor_observation, team_needs_no_supervision,
 )
+from app.services.operations_health_service import operations_health_service
+from app.services.team_observation_flight import TeamObservationFlights
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
 
 if TYPE_CHECKING:
@@ -46,6 +51,8 @@ _LEGACY_OBSERVATION_PAUSE_REASON = "owner_observation_pause"
 _INSPECTION_REASONS = ESCALATION_REASONS | {_LEGACY_OBSERVATION_PAUSE_REASON}
 _ACTIVITY_REASONS = frozenset(get_args(TeamSummaryActivityReason))
 _SUMMARY_VALIDITY_SECONDS = 30
+_SUMMARY_CACHE_SECONDS = 10
+_SUMMARY_CACHE_ENTRIES = 128
 logger = logging.getLogger(__name__)
 
 
@@ -113,14 +120,57 @@ class _FilterMatch:
         return scope is None and work_item_id is None and self.provider in self.slots.values()
 
 
+@dataclass
+class _PublicationFence:
+    snapshot: tuple | None = None
+    native: dict | None = None
+    native_busy: bool = False
+
+
+@dataclass
+class _CachedSummary:
+    result: AgentTeamSummaryResponse
+    fence: _PublicationFence
+    expires_at: float
+
+
+class TeamSummaryBusy(Exception):
+    """The request spent its observation budget waiting for another scope."""
+
+
+def _summary_engine(db):
+    bind = db.bind
+    return bind.engine if isinstance(bind, AsyncConnection) else bind
+
+
+def _incomplete_summary(result, reason, current_hold):
+    coverage = list(result.coverage_reason)
+    if not any(row.code == reason for row in coverage):
+        coverage.append(TeamSummaryCoverageReason(code=reason))
+    return result.model_copy(update={
+        "coverage_complete": False, "coverage_reason": coverage,
+        "hold_code": current_hold, "next_actor_coverage_complete": False,
+        "waiting_input": None,
+        "remaining_work": result.remaining_work.model_copy(update={
+            "state": "unknown", "confidence": "unknown",
+            "effort_low_minutes": None, "effort_high_minutes": None,
+            "reason": "context_changed" if reason == "source_changed" else "observation_incomplete",
+        }),
+    })
+
+
 class AgentTeamSummaryService:
     def __init__(self, *, progress=None, attention=None, campaign=None, observation_seconds=8, item_limit=64):
         self.read_progress = progress.summary if progress is not None else partial(
-            github_work_progress_service.summary, validity_seconds=_SUMMARY_VALIDITY_SECONDS)
+            github_work_progress_service.summary, validity_seconds=_SUMMARY_VALIDITY_SECONDS, record_snapshot=False)
         self.attention = attention or github_operator_attention_service
         self.campaign = campaign or agent_team_campaign_service
         self.observation_seconds = min(8, max(0.001, observation_seconds))
         self.item_limit = min(64, max(1, item_limit))
+        self._cache = OrderedDict()
+        self._flights = TeamObservationFlights[_CachedSummary | None]()
+        self._fresh_after = {}
+        self._clock = lambda: asyncio.get_running_loop().time()
 
     async def _matcher(self, db, preset_id, scope_id, provider):
         if scope_id is None and provider is None:
@@ -235,10 +285,103 @@ class AgentTeamSummaryService:
                 reasons[key] = row.escalation_reason
         return reasons
 
-    async def summary(self, db, preset_id, scope_id=None, provider=None):
+    async def summary(self, db, preset_id, scope_id=None, provider=None, *, publication=None):
+        sessions = async_sessionmaker(_summary_engine(db), expire_on_commit=False, autoflush=False)
+        # The revalidation reads reset their transaction. Keep that rollback off the caller's session.
+        async with sessions() as observation_db:
+            return await self._observe_summary(observation_db, preset_id, scope_id, provider, publication)
+
+    async def _collect_cached_summary(self, db, team, key, source):
+        _, preset_id = team
+        scope_id, provider = key
+        fence = _PublicationFence()
+        try:
+            args = {"scope_id": scope_id, "provider": provider} if key != (None, None) else {}
+            result = await self.summary(db, preset_id, publication=fence, **args)
+        except TimeoutError:
+            operations_health_service.note_team_summary_failure(preset_id, source, "timeout")
+            raise
+        if result is None:
+            return None
+        timeout = next((row for row in result.coverage_reason if row.code == "observation_timeout"), None)
+        if fence.native_busy:
+            operations_health_service.note_team_summary_failure(preset_id, source, "busy", "native")
+        elif timeout is not None:
+            operations_health_service.note_team_summary_failure(preset_id, source, "timeout", timeout.source)
+        entry = _CachedSummary(result, fence, self._clock() + _SUMMARY_CACHE_SECONDS)
+        if _utc(result.valid_until) > datetime.now(timezone.utc):
+            cache_key = (team, key)
+            self._cache[cache_key] = entry
+            self._cache.move_to_end(cache_key)
+            if len(self._cache) > _SUMMARY_CACHE_ENTRIES:
+                self._cache.popitem(last=False)
+        return entry
+
+    async def _shared_summary(self, db, preset_id, *, scope_id=None, provider=None,
+                              force=False, source="team", verify_cached=False):
+        team = (_summary_engine(db), preset_id)
+        key = (scope_id, provider)
+        cache_key = (team, key)
+        wait_until = self._clock() + self.observation_seconds
+        while True:
+            now = self._clock()
+            for old_team, expires_at in tuple(self._fresh_after.items()):
+                if expires_at <= now:
+                    del self._fresh_after[old_team]
+            entry = self._cache.get(cache_key)
+            current_hold = hold_code()
+            can_force = force and team not in self._fresh_after
+            if (entry is not None and not can_force and entry.expires_at > now
+                    and _utc(entry.result.valid_until) > datetime.now(timezone.utc)
+                    and entry.result.hold_code == current_hold):
+                self._cache.move_to_end(cache_key)
+                if verify_cached and entry.result.coverage_complete:
+                    return await self._verify_cached_summary(db, preset_id, entry)
+                return entry.result
+
+            pending = self._flights.get(team)
+            task = self._flights.try_start(team, key, lambda: self._collect_cached_summary(db, team, key, source))
+            if task is not None:
+                if pending is None and can_force:
+                    self._fresh_after[team] = now + _SUMMARY_CACHE_SECONDS
+                break
+            # A different filter cannot safely use this result. Wait for the team slot without canceling its read.
+            assert pending is not None  # The summary only limits overlapping reads for the same team.
+            done, _ = await asyncio.wait((pending.task,), timeout=max(0, wait_until - now))
+            if not done:
+                operations_health_service.note_team_summary_failure(preset_id, source, "busy")
+                raise TeamSummaryBusy
+
+        observed = await asyncio.shield(task)
+        if observed is None:
+            return None
+        result = observed.result
+        current_hold = hold_code()
+        if current_hold != result.hold_code:
+            return _incomplete_summary(result, "source_changed", current_hold)
+        return result
+
+    async def _verify_cached_summary(self, db, preset_id, entry):
+        from app.services.agent_activity_service import _team_inputs
+
+        result = entry.result
+        deadline = self._clock() + self.observation_seconds
+        try:
+            snapshot = await asyncio.wait_for(self._snapshot(db, preset_id), timeout=self.observation_seconds)
+            if snapshot is None:
+                return None
+            if snapshot != entry.fence.snapshot:
+                return _incomplete_summary(result, "source_changed", hold_code())
+            native = await asyncio.wait_for(_team_inputs(db, preset_id, 256), timeout=max(0, deadline - self._clock()))
+            if {row[0]: row for row in native} != entry.fence.native:
+                return _incomplete_summary(result, "source_changed", hold_code())
+        except (TimeoutError, OSError, ValueError, OperationalError):
+            return _incomplete_summary(result, "observation_failed", hold_code())
+        return result
+
+    async def _observe_summary(self, db, preset_id, scope_id, provider, publication=None):
         started = datetime.now(timezone.utc)
         deadline = asyncio.get_running_loop().time() + self.observation_seconds
-        await observe_supervisor(db, preset_id, now=started)
         matcher = await self._matcher(db, preset_id, scope_id, provider)
         initial = await self._snapshot(db, preset_id, scope_id, provider)
         if initial is None:
@@ -293,11 +436,14 @@ class AgentTeamSummaryService:
         stall_time_left = None
         source = "native"
         reading_item_id = None
+        from app.services.agent_activity_service import (
+            NativeObservationBusy, _team_inputs, counts_as_external_wait, observe_team,
+        )
+
         try:
-            from app.services.agent_activity_service import counts_as_external_wait, observe_team, _team_inputs
             native = await bounded(lambda: observe_team(db, preset_id, include_agent_status=False,
                 persist_identities=False, max_input_rows=256, input_fence=native_fence,
-                validity_seconds=_SUMMARY_VALIDITY_SECONDS), stall_deadline)
+                record_input_waits=False, validity_seconds=_SUMMARY_VALIDITY_SECONDS), stall_deadline)
             stall_time_left = max(0, stall_deadline - loop.time())
             native_known = all(entry.state != "unknown" for entry in native.slots)
             leased_owner_slots = {item.owner_slot_id for item in items if item.lease_token}
@@ -386,6 +532,8 @@ class AgentTeamSummaryService:
                 coverage.append(TeamSummaryCoverageReason(code="fence_changed", source="native"))
         except (TimeoutError, OSError, ValueError, OperationalError) as error:
             _log_observation_error(preset_id, source, error)
+            if publication is not None and isinstance(error, NativeObservationBusy):
+                publication.native_busy = True
             waiting_input = None
             coverage.append(TeamSummaryCoverageReason(
                 code="observation_timeout" if isinstance(error, TimeoutError) else "observation_failed",
@@ -467,11 +615,12 @@ class AgentTeamSummaryService:
         idle = []
         try:
             idle = await bounded(lambda: github_team_idle_service.observe(db, preset_id, now=now,
+                record=False,
                 coverage_complete=not coverage and min(expires) > now and waiting_input is not None and native_known,
                 # The summary lists a provider refusal, but it is not a wait on someone else (#1091).
                 external_wait=any(counts_as_external_wait(w.reason) for w in (waiting_input or []))
                 or any(a.state not in {"resolved", "historical"} for a in human_actions)))
-        except (TimeoutError, OSError, ValueError):
+        except (TimeoutError, OSError, ValueError, OperationalError):
             if db.in_transaction():
                 await db.rollback()
         # Unanswered explicit requests (#752): its own bounded, read-only view. It reuses the native
@@ -557,6 +706,9 @@ class AgentTeamSummaryService:
         if valid_until <= datetime.now(timezone.utc):
             coverage.append(TeamSummaryCoverageReason(code="window_expired"))
         complete = not coverage
+        if publication is not None and complete:
+            publication.snapshot = published
+            publication.native = native_fence
         return AgentTeamSummaryResponse(preset_id=preset_id, description=final_team.description,
             parent_issue_url=final_team.parent_issue_url, checked_at=now, valid_until=valid_until,
             coverage_complete=complete, coverage_reason=coverage, hold_code=published_hold, attention=attention,
@@ -567,14 +719,17 @@ class AgentTeamSummaryService:
             remaining_work=remaining, next_actors=[actor for actor in _ACTORS if actor in actors],
             next_actor_coverage_complete=complete and len(observations) == total, campaign=campaign)
 
-    async def for_work_item(self, db, preset_id, work_item_id):
+    async def for_work_item(self, db, preset_id, work_item_id, *, force=None):
         """Keep this item's CI warnings and relevant blockers over the same team observation."""
         tracked_items = select(GithubWorkItem.id, GithubWorkItem.scope_id, GithubWorkItem.issue_number).join(
             TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id).where(
                 TeamGithubScope.preset_id == preset_id)
         if (await db.execute(tracked_items.where(GithubWorkItem.id == work_item_id))).one_or_none() is None:
             return None
-        result = await self.summary(db, preset_id)
+        if force is None:
+            result = await self.summary(db, preset_id)
+        else:
+            result = await self._shared_summary(db, preset_id, force=force, source="work_item", verify_cached=True)
         if result is None:
             return None
         # A Leader-reported action can carry a tracked issue's identity before it carries the work item id.
@@ -616,17 +771,24 @@ class AgentTeamSummaryService:
                 updates["hold_code"] = current_hold
         return result.model_copy(update=updates)
 
-    async def needs_you(self, db, preset_id, *, scope_id=None, provider=None):
+    async def needs_you(self, db, preset_id, *, scope_id=None, provider=None, force=None):
         """The summary narrowed to a repository and an assigned harness (#1141, #1142).
 
         The work-based parts (unfinished items, remaining work, next actors, the campaign, the human actions)
         are narrowed where they are built. The lists that come from team-wide services (reminders, waiting
         members, the supervisor row, the stored attention rows) are trimmed here by the same rule.
         """
-        if scope_id is None and provider is None:
-            return await self.summary(db, preset_id)
+        unfiltered = scope_id is None and provider is None
+        if unfiltered:
+            if force is None:
+                return await self.summary(db, preset_id)
+            return await self._shared_summary(db, preset_id, force=force)
         match = await self._matcher(db, preset_id, scope_id, provider)
-        result = await self.summary(db, preset_id, scope_id=scope_id, provider=provider)
+        if force is None:
+            result = await self.summary(db, preset_id, scope_id=scope_id, provider=provider)
+        else:
+            result = await self._shared_summary(db, preset_id, scope_id=scope_id, provider=provider,
+                                                force=force, source="filtered")
         if result is None:
             return None
         visible = match.visible

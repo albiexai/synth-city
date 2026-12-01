@@ -37,7 +37,7 @@ import {
 } from "@/components/ui/select";
 import { Label } from "@/components/ui/label";
 import { MODAL_SIZES } from "@/lib/constants";
-import { apiClient } from "@/lib/api";
+import { apiClient, buildEndpoint } from "@/lib/api";
 import { toast } from "sonner";
 import { getServerStatus, type MCPConnectionStatus } from "./mcpStatus";
 import type {
@@ -53,6 +53,7 @@ import type {
 
 interface MCPServerDetailDialogProps {
   server: MCPServer | null;
+  projectPath?: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onEdit: (server: MCPServer) => void;
@@ -848,6 +849,7 @@ function PromptsTab({
 // --- Main Dialog ---
 export function MCPServerDetailDialog({
   server,
+  projectPath,
   open,
   onOpenChange,
   onEdit,
@@ -877,10 +879,11 @@ export function MCPServerDetailDialog({
     setTesting(true);
     setTestResult(null);
     try {
-      const response = await apiClient<MCPTestConnectionResponse>(
-        `mcp/servers/${encodeURIComponent(server.name)}/test?scope=${server.scope}`,
-        { method: "POST" }
-      );
+      const endpoint = buildEndpoint(`mcp/servers/${encodeURIComponent(server.name)}/test`, {
+        scope: server.scope,
+        project_path: projectPath,
+      });
+      const response = await apiClient<MCPTestConnectionResponse>(endpoint, { method: "POST" });
       if (response && typeof response.success === "boolean") {
         setTestResult(response);
         if (response.success) {

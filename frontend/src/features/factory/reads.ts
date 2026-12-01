@@ -50,10 +50,12 @@ class Observation<T> {
     stopped: false,
   };
   listeners = new Set<() => void>();
+  pollingListeners = new Set<() => void>();
   timer: ReturnType<typeof setTimeout> | null = null;
   failures = 0;
   generation = 0;
   promise: Promise<void> | null = null;
+  private forced = false;
   readonly endpoint: string;
   readonly pollMs: number;
   // A write finished while the tab was hidden: the shown data is older than the write. The next visible read fixes it.
@@ -69,7 +71,7 @@ class Observation<T> {
   schedule(delay: number | null) {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    if (delay !== null && this.listeners.size)
+    if (delay !== null && this.pollingListeners.size)
       this.timer = setTimeout(this.tick, delay);
   }
   tick = () => {
@@ -89,14 +91,21 @@ class Observation<T> {
       this.publish({ ...this.state, refreshing: false });
       return Promise.resolve();
     }
-    return this.refresh();
+    return this.refreshFresh();
   };
-  refresh = () => {
-    if (this.promise) return this.promise;
+  refreshFresh = () => this.refresh(true);
+  private refresh = (force = false) => {
+    const forced = force && SUMMARY_ENDPOINT.test(this.endpoint);
+    if (this.promise) {
+      if (!forced || this.forced) return this.promise;
+      this.generation++;
+    }
     this.stale = false;
+    this.forced = forced;
     const generation = this.generation;
     this.publish({ ...this.state, refreshing: true });
-    const request: Promise<void> = apiClient<T>(this.endpoint)
+    const endpoint = forced ? `${this.endpoint}${this.endpoint.includes("?") ? "&" : "?"}force=true` : this.endpoint;
+    const request: Promise<void> = apiClient<T>(endpoint)
       .then((data) => {
         if (generation !== this.generation) return;
         this.failures = 0;
@@ -112,16 +121,17 @@ class Observation<T> {
       .catch((error: Error) => {
         if (generation !== this.generation) return;
         const stopped = isPermanent(error);
+        const retrying = !stopped && this.pollingListeners.size > 0;
         this.failures = stopped ? 0 : this.failures + 1;
         this.publish({
           ...this.state,
           error,
           refreshing: false,
-          retrying: !stopped,
+          retrying,
           stopped,
         });
         // The poll interval is a floor for an automatic retry. A longer backoff stays.
-        this.schedule(stopped ? null : Math.max(retryDelay(this.failures), this.pollMs));
+        this.schedule(retrying ? Math.max(retryDelay(this.failures), this.pollMs) : null);
       })
       .finally(() => {
         // An older read must not clear the promise of the newer one.
@@ -131,19 +141,29 @@ class Observation<T> {
     return request;
   };
   visibleRefresh = () => {
-    if (document.visibilityState === "visible" && (this.stale || !this.state.stopped))
-      void this.refresh();
+    const initial = this.state.data === null && this.state.error === null;
+    if (document.visibilityState === "visible" &&
+        (this.stale || (!this.state.stopped && (this.pollingListeners.size > 0 || initial))))
+      void this.refresh(this.stale);
   };
-  subscribe = (fn: () => void) => {
+  subscribe = (fn: () => void, poll = true) => {
+    const wasPolling = this.pollingListeners.size > 0;
     this.listeners.add(fn);
+    if (poll) this.pollingListeners.add(fn);
     if (this.listeners.size === 1) {
       if (!this.state.stopped) this.tick();
       document.addEventListener("visibilitychange", this.visibleRefresh);
+    } else if (poll && !wasPolling && !this.state.stopped && !this.promise) {
+      this.schedule(this.pollMs);
     }
     return () => {
       this.listeners.delete(fn);
-      if (!this.listeners.size) {
+      this.pollingListeners.delete(fn);
+      if (!this.pollingListeners.size) {
         this.schedule(null);
+        if (this.state.retrying) this.publish({ ...this.state, retrying: false });
+      }
+      if (!this.listeners.size) {
         document.removeEventListener("visibilitychange", this.visibleRefresh);
         queueMicrotask(() => {
           if (!this.listeners.size) {
@@ -216,46 +236,46 @@ const IDLE: ReadState<never> = {
 const idleRead = {
   subscribe: () => () => undefined,
   snapshot: () => IDLE,
-  refresh: () => Promise.resolve(),
+  refreshFresh: () => Promise.resolve(),
 };
-export function useObservation<T>(endpoint: string | null) {
-  let read: Pick<Observation<T>, "subscribe" | "snapshot" | "refresh">;
+export function useObservation<T>(endpoint: string | null, poll = true) {
+  let read: Pick<Observation<T>, "subscribe" | "snapshot" | "refreshFresh">;
   if (endpoint === null) read = idleRead;
   else {
     if (!observations.has(endpoint))
       observations.set(endpoint, new Observation(endpoint));
     read = observations.get(endpoint)! as Observation<T>;
   }
-  const state = useSyncExternalStore(read.subscribe, read.snapshot) as ReadState<T>;
-  return { ...state, refresh: read.refresh };
+  const subscribe = useCallback((listener: () => void) => read.subscribe(listener, poll), [read, poll]);
+  const state = useSyncExternalStore(subscribe, read.snapshot) as ReadState<T>;
+  return { ...state, refresh: read.refreshFresh };
 }
 
 // Several reads at once, for a page that combines the same data as its cards.
 // Each endpoint keeps its own shared state, so a card that reads one of them
 // adds no request. The snapshot stays the same object until one state changes.
-export function useObservations<T>(endpoints: string[]) {
-  const key = endpoints.join("\n");
+export function useObservations<T>(endpoints: (string | { endpoint: string; poll: boolean })[]) {
+  const key = JSON.stringify(endpoints);
   const reads = useMemo(
     () =>
-      key
-        ? key.split("\n").map((endpoint) => {
-            if (!observations.has(endpoint))
-              observations.set(endpoint, new Observation(endpoint));
-            return observations.get(endpoint)! as Observation<T>;
-          })
-        : [],
+      (JSON.parse(key) as typeof endpoints).map((target) => {
+        const { endpoint, poll } = typeof target === "string" ? { endpoint: target, poll: true } : target;
+        if (!observations.has(endpoint))
+          observations.set(endpoint, new Observation(endpoint));
+        return { read: observations.get(endpoint)! as Observation<T>, poll };
+      }),
     [key],
   );
   const last = useRef<ReadState<T>[]>([]);
   const subscribe = useCallback(
     (listener: () => void) => {
-      const stops = reads.map((read) => read.subscribe(listener));
+      const stops = reads.map(({ read, poll }) => read.subscribe(listener, poll));
       return () => stops.forEach((stop) => stop());
     },
     [reads],
   );
   const snapshot = useCallback(() => {
-    const next = reads.map((read) => read.snapshot());
+    const next = reads.map(({ read }) => read.snapshot());
     const previous = last.current;
     if (previous.length === next.length && previous.every((state, i) => state === next[i]))
       return previous;
@@ -264,7 +284,7 @@ export function useObservations<T>(endpoints: string[]) {
   }, [reads]);
   const states = useSyncExternalStore(subscribe, snapshot);
   const refresh = useCallback(
-    () => Promise.all(reads.map((read) => read.refresh())).then(() => undefined),
+    () => Promise.all(reads.map(({ read }) => read.refreshFresh())).then(() => undefined),
     [reads],
   );
   return { states, refresh };

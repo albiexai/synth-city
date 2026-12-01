@@ -721,10 +721,63 @@ def seed_native_content(root: Path) -> None:
         path.write_text(content, encoding="utf-8")
 
 
+def seed_native_workflows(s: Seeder, root: Path) -> None:
+    from app.utils.path_utils import convert_path_to_folder_name
+
+    (root / "home" / "release-playbook").mkdir(exist_ok=True)
+    claude = root / "home" / ".claude"
+    settings_path = claude / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    plugin_key = "release-notes@fixture-marketplace"
+    settings["enabledPlugins"] = {plugin_key: False}
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    plugin = claude / "plugins" / "cache" / "release-notes"
+    (plugin / "commands").mkdir(parents=True, exist_ok=True)
+    (plugin / "commands" / "summarize.md").write_text("Summarize the changelog.\n", encoding="utf-8")
+    (claude / "plugins" / "installed_plugins.json").write_text(json.dumps({
+        "version": 2,
+        "plugins": {plugin_key: [{"scope": "user", "installPath": str(plugin), "version": "1.0.0"}]},
+    }), encoding="utf-8")
+
+    sample = root / "repos" / "sample-app"
+    s.insert("projects", name="sample-app", path=str(sample), is_active=False,
+             last_accessed=at(), created_at=at(days=2))
+    sessions = [
+        (sample, "692ea03e-ebe5-44ff-86b3-31306a2ea18c", at(minutes=10), 4800, 200, 0.12,
+         "Check the release notes.", "The release notes need a migration entry."),
+        (root / "repos" / "quiet-lib", "39d41d46-9679-4e9b-b2b5-1bf238530201", at(days=35), 1800, 200, 0.03,
+         "Check the library readme.", "The usage example is still current."),
+    ]
+    for project, session_id, timestamp, input_tokens, output_tokens, cost, prompt, reply in sessions:
+        folder = claude / "projects" / convert_path_to_folder_name(str(project))
+        folder.mkdir(parents=True, exist_ok=True)
+        entries = [
+            {"type": "user", "sessionId": session_id, "timestamp": timestamp, "cwd": str(project),
+             "message": {"role": "user", "content": prompt}},
+            {"type": "assistant", "sessionId": session_id, "timestamp": timestamp, "cwd": str(project),
+             "costUSD": cost, "message": {
+                 "id": f"msg_{session_id}", "role": "assistant", "model": "claude-sonnet-4-20250514",
+                 "content": [{"type": "text", "text": reply}],
+                 "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+             }},
+        ]
+        (folder / f"{session_id}.jsonl").write_text(
+            "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
+        )
+
+    plans = claude / "plans"
+    plans.mkdir(exist_ok=True)
+    (plans / "release-verification.md").write_text(
+        "# Release verification\n\n## Rollback\n\nKeep the previous release artifact until checks pass.\n",
+        encoding="utf-8",
+    )
+
+
 def seed_all(s: Seeder, *, root: Path) -> None:
     seed_core(s, root)
     seed_native_settings(root)
     seed_native_content(root)
+    seed_native_workflows(s, root)
     s.conn.commit()
     asyncio.run(reconcile_lane_g_revision())
     asyncio.run(seed_history())

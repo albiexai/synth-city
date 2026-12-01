@@ -33,7 +33,8 @@ const SNAPSHOT = {
     bottlenecks: { whole_campaign: window(), last_four_hours: window({ window: 'last_four_hours', label: 'Last 4 hours' }),
       minimum_share: 0.1, minimum_items: 5, new_since_last_visit: null } },
 }
-const open = async (page: import('@playwright/test').Page, width: number, theme: Theme, body: object = SNAPSHOT) => {
+// ``tab`` is the campaign page tab to open: '' is Overview, the default (#1571 part 5).
+const open = async (page: import('@playwright/test').Page, width: number, theme: Theme, body: object = SNAPSHOT, tab = '') => {
   await page.setViewportSize({ width, height: width > 600 ? 900 : 844 })
   await useTheme(page, theme)
   await page.addInitScript(() => {
@@ -49,27 +50,64 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
   await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members: [] } }))
   await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
   await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({ json: { id: 9, slots: [] } }))
-  await page.goto('/insights/retrospectives/41')
-  await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
+  await page.goto(`/insights/retrospectives/41${tab ? `?tab=${tab}` : ''}`)
+  await expect(page.getByRole('navigation', { name: 'Campaign sections' })).toBeVisible()
+  if (!tab) await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
 }
+const tabLink = (page: import('@playwright/test').Page, name: string) =>
+  page.getByRole('navigation', { name: 'Campaign sections' }).getByRole('link', { name })
+
+// #1571 part 4: the per-check CI detail has its own page. This snapshot has one required check, named like a bottleneck stage.
+const ciMetric = (name: string, value: number, over = {}) => metric(name, value, { counting_unit: 'second', sample_count: 12, ...over })
+const ciCheck = (name: string) => ({ repository: 'o/app', app_id: 15368, app_slug: 'github-actions', check_name: name,
+  median_seconds: ciMetric('median', 3420), p85_seconds: ciMetric('p85', 3900), queue_seconds: ciMetric('queue', 30), runner_seconds: ciMetric('runner', 9000) })
+const WITH_CI = { ...SNAPSHOT, snapshot: { ...SNAPSHOT.snapshot, ci: {
+  observed_checks: metric('observed_checks', 640, { counting_unit: 'check_run' }),
+  item_time_share: metric('ci_item_time_share', 0.19, { counting_unit: 'fraction' }),
+  slowest_required_check: ciCheck('e2e'), required_checks: [ciCheck('e2e')], non_required_checks: [],
+  check_outcomes: [{ ...ciCheck('e2e'), reruns: metric('reruns', 4), flaky_heads: metric('flaky_heads', 3) }],
+  queue_under_load: { quiet_queue_seconds: ciMetric('quiet', 20), loaded_queue_seconds: ciMetric('loaded', 140) },
+} } }
 
 test('@active the page shows the header, the five tiles and the top three bottlenecks, and without the Director key no Ask or Finish control', async ({ page }) => {
-  await open(page, 1440, 'light')
+  await open(page, 1440, 'light', WITH_CI)
   await expect(page.getByRole('heading', { name: /label:release-candidate/ })).toBeVisible()
   const tiles = page.getByRole('group', { name: 'Headline' })
   for (const name of ['Merged against scope', 'Item time, dispatch to merge', 'Cost so far (API-equivalent)', 'Hand merges', 'Waits on a decision']) {
     await expect(tiles.getByText(name)).toBeVisible()
   }
+  // #1571 part 5: each tab is a navigation. The bottlenecks are on Analysis, and the agents' views and CI are on Details.
+  await tabLink(page, 'Analysis').click()
+  await expect(page).toHaveURL(/\?tab=analysis$/)
   const top = page.getByRole('region', { name: 'Top bottlenecks' })
   await expect(top.getByRole('article')).toHaveCount(3)
   await expect(top.getByRole('article').first()).toContainText('Waiting for the Leader')
   await expect(top).toContainText('Also above the thresholds: Review: V1')
   await expect(page.getByRole('button', { name: /ask|finish/i })).toHaveCount(0)
+  await tabLink(page, 'Details').click()
+  await expect(page).toHaveURL(/\?tab=details$/)
   await expect(page.getByRole('region', { name: "Agents' views" })).toContainText('No asks are available to display.')
+  await page.goBack()
+  await expect(tabLink(page, 'Analysis')).toHaveAttribute('aria-current', 'page')
+  await tabLink(page, 'Details').click()
+  // #1571 part 4: the summary shows the flakiest check and links to the CI page; a required-check card links to its check there.
+  await expect(page.getByRole('region', { name: 'CI' })).toContainText('Flakiest check')
+  await page.getByRole('region', { name: 'CI' }).getByRole('link', { name: 'All CI checks ›' }).click()
+  await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci$/)
+  await expect(page.getByRole('heading', { name: /^CI checks/ })).toBeVisible()
+  await expect(page.getByRole('list', { name: 'Required checks' })).toBeVisible()
+  await expect(page.getByRole('list', { name: 'Check outcomes' })).toBeVisible()
+  await page.goBack()
+  await tabLink(page, 'Analysis').click()
+  await page.getByRole('region', { name: 'Top bottlenecks' }).getByRole('link', { name: 'Open this check in CI' }).first().click()
+  await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci\?check=/)
+  const required = page.getByRole('list', { name: 'Required checks' })
+  await expect(required).toBeVisible()
+  await expect(required.locator('[aria-current="true"]')).toHaveCount(1)
 })
 
 test('@active Copy evidence copies the text that the card shows, and the settings link has no value', async ({ page }) => {
-  await open(page, 1440, 'dark')
+  await open(page, 1440, 'dark', SNAPSHOT, 'analysis')
   const card = page.getByRole('region', { name: 'Top bottlenecks' }).getByRole('article').first()
   await card.getByRole('button', { name: 'Copy evidence' }).click()
   await expect(card.getByText('Copied')).toBeVisible()
@@ -106,7 +144,7 @@ const BOTTLENECK_ROLES = {
 
 for (const [width, theme, role] of [[1280, 'light', 'leader'], [1280, 'dark', 'supervisor'], [390, 'light', 'verifier'], [390, 'dark', 'verifier']] as const) {
   test(`@active a bottleneck Ask carries its evidence to the ${role} at ${width} px in ${theme}`, async ({ page }) => {
-    await open(page, width, theme)
+    await open(page, width, theme, SNAPSHOT, 'analysis')
     const to = BOTTLENECK_ROLES[role]
     let posted: unknown
     let list: object[] = []
@@ -141,6 +179,7 @@ for (const [width, theme, role] of [[1280, 'light', 'leader'], [1280, 'dark', 's
     await dialog.getByLabel('Your question (optional)').fill('Keep the original evidence.')
     await fits(page, dialog)
     await dialog.getByRole('button', { name: 'Send' }).click()
+    await tabLink(page, 'Details').click() // the answered ask is a card of the agents' views
     const answered = page.getByRole('article', { name: `${to.label}'s view` })
     await expect(answered.getByText('Judgement')).toBeVisible()
     await expect(answered).toContainText('Batch the decision waits.')
@@ -165,6 +204,7 @@ for (const width of [1280, 390]) {
       await expect(headline.getByText('17', { exact: true })).toBeVisible()
       await page.getByRole('button', { name: 'Refresh' }).click()
       await expect(headline.getByText('41', { exact: true })).toBeVisible()
+      await tabLink(page, 'Details').click()
       await page.getByRole('link', { name: 'snapshot version 3' }).click()
       await expect(page).toHaveURL(/\/retrospectives\/41\?version=7$/)
       const pinned = page.getByRole('region', { name: 'Pinned campaign snapshot' })
@@ -376,7 +416,7 @@ for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) {
     })
     await page.route('**/api/v1/factory/repositories/902', route =>
       route.fulfill({ json: { repository: { github: { owner: 'o', name: 'app' } } } }))
-    await open(page, width, theme, TWO_REPOSITORIES)
+    await open(page, width, theme, TWO_REPOSITORIES, 'analysis')
 
     const comparison = page.getByRole('table', { name: 'By repository' })
     const measureLabels = ['Issues', 'Merged', 'Item time (median)', 'CI share of item time', 'Top bottleneck']
@@ -408,26 +448,33 @@ for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) {
 
     const picker = page.getByRole('combobox', { name: 'Repository', exact: true })
     await expect(picker.locator('option')).toHaveText(['All repositories in this campaign (2)', APP, DOCS])
+    // #1571 part 5: the tiles are on Overview and the comparison is on Analysis. The repository stays in the URL when the tab changes.
+    await tabLink(page, 'Overview').click()
     const mergedTile = page.getByRole('group', { name: 'Headline' }).getByText('Merged against scope', { exact: true }).locator('..')
     await expect(mergedTile).toContainText('5 of 8')
     await picker.selectOption(DOCS)
     await expect(page).toHaveURL(url => url.searchParams.get('repository') === DOCS)
     await expect(mergedTile).toContainText('0 of 2')
     await expect(page.getByText(/Cost and Agent Mail stay team-wide/)).toBeVisible()
+    await tabLink(page, 'Analysis').click()
+    await expect(page).toHaveURL(url => url.searchParams.get('repository') === DOCS && url.searchParams.get('tab') === 'analysis')
     await expect(comparison).toHaveCount(0)
     await page.reload()
     await expect(picker).toHaveValue(DOCS)
+    await tabLink(page, 'Overview').click()
     await expect(mergedTile).toContainText('0 of 2')
 
     await picker.selectOption('')
     await expect(page).toHaveURL(url => !url.searchParams.has('repository'))
-    await expect(comparison.getByRole('rowheader')).toHaveText([APP, DOCS])
     await expect(mergedTile).toContainText('5 of 8')
+    await tabLink(page, 'Analysis').click()
+    await expect(comparison.getByRole('rowheader')).toHaveText([APP, DOCS])
 
     await page.goto('/insights/retrospectives/41?scope_id=902')
     await expect(page).toHaveURL(url => url.searchParams.get('repository') === APP && !url.searchParams.has('scope_id'))
     await expect(picker).toHaveValue(APP)
     await expect(mergedTile).toContainText('5 of 6')
+    await tabLink(page, 'Analysis').click()
     await expect(comparison).toHaveCount(0)
   })
 }
@@ -443,7 +490,7 @@ test('@active the repository comparison distinguishes unknown rankings and legac
     ...TWO_REPOSITORIES, source: 'frozen', frozen_at: TWO_REPOSITORIES.snapshot.as_of,
     campaign: { ...TWO_REPOSITORIES.campaign, status: 'finished' },
     snapshot: { ...TWO_REPOSITORIES.snapshot, repositories },
-  })
+  }, 'analysis')
   const comparison = page.getByRole('table', { name: 'By repository' })
   const app = comparison.getByRole('row', { name: /^o\/app / }).getByRole('cell')
   const docs = comparison.getByRole('row', { name: /^o\/documentation-/ }).getByRole('cell')
@@ -455,7 +502,7 @@ test('@active a campaign with one repository does not show a repository comparis
   await open(page, 1440, 'light', {
     ...TWO_REPOSITORIES,
     snapshot: { ...TWO_REPOSITORIES.snapshot, repositories: [fixtureRows[0]] },
-  })
+  }, 'analysis')
   await expect(page.getByRole('table', { name: 'By repository' })).toHaveCount(0)
 })
 
@@ -476,18 +523,22 @@ for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [
 for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
   test(`@active the page fits ${width} px in the ${theme} theme, with a long selector and a long actor name`, async ({ page }) => {
     await open(page, width, theme)
-    await expect(page.getByRole('region', { name: 'Top bottlenecks' })).toBeVisible()
-    const document_ = await page.evaluate(() => ({ s: document.documentElement.scrollWidth, c: document.documentElement.clientWidth }))
-    expect(document_.s, 'the document does not scroll sideways').toBeLessThanOrEqual(document_.c)
-    const panel = await page.locator('main').evaluate(element => ({ s: element.scrollWidth, c: element.clientWidth }))
-    expect(panel.s, 'the main panel does not scroll sideways').toBeLessThanOrEqual(panel.c)
-    const clipped = await page.locator('main').evaluate(root => [...root.querySelectorAll('*')]
-      // Text for screen readers is clipped on purpose (sr-only), and a table scroll region scrolls on purpose.
-      .filter(element => !element.classList.contains('sr-only') && element.scrollWidth > element.clientWidth + 1
-        && getComputedStyle(element).display !== 'inline' && getComputedStyle(element).overflowX !== 'auto')
-      .map(element => `${element.tagName}:${(element.textContent ?? '').slice(0, 40)}`))
-    expect(clipped, 'no clipped text').toEqual([])
-    expect(await contrastFailures(page.locator('main'))).toEqual([])
+    // #1571 part 5: each tab fits on its own.
+    for (const name of ['Overview', 'Analysis', 'Details']) {
+      if (name !== 'Overview') await tabLink(page, name).click()
+      if (name === 'Analysis') await expect(page.getByRole('region', { name: 'Top bottlenecks' })).toBeVisible()
+      const document_ = await page.evaluate(() => ({ s: document.documentElement.scrollWidth, c: document.documentElement.clientWidth }))
+      expect(document_.s, `the document does not scroll sideways on ${name}`).toBeLessThanOrEqual(document_.c)
+      const panel = await page.locator('main').evaluate(element => ({ s: element.scrollWidth, c: element.clientWidth }))
+      expect(panel.s, `the main panel does not scroll sideways on ${name}`).toBeLessThanOrEqual(panel.c)
+      const clipped = await page.locator('main').evaluate(root => [...root.querySelectorAll('*')]
+        // Text for screen readers is clipped on purpose (sr-only), and a table scroll region scrolls on purpose.
+        .filter(element => !element.classList.contains('sr-only') && element.scrollWidth > element.clientWidth + 1
+          && getComputedStyle(element).display !== 'inline' && getComputedStyle(element).overflowX !== 'auto')
+        .map(element => `${element.tagName}:${(element.textContent ?? '').slice(0, 40)}`))
+      expect(clipped, `no clipped text on ${name}`).toEqual([])
+      expect(await contrastFailures(page.locator('main'))).toEqual([])
+    }
   })
 }
 
@@ -559,7 +610,7 @@ const withAsks = async (page: import('@playwright/test').Page, list: () => objec
 }
 
 test('@active the Director records a lesson from an answered ask, and the card shows it', async ({ page }) => {
-  await open(page, 1280, 'light')
+  await open(page, 1280, 'light', SNAPSHOT, 'details')
   let list = [answered()]
   await withAsks(page, () => list)
   let sent: { body: unknown; key: string | null } | null = null
@@ -588,7 +639,7 @@ test('@active a frozen page lists the recorded lesson and offers no Record a les
     snapshot: { ...SNAPSHOT.snapshot, calculation_version: 'campaign-snapshot-v13', lessons: { changes: [], change_coverage: 'full',
       timing_coverage: 'full', timing_unknown_reasons: [], unacted_suggestions: [{ id: 2001, text: 'Split the e2e queue.' }], views: [] } } }
   // The key is entered on the live page: a frozen page offers no key entry. The next read is the frozen one.
-  await open(page, 1280, 'dark')
+  await open(page, 1280, 'dark', SNAPSHOT, 'details')
   await enterDirectorKey(page)
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: FROZEN }))
   await withAsks(page, () => [answered()])
@@ -599,7 +650,7 @@ test('@active a frozen page lists the recorded lesson and offers no Record a les
 
 for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
   test(`@active the agents' views with Record a lesson, and its dialog, fit ${width} px in the ${theme} theme`, async ({ page }) => {
-    await open(page, width, theme)
+    await open(page, width, theme, SNAPSHOT, 'details')
     await withAsks(page, () => [answered()])
     await page.route(LESSON, route => route.abort())
     await enterDirectorKey(page)
@@ -636,7 +687,7 @@ for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [
     await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members } }))
     await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
     await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({ json: { id: 9, slots: [{ id: 3, role: 'verifier', enabled: true }, { id: 4, role: 'verifier', enabled: true }] } }))
-    await page.goto('/insights/retrospectives/41')
+    await page.goto('/insights/retrospectives/41?tab=details')
     await enterDirectorKey(page)
     const again = page.getByRole('button', { name: `Ask ${LONG_VERIFIER} again`, exact: true })
     await expect(again).toBeVisible()

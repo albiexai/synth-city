@@ -2882,7 +2882,11 @@ class CampaignAskView(BaseModel):
     role: Literal["leader", "supervisor", "verifier"]
     agent_key: str
     agent_label: str
-    status: Literal["open", "answered"]
+    # "superseded": the request was closed without a reply, by the finish or by the freeze. A reply that came later
+    # is still in `reply`, but the request stays closed.
+    status: Literal["open", "answered", "superseded"]
+    kind: Literal["director", "finish"] = "director"  # a finish request is one of the campaign's finish run
+    role_question: str | None = None  # the standard question that the request stored for the role; None for an older format
     director_question: str | None
     created_at: datetime
     referenced_version_id: int

@@ -1,0 +1,275 @@
+import type { Page, Route } from '@playwright/test'
+import campaignPage from '../../tests/fixtures/campaign/v44-campaign-page.json' with { type: 'json' }
+import askListRoute from '../../tests/fixtures/factory/campaign-asks-route.json' with { type: 'json' }
+import { expect, test } from '../support/guard'
+
+// #1823 (#1579 part 7a) and #1826 (part 8a): the empty, loading and error states of the Overview, Work, the item page,
+// Repositories and the campaign retrospective, and the missing team, at desktop and phone widths. Each screen shows its main read through ReadStatus: "Loading…" until the first answer, and after a
+// failed read an alert with the server's message and "Retrying…" (the retry waits 30 s, longer than a step). The item
+// page has no empty list; its empty case is a missing item, which says "does not exist" with the way back to Work.
+// The campaign page says "Reading the campaign snapshot…" instead. The e2e seed has no campaign, so its snapshot is
+// the v4.4 campaign's (campaign 1). The Teams loading and error states are #1833. Partial data and the large dataset
+// are #1824 and #1827.
+
+const VIEWPORTS = [
+  { name: 'desktop', width: 1440, height: 900 },
+  { name: 'phone', width: 390, height: 844 },
+] as const
+
+const SCREENS = [
+  {
+    name: 'Overview', route: '/', read: /\/api\/v1\/factory\/overview(\?|$)/,
+    loading: { name: 'Overview', exact: true },
+    // A section that only renders with the data.
+    data: (page: Page) => page.getByRole('heading', { name: 'Repositories', exact: true }),
+  },
+  {
+    name: 'Work', route: '/work', read: /\/api\/v1\/factory\/work-items\?(.*&)?category=open(&|$)/,
+    loading: { name: 'Work', exact: true },
+    data: (page: Page) => page.locator('[data-work-table]'),
+  },
+  {
+    // Item 1 is #101, a dispatched item.
+    name: 'Work item', route: '/work/1', read: /\/api\/v1\/factory\/work-items\/1(\?|$)/,
+    loading: { name: 'Work item', exact: true },
+    data: (page: Page) => page.getByRole('heading', { name: /#101/ }),
+  },
+  {
+    name: 'Repositories', route: '/repositories', read: /\/api\/v1\/factory\/repositories$/,
+    loading: { name: 'Repositories', exact: true },
+    data: (page: Page) => page.getByRole('table', { name: 'Repositories that Synth City watches' }),
+  },
+  {
+    name: 'Campaign retrospective', route: '/insights/retrospectives/1', read: /\/api\/v1\/factory\/campaigns\/1\/snapshot(\?|$)/,
+    loadingText: 'Reading the campaign snapshot…',
+    answer: campaignPage,
+    data: (page: Page) => page.getByRole('group', { name: 'Headline' }),
+  },
+] as const satisfies readonly {
+  name: string; route: string; read: RegExp; data: (page: Page) => ReturnType<Page['locator']>
+  loading?: { name: string; exact: boolean } | { name: RegExp }; loadingText?: string; answer?: object
+}[]
+
+/** The campaign page reads its asks once it has a snapshot; the seed has none for campaign 1. */
+const NO_ASKS = `**${askListRoute.path.replace('{campaign_id}', '1')}`
+
+/**
+ * Nothing needs a sideways scroll: neither the page nor main#main-content, which MainLayout makes its own scroller
+ * (overflow-y-auto inside an overflow-hidden frame), so wide content scrolls inside main and never widens the page.
+ * A missing main fails the check.
+ */
+async function expectNoSidewaysScroll(page: Page): Promise<void> {
+  const overflow = await page.evaluate(() => {
+    const main = document.getElementById('main-content')
+    return {
+      page: document.documentElement.scrollWidth - window.innerWidth,
+      main: main ? main.scrollWidth - main.clientWidth : Number.NaN,
+    }
+  })
+  expect(overflow.page, 'horizontal page overflow in px').toBeLessThanOrEqual(0)
+  expect(overflow.main, 'horizontal overflow inside main#main-content in px').toBeLessThanOrEqual(0)
+}
+
+/** Each screen at each width, as one step. A step ends with unrouteAll({ behavior: 'wait' }), so a handler still
+ * answering a poll finishes before the next page loads (the guard adds no routes of its own). */
+async function atEachWidth(page: Page, screen: string, exercise: () => Promise<void>): Promise<void> {
+  for (const { name, width, height } of VIEWPORTS) {
+    await test.step(`${screen}, ${name} (${width}px)`, async () => {
+      await page.setViewportSize({ width, height })
+      await exercise()
+    })
+  }
+}
+
+test('@active each main screen says Loading… until its first answer, then shows the data', async ({ page }) => {
+  for (const screen of SCREENS) {
+    await atEachWidth(page, screen.name, async () => {
+      let release!: () => void
+      const held = new Promise<void>(resolve => { release = resolve })
+      let arrived!: () => void
+      const requested = new Promise<void>(resolve => { arrived = resolve })
+      const answer = 'answer' in screen ? screen.answer : undefined
+      const hold = async (route: Route) => {
+        arrived()
+        await held
+        await (answer ? route.fulfill({ json: answer }) : route.continue())
+      }
+      const loadingText = 'loadingText' in screen ? screen.loadingText : 'Loading…'
+      await page.route(screen.read, hold)
+      await page.route(NO_ASKS, route => route.fulfill({ json: [] }))
+      await page.goto(screen.route)
+      await requested
+      if ('loading' in screen) await expect(page.getByRole('heading', screen.loading).first()).toBeVisible()
+      await expect(page.locator('main').getByText(loadingText, { exact: true })).toBeVisible()
+      await expect(screen.data(page)).toHaveCount(0)
+      await expectNoSidewaysScroll(page)
+      release()
+      await expect(screen.data(page).first()).toBeVisible()
+      await expect(page.locator('main').getByText(loadingText, { exact: true })).toHaveCount(0)
+      await page.unrouteAll({ behavior: 'wait' })
+    })
+  }
+})
+
+test('@active a failed main read shows the server message and Retrying…, and no stale data', async ({ page, guard }) => {
+  for (const screen of SCREENS) {
+    guard.expectStatus('GET', screen.read, 503)
+    await atEachWidth(page, screen.name, async () => {
+      const message = `${screen.name} read unavailable`
+      const fail = (route: Route) => route.fulfill({ status: 503, json: { detail: { code: 'e2e_unavailable', message } } })
+      await page.route(screen.read, fail)
+      const failed = page.waitForResponse(response => screen.read.test(response.url()) && response.status() === 503)
+      await page.goto(screen.route)
+      await failed
+      await expect(page.locator('main').getByRole('alert').filter({ hasText: `${message} (e2e_unavailable)` })).toBeVisible()
+      await expect(page.locator('main').getByText('Retrying…', { exact: true })).toBeVisible()
+      await expect(screen.data(page)).toHaveCount(0)
+      // The Overview keeps its Refresh control while the read fails.
+      if (screen.name === 'Overview') await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+      await expectNoSidewaysScroll(page)
+      await page.unrouteAll({ behavior: 'wait' })
+    })
+  }
+})
+
+/**
+ * A handler that answers with the real answer of `path`, read once before the page loads and changed by `edit`.
+ * Reading it up front means no handler waits on a fetch: the Overview cancels its active-work reads when that
+ * section goes away, and a cancelled read has nothing left to answer.
+ */
+async function emptied(page: Page, path: string, edit: (body: Record<string, unknown>) => void) {
+  const response = await page.request.get(path)
+  expect(response.ok(), `GET ${path}`).toBe(true)
+  const body = await response.json() as Record<string, unknown>
+  edit(body)
+  return async (route: Route) => {
+    try {
+      await route.fulfill({ json: body })
+    } catch (error) {
+      if (!/Route is already handled/.test(String(error))) throw error
+    }
+  }
+}
+
+const NO_WORK = (body: Record<string, unknown>) => {
+  Object.assign(body, { items: [], total: 0, has_more: false, next_cursor: null })
+}
+
+test('@active an empty factory, list or campaign says so, and a missing item, campaign or team says so, each with a way on', async ({ page, guard }) => {
+  const [overview, work, , repositories, campaign] = SCREENS
+  // The Overview with no repositories, no teams and no work.
+  const overviewRoutes: [RegExp, (route: Route) => Promise<void>][] = [
+    [overview.read, await emptied(page, '/api/v1/factory/overview', body => {
+      const automation = body.automation as Record<string, unknown>
+      for (const key of ['configured_scopes', 'enabled_scopes', 'paused_scopes', 'intake_eligible_scopes',
+        'intake_blocked_scopes', 'intake_unknown_scopes', 'stale_scopes', 'never_polled_scopes']) automation[key] = 0
+      const counts = body.counts as Record<string, number>
+      for (const key of Object.keys(counts)) counts[key] = 0
+    })],
+    [/\/api\/v1\/agent-teams\/presets$/, await emptied(page, '/api/v1/agent-teams/presets', body => { body.presets = [] })],
+    [/\/api\/v1\/factory\/work-items\?/, await emptied(page, '/api/v1/factory/work-items?category=active&limit=8', NO_WORK)],
+  ]
+  await atEachWidth(page, overview.name, async () => {
+    for (const [pattern, handler] of overviewRoutes) await page.route(pattern, handler)
+    await page.goto(overview.route)
+    await expect(page.getByRole('heading', { name: 'No watched repositories yet', exact: true })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Add a repository', exact: true })).toHaveAttribute('href', '/repositories/new')
+    await expect(page.locator('main').getByText('Nothing needs you right now.', { exact: true })).toBeVisible()
+    await expect(page.locator('main').getByText('No teams to show.', { exact: true })).toBeVisible()
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  const noWork = await emptied(page, '/api/v1/factory/work-items?category=open', NO_WORK)
+  await atEachWidth(page, work.name, async () => {
+    await page.route(work.read, noWork)
+    await page.goto(work.route)
+    await expect(page.locator('main').getByText(/^No work matches these filters\. Clear filters to inspect the whole\s+factory\.$/)).toBeVisible()
+    await expect(page.locator('main').getByText(/0 loaded \/ 0 matching/)).toBeVisible()
+    await expect(work.data(page)).toHaveCount(0)
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // The item page has no empty list: an item that is not there says so once, with the way back to Work.
+  const missing = /\/api\/v1\/factory\/work-items\/99999$/
+  guard.expectStatus('GET', missing, 404)
+  // One load, then a resize: the guard fails a repeated request after a 4xx, and a 4xx read is not retried.
+  let loaded = false
+  await atEachWidth(page, 'Missing work item', async () => {
+    if (!loaded) {
+      const answered = page.waitForResponse(response => missing.test(response.url()) && response.status() === 404)
+      await page.goto('/work/99999')
+      await answered
+      loaded = true
+    }
+    const main = page.locator('main')
+    await expect(main.getByText('This work item does not exist.', { exact: true })).toHaveCount(1)
+    await expect(main.getByRole('link', { name: 'Back to Work', exact: true })).toHaveAttribute('href', '/work')
+    await expect(main.getByRole('heading', { name: /#\d+/ })).toHaveCount(0)
+    await expect(main).not.toContainText(/404|resource_not_found/)
+    await expectNoSidewaysScroll(page)
+  })
+
+  // Repositories with nothing watched: the results say so and offer to add one, in the same sentence.
+  const noRepositories = await emptied(page, '/api/v1/factory/repositories', body => {
+    Object.assign(body, { repositories: [], total: 0, has_more: false, next_cursor: null })
+  })
+  await atEachWidth(page, repositories.name, async () => {
+    await page.route(repositories.read, noRepositories)
+    await page.goto(repositories.route)
+    const empty = page.locator('main p').filter({ hasText: /^No watched repositories match\.\s*Add a repository$/ })
+    await expect(empty).toBeVisible()
+    await expect(empty.getByRole('link', { name: 'Add a repository', exact: true })).toHaveAttribute('href', '/repositories/new')
+    await expect(page.locator('main').getByText(/0 loaded \/ 0 matching/)).toBeVisible()
+    await expect(repositories.data(page)).toHaveCount(0)
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // A campaign without a snapshot says that it has none, not zeros.
+  const noSnapshot = (route: Route) => route.fulfill({ json: { ...campaignPage, snapshot: null, reason: 'no_snapshot' } })
+  await atEachWidth(page, `${campaign.name} without a snapshot`, async () => {
+    await page.route(campaign.read, noSnapshot)
+    await page.goto(campaign.route)
+    await expect(page.locator('main').getByText('No snapshot is available for this campaign: no snapshot recorded.', { exact: true })).toBeVisible()
+    await expect(campaign.data(page)).toHaveCount(0)
+    await expectNoSidewaysScroll(page)
+    await page.unrouteAll({ behavior: 'wait' })
+  })
+
+  // A campaign that is not there says so once, with the way back to Retrospectives.
+  const missingCampaign = /\/api\/v1\/factory\/campaigns\/99999\/snapshot(\?|$)/
+  guard.expectStatus('GET', missingCampaign, 404)
+  let campaignLoaded = false
+  await atEachWidth(page, 'Missing campaign', async () => {
+    if (!campaignLoaded) {
+      const answered = page.waitForResponse(response => missingCampaign.test(response.url()) && response.status() === 404)
+      await page.goto('/insights/retrospectives/99999')
+      await answered
+      campaignLoaded = true
+    }
+    const main = page.locator('main')
+    await expect(main.getByText('This campaign does not exist.', { exact: true })).toHaveCount(1)
+    await expect(main.getByRole('link', { name: 'Back to Retrospectives' })).toHaveAttribute('href', '/insights/retrospectives')
+    await expect(campaign.data(page)).toHaveCount(0)
+    await expect(main).not.toContainText(/404|resource_not_found/)
+    await expectNoSidewaysScroll(page)
+  })
+
+  // A team that is not there, once the team list has answered (while it loads the page cannot tell yet, see #1833).
+  let teamLoaded = false
+  await atEachWidth(page, 'Missing team', async () => {
+    if (!teamLoaded) {
+      const listed = page.waitForResponse(response => /\/api\/v1\/agent-teams\/presets$/.test(response.url()) && response.status() === 200)
+      await page.goto('/teams/99999')
+      await listed
+      await page.waitForLoadState('networkidle')
+      teamLoaded = true
+    }
+    const main = page.locator('main')
+    await expect(main.getByText('This team does not exist. Select a team from the list.', { exact: true })).toHaveCount(1)
+    await expect(main.locator('header[aria-label^="Team:"]')).toHaveCount(0)
+    await expectNoSidewaysScroll(page)
+  })
+})

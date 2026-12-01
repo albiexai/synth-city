@@ -1750,8 +1750,11 @@ def _check_row(identity: CheckIdentity, runs: list[Row] | list[StatusRun], gaps:
     queues = [] if from_status else [v for run in runs if (v := _check_queue(run)) is not None and v >= 0]
     missing_runtime = len(runs) - len(durations)
     runtime_gaps = gaps + (["runtime_not_recorded"] if missing_runtime else [])
-    queue_gaps = gaps + (["ci_does_not_report_queue_time"] if from_status or not any(_is_actions(r) for r in runs)
-                         else ["queue_time_not_recorded"] if len(queues) < len(runs) else [])
+    known_app = identity.app_id is not None or identity.app_slug is not None
+    if from_status or (known_app and not any(_is_actions(run) for run in runs)):
+        queue_gaps = gaps + ["ci_does_not_report_queue_time"]
+    else:
+        queue_gaps = gaps + (["queue_time_not_recorded"] if len(queues) < len(runs) else [])
     paths = set() if from_status else {run.workflow_path for run in runs}
     return CheckMeasureRow(
         **identity.model_dump(), workflow_path=next(iter(paths)) if len(paths) == 1 else None,

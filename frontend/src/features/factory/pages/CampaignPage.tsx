@@ -9,7 +9,7 @@ import { AgentViews } from "../components/campaign/AgentViews";
 import { AskDialog, FROZEN_ASK, type AskRole } from "../components/campaign/AskDialog";
 import { LessonDialog } from "../components/campaign/LessonDialog";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
-import { CampaignCI } from "../components/campaign/CampaignCI";
+import { CampaignCI, CampaignCIDetail } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignLessons } from "../components/campaign/CampaignLessons";
@@ -18,6 +18,7 @@ import { FinishingStatus, FreezeNow } from "../components/campaign/CampaignFinis
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignRepositories } from "../components/campaign/CampaignRepositories";
 import { CampaignSize } from "../components/campaign/CampaignSize";
+import { CampaignTabs, CoverageLine, tabFromValue, type CampaignTab } from "../components/campaign/CampaignTabs";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
 import { RepositoryNote, RepositoryPicker } from "../components/campaign/RepositoryPicker";
 import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
@@ -33,12 +34,16 @@ import { readVerifiers, useVerifiers, type Verifier } from "../useVerifiers";
 // Campaign snapshots use the same sections for live and frozen campaigns.
 
 const BAD = "This campaign does not exist.";
+// #1571 part 3: while the page asks to finish, the Finish control is in that prompt, not in the header.
+const promptsFinish = (data: CampaignPageResponse) =>
+  data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository";
+
 function Header({ data, onRefresh, picker, finish }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode; finish: boolean }) {
   const { campaign, snapshot } = data;
   const frozenSnapshot = data.source === "frozen" && data.scope?.kind !== "repository" ? snapshot : null;
   // #1502: Finish addresses the whole campaign, so it follows the view on screen: never while a repository is chosen,
   // resolving or failing, even though the header then describes the campaign-wide read.
-  const finishable = finish && campaign.status === "active" && data.scope?.kind !== "repository";
+  const finishable = finish && campaign.status === "active" && data.scope?.kind !== "repository" && !promptsFinish(data);
   const freezable = finish && campaign.status === "finishing" && data.scope?.kind !== "repository";  // #1541
   return (
     <header className="space-y-2">
@@ -128,21 +133,43 @@ function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
   return <p role="note" className="rounded border p-3 text-sm wrap-anywhere">{sentence.charAt(0).toUpperCase()}{sentence.slice(1)}</p>;
 }
 
-function SnapshotSections({ snapshot, diagnosis, repositoryView = false, teamId }: {
-  snapshot: CampaignSnapshot; diagnosis: ReactNode; repositoryView?: boolean; teamId?: number;
+/** One tab's sections. The other tabs stay mounted and hidden, so a disclosure, a selection or an open dialog keeps its
+ * state when you change tab. ``all`` (a pinned snapshot) shows every panel. */
+const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab | "all"; children: ReactNode }) => (
+  <div className={show === "all" || show === name ? "flex min-w-0 flex-col gap-7" : "hidden"} data-tab={name}>{children}</div>
+);
+
+function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, ciPage, tab = "all", asks, atTop }: {
+  snapshot: CampaignSnapshot; diagnosis: ReactNode; lessons?: ReactNode; repositoryView?: boolean; teamId?: number;
+  ciPage?: string; // where the per-check CI detail is (#1571 part 4); none for a pinned snapshot
+  tab?: CampaignTab | "all"; asks?: ReactNode;
+  atTop?: ReactNode; // the Finish prompt and the finishing status: the first section of Overview (#1571 section table)
 }) {
   return (
-    <>
-      <Recording snapshot={snapshot} />
-      <CampaignTiles snapshot={snapshot} teamWide={repositoryView} />
-      <CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} />
-      {diagnosis}
-      {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
-      <CampaignFlow snapshot={snapshot} teamId={teamId} />
-      <CampaignCI ci={snapshot.ci} />
-      <CampaignFriction friction={snapshot.friction} />
-      <CampaignSize size={snapshot.size} />
-    </>
+    // A flex column with a gap: a hidden panel leaves no space behind it.
+    <div className="flex min-w-0 flex-col gap-7">
+      <Panel name="overview" show={tab}>
+        {atTop}
+        <CoverageLine snapshot={snapshot} />
+        <Recording snapshot={snapshot} />
+        <CampaignTiles snapshot={snapshot} teamWide={repositoryView} />
+        <CampaignSize size={snapshot.size} />
+      </Panel>
+      <Panel name="analysis" show={tab}>
+        {diagnosis}
+        <CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} />
+        <CampaignFlow snapshot={snapshot} teamId={teamId} />
+        {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
+      </Panel>
+      <Panel name="details" show={tab}>
+        {lessons}
+        <CampaignCI ci={snapshot.ci} detail={ciPage} />
+        {/* A pinned snapshot has no page of its own: its recorded detail follows the summary, from the pinned snapshot. */}
+        {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline />}
+        <CampaignFriction friction={snapshot.friction} />
+        {asks}
+      </Panel>
+    </div>
   );
 }
 
@@ -160,6 +187,8 @@ type Around = {
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
   const data = state.data;
+  const [tabParams] = useSearchParams();
+  const tab = tabFromValue(tabParams.get("tab"));
   // The header describes the response that supplied the figures on screen, so its snapshot time is theirs. Only while no
   // such response exists does it use the campaign-wide read, and then without a snapshot time.
   const head = data ?? around.header;
@@ -186,12 +215,21 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
     );
   }
   if (!data) return <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>;
+  // The Finish prompt and the finishing status, under the same campaign, repository and Director guards as before.
+  const finishing = (
+    <>
+      {promptsFinish(data) && (
+        <FinishPrompt><CampaignFinish key={data.campaign.id} campaignId={data.campaign.id} onRefresh={onRefresh} /></FinishPrompt>
+      )}
+      {data.finishing && data.campaign.status === "finishing" && data.scope?.kind !== "repository" && <FinishingStatus finishing={data.finishing} />}
+    </>
+  );
   return (
-    <div className="space-y-4">
+    <div className="space-y-7">
       <Header data={head} onRefresh={onRefresh} picker={around.picker} finish />
       {around.repository && <RepositoryNote repository={around.repository} />}
-      {data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository" && <FinishPrompt />}
-      {data.finishing && data.campaign.status === "finishing" && data.scope?.kind !== "repository" && <FinishingStatus finishing={data.finishing} />}
+      {/* With tabs, the prompt and the status are the first section of Overview (#1571); without a snapshot they stay here. */}
+      {data.snapshot === null && finishing}
       {notes}
       {state.error && (
         <p role="status" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
@@ -207,13 +245,16 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
         </p>
       ) : (
         <>
-          <SnapshotSections snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id}
-            diagnosis={data.source === "frozen"
-              ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
-              : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
-                  onAsk={around.ask?.open} supervisor={around.ask?.supervisor} verifiers={around.ask?.verifiers} />} />
-          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
+          <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"} />
+          <SnapshotSections tab={tab} atTop={finishing} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id}
+            asks={around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
             verifiers={around.ask?.verifiers} />}
+            ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}
+            lessons={data.source === "frozen" && data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />}
+            diagnosis={data.source === "frozen" ? null
+              : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
+                  repository={data.scope?.kind === "repository" ? data.scope.repository : null}
+                  onAsk={around.ask?.open} supervisor={around.ask?.supervisor} verifiers={around.ask?.verifiers} />} />
         </>
       )}
     </div>
@@ -280,10 +321,9 @@ function PinnedCampaignPage({ campaignId, version }: { campaignId: string; versi
             }}>Retry</Button>}
           </div>
         ) : (
-          <SnapshotSections snapshot={current.snapshot} diagnosis={<>
-            <Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />
-            {current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />}
-          </>} />
+          <SnapshotSections snapshot={current.snapshot}
+            diagnosis={<Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />}
+            lessons={current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />} />
         )}
     </section>
   );

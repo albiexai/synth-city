@@ -7,8 +7,9 @@ import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
 import { ASK_ROLE, bottleneckStageLabel, stageName } from "./campaignFormat";
-import { UnrankedBottleneck } from "./CampaignMeasures";
-import { reasonsText } from "./campaignReasons";
+import { Coverage, UnrankedBottleneck } from "./CampaignMeasures";
+import { Section } from "./SectionShell";
+import { reasonsText, Unknown } from "./campaignReasons";
 import type { Verifier } from "../../useVerifiers";
 
 // #1493 (#1253 piece 4): the top bottlenecks of the live campaign page (design sections 5 and 8). The ranking and its
@@ -72,8 +73,8 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
   ].join("\n");
 }
 
-function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false, verifiers, pinned, labels }: {
-  rank: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
+function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, repository, isNew, onAsk, supervisor = false, verifiers, pinned, labels }: {
+  rank: number; campaignId: number; repository: string | null; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
   teamId: number | null; isNew: boolean; onAsk?: BottleneckAsk; supervisor?: boolean; verifiers: Verifier[]; pinned: boolean;
   labels?: ActorLabels;
 }) {
@@ -95,7 +96,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
     ? { to: teamId === null ? "/teams" : `/teams/${teamId}`, label: "Open the team's settings" }
     : { to: "/repositories", label: "Open repository settings" };
   return (
-    <article className="min-w-0 space-y-2 rounded-lg border bg-card p-3">
+    <article className="min-w-0 space-y-2 border-t pt-3 first:border-t-0 first:pt-0">
       <div className="flex min-w-0 items-start gap-2">
         <span aria-hidden="true" className="rounded-full border px-2 text-sm font-semibold">{rank}</span>
         <div className="min-w-0 space-y-1">
@@ -113,13 +114,18 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
           <p className="text-xs text-muted-foreground">
             median {formatDuration(stage.median_seconds)} per item
             {stage.small_sample && " · small sample"}
-            {` · coverage ${stage.coverage}`}
+            {" · coverage "}<Coverage coverage={stage.coverage} />
           </p>
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" className="min-h-11" onClick={() => void copy()}>Copy evidence</Button>
         {copied && <span role="status" className="text-xs text-muted-foreground">Copied</span>}
+        {!pinned && stage.stage === "required_check" && (
+          <Link className={`${anchor} text-sm`} to={`/insights/retrospectives/${campaignId}/ci?check=${encodeURIComponent(stage.actor)}${repository ? `&repository=${encodeURIComponent(repository)}` : ""}`}>
+            Open this check in CI
+          </Link>
+        )}
         {!pinned && <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>}
         {onAsk && (["leader", "supervisor"] as const).filter((role) => role === "leader" || supervisor).map((role) => (
           <Button key={role} variant="outline" size="sm" className={ASK_BUTTON} onClick={() => onAsk(role, body)}>
@@ -141,9 +147,9 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
   );
 }
 
-export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, verifiers = [], pinned = false }: {
-  snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; onAsk?: BottleneckAsk;
-  supervisor?: boolean; verifiers?: Verifier[]; pinned?: boolean;
+export function Bottlenecks({ snapshot, campaignId, teamId, repository = null, onAsk, supervisor, verifiers = [], pinned = false }: {
+  snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; repository?: string | null; // the repository view that a CI link keeps
+  onAsk?: BottleneckAsk; supervisor?: boolean; verifiers?: Verifier[]; pinned?: boolean;
 }) {
   const section = snapshot.bottlenecks ?? null;
   const labels = snapshot.actor_labels;
@@ -160,15 +166,14 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
 
   const largest = window?.largest_observed ?? null;
   return (
-    <section aria-labelledby="campaign-bottlenecks" className="space-y-3 rounded-lg border bg-card p-4">
-      <h3 id="campaign-bottlenecks" className="text-lg font-semibold">Top bottlenecks</h3>
+    <Section id="campaign-bottlenecks" title="Top bottlenecks">
       {section === null || window === null ? (
-        <p className="text-sm text-muted-foreground"><em>unknown</em> · {reasonsText(["snapshot_without_bottlenecks"])}</p>
+        <p className="text-sm"><Unknown reasons={["snapshot_without_bottlenecks"]} /></p>
       ) : (
         <>
           <p className="text-xs text-muted-foreground">
             {window.label}
-            {window.coverage !== "full" && ` · ${window.coverage}`}
+            {window.coverage !== "full" && <> · <Coverage coverage={window.coverage} /></>}
             {window.unknown_reasons.length > 0 && ` · ${reasonsText(window.unknown_reasons)}`}
           </p>
           <p className="text-xs text-muted-foreground">
@@ -180,7 +185,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
               <div className="space-y-2">
                 {window.stages.slice(0, SHOWN).map((stage, index) => (
                   <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
-                    minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
+                    minItems={section.minimum_items} teamId={teamId} campaignId={campaignId} repository={repository} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
                     supervisor={supervisor} verifiers={verifiers} pinned={pinned} labels={labels} />
                 ))}
               </div>
@@ -198,6 +203,6 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
           )}
         </>
       )}
-    </section>
+    </Section>
   );
 }

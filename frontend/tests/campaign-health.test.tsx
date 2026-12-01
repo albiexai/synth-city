@@ -160,7 +160,7 @@ describe('the Overview campaign health block (#1256)', () => {
     expect(block.getByText(/member unknown/)).toHaveTextContent('unknown')
     expect(block.getByText(/covers 0 of 2 members · prices as of 2026-11-15/)).toBeInTheDocument()
     expect(block.getByText(/B3 unknown: its harness is not read yet/)).toBeInTheDocument()
-    expect(block.getByText(/B4 unknown: binding unverified/)).toBeInTheDocument()
+    expect(block.getByText(/B4 unknown: the member's session could not be verified/)).toBeInTheDocument()
     expect(block.queryByText(/≈/)).toBeNull()  // the amount stays unknown
   })
 

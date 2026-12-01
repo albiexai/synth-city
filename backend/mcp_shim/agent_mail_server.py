@@ -1177,14 +1177,21 @@ def synth_city_update_team_campaign(
 
 
 @mcp.tool()
-def synth_city_get_team_summary(preset_id: int, work_item_id: int | None = None) -> dict:
+def synth_city_get_team_summary(
+    preset_id: int, work_item_id: int | None = None, force: bool | None = None,
+) -> dict:
     """Read a team's outcome, parent link, existing attention signals, effort total and next actors.
 
     For a PR's final hold check, pass its tracked work_item_id. Attention and human actions then keep
     only that item and unbound signals. Team coverage, HOLD, and native waiting signals still apply.
+    Scoped reads ask to bypass the cache by default. Set force=True to ask on any read; the server
+    allows one forced observation per team per ten seconds. Check the returned observation timestamp.
     Unknown or incomplete observations keep the total Unknown. This read grants no execution authority.
     """
-    filters = {"params": {"work_item_id": work_item_id}} if work_item_id is not None else {}
+    params = {} if work_item_id is None else {"work_item_id": work_item_id}
+    if force is True or (force is None and work_item_id is not None):
+        params["force"] = True
+    filters = {"params": params} if params else {}
     result = _team_request("GET", f"/presets/{preset_id}/summary", **filters)
     if not result["ok"]:
         return result

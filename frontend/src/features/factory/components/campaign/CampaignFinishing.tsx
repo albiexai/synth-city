@@ -89,7 +89,7 @@ export function FreezeNow({ campaignId, views, onRefresh }: { campaignId: number
     <div className="space-y-2">
       {operatorTokenStored
         ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => setConfirming(true)}>Freeze now…</Button>
-        : <Button variant="outline" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
+        : <Button variant="ghost" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
       <AlertDialog open={confirming} onOpenChange={setConfirming}>
         <AlertDialogContent className={MODAL_SIZES.SM}>
           <AlertDialogHeader>

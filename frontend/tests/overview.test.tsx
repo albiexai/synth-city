@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OverviewPage } from '../src/features/factory/pages/OverviewPage'
 import { resetFactoryReads } from '../src/features/factory/reads'
@@ -216,6 +216,160 @@ describe('status sentence', () => { // invariant
   })
 })
 
+describe('the status line warnings (#1795)', () => { // invariant
+  const runtime = overview.normal.response.automation.runtime
+  const one = { presets: [preset(1, 'A', true)], summaries: { 1: summary() } }
+
+  it('counts only the blocked repositories that are on, so the count is never above those that are on', async () => {
+    const cases: [Record<string, unknown>, RegExp | null, RegExp][] = [
+      [{ configured_scopes: 4, enabled_scopes: 2, paused_scopes: 2, intake_blocked_scopes: 3 }, /Intake is blocked for 1 of 2 enabled repository scopes\./, /Factory running/],
+      [{ configured_scopes: 1, enabled_scopes: 1, paused_scopes: 0, intake_blocked_scopes: 1 }, /Intake is blocked for 1 of 1 enabled repository scope\./, /Factory running/],
+      [{ configured_scopes: 3, enabled_scopes: 0, paused_scopes: 3, intake_blocked_scopes: 3 }, null, /Factory (idle and )?paused/],
+      [{ configured_scopes: 3, enabled_scopes: 2, paused_scopes: 1, intake_blocked_scopes: 1 }, null, /Factory running/],
+    ]
+    for (const [automation, warning, other] of cases) {
+      cleanup()
+      resetFactoryReads()
+      serve({ ...one, overview: overviewWith(automation) })
+      await open()
+      if (warning) {
+        const line = screen.getByText(warning).closest('div')!
+        expect(line).toHaveClass('border-amber-500/60')
+        expect(screen.queryByText(other)).not.toBeInTheDocument()
+      } else {
+        expect(screen.queryByText(/Intake is blocked for/)).not.toBeInTheDocument()
+        expect(screen.getByText(other)).toBeInTheDocument()
+      }
+    }
+  })
+
+  it('opens the Automation details from the amber line and moves focus to their summary', async () => {
+    serve({ ...one, overview: overviewWith({ configured_scopes: 2, enabled_scopes: 2, runtime: { ...runtime, scheduler_state: 'stopped' } }) })
+    await open()
+    const line = screen.getByText('The scheduler is stopped.').closest('div')!
+    expect(line).toHaveClass('border-amber-500/60')
+    const button = within(line).getByRole('button', { name: 'Automation details' })
+    const details = screen.getByText('Automation details', { selector: 'summary' }).closest('details')!
+    expect(button).toHaveAttribute('aria-controls', 'automation-details')
+    expect(button).toHaveAttribute('aria-expanded', 'false')
+    expect(details).not.toHaveAttribute('open')
+    // The content above the summary changes size after the press (the team sections load): the summary is kept in view,
+    // until the person scrolls.
+    const resized: (() => void)[] = []
+    class Observer {
+      constructor(private callback: () => void) { resized.push(this.callback) }
+      observe() {}
+      disconnect() { resized.splice(resized.indexOf(this.callback), 1) }
+    }
+    const scrolled = vi.fn()
+    vi.stubGlobal('ResizeObserver', Observer)
+    Element.prototype.scrollIntoView = scrolled
+    try {
+      fireEvent.click(button)
+      await waitFor(() => expect(details).toHaveAttribute('open'))
+      expect(button).toHaveAttribute('aria-expanded', 'true')
+      expect(screen.getByText('Automation details', { selector: 'summary' })).toHaveFocus()
+      const first = scrolled.mock.calls.length
+      resized.forEach((callback) => callback())
+      expect(scrolled.mock.calls.length).toBeGreaterThan(first)
+      fireEvent.wheel(window)
+      const kept = scrolled.mock.calls.length
+      resized.forEach((callback) => callback())
+      expect(scrolled.mock.calls.length).toBe(kept)
+    } finally {
+      vi.unstubAllGlobals()
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+    }
+  })
+
+  // A ResizeObserver stand-in: `resized` holds the callbacks of the observers that are still connected.
+  const keepInViewHarness = () => {
+    const resized: (() => void)[] = []
+    class Observer {
+      constructor(private callback: () => void) { resized.push(this.callback) }
+      observe() {}
+      disconnect() { const at = resized.indexOf(this.callback); if (at >= 0) resized.splice(at, 1) }
+    }
+    const scrolled = vi.fn()
+    vi.stubGlobal('ResizeObserver', Observer)
+    Element.prototype.scrollIntoView = scrolled
+    return {
+      resized, scrolled,
+      resize: () => [...resized].forEach((callback) => callback()),
+      restore: () => { vi.unstubAllGlobals(); vi.useRealTimers(); delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView },
+    }
+  }
+  const stoppedOverview = () => overviewWith({ configured_scopes: 2, enabled_scopes: 2, runtime: { ...runtime, scheduler_state: 'stopped' } })
+
+  it('keeps the summary in view for a team response that arrives after five seconds, and stops a moment after the last read', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let release!: () => void
+    const held = new Promise<Response>((resolve) => { release = () => resolve(jsonResponse(summary())) })
+    fixtureFetch((path) => {
+      if (path === 'factory/overview') return jsonResponse(stoppedOverview())
+      if (path === 'agent-teams/presets') return jsonResponse({ presets: one.presets })
+      if (/^agent-teams\/presets\/\d+\/summary$/.test(path)) return held
+      return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
+    })
+    await open()
+    const harness = keepInViewHarness()
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Automation details' }))
+      expect(screen.getByText('Automation details', { selector: 'summary' })).toHaveFocus()
+      await vi.advanceTimersByTimeAsync(6000) // longer than the old five second window, and the team summary is still pending
+      const before = harness.scrolled.mock.calls.length
+      harness.resize()
+      expect(harness.scrolled.mock.calls.length, 'a size change after six seconds still keeps the summary in view').toBeGreaterThan(before)
+      release()
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      harness.resize() // the reads have answered, the settle moment has not passed yet
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(harness.resized, 'the observer stops a moment after the last read').toHaveLength(0)
+    } finally {
+      harness.restore()
+    }
+  })
+
+  it('stops keeping the summary in view when the person scrolls, moves focus away, or closes the details', async () => {
+    for (const action of ['wheel', 'focus', 'close'] as const) {
+      cleanup()
+      resetFactoryReads()
+      serve({ ...one, overview: stoppedOverview() })
+      await open()
+      const harness = keepInViewHarness()
+      try {
+        const button = screen.getByRole('button', { name: 'Automation details' })
+        const details = screen.getByText('Automation details', { selector: 'summary' }).closest('details')!
+        fireEvent.click(button)
+        expect(harness.resized, `${action}: it keeps the summary in view after the press`).toHaveLength(1)
+        if (action === 'wheel') fireEvent.wheel(window)
+        if (action === 'focus') act(() => button.focus())
+        if (action === 'close') { details.removeAttribute('open'); fireEvent(details, new Event('toggle')) }
+        const kept = harness.scrolled.mock.calls.length
+        harness.resize()
+        expect(harness.resized, `${action}: the observer is disconnected`).toHaveLength(0)
+        expect(harness.scrolled.mock.calls.length, `${action}: a later size change does not scroll`).toBe(kept)
+      } finally {
+        harness.restore()
+      }
+    }
+  })
+
+  it('keeps recovery-only and stopped before blocked intake, and offers no button when nothing is wrong', async () => {
+    serve({ ...one, overview: overviewWith({ configured_scopes: 3, enabled_scopes: 2, paused_scopes: 0, intake_blocked_scopes: 2,
+      runtime: { ...runtime, mode: 'recovery_only' } }) })
+    await open()
+    expect(screen.getByText('Recovery-only mode.').closest('p')).toHaveTextContent('Recovery-only mode. Synth City blocks normal intake.')
+    expect(screen.queryByText(/Intake is blocked for/)).not.toBeInTheDocument()
+    cleanup()
+    resetFactoryReads()
+    serve({ ...one, overview: overviewWith({}) })
+    await open()
+    expect(screen.queryByRole('button', { name: 'Automation details' })).not.toBeInTheDocument()
+    expect(screen.getByText('Automation details').closest('details')).not.toHaveAttribute('open')
+  })
+})
+
 describe('status tiles', () => { // invariant
   it('mutes zero values and hides Unknown at zero', async () => {
     serve({
@@ -362,7 +516,7 @@ describe('Progress', () => { // invariant
   it('keeps the known work at 80% of the bar and leaves the rest to the unknown remainder', async () => {
     run({ ...unavailable, done_count: 4, under_way_count: 0, under_way: [], queued_count: 0, queued: [], campaign_status: 'active' })
     await open()
-    const bar = screen.getByRole('img')
+    const bar = within(screen.getByRole('article', { name: /Progress:/ })).getByRole('img')
     const done = bar.querySelector('span.bg-primary') as HTMLElement
     expect(done.style.width).toBe('80%')
     expect(bar).toHaveAttribute('aria-label', '4 done, 0 under way, 0 still to do, backlog unknown')
@@ -371,7 +525,7 @@ describe('Progress', () => { // invariant
   it('draws no unknown remainder when the backlog is known, and fills the whole bar', async () => {
     run()
     await open()
-    const bar = screen.getByRole('img')
+    const bar = within(screen.getByRole('article', { name: /Progress:/ })).getByRole('img')
     expect(within(bar).queryByTestId('unknown-remainder')).not.toBeInTheDocument()
     const widths = [...bar.querySelectorAll('span')].map((item) => Number.parseFloat((item as HTMLElement).style.width))
     expect(widths.reduce((sum, value) => sum + value, 0)).toBeCloseTo(100)
@@ -380,9 +534,10 @@ describe('Progress', () => { // invariant
   it('draws no bar when nothing is known and the backlog cannot be read', async () => {
     run({ ...unavailable, done_count: 0, latest_done: [], under_way_count: 0, under_way: [], queued_count: 0, queued: [], campaign_status: 'active' })
     await open()
-    expect(screen.queryByRole('img')).not.toBeInTheDocument()
-    expect(screen.getByText(/The backlog cannot be read/)).toBeInTheDocument()
-    expect(screen.getByText('backlog unknown')).toBeInTheDocument()
+    const card = screen.getByRole('article', { name: /Progress:/ })
+    expect(within(card).queryByRole('img')).not.toBeInTheDocument()
+    expect(within(card).getByText(/The backlog cannot be read/)).toBeInTheDocument()
+    expect(within(card).getByText('backlog unknown')).toBeInTheDocument()
   })
 
   // #1415: a card shows while the team's recorded campaign is active or finishing; finished ones are one line.
@@ -852,5 +1007,55 @@ describe('Campaign health on the Progress card', () => { // invariant
     const block = within(screen.getByRole('group', { name: 'Campaign health' }))
     expect(block.getByRole('note')).toHaveTextContent('could not be read')
     expect(screen.getByRole('article', { name: /Progress: / })).toHaveTextContent('Your decisions ahead')
+  })
+})
+
+// #1647 part 2: one compact row for each team. The rows say what the reads establish and never show unknown as zero.
+describe('team rows', () => { // invariant
+  it('words each team by what is known: a readable backlog, an unreadable one, no campaign, a failed read, a stale read, and attention only above 0', async () => {
+    const known = { ...emptyCampaign, done_count: 6, under_way_count: 2, queued_count: 1, not_started_count: 3 }
+    const unreadable: TeamCampaignSummary = { ...known, backlog_state: 'backlog unavailable', not_started_count: null }
+    const attention = [{ code: 'human_review' as const }, { code: 'team_idle' as const }]
+    const summaries: Record<number, AgentTeamSummary | null> = {
+      1: summary({ campaign: known, attention }),
+      2: summary({ campaign: unreadable }),
+      3: summary({ campaign: undefined }),
+      4: null,
+    }
+    let refreshFails = false
+    fixtureFetch((path) => {
+      if (path === 'factory/overview') return jsonResponse(overviewWith({}))
+      if (path === 'agent-teams/presets') {
+        return jsonResponse({ presets: [1, 2, 3, 4].map((id) => preset(id, `team-${id}`, id !== 3)) })
+      }
+      const match = /^agent-teams\/presets\/(\d+)\/summary$/.exec(path)
+      if (match) {
+        if (refreshFails && match[1] === '1') return jsonResponse({ detail: 'down' }, 503)
+        const found = summaries[Number(match[1])]
+        return found ? jsonResponse(found) : jsonResponse({ detail: 'gone' }, 500)
+      }
+      return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
+    })
+    await open()
+    const rows = within(screen.getByRole('heading', { name: 'Teams at a glance' }).closest('section')!).getAllByRole('listitem')
+    expect(rows).toHaveLength(4)
+    expect(rows[0]).toHaveTextContent('6 of 12 done · 2 under way')
+    expect(rows[0]).toHaveTextContent('2 need attention')
+    expect(rows[1]).toHaveTextContent('6 of 9 known items done · 2 under way')
+    expect(rows[1]).toHaveTextContent('backlog unknown')
+    expect(rows[1]).not.toHaveTextContent('need attention')
+    expect(rows[2]).toHaveTextContent('No active campaign')
+    expect(rows[2]).not.toHaveTextContent('need attention')
+    expect(rows[3]).toHaveTextContent('Could not be read')
+    expect(rows[3]).not.toHaveTextContent(/\d+ of \d+|need attention/)
+    expect(rows[0]).not.toHaveTextContent('out of date')
+    // A refresh that fails keeps the last good figures, and only that team's row says they may be old.
+    refreshFails = true
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await settle()
+    await settle()
+    expect(rows[0]).toHaveTextContent('6 of 12 done · 2 under way')
+    expect(rows[0]).toHaveTextContent('May be out of date')
+    expect(rows[1]).not.toHaveTextContent('out of date')
   })
 })

@@ -607,10 +607,11 @@ async def test_a_required_commit_status_places_one_gate_interval_on_the_watched_
     await _dispatch(db, item, 1, T0, current_nonce="nonce-a")
     await _watch(db, item, "nonce-a", "candidate", _at(3))
 
-    def event(number, state, created, *, observed=20, updated=None, requirement="required", pr=5, sha="candidate"):
+    def event(number, state, created, *, observed=20, updated=None, requirement="required",
+              pr=5, sha="candidate", context="ci/external"):
         return GithubCommitStatusHistory(
             repository="example/repo", scope_id=item.scope_id, pr_number=pr, head_sha=sha,
-            status_id=number, context="ci/external", state=state, required_state=requirement,
+            status_id=number, context=context, state=state, required_state=requirement,
             created_at=_at(created), updated_at=_at(updated) if updated is not None else None,
             observed_at=_at(observed),
         )
@@ -624,6 +625,8 @@ async def test_a_required_commit_status_places_one_gate_interval_on_the_watched_
         event(5, "success", 13, pr=6),
         event(6, "pending", 1, sha="different"),
         event(7, "success", 9, sha="different"),
+        event(8, "pending", 5, requirement="unknown", context="ci/unknown"),
+        event(9, "success", 10, requirement="unknown", context="ci/unknown"),
         GithubCheckRunHistory(
             repository="example/repo", scope_id=item.scope_id, pr_number=5, head_sha="candidate",
             check_run_id=3, check_name="ci/external", app_id=404, app_slug="buildbot", required=True,

@@ -16,8 +16,6 @@ export function actorText(actor: string, labels?: ActorLabels | null): string {
   return labels?.[actor] ?? `Member #${member[1]}`;
 }
 
-export const isMemberActor = (actor: string) => MEMBER.test(actor);
-
 /** V2 review (PR #1566): copied evidence names a required check and keeps its full identity, so two same-named checks
  * of a multi-repository campaign stay apart: "e2e (o/a1[github-actions]:e2e)". Any other actor reads as actorText. */
 export function actorEvidence(actor: string, labels?: ActorLabels | null): string {

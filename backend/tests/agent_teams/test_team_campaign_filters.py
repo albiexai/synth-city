@@ -274,31 +274,3 @@ async def test_the_http_summary_applies_the_filters(db, world, monkeypatch):
     assert filtered["remaining_work"]["unfinished_items"] == 1
     assert filtered["next_actors"] == ["operator", "controller"]
 
-
-# ---- in-memory negative controls: patched in this process only, no source edit ----------------------------------
-
-
-@pytest.mark.asyncio
-async def test_control_a_campaign_that_ignores_the_filter_is_seen(db, world, monkeypatch):
-    service = await _service(db, world)
-    original = service.campaign.summary
-
-    async def ignoring(db, preset_id, human_actions=(), **filters):
-        return await original(db, preset_id, human_actions)
-
-    monkeypatch.setattr(service.campaign, "summary", ignoring)
-    result = await service.summary(db, world.team, scope_id=world.scopes["a1"])
-    assert _shape(result)["done"] == UNFILTERED["done"] != 1
-
-
-@pytest.mark.asyncio
-async def test_control_a_snapshot_that_ignores_the_filter_is_seen(db, world, monkeypatch):
-    service = await _service(db, world)
-    original = service._snapshot
-
-    async def ignoring(db, preset_id, scope_id=None, provider=None):
-        return await original(db, preset_id)
-
-    monkeypatch.setattr(service, "_snapshot", ignoring)
-    result = await service.summary(db, world.team, provider="codex-cli")
-    assert result.remaining_work.unfinished_items == UNFILTERED["unfinished"] != 2

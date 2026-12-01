@@ -119,6 +119,41 @@ describe("the campaign page header", () => {
   })
 })
 
+describe("the sections", () => {
+  it("gives every section an h3 title outside its surface, and nests no card in a card", async () => {
+    open(page({ snapshot: snapshot({ time_went: timeWent() }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    const sections = [...document.querySelectorAll("section[aria-labelledby]")]
+    expect(sections.length).toBeGreaterThanOrEqual(6)
+    for (const section of sections) {
+      const title = within(section as HTMLElement).getAllByRole("heading", { level: 3 })[0]
+      expect(section.children[0].contains(title), `${title.textContent} sits in the header row`).toBe(true)
+    }
+    const nested = [...document.querySelectorAll(".bg-card")].filter((card) => card.parentElement?.closest(".bg-card"))
+    expect(nested.map((card) => card.textContent?.slice(0, 40))).toEqual([])
+  })
+})
+
+describe("the CI header", () => {
+  it("states a count only as far as the snapshot records the check history", async () => { // invariant
+    const ci = (coverage: string) => ({
+      observed_checks: metric("observed_checks", coverage === "unavailable" ? null : 0, { coverage }),
+      item_time_share: metric("ci_share", null, { coverage }), slowest_required_check: null,
+      queue_under_load: { quiet_queue_seconds: metric("quiet", null), loaded_queue_seconds: metric("loaded", null) },
+      required_checks: [], non_required_checks: [], check_outcomes: [],
+    })
+    for (const [coverage, header] of [["unavailable", "CI"], ["partial", "CI0 required checks · 0 other, as observed"], ["full", "CI0 required checks · 0 other"]]) {
+      cleanup()
+      resetFactoryReads()
+      open(page({ snapshot: snapshot({ ci: ci(coverage) }) }))
+      mount()
+      const section = await screen.findByRole("region", { name: "CI" })
+      expect(section.children[0].textContent, coverage).toBe(header)
+    }
+  })
+})
+
 describe("where the time went", () => {
   const section = () => screen.findByRole("region", { name: "Where the time went" })
   const stageRow = (name: RegExp) => screen.getByRole("row", { name })
@@ -292,6 +327,8 @@ describe("the five headline tiles", () => {
     const time = tile("Item time, dispatch to merge")
     expect(time).toHaveTextContent("38 min")
     expect(time).toHaveTextContent(/101-400 lines: unknown · delivery history missing · 0 of 1 timed/)
+    // #1571 part 3: one summary line gives each band's median or "unknown", and the details sit behind it.
+    expect(within(time).getByText("0-100 lines 38 min · 101-400 lines unknown").closest("details")).not.toHaveAttribute("open")
   })
 
   it("keeps every occupied band with its n and reason when no band has a timing", async () => { // invariant
@@ -338,6 +375,8 @@ describe("the five headline tiles", () => {
     expect(tile("Merged against scope")).toHaveTextContent(/1 closed without delivery \(partial, 2 unknown\)/)
     expect(tile("Merged against scope")).toHaveTextContent(/3 deferred(?! \()/) // a full count carries no note
     expect(tile("Waits on a decision")).toHaveTextContent(/6 h 48 min \(partial, 1 unknown\)/)
+    // The spoken name says which part is partial: the count is full, the time is not.
+    expect(screen.getByRole("group", { name: "Waits on a decision: 23 waits, 6 h 48 min, time partial" })).toBeInTheDocument()
   })
 
   it("says the wait time is unknown, with its reason, when the count is known and the duration is not", async () => { // invariant
@@ -347,6 +386,7 @@ describe("the five headline tiles", () => {
     await screen.findByRole("group", { name: "Headline" })
     expect(tile("Waits on a decision")).toHaveTextContent(/23/)
     expect(tile("Waits on a decision")).toHaveTextContent(/time unknown · wait attribution incomplete/)
+    expect(screen.getByRole("group", { name: "Waits on a decision: 23 waits, time unknown" })).toBeInTheDocument()
   })
 
   it("shows both friction tiles as unknown, never zero, for a version that has no friction section", async () => { // invariant
@@ -520,7 +560,7 @@ describe("flow and size", () => {
     expect(sizeRegion).toHaveTextContent("Median 12.5 · largest 20");
     expect(sizeRegion).toHaveTextContent("Median unknown · largest unknown");
     expect(sizeRegion).toHaveTextContent("6 · includes disabled slots");
-    expect(sizeRegion).toHaveTextContent("slot history not recorded");
+    expect(sizeRegion).toHaveTextContent("slot changes are not recorded yet");
     expect(sizeRegion).toHaveTextContent("3 · team-wide · excludes campaign asks and replies");
     expect(within(sizeRegion).getByRole("list", { name: "Agent Mail by sender role" })).toHaveTextContent("leader 3");
   });
@@ -529,9 +569,9 @@ describe("flow and size", () => {
     open(page({ source: "frozen", snapshot: snapshot({ flow: null }) }));
     mount();
     const flow = await screen.findByRole("region", { name: "Flow" });
-    expect(flow).toHaveTextContent("Unknown · flow was not recorded");
+    expect(flow).toHaveTextContent("unknown · the snapshot has no flow measures");
     expect(within(flow).queryByRole("figure")).not.toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Size" })).toHaveTextContent("Unknown · size was not recorded");
+    expect(screen.getByRole("region", { name: "Size" })).toHaveTextContent("unknown · the snapshot has no size measures");
   });
 });
 
@@ -575,10 +615,25 @@ describe("CI and friction", () => {
       agent_errors: metric("agent_errors", 2, { coverage: "partial", unknown_count: 1,
         unknown_reasons: ["blocking_audit_event_unattributed"] }),
     });
-    open(page({ source, frozen_at: source === "frozen" ? AS_OF : null, snapshot: snapshot({ ci, friction: frictionData }) }));
+    const body = page({ source, frozen_at: source === "frozen" ? AS_OF : null, snapshot: snapshot({ ci, friction: frictionData }) });
+    open(body);
+    mount();
+    const frictionRegion = within(await screen.findByRole("region", { name: "Friction" }));
+    expect(frictionRegion.getByText("0 min")).toBeInTheDocument();
+    expect(frictionRegion.getByText(/partial coverage · 1 unknown · blocking audit event unattributed/)).toBeInTheDocument();
+    expect(frictionRegion.getByRole("link", { name: "team/app#23" })).toHaveAttribute("href", "https://github.com/team/app/pull/23");
+    expect(frictionRegion.getByText("Pull request link unavailable")).toBeInTheDocument();
+    expect(frictionRegion.getAllByRole("link")).toHaveLength(1);
+    // The summary keeps the share of item time; the per-check detail is on its own page.
+    expect(within(screen.getByRole("region", { name: "CI" })).getByText("19%")).toBeInTheDocument();
+
+    // #1571 part 4: the per-check CI detail is on its own page, with the same numbers.
+    cleanup();
+    resetFactoryReads();
+    const statusLink = encodeURIComponent("team/app[commit status]:Pipeline");
+    open(body, source === "live" ? `/insights/retrospectives/41/ci?check=${statusLink}` : "/insights/retrospectives/41/ci");
     mount();
     const ciRegion = within(await screen.findByRole("region", { name: "CI" }));
-    expect(ciRegion.getByText("19%")).toBeInTheDocument();
     expect(ciRegion.getByText(/Inferred from overlapping/)).toBeInTheDocument();
     expect(ciRegion.getByText("0 min")).toBeInTheDocument();
     const requiredList = within(ciRegion.getByRole("list", { name: "Required checks" }));
@@ -586,7 +641,7 @@ describe("CI and friction", () => {
     expect(requiredList.getByText("3 min")).toBeInTheDocument();
     expect(requiredList.getByText("4 min")).toBeInTheDocument();
     if (source === "live") {
-      expect(requiredList.getByText("team/app · Commit status")).toBeInTheDocument();
+      expect(requiredList.getByText("team/app · Commit status").closest("li")).toHaveAttribute("aria-current", "true");
       expect(requiredList.getByText("5 min")).toBeInTheDocument();
     } else {
       expect(requiredList.queryByText(/Commit status/)).toBeNull();
@@ -597,20 +652,98 @@ describe("CI and friction", () => {
     expect(optionalList.getByText("Unknown", { exact: true })).toBeInTheDocument();
     expect(optionalList.getByText(/n = 0 · unavailable coverage · 8 unknown · ci does not report queue time/)).toBeInTheDocument();
     expect(within(ciRegion.getByRole("list", { name: "Check outcomes" })).getAllByText("Flaky heads")).toHaveLength(2);
+  });
 
-    const frictionRegion = within(screen.getByRole("region", { name: "Friction" }));
-    expect(frictionRegion.getByText("0 min")).toBeInTheDocument();
-    expect(frictionRegion.getByText(/partial coverage · 1 unknown · blocking audit event unattributed/)).toBeInTheDocument();
-    expect(frictionRegion.getByRole("link", { name: "team/app#23" })).toHaveAttribute("href", "https://github.com/team/app/pull/23");
-    expect(frictionRegion.getByText("Pull request link unavailable")).toBeInTheDocument();
-    expect(frictionRegion.getAllByRole("link")).toHaveLength(1);
+  // #1571 part 4: the summary on the retrospective names the flakiest check: the most flaky heads, the first on a tie.
+  // Nothing recorded is "none recorded", and records that are not complete are "unknown", never zero. A winner of an
+  // incomplete population is only the most observed so far, with its sample size and coverage.
+  type Outcome = [name: string, heads: number | null, coverage?: string];
+  it.each([
+    ["the most flaky heads", [["Alpha", 1], ["Beta", 3]], "Beta", /3 flaky heads/, false],
+    ["the first of a tie", [["Alpha", 2], ["Beta", 2]], "Alpha", /2 flaky heads/, false],
+    ["none recorded when no check has a flaky head", [["Alpha", 0], ["Beta", 0]], null, /None recorded/, false],
+    ["unknown when the counts are not recorded", [["Alpha", null], ["Beta", null]], null, /Unknown/, false],
+    ["most observed so far when another count is not recorded", [["Alpha", 2], ["Beta", null]], "Alpha", /2 flaky heads[\s\S]*n = 63 · full coverage · 1 check has no recorded count/, true],
+    ["most observed so far when the winner's own count is partial", [["Alpha", 1], ["Beta", 4, "partial"]], "Beta", /4 flaky heads[\s\S]*n = 63 · partial coverage/, true],
+  ] as [string, Outcome[], string | null, RegExp, boolean][])("names the flakiest check: %s", async (_name, flaky, expected, line, incomplete) => {
+    cleanup();
+    resetFactoryReads();
+    const outcome = ([name, heads, coverage]: Outcome) => ({
+      ...check({ check_name: name }), reruns: metric("reruns", 0), flaky_heads: metric("flaky_heads", heads, coverage ? { coverage } : {}),
+    });
+    open(page({ snapshot: snapshot({ ci: {
+      observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
+      required_checks: [], non_required_checks: [], slowest_required_check: null, check_outcomes: flaky.map(outcome),
+      item_time_share: metric("ci_item_time_share", 0.19, { counting_unit: "fraction" }),
+      queue_under_load: { quiet_queue_seconds: seconds("quiet_queue_seconds", 0), loaded_queue_seconds: seconds("loaded_queue_seconds", 0) },
+    } }) }));
+    mount();
+    const ci = await screen.findByRole("region", { name: "CI" });
+    const flakiest = within(ci).getByText("Flakiest check").parentElement!;
+    expect(flakiest).toHaveTextContent(line);
+    if (expected) expect(flakiest).toHaveTextContent(expected);
+    else expect(flakiest).not.toHaveTextContent(/Alpha|Beta/);
+    if (incomplete) expect(flakiest).toHaveTextContent("Most observed so far");
+    else expect(flakiest).not.toHaveTextContent("Most observed so far");
+  });
+
+  // #1571 part 4: a bottleneck names a check by its identity, "owner/repo[app]:name". The CI page marks exactly the checks
+  // of that identity: the name holds punctuation, two repositories can use one name, and an older bare name marks by name.
+  // Two App IDs under one identity are ambiguous: none is marked, and the page says so.
+  it.each([
+    ["a qualified identity with punctuation", "org/app[build-app]:Compile: release", ["org/app"], false, false],
+    ["the same name in the other repository", "org/web[build-app]:Compile: release", ["org/web"], false, false],
+    ["a bare older name", "Compile: release", ["org/app", "org/web"], false, false],
+    ["an identity that no check has", "org/app[other-app]:Compile: release", [], false, false],
+    ["an identity that two App IDs share", "org/app[build-app]:Compile: release", [], true, true],
+  ] as [string, string, string[], boolean, boolean][])("marks the linked required check: %s", async (_name, linked, marked, twin, ambiguous) => {
+    cleanup();
+    resetFactoryReads();
+    const required = ["org/app", "org/web", ...(twin ? ["org/app"] : [])].map((repository, index) =>
+      check({ repository, app_id: 100 + index, app_slug: "build-app", check_name: "Compile: release" }));
+    open(page({ snapshot: snapshot({ ci: {
+      observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
+      required_checks: required, non_required_checks: [], slowest_required_check: null, check_outcomes: [],
+      item_time_share: metric("ci_item_time_share", 0.19, { counting_unit: "fraction" }),
+      queue_under_load: { quiet_queue_seconds: seconds("quiet_queue_seconds", 0), loaded_queue_seconds: seconds("loaded_queue_seconds", 0) },
+    } }) }), `/insights/retrospectives/41/ci?check=${encodeURIComponent(linked)}`);
+    mount();
+    const list = await screen.findByRole("list", { name: "Required checks" });
+    const current = [...list.querySelectorAll('[aria-current="true"]')].map((item) => item.textContent ?? "");
+    expect(current).toHaveLength(marked.length);
+    marked.forEach((repository, index) => expect(current[index]).toContain(repository));
+    if (ambiguous) expect(screen.getByRole("note")).toHaveTextContent("None is marked");
+    else expect(screen.queryByRole("note")).not.toBeInTheDocument();
+  });
+
+  // #1571 part 4: a pinned snapshot has no CI page of its own, so its recorded per-check detail follows the summary, from
+  // the pinned snapshot, and it offers no link to the live page.
+  it("shows the recorded per-check CI detail of a pinned snapshot in place", async () => {
+    cleanup();
+    resetFactoryReads();
+    window.history.replaceState({}, "", "/insights/retrospectives/41?version=7");
+    const pinnedCi = {
+      observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
+      required_checks: [check({ check_name: "Pinned gate" })], non_required_checks: [], slowest_required_check: null,
+      check_outcomes: [{ ...check({ check_name: "Pinned gate" }), reruns: metric("reruns", 2), flaky_heads: metric("flaky_heads", 1) }],
+      item_time_share: metric("ci_item_time_share", 0.19, { counting_unit: "fraction" }),
+      queue_under_load: { quiet_queue_seconds: seconds("quiet_queue_seconds", 0), loaded_queue_seconds: seconds("loaded_queue_seconds", 0) },
+    };
+    fixtureFetch((requested) => requested === "factory/campaigns/41/snapshot/versions/7"
+      ? jsonResponse({ snapshot_version_id: 7, snapshot_version: 3, calculation_version: "v4.4.2", cutoff: AS_OF, snapshot: snapshot({ ci: pinnedCi }) })
+      : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }));
+    mount();
+    const detail = await screen.findByRole("region", { name: "CI checks" });
+    expect(within(within(detail).getByRole("list", { name: "Required checks" })).getByText("Pinned gate")).toBeInTheDocument();
+    expect(within(detail).getByRole("list", { name: "Check outcomes" })).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "CI" })).queryByRole("link", { name: /All CI checks/ })).not.toBeInTheDocument();
   });
 
   it("labels CI and friction unknown on a snapshot that lacks the sections", async () => { // invariant
     open(page({ source: "frozen", snapshot: snapshot({ friction: null }) }));
     mount();
-    expect(await screen.findByRole("region", { name: "CI" })).toHaveTextContent("Unknown · CI was not recorded");
-    expect(screen.getByRole("region", { name: "Friction" })).toHaveTextContent("Unknown · friction was not recorded");
+    expect(await screen.findByRole("region", { name: "CI" })).toHaveTextContent("unknown · the snapshot has no CI measures");
+    expect(screen.getByRole("region", { name: "Friction" })).toHaveTextContent("unknown · the snapshot has no friction measures");
   });
 });
 
@@ -621,7 +754,7 @@ describe("the frozen campaign page", () => {
       snapshot: snapshot({ calculation_version: "campaign-snapshot-v13", ...over }) });
   }
 
-  it("puts stored lessons in the bottlenecks position and shows both versions", async () => { // invariant
+  it("puts stored lessons at the start of Details and shows both versions", async () => { // invariant
     open(frozen(7, { lessons: {
       change_coverage: "full", timing_coverage: "partial", timing_unknown_reasons: ["merge_time_not_recorded"],
       changes: [{ at: AS_OF, source: "policy_change", fields: ["effort_limit"],
@@ -642,7 +775,8 @@ describe("the frozen campaign page", () => {
     expect(within(lessons).getByText("<b>Review the queue</b>")).toBeInTheDocument();
     expect(within(lessons).getByText("A recorded view.")).toBeInTheDocument();
     expect(within(lessons).getByText("Not received")).toBeInTheDocument();
-    expect(lessons.compareDocumentPosition(screen.getByRole("region", { name: "Flow" }))
+    // #1571 part 5: the lessons are the first section of the Details tab, before the CI summary.
+    expect(lessons.compareDocumentPosition(screen.getByRole("region", { name: "CI" }))
       & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
@@ -1039,5 +1173,87 @@ describe("the finishing campaign", () => {
     expect(unknown).toHaveTextContent("The outcome of Freeze now is unknown.")
     expect(unknown).not.toHaveTextContent(/refused|Frozen/)
     await waitFor(() => expect(fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot").length).toBeGreaterThan(reads))
+  })
+})
+
+// #1571 part 5: the page has three tabs, chosen by ?tab= in the URL. Overview is the default, and a value that is not a tab
+// opens it. A tab link keeps the other query values. A tab label carries a dot only when the snapshot's own field says
+// that something needs a look; an unknown field gives no dot.
+describe("the campaign tabs", () => {
+  const stageRow = { key: "waiting:decision:the Leader", group: "waiting", stage: "decision", actor: "the Leader", credited_seconds: 15120,
+    share: 0.27, items: 14, median_seconds: 540, small_sample: false, coverage: "full" }
+  const window = (state: string, stages: unknown[]) => ({ window: "whole_campaign", label: "Whole campaign", started_at: "2026-11-26T08:00:00",
+    as_of: AS_OF, coverage: "full", unknown_reasons: [], items: 41, credited_seconds: 55800, state, stages, largest_observed: null })
+  const bottlenecks = (state: string, stages: unknown[]) => ({ whole_campaign: window(state, stages),
+    last_four_hours: window(state, stages), minimum_share: 0.1, minimum_items: 5, new_since_last_visit: null })
+  const outcome = (heads: number | null) => ({ repository: "o/a1", app_id: 1, app_slug: "github-actions", check_name: "e2e",
+    reruns: metric("reruns", 0), flaky_heads: metric("flaky_heads", heads) })
+  const ci = (heads: number | null) => ({ observed_checks: metric("observed_checks", 4), item_time_share: metric("share", 0.1),
+    slowest_required_check: null, required_checks: [], non_required_checks: [], check_outcomes: [outcome(heads)],
+    queue_under_load: { quiet_queue_seconds: metric("quiet", 0), loaded_queue_seconds: metric("loaded", 0) } })
+
+  const BASE = "/insights/retrospectives/41"
+  type Case = [name: string, path: string, current: string, over: Record<string, unknown>, analysis: boolean, details: boolean, pageOver?: Record<string, unknown>]
+  it.each([
+    ["no tab opens Overview", BASE, "Overview", {}, false, false],
+    ["the analysis tab", `${BASE}?tab=analysis`, "Analysis", {}, false, false],
+    ["a value that is not a tab opens Overview", `${BASE}?tab=nothing`, "Overview", {}, false, false],
+    ["the details tab keeps the repository in every link", `${BASE}?tab=details&repository=o%2Fa1`, "Details", {}, false, false],
+    ["a ranked bottleneck marks Analysis", BASE, "Overview", { bottlenecks: bottlenecks("ranked", [stageRow]) }, true, false],
+    ["a ranked bottleneck on a frozen page marks nothing, as the page omits the diagnosis", BASE, "Overview", { bottlenecks: bottlenecks("ranked", [stageRow]) }, false, false,
+      { source: "frozen", frozen_at: AS_OF }],
+    ["the Finish prompt is a section of Overview", BASE, "Overview", {}, false, false, { ready_to_finish: true }],
+    ["an unknown ranking marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("unknown", []) }, false, false],
+    ["no stage above the thresholds marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("none", []) }, false, false],
+    ["a flaky check marks Details", BASE, "Overview", { ci: ci(2) }, false, true],
+    ["a check with no flaky head marks nothing", BASE, "Overview", { ci: ci(0) }, false, false],
+    ["a flaky count that is not recorded marks nothing", BASE, "Overview", { ci: ci(null) }, false, false],
+  ] as Case[])("chooses the tab from the URL and marks a tab only when the snapshot says so: %s", async (_name, path, current, over, analysis, details, pageOver) => {
+    cleanup()
+    resetFactoryReads()
+    open(page({ ...pageOver, snapshot: snapshot({ bottlenecks: null, ci: null, ...over }) }), path)
+    mount()
+    const strip = await screen.findByRole("navigation", { name: "Campaign sections" })
+    const link = (name: string) => within(strip).getByRole("link", { name: new RegExp(`^${name}`) })
+    for (const name of ["Overview", "Analysis", "Details"]) {
+      if (name === current) expect(link(name)).toHaveAttribute("aria-current", "page")
+      else expect(link(name)).not.toHaveAttribute("aria-current")
+    }
+    // The Finish prompt is the first section of Overview, not of the header that every tab shares.
+    if (pageOver?.ready_to_finish) {
+      expect(screen.getByRole("status", { name: "Ready to finish" }).closest("[data-tab]")).toHaveAttribute("data-tab", "overview")
+    }
+    const marked = (name: string) => /needs a look/.test(link(name).textContent ?? "")
+    expect([marked("Analysis"), marked("Details"), marked("Overview")]).toEqual([analysis, details, false])
+    if (path.includes("repository")) {
+      // The other query values stay, and the default tab has no tab value.
+      expect(link("Overview")).toHaveAttribute("href", `${BASE}?repository=o%2Fa1`)
+      expect(link("Analysis")).toHaveAttribute("href", `${BASE}?repository=o%2Fa1&tab=analysis`)
+    }
+  })
+
+  // The Overview says in one line how much of the campaign the recorded measures cover. No record is never "full".
+  it.each([
+    ["every measure covers the whole campaign", [{ measure: "check_runs", started_at: null, covered: true, reason: null }], "Coverage: full"],
+    ["five measures with no recorder installed are not recorded, never partial", ["check_runs", "merge_path", "rate_limit_windows", "pull_request_facts", "decision_waits"]
+      .map((measure) => ({ measure, started_at: null, covered: false, reason: "recording_not_installed" })),
+      "Coverage: not recorded — none of the 5 recorded measures has data for this snapshot"],
+    ["a mix of covered, partial and not recorded (also a recorder that began after the cutoff)", [
+      { measure: "check_runs", started_at: "2026-11-27T00:00:00", covered: false, reason: null },
+      { measure: "merge_path", started_at: null, covered: false, reason: "recording_not_installed" },
+      { measure: "rate_limit_windows", started_at: "2026-11-29T00:00:00", covered: false, reason: null },
+      { measure: "decision_waits", started_at: null, covered: true, reason: null }],
+      "Coverage: partial — 1 of 4 recorded measures covers only part of this campaign; 2 of 4 are not recorded"],
+    ["one measure that is not recorded has no data, it never says that it has", [{ measure: "check_runs", started_at: null, covered: false, reason: "recording_not_installed" }],
+      "Coverage: not recorded — the one recorded measure has no data for this snapshot"],
+    ["one measure that covers only part", [{ measure: "check_runs", started_at: "2026-11-27T00:00:00", covered: false, reason: null }],
+      "Coverage: partial — 1 of 1 recorded measure covers only part of this campaign"],
+    ["the snapshot records no coverage", [], "Coverage: unknown — the snapshot records no coverage"],
+  ] as [string, unknown[], string][])("says the coverage in one line: %s", async (_name, recorded, line) => {
+    cleanup()
+    resetFactoryReads()
+    open(page({ snapshot: snapshot({ recorded_coverage: recorded }) }))
+    mount()
+    expect(await screen.findByText(line)).toBeInTheDocument()
   })
 })
