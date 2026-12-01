@@ -559,13 +559,19 @@ async def _fingerprint(db, campaign: Campaign, *, scoped: bool = False) -> tuple
                                     .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
                                     .join(FactoryContextKey, _lifetime(campaign.team_context_key))
                                     .order_by(GithubWorkItem.id))).all())
+    # #1852 (V1 review 729): acquiring a workspace changes its row before any audit event, and the queue split reads it
+    leases = tuple((await db.execute(select(GithubWorkspace.id, GithubWorkspace.scope_id, GithubWorkspace.leased_item_id,
+                                            GithubWorkspace.leased_at, GithubWorkspace.released_at)
+                                     .join(TeamGithubScope, TeamGithubScope.id == GithubWorkspace.scope_id)
+                                     .join(FactoryContextKey, _lifetime(campaign.team_context_key))
+                                     .order_by(GithubWorkspace.id))).all())
     markers = tuple((entry.measure, entry.started_at) for entry in await upgrade.recorded_coverage(db, campaign))
     # Retiring the team ends the cache even with no repositories or work items (V1 review 6080664549).
     live = await audit.current_context_key(db, "team", campaign.preset_id) == campaign.team_context_key
     # #1246: installing the lifecycle coverage marker changes item time without any new event (V1 review 448).
     lifecycle = await audit.instrumentation_start(db)
     return (campaign.id, campaign.team_context_key, campaign.selector, campaign.status, campaign.started_at,
-            campaign.finished_at, live, events, scopes, items, markers, lifecycle, await _retro_rows(db, campaign),
+            campaign.finished_at, live, events, scopes, items, leases, markers, lifecycle, await _retro_rows(db, campaign),
             await _size_rows(db, campaign))
 
 
@@ -822,7 +828,10 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     if scope_ids:
         limits, autonomy, leases = await _queue_split_inputs(db, campaign, scope_ids, as_of)
         coverage_from = max(LEASE_AUDIT_SINCE, _naive_utc(marker)) if marker else as_of
-        split = _queue_split(split_queue(queue, collected.item_scope, limits, autonomy, leases, coverage_from, as_of))
+        measurable = [i for i in queue if i.reason in (None, "open_at_cutoff") and i.start is not None]
+        if measurable:  # V1 review 729: no measurable queue is unavailable, never four zero durations
+            split = _queue_split(split_queue(measurable, collected.item_scope, limits, autonomy, leases, coverage_from,
+                                             as_of))
     flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage,
                        queued=_queue_measure(queue, measured.gaps, split))  # merge-history gaps don't bear on it
     size = await _size(db, campaign, list(measured.members), measured.facts, coverage, as_of, gap_reasons, measured.coverage)
@@ -1308,8 +1317,8 @@ class QueuePiece:
 
 @dataclass(frozen=True)
 class _Lease:
-    item_id: int
-    start: datetime | None  # leased_at; None when the release did not record it
+    item: str  # the item lifetime's context key (V1 review 729: a deleted row keeps its ledger identity)
+    start: datetime | None  # leased_at; None when it was not recorded
     occupied_from: datetime | None  # the item's first recorded dispatch inside the lease; None when there is none
     end: datetime  # its release, or as_of while it is still held
 
@@ -1343,10 +1352,10 @@ async def _queue_split_inputs(db, campaign: Campaign, scope_ids: set[int], as_of
             limits[row.scope_id].append((at, after["max_concurrent_dispatched"]))
         if row.team_context_key == campaign.team_context_key and isinstance(after.get("autonomy_enabled"), bool):
             autonomy.append((at, after["autonomy_enabled"]))
-    spans: dict[int, list[tuple[int, datetime | None, datetime]]] = defaultdict(list)
+    spans: dict[int, list[tuple[str, datetime | None, datetime]]] = defaultdict(list)
     for row in (await db.execute(
-            select(FactoryAuditEvent.occurred_at, FactoryAuditEvent.scope_id, FactoryAuditEvent.item_id,
-                   FactoryAuditEvent.operation_id)
+            select(FactoryAuditEvent.id, FactoryAuditEvent.occurred_at, FactoryAuditEvent.scope_id,
+                   FactoryAuditEvent.item_context_key, FactoryAuditEvent.operation_id)
             .where(FactoryAuditEvent.event_kind == "workspace_release", FactoryAuditEvent.action_outcome == "applied",
                    FactoryAuditEvent.scope_id.in_(scope_ids)))).all():
         _, _, leased = (row.operation_id or "").rpartition(":leased_at:")
@@ -1355,27 +1364,31 @@ async def _queue_split_inputs(db, campaign: Campaign, scope_ids: set[int], as_of
         except ValueError:
             start = None
         if start is None or start <= as_of:
-            spans[row.scope_id].append((row.item_id, start, min(_naive_utc(row.occurred_at), as_of)))
+            spans[row.scope_id].append((row.item_context_key or f"release:{row.id}", start,
+                                        min(_naive_utc(row.occurred_at), as_of)))
+    held_keys = aliased(FactoryContextKey)
     for row in (await db.execute(
-            select(GithubWorkspace.scope_id, GithubWorkspace.leased_item_id, GithubWorkspace.leased_at)
+            select(GithubWorkspace.id, GithubWorkspace.scope_id, GithubWorkspace.leased_at, held_keys.context_key)
+            .outerjoin(held_keys, (held_keys.key_kind == "item") & (held_keys.numeric_id == GithubWorkspace.leased_item_id)
+                       & held_keys.retired_at.is_(None))
             .where(GithubWorkspace.scope_id.in_(scope_ids), GithubWorkspace.leased_item_id.is_not(None)))).all():
-        if row.leased_at is not None and _naive_utc(row.leased_at) <= as_of:
-            spans[row.scope_id].append((row.leased_item_id, _naive_utc(row.leased_at), as_of))
-    items = {item_id for scope in spans.values() for item_id, _, _ in scope if item_id is not None}
-    dispatches: dict[int, list[datetime]] = defaultdict(list)
-    if items:
+        start = _naive_utc(row.leased_at) if row.leased_at is not None else None  # V1 review 729: kept, unknown start
+        if start is None or start <= as_of:
+            spans[row.scope_id].append((row.context_key or f"workspace:{row.id}", start, as_of))
+    keys = {key for scope in spans.values() for key, _, _ in scope}
+    dispatches: dict[str, list[datetime]] = defaultdict(list)
+    if keys:
         for row in (await db.execute(
-                select(FactoryAuditEvent.item_id, FactoryAuditEvent.occurred_at)
-                .where(FactoryAuditEvent.event_kind == "work_lifecycle", FactoryAuditEvent.item_id.in_(items),
+                select(FactoryAuditEvent.item_context_key, FactoryAuditEvent.occurred_at)
+                .where(FactoryAuditEvent.event_kind == "work_lifecycle", FactoryAuditEvent.item_context_key.in_(keys),
                        FactoryAuditEvent.after_values["dispatch_status"].as_string() == "dispatched"))).all():
-            dispatches[row.item_id].append(_naive_utc(row.occurred_at))
+            dispatches[row.item_context_key].append(_naive_utc(row.occurred_at))
     leases: dict[int, list[_Lease]] = defaultdict(list)
     for scope_id, found in spans.items():
-        for item_id, start, end in found:
-            first = min((at for at in dispatches.get(item_id, ()) if start is not None and start <= at <= end),
-                        default=None)
-            leases[scope_id].append(_Lease(item_id, start, first, end))
-    return limits, sorted(autonomy), leases
+        for key, start, end in found:
+            first = min((at for at in dispatches.get(key, ()) if start is not None and start <= at <= end), default=None)
+            leases[scope_id].append(_Lease(key, start, first, end))
+    return limits, autonomy, leases  # query order: same-time events resolve by audit id (V1 review 729)
 
 
 def split_queue(queue: list[QueuedInterval], item_scope: dict[int, int], limits, autonomy, leases,
@@ -1400,18 +1413,19 @@ def split_queue(queue: list[QueuedInterval], item_scope: dict[int, int], limits,
             limit, enabled = _value_at(changes, left), _value_at(autonomy, left)
             if left < coverage_from:
                 kind, reason = "unknown", "before_lease_coverage"
-            elif any(lease.start is None for lease in held):
+            elif any(lease.start is None and left < lease.end for lease in held):  # bounded by its release
                 kind, reason = "unknown", "lease_start_not_recorded"
             elif limit is None:
                 kind, reason = "unknown", "limit_before_first_policy_change"
             elif enabled is None:
                 kind, reason = "unknown", "autonomy_before_first_policy_change"
-            elif any(lease.start <= left and right <= (lease.occupied_from or lease.end) for lease in held):
+            elif any(lease.start is not None and lease.start <= left and right <= (lease.occupied_from or lease.end)
+                     for lease in held):
                 kind, reason = "unknown", "lease_before_dispatch_record"
             elif limit == 0 or not enabled:
                 kind, reason = "paused", None
             else:
-                occupied = {lease.item_id for lease in held
+                occupied = {lease.item for lease in held
                             if lease.occupied_from is not None and lease.occupied_from <= left and right <= lease.end}
                 kind, reason = ("at_limit" if len(occupied) >= limit else "below_limit"), None
             pieces.append(QueuePiece(interval.member, left, right, kind, reason))
