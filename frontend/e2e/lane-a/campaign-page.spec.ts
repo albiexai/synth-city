@@ -4,6 +4,7 @@ import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
+import v44 from '../../tests/fixtures/campaign/v44-campaign-page.json' with { type: 'json' }
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
 // top bottlenecks with their evidence. The snapshot route is mocked. The page reads recorded data only and applies nothing.
@@ -731,4 +732,19 @@ test('@active at 390 px the tab strip and the CI page work by keyboard with visi
   await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci$/)
   await expect(page.getByRole('list', { name: 'Required checks' })).toBeVisible()
   await expectKeyboardReachable(page, page.locator('main'), 3)
+})
+
+// #1571 part 7a (#1839): at 1440x900 on the v4.4 campaign the headline tiles and the Size section are in the first screen. The
+// Recording notice stays behind the coverage line, and Enter opens it.
+test('@active at 1440 px the tiles and Size are in the first screen, and the Recording notice opens by keyboard', async ({ page }) => {
+  await open(page, 1440, 'light', v44)
+  await expect(page.getByRole('group', { name: 'Headline' })).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('heading', { name: 'Size', exact: true })).toBeInViewport({ ratio: 1 })
+  const summary = page.locator('summary', { hasText: /^Coverage: / })
+  const notice = page.getByRole('note')
+  await expect(notice).toBeHidden()
+  await summary.focus()
+  await page.keyboard.press('Enter')
+  await expect(notice).toBeVisible()
+  await expect(notice).toContainText('Recording began during this campaign')
 })
