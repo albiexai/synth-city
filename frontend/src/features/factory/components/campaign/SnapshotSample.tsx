@@ -22,7 +22,7 @@ export function SnapshotSampleValues({ sample, as: Value = "dd" }: { sample?: Sn
   return (
     <>
       <Value className="block font-semibold">{sample == null ? "Unknown" : valueText(sample)}</Value>
-      <Value className="block text-xs text-muted-foreground">
+      <Value className="block max-w-[60ch] text-xs text-muted-foreground">
         {sample == null ? "Not recorded" : (
           <>
             n = {sample.sample_count} · {sample.coverage} coverage
