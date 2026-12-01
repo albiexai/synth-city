@@ -7,9 +7,9 @@ import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
 import { ASK_ROLE, bottleneckStageLabel, stageName } from "./campaignFormat";
-import { UnrankedBottleneck } from "./CampaignMeasures";
+import { Coverage, UnrankedBottleneck } from "./CampaignMeasures";
 import { Section } from "./SectionShell";
-import { reasonsText } from "./campaignReasons";
+import { reasonsText, Unknown } from "./campaignReasons";
 import type { Verifier } from "../../useVerifiers";
 
 // #1493 (#1253 piece 4): the top bottlenecks of the live campaign page (design sections 5 and 8). The ranking and its
@@ -114,7 +114,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
           <p className="text-xs text-muted-foreground">
             median {formatDuration(stage.median_seconds)} per item
             {stage.small_sample && " · small sample"}
-            {` · coverage ${stage.coverage}`}
+            {" · coverage "}<Coverage coverage={stage.coverage} />
           </p>
         </div>
       </div>
@@ -163,12 +163,12 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
   return (
     <Section id="campaign-bottlenecks" title="Top bottlenecks">
       {section === null || window === null ? (
-        <p className="text-sm text-muted-foreground"><em>unknown</em> · {reasonsText(["snapshot_without_bottlenecks"])}</p>
+        <p className="text-sm"><Unknown reasons={["snapshot_without_bottlenecks"]} /></p>
       ) : (
         <>
           <p className="text-xs text-muted-foreground">
             {window.label}
-            {window.coverage !== "full" && ` · ${window.coverage}`}
+            {window.coverage !== "full" && <> · <Coverage coverage={window.coverage} /></>}
             {window.unknown_reasons.length > 0 && ` · ${reasonsText(window.unknown_reasons)}`}
           </p>
           <p className="text-xs text-muted-foreground">

@@ -1,5 +1,6 @@
 import type { HealthCoverage, SnapshotCheckIdentity, SnapshotCheckMeasure, SnapshotCI, SnapshotMetric } from "@/types/factory";
 import { withoutExpressions } from "../../actorNames";
+import { Unknown } from "./campaignReasons";
 import { Section } from "./SectionShell";
 import { SnapshotSample, SnapshotSampleValues } from "./SnapshotSample";
 
@@ -127,7 +128,7 @@ function checkCounts(ci: SnapshotCI): string | undefined {
 export function CampaignCI({ ci }: { ci?: SnapshotCI | null }) {
   return (
     <Section id="campaign-ci" title="CI" surface="detail" summary={ci ? checkCounts(ci) : undefined}>
-      {ci == null ? <p className="text-sm text-muted-foreground">Unknown · CI was not recorded in this snapshot.</p> : (
+      {ci == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_ci"]} /></p> : (
         <>
           <dl className={columns}>
             <SnapshotSample label="Observed check runs" sample={ci.observed_checks} />

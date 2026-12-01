@@ -9,6 +9,8 @@ import type {
 } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
+import { Coverage } from "./CampaignMeasures";
+import { reasonsText, Unknown } from "./campaignReasons";
 import { Section } from "./SectionShell";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -176,10 +178,10 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
   });
   return (
     <Section id="campaign-flow" title="Flow">
-      {flow == null ? <p className="text-sm text-muted-foreground">Unknown · flow was not recorded in this snapshot.</p> : (
+      {flow == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_flow"]} /></p> : (
         <>
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
-            <p>{flow.coverage === "unavailable" ? "Unknown" : `${flow.merges} observed merges`} · {flow.coverage} coverage</p>
+            <p>{flow.coverage === "unavailable" ? "Unknown" : `${flow.merges} observed merges`} · <Coverage coverage={flow.coverage} /> coverage</p>
             {audit && <Link className={anchor} to={`/insights/audit?${audit}#events`}>Audit log for configuration changes</Link>}
           </div>
           {flow.unknown_merges > 0 && (
@@ -188,7 +190,7 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
             </p>
           )}
           {flow.unknown_reasons.length > 0 && (
-            <p className="text-sm text-muted-foreground wrap-anywhere">{flow.unknown_reasons.join(", ").replaceAll("_", " ")}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">{reasonsText(flow.unknown_reasons)}</p>
           )}
           <Throughput flow={flow} startedAt={snapshot.started_at} asOf={snapshot.as_of} />
           <h4 className="text-sm font-semibold">Before and after each change</h4>
