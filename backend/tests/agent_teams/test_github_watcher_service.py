@@ -9,7 +9,7 @@ from unittest.mock import ANY, AsyncMock
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, event, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
@@ -722,7 +722,7 @@ async def _assert_milestone_wait_clears_when_team_admits_issue(db, monkeypatch, 
     refused_upsert = AsyncMock(return_value=False)
     monkeypatch.setattr(skipped, "_upsert_item", refused_upsert)
     await skipped.poll_scope(db, destination, client)
-    refused_upsert.assert_awaited_once_with(db, destination, issue, read_started_at=ANY)
+    refused_upsert.assert_awaited_once_with(db, destination, issue, read_started_at=ANY, deferrals={})
     assert await db.scalar(select(GithubWorkItem)) is None
     assert await _milestone_wait_titles(db) == {home.id: "V9", destination.id: "V9"}
 
@@ -931,6 +931,30 @@ async def test_repeated_poll_keeps_one_pending_code_item(db):
 
     await github_watcher_service.poll_scope(db, scope, client)
     assert (await db.scalars(select(GithubWorkItem.id))).all() == [items[0].id]
+
+    reads = {"admission": 0, "deferral": 0}
+
+    def observe_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
+        sql = " ".join(statement.lower().split())
+        if "join team_github_scopes" not in sql or "github_work_items.issue_number" not in sql:
+            return
+        if "join factory_audit_events" in sql:
+            reads["deferral"] += 1
+        elif "github_workspaces.leased_item_id" in sql:
+            reads["admission"] += 1
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", observe_statement)
+    try:
+        client = _FakeClient(labeled=[_issue(number, [scope.dispatch_label]) for number in (1, 2, 3)])
+        await github_watcher_service.poll_scope(db, scope, client)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_statement)
+
+    assert reads == {"admission": 1, "deferral": 1}
+    after = (await db.scalars(select(GithubWorkItem).order_by(GithubWorkItem.issue_number))).all()
+    assert [item.issue_number for item in after] == [1, 2, 3]
+    assert after[0].id == items[0].id
 
 
 @pytest.mark.asyncio
