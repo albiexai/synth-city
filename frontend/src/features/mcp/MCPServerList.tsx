@@ -6,7 +6,7 @@ interface MCPServerListProps {
   projectPath?: string;
   loading: boolean;
   onEdit: (server: MCPServer) => void;
-  onDelete: (name: string, scope: string) => void;
+  onDelete: (server: MCPServer) => void;
   onTestComplete: () => void;
   onViewDetail: (server: MCPServer) => void;
   onToggle: (server: MCPServer, enabled: boolean) => void;
