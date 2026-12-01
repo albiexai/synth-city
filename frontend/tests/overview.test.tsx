@@ -796,7 +796,7 @@ describe('Campaign health on the Progress card', () => { // invariant
     await open()
     const block = within(screen.getByRole('group', { name: 'Campaign health' }))
     expect(block.getByText('38 min')).toBeInTheDocument()
-    expect(block.getByText('Waiting for the Leader')).toBeInTheDocument()
+    expect(block.getByText('Waiting for the Leader (decision)')).toBeInTheDocument()
     expect(block.getByRole('link', { name: /Live retrospective/ })).toHaveAttribute('href', '/insights/retrospectives/41')
     expect(requests.filter(r => r.path === 'factory/campaigns').map(r => r.query.toString()))
       .toEqual(['limit=100&status=live'])

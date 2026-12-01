@@ -8,6 +8,7 @@ import { anchor, panel } from "../styles";
 import type { Verifier } from "../../useVerifiers";
 import { BOTTLENECK_EVIDENCE_LABEL, readAskQuestion } from "../../campaignAskEvidence";
 import type { AskRole } from "./AskDialog";
+import { ASK_ROLE, STALE_NOTICE } from "./campaignFormat";
 
 // #1475 (#1260 part 2, part 1 of the split): the agents' views of a campaign. One read-only card per asked agent shows
 // its latest ask, its reply marked as judgement, whether a newer snapshot version exists (stale), and its lesson. Unknown is never
@@ -15,9 +16,7 @@ import type { AskRole } from "./AskDialog";
 // asks that the read returned: a request that a finished campaign sealed unanswered is not in it (its outcome is in Lessons).
 
 const RANK = { leader: 0, supervisor: 1, verifier: 2 } as const;
-const title = (ask: CampaignAsk) =>
-  ask.role === "leader" ? "Leader's view" : ask.role === "supervisor" ? "Supervisor's view" : `${ask.agent_label}'s view`;
-const NAME = { leader: "Leader", supervisor: "Supervisor" } as const;
+const title = (ask: CampaignAsk) => `${ask.role === "verifier" ? ask.agent_label : ASK_ROLE[ask.role]}'s view`;
 const words = (code: string) => code.replaceAll("_", " ");
 
 /** The latest ask of each agent, ordered Leader, Supervisor, then verifiers by label. */
@@ -41,7 +40,7 @@ function Staleness({ ask }: { ask: CampaignAsk }) {
     : ask.metrics_unchanged === false ? "The recorded numbers have changed." : "The recorded numbers could not be compared.";
   return (
     <p>
-      <strong>Stale: the pinned snapshot is out of date.</strong> {compared}
+      <strong>{STALE_NOTICE}</strong> {compared}
     </p>
   );
 }
@@ -143,8 +142,8 @@ export function AgentViews({ state, onRetry, wholeCampaign, onAsk, onLesson, sup
           ) : (
             <div className="grid min-w-0 gap-3 md:grid-cols-2">
               {rows.map(({ ask, role, verifier }) => {
-                const who = role === "verifier" ? verifier?.label : NAME[role];
-                const name = role === "verifier" ? verifier?.label : `the ${NAME[role]}`;
+                const who = role === "verifier" ? verifier?.label : ASK_ROLE[role];
+                const name = role === "verifier" ? verifier?.label : `the ${ASK_ROLE[role]}`;
                 const action = onAsk && name && (role !== "supervisor" || supervisor)
                   ? <AskButton ask={ask} name={name} onClick={() => onAsk(role, verifier)} /> : undefined;
                 const lesson = ask && onLesson ? <LessonButton ask={ask} onLesson={onLesson} /> : undefined;

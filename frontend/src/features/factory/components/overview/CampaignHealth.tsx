@@ -1,44 +1,16 @@
 import { Link } from "react-router-dom";
-import type {
-  CampaignHealthResponse,
-  HealthBottleneckStage,
-  HealthCost,
-  HealthItemTimeBand,
-} from "@/types/factory";
-import { actorText, type ActorLabels } from "../../actorNames";
+import type { CampaignHealthResponse, HealthCost } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import type { ReadState } from "../../reads";
 import { RelativeTime } from "../RelativeTime";
 import { anchor } from "../styles";
-import { reasonText, reasonsText, Unknown } from "../campaign/campaignReasons";
+import { bottleneckStageLabel } from "../campaign/campaignFormat";
+import { CostDetails, ItemTimeBands, UnrankedBottleneck } from "../campaign/CampaignMeasures";
+import { reasonsText, Unknown } from "../campaign/campaignReasons";
 
 /** Where "Live retrospective" goes: the live page of the campaign that this block reads (#1494). */
 function campaignLiveLink(campaignId: number) {
   return `/insights/retrospectives/${campaignId}`;
-}
-
-function band(row: HealthItemTimeBand) {
-  const n = `n = ${row.timed}`;
-  if (row.median_seconds === null || row.timed === 0) {
-    return (
-      <li key={row.band} className="wrap-anywhere">
-        <span className="text-muted-foreground">
-          {row.band} lines: <em>unknown</em> · {reasonsText(row.unknown_reasons)}
-        </span>
-      </li>
-    );
-  }
-  return (
-    <li key={row.band} className="wrap-anywhere">
-      <strong className="text-base">{formatDuration(row.median_seconds)}</strong>{" "}
-      <span className="text-xs text-muted-foreground">median</span>
-      <span className="block text-xs text-muted-foreground">
-        {row.band} lines · p85 {row.p85_seconds === null ? "unknown" : formatDuration(row.p85_seconds)} · {n}
-        {row.small_sample && " · small sample"}
-        {row.coverage !== "full" && ` · ${row.coverage}`}
-      </span>
-    </li>
-  );
 }
 
 function ItemTime({ data }: { data: CampaignHealthResponse }) {
@@ -48,82 +20,11 @@ function ItemTime({ data }: { data: CampaignHealthResponse }) {
   if (item.timed === 0 || bands.length === 0) {
     return <Unknown reasons={item.unknown_reasons.length ? item.unknown_reasons : ["no_timed_items"]} />;
   }
-  return (
-    <>
-      <ul className="space-y-1">{bands.map(band)}</ul>
-      {item.coverage !== "full" && (
-        <span className="block text-xs text-muted-foreground">
-          {item.coverage}
-          {item.unknown_reasons.length > 0 && ` · ${reasonsText(item.unknown_reasons)}`}
-        </span>
-      )}
-    </>
-  );
-}
-
-const money = (value: number) =>
-  new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    maximumFractionDigits: value >= 100 ? 0 : 2,
-  }).format(value);
-
-/** What the cost covers, shown with the amount or without it: coverage is recorded even when the total is unknown. */
-function CostCoverage({ cost }: { cost: HealthCost }) {
-  const covers =
-    cost.members_total !== null && cost.members_known !== null
-      ? `covers ${cost.members_known} of ${cost.members_total} members`
-      : null;
-  const line = [covers, cost.prices_as_of && `prices as of ${cost.prices_as_of}`].filter(Boolean).join(" · ");
-  const unattributed = cost.unattributed;
-  return (
-    <>
-      {line && <span className="block text-xs text-muted-foreground">{line}</span>}
-      {cost.value_usd !== null && cost.reasons.length > 0 && (
-        <span className="block text-xs text-muted-foreground">{reasonsText(cost.reasons)}</span>
-      )}
-      {cost.unknown_members.map((member, index) => (
-        <span key={`${member.member}-${index}`} className="block text-xs text-muted-foreground wrap-anywhere">
-          {member.member} unknown: {reasonText(member.reason)}
-        </span>
-      ))}
-      {unattributed && (
-        <span className="block text-xs text-muted-foreground wrap-anywhere">
-          Unattributed: {unattributed.value_usd === null ? "unknown cost" : `≈ ${money(unattributed.value_usd)}`}
-          {unattributed.events !== null && ` · ${unattributed.events} usage records`}
-          {unattributed.reasons.length > 0 && ` · ${reasonsText(unattributed.reasons)}`}
-        </span>
-      )}
-    </>
-  );
+  return <ItemTimeBands item={item} headline="text-base" surface="card" />;
 }
 
 function Cost({ cost }: { cost: HealthCost }) {
-  if (cost.value_usd === null) {
-    return (
-      <>
-        <Unknown reasons={cost.reasons} />
-        <CostCoverage cost={cost} />
-      </>
-    );
-  }
-  return (
-    <>
-      <strong className="text-base">≈ {money(cost.value_usd)}</strong>{" "}
-      {cost.coverage !== "full" && (
-        <span className="rounded border px-1.5 text-xs font-medium">{cost.coverage}</span>
-      )}
-      <CostCoverage cost={cost} />
-    </>
-  );
-}
-
-/** "Waiting for the leader" or "Required check: e2e": the stage with the actor that had to act. */
-function stageLabel(stage: HealthBottleneckStage, labels?: ActorLabels) {
-  const actor = actorText(stage.actor, labels);
-  if (stage.group === "waiting") return `Waiting for ${actor}`;
-  const name = stage.stage.replaceAll("_", " ");
-  return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${actor}`;
+  return <CostDetails cost={cost} headline="text-base" surface="card" unknown={<Unknown reasons={cost.reasons} />} />;
 }
 
 function Bottleneck({ data }: { data: CampaignHealthResponse }) {
@@ -135,18 +36,9 @@ function Bottleneck({ data }: { data: CampaignHealthResponse }) {
   return (
     <>
       {top ? (
-        <strong className="text-base wrap-anywhere">{stageLabel(top, data.actor_labels)}</strong>
-      ) : window.state === "unknown" ? (
-        // An unknown ranking is not a negative result: it never says that no stage qualified (V1 review 489).
-        <span className="wrap-anywhere">
-          <strong className="text-base">Ranking unknown</strong>
-          {shown && <span className="block text-xs text-muted-foreground">Largest observed so far: {stageLabel(shown, data.actor_labels)}</span>}
-        </span>
+        <strong className="text-base wrap-anywhere">{bottleneckStageLabel(top, data.actor_labels)}</strong>
       ) : (
-        <span className="wrap-anywhere">
-          <strong className="text-base">None above the thresholds</strong>
-          {shown && <span className="block text-xs text-muted-foreground">Largest: {stageLabel(shown, data.actor_labels)}</span>}
-        </span>
+        <UnrankedBottleneck state={window.state} largest={shown} labels={data.actor_labels} />
       )}
       {shown && (
         <span className="block text-xs text-muted-foreground">

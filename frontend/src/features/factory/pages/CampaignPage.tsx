@@ -24,6 +24,7 @@ import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
+import { CAMPAIGN_STATUS, joinWithAnd } from "../components/campaign/campaignFormat";
 import { reasonText } from "../components/campaign/campaignReasons";
 import { useObservation, type ReadState } from "../reads";
 import { useOperatorKeyStored } from "@/features/agent-teams/operatorAuth";
@@ -31,7 +32,6 @@ import { readVerifiers, useVerifiers, type Verifier } from "../useVerifiers";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.
 
-const STATUS = { active: "Live", finishing: "Finishing", finished: "Finished" } as const;
 const BAD = "This campaign does not exist.";
 function Header({ data, onRefresh, picker, finish }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode; finish: boolean }) {
   const { campaign, snapshot } = data;
@@ -49,7 +49,7 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
         <div className="min-w-0 space-y-1">
           <h3 className="flex flex-wrap items-center gap-2 text-xl font-semibold wrap-anywhere">
             {campaign.selector}
-            <span className="rounded border px-2 text-xs font-medium">{STATUS[campaign.status]}</span>
+            <span className="rounded border px-2 text-xs font-medium">{CAMPAIGN_STATUS[campaign.status]}</span>
           </h3>
           <p className="text-sm text-muted-foreground">
             {campaign.team ? `Team ${campaign.team.name} · ` : ""}started {formatServerTime(campaign.started_at, { dateStyle: "medium" })}
@@ -89,15 +89,14 @@ const MEASURES: Record<string, string> = {
   pull_request_facts: "pull request facts",
   decision_waits: "waits on decisions",
 };
-const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
 const measureName = (measure: string) => MEASURES[measure] ?? measure.replaceAll("_", " ");
 
 /** "Merge path is not recorded (recording is not installed)"; with different reasons, each one after its measure. */
 function notRecorded(missing: { name: string; why: string | null }[]) {
   const verb = missing.length === 1 ? "is" : "are";
   const whys = [...new Set(missing.map((entry) => entry.why))];
-  if (whys.length === 1) return `${and(missing.map((entry) => entry.name))} ${verb} not recorded${whys[0] ? ` (${whys[0]})` : ""}`;
-  return `${and(missing.map(({ name, why }) => (why ? `${name} (${why})` : name)))} ${verb} not recorded`;
+  if (whys.length === 1) return `${joinWithAnd(missing.map((entry) => entry.name))} ${verb} not recorded${whys[0] ? ` (${whys[0]})` : ""}`;
+  return `${joinWithAnd(missing.map(({ name, why }) => (why ? `${name} (${why})` : name)))} ${verb} not recorded`;
 }
 
 /** #1565 item 15: one plain sentence that says, for the measures not recorded for all of this campaign, when their
@@ -120,7 +119,7 @@ function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
     }
   }
   const parts = [
-    began.size > 0 && `Recording began during this campaign: ${[...began].map(([at, names]) => `${and(names)} on ${at}`).join(", and ")}`,
+    began.size > 0 && `Recording began during this campaign: ${[...began].map(([at, names]) => `${joinWithAnd(names)} on ${at}`).join(", and ")}`,
     missing.length > 0 && notRecorded(missing),
   ].filter(Boolean).join("; ");
   const effect = began.size === 0 ? "show unknown" : missing.length === 0 ? "cover only the time since"

@@ -16,17 +16,14 @@ import { apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
 import { formatServerTime } from "@/lib/serverTime";
 import type { CampaignFinishingStatus, CampaignFinishingView } from "@/types/factory";
+import { ASK_ROLE, joinWithAnd } from "./campaignFormat";
 import { directorFailure } from "./CampaignFinish";
 
 // #1541 (design §7): between Finish and the freeze. The page freezes when every asked agent has answered, or at the
 // Director's time limit; the Director can Freeze now. The status is shown to everyone.
-const ROLE = { leader: "Leader", supervisor: "Supervisor", verifier: "Verifier" } as const;
 const TIME: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
 
-const names = (views: CampaignFinishingStatus["views"]) => {
-  const list = views.map((view) => view.name);
-  return list.length < 2 ? list.join("") : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
-};
+const names = (views: CampaignFinishingStatus["views"]) => joinWithAnd(views.map((view) => view.name));
 
 export function FinishingStatus({ finishing }: { finishing: CampaignFinishingStatus }) {
   const waiting = finishing.views.filter((view) => !view.answered);
@@ -45,7 +42,7 @@ export function FinishingStatus({ finishing }: { finishing: CampaignFinishingSta
       <ul aria-label="Views" className="list-disc space-y-1 pl-5">
         {finishing.views.map((view) => (
           <li key={`${view.role}:${view.name}`} className="wrap-anywhere">
-            {view.name} ({ROLE[view.role]}): {view.answered ? "answered" : "not received yet"}
+            {view.name} ({ASK_ROLE[view.role]}): {view.answered ? "answered" : "not received yet"}
           </li>
         ))}
       </ul>

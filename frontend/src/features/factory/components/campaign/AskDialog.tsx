@@ -10,12 +10,12 @@ import { ApiHttpError, apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
 import { BOTTLENECK_EVIDENCE_LABEL, formatAskQuestion } from "../../campaignAskEvidence";
 import type { Verifier } from "../../useVerifiers";
+import { ASK_ROLE } from "./campaignFormat";
 
 // #1535 (#1475 part 2), #1536: the Director asks the Leader, the Supervisor or a verifier about the whole campaign. The backend saves the
 // current snapshot as a version (the campaign itself is not frozen) and sends it, with the role's question and this
 // optional one, by Agent Mail (#1260).
 export type AskRole = "leader" | "supervisor" | "verifier";
-const NAME = { leader: "the Leader", supervisor: "the Supervisor" } as const;
 const WARNING_CODE = "campaign_ask_verifier_warning"; // the server raises it for a live verifier ask
 const LIMIT = 2000;
 export const FROZEN_ASK = "This campaign is frozen. Ask is not available.";
@@ -49,7 +49,7 @@ export function AskDialog({ campaignId, role, verifier, selectedEvidence, reposi
     current.current = { frozen, blocked };
     return () => { current.current = null; };
   }, [frozen, blocked]);
-  const target = role === "verifier" ? verifier?.label ?? "the verifier" : NAME[role];
+  const target = role === "verifier" ? verifier?.label ?? "the verifier" : `the ${ASK_ROLE[role]}`;
   const text = formatAskQuestion(question, selectedEvidence);
   const characters = Math.max(text.length, question.length);
 
