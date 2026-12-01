@@ -108,6 +108,7 @@ class TeamAttempts:
     # #1569: each item's admission (its row's creation) and its first dispatch by ``as_of``, shown or not. A row
     # without a lifetime key was never dispatched: the dispatcher allocates the key at the first dispatch
     item_created: dict[int, datetime] = field(default_factory=dict)
+    item_scope: dict[int, int] = field(default_factory=dict)  # #1852: each item's scope, for its dispatch limit
     first_dispatched: dict[int, datetime] = field(default_factory=dict)
 
 
@@ -260,6 +261,7 @@ async def collect_team_attempts(db, preset_id: int, *, campaign_start: datetime,
     out.item_identity = {row[0].id: (f"{row[1]}/{row[2]}".lower(), row[0].issue_number) for row in rows}
     keys = {row[0].id: row[3] for row in rows}
     out.item_created = {row[0].id: _naive(row[0].created_at) for row in rows}
+    out.item_scope = {row[0].id: row[0].scope_id for row in rows}
     seen = {row[0].id: (row[0].scope_id, row[0].issue_number, row[0].created_at) for row in rows}
     every: list[CollectedAttempt] = []  # shown or not: who was open when a wait began (V1 review 434)
     for row in rows:
