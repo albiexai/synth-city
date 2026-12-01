@@ -1,3 +1,4 @@
+import base64
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -16,6 +17,56 @@ from app.services.github_rate_limit_service import GithubRateLimited, GithubRate
 COMMIT_SHA = "a" * 40
 TREE_SHA = "b" * 40
 BLOB_SHA = "c" * 40
+
+
+@pytest.mark.asyncio
+async def test_pull_file_pages_must_cover_the_full_pr_without_duplicates_or_overflow():
+    pages = []
+    duplicate = False
+
+    def handler(request):
+        assert request.url.path == "/repos/o/r/pulls/23/files"
+        assert request.url.params["per_page"] == "100"
+        page = int(request.url.params["page"])
+        pages.append(page)
+        paths = range(100) if page == 1 else [0 if duplicate else 100]
+        return httpx.Response(200, json=[
+            {"filename": f"src/file{index}.c", "additions": index, "deletions": 1} for index in paths])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="fixture-pull-file-pages")
+        files = await client.list_pull_files("o", "r", 23, 101)
+        assert pages == [1, 2]
+        assert len(files) == 101 and sum(row.lines for row in files) == sum(range(1, 102))
+        with pytest.raises(GithubClientResponseError, match="above the limit"):
+            await client.list_pull_files("o", "r", 23, 3001)
+        assert pages == [1, 2]
+        duplicate = True
+        with pytest.raises(GithubClientResponseError, match="totals were invalid"):
+            await client.list_pull_files("o", "r", 23, 101)
+        with pytest.raises(GithubClientResponseError, match="incomplete"):
+            await client.list_pull_files("o", "r", 23, 102)
+
+
+@pytest.mark.asyncio
+async def test_attribute_blob_validates_the_requested_sha_and_decoded_size():
+    attributes = b"*.pb.go linguist-generated=true\n"
+    body = {"sha": BLOB_SHA, "size": len(attributes), "encoding": "base64",
+            "content": base64.encodebytes(attributes).decode()}
+
+    def handler(request):
+        assert request.url.path == f"/repos/o/r/git/blobs/{BLOB_SHA}"
+        return httpx.Response(200, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
+        client = GithubClient(http=http, token="fixture-attribute-blob")
+        assert await client.get_attribute_blob("o", "r", BLOB_SHA) == attributes
+        body["sha"] = TREE_SHA
+        with pytest.raises(GithubClientResponseError, match="blob was invalid"):
+            await client.get_attribute_blob("o", "r", BLOB_SHA)
+        body.update(sha=BLOB_SHA, size=len(attributes) + 1)
+        with pytest.raises(GithubClientResponseError, match="blob was invalid"):
+            await client.get_attribute_blob("o", "r", BLOB_SHA)
 
 
 @pytest.mark.invariant

@@ -12,6 +12,7 @@ from sqlalchemy import event, text
 from app.models.database import AgentTeamPreset, GithubWorkItem, TeamGithubScope
 from app.services import factory_audit_service as audit
 from app.services import factory_metrics_service as metrics
+from app.services.github_client import GithubClientResponseError, GithubPullFile
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_watcher_service import GithubWatcherService
 from tests.factory.test_factory_audit_metrics import (  # noqa: F401  (fixtures and helpers of the audit tests)
@@ -39,8 +40,9 @@ def _pull(number, *, repo=REPO, head_repo=None, **values):
 class _Client:
     """Answers get_pull from a table; an exception in the table is raised."""
 
-    def __init__(self, pulls=None):
+    def __init__(self, pulls=None, file_lists=None):
         self.pulls = pulls or {}
+        self.file_lists = file_lists or {}
         self.reads = []
 
     async def get_pull(self, owner, repo, number, *, token=None):
@@ -49,6 +51,11 @@ class _Client:
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    async def list_pull_files(self, owner, repo, number, changed_files):
+        if number not in self.file_lists:
+            raise GithubClientResponseError("pull files unavailable")
+        return self.file_lists[number]
 
 
 async def _start(store):
@@ -125,14 +132,20 @@ async def test_a_rolled_back_merge_leaves_nothing_due(store):
 
 # 2
 @pytest.mark.invariant
-async def test_a_due_pull_gets_one_event_with_every_value(store):
+@pytest.mark.parametrize("filtered", [True, False])
+async def test_a_due_pull_gets_one_event_with_every_value(store, filtered):
     await _start(store)
     await _merge(store, 203, 73)
-    await _poll(store, _Client())
+    files = [GithubPullFile(path, lines) for path, lines in (
+        ("pnpm-lock.yaml", 120), ("dist/generated.js", 30), ("logo.bin", 0), ("doc.pdf", 0))]
+    await _poll(store, _Client(file_lists={73: files} if filtered else {}))
     (fact,) = await _facts(store)
     assert fact["after"] == {
         "additions": 120, "deletions": 30, "changed_files": 4, "commit_count": 3,
-        "merged_by": "shared-account", "merged_by_type": "User", "merge_path": "unknown"}
+        "merged_by": "shared-account", "merged_by_type": "User", "merge_path": "unknown",
+        "size_all_lines": 150, "size_counted_lines": 0 if filtered else 150,
+        "size_excluded_lines": 150 if filtered else None, "size_filtered": filtered,
+        "size_filter_reason": None if filtered else "file_list_unavailable"}
     assert fact["snapshot"]["artifact"] == f"{REPO}/pull/73"
     assert fact["snapshot"]["attempt"] == "item:203:launch:None:revision:None"
     assert fact["fact_time"].startswith("2026-10-07 09:00:00")

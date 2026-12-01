@@ -9,6 +9,8 @@ enforce that with a read-only token rather than relying on this module.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 from dataclasses import dataclass
 import re
 from time import monotonic
@@ -49,6 +51,8 @@ _CAMPAIGN_REPOSITORY_CACHE_LIMIT = 128
 # Explicit bound for shared GitHub list pagination. Exceeding it is an
 # incomplete observation, not a complete list.
 MAX_LIST_PAGES = 10
+MAX_PULL_FILES = 3000
+MAX_ATTRIBUTE_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -63,6 +67,12 @@ class GithubTreeEntry:
     mode: str
     object_type: str
     sha: str
+
+
+@dataclass(frozen=True)
+class GithubPullFile:
+    path: str
+    lines: int
 
 
 class GithubClient:
@@ -465,6 +475,72 @@ class GithubClient:
             if self._http is None:
                 await client.aclose()
 
+    async def list_pull_files(
+        self, owner: str, repo: str, pr_number: int, changed_files: int, *, token: str | None = None,
+    ) -> list[GithubPullFile]:
+        """Only return a complete list, bounded by the aggregate count and GitHub's file limit."""
+        if type(changed_files) is not int or not 0 <= changed_files <= MAX_PULL_FILES:
+            raise GithubClientResponseError("GitHub pull file count is unavailable or above the limit")
+        endpoint = f"/repos/{owner}/{repo}/pulls/{pr_number}/files"
+        client = self._client()
+        files: dict[str, GithubPullFile] = {}
+        try:
+            for offset in range(0, changed_files, 100):
+                response = await client.get(endpoint, params={"per_page": 100, "page": offset // 100 + 1},
+                                            headers=self._headers(token))
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint=endpoint, label="pull files")
+                rows = self._json_list(response, "pull files")
+                if len(rows) != min(100, changed_files - offset):
+                    raise GithubClientResponseError("GitHub pull file list is incomplete")
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise GithubClientResponseError("GitHub pull file was invalid")
+                    path = self._git_path(row.get("filename"))
+                    additions, deletions = row.get("additions"), row.get("deletions")
+                    if path in files or any(type(value) is not int or value < 0 for value in (additions, deletions)):
+                        raise GithubClientResponseError("GitHub pull file totals were invalid")
+                    files[path] = GithubPullFile(path, additions + deletions)
+            return list(files.values())
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def get_attribute_blob(
+        self, owner: str, repo: str, sha: str, *, token: str | None = None,
+    ) -> bytes:
+        """Read a bounded regular .gitattributes blob selected from the exact head tree."""
+        requested_sha = self._git_sha(sha, "attribute blob request")
+        endpoint = f"/repos/{owner}/{repo}/git/blobs/{requested_sha}"
+        client = self._client()
+        try:
+            async with client.stream("GET", endpoint, headers=self._headers(token)) as response:
+                response.raise_for_status()
+                self._require_expected_response(response, endpoint=endpoint, label="attribute blob")
+                raw = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=8192):
+                    raw.extend(chunk)
+                    if len(raw) > 2 * MAX_ATTRIBUTE_BYTES:
+                        raise GithubClientResponseError("GitHub attribute blob response was too large")
+            return self._decode_attribute_blob(raw, requested_sha)
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    @staticmethod
+    def _decode_attribute_blob(raw: bytearray, sha: str) -> bytes:
+        try:
+            body = json.loads(raw)
+            if (not isinstance(body, dict) or body.get("sha") != sha or body.get("encoding") != "base64"
+                    or type(body.get("size")) is not int or not 0 <= body["size"] <= MAX_ATTRIBUTE_BYTES):
+                raise ValueError
+            data = base64.b64decode("".join(body["content"].split()), validate=True)
+            if len(data) != body["size"]:
+                raise ValueError
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise GithubClientResponseError("GitHub attribute blob was invalid") from None
+        return data
+
     async def get_ref(
         self,
         owner: str,
@@ -494,7 +570,7 @@ class GithubClient:
         repo: str,
         sha: str,
         *,
-        token: str,
+        token: str | None,
     ) -> GithubCommitSnapshot:
         requested_sha = self._git_sha(sha, "commit request")
         endpoint = f"/repos/{owner}/{repo}/git/commits/{requested_sha}"
@@ -604,7 +680,7 @@ class GithubClient:
         repo: str,
         tree_sha: str,
         *,
-        token: str,
+        token: str | None,
     ) -> dict[str, GithubTreeEntry]:
         requested_sha = self._git_sha(tree_sha, "tree request")
         endpoint = f"/repos/{owner}/{repo}/git/trees/{requested_sha}"

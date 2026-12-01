@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 import {
   Select,
   SelectContent,
@@ -121,6 +122,7 @@ function scopeToInput(scope: TeamGithubScope): TeamGithubScopeInput {
   return {
     repo_owner: scope.repo_owner,
     test_suites: scope.test_suites,
+    size_exclusion_globs: scope.size_exclusion_globs,
     repo_name: scope.repo_name,
     repo_path: scope.repo_path,
     dispatch_label: scope.dispatch_label,
@@ -183,6 +185,7 @@ export function ScopeDialog({
       const input: TeamGithubScopeInput = {
         ...form,
         test_suites: form.test_suites && normalizeTestSuites(form.test_suites),
+        size_exclusion_globs: form.size_exclusion_globs?.map((glob) => glob.trim()).filter(Boolean),
         max_approval_rounds: parsedLimit(numberInputs.max_approval_rounds, 'max approval rounds', 1),
         max_concurrent_dispatched: parsedLimit(numberInputs.max_concurrent_dispatched, 'max concurrent dispatched', 1),
         max_verification_retries: parsedLimit(numberInputs.max_verification_retries, 'max verification retries', 0),
@@ -203,6 +206,8 @@ export function ScopeDialog({
         const changes = Object.fromEntries(
           Object.entries(input).filter(([key, value]) => key === 'test_suites'
             ? !sameTestSuites(input.test_suites, original.test_suites)
+            : key === 'size_exclusion_globs'
+              ? JSON.stringify(input.size_exclusion_globs ?? []) !== JSON.stringify(original.size_exclusion_globs ?? [])
             : value !== original[key as keyof TeamGithubScopeInput])
         ) as TeamGithubScopeUpdate
         if (Object.keys(changes).length > 0) await onSave(changes)
@@ -402,6 +407,16 @@ export function ScopeDialog({
           <p className="text-xs text-muted-foreground md:col-span-2">Disable to pause this repo without deleting it. The team&apos;s Autonomy switch must also be on.</p>
         </div>
         <TestSuiteEditor suites={form.test_suites} onChange={(test_suites) => update({ test_suites })} disabled={saving} />
+        <div className="space-y-2">
+          <Label htmlFor="size-exclusion-globs">Retrospective size exclusions</Label>
+          <Textarea id="size-exclusion-globs" aria-describedby="size-exclusion-hint"
+            value={form.size_exclusion_globs?.join('\n') ?? ''}
+            onChange={(event) => update({ size_exclusion_globs: event.target.value.split('\n') })}
+            disabled={saving} />
+          <p id="size-exclusion-hint" className="text-sm text-muted-foreground">
+            Add one relative glob per line, such as <code>subprojects/**</code>.
+          </p>
+        </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(null)}>Cancel</Button>
           <Button

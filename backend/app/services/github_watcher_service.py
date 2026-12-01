@@ -971,8 +971,11 @@ class GithubWatcherService:
         and a later poll reads it again. The rotation is per process; the due list is durable.
         """
         from app.services import factory_audit_service as _audit
+        from app.services.github_pr_size import observe_pull_size
 
         scope_id, owner, name = scope.id, scope.repo_owner, scope.repo_name
+        globs = scope.size_exclusion_globs or []
+        attribute_cache: dict[tuple[str, str, str], bytes] = {}
         repository = f"{owner}/{name}"
         # Only the repository the scope watches now can be read for a pull request.
         batch = await _audit.due_pull_facts(
@@ -988,8 +991,12 @@ class GithubWatcherService:
             try:
                 pull = await client.get_pull(owner, name, number)
                 if await self._pull_is_merged_here(db, pull, number, scope_id, due.scope_context_key, repository):
-                    await _audit.record_pull_request_facts(db, scope_id=scope_id, due=due, pull=pull)
                     await db.commit()
+                    line_size = await observe_pull_size(client, owner, name, pull, globs, attribute_cache=attribute_cache)
+                    if await self._pull_is_merged_here(db, pull, number, scope_id, due.scope_context_key, repository):
+                        await _audit.record_pull_request_facts(db, scope_id=scope_id, due=due, pull=pull,
+                                                               line_size=line_size)
+                        await db.commit()
             except GithubRateLimited:
                 logger.info("Pull request facts wait for the GitHub quota of scope %s", scope_id)
                 break
