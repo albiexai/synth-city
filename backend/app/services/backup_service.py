@@ -144,19 +144,16 @@ class RestoreRoot:
 _ACCESS_ACL = "system.posix_acl_access"
 
 
-def _read_access_acl(dir_fd: int, name: str) -> Optional[bytes]:
-    """The existing file's POSIX access ACL, or None when it has none or the platform has no ACLs."""
+def _read_access_acl_fd(fd: int) -> Optional[bytes]:
+    """The open file's POSIX access ACL, or None when it has none or the platform has no ACLs."""
     if not hasattr(os, "getxattr"):
         return None
-    fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
     try:
         return os.getxattr(fd, _ACCESS_ACL)
     except OSError as exc:
         if exc.errno in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA), errno.ENOTSUP, errno.EOPNOTSUPP):
             return None
         raise
-    finally:
-        os.close(fd)
 
 
 def _set_access_acl(fd: int, acl: Optional[bytes]) -> None:
@@ -197,29 +194,40 @@ def _write_member(root: RestoreRoot, destination: Path, data: bytes) -> None:
             os.close(fd)
             fd = child
         name = relative.parts[-1]
+        # One consistent read of the existing file: open it once with no-follow, then take its stat and its ACL from
+        # that handle, so a concurrent save cannot mix two inodes' metadata (#1739 V1 review). A link or a
+        # non-regular entry is treated as absent: the new file is private.
+        mode, owner, acl = 0o600, None, None
         try:
-            existing = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            old = os.open(name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
         except FileNotFoundError:
-            existing = None
-        acl = None
-        if existing is not None and stat.S_ISREG(existing.st_mode):
-            mode, owner = existing.st_mode & 0o777, (existing.st_uid, existing.st_gid)
-            acl = _read_access_acl(fd, name)
-        else:
-            mode, owner = 0o600, None
+            old = None
+        except OSError as exc:
+            if exc.errno != errno.ELOOP:
+                raise
+            old = None
+        if old is not None:
+            try:
+                existing = os.fstat(old)
+                if stat.S_ISREG(existing.st_mode):
+                    mode, owner = existing.st_mode & 0o777, (existing.st_uid, existing.st_gid)
+                    acl = _read_access_acl_fd(old)
+            finally:
+                os.close(old)
         temporary = f".{name}.synth-city-restore-{os.getpid()}-{os.urandom(4).hex()}"
         out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600, dir_fd=fd)
         try:
             with os.fdopen(out, "wb") as handle:
+                # While the file is still private (created 0600, so an inherited default ACL is masked to nothing),
+                # give it exactly the old access ACL, or none. Then owner and group, then the ordinary mode bits, which
+                # with an ACL only restate the old mask. No step grants more than the original policy (#1739 V1 review).
+                # A failure keeps the original file and reports the member as skipped.
+                _set_access_acl(handle.fileno(), acl)
                 if owner is not None:
                     current = os.fstat(handle.fileno())
                     if (current.st_uid, current.st_gid) != owner:
-                        os.fchown(handle.fileno(), *owner)  # PermissionError: the original is kept (below)
+                        os.fchown(handle.fileno(), *owner)
                 os.fchmod(handle.fileno(), mode)
-                # The replacement gets exactly the old access ACL, or none: an ACL inherited from the folder's
-                # default could grant named users or groups more than before (#1739 V1 review). A failure keeps the
-                # original file and reports the member as skipped.
-                _set_access_acl(handle.fileno(), acl)
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
