@@ -13,6 +13,7 @@ from app.models.database import (
 )
 from app.models.factory_schemas import RuntimeObservation
 from app.services import factory_projection_service as projection
+from app.services import shared_read_cache as cache_module
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_verification_service import github_verification_service
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response
@@ -23,6 +24,8 @@ PRIVATE = "synthetic-private-forbidden"
 
 
 async def test_runtime_intake_polling_partitions(factory_client, factory_store, monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(cache_module, "monotonic", lambda: now)
     cases: list[tuple[
         Literal["normal", "recovery_only", "unknown"],
         Literal["running", "stopped", "unknown"],
@@ -35,6 +38,7 @@ async def test_runtime_intake_polling_partitions(factory_client, factory_store, 
         ("normal", "running", False, "job_not_scheduled", "blocked"),
     ]
     for mode, state, jobs, reason, intake_state in cases:
+        now += cache_module.READ_TTL_SECONDS
         snapshot = projection.RuntimeSnapshot(RuntimeObservation(mode=mode, scheduler_state=state,
             observed_at=NOW - timedelta(seconds=1), reason_code=None), factory_store.runtime.job_ids if jobs else frozenset())
         monkeypatch.setattr(projection, "observe_runtime", lambda: snapshot)
@@ -65,6 +69,7 @@ async def test_runtime_intake_polling_partitions(factory_client, factory_store, 
     async with factory_store.maker() as db:
         await db.execute(update(AgentTeamPreset).values(autonomy_enabled=False))
         await db.commit()
+    now += cache_module.READ_TTL_SECONDS
     automation = (await factory_client.get("/api/v1/factory/overview")).json()["automation"]
     repos = (await factory_client.get("/api/v1/factory/repositories")).json()["repositories"]
     assert automation["paused_scopes"] == automation["intake_blocked_scopes"] == len(repos) == 3
@@ -161,13 +166,16 @@ async def _session_view(factory_client, factory_store, condition):
 
 
 @pytest.mark.invariant
-async def test_session_links_require_exact_verified_association(factory_client, factory_store):
+async def test_session_links_require_exact_verified_association(factory_client, factory_store, monkeypatch):
     ids = factory_store.ids
+    now = 0.0
+    monkeypatch.setattr(cache_module, "monotonic", lambda: now)
     cases = {
         "verified": "bound", "duplicate": "ambiguous", "offline": "offline",
         "stale_pid": "unknown", "mismatched_pane": "unknown", "retired_pane": "unknown",
     }
     for condition, expected in cases.items():
+        now += cache_module.READ_TTL_SECONDS
         body = await _session_view(factory_client, factory_store, condition)
         assert body["session"]["state"] == expected
         if expected == "bound":

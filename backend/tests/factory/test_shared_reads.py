@@ -4,15 +4,20 @@ import asyncio
 from contextvars import ContextVar
 
 import pytest
-from fastapi import Header
-from sqlalchemy import update
+from fastapi import Depends, Header
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import factory_read_visibility
+from app.config import settings
+from app.database import get_db
 from app.main import app
-from app.models.database import GithubWorkItem
+from app.models.database import GithubWorkItem, MailAgentSession
 from app.services import factory_projection_service as projection
 from app.services import shared_read_cache as cache_module
+from app.services.agent_mail_service import agent_mail_service
 from app.services.github_operator_attention_service import github_operator_attention_service
+from app.utils import peer_process
 
 
 pytestmark = pytest.mark.asyncio
@@ -60,33 +65,60 @@ async def test_equivalent_work_reads_fly_once_and_honor_conditional_requests(fac
     assert page.status_code == 200 and page.content != body and calls == 2
 
 
-async def test_shared_results_separate_verified_visibility(factory_client, monkeypatch):
-    # Model two valid views at the projection boundary without exposing a production private field.
-    current = ContextVar("test_visibility")
+async def test_shared_results_separate_verified_visibility(factory_client, factory_store, monkeypatch):
+    operator_token = "synthetic-factory-operator"
+    session_views = {"synthetic-session-a": "member A view", "synthetic-session-b": "member B view"}
+    panes = set()
+    async with factory_store.maker() as db:
+        for token, slot_id in zip(session_views, factory_store.ids.owners, strict=True):
+            session = await db.scalar(select(MailAgentSession).where(MailAgentSession.team_slot_id == slot_id))
+            session.capability_token_hash = agent_mail_service.hash_capability_token(token)
+            panes.add((session.bound_pane_pid, session.bound_pane_proc_start))
+        await db.commit()
+
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    monkeypatch.setattr(peer_process, "pane_is_alive", lambda pid, start: (pid, start) in panes)
+    monkeypatch.setattr(cache_module, "monotonic", lambda: 0.0)
+    current_view = ContextVar("test_view")
     original = projection.work_list
+    computations = 0
 
     async def load(*args):
+        nonlocal computations
+        computations += 1
         value = await original(*args)
-        if current.get() == ("operator",):
-            row = value.items[0]
-            item = row.item.model_copy(update={"issue_title": "synthetic operator-only view"})
-            value = value.model_copy(update={"items": [row.model_copy(update={"item": item}), *value.items[1:]]})
-        return value
+        row = value.items[0]
+        item = row.item.model_copy(update={"issue_title": current_view.get()})
+        return value.model_copy(update={"items": [row.model_copy(update={"item": item}), *value.items[1:]]})
 
-    # A wrapper calls the original credential resolution and records its actual decision.
-    async def partition(token: str | None = Header(None, alias="X-Synth-City-Operator-Token")):
-        visibility = await factory_read_visibility(token, None, None)
-        current.set(visibility)
-        return visibility
+    async def partition(
+        operator: str | None = Header(None, alias="X-Synth-City-Operator-Token"),
+        session: str | None = Header(None, alias="X-Synth-City-Session-Token"),
+        db: AsyncSession = Depends(get_db),
+    ):
+        # Model fixture views independently of the cache key returned by the real dependency.
+        current_view.set("operator view" if operator == operator_token else session_views.get(session, "public view"))
+        return await factory_read_visibility(operator, session, db)
 
     monkeypatch.setitem(app.dependency_overrides, factory_read_visibility, partition)
     monkeypatch.setattr(projection, "work_list", load)
-    operator = await factory_client.get(WORK_ITEMS, headers={"X-Synth-City-Operator-Token": "synthetic-factory-operator"})
-    assert operator.status_code == 200 and "synthetic operator-only view" in operator.text
-    for token in ({}, {"X-Synth-City-Operator-Token": "synthetic-invalid-token"}):
-        public = await factory_client.get(WORK_ITEMS, headers=token | {"If-None-Match": operator.headers["etag"]})
-        assert public.status_code == 200 and "synthetic operator-only view" not in public.text
-        assert public.headers["etag"] != operator.headers["etag"]
+    requests = [({"X-Synth-City-Operator-Token": operator_token}, "operator view")]
+    requests += [({"X-Synth-City-Session-Token": token}, view) for token, view in session_views.items()]
+    requests.append(({}, "public view"))
+    tags = []
+    for credentials, view in requests:
+        response = await factory_client.get(WORK_ITEMS, headers=credentials)
+        assert response.status_code == 200
+        assert response.json()["items"][0]["item"]["issue_title"] == view
+        assert response.headers["etag"] not in tags
+        tags.append(response.headers["etag"])
+
+    for header in ("X-Synth-City-Operator-Token", "X-Synth-City-Session-Token"):
+        response = await factory_client.get(WORK_ITEMS, headers={header: "synthetic-invalid-token"})
+        assert response.status_code == 200
+        assert response.json()["items"][0]["item"]["issue_title"] == "public view"
+        assert response.headers["etag"] == tags[-1]
+    assert computations == len(requests), "Invalid credentials must reuse the public cache entry."
 
 
 async def test_shared_results_expire_five_seconds_after_the_read(factory_client, factory_store, monkeypatch):
