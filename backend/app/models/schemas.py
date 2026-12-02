@@ -3035,6 +3035,18 @@ _VerifierRole = Annotated[str, AfterValidator(_normalize_verifier_role), Field(m
 _VerifierRoles = Annotated[list[_VerifierRole], Field(max_length=32), AfterValidator(lambda roles: sorted(set(roles)))]
 
 
+def _validate_size_exclusion_globs(values: list[str]) -> list[str]:
+    globs = [value.strip() for value in values]
+    if any(not glob or len(glob) > 255 or "\\" in glob or ":" in glob or glob.startswith("!")
+           or any(ord(char) < 32 or ord(char) == 127 for char in glob)
+           or any(part in {"", ".", ".."} for part in glob.split("/")) for glob in globs):
+        raise ValueError("Use relative exclusion globs without path traversal.")
+    return list(dict.fromkeys(globs))
+
+
+_SizeExclusionGlobs = Annotated[list[str], Field(max_length=32), AfterValidator(_validate_size_exclusion_globs)]
+
+
 class TeamGithubScopeSafetyBounds(BaseModel):
     continuation_allowed_reasons: _ContinuationReasons | None = None
     verifier_roles: _VerifierRoles | None = None
@@ -3130,6 +3142,7 @@ class TeamGithubScopeCreate(BaseModel):
     repo_path: str
     test_suites: RepositoryTestSuites = Field(default_factory=list)
     review_causes: ReviewCauseList | None = None
+    size_exclusion_globs: _SizeExclusionGlobs = Field(default_factory=list)
     dispatch_label: str = "albiex-synth-city-ready"
     design_label: str = "albiex-synth-city-design"
     design_review: GithubDesignReviewSettings = Field(default_factory=GithubDesignReviewSettings)
@@ -3163,6 +3176,7 @@ class TeamGithubScopeUpdate(BaseModel):
     repo_path: Optional[str] = None
     test_suites: RepositoryTestSuites = Field(default_factory=list)
     review_causes: ReviewCauseList | None = None
+    size_exclusion_globs: _SizeExclusionGlobs = Field(default_factory=list)
     dispatch_label: Optional[str] = None
     design_label: Optional[str] = None
     design_review: GithubDesignReviewSettings | None = None
@@ -3242,6 +3256,7 @@ class TeamGithubScopeResponse(TeamGithubScopeSafetyBounds):
     repo_path: str
     test_suites: RepositoryTestSuites = Field(default_factory=list)
     review_causes: list[str] = Field(default_factory=lambda: list(DEFAULT_REVIEW_CAUSES))
+    size_exclusion_globs: _SizeExclusionGlobs = Field(default_factory=list)
     dispatch_label: str
     design_label: str
     design_review: GithubDesignReviewSettings = Field(default_factory=GithubDesignReviewSettings)

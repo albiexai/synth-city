@@ -514,6 +514,7 @@ def _scope_response(
         test_suites=scope.test_suites or [],
         review_causes=effective_review_causes(scope),
         design_review=GithubDesignReviewSettings.model_validate(scope.design_review or {}),
+        size_exclusion_globs=scope.size_exclusion_globs or [],
         delivery_policy_revision=scope.delivery_policy_revision,
         github_auth_mode=scope.github_auth_mode,
         github_auth_configured=_scope_auth_configured(scope),
@@ -739,7 +740,7 @@ _SCOPE_CONFIGURATION_FIELDS = (
     *TeamGithubScopeSafetyBounds.model_fields,
     "merge_check_wait_minutes", "effort_extension_cap_minutes", "effort_extension_cap_percent",
     "preset_id", "repo_owner", "repo_name", "repo_path", "dispatch_label", "design_label", "design_review",
-    "merge_policy", "review_hold_label", "test_suites", "review_causes", "max_approval_rounds",
+    "merge_policy", "review_hold_label", "test_suites", "review_causes", "size_exclusion_globs", "max_approval_rounds",
     "max_concurrent_dispatched", "max_verification_retries",
     "max_auto_merges_per_day", "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "base_ref",
     "builds_out_of_tree", "build_dir_template",
@@ -849,6 +850,8 @@ def _apply_scope_create(
         scope.review_causes = request.review_causes
     if "design_review" in request.model_fields_set:
         scope.design_review = request.design_review.model_dump(mode="json") if request.design_review else None
+    if "size_exclusion_globs" in request.model_fields_set:
+        scope.size_exclusion_globs = request.size_exclusion_globs
     if "review_hold_label" in request.model_fields_set:
         scope.review_hold_label = (
             _clean_label(request.review_hold_label, "Review hold label")
