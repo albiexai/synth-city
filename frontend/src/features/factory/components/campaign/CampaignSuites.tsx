@@ -20,6 +20,7 @@ const BAND_ORDER = ["below 0", "0", "1–5", "6–20", "over 20"];
 const pullNumber = (url: string) => `#${url.split("/").pop()}`;
 // #1889: minutes with one decimal. A time that is not recorded is Unknown, never 0.
 const minutes = (seconds: number | null | undefined) => (seconds == null ? "Unknown" : (seconds / 60).toFixed(1));
+const runs = (window: RuntimeSummary) => `${window.n}${window.unknown > 0 ? ` (${window.unknown} unknown)` : ""}`;
 const pair = (first: number | null | undefined, last: number | null | undefined) => `${minutes(first)} → ${minutes(last)}`;
 
 /** The CI time of a suite job in the first and the last two days, in minutes. Absent in a snapshot from before it was recorded. */
@@ -27,8 +28,8 @@ function CiTime({ first, last }: { first?: RuntimeSummary; last?: RuntimeSummary
   if (!first || !last) return null;
   return (
     <p className="text-xs text-muted-foreground">
-      CI time in minutes: median {pair(first.median_seconds, last.median_seconds)} · p85 {pair(first.p85_seconds, last.p85_seconds)}
-      {" "}· runs {first.n} → {last.n}
+      CI time in minutes, first two days → last two days, from the suite job's runs: median {pair(first.median_seconds, last.median_seconds)}
+      {" "}· p85 {pair(first.p85_seconds, last.p85_seconds)} · measured runs {runs(first)} → {runs(last)}
     </p>
   );
 }
@@ -163,8 +164,11 @@ function Repository({ row, team }: { row: RepositoryGrowth; team: number | null 
 
 /** Net tests per 100 changed lines, per unit. Unknown when no pull request has both a count and its changed lines. */
 function netTests(pulls: PullGrowthSummary[]) {
-  return pulls.filter((summary) => summary.net_tests_per_100_lines != null)
-    .map((summary) => `${summary.net_tests_per_100_lines!.toFixed(1)} net ${UNIT[summary.unit]} per 100 changed lines`);
+  return pulls.filter((summary) => summary.net_tests_per_100_lines != null).map((summary) => {
+    const rated = summary.pulls_with_changed_lines;
+    const sample = rated === undefined ? "" : ` (from ${rated} of ${summary.expected_pulls} merged pull requests)`;
+    return `${summary.net_tests_per_100_lines!.toFixed(1)} net ${UNIT[summary.unit]} per 100 changed lines${sample}`;
+  });
 }
 
 /** Growth against value (#1889): net tests per 100 changed lines beside the review rounds per item. Rounds are Unknown, never 0. */
@@ -174,7 +178,10 @@ function ValueLine({ pulls, reviews }: { pulls: PullGrowthSummary[]; reviews?: S
   return (
     <div role="group" aria-label="Growth against value" className="space-y-1 text-sm">
       <p>{lines.length > 0 ? lines.join(" · ") : "Net tests per 100 changed lines: Unknown"}</p>
-      <p>{median === null ? "Review rounds per item: Unknown" : `Median ${median} review ${median === 1 ? "round" : "rounds"} per item`}</p>
+      <p>
+        {median === null ? "Review rounds per item: Unknown"
+          : `Median ${median} review ${median === 1 ? "round" : "rounds"} per item (${reviews?.overall.items ?? 0} items measured)`}
+      </p>
     </div>
   );
 }
@@ -226,7 +233,9 @@ export function CampaignSuites({ growth, team, version, reviews }: {
               {growth.repositories_with_counts} of {growth.expected_repositories} repositories have counts
             </p>
           </Totals>
-          <ValueLine pulls={growth.pulls} reviews={reviews} />
+          {(reviews != null || growth.pulls.some((summary) => summary.net_tests_per_100_lines !== undefined)) && (
+            <ValueLine pulls={growth.pulls} reviews={reviews} />
+          )}
           {growth.repositories.map((row) => <Repository key={row.repository} row={row} team={team} />)}
         </>
       )}

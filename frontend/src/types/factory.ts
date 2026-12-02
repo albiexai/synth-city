@@ -521,6 +521,7 @@ export type PullGrowthSummary = {
   known_pulls: number;
   expected_pulls: number;
   net_tests_per_100_lines?: number | null;
+  pulls_with_changed_lines?: number; // the pull requests that have both a count and their changed lines
 };
 export type RepositoryGrowth = {
   repository: string;

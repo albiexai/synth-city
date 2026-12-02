@@ -80,18 +80,18 @@ describe("the test growth of the CI page", () => {
   it("shows each suite's CI time in the first and the last two days with the number of runs, and Unknown when no run had tests", () => {
     const repository = within(render4a(growth.synth_city)).getByRole("group", { name: "albiexai/synth-city" });
     const [backend, , e2e] = within(repository).getAllByRole("listitem").filter((item) => item.querySelector("h5"));
-    expect(backend).toHaveTextContent("CI time in minutes: median 9.2 → 12.6 · p85 10.0 → 14.0 · runs 20 → 18");
-    expect(e2e).toHaveTextContent("CI time in minutes: median 7.0 → Unknown · p85 8.0 → Unknown · runs 12 → 0");
+    expect(backend).toHaveTextContent("CI time in minutes, first two days → last two days, from the suite job's runs: median 9.2 → 12.6 · p85 10.0 → 14.0 · measured runs 20 → 18");
+    expect(e2e).toHaveTextContent("CI time in minutes, first two days → last two days, from the suite job's runs: median 7.0 → Unknown · p85 8.0 → Unknown · measured runs 12 → 0 (3 unknown)");
     expect(repository).toHaveTextContent("Only runs with at least one test count");
   });
 
   it.each([
-    ["with review rounds", rounds(1), "median 1 review round per item"],
+    ["with review rounds", rounds(1), "median 1 review round per item \\(40 items measured\\)"],
     ["without review rounds", null, "review rounds per item: Unknown"],
   ])("shows net tests per 100 changed lines beside the review rounds, %s", (_name, reviews, text) => {
     const section = render4a(growth.synth_city, undefined, 2, { reviews });
     const value = within(section).getByRole("group", { name: "Growth against value" });
-    expect(value).toHaveTextContent("11.8 net test definitions per 100 changed lines");
+    expect(value).toHaveTextContent("11.8 net test definitions per 100 changed lines (from 124 of 124 merged pull requests)");
     expect(value).toHaveTextContent(new RegExp(text, "i"));
   });
 
@@ -109,8 +109,10 @@ describe("the test growth of the CI page", () => {
   it("renders a snapshot from before the runtime fields as before: sizes, no CI time line", () => {
     const old = structuredClone(growth.synth_city);
     for (const suite of old.repositories[0].suites as Record<string, unknown>[]) { delete suite.first_two_days; delete suite.last_two_days; }
+    for (const summary of [...old.pulls, ...old.repositories[0].pulls] as Record<string, unknown>[]) { delete summary.net_tests_per_100_lines; delete summary.pulls_with_changed_lines; }
     const repository = within(render4a(old)).getByRole("group", { name: "albiexai/synth-city" });
     expect(repository).toHaveTextContent("4,360 → 5,677 test definitions");
     expect(repository).not.toHaveTextContent("CI time");
+    expect(screen.queryByRole("group", { name: "Growth against value" })).toBeNull();
   });
 });
