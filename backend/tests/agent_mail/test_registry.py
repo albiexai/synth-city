@@ -10,6 +10,7 @@ from sqlalchemy import select
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
+    FactoryAuditEvent,
     MailAgentSession,
     MailMessage,
     MailWakeAttempt,
@@ -154,6 +155,28 @@ async def test_second_session_same_repo_reuses_member(db, svc, tmp_path):
     )
     assert m1.id == m2.id
     assert s2.session_key == "mcp:abc"
+
+
+@pytest.mark.asyncio
+async def test_slot_member_change_is_once_per_durable_binding(db, svc, tmp_path):
+    cwd = tmp_path / "r"
+    cwd.mkdir()
+    preset, slot = await _slot(db, str(cwd), "Owner")
+    request = MailAgentRegisterRequest(
+        source="mcp", provider="codex-cli", cwd=str(cwd), session_key="mcp:first",
+        team_preset_id=preset.id, team_slot_id=slot.id,
+    )
+    first, _ = await svc.register_session(db, request)
+    repeated, _ = await svc.register_session(db, request)
+    restarted, _ = await svc.register_session(db, request.model_copy(update={"session_key": "mcp:second"}))
+    await svc.register_session(db, _register(str(cwd), session_key="outside"))
+    assert first.id == repeated.id == restarted.id
+    events = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "slot_change"))).all()
+    assert len(events) == 1
+    assert (events[0].before_values, events[0].after_values) == (
+        {"slot_member_id": None}, {"slot_member_id": first.id})
+    assert events[0].team_slot_id == slot.id
+    assert events[0].actor_session_id is None
 
 
 @pytest.mark.asyncio

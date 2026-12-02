@@ -14,6 +14,8 @@ type Draft = {
   selectors: string[]
   selector: string
   startedAt: string
+  firstDispatchAt?: string
+  selectedDispatchAt?: string
   confirmation: string
 }
 
@@ -33,7 +35,9 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
   const [busy, setBusy] = useState(false)
   const working = useRef(false)
   const optionsId = useId()
+  const timeHintId = useId()
   const team = teams.find(({ id }) => id === selectedId) ?? teams[0]
+  const offeredStart = draft?.selector.trim() === draft?.selectors[0] ? draft?.firstDispatchAt : undefined
 
   async function run(action: (token: string) => Promise<void>, write: boolean) {
     if (working.current) return
@@ -59,18 +63,21 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
 
   function open(target: Team) {
     void run(async (token) => {
-      const { selectors } = await apiClient<{ selectors: string[] }>(`agent-teams/${target.id}/campaign/start`, {
+      const { selectors, first_dispatch } = await apiClient<{
+        selectors: string[]
+        first_dispatch?: { started_at: string; source: 'dispatch_audit' | 'work_item' }
+      }>(`agent-teams/${target.id}/campaign/start`, {
         headers: operatorHeaders(token),
       })
       setDraft({ team: target, selectors, selector: selectors.length === 1 ? selectors[0] : '',
-        startedAt: localMinute(), confirmation: '' })
+        startedAt: localMinute(), firstDispatchAt: first_dispatch?.started_at, confirmation: '' })
     }, false)
   }
 
   function submit(event: FormEvent, request: Draft) {
     event.preventDefault()
     if (request.confirmation !== 'START') return
-    const started = new Date(request.startedAt)
+    const started = new Date(request.selectedDispatchAt ?? request.startedAt)
     if (!Number.isFinite(started.getTime()) || started.getTime() > Date.now()) {
       setError('Enter a start time at or before now.')
       return
@@ -79,7 +86,7 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
       await apiClient(`agent-teams/${request.team.id}/campaign`, {
         method: 'POST',
         headers: operatorHeaders(token),
-        body: JSON.stringify({ selector: request.selector.trim(), started_at: started.toISOString(),
+        body: JSON.stringify({ selector: request.selector.trim(), started_at: request.selectedDispatchAt ?? started.toISOString(),
           confirm: request.confirmation }),
       })
       setDraft(null)
@@ -118,11 +125,25 @@ export function CampaignStart({ teams, onStarted, onRefresh }: {
                   onChange={(event) => setDraft({ ...draft, selector: event.target.value })} />
                 <datalist id={optionsId}>{draft.selectors.map((selector) => <option key={selector} value={selector} />)}</datalist>
               </label>
-              <label className="grid gap-1 text-sm">
-                Start time (local)
-                <Input required type="datetime-local" max={localMinute()} value={draft.startedAt}
-                  onChange={(event) => setDraft({ ...draft, startedAt: event.target.value })} />
-              </label>
+              <div className="grid gap-1 text-sm">
+                <label className="grid gap-1">
+                  Start time (local)
+                  <Input required type="datetime-local" max={localMinute()} value={draft.startedAt}
+                    aria-describedby={timeHintId}
+                    onChange={(event) => setDraft({ ...draft, startedAt: event.target.value, selectedDispatchAt: undefined })} />
+                </label>
+                <p id={timeHintId} className="text-muted-foreground">
+                  Set this to when the team started work; you can choose a time in the past.
+                </p>
+                {offeredStart && (
+                  <div>
+                    <Button type="button" variant="outline" size="sm" disabled={busy}
+                      onClick={() => setDraft({
+                        ...draft, startedAt: localMinute(new Date(offeredStart)), selectedDispatchAt: offeredStart,
+                      })}>Use the team's first dispatch</Button>
+                  </div>
+                )}
+              </div>
               <label className="grid gap-1 text-sm">
                 Type START to confirm
                 <Input autoComplete="off" value={draft.confirmation}

@@ -41,9 +41,13 @@ export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
             <Measure name="Lines changed per PR" measure={size.lines} />
             <Measure name="Files changed per PR" measure={size.files} />
             <div>
-              <dt className="font-medium">Model and member changes</dt>
-              <dd>{size.model_changes ?? "Unknown"} model · {size.member_changes ?? "unknown"} member</dd>
-              {(size.model_changes === null || size.member_changes === null) && (
+              <dt className="font-medium">Slot changes</dt>
+              <dd>
+                {size.model_changes ?? "Unknown"} model
+                {size.harness_changes != null && <> · {size.harness_changes} harness</>}
+                {" · "}{size.member_changes ?? "unknown"} member · team-wide
+              </dd>
+              {size.changes_reason && (
                 <dd className="text-muted-foreground wrap-anywhere">{reasonsText([size.changes_reason])}</dd>
               )}
             </div>

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -15,7 +15,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.api.v1.deps import operator_audit_actor, operator_write_context, require_operator
+from app.api.v1.deps import factory_read_visibility, operator_audit_actor, operator_write_context, require_operator
 from app.config import settings
 from app.models import factory_schemas as wire
 from app.models.database import Campaign
@@ -34,6 +34,7 @@ from app.services import factory_campaign_list_service as campaign_list_service
 from app.services import factory_projection_service as projections
 from app.services import milestone_state_service
 from app.services.retro_bottleneck_service import CampaignBottleneckResponse
+from app.services.shared_read_cache import shared_read_cache
 from app.utils.repo_utils import is_primary_github_checkout
 
 
@@ -400,25 +401,39 @@ def work_filters(
     return wire.WorkFilters(**selected.model_dump(), category=category, owner_slot_id=owner_slot_id)
 
 
+async def _shared_projection(request, db, visibility, query, model, load, *, retain=None):
+    return await shared_read_cache.response(
+        database=db.get_bind(), visibility=visibility, query=query,
+        condition=",".join(request.headers.getlist("if-none-match")), model=model, load=load, retain=retain,
+    )
+
+
 @router.get("/overview", response_model=wire.OverviewResponse)
-async def overview(selected: wire.FactoryFilters = Depends(filters), db=Depends(read_snapshot)):
-    return await projections.overview(db, selected)
+async def overview(request: Request, selected: wire.FactoryFilters = Depends(filters), db=Depends(read_snapshot),
+                   visibility: tuple = Depends(factory_read_visibility)):
+    return await _shared_projection(request, db, visibility, ("overview", *selected.model_dump().values()),
+                                    wire.OverviewResponse, lambda: projections.overview(db, selected))
 
 
 @router.get("/work-items", response_model=wire.WorkListResponse)
 async def work_items(
+    request: Request,
     selected: wire.WorkFilters = Depends(work_filters),
     limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None),
-    db=Depends(read_snapshot),
+    db=Depends(read_snapshot), visibility: tuple = Depends(factory_read_visibility),
 ):
-    return await projections.work_list(db, selected, limit, cursor)
+    query = ("work-list", *selected.model_dump().values(), limit, cursor)
+    return await _shared_projection(request, db, visibility, query, wire.WorkListResponse,
+                                    lambda: projections.work_list(db, selected, limit, cursor))
 
 
 @router.get("/work-items/{item_id}", response_model=wire.WorkDetailResponse)
-async def work_item(item_id: int, db=Depends(read_snapshot)):
+async def work_item(item_id: int, request: Request, db=Depends(read_snapshot),
+                    visibility: tuple = Depends(factory_read_visibility)):
     if not 0 < item_id < 2**63:
         raise projections.FactoryReadError("invalid_filter", 422)
-    return await projections.work_detail(db, item_id)
+    return await _shared_projection(request, db, visibility, ("work-detail", item_id), wire.WorkDetailResponse,
+                                    lambda: projections.work_detail(db, item_id))
 
 
 @router.get("/milestone-states", response_model=wire.MilestoneStatesResponse)
@@ -443,15 +458,24 @@ async def repositories(
 
 @router.get("/campaigns", response_model=campaign_list_service.CampaignListResponse)
 async def campaigns(
+    request: Request,
     selected: wire.FactoryFilters = Depends(filters),
     status: str = Query("all"),
     limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None),
-    db=Depends(read_snapshot),
+    db=Depends(read_snapshot), visibility: tuple = Depends(factory_read_visibility),
 ):
     """#1252: the campaigns list. It reads the database and the snapshot cache only, never GitHub."""
-    await projections.validate_filters(db, selected)
-    return await campaign_list_service.campaign_list(
-        db, team_id=selected.team_id, scope_id=selected.scope_id, status=status, limit=limit, cursor=cursor)
+    async def load():
+        await projections.validate_filters(db, selected)
+        return await campaign_list_service.campaign_list(
+            db, team_id=selected.team_id, scope_id=selected.scope_id, status=status, limit=limit, cursor=cursor)
+
+    try:
+        offset = int(cursor) if cursor else 0
+    except ValueError:
+        raise projections.FactoryReadError("invalid_filter", 422) from None
+    query = ("campaign-list", *selected.model_dump().values(), status, limit, offset)
+    return await _shared_projection(request, db, visibility, query, campaign_list_service.CampaignListResponse, load)
 
 
 @router.get("/campaigns/{campaign_id}/bottlenecks", response_model=CampaignBottleneckResponse)
@@ -469,14 +493,21 @@ async def campaign_bottlenecks(
 
 
 @router.get("/campaigns/{campaign_id}/health", response_model=campaign_health_service.CampaignHealthResponse)
-async def campaign_health(campaign_id: int, db=Depends(read_snapshot)):
+async def campaign_health(campaign_id: int, request: Request, db=Depends(read_snapshot),
+                          visibility: tuple = Depends(factory_read_visibility)):
     """#1256: item time, cost and the last-four-hours bottleneck for the Overview health block. Read only."""
     if not 0 < campaign_id < 2**63:
         raise projections.FactoryReadError("invalid_filter", 422)
-    campaign = await db.get(Campaign, campaign_id)
-    if campaign is None:
-        raise projections.FactoryReadError("resource_not_found", 404)
-    return await campaign_health_service.campaign_health(db, campaign, github_client)
+    async def load():
+        campaign = await db.get(Campaign, campaign_id)
+        if campaign is None:
+            raise projections.FactoryReadError("resource_not_found", 404)
+        return await campaign_health_service.campaign_health(db, campaign, github_client)
+
+    return await _shared_projection(
+        request, db, visibility, ("campaign-health", campaign_id), campaign_health_service.CampaignHealthResponse,
+        load, retain=lambda result: result.source != "building",
+    )
 
 
 @router.get("/campaigns/{campaign_id}/snapshot", response_model=campaign_page_service.CampaignPageResponse)

@@ -1,4 +1,5 @@
 """#1254 part 1: the per-repository snapshot read behind the campaign page's repository picker."""
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
@@ -58,7 +59,12 @@ async def _client_for(session):
 
 async def _read(client, campaign, repository=None):
     query = f"?repository={repository}" if repository is not None else ""
-    return await client.get(f"{PATH}/{campaign.id}/snapshot{query}")
+    async with asyncio.timeout(10):
+        while True:
+            response = await client.get(f"{PATH}/{campaign.id}/snapshot{query}")
+            if response.status_code != 200 or response.json()["source"] != "building":
+                return response
+            await asyncio.sleep(0.01)
 
 
 async def _row_evidence(db, world, github):
@@ -136,7 +142,9 @@ async def test_the_snapshot_has_attributed_repository_measurements_and_preserves
     assert frozen["snapshot"]["repository_team_wide"] == snapshot["repository_team_wide"]
 
 
-async def test_repository_rows_keep_partial_timing_and_bottleneck_evidence_local(db, world, github, client):
+async def test_repository_rows_keep_partial_timing_and_bottleneck_evidence_local(
+        db, world, github, client, monkeypatch):
+    monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0)
     campaign, launch = await _row_evidence(db, world, github)
     # One more observed attempt contributes no time to the leading stage. The
     # source recorded its merge but supplied no timestamp.

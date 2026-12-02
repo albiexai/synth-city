@@ -26,6 +26,7 @@ from app.models.database import (
     GithubMergeAttemptCoverage,
     GithubRateLimitHistoryCoverage,
     GithubRateLimitWindow,
+    GithubWorkItem,
     TeamGithubScope,
 )
 from app.services import campaign_record_service as campaigns
@@ -33,7 +34,7 @@ from app.services import campaign_snapshot_service as snapshots
 from app.services import campaign_upgrade_service as upgrade
 from app.services import factory_audit_service as audit
 from app.services.github_client import github_client
-from tests.agent_teams.test_campaign_record import FakeGithub
+from tests.agent_teams.test_campaign_record import FakeGithub, _issue
 from tests.test_audit_via import SESSION_TOKEN, _session
 
 pytestmark = pytest.mark.asyncio
@@ -115,6 +116,95 @@ async def _finish_previous(db, team):
     campaign.status = "finished"
     campaign.finished_at = T0 + timedelta(minutes=30)
     await db.commit()
+
+
+async def _dispatch_item(db, scope, number, *, row_minute, audit_minutes=()):
+    item = GithubWorkItem(
+        scope_id=scope.id, issue_number=number, issue_title=f"Issue {number}",
+        issue_url=f"https://github.com/o/{scope.repo_name}/issues/{number}", github_updated_at=T0,
+        dispatched_at=T0 + timedelta(minutes=row_minute), dispatch_status="merged",
+    )
+    db.add(item)
+    await db.flush()
+    for minute in audit_minutes:
+        await audit.record_event(
+            db, event_kind="work_lifecycle", source="test.dispatch",
+            occurred_at=T0 + timedelta(minutes=minute), actor=OPERATOR, item_id=item.id, scope_id=scope.id,
+            action_outcome="applied", after_values={"dispatch_status": "dispatched"},
+        )
+
+
+def _preview_github(monkeypatch, *, members, broken=()):
+    client = FakeGithub(
+        milestones={repo: [{"title": "v4.4", "number": 1}] for repo in members},
+        milestone_issues={(repo, 1): [_issue(repo, number, state="closed") for number in numbers]
+                          for repo, numbers in members.items()},
+        broken=broken,
+    )
+    monkeypatch.setattr(github_client, "list_milestones", client.list_milestones)
+    monkeypatch.setattr(github_client, "list_milestone_issues", client.list_milestone_issues)
+    return client
+
+
+async def test_start_preview_offers_the_earliest_milestone_first_dispatch_after_the_last_finish(
+    client, db, team, monkeypatch,
+):
+    await _finish_previous(db, team)
+    db.add(Campaign(
+        team_context_key=await audit.current_context_key(db, "team", team), preset_id=team,
+        selector="milestone:older", status="finished",
+        started_at=T0 - timedelta(hours=1), finished_at=T0 + timedelta(minutes=10),
+    ))
+    primary = await db.scalar(select(TeamGithubScope).where(TeamGithubScope.preset_id == team))
+    docs = TeamGithubScope(preset_id=team, repo_owner="o", repo_name="docs", repo_path="/private/docs")
+    another_team = AgentTeamPreset(name="Another team")
+    db.add_all([docs, another_team])
+    await db.flush()
+    other = TeamGithubScope(preset_id=another_team.id, repo_owner="o", repo_name="other", repo_path="/private/other")
+    db.add(other)
+    await db.flush()
+
+    await _dispatch_item(db, primary, 1, row_minute=31, audit_minutes=(20, 31))
+    await _dispatch_item(db, primary, 2, row_minute=30)
+    await _dispatch_item(db, primary, 3, row_minute=32)
+    await _dispatch_item(db, docs, 4, row_minute=50, audit_minutes=(35, 50))
+    await _dispatch_item(db, primary, 5, row_minute=45)
+    await _dispatch_item(db, other, 6, row_minute=33)
+    await db.commit()
+    github = _preview_github(monkeypatch, members={"r": [1, 2, 5], "docs": [4], "other": [6]})
+
+    response = await client.get(_path(team))
+
+    assert response.status_code == 200
+    assert response.json() == {"selectors": ["milestone:v4.4"], "first_dispatch": {
+        "started_at": (T0 + timedelta(minutes=35)).replace(tzinfo=UTC).isoformat(),
+        "source": "dispatch_audit",
+    }}
+    assert set(github.read) == {"r", "docs"}
+
+
+@pytest.mark.parametrize("broken,issue_numbers", [(False, [1]), (False, [2]), (True, [1])])
+async def test_start_preview_requires_readable_membership_for_a_legacy_dispatch(
+    client, db, monkeypatch, broken, issue_numbers,
+):
+    team = AgentTeamPreset(name="First campaign", backlog_milestone="v4.4")
+    db.add(team)
+    await db.flush()
+    scope = TeamGithubScope(preset_id=team.id, repo_owner="o", repo_name="r", repo_path="/private/r")
+    db.add(scope)
+    await db.flush()
+    await _dispatch_item(db, scope, 1, row_minute=5)
+    await db.commit()
+    _preview_github(monkeypatch, members={"r": issue_numbers}, broken={"r"} if broken else ())
+
+    response = await client.get(_path(team.id))
+
+    assert response.status_code == 200
+    assert response.json()["selectors"] == ["milestone:v4.4"]
+    expected_offer = {
+        "started_at": (T0 + timedelta(minutes=5)).replace(tzinfo=UTC).isoformat(), "source": "work_item",
+    } if not broken and issue_numbers == [1] else None
+    assert response.json().get("first_dispatch") == expected_offer
 
 
 @pytest.mark.parametrize("selector,backdate", [("milestone:v4.4", True), ("label:project:next", False)])

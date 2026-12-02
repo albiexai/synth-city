@@ -133,11 +133,12 @@ async def test_pr_poll_keeps_each_raw_completed_run_once_with_exact_job_metadata
         assert (current["run_attempt"], current["workflow_name"], current["workflow_path"]) == (2, "Feature", WORKFLOW)
         assert before[100]["conclusion"] == "failure"
         assert before[100]["run_attempt"] == 1
+        assert [before[check]["workflow_run_id"] for check in (99, 100, 101)] == [9, 10, 10]
         assert datetime.fromisoformat(before[100]["job_created_at"]) == datetime(2026, 11, 25, 11, 59)
         assert before[99]["job_created_at"] is None and before[99]["run_attempt"] is None
         assert before[99]["workflow_name"] == "Former workflow"
         assert before[200]["app_slug"] == "external" and before[200]["required"] == 0
-        for field in ("job_created_at", "run_attempt", "workflow_name", "workflow_path"):
+        for field in ("job_created_at", "run_attempt", "workflow_run_id", "workflow_name", "workflow_path"):
             assert before[200][field] is None
 
         optional.update(status="completed", conclusion="success", completed_at=COMPLETED)

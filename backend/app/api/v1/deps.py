@@ -168,6 +168,29 @@ async def require_operator(
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
+async def factory_read_visibility(
+    x_synth_city_operator_token: str | None = Header(default=None),
+    x_synth_city_session_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> tuple:
+    """Partition shared reads by verified visibility without changing public read access."""
+    if x_synth_city_operator_token:
+        try:
+            await require_operator(x_synth_city_operator_token)
+        except HTTPException:
+            pass
+        else:
+            return ("operator",)
+    if x_synth_city_session_token:
+        try:
+            session = await mail_session(x_synth_city_session_token, db)
+        except HTTPException:
+            pass
+        else:
+            return ("member", session.id, session.member_id, session.team_preset_id, session.team_slot_id)
+    return ("public",)
+
+
 def _attribution_session_is_current(session: MailAgentSession) -> bool:
     """Is this session fresh enough to be named in an audit event? (#945)
 

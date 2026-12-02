@@ -95,6 +95,16 @@ class CollectedAttempt:
     factory_spans: list[tuple[str, datetime, datetime]] = field(default_factory=list)
     # #1565 audit A2: the attempt's changes-required verdicts in its shown window, exact-head and revision reviews
     changes_required: int = 0
+    reviews: list[CollectedReview] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CollectedReview:
+    pr_number: int
+    head_sha: str
+    at: datetime
+    verdict: str
+    cause: str | None
 
 
 @dataclass
@@ -110,10 +120,20 @@ class TeamAttempts:
     item_created: dict[int, datetime] = field(default_factory=dict)
     item_scope: dict[int, int] = field(default_factory=dict)  # #1852: each item's scope, for its dispatch limit
     first_dispatched: dict[int, datetime] = field(default_factory=dict)
+    review_gaps: dict[int, set[str]] = field(default_factory=dict)
 
 
 def _naive(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC).replace(tzinfo=None) if value is not None and value.tzinfo else value
+
+
+def _review_time_at_cutoff(review, period: tuple[datetime, datetime]) -> datetime | None:
+    start, cutoff = period
+    at = _naive(review.created_at)
+    ended = _naive(review.ended_at)
+    if not start <= at <= cutoff or review.status == "withdrawn" and (ended is None or ended <= cutoff):
+        return None
+    return at
 
 
 def _when(event: FactoryAuditEvent) -> datetime:
@@ -288,6 +308,8 @@ async def collect_team_attempts(db, preset_id: int, *, campaign_start: datetime,
         out.attempts = [a for a in out.attempts if a.item_id not in out.unstable_items]
         out.unattributed = [u for u in out.unattributed if u.item_id not in out.unstable_items]
         every = [a for a in every if a.item_id not in out.unstable_items]
+        for item_id in out.unstable_items:
+            out.review_gaps.pop(item_id, None)
     team_key = team_context_key or await audit.current_context_key(db, "team", preset_id)
     events = (await db.execute(_columns(FactoryAuditEvent).where(
         FactoryAuditEvent.team_context_key == team_key, FactoryAuditEvent.team_context_key.is_not(None),
@@ -405,6 +427,7 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
                                 .where(GithubRequiredCheckWatch.work_item_id == item.id))).all()
     verdicts = (await db.execute(_columns(GithubRevisionReview).where(GithubRevisionReview.work_item_id == item.id)
                                  .order_by(GithubRevisionReview.created_at, GithubRevisionReview.id))).all()
+    review_gaps: set[str] = set()
     rows: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
     for source, table, span in (("approval_request", requests, lambda r: (r.created_at, r.decided_at)),
                                 ("head_review", reviews, lambda r: (r.created_at, r.ended_at)),
@@ -413,6 +436,8 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             attempt, reason = mapped(row.dispatch_nonce)
             if attempt is None:
                 _lose(out, period, source, item.id, *map(_naive, span(row)), reason)
+                if source == "head_review" and _review_time_at_cutoff(row, period) is not None:
+                    review_gaps.add(reason)
             else:
                 rows[attempt.launch_attempt][source].append(row)
     # A revision verdict counts through its bound revision and watch, which must name the same nonce and head.
@@ -428,19 +453,30 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             attempt, reason = None, "attempt_conflict"
         if attempt is None:
             _lose(out, period, "revision_review", item.id, _naive(verdict.created_at), _naive(verdict.ended_at), reason)
+            if _review_time_at_cutoff(verdict, period) is not None:
+                review_gaps.add(reason)
         else:
             rows[attempt.launch_attempt]["revision_review"].append((watch.pr_number, verdict))
 
     # Active: planning and building, from recorded times only
     for attempt in attempts:
         mine = rows[attempt.launch_attempt]
+        bound_reviews = [(r.pr_number, r) for r in mine["head_review"]] + mine["revision_review"]
         # V2 review (PR #1566): a rework is one PR head that a verifier asked to change: a withdrawn verdict is not one,
         # and two verdicts on the same head (its exact-head and its revision verdict, or a repeat) are one rework.
         attempt.changes_required = len({
             (pr, review.head_sha)
-            for pr, review in [(r.pr_number, r) for r in mine["head_review"]] + mine["revision_review"]
+            for pr, review in bound_reviews
             if review.verdict == "changes_required" and getattr(review, "status", None) != "withdrawn"
             and attempt.window.start <= _naive(review.created_at) <= attempt.window.end})
+        for pr, review in bound_reviews:
+            at = _review_time_at_cutoff(review, period)
+            if at is None:
+                continue
+            if attempt.window.start <= at <= attempt.window.end:
+                attempt.reviews.append(CollectedReview(pr, review.head_sha, at, review.verdict, review.cause))
+            else:
+                review_gaps.add("outside_attempts")
         owners = ({r.owner_member_id for r in mine["approval_request"]}
                   | {r.owner_member_id for r in revisions if mapped(r.dispatch_nonce)[0] is attempt})
         attempt.owner_member_id = owners.pop() if len(owners) == 1 else None
@@ -522,6 +558,8 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
                                     all_reviews, revisions_by_id, period[1], initial_plans)
             _place(out, period, attempt, "waiting", family, values.get("awaited_role") or "unknown", at, end, facts)
     await _factory_spans(db, item, attempts, events, as_of)
+    if review_gaps:
+        out.review_gaps[item.id] = review_gaps
     return attempts
 
 
@@ -646,11 +684,13 @@ def _place_required_run(out, period, attempt: CollectedAttempt, actor: str, star
 
 
 def _workflow_run(run) -> tuple | None:
-    """An Actions job's workflow run on its head: (PR, SHA, workflow file, run attempt); None for another app's run or
-    a job whose workflow file isn't recorded. A rerun is another run attempt, so it starts again."""
-    if run.app_id != ACTIONS_APP_ID or run.app_slug != "github-actions" or not run.workflow_path:
+    """Identify an Actions run attempt on its watched head, using the workflow path for legacy rows."""
+    if run.app_id != ACTIONS_APP_ID or run.app_slug != "github-actions":
         return None
-    return run.pr_number, run.head_sha, run.workflow_path, run.run_attempt
+    workflow = run.workflow_run_id if run.workflow_run_id is not None else run.workflow_path
+    if not workflow:
+        return None
+    return run.pr_number, run.head_sha, workflow, run.run_attempt
 
 
 async def _workflow_run_starts(db, item: _ItemRow, repository: str | None,

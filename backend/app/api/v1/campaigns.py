@@ -13,6 +13,7 @@ from app.api.v1.deps import (
     require_session_slot,
 )
 from app.database import get_db
+from app.models.api_model import format_utc_time
 from app.models.database import AgentTeamPreset, Campaign, MailAgentSession
 from app.models.schemas import (
     CampaignDesignAcceptance,
@@ -46,7 +47,12 @@ async def preview_campaign_start(preset_id: int, db: AsyncSession = Depends(get_
         raise HTTPException(404, "campaign_team_not_found")
     if await campaigns.current(db, preset_id) is not None:
         raise HTTPException(409, "campaign_already_active")
-    return {"selectors": await campaigns.start_selectors(db, team, github_client)}
+    selectors = await campaigns.start_selectors(db, team, github_client)
+    first_dispatch = await campaigns.first_dispatch(db, team, github_client)
+    if first_dispatch is None:
+        return {"selectors": selectors}
+    started_at, source = first_dispatch
+    return {"selectors": selectors, "first_dispatch": {"started_at": format_utc_time(started_at), "source": source}}
 
 
 @router.post("/{preset_id}/campaign", status_code=201, dependencies=[Depends(require_director_action("START"))])

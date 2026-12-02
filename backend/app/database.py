@@ -4,7 +4,7 @@ import json
 import logging
 import re
 
-from sqlalchemy import event, select, text
+from sqlalchemy import Column, DateTime, Integer, Table, event, select, text
 from sqlalchemy.exc import OperationalError
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
@@ -19,6 +19,13 @@ logger = logging.getLogger(__name__)
 class Base(DeclarativeBase):
     """Base class for all database models."""
     pass
+
+
+SLOT_CHANGE_COVERAGE = Table(
+    "slot_change_coverage", Base.metadata,
+    Column("id", Integer, primary_key=True),
+    Column("started_at", DateTime, nullable=False),
+)
 
 
 # Settle the default file set before any engine can open or create a database.
@@ -1477,6 +1484,9 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await install_forward_coverage(conn)
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
+    check_columns = await _sqlite_columns(conn, "github_check_run_history")
+    if check_columns and "workflow_run_id" not in check_columns:
+        await conn.execute(text("ALTER TABLE github_check_run_history ADD COLUMN workflow_run_id BIGINT"))
     await _sqlite_migrate_hot_lookup_indexes(conn)
     await conn.commit()
 
@@ -1486,6 +1496,7 @@ async def init_db() -> None:
     # Register the derived observation table for CLI and HTTP startup alike.
     from app.models import database, github_work_progress  # noqa: F401
     from app.services.campaign_upgrade_service import install as install_campaign_upgrade
+    from app.services.factory_audit_service import install_slot_change_coverage
     from app.services.github_check_history_service import install_check_history_coverage
     from app.services.github_merge_attempt_service import install_merge_attempt_coverage
     from app.services.github_rate_limit_history import install_rate_limit_history_coverage
@@ -1497,12 +1508,16 @@ async def init_db() -> None:
             if conn.dialect.name == "postgresql":
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
+                await conn.execute(text(
+                    "ALTER TABLE github_check_run_history ADD COLUMN IF NOT EXISTS workflow_run_id BIGINT"))
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)
             await install_rate_limit_history_coverage(conn)
         if settings.database_url.startswith("sqlite"):
             async with engine.connect() as conn:
                 await _run_sqlite_compat_migrations(conn)
+        async with engine.begin() as conn:
+            await install_slot_change_coverage(conn)
         complete_reference_upgrade(phase.database, phase.records, home=phase.home, ops=phase.ops)
         if settings.database_url.startswith("sqlite"):
             from app.services.github_terminal_revision_service import supersede_stale_revisions_at_upgrade

@@ -11,6 +11,7 @@ from app.database import Base
 from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, TeamGithubScope
 from app.models import factory_schemas as wire
 from app.services import factory_projection_service as projection
+from app.services import shared_read_cache as cache_module
 from app.services.github_dispatch_priority import dispatch_order_key
 from app.services.github_plan_refusal_service import record_plan_refusal
 
@@ -25,6 +26,18 @@ OPTIONAL_WORK_ITEM_FIELDS = {
 pytestmark = pytest.mark.asyncio
 
 
+@pytest.fixture
+def expire_shared_reads(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(cache_module, "monotonic", lambda: now)
+
+    def advance():
+        nonlocal now
+        now += cache_module.READ_TTL_SECONDS
+
+    return advance
+
+
 async def get_ok(client, path, **params):
     response = await client.get("/api/v1/factory/" + path, params=params)
     assert response.status_code == 200, response.text
@@ -32,7 +45,7 @@ async def get_ok(client, path, **params):
 
 
 @pytest.mark.invariant
-async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_client, factory_store):
+async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_client, factory_store, expire_shared_reads):
     item_id = factory_store.ids.by_status["verifying"]
     since = datetime.utcnow() - timedelta(minutes=16)
     async with factory_store.maker() as db:
@@ -54,12 +67,13 @@ async def test_ci_signal_reaches_work_list_and_detail_with_safe_reason(factory_c
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(
             checks_unavailable_since=None, checks_unavailable_reason=None))
         await db.commit()
+    expire_shared_reads()
     cleared = (await get_ok(factory_client, f"work-items/{item_id}"))["work_item"]["item"]
     assert cleared["required_ci_unreadable"] is None and cleared["checks_unavailable_since"] is None
 
 
 @pytest.mark.invariant
-async def test_work_detail_only_projects_current_first_plan_comparison(factory_client, factory_store):
+async def test_work_detail_only_projects_current_first_plan_comparison(factory_client, factory_store, expire_shared_reads):
     item_id = factory_store.ids.by_status["verifying"]
     head, base = "a" * 40, "b" * 40
     comparison = {"head_sha": head, "base_sha": base, "in_scope": ["src/in.py"],
@@ -72,6 +86,7 @@ async def test_work_detail_only_projects_current_first_plan_comparison(factory_c
         item.initial_paths_readiness = {"head": head, "base": base, "comparison": comparison, "private": PRIVATE}
         item.verification_head_sha = head
         await db.commit()
+        expire_shared_reads()
         detail = await get_ok(factory_client, f"work-items/{item_id}")
         assert detail["initial_path_comparison"] == comparison
         assert PRIVATE not in json.dumps(detail)
@@ -79,13 +94,15 @@ async def test_work_detail_only_projects_current_first_plan_comparison(factory_c
         assert "initial_path_comparison" not in json.dumps(listing)
         item.verification_head_sha = "c" * 40
         await db.commit()
+        expire_shared_reads()
         assert "initial_path_comparison" not in await get_ok(factory_client, f"work-items/{item_id}")
         item.verification_head_sha, item.active_scope_revision = head, 1
         await db.commit()
+        expire_shared_reads()
         assert "initial_path_comparison" not in await get_ok(factory_client, f"work-items/{item_id}")
 
 
-async def test_work_projects_accepted_and_defaulted_effort_limits(factory_client, factory_store):
+async def test_work_projects_accepted_and_defaulted_effort_limits(factory_client, factory_store, expire_shared_reads):
     estimated = factory_store.ids.by_status["dispatched"]
     defaulted = factory_store.ids.by_status["verifying"]
     async with factory_store.maker() as db:
@@ -118,12 +135,13 @@ async def test_work_projects_accepted_and_defaulted_effort_limits(factory_client
     async with factory_store.maker() as db:
         await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id).values(max_item_effort_minutes=30))
         await db.commit()
+    expire_shared_reads()
     capped = (await get_ok(factory_client, f"work-items/{estimated}"))["work_item"]["item"]
     assert capped["plan_limit_minutes"] == 30
 
 
 @pytest.mark.invariant
-async def test_work_projects_only_the_current_attempts_latest_plan_refusal(factory_client, factory_store):
+async def test_work_projects_only_the_current_attempts_latest_plan_refusal(factory_client, factory_store, expire_shared_reads):
     item_id = factory_store.ids.by_status["dispatched"]
     async with factory_store.maker() as db:
         item = await db.get(GithubWorkItem, item_id)
@@ -148,6 +166,7 @@ async def test_work_projects_only_the_current_attempts_latest_plan_refusal(facto
         item = await db.get(GithubWorkItem, item_id)
         item.dispatch_nonce = "synthetic-next-attempt"
         await db.commit()
+    expire_shared_reads()
     detail = await get_ok(factory_client, f"work-items/{item_id}")
     assert "plan_refusal" not in detail["work_item"]["item"]
 
@@ -214,7 +233,7 @@ async def test_open_category_is_every_item_that_is_not_finished(factory_client, 
     assert {r["category"] for r in rows} == {"queued", "active", "review", "attention", "unknown"}
 
 
-async def test_provider_filter_matches_only_current_owner_and_repo_roster(factory_client, factory_store):
+async def test_provider_filter_matches_only_current_owner_and_repo_roster(factory_client, factory_store, expire_shared_reads):
     response = await get_ok(factory_client, "work-items", provider="codex-cli", limit=100)
     assert response["total"] == sum(i % 7 != 0 for i in range(132))
     assert all(r["owner"]["configured_provider"] == "codex-cli" for r in response["items"])
@@ -224,11 +243,12 @@ async def test_provider_filter_matches_only_current_owner_and_repo_roster(factor
         owner = await db.get(AgentTeamSlot, factory_store.ids.owners[0])
         owner.provider = "claude-code"
         await db.commit()
+    expire_shared_reads()
     changed = await get_ok(factory_client, "work-items", provider="codex-cli", limit=100)
     assert 0 < changed["total"] < response["total"]
 
 
-async def test_owner_queue_filters_rank_pagination_and_rejects_stale_cursor(factory_client, factory_store):
+async def test_owner_queue_filters_rank_pagination_and_rejects_stale_cursor(factory_client, factory_store, expire_shared_reads):
     ids = factory_store.ids
     owner = ids.leaders[0]
     scope, second_scope = ids.scopes[0], ids.scopes[2]
@@ -268,6 +288,7 @@ async def test_owner_queue_filters_rank_pagination_and_rejects_stale_cursor(fact
     async with factory_store.maker() as db:
         (await db.get(GithubWorkItem, queued[0].id)).dispatch_priority = 1
         await db.commit()
+    expire_shared_reads()
     stale = await factory_client.get("/api/v1/factory/work-items", params=dict(queue, cursor=cursor))
     assert stale.status_code == 422 and stale.json()["detail"]["code"] == "invalid_cursor"
     priority_changed = await get_ok(factory_client, "work-items", **queue, limit=1)
@@ -275,6 +296,7 @@ async def test_owner_queue_filters_rank_pagination_and_rejects_stale_cursor(fact
     async with factory_store.maker() as db:
         (await db.get(GithubWorkItem, queued[1].id)).owner_slot_id = ids.owners[0]
         await db.commit()
+    expire_shared_reads()
     refreshed = await get_ok(factory_client, "work-items", **queue)
     assert [(r["item"]["id"], r["owner_queue_position"]) for r in refreshed["items"]] == [
         (queued[0].id, 1), (queued[2].id, 2)]
@@ -420,7 +442,7 @@ async def test_redaction_list_detail_overview_and_repository(factory_client, fac
 
 
 @pytest.mark.invariant
-async def test_last_verified_sha_only_for_displayed_pr_and_not_diagnostic(factory_client, factory_store):
+async def test_last_verified_sha_only_for_displayed_pr_and_not_diagnostic(factory_client, factory_store, expire_shared_reads):
     item_id = factory_store.ids.by_status["merged"]
     async with factory_store.maker() as db:
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(last_verified_sha="a" * 40))
@@ -430,11 +452,13 @@ async def test_last_verified_sha_only_for_displayed_pr_and_not_diagnostic(factor
     async with factory_store.maker() as db:
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(pr_number=22))
         await db.commit()
+    expire_shared_reads()
     result = await get_ok(factory_client, f"work-items/{item_id}")
     assert result["work_item"]["item"]["last_verified_sha"] == "a" * 40
     async with factory_store.maker() as db:
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(attempt_phase="diagnostic"))
         await db.commit()
+    expire_shared_reads()
     result = await get_ok(factory_client, f"work-items/{item_id}")
     assert result["work_item"]["item"]["last_verified_sha"] is None
 

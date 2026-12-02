@@ -109,7 +109,8 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # row names its workflow file; a sample lists each unknown reason once; friction adds the median and the longest
 # decision wait
 # v15 (#1765): exact-head commit status timing and CI source provenance.
-CALCULATION_VERSION = "campaign-snapshot-v19"
+# v20 (#1853): the ranking credits the queue's below-the-limit time as "waiting for dispatch (a builder was free)".
+CALCULATION_VERSION = "campaign-snapshot-v20"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -219,6 +220,7 @@ class TimeWentSection(BaseModel):
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
     _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
     _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
+    _rankings_without_queue: CampaignBottlenecks | None = PrivateAttr(default=None)  # #1853: never serialized
     _member_stages: dict | None = PrivateAttr(default=None)  # #1570: never serialized
 
     @property
@@ -237,6 +239,12 @@ class TimeWentSection(BaseModel):
         """#1570: per timed member, each attempt's window with its share of each marker stage (``MARKER_STAGES`` but
         rework) and its time (``total``), so a marker side can keep only the attempts inside the item time."""
         return self._member_stages
+
+    @property
+    def rankings_without_queue(self) -> CampaignBottlenecks | None:
+        """#1853 (V1 review 6146314067): the ranking without the queue before dispatch, as a repository row reads it in
+        every view until #1906; None when no queue piece was ranked (the ranking is then the same) or from a double."""
+        return self._rankings_without_queue
 
     @property
     def waiting_exact(self) -> Fraction | None:
@@ -369,6 +377,32 @@ class FlowSection(BaseModel):
     unknown_reasons: list[str]
 
 
+class ReviewCauseCount(BaseModel):
+    cause: str | None  # None marks a blocking round whose cause was not recorded.
+    count: int
+
+
+class ReviewRoundStats(BaseModel):
+    items: int
+    unknown_items: int = 0
+    rounds: dict[str, int]
+    median_rounds: float | None
+    first_pass_accepted: int
+    first_pass_rate: float | None
+    causes: list[ReviewCauseCount]
+
+
+class ReviewSizeBand(ReviewRoundStats):
+    band: str
+
+
+class CampaignReviews(BaseModel):
+    overall: ReviewRoundStats
+    by_size: list[ReviewSizeBand]
+    coverage: str
+    unknown_reasons: list[str]
+
+
 class SizeMeasure(BaseModel):
     items: int  # merged PRs with a known value
     median: float | None
@@ -397,11 +431,12 @@ class SizeSection(BaseModel):
     pull_line_sizes: list[PullLineDetail] | None = Field(default=None, exclude_if=lambda value: value is None)
     line_size_calculation_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
     team_size: int | None
-    # Slots keep no history: today's configured slots, disabled ones included; not active members, not the cutoff's
+    # Today's configured slots include disabled ones; this is not a historical roster count.
     team_size_basis: str = "current_configured_slots_including_disabled"
-    model_changes: int | None = None  # unknown until slot changes are recorded (#1455), never zero
+    model_changes: int | None = None
+    harness_changes: int | None = Field(default=None, exclude_if=lambda value: value is None)
     member_changes: int | None = None
-    changes_reason: str = "slot_history_not_recorded"
+    changes_reason: str | None = "slot_history_not_recorded"
     mail_messages: int | None
     mail_by_role: list[MailRoleCount]
     mail_scope: str = "team"  # Agent Mail belongs to members, so it is team-wide, never per repository
@@ -516,6 +551,7 @@ class Snapshot(BaseModel):
     bottlenecks: CampaignBottlenecks | None = None
     flow: FlowSection | None = None  # additive (#1453)
     size: SizeSection | None = None  # additive (#1454)
+    reviews: CampaignReviews | None = Field(default=None, exclude_if=lambda value: value is None)
     ci: CiSection | None = None  # additive (#1247)
     friction: FrictionSection | None = None
     cost: CampaignCost | None = None
@@ -633,6 +669,9 @@ async def _fingerprint(db, campaign: Campaign, *, scoped: bool = False) -> tuple
                                      .join(FactoryContextKey, _lifetime(campaign.team_context_key))
                                      .order_by(GithubWorkspace.id))).all())
     markers = tuple((entry.measure, entry.started_at) for entry in await upgrade.recorded_coverage(db, campaign))
+    slot_recording = await audit.slot_change_recording_start(db)
+    if slot_recording is not None:
+        markers += (("slot_changes", slot_recording),)
     # Retiring the team ends the cache even with no repositories or work items (V1 review 6080664549).
     live = await audit.current_context_key(db, "team", campaign.preset_id) == campaign.team_context_key
     # #1246: installing the lifecycle coverage marker changes item time without any new event (V1 review 448).
@@ -665,16 +704,19 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
         .order_by(*GithubCommitStatusHistory.__table__.primary_key.columns),
         select(GithubHeadReview.id, GithubHeadReview.verdict, GithubHeadReview.status, GithubHeadReview.created_at,
                GithubHeadReview.ended_at, GithubHeadReview.head_sha, GithubHeadReview.pr_number,
-               GithubHeadReview.scope_revision, GithubHeadReview.reviewer_member_id)
+               GithubHeadReview.scope_revision, GithubHeadReview.reviewer_member_id,
+               GithubHeadReview.dispatch_nonce, GithubHeadReview.cause)
         .where(GithubHeadReview.work_item_id.in_(items)).order_by(GithubHeadReview.id),
         select(GithubRevisionReview.id, GithubRevisionReview.verdict, GithubRevisionReview.status,
                GithubRevisionReview.created_at, GithubRevisionReview.ended_at, GithubRevisionReview.watch_id,
-               GithubRevisionReview.revision_id, GithubRevisionReview.reviewer_member_id)
+               GithubRevisionReview.revision_id, GithubRevisionReview.reviewer_member_id,
+               GithubRevisionReview.dispatch_nonce, GithubRevisionReview.head_sha, GithubRevisionReview.cause)
         .where(GithubRevisionReview.work_item_id.in_(items)).order_by(GithubRevisionReview.id),
         select(GithubRequiredCheckWatch.id, GithubRequiredCheckWatch.head_sha, GithubRequiredCheckWatch.pr_number,
                GithubRequiredCheckWatch.reviewer_member_id, GithubRequiredCheckWatch.completion_kind,
                GithubRequiredCheckWatch.changed_at, GithubRequiredCheckWatch.completed_at,
-               GithubRequiredCheckWatch.scope_revision, GithubRequiredCheckWatch.observed_at)
+               GithubRequiredCheckWatch.scope_revision, GithubRequiredCheckWatch.observed_at,
+               GithubRequiredCheckWatch.dispatch_nonce)
         .where(GithubRequiredCheckWatch.work_item_id.in_(items)).order_by(GithubRequiredCheckWatch.id),
         select(GithubRequiredCheckRecipient.id, GithubRequiredCheckRecipient.watch_id,
                GithubRequiredCheckRecipient.member_id, GithubRequiredCheckRecipient.message_id,
@@ -921,12 +963,15 @@ class _ScopeMeasures:
     wait_durations: list[float]
     ci: CiSection
     ready_to_finish: bool | None
+    item_bands: dict[tuple[str, int], str]
     span_members: list[tuple[str, int]] = field(default_factory=list)  # #1570: each span's member, in order
 
 
 async def _measure_scope(db, campaign, membership, coverage, as_of, observed, collected,
-                         only: str | None, pull_facts: dict[str, dict], *, facts: _Deliveries | None = None) -> _ScopeMeasures:
-    """The counts and timings used by both a snapshot and a row in its repository table."""
+                         only: str | None, pull_facts: dict[str, dict], *, facts: _Deliveries | None = None,
+                         queue_pieces: list[QueuePiece] | None = None) -> _ScopeMeasures:
+    """The counts and timings used by both a snapshot and a row in its repository table. ``queue_pieces`` are the
+    snapshot's queue split (#1853); a repository row passes none (#1906)."""
     gaps = [f"{repository.reason}: {repository.repo}" for repository in membership.repositories
             if not repository.complete]
     if membership.unavailable:
@@ -985,11 +1030,13 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
     delivery_gaps = [reason] if unknown else []
     spans: list[tuple[datetime | None, datetime | None, list[str]]] = []
     span_members: list[tuple[str, int]] = []
+    item_bands: dict[tuple[str, int], str] = {}
     item_time = await _item_time(db, campaign, list(members), facts, coverage, as_of,
                                  gaps + delivery_gaps, label, spans, span_members,
-                                 pull_facts=pull_facts)  # both kept (V1 review 115)
+                                 pull_facts=pull_facts, item_bands=item_bands)
     time_went, bottlenecks, wait_durations, placed_required_runs = await _time_went(
-        db, campaign, list(members), coverage, as_of, gaps, collected=collected)
+        db, campaign, list(members), coverage, as_of, gaps, collected=collected,
+        **({} if queue_pieces is None else {"queue_pieces": queue_pieces}))
     scoped = {} if only is None else {"only": only}
     ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs, **scoped)
     ready = None
@@ -997,7 +1044,99 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
         ready = bool(members or membership.departures) and all(
             member.state == "closed" or key in done for key, member in members.items())
     return _ScopeMeasures(members, facts, label, gaps, delivery_gaps, metrics, item_time, spans, time_went,
-                          bottlenecks, wait_durations, ci, ready, span_members)
+                          bottlenecks, wait_durations, ci, ready, item_bands=item_bands, span_members=span_members)
+
+
+@dataclass(frozen=True)
+class _ItemReviews:
+    rounds: int
+    first_pass: bool
+    causes: list[str | None]
+
+
+def _review_stats(items: list[_ItemReviews], unknown_items: int) -> ReviewRoundStats:
+    rounds = dict.fromkeys(("0", "1", "2", "3+"), 0)
+    for item in items:
+        rounds[str(item.rounds) if item.rounds < 3 else "3+"] += 1
+    accepted = sum(item.first_pass for item in items)
+    causes = Counter(cause for item in items for cause in item.causes)
+    return ReviewRoundStats(
+        items=len(items), unknown_items=unknown_items, rounds=rounds,
+        median_rounds=median(item.rounds for item in items) if items else None,
+        first_pass_accepted=accepted, first_pass_rate=accepted / len(items) if items else None,
+        causes=[ReviewCauseCount(cause=cause, count=count)
+                for cause, count in sorted(causes.items(), key=lambda entry: (entry[0] is None, entry[0] or ""))],
+    )
+
+
+def _member_attempts(collected: retro_attempt_collector.TeamAttempts, wanted: set[tuple[str, int]]):
+    by_member: dict[tuple[str, int], list[retro_attempt_collector.CollectedAttempt]] = defaultdict(list)
+    for attempt in collected.attempts:
+        key = collected.item_identity.get(attempt.item_id)
+        if key in wanted:
+            by_member[key].append(attempt)
+    # A positive-duration overlap from two item lifetimes leaves the issue's evidence ambiguous.
+    ambiguous = {key for key, attempts in by_member.items()
+                 if any(a.item_id != b.item_id and min(a.window.end, b.window.end) > max(a.window.start, b.window.start)
+                        for a in attempts for b in attempts)}
+    return by_member, ambiguous
+
+
+def _campaign_reviews(measured: _ScopeMeasures, collected: retro_attempt_collector.TeamAttempts) -> CampaignReviews:
+    """Use the already-bound reviews and the same changed-line bands as item time."""
+    wanted = set(measured.members)
+    by_member, ambiguous = _member_attempts(collected, wanted)
+    unstable = {collected.item_identity[item_id] for item_id in collected.unstable_items
+                if collected.item_identity.get(item_id) in wanted}
+    missing = wanted - by_member.keys() - unstable
+    unknown = missing | ambiguous | unstable
+    reasons = set(measured.gaps) | (set(measured.time_went.unknown_reasons) & {
+        "no_forward_coverage_marker", "dispatch_before_instrumentation"})
+    if missing:
+        reasons.add("no_attempt_recorded")
+    if ambiguous:
+        reasons.add("ambiguous_tracking")
+    if unstable:
+        reasons.add("item_lifetime_changed_during_read")
+    for item_id, gaps in collected.review_gaps.items():
+        key = collected.item_identity.get(item_id)
+        if key in wanted:
+            unknown.add(key)
+            reasons.update(gaps)
+
+    by_band: dict[str, list[_ItemReviews]] = {band: [] for band, _ in BANDS}
+    by_band["unknown"] = []
+    unknown_by_band = Counter(measured.item_bands.get(key, "unknown") for key in unknown)
+    all_items: list[_ItemReviews] = []
+    for key in wanted - unknown:
+        heads = defaultdict(list)
+        for attempt in by_member[key]:
+            for review in attempt.reviews:
+                heads[(review.pr_number, review.head_sha)].append(review)
+        ordered = sorted(heads, key=lambda head: (min(review.at for review in heads[head]), head))
+        first_pass = bool(ordered) and {review.verdict for review in heads[ordered[0]]} == {"accepted"}
+        causes = []
+        for reviews in heads.values():
+            blocking = [review for review in reviews if review.verdict == "changes_required"]
+            if blocking:
+                recorded = min((review for review in blocking if review.cause),
+                               key=lambda review: (review.at, review.cause), default=None)
+                causes.append(recorded.cause if recorded else None)
+        sample = _ItemReviews(len(heads), first_pass, causes)
+        all_items.append(sample)
+        by_band[measured.item_bands.get(key, "unknown")].append(sample)
+
+    coverage = measured.coverage
+    if unknown and not all_items:
+        coverage = "unavailable"
+    elif coverage == "full" and reasons:
+        coverage = "partial"
+    return CampaignReviews(
+        overall=_review_stats(all_items, len(unknown)),
+        by_size=[ReviewSizeBand(band=band, **_review_stats(items, unknown_by_band[band]).model_dump())
+                 for band, items in by_band.items()],
+        coverage=coverage, unknown_reasons=sorted(reasons),
+    )
 
 
 async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None,
@@ -1012,27 +1151,28 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     coverage = await upgrade.recorded_coverage(db, campaign)
     pull_facts = await _recorded_pull_facts(db, campaign.team_context_key)
     facts = None
+    members = {_identity(member.repo, member.issue_number) for member in membership.members}  # as _measure_scope
     if historical_sizes:
         facts = await _deliveries(db, campaign, **({} if only is None else {"only": only}))
-        members = {_identity(member.repo, member.issue_number) for member in membership.members}
         pull_facts.update(await _historical_pull_sizes(db, campaign, client, members, facts, as_of, pull_facts))
     collected = await retro_attempt_collector.collect_team_attempts(
         db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
-    measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only,
-                                    pull_facts, facts=facts)
-    gap_reasons = measured.gaps + measured.delivery_gaps
-    rate_limit = await _rate_limited(db, coverage, started, as_of)
+    # #1853: the queue and its split come first, so the ranking can credit the below-the-limit time
     marker = await audit.instrumentation_start(db)
-    queue = queued_before_dispatch(collected, set(measured.members), started, as_of, marker and _naive_utc(marker))
+    queue = queued_before_dispatch(collected, members, started, as_of, marker and _naive_utc(marker))
     scope_ids = {collected.item_scope[i.item_id] for i in queue if i.item_id in collected.item_scope}
-    split = None
+    split, pieces = None, []
     if scope_ids:
         limits, autonomy, leases = await _queue_split_inputs(db, campaign, scope_ids, as_of)
         coverage_from = max(LEASE_AUDIT_SINCE, _naive_utc(marker)) if marker else as_of
         measurable = [i for i in queue if i.reason in (None, "open_at_cutoff") and i.start is not None]
         if measurable:  # V1 review 729: no measurable queue is unavailable, never four zero durations
-            split = _queue_split(split_queue(measurable, collected.item_scope, limits, autonomy, leases, coverage_from,
-                                             as_of))
+            pieces = split_queue(measurable, collected.item_scope, limits, autonomy, leases, coverage_from, as_of)
+            split = _queue_split(pieces)
+    measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only,
+                                    pull_facts, facts=facts, queue_pieces=pieces)
+    gap_reasons = measured.gaps + measured.delivery_gaps
+    rate_limit = await _rate_limited(db, coverage, started, as_of)
     flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage,
                        queued=_queue_measure(queue, measured.gaps, split),  # merge-history gaps don't bear on it
                        span_members=measured.span_members, time_went=measured.time_went,
@@ -1069,7 +1209,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         metrics=sorted([*measured.metrics.values(), rate_limit], key=lambda sample: sample.name),
         recorded_coverage=[MeasureCoverageEntry(measure=c.measure, started_at=c.started_at, covered=c.covered,
                                                 reason=c.reason) for c in coverage], item_time=measured.item_time,
-        time_went=time_went, bottlenecks=bottlenecks, flow=flow, size=size, ci=ci, friction=friction, cost=cost,
+        time_went=time_went, bottlenecks=bottlenecks, flow=flow, size=size,
+        reviews=_campaign_reviews(measured, collected), ci=ci, friction=friction, cost=cost,
         repositories=repositories, repository_team_wide=["cost", "size.mail_messages", "size.mail_by_role"])
     snapshot.actor_labels = await _actor_labels(db, snapshot)
     snapshot._ready_to_finish = measured.ready_to_finish
@@ -1175,7 +1316,8 @@ def _repository_row(row: SnapshotRepository, measured: _ScopeMeasures | None) ->
                          | ({"merge_time_not_recorded"} if any(end is None for _, end, _ in spans) else set()))
     item_time = _retro_stat("median_item_time_seconds", "second", durations, "first_dispatch_to_merge",
                             timing_gaps, missing=len(spans) - len(durations))
-    window = measured.bottlenecks.whole_campaign
+    # #1853 (V1 review 6146314067): a row ranks without the queue in the whole and the filtered snapshot alike (#1906)
+    window = (measured.time_went.rankings_without_queue or measured.bottlenecks).whole_campaign
     stage = window.stages[0] if window.stages else None
     top = RepositoryBottleneck(state=window.state, coverage=window.coverage,
                                sample_count=stage.items if stage is not None else window.items,
@@ -1280,7 +1422,8 @@ def _marker_stage(row) -> str | None:
 
 
 async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], coverage, as_of: datetime,
-                     gaps: list[str], *, collected: retro_attempt_collector.TeamAttempts | None = None
+                     gaps: list[str], *, collected: retro_attempt_collector.TeamAttempts | None = None,
+                     queue_pieces: list | None = None
                      ) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], Counter[tuple[str, int]]]:
     """The campaign members' attempt time, split by the stage engine and summed; it reconciles with item time.
 
@@ -1297,18 +1440,11 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
             db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
     # Members come from the collector's own lifetime-bound item read, never a separate one (V1 review 119).
     member_items = collected.item_identity
-    by_member: dict[tuple[str, int], list] = {}
-    for attempt in collected.attempts:
-        if member_items.get(attempt.item_id) in wanted:
-            by_member.setdefault(member_items[attempt.item_id], []).append(attempt)
+    by_member, ambiguous = _member_attempts(collected, wanted)
     reasons = set(gaps)
-    attempts = []
-    for found in by_member.values():
-        if any(a.item_id != b.item_id and min(a.window.end, b.window.end) > max(a.window.start, b.window.start)
-               for a in found for b in found):  # a shared positive duration, not a zero-length window
-            reasons.add("ambiguous_tracking")  # two lifetimes track one issue at once: neither is counted
-            continue
-        attempts.extend(found)
+    if ambiguous:
+        reasons.add("ambiguous_tracking")
+    attempts = [attempt for key, found in by_member.items() if key not in ambiguous for attempt in found]
     lost = [u for u in collected.unattributed if u.item_id is None or member_items.get(u.item_id) in wanted]
     unstable = {member_items[i] for i in collected.unstable_items if member_items.get(i) in wanted}
     if unstable:  # their lifetime changed during the read: unknown, never another lifetime's time (V1 review 121)
@@ -1377,6 +1513,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
             group_coverage[group] = "partial"
         reasons.add(f"{group}: unattributed_evidence")
     known = bool(attempts)
+    recorded = dict(group_coverage)  # #1853: what the recorders cover, whether or not an attempt was seen
     if not known:
         group_coverage = dict.fromkeys(GROUPS, "unavailable")
     section = TimeWentSection(
@@ -1400,8 +1537,15 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     whole_population = len(timed) == len(wanted) and not gaps and not reasons & _POPULATION_GAPS
     section._waiting_exact = (waiting_exact if known and group_coverage["waiting"] == "full" and whole_population
                               else None)
+    # #1853 (V1 review 6146314067): queue time measured before any dispatch still ranks under its recorders' coverage,
+    # while item time stays unknown
     rankings = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
-                                 group_coverage=group_coverage, unknown_reasons=section.unknown_reasons)
+                                 group_coverage=recorded if queue_pieces else group_coverage,
+                                 unknown_reasons=section.unknown_reasons, queue=queue_pieces or ())
+    if queue_pieces:  # without a queue the rows read ``rankings`` itself; set only when it differs, like the others
+        section._rankings_without_queue = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
+                                                            group_coverage=group_coverage,
+                                                            unknown_reasons=section.unknown_reasons)
     return section, rankings, wait_durations, placed_required_runs
 
 
@@ -1417,7 +1561,7 @@ def _band_of(lines: int) -> str:
 async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,
                      as_of: datetime, gaps: list[str], membership: str,
                      spans: list | None = None, span_members: list | None = None, *,
-                     pull_facts: dict[str, dict]) -> ItemTimeSection:
+                     pull_facts: dict[str, dict], item_bands: dict[tuple[str, int], str]) -> ItemTimeSection:
     """Each member delivered by the cutoff, from its evidenced first dispatch to its earliest merge, by size band.
     ``spans`` receives each merged member's (first dispatch or None, first merge or None when GitHub gave no time,
     why the start is unknown), and ``span_members`` the member of each, in the same order (#1570)."""
@@ -1466,6 +1610,7 @@ async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], fac
             band = "unknown"
         else:
             band = _band_of(line_size.counted_lines)
+        item_bands[key] = band
         rows[band].append(((end - start).total_seconds() if start is not None else None,
                            reasons + ([why] if why else [])))
         if spans is not None:
@@ -1988,6 +2133,25 @@ def _campaign_prs(members, facts: _Deliveries, began: datetime, as_of: datetime)
     return merged, unresolved
 
 
+async def _slot_change_counts(db, campaign: Campaign, as_of: datetime) -> tuple[
+        int | None, int | None, int | None, str | None]:
+    recording_start = await audit.slot_change_recording_start(db)
+    if recording_start is None:
+        return None, None, None, "slot_history_not_recorded"
+    began = _naive_utc(campaign.started_at)
+    if min(began, as_of) < _naive_utc(recording_start):
+        return None, None, None, "before_recording"
+    recorded = (await db.scalars(select(FactoryAuditEvent.after_values).where(
+        FactoryAuditEvent.event_kind == audit.SLOT_CHANGE_KIND,
+        FactoryAuditEvent.action_outcome == "applied",
+        FactoryAuditEvent.team_context_key == campaign.team_context_key,
+        FactoryAuditEvent.occurred_at >= began,
+        FactoryAuditEvent.occurred_at <= as_of,
+    ))).all()
+    counts = Counter(key for values in recorded for key in audit.SLOT_CHANGE_FIELDS if key in (values or {}))
+    return counts["slot_model"], counts["provider"], counts["slot_member_id"], None
+
+
 async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,
                 as_of: datetime, gaps: list[str], membership: str, pull_facts: dict[str, dict]) -> SizeSection:
     """PRs merged, lines and files per merged PR, team size and team-wide Agent Mail by sender role (#1454)."""
@@ -2013,10 +2177,13 @@ async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _
     else:  # a replacement team may reuse the preset id: its slots and members are not this campaign's
         team_size, by_role = None, None
         reasons.add("team_retired")
+    model_changes, harness_changes, member_changes, changes_reason = await _slot_change_counts(
+        db, campaign, as_of)
     label = "unavailable" if membership == "unavailable" else ("partial" if reasons else "full")
     return SizeSection(prs_merged=None if membership == "unavailable" else len(merged), prs_coverage=prs_coverage,
                        unknown_prs=unknown_prs, lines=lines, files=files, team_size=team_size,
-                       pull_line_sizes=detail or None,
+                       model_changes=model_changes, harness_changes=harness_changes, member_changes=member_changes,
+                       changes_reason=changes_reason, pull_line_sizes=detail or None,
                        line_size_calculation_version="pull-file-exclusions-v1" if detail else None,
                        mail_messages=sum(row.messages for row in by_role) if by_role is not None else None,
                        mail_by_role=by_role or [], coverage=label, unknown_reasons=sorted(reasons))
