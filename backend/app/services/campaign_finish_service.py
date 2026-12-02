@@ -101,7 +101,11 @@ async def preview(db: AsyncSession, campaign_id: int, client) -> dict:
     state = _state(campaign_id, "active", [asdict(issue) for issue in open_issues])
     design = await design_reviews.finish_design_state(db, campaign, membership)
     blockers = await design_reviews.finish_design_blockers(design, membership, client)
-    return state | {"design_blockers": blockers} if blockers else state
+    if blockers:
+        state["design_blockers"] = blockers
+    if design.notes:
+        state["design_review_notes"] = design.notes
+    return state
 
 
 async def _record_transition(db, campaign_id, team, now, actor, status):
@@ -170,6 +174,7 @@ async def start(db: AsyncSession, campaign_id: int, client, *, actor: dict,
                                               membership=membership)
     snapshot.early_open_issues = open_issues
     snapshot.design_reviews = design.snapshot_evidence() or None
+    snapshot.design_review_notes = design.notes or None
     started_at, lifetime = campaign.started_at, campaign.team_context_key
     payload = snapshot.model_dump(mode="json")
     # End the observation transaction before taking a write lock. The compare-and-set

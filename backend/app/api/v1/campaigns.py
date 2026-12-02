@@ -16,6 +16,7 @@ from app.database import get_db
 from app.models.database import AgentTeamPreset, Campaign, MailAgentSession
 from app.models.schemas import (
     CampaignDesignAcceptance,
+    CampaignDesignDeliveryAcceptanceRequest,
     CampaignDesignVerdict,
     CampaignStartUpdate,
 )
@@ -189,6 +190,21 @@ async def accept_campaign_design_finding(finding_id: int, request: CampaignDesig
     actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
     try:
         return await design_reviews.accept_finding(db, finding_id, request.reason, actor)
+    except design_reviews.DesignReviewError as error:
+        await db.rollback()
+        raise HTTPException(error.status, error.code) from None
+
+
+@router.post("/campaigns/{campaign_id}/design-delivery/{scope_id}/{issue_number}/accept",
+             dependencies=[Depends(require_director_action())])
+async def accept_campaign_design_delivery(campaign_id: int, scope_id: int, issue_number: int,
+                                          request: CampaignDesignDeliveryAcceptanceRequest,
+                                          context: Annotated[dict, Depends(operator_write_context)],
+                                          db: Annotated[AsyncSession, Depends(get_db)]):
+    actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
+    try:
+        return await design_reviews.accept_delivery(db, campaign_id, scope_id, issue_number, request.feature_digest,
+                                                    request.reason, actor, github_client)
     except design_reviews.DesignReviewError as error:
         await db.rollback()
         raise HTTPException(error.status, error.code) from None

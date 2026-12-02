@@ -1,4 +1,4 @@
-import type { CampaignDesignReview } from "@/types/factory";
+import type { CampaignDesignNote, CampaignDesignReview } from "@/types/factory";
 import { ROW, Section } from "./SectionShell";
 
 const linkStyle = "text-primary underline underline-offset-2";
@@ -11,11 +11,29 @@ export function DesignIssueLink({ repo, number }: { repo: string; number: number
 
 const verdicts = { matches: "Matches", differs: "Differs", missing: "Missing" };
 
-export function CampaignDesignReviews({ reviews }: { reviews?: CampaignDesignReview[] | null }) {
-  if (!reviews?.length) return null;
+export function CampaignDesignNotes({ notes }: { notes?: CampaignDesignNote[] | null }) {
+  if (!notes?.length) return null;
+  return (
+    <ul aria-label="Design review notes" className="space-y-2 text-sm wrap-anywhere">
+      {notes.map(({ repo, issue_number, kind, acceptance_reason }) => (
+        <li key={`${repo}:${issue_number}:${kind}`}>
+          <DesignIssueLink repo={repo} number={issue_number} /> · {kind === "delivery_accepted"
+            ? <><strong>Director accepted the undelivered feature.</strong> {acceptance_reason}</>
+            : <><strong>Design review not applicable.</strong> The issue closed with no recorded reference.</>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function CampaignDesignReviews({ reviews, notes }: {
+  reviews?: CampaignDesignReview[] | null; notes?: CampaignDesignNote[] | null;
+}) {
+  if (!reviews?.length && !notes?.length) return null;
   return (
     <Section id="campaign-design-reviews" title="Design reviews" surface="detail">
-      {reviews.map((review) => {
+      <CampaignDesignNotes notes={notes} />
+      {reviews?.map((review) => {
         const repo = `${review.repo_owner}/${review.repo_name}`;
         return (
           <article key={review.id} className={`${ROW} space-y-2 text-sm wrap-anywhere`}>

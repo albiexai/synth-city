@@ -655,6 +655,7 @@ export type CampaignSnapshot = {
   size?: SnapshotSize | null;
   lessons?: CampaignLessons | null;
   design_reviews?: CampaignDesignReview[] | null;
+  design_review_notes?: CampaignDesignNote[] | null;
   actor_labels?: Record<string, string>; // #1565: "member:57" -> its slot's display name; absent before v4.4.1
 };
 // #1257: the ranking in two labelled windows. The page of #1493 shows the whole-campaign one.
@@ -701,12 +702,20 @@ export type CampaignDesignBlocker = {
   reason: "design_evidence_unavailable" | "design_delivery_pending" | "design_verdict_required"
     | "design_followup_unlinked" | "design_followup_open" | "design_followup_unavailable";
   finding: CampaignDesignFinding | null;
+  delivery?: { scope_id: number; source_issue_number: number; feature_digest: string };
+};
+export type CampaignDesignNote = {
+  repo: string;
+  issue_number: number;
+  kind: "closed_without_reference" | "delivery_accepted";
+  acceptance_reason: string | null;
 };
 export type CampaignFinishState = {
   campaign_id: number;
   status: CampaignStatus;
   open_issues: CampaignOpenIssue[];
   design_blockers?: CampaignDesignBlocker[];
+  design_review_notes?: CampaignDesignNote[];
   staged_snapshot_id: number | null;
 };
 export type CampaignPageResponse = {

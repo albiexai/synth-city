@@ -15,7 +15,7 @@ import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlo
 import { ApiHttpError, apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
 import type { CampaignDesignBlocker, CampaignFinishState } from "@/types/factory";
-import { DesignIssueLink } from "./CampaignDesignReviews";
+import { CampaignDesignNotes, DesignIssueLink } from "./CampaignDesignReviews";
 
 const DESIGN_BLOCKERS: Record<CampaignDesignBlocker["reason"], string> = {
   design_evidence_unavailable: "Design review evidence is unavailable.",
@@ -25,6 +25,21 @@ const DESIGN_BLOCKERS: Record<CampaignDesignBlocker["reason"], string> = {
   design_followup_open: "The follow-up issue is open.",
   design_followup_unavailable: "The follow-up issue state is unavailable.",
 };
+
+type AcceptanceTarget = { endpoint: string; label: string; featureDigest?: string };
+
+function acceptanceTarget(campaignId: number, { repo, finding, delivery }: CampaignDesignBlocker): AcceptanceTarget | null {
+  if (finding) return {
+    endpoint: `agent-teams/campaign-design-findings/${finding.id}/accept`,
+    label: `Review acceptance for ${finding.element}`,
+  };
+  if (delivery) return {
+    endpoint: `agent-teams/campaigns/${campaignId}/design-delivery/${delivery.scope_id}/${delivery.source_issue_number}/accept`,
+    label: `Review delivery acceptance for ${repo}#${delivery.source_issue_number}`,
+    featureDigest: delivery.feature_digest,
+  };
+  return null;
+}
 
 // #1502 (design §7): Synth City prompts when every member issue is finished; the Director finishes, after confirming
 // the open issues, which are frozen as open. The prompt is shown to everyone. #1571 part 3: the Finish control sits in
@@ -65,7 +80,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
   const working = useRef(false);
   const [preview, setPreview] = useState<CampaignFinishState | null>(null);
   const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
-  const [acceptance, setAcceptance] = useState<{ id: number; reason: string } | null>(null);
+  const [acceptance, setAcceptance] = useState<(AcceptanceTarget & { reason: string }) | null>(null);
   const [acceptanceError, setAcceptanceError] = useState<string | null>(null);
   const endpoint = `agent-teams/campaigns/${campaignId}/finish`;
 
@@ -101,15 +116,15 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
     onRefresh();
   }, false);
 
-  function acceptFinding() {
+  function acceptDesign() {
     const reason = acceptance?.reason.trim();
     if (!acceptance || !reason) return;
     setAcceptanceError(null);
     void run(async (token) => {
-      await apiClient(`agent-teams/campaign-design-findings/${acceptance.id}/accept`, {
+      await apiClient(acceptance.endpoint, {
         method: "POST",
         headers: operatorHeaders(token),
-        body: JSON.stringify({ reason }),
+        body: JSON.stringify({ reason, feature_digest: acceptance.featureDigest }),
       });
       setAcceptance(null);
       try {
@@ -118,7 +133,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
         if (state.status !== "active") onRefresh();
       } catch (error) {
         setPreview(null);
-        setResult({ kind: "error", message: `The finding was accepted. ${failure(error, false)}` });
+        setResult({ kind: "error", message: `The design decision was recorded. ${failure(error, false)}` });
       }
     }, true, (error) => {
       setAcceptanceError(directorFailure(error, {
@@ -171,8 +186,10 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
             <section aria-label="Design review blockers" className="space-y-2 rounded border border-amber-500/60 p-3 text-sm">
               <p className="font-medium">Resolve these design review blockers before finishing.</p>
               <ul className="space-y-3">
-                {blockers.map(({ repo, source_issue_number, reason, finding }) => (
-                  <li key={`${repo}:${source_issue_number}:${finding?.id ?? reason}`} className="space-y-1 wrap-anywhere">
+                {blockers.map((blocker) => {
+                  const { repo, source_issue_number, reason, finding } = blocker;
+                  const target = acceptanceTarget(campaignId, blocker);
+                  return <li key={`${repo}:${source_issue_number}:${finding?.id ?? reason}`} className="space-y-1 wrap-anywhere">
                     <p><DesignIssueLink repo={repo} number={source_issue_number} /> · {DESIGN_BLOCKERS[reason]}</p>
                     {finding && (
                       <>
@@ -181,28 +198,31 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
                         {finding.followup_issue_number !== null && (
                           <p>Follow-up <DesignIssueLink repo={repo} number={finding.followup_issue_number} /></p>
                         )}
-                        {acceptance?.id === finding.id ? (
-                          <div className="space-y-2">
-                            <label className="block" htmlFor="design-acceptance-reason">Reason for acceptance</label>
-                            <textarea id="design-acceptance-reason" className="w-full rounded border bg-background p-2"
-                              maxLength={2000} value={acceptance.reason}
-                              onChange={(event) => setAcceptance({ id: finding.id, reason: event.target.value })} />
-                            <Button size="sm" disabled={!acceptance.reason.trim()} onClick={acceptFinding}>Accept finding</Button>
-                            {acceptanceError && <p role="alert">{acceptanceError}</p>}
-                          </div>
-                        ) : (
-                          <Button variant="outline" size="sm" onClick={() => {
-                            setAcceptance({ id: finding.id, reason: "" });
-                            setAcceptanceError(null);
-                          }}>Review acceptance for {finding.element}</Button>
-                        )}
                       </>
                     )}
-                  </li>
-                ))}
+                    {target && (acceptance?.endpoint === target.endpoint ? (
+                      <div className="space-y-2">
+                        <label className="block" htmlFor="design-acceptance-reason">Reason for acceptance</label>
+                        <textarea id="design-acceptance-reason" className="w-full rounded border bg-background p-2"
+                          maxLength={2000} value={acceptance.reason}
+                          onChange={(event) => setAcceptance({ ...acceptance, reason: event.target.value })} />
+                        <Button size="sm" disabled={!acceptance.reason.trim()} onClick={acceptDesign}>
+                          {target.featureDigest ? "Accept undelivered feature" : "Accept finding"}
+                        </Button>
+                        {acceptanceError && <p role="alert">{acceptanceError}</p>}
+                      </div>
+                    ) : (
+                      <Button variant="outline" size="sm" onClick={() => {
+                        setAcceptance({ ...target, reason: "" });
+                        setAcceptanceError(null);
+                      }}>{target.label}</Button>
+                    ))}
+                  </li>;
+                })}
               </ul>
             </section>
           )}
+          <CampaignDesignNotes notes={preview?.design_review_notes} />
           {issues.length > 0 && (
             <div className="space-y-2 rounded border border-amber-500/60 p-3 text-sm">
               <p>{issues.length} {issues.length === 1 ? "issue is" : "issues are"} still open. They are frozen as open, not

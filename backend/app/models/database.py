@@ -1365,6 +1365,19 @@ class CampaignDesignReview(Base):
     evidence: Mapped[list[dict] | None] = mapped_column(JSON)
 
 
+class CampaignDesignDeliveryAcceptance(Base):
+    """The Director's decision for one undelivered campaign feature generation."""
+
+    __tablename__ = "campaign_design_delivery_acceptances"
+
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"), primary_key=True)
+    scope_context_key: Mapped[str] = mapped_column(String, primary_key=True)
+    feature_digest: Mapped[str] = mapped_column(String, primary_key=True)
+    accepted_at: Mapped[datetime] = mapped_column(DateTime)
+    accepted_by: Mapped[str] = mapped_column(String)
+    reason: Mapped[str] = mapped_column(Text)
+
+
 class CampaignDesignFinding(Base):
     """An element that differs from the reference, with its follow-up or acceptance."""
 
