@@ -2,13 +2,14 @@
 import asyncio
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
-from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubWorkspace, MailAgentSession, MailTeamMember, TeamGithubScope
+from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkspace, MailAgentSession, MailTeamMember, TeamGithubScope
 from app.models.schemas import (
     AgentTeamCreateFromMailRequest,
     AgentTeamCreateFromBridgeRequest,
@@ -255,6 +256,50 @@ async def test_slot_ui_color_is_persisted_and_clearable(db, tmp_path):
         AgentTeamSlotUpdate(ui_color=None),
     )
     assert updated.slots[0].ui_color is None
+
+
+@pytest.mark.asyncio
+async def test_slot_change_audit_keeps_only_typed_values_and_records_member_removal(db, tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(agent_team_service, "_provision_slot_workspace_trust", AsyncMock())
+    preset = await agent_team_service.create_preset(
+        db,
+        AgentTeamPresetCreate(name="Audit team", slots=[
+            AgentTeamSlotCreate(display_name="First", provider="codex-cli", repo_path=str(repo)),
+            AgentTeamSlotCreate(display_name="Second", provider="codex-cli", repo_path=str(repo),
+                                launch_options={"model": "gpt-6.1-sol"}),
+        ]),
+    )
+    slot_id = preset.slots[1].id
+    config = AgentTeamSlotUpdate(
+        provider="claude-code", launch_options={"model": "claude-sonnet-4-6", "prompt": "private launch text"},
+        charter="private charter text",
+    )
+    await agent_team_service.update_slot(db, slot_id, config)
+    await agent_team_service.update_slot(db, slot_id, config)
+    await agent_team_service.update_slot(db, slot_id, AgentTeamSlotUpdate(display_name="Renamed"))
+    with pytest.raises(ValueError):
+        await agent_team_service.update_slot(db, slot_id, AgentTeamSlotUpdate(provider="unknown-provider"))
+    await db.rollback()
+
+    slot = await db.get(AgentTeamSlot, slot_id)
+    member = await agent_mail_service.get_or_create_slot_member(db, slot)
+    member_id = member.id
+    await db.commit()
+    await agent_team_service.delete_slot(db, slot_id)
+    events = (await db.scalars(select(FactoryAuditEvent).where(
+        FactoryAuditEvent.event_kind == "slot_change").order_by(FactoryAuditEvent.id))).all()
+    assert [(event.before_values, event.after_values) for event in events] == [
+        ({"provider": "codex-cli", "slot_model": "gpt-6.1-sol"},
+         {"provider": "claude-code", "slot_model": "claude-sonnet-4-6"}),
+        ({"slot_member_id": None}, {"slot_member_id": member_id}),
+        ({"slot_member_id": member_id}, {"slot_member_id": None}),
+    ]
+    assert len({event.team_context_key for event in events}) == 1
+    assert all(event.team_context_key and event.context_snapshot["original_slot_id"] == slot_id
+               and event.context_snapshot["slot_created_at"] for event in events)
+    assert all("private" not in repr(event.context_snapshot) for event in events)
 
 
 @pytest.mark.asyncio

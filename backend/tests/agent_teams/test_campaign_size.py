@@ -3,8 +3,8 @@
 PRs merged are the distinct PR artifacts of the members' sourced merges in the campaign; a merge without its PR or its
 time is unknown. Lines (additions plus deletions) and files (``changed_files``) come from each merged PR's R2 facts,
 as their median and largest with n; a PR without complete facts is unknown with item time's reason names. Team size is
-today's configured slot count, disabled slots included (slots keep no history), and model and member changes are
-unknown, never zero, until #1455 records them. Agent Mail is team-wide: messages in the campaign sent by a team member or
+today's configured slot count, disabled slots included. Slot change counts use recorded events only after the slot
+recorder covers the campaign. Agent Mail is team-wide: messages in the campaign sent by a team member or
 delivered to one (a receipt, so a broadcast counts only where it reached the team), by the sender's role.
 """
 from __future__ import annotations
@@ -13,18 +13,20 @@ import inspect
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from app.models.database import (
     AgentTeamSlot,
     CampaignSnapshot,
     CampaignUpgradeCoverage,
+    FactoryAuditEvent,
     GithubWorkItem,
     MailExternalActor,
     MailMessage,
     MailReceipt,
     MailTeamMember,
 )
+from app.services import campaign_page_service as page_service
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
@@ -481,6 +483,54 @@ async def test_team_size_is_todays_configured_slot_count_with_disabled_slots_and
     size = await _size(db, world, [(10, 60, {})])
     assert (size.team_size, size.team_size_basis) == (4, "current_configured_slots_including_disabled")
     assert (size.model_changes, size.member_changes, size.changes_reason) == (None, None, "slot_history_not_recorded")
+
+
+@pytest.mark.parametrize("recording_minute", [-1, 1], ids=["full", "before-recording"])
+async def test_slot_change_counts_require_coverage_and_keep_the_team_lifetime_and_cutoff(db, world, monkeypatch,
+                                                                                       recording_minute):
+    event_count = select(func.count()).select_from(FactoryAuditEvent)
+    before = await db.scalar(event_count)
+    conn = await db.connection()
+    await audit.install_slot_change_coverage(conn, installed_at=_m(recording_minute))
+    await audit.install_slot_change_coverage(conn, installed_at=_m(90))
+    assert await audit.slot_change_recording_start(db) == _m(recording_minute)
+    assert await db.scalar(event_count) == before
+    empty = await _size(db, world, [], as_of=_m(10))
+    if recording_minute < 0:
+        assert (empty.model_changes, empty.harness_changes, empty.member_changes, empty.changes_reason) == (0, 0, 0, None)
+    else:
+        assert (empty.model_changes, empty.harness_changes, empty.member_changes, empty.changes_reason) == (
+            None, None, None, "before_recording")
+    slot = await _slot(db, world.team, 0)
+    other = await _slot(db, world.other, 0)
+    for owner_slot, minute, fields in (
+        (slot, -1, {"slot_model": "before.start"}),
+        (slot, 17, {"slot_model": "model.v2", "provider": "claude-code"}),
+        (slot, 20, {"slot_member_id": 42}),
+        (slot, 21, {"slot_member_id": 43}),
+        (other, 20, {"slot_model": "other.team"}),
+    ):
+        await audit.record_event(
+            db, event_kind=audit.SLOT_CHANGE_KIND, source="test", occurred_at=_m(minute),
+            actor=audit.derive_actor(actor_kind="system"), action_outcome="applied",
+            team_preset_id=owner_slot.preset_id, team_slot_id=owner_slot.id, after_values=fields,
+        )
+    await db.commit()
+    campaign = await campaigns.current(db, world.team)
+    github = FakeGithub(labelled={"a1": [], "a2": []})
+    full = await snapshots.build_snapshot(db, campaign, github, as_of=_m(20), cached=False)
+    scoped = await snapshots.build_snapshot(db, campaign, github, as_of=_m(20), cached=False, repository="o/a1")
+    expected = (1, 1, 1, None) if recording_minute < 0 else (None, None, None, "before_recording")
+    for snapshot in (full, scoped):
+        size = snapshot.size
+        assert (size.model_changes, size.harness_changes, size.member_changes, size.changes_reason) == expected
+
+    async def read_scoped(*args, **kwargs):
+        return scoped
+
+    monkeypatch.setattr(snapshots, "read_live_snapshot", read_scoped)
+    page = await page_service.campaign_page(db, campaign, github, repository="o/a1")
+    assert ("size.harness_changes" in page.scope.team_wide) is (recording_minute < 0)
 
 
 @pytest.mark.invariant

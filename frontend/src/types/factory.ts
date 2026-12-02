@@ -609,8 +609,9 @@ export type SnapshotSize = {
   team_size: number | null;
   team_size_basis: string;
   model_changes: number | null;
+  harness_changes?: number | null;
   member_changes: number | null;
-  changes_reason: string;
+  changes_reason: string | null;
   mail_messages: number | null;
   mail_by_role: { role: string; messages: number }[];
   mail_scope: string;

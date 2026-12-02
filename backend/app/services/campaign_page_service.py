@@ -115,8 +115,11 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
         scope = CampaignPageScope(kind="repository", repository=repository, team_wide=TEAM_WIDE)
     if campaign.status != "finished":
         snapshot = await snapshots.read_live_snapshot(db, campaign, client, repository=repository)
-        if repository is not None and snapshot is not None and snapshot.repositories:
-            scope = scope.model_copy(update={"repository": snapshot.repositories[0].repo})
+        if repository is not None and snapshot is not None:
+            if snapshot.repositories:
+                scope = scope.model_copy(update={"repository": snapshot.repositories[0].repo})
+            if snapshot.size is not None and snapshot.size.harness_changes is not None:
+                scope = scope.model_copy(update={"team_wide": [*scope.team_wide, "size.harness_changes"]})
         status = await finishing_status(db, campaign.id) if campaign.status == "finishing" and repository is None else None
         return CampaignPageResponse(
             campaign=header, scope=scope, source="live" if snapshot is not None else "building",

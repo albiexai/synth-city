@@ -431,11 +431,12 @@ class SizeSection(BaseModel):
     pull_line_sizes: list[PullLineDetail] | None = Field(default=None, exclude_if=lambda value: value is None)
     line_size_calculation_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
     team_size: int | None
-    # Slots keep no history: today's configured slots, disabled ones included; not active members, not the cutoff's
+    # Today's configured slots include disabled ones; this is not a historical roster count.
     team_size_basis: str = "current_configured_slots_including_disabled"
-    model_changes: int | None = None  # unknown until slot changes are recorded (#1455), never zero
+    model_changes: int | None = None
+    harness_changes: int | None = Field(default=None, exclude_if=lambda value: value is None)
     member_changes: int | None = None
-    changes_reason: str = "slot_history_not_recorded"
+    changes_reason: str | None = "slot_history_not_recorded"
     mail_messages: int | None
     mail_by_role: list[MailRoleCount]
     mail_scope: str = "team"  # Agent Mail belongs to members, so it is team-wide, never per repository
@@ -668,6 +669,9 @@ async def _fingerprint(db, campaign: Campaign, *, scoped: bool = False) -> tuple
                                      .join(FactoryContextKey, _lifetime(campaign.team_context_key))
                                      .order_by(GithubWorkspace.id))).all())
     markers = tuple((entry.measure, entry.started_at) for entry in await upgrade.recorded_coverage(db, campaign))
+    slot_recording = await audit.slot_change_recording_start(db)
+    if slot_recording is not None:
+        markers += (("slot_changes", slot_recording),)
     # Retiring the team ends the cache even with no repositories or work items (V1 review 6080664549).
     live = await audit.current_context_key(db, "team", campaign.preset_id) == campaign.team_context_key
     # #1246: installing the lifecycle coverage marker changes item time without any new event (V1 review 448).
@@ -2129,6 +2133,25 @@ def _campaign_prs(members, facts: _Deliveries, began: datetime, as_of: datetime)
     return merged, unresolved
 
 
+async def _slot_change_counts(db, campaign: Campaign, as_of: datetime) -> tuple[
+        int | None, int | None, int | None, str | None]:
+    recording_start = await audit.slot_change_recording_start(db)
+    if recording_start is None:
+        return None, None, None, "slot_history_not_recorded"
+    began = _naive_utc(campaign.started_at)
+    if min(began, as_of) < _naive_utc(recording_start):
+        return None, None, None, "before_recording"
+    recorded = (await db.scalars(select(FactoryAuditEvent.after_values).where(
+        FactoryAuditEvent.event_kind == audit.SLOT_CHANGE_KIND,
+        FactoryAuditEvent.action_outcome == "applied",
+        FactoryAuditEvent.team_context_key == campaign.team_context_key,
+        FactoryAuditEvent.occurred_at >= began,
+        FactoryAuditEvent.occurred_at <= as_of,
+    ))).all()
+    counts = Counter(key for values in recorded for key in audit.SLOT_CHANGE_FIELDS if key in (values or {}))
+    return counts["slot_model"], counts["provider"], counts["slot_member_id"], None
+
+
 async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,
                 as_of: datetime, gaps: list[str], membership: str, pull_facts: dict[str, dict]) -> SizeSection:
     """PRs merged, lines and files per merged PR, team size and team-wide Agent Mail by sender role (#1454)."""
@@ -2154,10 +2177,13 @@ async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _
     else:  # a replacement team may reuse the preset id: its slots and members are not this campaign's
         team_size, by_role = None, None
         reasons.add("team_retired")
+    model_changes, harness_changes, member_changes, changes_reason = await _slot_change_counts(
+        db, campaign, as_of)
     label = "unavailable" if membership == "unavailable" else ("partial" if reasons else "full")
     return SizeSection(prs_merged=None if membership == "unavailable" else len(merged), prs_coverage=prs_coverage,
                        unknown_prs=unknown_prs, lines=lines, files=files, team_size=team_size,
-                       pull_line_sizes=detail or None,
+                       model_changes=model_changes, harness_changes=harness_changes, member_changes=member_changes,
+                       changes_reason=changes_reason, pull_line_sizes=detail or None,
                        line_size_calculation_version="pull-file-exclusions-v1" if detail else None,
                        mail_messages=sum(row.messages for row in by_role) if by_role is not None else None,
                        mail_by_role=by_role or [], coverage=label, unknown_reasons=sorted(reasons))
