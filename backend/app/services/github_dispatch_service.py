@@ -887,7 +887,7 @@ class GithubDispatchService:
         """
         await db.refresh(item, with_for_update=True)
         mark = disposition_kind(item.dispatch_status, item.attention_disposition)
-        if item.dispatch_status not in ("escalated", "failed") or mark == "split" or (automatic and mark):
+        if mark == "split" or (automatic and mark):
             return
         held = (
             await db.execute(
