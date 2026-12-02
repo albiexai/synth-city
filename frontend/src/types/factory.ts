@@ -407,6 +407,7 @@ export type HealthBottleneckStage = {
   median_seconds: number;
   small_sample: boolean;
   coverage: HealthCoverage;
+  queue_unknown_share?: number | null; // #1906: the free-builder wait's unknown queue time, as a share of the queue
 };
 export type HealthBottleneckWindow = {
   window: "whole_campaign" | "last_four_hours";
