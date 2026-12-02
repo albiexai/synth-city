@@ -639,6 +639,84 @@ describe("flow and size", () => {
     expect(within(sizeRegion).getByRole("list", { name: "Agent Mail by sender role" })).toHaveTextContent("leader 3");
   });
 
+  // #1570 / #1883: each marker shows its stages past the threshold, its mapped stage and the CI share, before and after
+  const side = (items: number, median: number | null, coverage = "full", reasons: string[] = []) => ({
+    items, median_seconds: median, coverage, unknown_reasons: reasons });
+  const shareSide = (items: number, share: number | null, coverage = "full", reasons: string[] = []) => ({
+    items, share, coverage, unknown_reasons: reasons });
+  const stage = (name: string, before: object, after: object, changed: boolean, mapped = false) => ({
+    stage: name, before, after, changed, mapped, shown: changed || mapped }); // shown as the backend sets it
+  const marker = (fields: string[], extra: object) => ({
+    at: "2026-11-27T10:00:00Z", source: "agent_teams.update_github_scope", fields,
+    before: { items: 6, median_seconds: 7200, small_sample: false },
+    after: { items: 6, median_seconds: 3600, small_sample: false }, straddling: 0, unknown: 0, ...extra });
+  const flowOf = (markers: object[], extra: object = {}) => ({
+    merges: 12, unknown_merges: 0, coverage: "full", marker_coverage: "full", unknown_reasons: [],
+    weeks: [{ week_start: "2026-11-23", merges: 12, partial: true }], markers, ...extra });
+  const openFlow = async (flow: object) => {
+    open(page({ snapshot: snapshot({ flow }) }));
+    mount();
+    return screen.findByRole("region", { name: "Flow" });
+  };
+
+  it("a review-setting marker reads its review waits and the CI share before and after, with n", async () => {
+    const region = await openFlow(flowOf([marker(["max_approval_rounds"], {
+      stages: [
+        stage("review", side(2, 1800), side(2, 600), true, true), // changed and the setting's stage
+        stage("required_check", side(2, 600), side(2, 600), false),
+        stage("decision", side(2, 0), side(2, 0), false),
+        stage("rework", side(0, null, "unavailable", ["stage_not_recorded"]),
+          side(0, null, "unavailable", ["stage_not_recorded"]), false),
+      ],
+      ci_share: { before: shareSide(2, 0.18), after: shareSide(2, 0.29) },
+    })]));
+    expect(region).toHaveTextContent("Item time · median 2 h → 1 h (n 6 → 6)"); // compact on a v19 marker (#1848's target)
+    fireEvent.click(within(region).getByText("Stage waits and CI share (2)")); // a closed details control
+    const rows = within(region).getByRole("list", { name: "Stage waits and CI share" });
+    expect(within(rows).getAllByRole("listitem").map((row) => row.textContent)).toEqual([
+      "Review · median 30 min → 10 min (n 2 → 2)", "CI share · 18% → 29% (n 2 → 2)"]);
+    expect(rows).not.toHaveTextContent(/Required checks|Decisions|Rework/); // not past the threshold, not mapped
+  });
+
+  it("an unrecorded stage and an empty side read as recorded, never as 0", async () => {
+    const region = await openFlow(flowOf([marker(["max_continuation_revisions"], {
+      after: { items: 0, median_seconds: null, small_sample: false },
+      stages: [
+        stage("review", side(6, 1800), side(0, null, "unavailable", ["no_item_dispatched_and_merged_since"]), true),
+        stage("rework", side(0, null, "unavailable", ["stage_not_recorded"]),
+          side(0, null, "unavailable", ["stage_not_recorded"]), false, true),
+      ],
+      ci_share: { before: shareSide(0, null, "unavailable", ["required_checks_not_reconciled_with_attempt_intervals"]),
+        after: shareSide(0, null, "unavailable", ["no_item_dispatched_and_merged_since"]) },
+    })]));
+    fireEvent.click(within(region).getByRole("button", { name: "Show the change" }));
+    expect(region).toHaveTextContent("Item time · median 2 h → no item dispatched and merged since (n 6 → 0)");
+    fireEvent.click(within(region).getByText("Stage waits and CI share (3)"));
+    const rows = within(region).getByRole("list", { name: "Stage waits and CI share" });
+    const [review, rework, share] = within(rows).getAllByRole("listitem").map((row) => row.textContent ?? "");
+    expect(review).toBe("Review · median 30 min → no item dispatched and merged since (n 6 → 0)");
+    expect(rework).toBe("Rework · not recorded (stage not recorded)");
+    expect(share).toBe("CI share · not recorded (required checks not reconciled with attempt intervals) → no item dispatched "
+      + "and merged since (n 0 → 0)");
+    expect(rows).not.toHaveTextContent(/\b0 min|\b0%/);
+  });
+
+  it("a marker from before the stage fields renders as before", async () => {
+    const region = await openFlow(flowOf([marker(["max_approval_rounds"], {})]));
+    expect(within(region).queryByRole("list", { name: "Stage waits and CI share" })).toBeNull();
+    expect(within(region).queryByText(/Item time ·/)).toBeNull(); // the two-column comparison, as before
+    expect(region).toHaveTextContent("2 h · n = 6");
+    expect(region).toHaveTextContent("1 h · n = 6");
+  });
+
+  it.each([["with", true], ["without", false]])("the comparison's limits are disclosed %s marker_limits", async (_, limited) => {
+    const region = await openFlow(flowOf([marker(["max_approval_rounds"], {})], limited ? {
+      marker_limits: ["required_check_changes_not_marker_sources", "decision_waits_share_pause_overlap"] } : {}));
+    const disclosure = "Required-check changes are not recorded as change markers yet. A decision wait shares any overlap with a pause.";
+    if (limited) expect(region).toHaveTextContent(disclosure);
+    else expect(region).not.toHaveTextContent("Required-check changes are not recorded");
+  });
+
   it("labels old snapshots unknown without generating zero counts", async () => { // invariant
     open(page({ source: "frozen", snapshot: snapshot({ flow: null }) }));
     mount();

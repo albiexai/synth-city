@@ -548,6 +548,19 @@ export type SnapshotMarkerSide = { items: number; median_seconds: number | null;
 // #1565: a changed field's recorded values. ``recorded`` is false when the ledger did not keep them (free text).
 export type SnapshotFieldValue = boolean | number | string | string[] | null;
 export type SnapshotFieldChange = { field: string; before: SnapshotFieldValue; after: SnapshotFieldValue; recorded: boolean };
+// #1570: a ranked stage's wait, or the CI share, on one side of a change marker. Absent before v19.
+export type SnapshotMarkerStageSide = {
+  items: number; median_seconds: number | null; coverage: HealthCoverage; unknown_reasons?: string[];
+};
+export type SnapshotMarkerStage = {
+  stage: string; // review, required_check, decision or rework
+  before: SnapshotMarkerStageSide;
+  after: SnapshotMarkerStageSide;
+  changed: boolean; // moved by at least 20% and 5 minutes
+  mapped: boolean; // a changed field is about this stage
+  shown: boolean; // changed or mapped; every stage stays in the data
+};
+export type SnapshotMarkerShareSide = { items: number; share: number | null; coverage: HealthCoverage; unknown_reasons?: string[] };
 // #1565: an operator pause of the team (autonomy off, or the dispatch limit at 0), from start to end (null: still paused).
 export type SnapshotPausedSpan = { field: string; source: string; start: string; end: string | null };
 export type SnapshotFlow = {
@@ -565,8 +578,11 @@ export type SnapshotFlow = {
     after: SnapshotMarkerSide;
     straddling: number;
     unknown: number;
+    stages?: SnapshotMarkerStage[]; // #1570: absent before v19
+    ci_share?: { before: SnapshotMarkerShareSide; after: SnapshotMarkerShareSide } | null; // #1570
   }[];
   marker_coverage: string;
+  marker_limits?: string[]; // #1570: the comparison's disclosed limits; absent before v19
   coverage: string;
   unknown_reasons: string[];
 };
