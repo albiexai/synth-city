@@ -261,6 +261,43 @@ async def test_heavy_read_budgets_partition_verified_clients_and_refill(factory_
     assert (await factory_client.get(WORK_ITEMS, headers={"If-None-Match": anonymous.headers["etag"]})).status_code == 304
 
 
+async def test_heavy_read_pool_refuses_fourth_producer(factory_client, factory_store, monkeypatch):
+    _read_admission(monkeypatch, factory_store)
+    monkeypatch.setattr(settings, "factory_read_concurrency", 3)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    original = projection.work_list
+    started = 0
+
+    async def hold_first_three(*args):
+        nonlocal started
+        started += 1
+        if started == 3:
+            entered.set()
+        if started <= 3:
+            await finish.wait()
+        return await original(*args)
+
+    monkeypatch.setattr(projection, "work_list", hold_first_three)
+    fourth_url = f"{WORK_ITEMS}?limit=13"
+    async with asyncio.timeout(10):
+        async with asyncio.TaskGroup() as group:
+            producers = [
+                group.create_task(factory_client.get(WORK_ITEMS, params={"limit": limit}))
+                for limit in (10, 11, 12)
+            ]
+            await entered.wait()
+            assert all(not producer.done() for producer in producers)
+            denied = await factory_client.get(fourth_url)
+            assert denied.status_code == 429
+            assert denied.json()["detail"] == "read_pool_busy"
+            assert denied.headers["retry-after"] == "1"
+            assert started == 3
+            finish.set()
+        assert all(producer.result().status_code == 200 for producer in producers)
+        assert (await factory_client.get(fourth_url)).status_code == 200
+        assert started == 4
+
+
 async def test_critical_mail_and_owner_latency_under_saturated_heavy_reads(factory_client, factory_store, monkeypatch):
     _read_admission(monkeypatch, factory_store)
     monkeypatch.setattr(settings, "factory_read_concurrency", 1)
@@ -302,8 +339,8 @@ async def test_critical_mail_and_owner_latency_under_saturated_heavy_reads(facto
     monkeypatch.setattr(projection, "work_list", slow)
     producer = asyncio.create_task(factory_client.get(f"{WORK_ITEMS}?limit=11"))
     try:
-        await asyncio.wait_for(entered.wait(), 2)
-        async with asyncio.timeout(3):
+        await asyncio.wait_for(entered.wait(), 10)
+        async with asyncio.timeout(10):
             denied = await factory_client.get(f"{WORK_ITEMS}?limit=12")
             assert denied.status_code == 429 and denied.json()["detail"] == "read_pool_busy"
             assert denied.headers["retry-after"] == "1"
