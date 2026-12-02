@@ -13,6 +13,7 @@ import { CampaignCI, CampaignCIDetail } from "../components/campaign/CampaignCI"
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignLessons } from "../components/campaign/CampaignLessons";
+import { CampaignDesignReviews } from "../components/campaign/CampaignDesignReviews";
 import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFinish";
 import { FinishingStatus, FreezeNow } from "../components/campaign/CampaignFinishing";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
@@ -162,6 +163,7 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
       </Panel>
       <Panel name="details" show={tab}>
         {lessons}
+        {!repositoryView && <CampaignDesignReviews reviews={snapshot.design_reviews} notes={snapshot.design_review_notes} />}
         <CampaignCI ci={snapshot.ci} detail={ciPage} />
         {/* A pinned snapshot has no page of its own: its recorded detail follows the summary, from the pinned snapshot. */}
         {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline team={teamId ?? null} />}

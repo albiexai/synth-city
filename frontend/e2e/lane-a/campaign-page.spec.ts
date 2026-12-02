@@ -289,6 +289,82 @@ test('@active a refused Finish shows the server\'s reason', async ({ page, guard
     .toContainText('Finish was refused: Director actions are not available through Mail.')
 })
 
+test('@active a design finding blocks Finish until the Director accepts it with a reason', async ({ page }) => {
+  await open(page, 390, 'light', READY)
+  const reason = 'The current text fits the narrow layout.'
+  const deliveryReason = 'The campaign closes while the next delivery stays open.'
+  const delivery = { scope_id: 3, source_issue_number: 11, feature_digest: 'b'.repeat(64) }
+  const legacyNote = { repo: 'o/a1', issue_number: 8, kind: 'closed_without_reference', acceptance_reason: null }
+  const acceptedDelivery = { repo: 'o/b2', issue_number: 11, kind: 'delivery_accepted', acceptance_reason: deliveryReason }
+  const finding = { id: 17, element: 'Empty state', detail: 'The current wording differs from the reference.',
+    kind: 'differs', severity: 'minor', followup_issue_number: 14, accepted_at: null, acceptance_reason: null }
+  let acceptance: unknown = null
+  let deliveryAcceptance: unknown = null
+  let confirmation: unknown = null
+  await page.route('**/api/v1/agent-teams/campaign-design-findings/17/accept', async route => {
+    acceptance = route.request().postDataJSON()
+    await route.fulfill({ json: { ...finding, accepted_at: '2026-11-29T11:00:00Z', acceptance_reason: reason } })
+  })
+  await page.route('**/api/v1/agent-teams/campaigns/41/design-delivery/3/11/accept', async route => {
+    deliveryAcceptance = route.request().postDataJSON()
+    await route.fulfill({ json: acceptedDelivery })
+  })
+  await page.route(FINISH, async route => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({ json: { campaign_id: 41, status: 'active', open_issues: OPEN_ISSUES, staged_snapshot_id: null,
+        design_blockers: [
+          ...(acceptance ? [] : [{ repo: 'o/a1', source_issue_number: 9, reason: 'design_followup_open', finding }]),
+          ...(deliveryAcceptance ? [] : [{ repo: 'o/b2', source_issue_number: 11, reason: 'design_delivery_pending', finding: null, delivery }]),
+        ],
+        design_review_notes: deliveryAcceptance ? [legacyNote, acceptedDelivery] : [legacyNote] } })
+      return
+    }
+    confirmation = route.request().postDataJSON()
+    await route.fulfill({ json: { campaign_id: 41, status: 'finished', open_issues: OPEN_ISSUES, staged_snapshot_id: 5 } })
+  })
+  await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: confirmation ? {
+    ...SNAPSHOT, source: 'frozen', snapshot_version: 1, campaign: { ...SNAPSHOT.campaign, status: 'finished' },
+    snapshot: { ...SNAPSHOT.snapshot, design_reviews: [{ id: 3, repo_owner: 'o', repo_name: 'a1', source_issue_number: 9,
+      verdict: 'differs', reviewed_head_sha: 'a'.repeat(40),
+      evidence: [{ kind: 'output', viewport: null, url: 'https://evidence.example/transcript' }],
+      findings: [{ ...finding, accepted_at: '2026-11-29T11:00:00Z', acceptance_reason: reason }] }],
+      design_review_notes: [legacyNote, acceptedDelivery] },
+  } : READY }))
+
+  await enterDirectorKey(page)
+  await page.getByRole('button', { name: 'Finish campaign…' }).click()
+  const dialog = page.getByRole('alertdialog', { name: 'Finish the campaign?' })
+  const blocked = dialog.getByRole('region', { name: 'Design review blockers' })
+  const finish = dialog.getByRole('button', { name: 'Finish campaign', exact: true })
+  await expect(blocked.getByRole('link', { name: 'o/a1#9' })).toBeVisible()
+  await expect(blocked.getByRole('link', { name: 'o/a1#14' })).toBeVisible()
+  await expect(dialog.getByRole('list', { name: 'Design review notes' })).toContainText('o/a1#8 · Design review not applicable.')
+  await expect(finish).toBeDisabled()
+  await blocked.getByRole('button', { name: 'Review acceptance for Empty state' }).click()
+  const accept = blocked.getByRole('button', { name: 'Accept finding' })
+  await expect(accept).toBeDisabled()
+  await blocked.getByLabel('Reason for acceptance').fill(reason)
+  await accept.click()
+  await expect(blocked.getByRole('link', { name: 'o/a1#14' })).toHaveCount(0)
+  expect(acceptance).toEqual({ reason })
+  await expect(finish).toBeDisabled()
+  await blocked.getByRole('button', { name: 'Review delivery acceptance for o/b2#11' }).click()
+  await blocked.getByLabel('Reason for acceptance').fill(deliveryReason)
+  await blocked.getByRole('button', { name: 'Accept undelivered feature' }).click()
+  await expect(finish).toBeEnabled()
+  expect(deliveryAcceptance).toEqual({ feature_digest: delivery.feature_digest, reason: deliveryReason })
+  await finish.click()
+  await expect.poll(() => confirmation).toEqual({ confirm: 'FINISH', expected_open_issues: [['o/a1', 7], ['o/b2', 3]] })
+  await page.getByRole('button', { name: 'Refresh' }).click()
+  await tabLink(page, 'Details').click()
+  const evidence = page.getByRole('region', { name: 'Design reviews' })
+  await expect(evidence).toContainText('o/a1#9 · Differs')
+  await expect(evidence).toContainText(reason)
+  await expect(evidence).toContainText(deliveryReason)
+  await expect(evidence).toContainText('Design review not applicable.')
+  await expect(evidence.getByRole('link', { name: 'Output evidence' })).toHaveAttribute('href', 'https://evidence.example/transcript')
+})
+
 test('@active the Director starts the next campaign from Retrospectives', async ({ page }) => {
   const team = { id: 901, name: 'Example team' }
   const recorded = { value: 1, coverage: 'full', reason: null }

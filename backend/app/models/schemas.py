@@ -3112,6 +3112,10 @@ class CampaignDesignAcceptance(BaseModel):
     reason: str = Field(min_length=1, max_length=2000)
 
 
+class CampaignDesignDeliveryAcceptanceRequest(CampaignDesignAcceptance):
+    feature_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class GithubDesignReviewSettings(BaseModel):
     """Repository-owned reference rules and preview instructions."""
 

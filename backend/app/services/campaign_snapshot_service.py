@@ -521,6 +521,8 @@ class Snapshot(BaseModel):
     cost: CampaignCost | None = None
     early_open_issues: list[campaigns.CampaignMember] | None = None
     lessons: CampaignLessons | None = None  # captured on publication of the first final version
+    design_reviews: list[dict] | None = None  # captured at Finish and carried into later versions
+    design_review_notes: list[dict] | None = None
     # #1565 item 11: the name of each ``member:N`` actor in time went and the bottlenecks, its team slot's display name
     # (the member's own without a slot). Names, not measurements: outside the version digest. Additive.
     actor_labels: dict[str, str] = {}
@@ -2886,10 +2888,14 @@ async def recompute(db, campaign: Campaign, client, *, actor: dict, as_of: datet
     # GitHub is read now (V1 review 6080664549): today's membership is never attributed to an earlier cutoff.
     snapshot = await build_snapshot(db, campaign, client, as_of=end, observed_at=observed_at or now, cached=False,
                                     include_suite_growth=True, historical_sizes=True)
-    if previous.payload.get("early_open_issues") is not None or previous.payload.get("lessons") is not None:
+    if any(previous.payload.get(field) is not None for field in (
+        "early_open_issues", "lessons", "design_reviews", "design_review_notes",
+    )):
         frozen = Snapshot.model_validate(previous.payload)
         snapshot.early_open_issues = frozen.early_open_issues
         snapshot.lessons = frozen.lessons
+        snapshot.design_reviews = frozen.design_reviews
+        snapshot.design_review_notes = frozen.design_review_notes
     payload = snapshot.model_dump(mode="json")
     for _attempt in range(_RECOMPUTE_ATTEMPTS):
         version = (await db.scalar(select(func.max(CampaignSnapshot.version)).where(
