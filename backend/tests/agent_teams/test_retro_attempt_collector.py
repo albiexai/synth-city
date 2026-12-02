@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.database import (
@@ -1141,3 +1141,47 @@ async def test_each_paused_row_ends_at_its_recorded_end_within_its_own_dispatch(
         ("observation_paused", 25, 30), ("observation_paused", 25, 30)]  # its own event and its row, to 30
     assert [span for span in _factory(first) if span[0] == "observation_paused"] == [
         ("observation_paused", 5, 10), ("observation_paused", 5, 10)]
+
+
+async def test_the_collector_reads_each_items_check_runs_once_and_the_poll_rollbacks_once_per_team(db):
+    """#1656: the item's repository comes from its identity read, its heads' check runs from one read for all its
+    attempts, and the poll rollbacks from one read for the team; each attempt still gets only its own heads' runs."""
+    team, items = await _team(db, items=2)
+    db.add(_poll(65, 75))
+    for item in items:
+        await _dispatch(db, item, 1, _at(0))
+        await _bound(db, item, 1, await _revision(db, item, f"a{item.id}"), _at(30))
+        await _dispatch(db, item, 2, _at(60), current_nonce=f"b{item.id}")
+        # the second attempt's head ``c`` ran inside the first attempt's window: it is still not the first's
+        for nonce, sha, at in ((f"a{item.id}", f"h{item.id}a", 10), (f"b{item.id}", f"h{item.id}b", 70),
+                               (f"b{item.id}", f"h{item.id}c", 40)):
+            await _watch(db, item, nonce, sha, _at(at))
+            db.add(GithubCheckRunHistory(repository="example/repo", check_run_id=next(RUNS), head_sha=sha,
+                                         scope_id=item.scope_id, pr_number=5, check_name="ci", required=True,
+                                         conclusion="success", job_created_at=_at(at), started_at=_at(at),
+                                         completed_at=_at(at + 5), observed_at=_at(at)))
+    await db.commit()
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        result = await collect_team_attempts(db, team.id, campaign_start=_at(-10), as_of=_at(120))
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    reads = [sum(f"FROM {table}" in sql for sql in statements) for table in (
+        "github_check_run_history", "operations_findings")]
+    assert reads == [2, 1]
+    assert not [sql for sql in statements if "FROM team_github_scopes \nWHERE team_github_scopes.id" in sql]
+    by_item = {item.id: [a for a in result.attempts if a.item_id == item.id] for item in items}
+    for first, second in by_item.values():
+        assert ([s for s in _spans(first) if s[1] == "required_check"],
+                [s for s in _spans(second) if s[1] == "required_check"]) == (
+            [("process", "required_check", "example/repo:ci", 10, 15)],
+            [("process", "required_check", "example/repo:ci", 70, 75)])
+        assert ([s for s in _factory(first) if s[0] == "poll_rolled_back"],
+                [s for s in _factory(second) if s[0] == "poll_rolled_back"]) == (
+            [], [("poll_rolled_back", 65, 75)])
