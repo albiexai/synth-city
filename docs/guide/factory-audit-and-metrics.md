@@ -195,6 +195,17 @@ The metrics window's samples have no calculation version.
 
 Until #1395 merges, a delivery whose local work item was deleted, or an older item with only an automatic-merge time and no delivery record, may read as not delivered.
 
+### Test growth
+
+The CI page of a frozen campaign shows how much each repository's test suites grew, from the campaign start to its end. A repository sets its suites in its [scope settings](/features/repositories#test-suites); one without suites shows "Suites not configured", not zeros.
+
+- **Size:** for each suite, the count at the start and at the end, with the change and the percent. Each figure names its source: test reports, check output, or counted from source. A count of test cases and a count of test definitions are different units and are not added together.
+- **Totals:** each repository and the campaign show their totals per unit, with how many suites are known.
+- **Pull requests:** the tests added per merged pull request, in bands, with the median and the five largest. A pull request counts in one unit only.
+- **CI time:** for each suite job, the median, the 85th percentile and the number of runs in the first two days and in the last two days of the campaign. Only runs with at least one test count, so a docs-only or skipped run does not lower the time. A time that is not recorded is Unknown, never 0.
+- **Growth against value:** net tests per 100 changed lines, beside the median review rounds per item. Rounds are Unknown when the snapshot has none.
+- **Where the figures come from:** the snapshot measures suite growth when it is frozen or recomputed, never in a routine read. The page says whether the figures come from the freeze (version 1) or from the Director's recomputation (a later version). A snapshot from before these figures were recorded shows its sizes as before, without CI time.
+
 ### Asking an agent about a campaign
 
 The Director can ask the Leader, the Supervisor (when the team has a binding) or a verifier about a campaign. Each role gets its own question, so the answers add up and do not overlap:

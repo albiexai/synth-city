@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 import type {
-  CampaignSuiteGrowth, PullGrowthSummary, RepositoryGrowth, RepositoryListResponse, RepositoryProjection, SuiteCount, SuiteCountUnit,
-  SuiteGrowth, SuiteGrowthTotal,
+  CampaignSuiteGrowth, PullGrowthSummary, RepositoryGrowth, RepositoryListResponse, RepositoryProjection, RuntimeSummary,
+  SnapshotReviews, SuiteCount, SuiteCountUnit, SuiteGrowth, SuiteGrowthTotal,
 } from "@/types/factory";
 import { useObservation } from "../../reads";
 import { anchor } from "../styles";
@@ -18,6 +18,21 @@ const signed = (value: number) => `${value > 0 ? "+" : value < 0 ? "−" : ""}${
 const percent = (value: number | null) => (value === null ? "" : `, ${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value).toFixed(1)}%`);
 const BAND_ORDER = ["below 0", "0", "1–5", "6–20", "over 20"];
 const pullNumber = (url: string) => `#${url.split("/").pop()}`;
+// #1889: minutes with one decimal. A time that is not recorded is Unknown, never 0.
+const minutes = (seconds: number | null | undefined) => (seconds == null ? "Unknown" : (seconds / 60).toFixed(1));
+const runs = (window: RuntimeSummary) => `${window.n}${window.unknown > 0 ? ` (${window.unknown} unknown)` : ""}`;
+const pair = (first: number | null | undefined, last: number | null | undefined) => `${minutes(first)} → ${minutes(last)}`;
+
+/** The CI time of a suite job in the first and the last two days, in minutes. Absent in a snapshot from before it was recorded. */
+function CiTime({ first, last }: { first?: RuntimeSummary; last?: RuntimeSummary }) {
+  if (!first || !last) return null;
+  return (
+    <p className="text-xs text-muted-foreground">
+      CI time in minutes, first two days → last two days, from the suite job's runs: median {pair(first.median_seconds, last.median_seconds)}
+      {" "}· p85 {pair(first.p85_seconds, last.p85_seconds)} · measured runs {runs(first)} → {runs(last)}
+    </p>
+  );
+}
 
 function Range({ start, end, change, changePercent, unit }: {
   start: number | null; end: number | null; change: number | null; changePercent: number | null; unit?: SuiteCountUnit;
@@ -67,6 +82,7 @@ function SuiteRow({ suite }: { suite: SuiteGrowth }) {
           </p>
         </>
       )}
+      <CiTime first={suite.first_two_days} last={suite.last_two_days} />
     </li>
   );
 }
@@ -136,9 +152,43 @@ function Repository({ row, team }: { row: RepositoryGrowth; team: number | null 
             ? <p className="text-sm text-muted-foreground">Unknown · no suite size is recorded.</p>
             : <ul className="space-y-2" aria-label={`Suites of ${row.repository}`}>{row.suites.map((suite) => <SuiteRow key={`${suite.name}/${suite.job}`} suite={suite} />)}</ul>}
           {row.pulls.map((summary) => <Pulls key={summary.unit} summary={summary} />)}
+          {row.suites.some((suite) => suite.first_two_days) && (
+            <p className="text-xs text-muted-foreground">Only runs with at least one test count in the CI time.</p>
+          )}
         </>
       )}
       {other.length > 0 && <p className="text-xs text-muted-foreground">Unknown parts: {[...new Set(other.map(reasonText))].join(", ")}</p>}
+    </div>
+  );
+}
+
+/** Net tests per 100 changed lines, per unit. Unknown when no pull request has both a count and its changed lines. */
+function netTests(pulls: PullGrowthSummary[]) {
+  return pulls.filter((summary) => summary.net_tests_per_100_lines != null).map((summary) => {
+    const rated = summary.pulls_with_changed_lines;
+    const sample = rated === undefined ? "" : ` (from ${rated} of ${summary.expected_pulls} merged pull requests)`;
+    return `${summary.net_tests_per_100_lines!.toFixed(1)} net ${UNIT[summary.unit]} per 100 changed lines${sample}`;
+  });
+}
+
+/** The review items behind the median. ``items`` counts only the measured ones; ``unknown_items`` are those with no recorded rounds. */
+function measured(reviews?: SnapshotReviews | null) {
+  const items = reviews?.overall.items ?? 0;
+  const unknown = reviews?.overall.unknown_items ?? 0;
+  return unknown > 0 ? `${items} items measured, ${unknown} unknown` : `${items} items measured`;
+}
+
+/** Growth against value (#1889): net tests per 100 changed lines beside the review rounds per item. Rounds are Unknown, never 0. */
+function ValueLine({ pulls, reviews }: { pulls: PullGrowthSummary[]; reviews?: SnapshotReviews | null }) {
+  const lines = netTests(pulls);
+  const median = reviews?.overall.median_rounds ?? null;
+  return (
+    <div role="group" aria-label="Growth against value" className="space-y-1 text-sm">
+      <p>{lines.length > 0 ? lines.join(" · ") : "Net tests per 100 changed lines: Unknown"}</p>
+      <p>
+        {median === null ? "Review rounds per item: Unknown"
+          : `Median ${median} review ${median === 1 ? "round" : "rounds"} per item (${measured(reviews)})`}
+      </p>
     </div>
   );
 }
@@ -170,7 +220,9 @@ function Totals({ label, totals, children }: { label: string; totals: SuiteGrowt
 }
 
 /** ``team`` is the campaign's team id, or null when the team was retired. It picks the scope that a settings link opens. */
-export function CampaignSuites({ growth, team }: { growth?: CampaignSuiteGrowth | null; team: number | null }) {
+export function CampaignSuites({ growth, team, version, reviews }: {
+  growth?: CampaignSuiteGrowth | null; team: number | null; version?: number | null; reviews?: SnapshotReviews | null;
+}) {
   return (
     <section aria-label="Test growth" className="space-y-3">
       <h4 className="text-sm font-semibold">Test growth</h4>
@@ -178,11 +230,19 @@ export function CampaignSuites({ growth, team }: { growth?: CampaignSuiteGrowth 
         <p className="text-sm text-muted-foreground">Unknown · test growth is measured when the snapshot is frozen.</p>
       ) : (
         <>
+          {version != null && (
+            <p data-testid="suite-growth-source" className="text-xs text-muted-foreground">
+              {version === 1 ? "Measured when the snapshot was frozen (version 1)." : `From the Director's recomputation (version ${version}).`}
+            </p>
+          )}
           <Totals label="Campaign total" totals={growth.size}>
             <p className="text-xs text-muted-foreground">
               {growth.repositories_with_counts} of {growth.expected_repositories} repositories have counts
             </p>
           </Totals>
+          {(reviews != null || growth.pulls.some((summary) => summary.net_tests_per_100_lines !== undefined)) && (
+            <ValueLine pulls={growth.pulls} reviews={reviews} />
+          )}
           {growth.repositories.map((row) => <Repository key={row.repository} row={row} team={team} />)}
         </>
       )}
