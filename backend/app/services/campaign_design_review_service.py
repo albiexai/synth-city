@@ -11,13 +11,14 @@ from datetime import UTC, datetime
 from secrets import token_hex
 
 import httpx
-from sqlalchemy import select, update
+from sqlalchemy import select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
     Campaign,
+    CampaignDesignDeliveryAcceptance,
     CampaignDesignFinding,
     CampaignDesignReview,
     GithubWorkItem,
@@ -78,6 +79,7 @@ class ScopeObservation:
     issue_numbers: frozenset[int]
     auth_mode: str
     installation_id: int | None
+    closed_issue_numbers: frozenset[int] = frozenset()
 
 
 def _now() -> datetime:
@@ -125,8 +127,9 @@ async def _observe_scope(
     full_repo = f"{observed.owner}/{observed.repo}"
     if membership.unavailable or not any(row.repo == full_repo and row.complete for row in membership.repositories):
         return None
-    numbers = frozenset(row.issue_number for row in membership.members if row.repo == full_repo)
-    return replace(observed, issue_numbers=numbers)
+    members = [row for row in membership.members if row.repo == full_repo]
+    return replace(observed, issue_numbers=frozenset(row.issue_number for row in members),
+                   closed_issue_numbers=frozenset(row.issue_number for row in members if row.state == "closed"))
 
 
 def _reference(item: GithubWorkItem) -> dict | None:
@@ -141,28 +144,42 @@ def _reference(item: GithubWorkItem) -> dict | None:
     return {"kind": kind, "value": value, "source_issue_number": number, "source_issue_url": url}
 
 
-async def _features(db: AsyncSession, scope_id: int, observation: ScopeObservation) -> dict[int, Feature] | None:
+@dataclass(frozen=True)
+class ScopeFeatures:
+    by_issue: dict[int, Feature] | None
+    legacy_closed: tuple[int, ...] = ()
+
+
+async def _features(
+    db: AsyncSession, scope_id: int, observation: ScopeObservation, *, allow_no_recorded_references: bool = False,
+) -> ScopeFeatures:
     items = (await db.scalars(select(GithubWorkItem).where(
         GithubWorkItem.scope_id == scope_id, GithubWorkItem.milestone_replaced_at.is_(None),
+        GithubWorkItem.issue_number.in_(observation.issue_numbers),
     ).order_by(GithubWorkItem.issue_number, GithubWorkItem.id).execution_options(populate_existing=True))).all()
+    legacy = {item.issue_number for item in items if item.issue_number in observation.closed_issue_numbers
+              and not item.design_reference_observed and item.design_reference is None}
+    legacy_closed = tuple(sorted(legacy))
+    if allow_no_recorded_references and not any(item.design_reference is not None for item in items):
+        return ScopeFeatures({}, legacy_closed)
     groups: dict[int, list[tuple[GithubWorkItem, dict]]] = defaultdict(list)
     for item in items:
-        if item.issue_number not in observation.issue_numbers:
-            continue
         if not item.design_reference_observed:
-            # An unreadable reference could name any feature's shared source.
-            return None
+            # Admission only observes open issues. A closed legacy member with no reference cannot recover here.
+            if item.design_reference is None and item.issue_number in legacy:
+                continue
+            return ScopeFeatures(None, legacy_closed)
         if item.design_reference is not None:
             reference = _reference(item)
             if reference is None:
-                return None
+                return ScopeFeatures(None, legacy_closed)
             groups[reference["source_issue_number"]].append((item, reference))
 
     features = {}
     for number, group in groups.items():
         reference = group[0][1]
         if any(other != reference for _, other in group):
-            return None
+            return ScopeFeatures(None, legacy_closed)
         ready = all(item.dispatch_status == "merged" and item.pr_number is not None for item, _ in group)
         deliveries = [
             {"work_item_id": item.id, "issue_number": item.issue_number, "pr_number": item.pr_number,
@@ -172,7 +189,7 @@ async def _features(db: AsyncSession, scope_id: int, observation: ScopeObservati
         identity = [reference, deliveries, observation.integration_ref, observation.preview]
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         features[number] = Feature(number, digest, reference, deliveries, ready)
-    return features
+    return ScopeFeatures(features, legacy_closed)
 
 
 async def _lock_scope(db: AsyncSession, scope_id: int, observed: ScopeObservation) -> TeamGithubScope:
@@ -198,7 +215,7 @@ async def observe_features(db: AsyncSession, scope_id: int, client: GithubClient
         return None
     scope, campaign, scope_key = context
     observed = await _observe_scope(db, scope, campaign, scope_key, client)
-    return await _features(db, scope_id, observed) if observed is not None else None
+    return (await _features(db, scope_id, observed)).by_issue if observed is not None else None
 
 
 async def reconcile_scope(db: AsyncSession, scope_id: int, client: GithubClient) -> None:
@@ -219,7 +236,7 @@ async def reconcile_scope(db: AsyncSession, scope_id: int, client: GithubClient)
     await db.commit()
     async with db.begin():
         await _lock_scope(db, scope_id, observed)
-        features = await _features(db, scope_id, observed)
+        features = (await _features(db, scope_id, observed)).by_issue
         existing = set(await db.scalars(select(CampaignDesignReview.feature_digest).where(
             CampaignDesignReview.campaign_id == campaign.id, CampaignDesignReview.scope_context_key == scope_key,
         )))
@@ -299,18 +316,155 @@ def _finding_data(finding: CampaignDesignFinding) -> dict:
     )}
 
 
-async def review_evidence(db: AsyncSession, campaign_id: int) -> list[dict]:
+async def review_evidence(
+    db: AsyncSession, campaign_id: int, *, generations: set[tuple[int, str, str]] | None = None,
+) -> list[dict]:
     """Durable evidence for campaign finish consumers, including earlier decisions and their findings."""
-    reviews = (await db.scalars(select(CampaignDesignReview).where(
+    query = select(CampaignDesignReview).where(
         CampaignDesignReview.campaign_id == campaign_id,
-    ).order_by(CampaignDesignReview.id).execution_options(populate_existing=True))).all()
-    findings = (await db.scalars(select(CampaignDesignFinding).join(CampaignDesignReview).where(
-        CampaignDesignReview.campaign_id == campaign_id,
+    )
+    if generations is not None:
+        if not generations:
+            return []
+        query = query.where(tuple_(CampaignDesignReview.scope_id, CampaignDesignReview.scope_context_key,
+                                   CampaignDesignReview.feature_digest).in_(generations))
+    reviews = (await db.scalars(query.order_by(CampaignDesignReview.id).execution_options(populate_existing=True))).all()
+    if not reviews:
+        return []
+    findings = (await db.scalars(select(CampaignDesignFinding).where(
+        CampaignDesignFinding.review_id.in_([review.id for review in reviews]),
     ).order_by(CampaignDesignFinding.position).execution_options(populate_existing=True))).all()
     by_review = defaultdict(list)
     for finding in findings:
         by_review[finding.review_id].append(_finding_data(finding))
     return [_review_data(review) | {"findings": by_review[review.id]} for review in reviews]
+
+
+def _finish_blocker(repo: str, source_issue_number: int | None, reason: str, finding: dict | None = None) -> dict:
+    return {"repo": repo, "source_issue_number": source_issue_number, "reason": reason, "finding": finding}
+
+
+def _has_verdict_evidence(review: dict) -> bool:
+    verdict = review["verdict"]
+    if not review["evidence"] or not _SHA.fullmatch(review["reviewed_head_sha"] or ""):
+        return False
+    if verdict == "matches":
+        return not review["findings"]
+    return verdict in {"differs", "missing"} and any(finding["kind"] == verdict for finding in review["findings"])
+
+
+@dataclass(frozen=True)
+class FinishDesignState:
+    blockers: list[dict]
+    reviews: list[dict]
+    notes: list[dict]
+
+    def snapshot_evidence(self) -> list[dict]:
+        fields = ("id", "repo_owner", "repo_name", "source_issue_number", "verdict",
+                  "reviewed_head_sha", "evidence", "findings")
+        return [{field: review[field] for field in fields} for review in self.reviews]
+
+
+async def finish_design_state(
+    db: AsyncSession, campaign: Campaign, membership: campaigns.CampaignMembership,
+) -> FinishDesignState:
+    """Select only the current feature generations from the existing membership observation."""
+    numbers_by_repo: dict[str, set[int]] = defaultdict(set)
+    closed_by_repo: dict[str, set[int]] = defaultdict(set)
+    for member in membership.members:
+        repository = member.repo.casefold()
+        numbers_by_repo[repository].add(member.issue_number)
+        if member.state == "closed":
+            closed_by_repo[repository].add(member.issue_number)
+    scopes = (await db.scalars(select(TeamGithubScope).where(
+        TeamGithubScope.preset_id == campaign.preset_id,
+    ).order_by(TeamGithubScope.id).execution_options(populate_existing=True))).all()
+    blockers: list[dict] = []
+    ready: dict[tuple[str, str], Feature] = {}
+    generations: set[tuple[int, str, str]] = set()
+    undelivered: dict[tuple[str, str], tuple[int, str, Feature]] = {}
+    legacy_notes: list[dict] = []
+    for scope in scopes:
+        repo = f"{scope.repo_owner}/{scope.repo_name}"
+        repository = repo.casefold()
+        numbers = numbers_by_repo.get(repository)
+        if not numbers:
+            continue
+        scope_key = await audit.current_context_key(db, "scope", scope.id)
+        observed = replace(_snapshot_scope(scope, campaign, scope_key or ""), issue_numbers=frozenset(numbers),
+                           closed_issue_numbers=frozenset(closed_by_repo[repository]))
+        assessment = await _features(db, scope.id, observed, allow_no_recorded_references=True)
+        features = assessment.by_issue
+        legacy_notes.extend(_design_note(repo, number, "closed_without_reference") for number in assessment.legacy_closed)
+        if features is None or (features and scope_key is None):
+            blockers.append(_finish_blocker(repo, None, "design_evidence_unavailable"))
+            continue
+        for feature in (features or {}).values():
+            assert scope_key is not None
+            if not feature.ready:
+                undelivered[scope_key, feature.digest] = (scope.id, repo, feature)
+                continue
+            ready[repo, feature.digest] = feature
+            generations.add((scope.id, scope_key, feature.digest))
+
+    reviews = [row for row in await review_evidence(db, campaign.id, generations=generations)
+               if _has_verdict_evidence(row)]
+    recorded = {(f"{row['repo_owner']}/{row['repo_name']}".casefold(), row["feature_digest"]) for row in reviews}
+    blockers.extend(_finish_blocker(repo, feature.issue_number, "design_verdict_required")
+                    for (repo, digest), feature in ready.items() if (repo.casefold(), digest) not in recorded)
+    notes = legacy_notes if blockers or ready or undelivered else []
+    if undelivered:
+        accepts = (await db.scalars(select(CampaignDesignDeliveryAcceptance).where(
+            CampaignDesignDeliveryAcceptance.campaign_id == campaign.id,
+            tuple_(CampaignDesignDeliveryAcceptance.scope_context_key,
+                   CampaignDesignDeliveryAcceptance.feature_digest).in_(list(undelivered)),
+        ))).all()
+        acceptance_by_generation = {(row.scope_context_key, row.feature_digest): row.reason for row in accepts}
+        for generation, (scope_id, repo, feature) in undelivered.items():
+            reason = acceptance_by_generation.get(generation)
+            if reason:
+                notes.append(_design_note(repo, feature.issue_number, "delivery_accepted", reason))
+            else:
+                blockers.append(_finish_blocker(repo, feature.issue_number, "design_delivery_pending") | {
+                    "delivery": {"scope_id": scope_id, "source_issue_number": feature.issue_number,
+                                 "feature_digest": feature.digest},
+                })
+    return FinishDesignState(blockers, reviews, notes)
+
+
+def _design_note(repo: str, issue_number: int, kind: str, acceptance_reason: str | None = None) -> dict:
+    return {"repo": repo, "issue_number": issue_number, "kind": kind, "acceptance_reason": acceptance_reason}
+
+
+async def finish_design_blockers(
+    state: FinishDesignState, membership: campaigns.CampaignMembership, client: GithubClient,
+) -> list[dict]:
+    """An unaccepted finding clears only on positive evidence its linked issue is closed."""
+    blockers = list(state.blockers)
+    issue_states = {(member.repo.casefold(), member.issue_number): member.state for member in membership.members}
+    for review in state.reviews:
+        owner, repository = review["repo_owner"], review["repo_name"]
+        repo = f"{owner}/{repository}"
+        for finding in review["findings"]:
+            if finding["accepted_at"] is not None:
+                continue
+            number = finding["followup_issue_number"]
+            if finding["publication"] != "linked" or type(number) is not int or number < 1:
+                reason = "design_followup_unlinked"
+            else:
+                key = (repo.casefold(), number)
+                if key not in issue_states:
+                    try:
+                        issue = await client.get_issue(owner, repository, number)
+                    except _REMOTE_ERRORS:
+                        issue = None
+                    issue_states[key] = (issue or {}).get("state", "unknown")
+                status = issue_states[key]
+                if status == "closed":
+                    continue
+                reason = "design_followup_open" if status == "open" else "design_followup_unavailable"
+            blockers.append(_finish_blocker(repo, review["source_issue_number"], reason, finding))
+    return blockers
 
 
 async def list_reviews(db: AsyncSession, session: MailAgentSession) -> list[dict]:
@@ -370,7 +524,7 @@ async def record_verdict(
     await db.commit()
     async with db.begin():
         scope = await _lock_scope(db, review.scope_id, observation)
-        features = await _features(db, scope.id, observation)
+        features = (await _features(db, scope.id, observation)).by_issue
         feature = (features or {}).get(review.source_issue_number)
         if feature is None or not feature.ready or feature.digest != review.feature_digest:
             raise DesignReviewError("design_review_context_changed")
@@ -439,6 +593,50 @@ async def accept_finding(db: AsyncSession, finding_id: int, reason: str, actor: 
         raise DesignReviewError("design_finding_already_accepted")
     await db.commit()
     return _finding_data(finding)
+
+
+async def accept_delivery(
+    db: AsyncSession, campaign_id: int, scope_id: int, issue_number: int, feature_digest: str,
+    reason: str, actor: dict, client: GithubClient,
+) -> dict:
+    if actor.get("actor_kind") != "operator" or actor.get("via") == "mail_tool":
+        raise DesignReviewError("design_acceptance_director_required", 403)
+    reason = reason.strip()
+    if not reason:
+        raise DesignReviewError("design_acceptance_reason_required", 422)
+    context = await _scope_context(db, scope_id) if 0 < scope_id < 2**63 else None
+    if context is None:
+        raise DesignReviewError("design_review_context_changed")
+    scope, campaign, scope_key = context
+    if campaign.id != campaign_id or campaign.status != "active":
+        raise DesignReviewError("design_review_context_changed")
+    observed = await _observe_scope(db, scope, campaign, scope_key, client)
+    if observed is None:
+        raise DesignReviewError("design_membership_unavailable")
+
+    await db.commit()
+    async with db.begin():
+        # Serialize with Finish so that a decision cannot arrive after the evidence is frozen.
+        active = await db.scalar(update(Campaign).where(
+            Campaign.id == campaign_id, Campaign.status == "active",
+        ).values(status=Campaign.status).returning(Campaign.id).execution_options(synchronize_session=False))
+        if active is None:
+            raise DesignReviewError("design_review_context_changed")
+        await _lock_scope(db, scope_id, observed)
+        features = (await _features(db, scope_id, observed)).by_issue
+        feature = (features or {}).get(issue_number)
+        if feature is None or feature.ready or feature.digest != feature_digest:
+            raise DesignReviewError("design_review_context_changed")
+        existing = await db.get(CampaignDesignDeliveryAcceptance, (campaign_id, scope_key, feature_digest),
+                                populate_existing=True)
+        if existing is None:
+            db.add(CampaignDesignDeliveryAcceptance(
+                campaign_id=campaign_id, scope_context_key=scope_key, feature_digest=feature_digest,
+                accepted_at=_now(), accepted_by=actor["actor_reference"], reason=reason,
+            ))
+        elif (existing.accepted_by, existing.reason) != (actor["actor_reference"], reason):
+            raise DesignReviewError("design_delivery_already_accepted")
+    return _design_note(f"{observed.owner}/{observed.repo}", issue_number, "delivery_accepted", reason)
 
 
 async def _destination(

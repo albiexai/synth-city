@@ -628,7 +628,7 @@ class GithubWatcherService:
                 existing,
             )
         ):
-            await github_dispatch_service.reset_for_retry(db, existing)
+            await github_dispatch_service.reset_for_retry(db, existing, automatic=True)
         if existing.dispatch_status == "pending":
             existing.issue_type = issue_type
         existing.dispatch_priority = priority_from_labels(label_names)

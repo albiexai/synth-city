@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -26,6 +26,7 @@ from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_dispatch_service import ESCALATION_REASONS
 from app.services.github_plan_refusal_service import current_plan_refusal_id
 from app.services.github_stopped_attempt_actor import StoppedAttemptStep, stopped_attempt_policy, stopped_attempt_step
+from app.services.github_work_item_disposition_service import disposition_condition
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
 from app.services.providers import get_providers
 from app.services.work_item_states import ATTENTION_STATUSES, FINISHED_STATUSES
@@ -192,8 +193,10 @@ def work_query(filters: wire.FactoryFilters):
     elif category == "open":
         # Every item that is not finished. Unknown future statuses stay in.
         query = query.where(GithubWorkItem.dispatch_status.not_in(CATEGORY_STATUSES["finished"]))
+    elif category in {"split", "waiting"}:
+        query = query.where(disposition_condition(category))
     elif category != "all":
-        query = query.where(GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[category]))
+        query = query.where(GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[category]), ~disposition_condition())
     return query
 
 
@@ -212,12 +215,15 @@ def repository_query(filters: wire.FactoryFilters):
 
 
 async def counts(db: AsyncSession, query) -> wire.FactoryCounts:
-    selected = query.with_only_columns(GithubWorkItem.id, GithubWorkItem.dispatch_status).subquery()
-    rows = (await db.execute(select(selected.c.dispatch_status, func.count())
-                             .group_by(selected.c.dispatch_status))).all()
+    category = case(
+        (disposition_condition("split"), "split"),
+        (disposition_condition("waiting"), "waiting"),
+        else_=case(STATUS_CATEGORY, value=GithubWorkItem.dispatch_status, else_="unknown"),
+    ).label("category")
+    selected = query.with_only_columns(GithubWorkItem.id, category).subquery()
+    rows = (await db.execute(select(selected.c.category, func.count()).group_by(selected.c.category))).all()
     value = dict.fromkeys(wire.FactoryCounts.model_fields, 0)
-    for status, count in rows:
-        category = STATUS_CATEGORY.get(status, "unknown")
+    for category, count in rows:
         value[category] += count
         value["total"] += count
     return wire.FactoryCounts(**value)
@@ -330,8 +336,13 @@ def association(slot, member, sessions, bindings, retired, now):
                                        member_id=member.id, session_id=current.id))
 
 
-def waiting(item, legacy, owner_session, *, stopped_step=None):
+def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None):
     status = item.dispatch_status
+    if display_state is not None:
+        if display_state.kind == "split" and display_state.ready_to_end:
+            return wire.WaitingActor(actor="leader", reason_code="split_ready_to_end",
+                summary="All split parts have merged. The Leader can end the parent as superseded.")
+        return None
     if status in FINISHED_STATUSES:
         return None
     if status in ATTENTION_STATUSES:
@@ -362,10 +373,11 @@ def waiting(item, legacy, owner_session, *, stopped_step=None):
 
 def actions(legacy, *, stopped_actor=None):
     retry_code = "retry_eligible" if legacy.retry_allowed else legacy.retry_block_code
-    retry_known = retry_code in REASON_SUMMARIES
-    result = [wire.FactoryAction(name="retry", state="eligible" if legacy.retry_allowed else "blocked" if retry_known else "unknown",
-        block_code=None if legacy.retry_allowed else retry_code if retry_known else "unknown",
-        reason=REASON_SUMMARIES.get(retry_code, REASON_SUMMARIES["unknown"]), required_actor=stopped_actor or "leader")]
+    retry_reason = ("This work was split into separate issues." if retry_code == "work_item_split"
+                    else REASON_SUMMARIES.get(retry_code))
+    result = [wire.FactoryAction(name="retry", state="eligible" if legacy.retry_allowed else "blocked" if retry_reason else "unknown",
+        block_code=None if legacy.retry_allowed else retry_code if retry_reason else "unknown",
+        reason=retry_reason or REASON_SUMMARIES["unknown"], required_actor=stopped_actor or "leader")]
     # Prepared-attempt resume is a different remedy from continuation proposal.
     # Do not relabel continuation policy as that route's eligibility predicate.
     result.append(wire.FactoryAction(name="resume_attempt", state="unknown", block_code="unknown",
@@ -384,7 +396,8 @@ async def _owner_queue_positions(db, slot_ids):
         .join(TeamGithubScope, TeamGithubScope.id == item.scope_id)
         .join(AgentTeamSlot, and_(AgentTeamSlot.id == item.owner_slot_id,
                                   AgentTeamSlot.preset_id == TeamGithubScope.preset_id))
-        .where(item.dispatch_status == "pending", item.owner_slot_id.in_(slot_ids))
+        .where(item.dispatch_status == "pending", item.owner_slot_id.in_(slot_ids),
+               ~disposition_condition("waiting"))
     )).all()
     by_scope_owner = defaultdict(list)
     for row in queued:
@@ -440,6 +453,7 @@ async def work_projections(db, rows, now, owner_positions=None):
         legacy = _work_item_response(item, scope, workspace.path if workspace else None,
             active_revision=auth.active_revision, pending_approval=auth.pending_approval,
             pending_revision=auth.pending_revision, continuation_revision_count=auth.revision_count,
+            display_state=auth.display_state,
             continuation_failed_head_count=auth.failed_head_count)
         stopped_step = stopped_attempt_step(
             item, auth.pending_approval, auth.pending_revision or auth.active_revision, hold, recovery_attempt,
@@ -485,13 +499,14 @@ async def work_projections(db, rows, now, owner_positions=None):
             item=wire.SafeWorkItem(**safe), team=wire.TeamReference(id=team.id, name=team.name),
             repository=wire.WorkRepository(scope_id=scope.id, github=identity,
                                             display_name=f"{identity.owner}/{identity.name}"),
-            category=STATUS_CATEGORY.get(item.dispatch_status, "unknown"),
+            category=auth.display_state.kind if auth.display_state else STATUS_CATEGORY.get(item.dispatch_status, "unknown"),
+            display_state=auth.display_state,
             owner_queue_position=queue_order[1] if queue_order else None,
             owner=wire.OwnerReference(slot_id=slot.id, member_id=member.id if member else None,
                 name=slot.display_name, configured_provider=slot.provider, provider_label=providers.get(slot.provider)) if slot else None,
             approver=wire.ApproverReference(slot_id=leader_slot.id, member_id=leader_member.id if leader_member else None,
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
-            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step),
+            waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state),
             session=owner_session, approver_session=leader_session,
             policy=wire.WorkPolicy(merge_policy=scope.merge_policy, max_verification_retries=scope.max_verification_retries,
                                   max_approval_rounds=scope.max_approval_rounds, continuation_enabled=scope.continuation_enabled),

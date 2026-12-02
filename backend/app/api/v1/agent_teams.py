@@ -3453,6 +3453,7 @@ async def list_github_work_items(
                 pending_revision=authority_by_item[item.id].pending_revision,
                 continuation_revision_count=authority_by_item[item.id].revision_count,
                 continuation_failed_head_count=authority_by_item[item.id].failed_head_count,
+                display_state=authority_by_item[item.id].display_state,
             ).model_copy(update={
                 "dispatch_nonce": None,
                 "dispatch_head_ref": (

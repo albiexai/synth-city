@@ -11,11 +11,13 @@ from datetime import UTC, datetime
 from typing import Iterable
 from uuid import uuid4
 
-from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy import String, and_, cast, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.models.database import FactoryAuditEvent, FactoryContextKey, GithubApprovalRequest, MailMessage, MailTeamMember
+from app.models.database import (
+    FactoryAuditEvent, FactoryContextKey, GithubApprovalRequest, GithubWorkItem, MailMessage, MailTeamMember,
+)
 from app.services import factory_audit_service as audit
 
 STARTED = "decision_wait_started"
@@ -113,6 +115,33 @@ def _open_wait_start(start_kind: str, end_kind: str):
         end.operation_id == literal(f"{end_kind}:") + suffix,
     ).correlate(FactoryAuditEvent).exists()
     return and_(FactoryAuditEvent.event_kind == start_kind, ~ended)
+
+
+def pending_effort_waits():
+    """Whether the enclosing work item has a ledger wait or a notice left to reconcile."""
+    item_key = select(FactoryContextKey.context_key).where(
+        FactoryContextKey.key_kind == "item", FactoryContextKey.numeric_id == GithubWorkItem.id,
+        FactoryContextKey.retired_at.is_(None),
+    ).correlate(GithubWorkItem).scalar_subquery()
+    open_wait = select(FactoryAuditEvent.id).where(
+        FactoryAuditEvent.item_context_key == item_key,
+        or_(_open_wait_start(EFFORT_STARTED, EFFORT_ENDED), _open_wait_start(CEILING_STARTED, CEILING_ENDED),
+            _open_wait_start(PROVIDER_STARTED, PROVIDER_ENDED)),
+    ).correlate(GithubWorkItem).exists()
+
+    # Mail commits the Leader notice before its wait. Restrict the indexed delivery key to this item's
+    # prefix range (the character after ':' is ';') and exclude notices from a previous item lifetime.
+    prefix = literal("github-effort:") + cast(GithubWorkItem.id, String)
+    recorded = select(FactoryAuditEvent.id).where(
+        FactoryAuditEvent.item_context_key == item_key,
+        FactoryAuditEvent.operation_id == literal(f"{EFFORT_STARTED}:message:") + cast(MailMessage.id, String),
+    ).correlate(GithubWorkItem, MailMessage).exists()
+    unrecorded_notice = select(MailMessage.id).where(
+        MailMessage.delivery_key >= prefix + ":", MailMessage.delivery_key < prefix + ";",
+        MailMessage.created_at >= GithubWorkItem.created_at,
+        func.substr(MailMessage.delivery_key, -len(":leader")) == ":leader", ~recorded,
+    ).correlate(GithubWorkItem).exists()
+    return or_(open_wait, unrecorded_notice)
 
 
 async def record_mail_wait_started(db: AsyncSession, message: MailMessage, *, source: str) -> None:

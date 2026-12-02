@@ -3,6 +3,7 @@ import { formatServerTime, parseServerTime } from '@/lib/serverTime'
 import type { CampaignListResponse, CampaignMeasure, CampaignRepositoryCount, CampaignRow } from '@/types/factory'
 import { RelativeTime } from './components/RelativeTime'
 import { ReadStatus } from './components/ReadStatus'
+import { CampaignAdjustStart } from './components/campaign/CampaignAdjustStart'
 import { CampaignStart } from './components/campaign/CampaignStart'
 import { CAMPAIGN_STATUS } from './components/campaign/campaignFormat'
 import { reasonText, reasonsText, Unknown } from './components/campaign/campaignReasons'
@@ -98,7 +99,7 @@ function Repositories({ row }: { row: CampaignRow }) {
 
 const CELL = 'px-3 py-2 align-top max-md:block max-md:before:block max-md:before:text-xs max-md:before:text-muted-foreground max-md:before:content-[attr(data-l)] md:table-cell'
 
-function CampaignLine({ row, scopeId }: { row: CampaignRow; scopeId: string | null }) {
+function CampaignLine({ row, scopeId, onChanged }: { row: CampaignRow; scopeId: string | null; onChanged: () => void }) {
   const { kind, name } = nameOf(row.selector)
   const live = row.status !== 'finished'
   return (
@@ -108,6 +109,9 @@ function CampaignLine({ row, scopeId }: { row: CampaignRow; scopeId: string | nu
         <span className="block text-xs text-muted-foreground">
           {kind} · {live ? 'started' : 'finished'} {formatServerTime(live ? row.started_at : row.finished_at ?? row.started_at, { dateStyle: 'medium' })}
         </span>
+        {row.status === 'active' && row.team && (
+          <span className="mt-1 block"><CampaignAdjustStart teamId={row.team.id} startedAt={row.started_at} onChanged={onChanged} /></span>
+        )}
       </th>
       <td className={CELL} data-l="Status">
         <span className={`rounded border px-2 text-xs font-medium ${live ? 'border-primary/60 text-primary' : 'border-border text-muted-foreground'}`}>
@@ -227,7 +231,7 @@ export function RetrospectivesList() {
                 {heading && (
                   <tr className="border-t bg-muted/50"><th colSpan={4} scope="colgroup" className="px-3 py-2 text-left font-semibold">{heading}</th></tr>
                 )}
-                {rows.map((row) => <CampaignLine key={row.id} row={row} scopeId={params.get('scope_id')} />)}
+                {rows.map((row) => <CampaignLine key={row.id} row={row} scopeId={params.get('scope_id')} onChanged={() => void reads.refresh()} />)}
               </tbody>
             ))}
           </table>

@@ -17,6 +17,8 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services import campaign_design_review_service as design
+from app.services import campaign_finish_service as finish
+from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
 from tests.agent_teams.test_campaign_asks import _member
@@ -330,3 +332,186 @@ async def test_findings_publish_in_campaign_once_and_only_director_accepts(revie
     linked, allowed = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
     assert linked["publication"] == "linked" and linked["followup_issue_url"] == created["html_url"]
     assert allowed["accepted_at"] and allowed["followup_issue_url"] is None
+
+
+def _finish_path(case):
+    return f"/api/v1/agent-teams/campaigns/{case.campaign_id}/finish"
+
+
+_MISSING_ELEMENT = {"element": "Empty state", "kind": "missing", "severity": "major", "detail": "No empty state appears."}
+
+
+@pytest.mark.parametrize(("state", "reason"), [
+    ("missing_verdict", "design_verdict_required"),
+    ("stale_verdict", "design_verdict_required"),
+    ("unlinked", "design_followup_unlinked"),
+    ("open", "design_followup_open"),
+    ("unreadable", "design_followup_unavailable"),
+    ("changed_while_staging", None),
+])
+async def test_finish_refuses_without_current_design_evidence(review_case, state, reason, monkeypatch):
+    case = review_case
+    review = await _opened(case)
+    if state != "missing_verdict":
+        payload = _visual_verdict()
+        if state in {"unlinked", "open", "unreadable"}:
+            payload.update(verdict="missing", findings=[_MISSING_ELEMENT])
+        recorded = await case.client.post(f"{_PATH}/{review['id']}/verdict", headers=case.verifier, json=payload)
+        assert recorded.status_code == 200, recorded.text
+    if state == "stale_verdict":
+        case.items[0].last_verified_sha = "b" * 40
+        await case.db.commit()
+    if state in {"open", "unreadable"}:
+        await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    if state == "unreadable":
+        case.fake.labelled["a1"].remove(case.fake.created[0])
+
+        async def unreadable_issue(*_args, **_kwargs):
+            raise httpx.ReadTimeout("GitHub issue was unreadable")
+
+        monkeypatch.setattr(case.fake, "get_issue", unreadable_issue, raising=False)
+    if state == "changed_while_staging":
+        build_snapshot = snapshots.build_snapshot
+
+        async def replace_delivery(*args, **kwargs):
+            snapshot = await build_snapshot(*args, **kwargs)
+            case.items[0].last_verified_sha = "b" * 40
+            return snapshot
+
+        monkeypatch.setattr(snapshots, "build_snapshot", replace_delivery)
+
+    preview = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    blockers = body.get("design_blockers", [])
+    if reason:
+        blocker, = blockers
+        assert (blocker["repo"], blocker["source_issue_number"], blocker["reason"]) == ("o/a1", 10, reason)
+        if state in {"unlinked", "open", "unreadable"}:
+            assert blocker["finding"]["element"] == "Empty state"
+    else:
+        assert blockers == []
+    refused = await case.client.post(_finish_path(case), headers=_OPERATOR, json={
+        "confirm": "FINISH", "expected_open_issues": [[row["repo"], row["issue_number"]] for row in body["open_issues"]],
+    })
+    assert refused.status_code == 409, refused.text
+    if reason:
+        assert refused.json()["detail"]["code"] == "campaign_finish_design_blocked"
+    else:
+        assert refused.json()["detail"] == "campaign_finish_preview_changed"
+    await case.db.refresh(case.campaign)
+    assert case.campaign.status == "active"
+    assert await finish.staged_snapshot(case.db, case.campaign_id) is None
+
+
+async def _accept_undelivered_for_finish(case, reason):
+    pending = case.items[1]
+    pending.dispatch_status = "dispatched"
+    case.fake.labelled["a1"][1]["state"] = "open"
+    await case.db.commit()
+    preview = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    assert preview.status_code == 200, preview.text
+    blocker, = preview.json()["design_blockers"]
+    assert blocker["reason"] == "design_delivery_pending"
+    delivery = blocker["delivery"]
+    url = f"/api/v1/agent-teams/campaigns/{case.campaign_id}/design-delivery/{case.scope.id}/10/accept"
+    payload = {"feature_digest": delivery["feature_digest"], "reason": reason}
+    refused = await case.client.post(url, headers=_OPERATOR | case.verifier, json=payload)
+    assert refused.status_code == 403
+    blank = await case.client.post(url, headers=_OPERATOR, json=payload | {"reason": " "})
+    assert blank.status_code == 422
+    assert (await case.client.post(url, headers=_OPERATOR, json=payload)).status_code == 200
+    assert (await case.client.post(url, headers=_OPERATOR, json=payload)).status_code == 200
+    different = await case.client.post(url, headers=_OPERATOR, json=payload | {"reason": "Different reason"})
+    assert different.status_code == 409 and different.json()["detail"] == "design_delivery_already_accepted"
+
+    # A recorded decision neither follows a changed generation nor replaces a verdict after delivery.
+    await case.db.refresh(pending)
+    original_head = pending.last_verified_sha
+    pending.last_verified_sha = "b" * 40
+    await case.db.commit()
+    changed = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    changed_blocker, = changed.json()["design_blockers"]
+    assert changed_blocker["delivery"]["feature_digest"] != delivery["feature_digest"]
+    stale = await case.client.post(url, headers=_OPERATOR, json=payload)
+    assert stale.status_code == 409 and stale.json()["detail"] == "design_review_context_changed"
+    await case.db.refresh(pending)
+    pending.last_verified_sha = original_head
+    pending.dispatch_status = "merged"
+    await case.db.commit()
+    delivered = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    delivered_blocker, = delivered.json()["design_blockers"]
+    assert delivered_blocker["reason"] == "design_verdict_required"
+    pending.dispatch_status = "dispatched"
+    await case.db.commit()
+
+
+@pytest.mark.parametrize("resolution", ["accepted", "closed", "legacy_closed", "delivery_accepted"])
+async def test_finish_freezes_current_design_evidence_after_resolution(review_case, resolution):
+    case = review_case
+    if resolution == "legacy_closed":
+        case.fake.labelled["a1"].append(_issue("a1", 4, "closed"))
+        case.db.add(GithubWorkItem(scope_id=case.scope.id, issue_number=4, issue_title="Legacy member",
+                                   issue_url="https://github.com/o/a1/issues/4", github_updated_at=case.items[0].github_updated_at,
+                                   dispatch_status="merged", pr_number=14, design_reference_observed=False))
+        await case.db.commit()
+    reason = "The old layout is intentional for the current release."
+    if resolution == "delivery_accepted":
+        await _accept_undelivered_for_finish(case, reason)
+    else:
+        review = await _opened(case)
+        payload = _visual_verdict() if resolution == "legacy_closed" else _visual_verdict(
+            verdict="missing", findings=[_MISSING_ELEMENT],
+        )
+        recorded = await case.client.post(f"{_PATH}/{review['id']}/verdict", headers=case.verifier, json=payload)
+        assert recorded.status_code == 200, recorded.text
+        await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    if resolution == "accepted":
+        _, = case.fake.created
+        source, = await design.review_evidence(case.db, case.campaign_id)
+        finding, = source["findings"]
+        url = f"/api/v1/agent-teams/campaign-design-findings/{finding['id']}/accept"
+        accepted = await case.client.post(url, headers=_OPERATOR, json={"reason": reason})
+        assert accepted.status_code == 200, accepted.text
+    elif resolution == "closed":
+        case.fake.created[0]["state"] = "closed"
+
+    preview = await case.client.get(_finish_path(case), headers=_OPERATOR)
+    assert preview.status_code == 200 and not preview.json().get("design_blockers"), preview.text
+    notes = preview.json().get("design_review_notes")
+    if resolution == "legacy_closed":
+        assert notes == [{"repo": "o/a1", "issue_number": 4, "kind": "closed_without_reference", "acceptance_reason": None}]
+    if resolution == "delivery_accepted":
+        assert notes == [{"repo": "o/a1", "issue_number": 10, "kind": "delivery_accepted", "acceptance_reason": reason}]
+    open_issues = [[row["repo"], row["issue_number"]] for row in preview.json()["open_issues"]]
+    if resolution == "delivery_accepted":
+        assert open_issues == [["o/a1", 2]]
+    started = await case.client.post(_finish_path(case), headers=_OPERATOR,
+                                     json={"confirm": "FINISH", "expected_open_issues": open_issues})
+    assert started.status_code == 200, started.text
+    frozen = await case.client.post(f"{_finish_path(case)}/freeze-now", headers=_OPERATOR)
+    assert frozen.status_code == 200, frozen.text
+    body = frozen.json()
+    assert body["design_review_notes"] == notes
+    reviews = body["design_reviews"]
+    if resolution == "delivery_accepted":
+        assert reviews is None
+        assert [[row["repo"], row["issue_number"]] for row in body["early_open_issues"]] == open_issues
+    else:
+        evidence, = reviews
+        assert (evidence["repo_owner"], evidence["repo_name"], evidence["verdict"], evidence["reviewed_head_sha"]) == (
+            "o", "a1", payload["verdict"], _HEAD,
+        )
+        if resolution == "legacy_closed":
+            assert evidence["findings"] == []
+        else:
+            finding, = evidence["findings"]
+            assert finding["followup_issue_number"] == case.fake.created[0]["number"]
+            assert finding["acceptance_reason"] == (reason if resolution == "accepted" else None)
+            case.fake.created[0]["state"] = "open"
+    recomputed = await case.client.post(f"/api/v1/agent-teams/campaigns/{case.campaign_id}/snapshot/recompute",
+                                        headers=_OPERATOR)
+    assert recomputed.status_code == 204, recomputed.text
+    latest = await snapshots.latest(case.db, case.campaign_id)
+    assert latest.payload["design_reviews"] == reviews
+    assert latest.payload["design_review_notes"] == notes
