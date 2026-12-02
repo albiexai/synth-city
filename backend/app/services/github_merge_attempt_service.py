@@ -40,7 +40,7 @@ async def install_merge_attempt_coverage(conn: AsyncConnection) -> None:
 async def begin(db: AsyncSession, *, scope_id: int, item_id: int, pr_number: int, head_sha: str,
                 repository: str) -> int:
     """Add (never commit) an attempt; the caller commits it before the merge call's final checks."""
-    key = await audit.current_context_key(db, "scope", scope_id) or await audit.context_key_for(db, "scope", scope_id)
+    key = await audit.context_key_for(db, "scope", scope_id)  # #1659: it reuses the current key first
     attempt = GithubMergeAttempt(scope_id=scope_id, scope_context_key=key, work_item_id=item_id,
                                  repository=repository.lower(), pr_number=pr_number, head_sha=head_sha,
                                  status=ATTEMPTED)

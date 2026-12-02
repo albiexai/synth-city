@@ -983,6 +983,45 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
   }
 })
 
+test('@active only the free-builder wait ranks, with at-limit time by configured slots at both widths', async ({ page }) => {
+  const builderFree = stage({ key: 'builder-free', stage: 'dispatch_builder_free', actor: 'dispatch',
+    credited_seconds: 90_000, share: 0.75, items: 40, median_seconds: 1800 })
+  const withQueue = (atLimitSeconds: number) => ({
+    ...v44, snapshot: { ...v44.snapshot,
+      bottlenecks: { ...v44.snapshot.bottlenecks,
+        whole_campaign: { ...v44.snapshot.bottlenecks.whole_campaign, credited_seconds: 120_000, stages: [builderFree] } },
+      flow: { ...v44.snapshot.flow, queued: {
+        items: 40, median_seconds: 10_800, p85_seconds: 36_000, open: 3, unknown: 2, small_sample: false,
+        coverage: 'partial', unknown_reasons: ['before_lease_coverage'],
+        split: { at_limit_seconds: atLimitSeconds, below_limit_seconds: 90_000, paused_seconds: 14_400,
+          unknown_seconds: 28_800, unknown_reasons: ['before_lease_coverage'] },
+      } },
+    },
+  })
+  await open(page, 1440, 'light', withQueue(216_000))
+  const size = page.getByRole('region', { name: 'Size' })
+  const configuredSlots = size.getByText('Configured slots', { exact: true }).locator('..')
+  const top = page.getByRole('region', { name: 'Top bottlenecks' })
+  const mainFits = () => page.locator('main').evaluate(el => el.scrollWidth <= el.clientWidth)
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 })
+    await tabLink(page, 'Overview').click()
+    await expect(configuredSlots.getByText('7 · includes disabled slots')).toBeVisible()
+    await expect(configuredSlots.getByText('Recorded queue time at the dispatch limit · 2 d 12 h')).toBeVisible()
+    expect(await mainFits()).toBe(true)
+    await tabLink(page, 'Analysis').click()
+    const ranked = top.getByRole('article')
+    await expect(ranked).toHaveCount(1)
+    await expect(ranked.first().getByRole('heading')).toContainText('Waiting for dispatch (a builder was free)')
+    await expect(top).not.toContainText('2 d 12 h')
+    expect(await mainFits()).toBe(true)
+  }
+
+  await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: withQueue(0) }))
+  await page.goto('/insights/retrospectives/41')
+  await expect(configuredSlots.getByText('Recorded queue time at the dispatch limit · 0 min')).toBeVisible()
+})
+
 // #1571 part 7a (#1839): at 1440x900 on the v4.4 campaign the headline tiles and the Size section are in the first screen. The
 // Recording notice stays behind the coverage line, and Enter opens it.
 test('@active at 1440 px the tiles and Size are in the first screen, and the Recording notice opens by keyboard', async ({ page }) => {
