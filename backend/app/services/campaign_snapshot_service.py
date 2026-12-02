@@ -112,6 +112,8 @@ BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines chang
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
 ASK_MEMBERSHIP_CACHE_SECONDS = 30.0
 LIVE_RESPONSE_SECONDS = 1.0
+_LIVE_WAITING_SECONDS = 60.0
+_LIVE_WAITING_LIMIT = 16
 _LIVE_FAILURE_SECONDS = 30.0
 _LIVE_FAILURE_LIMIT = 16
 _clock = time.monotonic
@@ -121,8 +123,9 @@ _cache: dict[int | tuple[int, str], tuple[float, tuple, Snapshot]] = {}
 # #1565: the build running now for a cache key. A second live read of the same campaign waits for it instead of
 # starting its own; before, every concurrent request built in parallel and they slowed each other down.
 _building: dict[int | tuple[int, str], asyncio.Future] = {}
-# Interactive reads share one worker across campaigns and repositories. There is no request queue.
+# Interactive reads share one worker. Waiting scopes retain only identity and worker arguments, once per scope.
 _live_build: tuple[tuple, asyncio.Task[Snapshot | None]] | None = None
+_live_waiting: OrderedDict[tuple, tuple[float, tuple]] = OrderedDict()
 _live_failures: OrderedDict[tuple, tuple[float, bool]] = OrderedDict()
 _item_keys = aliased(FactoryContextKey)
 
@@ -503,6 +506,7 @@ def clear_cache() -> None:
     _cache.clear()
     _building.clear()
     _ask_membership_cache.clear()
+    _live_waiting.clear()
     _live_failures.clear()
 
 
@@ -673,21 +677,35 @@ async def _build_live_read(engine, campaign_id, team_context_key, client, reposi
         return await build_snapshot(db, campaign, client, **options)
 
 
+def _start_live_read(key, args):
+    global _live_build
+    task = asyncio.create_task(_build_live_read(*args))
+    _live_build = (key, task)
+    task.add_done_callback(lambda done: _finish_live_read(key, done))
+    return task
+
+
 def _finish_live_read(key, task):
     global _live_build
-    if _live_build is not None and _live_build[1] is task:
-        _live_build = None
-    if task.cancelled() or (error := task.exception()) is None:
+    error = None if task.cancelled() else task.exception()
+    if _live_build is None or _live_build[1] is not task:
         return
-    # Keep a bounded, short-lived failure marker for a poll after a detached build failed.
-    # An exception traceback can keep the worker's entire build in memory.
-    _live_failures[key] = (_clock() + _LIVE_FAILURE_SECONDS, isinstance(error, RepositoryNotInCampaign))
-    _live_failures.move_to_end(key)
-    if len(_live_failures) > _LIVE_FAILURE_LIMIT:
-        _live_failures.popitem(last=False)
+    _live_build = None
+    if error is not None:
+        # A detached failure marker must not retain an exception traceback or the worker's build.
+        _live_failures[key] = (_clock() + _LIVE_FAILURE_SECONDS, isinstance(error, RepositoryNotInCampaign))
+        _live_failures.move_to_end(key)
+        if len(_live_failures) > _LIVE_FAILURE_LIMIT:
+            _live_failures.popitem(last=False)
+    while _live_waiting:
+        next_key, (deadline, args) = _live_waiting.popitem(last=False)
+        if deadline > _clock():
+            _start_live_read(next_key, args)
+            break
 
 
 async def stop_live_snapshot_reads() -> None:
+    _live_waiting.clear()
     active = _live_build
     if active is not None:
         active[1].cancel()
@@ -695,9 +713,19 @@ async def stop_live_snapshot_reads() -> None:
     _live_failures.clear()
 
 
+def _previous_live_snapshot(campaign: Campaign, cache_key) -> Snapshot | None:
+    hit = _cache.get(cache_key)
+    identity = (campaign.id, campaign.team_context_key, campaign.selector)
+    if hit is None or not hit[1][3] or hit[1][0][:3] != identity:
+        return None
+    previous = hit[2].model_copy()
+    # Keep the old cutoff for the figures. Finishing needs a current readiness observation.
+    previous._ready_to_finish = None
+    return previous
+
+
 async def read_live_snapshot(db, campaign: Campaign, client, *, repository: str | None = None) -> Snapshot | None:
-    """Return a current snapshot within the live read budget, or None while a build is pending."""
-    global _live_build
+    """Reuse a keyed snapshot during refresh. Return None while a cold key waits for its first build."""
     cache_key = _cache_key(campaign, repository)
     hit = _cache.get(cache_key)
     if hit is not None and hit[0] > _clock() and hit[1][3]:
@@ -711,21 +739,28 @@ async def read_live_snapshot(db, campaign: Campaign, client, *, repository: str 
     key = (engine, cache_key, campaign.team_context_key)
     failure = _live_failures.pop(key, None)
     if failure is not None and failure[0] > _clock():
-        if failure[1]:
+        _, repository_missing = failure
+        if repository_missing:
             raise RepositoryNotInCampaign(repository)
         raise RuntimeError("Campaign snapshot build failed")
+    args = (engine, campaign.id, campaign.team_context_key, client, repository)
     if _live_build is None:
-        task = asyncio.create_task(_build_live_read(engine, campaign.id, campaign.team_context_key, client, repository))
-        _live_build = (key, task)
-        task.add_done_callback(lambda done: _finish_live_read(key, done))
+        task = _start_live_read(key, args)
     elif _live_build[0] == key:
         task = _live_build[1]
     else:
-        return None
+        # Polling refreshes a scope's expiry without changing its place. An abandoned scope expires.
+        now = _clock()
+        for waiting_key, (deadline, _) in tuple(_live_waiting.items()):
+            if deadline <= now:
+                del _live_waiting[waiting_key]
+        if key in _live_waiting or len(_live_waiting) < _LIVE_WAITING_LIMIT:
+            _live_waiting[key] = (now + _LIVE_WAITING_SECONDS, args)
+        return _previous_live_snapshot(campaign, cache_key)
     # A slow or disconnected reader must leave the one build running for the next poll.
     done, _ = await asyncio.wait((task,), timeout=LIVE_RESPONSE_SECONDS)
     if task not in done:
-        return None
+        return _previous_live_snapshot(campaign, cache_key)
     # This caller will see the original failure, so a later retry can build again.
     _live_failures.pop(key, None)
     return task.result()
