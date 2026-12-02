@@ -1,0 +1,316 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"synth.local/client/internal/factory"
+)
+
+var epoch = time.Unix(1_700_000_000, 0)
+
+type script struct {
+	page          factory.Page
+	detail        factory.Work
+	queries       []factory.Query
+	ids           []int64
+	teams         []factory.Team
+	progress      []factory.CampaignProgress
+	progressTeam  int64
+	lastCtx       context.Context
+	searchMatches []factory.Work
+	searchQuery   factory.Query
+	searchNumber  int64
+	panes         []factory.AgentPane
+	panesTeam     int64
+}
+
+func (s *script) List(ctx context.Context, q factory.Query) (factory.Page, error) {
+	s.queries = append(s.queries, q)
+	s.lastCtx = ctx
+	return s.page, nil
+}
+func (s *script) Show(ctx context.Context, id int64) (factory.Detail, error) {
+	s.ids = append(s.ids, id)
+	s.lastCtx = ctx
+	return factory.Detail{Work: s.detail}, nil
+}
+func (s *script) Teams(context.Context) ([]factory.Team, error) { return s.teams, nil }
+func (s *script) Campaigns(ctx context.Context, team int64) ([]factory.CampaignProgress, error) {
+	s.progressTeam, s.lastCtx = team, ctx
+	return s.progress, nil
+}
+func (s *script) SearchIssue(ctx context.Context, q factory.Query, n int64) ([]factory.Work, error) {
+	s.lastCtx, s.searchQuery, s.searchNumber = ctx, q, n
+	return s.searchMatches, nil
+}
+func (s *script) AgentPanes(ctx context.Context, team int64) ([]factory.AgentPane, error) {
+	s.lastCtx, s.panesTeam = ctx, team
+	return s.panes, nil
+}
+
+func row(id int64, cat string) factory.Work {
+	return factory.Work{ID: id, Category: cat, Title: "work"}
+}
+func page(items ...factory.Work) factory.Page {
+	counts := map[string]int{"total": len(items)}
+	for _, w := range items {
+		counts[w.Category]++
+	}
+	return factory.Page{Items: items, Counts: counts, Total: len(items)}
+}
+
+func testModel(t *testing.T, follow int64) (*model, *script) {
+	t.Helper()
+	s := &script{}
+	m := newModel(t.Context(), s, factory.Query{Team: 42}, follow, 5*time.Second)
+	t.Cleanup(func() { m.key("q", epoch) })
+	return m, s
+}
+
+// Deliver a resource's in-flight response without depending on the order in
+// which goroutines or wall-clock timers happen to run in a test.
+func reply(m *model, k resource, p factory.Page, w factory.Work, err error, now time.Time) {
+	if m.reads[k].cancel == nil {
+		m.start(k)
+	}
+	m.apply(result{resource: k, ticket: m.reads[k].ticket, page: p, work: w, err: err}, now)
+}
+func sendPage(m *model, now time.Time, items ...factory.Work) {
+	reply(m, board, page(items...), factory.Work{}, nil, now)
+}
+
+func TestAttentionJumpReturnsToSameInspectionAndScroll(t *testing.T) {
+	m, _ := testModel(t, 0)
+	a, b := row(81, "active"), row(29, "active")
+	sendPage(m, epoch, b, a)
+	m.key("down", epoch)
+	m.key("enter", epoch)
+	if s := m.screen(epoch); !s.Inspect || s.Detail == nil || s.Detail.ID != a.ID || !s.Loading {
+		t.Fatalf("opening should show the cached row while fetching: %+v", s)
+	}
+	a.Owner = "Builder"
+	reply(m, item, factory.Page{}, a, nil, epoch)
+	m.inspect.scroll = 4 // position the reader has reached in the detail view
+	b.Category, b.Waiting = "attention", "choose release branch"
+	sendPage(m, epoch.Add(time.Second), a, b, row(30, "attention"))
+	s := m.screen(epoch.Add(time.Second))
+	events := slices.Clone(s.Events)
+	changes := strings.Join(events, "\n")
+	if s.Selected != a.ID || s.DetailScroll != 4 || !strings.HasPrefix(s.Note, "Attention · #29") || len(events) != 2 || !strings.Contains(changes, b.Waiting) || !strings.Contains(changes, "Builder") {
+		t.Fatalf("board change interrupted reader or was missed: %+v", s)
+	}
+	m.key("a", epoch)
+	if s := m.screen(epoch); s.Detail.ID != b.ID || s.Detail.Waiting != b.Waiting || s.DetailScroll != 0 {
+		t.Fatalf("jump didn't show the reason immediately: %+v", s)
+	}
+	obsolete := result{resource: item, ticket: m.reads[item].ticket, work: b}
+	sendPage(m, epoch.Add(2*time.Second), b) // A fell off the page, not necessarily finished
+	m.key("esc", epoch)
+	m.apply(obsolete, epoch)
+	if s := m.screen(epoch); s.Detail.ID != a.ID || s.Detail.Owner != "Builder" || s.DetailScroll != 4 || !slices.Equal(s.Events, events) {
+		t.Fatalf("did not restore A intact: %+v", s)
+	}
+	m.key("esc", epoch)
+	if s := m.screen(epoch); s.Inspect || s.Selected != a.ID || s.Detail.ID != a.ID {
+		t.Fatalf("lost selected ID after leaving detail: %+v", s)
+	}
+	m.key("down", epoch)
+	if m.selected.work.ID != b.ID {
+		t.Fatal("could not navigate away from an off-page selection")
+	}
+}
+
+func TestDismissAndRecallDetailsWithoutMovingBoardSelection(t *testing.T) {
+	m, _ := testModel(t, 0)
+	m.width, m.height = 120, 14
+	a, b := row(81, "active"), row(29, "review")
+	a.Waiting = strings.Repeat("Long explanation. ", 80)
+	sendPage(m, epoch, a, b)
+	m.key("enter", epoch)
+	m.key("j", epoch)
+	if m.inspect.scroll != 1 || m.selected.work.ID != a.ID {
+		t.Fatal("focused arrow did not scroll the detail independently")
+	}
+	m.key("d", epoch)
+	m.key("j", epoch)
+	if m.inspect != nil || m.reads[item].cancel != nil || m.selected.work.ID != b.ID {
+		t.Fatal("dismissed inspector kept focus or continued to fetch")
+	}
+	m.key("d", epoch)
+	if m.inspect.id != a.ID || m.inspect.scroll != 1 {
+		t.Fatal("recall lost the inspected item or its reading position")
+	}
+	m.key("esc", epoch)
+	m.key("enter", epoch)
+	if m.inspect.id != b.ID || m.inspect.scroll != 0 {
+		t.Fatal("Enter should inspect the board selection, not recall another item")
+	}
+}
+
+func TestCursorHistoryAndFilterInvalidateOldRequests(t *testing.T) {
+	m, s := testModel(t, 0)
+	s.page = page(row(1, "active"), row(2, "review"))
+	s.page.NextCursor = "opaque+/=cursor"
+	m.apply(m.Init()().(result), epoch)
+	m.key("j", epoch)
+	old := m.start(board)().(result)
+	oldCtx := s.lastCtx
+	next := m.key("]", epoch)
+	if oldCtx.Err() != context.Canceled {
+		t.Fatal("obsolete board read not canceled")
+	}
+	s.page = page(row(3, "attention"))
+	m.apply(next().(result), epoch)
+	m.apply(old, epoch)
+	if q := s.queries[len(s.queries)-1]; q.Cursor != "opaque+/=cursor" || q.Team != 42 || q.Category != "all" {
+		t.Fatalf("changed cursor or filter: %+v", q)
+	}
+	if s := m.screen(epoch); s.Selected != 3 || !s.HasPrev || s.HasNext || len(s.Events) != 0 {
+		t.Fatalf("late result replaced next page: %+v", s)
+	}
+	s.page = page(row(2, "attention"), row(1, "active"))
+	previous := m.key("[", epoch)
+	m.apply(previous().(result), epoch)
+	if s := m.screen(epoch); s.Selected != 2 || s.HasPrev || m.query.Cursor != "" || len(s.Events) != 0 {
+		t.Fatalf("return lost selection or inferred a transition between pages: %+v", s)
+	}
+	old = m.start(board)().(result)
+	filtered := m.key("c", epoch)
+	s.page = page(row(7, "attention"))
+	m.apply(filtered().(result), epoch)
+	m.apply(old, epoch)
+	if s := m.screen(epoch); s.Category != "attention" || s.Selected != 7 || len(s.Events) != 0 || s.HasPrev || m.query.Team != 42 {
+		t.Fatalf("obsolete filter result or history: %+v", s)
+	}
+}
+
+func TestDisconnectedKeepsSnapshotAndReconnectMarksGap(t *testing.T) {
+	m, _ := testModel(t, 0)
+	a := row(8, "active")
+	sendPage(m, epoch, a)
+	fail := errors.New("connection refused")
+	at := epoch.Add(5 * time.Second)
+	reply(m, board, factory.Page{}, factory.Work{}, fail, at)
+	s := m.screen(at)
+	if s.Total != 1 || s.Selected != 8 || s.Counts["active"] != 1 || !strings.Contains(s.Status, "Disconnected · last read 5s ago") {
+		t.Fatalf("error cleared or relabeled last good snapshot: %+v", s)
+	}
+	if m.reads[board].due.Sub(at) != 10*time.Second {
+		t.Fatal("first failure did not back off")
+	}
+	for range 12 {
+		reply(m, board, factory.Page{}, factory.Work{}, fail, at)
+	}
+	if m.reads[board].due.Sub(at) != time.Minute {
+		t.Fatal("retries must have a bounded backoff")
+	}
+	if m.key("r", at) == nil || m.key("r", at) != nil {
+		t.Fatal("manual retry should bypass backoff but not overlap itself")
+	}
+	a.Category = "attention"
+	sendPage(m, at, a)
+	s = m.screen(at)
+	if s.Detail.Category != "attention" || len(s.Events) != 1 || !strings.Contains(s.Events[0], "Observation gap") || m.attention.work.ID != 0 || !strings.HasPrefix(s.Status, "Live") || m.reads[board].due.Sub(at) != m.interval {
+		t.Fatalf("reconnect should rebaseline, not invent a transition: %+v", s)
+	}
+	sendPage(m, at, a)
+	if len(m.events.Entries()) != 1 {
+		t.Fatal("stable snapshots should not repeat the gap")
+	}
+}
+
+func TestFreezeDiscardsInflightResultAndAllowsOneManualRead(t *testing.T) {
+	m, s := testModel(t, 0)
+	a := row(4, "active")
+	sendPage(m, epoch, a)
+	s.page = page(row(4, "attention"))
+	stale := m.start(board)().(result)
+	readCtx := s.lastCtx
+	m.key(" ", epoch)
+	m.apply(stale, epoch)
+	if v := m.screen(epoch); readCtx.Err() != context.Canceled || !v.Frozen || v.Loading || v.Detail.Category != "active" || !m.reads[board].due.IsZero() {
+		t.Fatalf("freeze did not hold display: %+v", v)
+	}
+	once := m.key("r", epoch)
+	m.apply(once().(result), epoch.Add(time.Second))
+	if v := m.screen(epoch); !v.Frozen || v.Detail.Category != "attention" || !m.reads[board].due.IsZero() || m.attention.work.ID != 0 {
+		t.Fatalf("manual read should not restart polling or compare across pause: %+v", v)
+	}
+	resume := m.key(" ", epoch)
+	m.apply(resume().(result), epoch.Add(2*time.Second))
+	if v := m.screen(epoch); v.Frozen || m.reads[board].due.IsZero() || len(s.queries) != 3 {
+		t.Fatalf("resume did not restore periodic reads: %+v", v)
+	}
+}
+
+func TestFollowPollsOnlyRequestedIDAndKeepsLastGoodOnFailure(t *testing.T) {
+	m, s := testModel(t, 51)
+	s.detail = row(51, "active")
+	m.apply(m.Init()().(result), epoch)
+	m.key("esc", epoch)
+	m.key("c", epoch)
+	s.detail.Category = "attention"
+	m.apply(m.key("r", epoch)().(result), epoch.Add(time.Second))
+	if v := m.screen(epoch); !v.Follow || !v.Inspect || v.Selected != 51 || v.Detail.Category != "attention" || len(v.Events) != 1 || len(s.queries) != 0 || len(s.ids) != 2 || s.ids[0] != 51 || s.ids[1] != 51 {
+		t.Fatalf("did not follow stable ID: %+v", v)
+	}
+	reply(m, item, factory.Page{}, factory.Work{}, errors.New("not found"), epoch.Add(5*time.Second))
+	if v := m.screen(epoch.Add(6 * time.Second)); v.Detail.ID != 51 || !strings.Contains(v.Status, "last read 5s ago") || !strings.Contains(v.Status, "not found") {
+		t.Fatalf("missing detail must not imply completion: %+v", v)
+	}
+}
+
+func TestWakeStartsOnlyDueResourcesAndQuitCancelsReads(t *testing.T) {
+	m, s := testModel(t, 0)
+	a := row(4, "active")
+	sendPage(m, epoch, a)
+	m.key("enter", epoch)
+	reply(m, item, factory.Page{}, a, nil, epoch)
+	m.reads[item].due = time.Now().Add(time.Hour)
+	timer := m.schedule(time.Now())
+	if timer == nil {
+		t.Fatal("no refresh scheduled")
+	}
+	_, cmd := m.Update(timer())
+	if cmd == nil || !m.reads[item].due.After(time.Now()) || m.reads[item].cancel != nil || m.reads[board].cancel == nil {
+		t.Fatal("timer should start overdue board independently of detail")
+	}
+	// Execute the detail fetch separately, then quit while its result is in transit.
+	fetch := m.start(item)
+	fetch()
+	ctx := s.lastCtx
+	_, quit := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if ctx.Err() != context.Canceled || quit == nil {
+		t.Fatal("quit left an in-flight read")
+	}
+	if _, ok := quit().(tea.QuitMsg); !ok {
+		t.Fatal("Ctrl-C didn't quit")
+	}
+}
+
+func TestOffPageDetailDoesNotReplayBoardTransitions(t *testing.T) {
+	m, _ := testModel(t, 0)
+	a, b := row(15, "active"), row(16, "review")
+	sendPage(m, epoch, a, b)
+	m.key("enter", epoch)
+	reply(m, item, factory.Page{}, a, nil, epoch)
+	a.Category = "attention"
+	sendPage(m, epoch.Add(time.Second), a, b)
+	sendPage(m, epoch.Add(2*time.Second), b)
+	reply(m, item, factory.Page{}, a, nil, epoch.Add(3*time.Second))
+	if s := m.screen(epoch); s.Detail.Category != "attention" || len(s.Events) != 1 {
+		t.Fatalf("duplicate transition after leaving page: %+v", s)
+	}
+	a.Category = "finished"
+	reply(m, item, factory.Page{}, a, nil, epoch.Add(4*time.Second))
+	if s := m.screen(epoch); len(s.Events) != 2 || !strings.Contains(s.Events[0], "attention → finished") {
+		t.Fatalf("off-page item no longer monitored: %+v", s)
+	}
+}

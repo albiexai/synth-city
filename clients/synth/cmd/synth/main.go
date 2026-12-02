@@ -1,0 +1,243 @@
+// Command synth observes a Synth City controller and can attach to agent terminals.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"golang.org/x/term"
+
+	"synth.local/client/internal/factory"
+	"synth.local/client/internal/tui"
+)
+
+var version = "dev" // Set at release time with -ldflags '-X main.version=…'.
+
+const help = `synth — observe a Synth City controller
+
+  synth [watch] [--team ID] [--category STATE] [--interval 5s]
+  synth watch work ID [--interval 5s]
+  synth work list [--team ID] [--category STATE | --attention] [--cursor TOKEN] [--json]
+  synth work show ID [--json]
+
+Without a command, open the live workboard. A terminal is required for watch.
+Work list returns one page; pass its next cursor with the same filters to continue.
+Work show and watch work take a Factory work item ID, not a GitHub issue number.
+On the workboard, press / and enter a GitHub issue number to search across pages within your filters.
+Press p for active campaign progress by team, or r in that view to refresh.
+Press v to hide or show Observed Changes. Hidden changes are still recorded.
+Press i on a work item to read its GitHub description, then c for comments.
+Press o to open the issue in your browser, or y to copy its URL to your clipboard.
+Press m to choose an agent's tmux pane. Enter watches read-only; Ctrl-] returns to the agent list.
+To type into the pane, set SYNTH_CITY_OPERATOR_TOKEN and press w instead of Enter.
+Interactive attachment requires HTTPS or a loopback connection such as an SSH tunnel.
+Private issues use your local GitHub credentials, not the controller's Director key.
+
+  --server URL   controller origin (default: http://127.0.0.1:8000)
+  --server-name  machine name to show in watch (use for SSH-forwarded ports)
+  --category     all, open, queued, active, review, attention, finished, unknown
+  --json         original versioned Factory response on stdout; errors on stderr
+  --version      print the client version
+  --help         show this help
+
+Workboard: ↑/↓ select · Enter details · d hide/recall · Esc back · a latest attention · c category
+           i GitHub issue · t team · [/] page · Space freeze · r refresh · ? help · q quit
+`
+
+type options struct {
+	server, serverName, cursor, category string
+	team, id                             int64
+	interval                             time.Duration
+	command                              string
+	json, version, help                  bool
+}
+
+func parse(args []string) (options, error) {
+	var o options
+	var attention bool
+	fs := flag.NewFlagSet("synth", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&o.server, "server", "http://127.0.0.1:8000", "controller origin")
+	fs.StringVar(&o.serverName, "server-name", "", "controller name shown in watch")
+	fs.Int64Var(&o.team, "team", 0, "team ID")
+	fs.StringVar(&o.category, "category", "all", "work category")
+	fs.BoolVar(&attention, "attention", false, "filter to attention")
+	fs.StringVar(&o.cursor, "cursor", "", "page cursor")
+	fs.DurationVar(&o.interval, "interval", 5*time.Second, "poll interval")
+	fs.BoolVar(&o.json, "json", false, "output raw JSON")
+	fs.BoolVar(&o.version, "version", false, "print version")
+	fs.BoolVar(&o.help, "help", false, "show help")
+	fs.BoolVar(&o.help, "h", false, "show help")
+	// Let flags precede or follow a subcommand, e.g. --server URL work show ID --json.
+	var words []string
+	for len(args) > 0 {
+		if err := fs.Parse(args); err != nil {
+			return o, err
+		}
+		args = fs.Args()
+		if len(args) > 0 {
+			words = append(words, args[0])
+			args = args[1:]
+		}
+	}
+	if o.help || o.version {
+		return o, nil
+	}
+	switch {
+	case len(words) == 0, len(words) == 1 && words[0] == "watch":
+		o.command = "watch"
+	case len(words) == 2 && words[0] == "work" && words[1] == "list":
+		o.command = "list"
+	case len(words) == 3 && ((words[0] == "watch" && words[1] == "work") || (words[0] == "work" && words[1] == "show")):
+		o.command = "show"
+		if words[0] == "watch" {
+			o.command = "follow"
+		}
+		id, err := strconv.ParseInt(words[2], 10, 64)
+		if err != nil || id < 1 {
+			return o, errors.New("work item ID must be a positive integer")
+		}
+		o.id = id
+	default:
+		return o, errors.New("unknown command or missing arguments; see synth --help")
+	}
+	filters := o.command == "watch" || o.command == "list"
+	interactive := o.command == "watch" || o.command == "follow"
+	var invalid error
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "team", "category", "attention":
+			if !filters {
+				invalid = fmt.Errorf("--%s is a list filter", f.Name)
+			} else if f.Name == "team" && o.team < 1 {
+				invalid = errors.New("--team must be a positive integer")
+			}
+		case "server-name":
+			if !interactive {
+				invalid = errors.New("--server-name requires watch")
+			}
+		case "json":
+			if interactive {
+				invalid = errors.New("--json requires work list or work show")
+			}
+		case "cursor":
+			if o.command != "list" {
+				invalid = errors.New("--cursor requires work list")
+			}
+		case "interval":
+			if !interactive || o.interval < time.Second {
+				invalid = errors.New("--interval requires watch and must be at least 1s")
+			}
+		}
+	})
+	if invalid != nil {
+		return o, invalid
+	}
+	if attention {
+		if o.category != "all" && o.category != "attention" {
+			return o, errors.New("--attention conflicts with --category")
+		}
+		o.category = "attention"
+	}
+	switch o.category {
+	case "all", "open", "active", "queued", "review", "attention", "finished", "unknown":
+	default:
+		return o, fmt.Errorf("unknown category %q", o.category)
+	}
+	return o, nil
+}
+
+func run(ctx context.Context, args []string, out io.Writer) error {
+	o, err := parse(args)
+	if err != nil {
+		return err
+	}
+	if o.help {
+		_, err = io.WriteString(out, help)
+		return err
+	}
+	if o.version {
+		_, err = fmt.Fprintln(out, "synth", version)
+		return err
+	}
+	c, err := factory.New(o.server)
+	if err != nil {
+		return err
+	}
+	q := factory.Query{Team: o.team, Category: o.category, Cursor: o.cursor}
+	switch o.command {
+	case "watch", "follow":
+		f, ok := out.(*os.File)
+		if !ok || !term.IsTerminal(int(f.Fd())) || !term.IsTerminal(int(os.Stdin.Fd())) {
+			return errors.New("watch needs an interactive terminal; use synth work list --json for a snapshot")
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		p := tea.NewProgram(tui.New(ctx, c, q, o.id, o.interval, o.serverName), tea.WithContext(ctx), tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithAltScreen())
+		_, err := p.Run()
+		return err
+	case "list":
+		page, err := c.List(ctx, q)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			_, err = fmt.Fprintf(out, "%s\n", page.Raw)
+			return err
+		}
+		w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "WORK\tGITHUB\tSTATE\tTEAM\tTITLE")
+		for _, item := range page.Items {
+			ref := item.GitHubRef()
+			if ref == "" {
+				ref = "—"
+			}
+			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\n", item.ID, ref, item.Category, item.Team, item.Title)
+		}
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%d of %d work items\n", len(page.Items), page.Total)
+		if err == nil && page.NextCursor != "" {
+			_, err = fmt.Fprintln(out, "Next cursor:", factory.Plain(page.NextCursor))
+		}
+		return err
+	default:
+		d, err := c.Show(ctx, o.id)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			_, err = fmt.Fprintf(out, "%s\n", d.Raw)
+			return err
+		}
+		i := d.Work
+		if _, err = fmt.Fprintf(out, "#%d  %s\n%s · %s · %s\n", i.ID, i.Title, i.Category, i.Team, i.Repository); err != nil {
+			return err
+		}
+		for _, f := range []struct{ label, value string }{{"GitHub", i.GitHubRef()}, {"Owner", i.Owner}, {"Waiting", i.Waiting}, {"Actor", i.Actor}, {"Session", i.Session}} {
+			if strings.TrimSpace(f.value) != "" {
+				if _, err := fmt.Fprintf(out, "%s: %s\n", f.label, f.value); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+}
+
+func main() {
+	if err := run(context.Background(), os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "synth:", factory.Plain(err.Error()))
+		os.Exit(1)
+	}
+}

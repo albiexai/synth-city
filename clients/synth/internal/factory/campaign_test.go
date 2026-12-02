@@ -1,0 +1,151 @@
+package factory
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func TestCampaignsReadRosterAndIsolateFailures(t *testing.T) {
+	const presets = "/api/v1/agent-teams/presets"
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected method %s", r.Method)
+		}
+		switch r.URL.RequestURI() {
+		case presets:
+			io.WriteString(w, `{"presets":[{"id":8,"name":"\u001b[33mRelease"},{"id":9,"name":"Old"},{"id":2,"name":"Docs"},{"id":3,"name":"Ops"}]}`)
+		case presets + "/8/summary":
+			io.WriteString(w, `{"preset_id":8,"description":"\u001b[32mShip\nnext","parent_issue_url":"https://github.com/acme/release/issues/720","campaign":{"campaign_status":"finishing","done_count":12,"under_way_count":3,"attention_count":1,"queued_count":5,"not_started_count":7,"backlog_state":"available","backlog_stale":true}}`)
+		case "/api/v1/factory/campaigns?limit=1&status=live&team_id=8":
+			// Timing and progress are independent reads.
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		case presets + "/9/summary":
+			io.WriteString(w, `{"preset_id":9,"campaign":{"campaign_status":"finished","under_way_count":3}}`)
+		case presets + "/2/summary":
+			http.Error(w, "private upstream failure", http.StatusServiceUnavailable)
+		case presets + "/3/summary":
+			io.WriteString(w, `{"preset_id":3,"description":null,"campaign":{"campaign_status":null,"done_count":6,"under_way_count":0,"attention_count":0,"queued_count":2,"not_started_count":null,"backlog_state":"backlog unavailable"}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			http.NotFound(w, r)
+		}
+	})
+	rows, err := c.Campaigns(t.Context(), 0)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("Campaigns: %+v, %v", rows, err)
+	}
+	if want := (CampaignProgress{Team: Team{ID: 8, Name: "Release"}, Name: "Ship next", ParentIssue: "acme/release#720", Status: "finishing", Done: 12, UnderWay: 3, Attention: 1, ToDo: 12, BacklogKnown: true, BacklogStale: true}); rows[0] != want {
+		t.Errorf("known backlog: got %+v, want %+v", rows[0], want)
+	}
+	var he *HTTPError
+	if rows[1].Team != (Team{ID: 2, Name: "Docs"}) || !errors.As(rows[1].Err, &he) || he.Status != http.StatusServiceUnavailable {
+		t.Errorf("unavailable summary lost: %+v", rows[1])
+	}
+	if want := (CampaignProgress{Team: Team{ID: 3, Name: "Ops"}, Name: "Ops", Status: "observed", Done: 6, ToDo: 2}); rows[2] != want {
+		t.Errorf("unknown backlog: got %+v, want %+v", rows[2], want)
+	}
+}
+
+func TestSelectedCampaignReadsItsRecordedStart(t *testing.T) {
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() == "/api/v1/factory/campaigns?limit=1&status=live&team_id=42" {
+			io.WriteString(w, `{"schema_version":1,"total":1,"campaigns":[{"team":{"id":42},"status":"active","started_at":"2026-11-30T12:55:00+02:00"}],"generated_at":"2026-12-01T10:55:00.123"}`)
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/api/v1/agent-teams/presets/42/summary" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+		io.WriteString(w, `{"preset_id":42,"campaign":{"campaign_status":"active","done_count":0,"under_way_count":0,"attention_count":0,"queued_count":0,"not_started_count":0,"backlog_state":"available"}}`)
+	})
+	rows, err := c.Campaigns(t.Context(), 42)
+	want := []CampaignProgress{{Team: Team{ID: 42, Name: "Team #42"}, Name: "Team #42", Status: "active", BacklogKnown: true,
+		StartedAt: time.Date(2026, 11, 30, 10, 55, 0, 0, time.UTC), AsOf: time.Date(2026, 12, 1, 10, 55, 0, 123000000, time.UTC)}}
+	if err != nil || !reflect.DeepEqual(rows, want) {
+		t.Fatalf("selected campaign: %+v, %v", rows, err)
+	}
+	if _, err := c.Campaigns(t.Context(), -1); err == nil {
+		t.Error("accepted negative team ID")
+	}
+}
+
+func campaignWire(t *testing.T, overrides map[string]any) []byte {
+	t.Helper()
+	// No campaign record, with done and not-started work but no signal of activity.
+	campaign := map[string]any{"done_count": 4, "under_way_count": 0, "attention_count": 0, "queued_count": 0, "not_started_count": 5, "backlog_state": "available"}
+	for k, v := range overrides {
+		campaign[k] = v
+	}
+	raw, err := json.Marshal(map[string]any{"preset_id": 4, "campaign": campaign})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestCampaignVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+		status string
+	}{
+		{"done and backlog alone", nil, ""},
+		{"planned decisions only", map[string]any{"decisions_ahead": []any{map[string]string{"state": "now"}}}, ""},
+		{"older busy team", map[string]any{"under_way_count": 1}, "observed"},
+		{"explicit null and attention", map[string]any{"campaign_status": nil, "attention_count": 1}, "observed"},
+		{"dispatch order only", map[string]any{"dispatch_order": []any{map[string]int{"scope_id": 4}}}, "observed"},
+		{"finished despite activity", map[string]any{"campaign_status": "finished", "queued_count": 1}, ""},
+		{"finishing without activity", map[string]any{"campaign_status": "finishing"}, "finishing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := decodeCampaign(campaignWire(t, tc.fields), Team{ID: 4, Name: "Launch"})
+			if row.Err != nil || row.Status != tc.status {
+				t.Errorf("want status %q: %+v", tc.status, row)
+			}
+		})
+	}
+}
+
+func TestInvalidCampaignSummaryIsUnavailable(t *testing.T) {
+	team := Team{ID: 4, Name: "Tools"}
+	for name, raw := range map[string][]byte{
+		"missing campaign":         []byte(`{"preset_id":4}`),
+		"wrong team":               []byte(`{"preset_id":7,"campaign":{"campaign_status":"finished"}}`),
+		"missing counts":           []byte(`{"preset_id":4,"campaign":{"campaign_status":"active","backlog_state":"available"}}`),
+		"negative underway":        campaignWire(t, map[string]any{"under_way_count": -1}),
+		"null queued":              campaignWire(t, map[string]any{"queued_count": nil}),
+		"available without count":  campaignWire(t, map[string]any{"not_started_count": nil}),
+		"negative unknown backlog": campaignWire(t, map[string]any{"backlog_state": "backlog unavailable", "not_started_count": -2}),
+		"overflowing todo":         campaignWire(t, map[string]any{"queued_count": math.MaxInt}),
+		"unrecognized status":      campaignWire(t, map[string]any{"campaign_status": "unknown"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			row := decodeCampaign(raw, team)
+			if !errors.Is(row.Err, ErrSchema) || row.Team != team {
+				t.Fatalf("malformed progress not identified: %+v", row)
+			}
+		})
+	}
+}
+
+func TestCampaignCancellationIsNotATeamFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/agent-teams/presets" {
+			io.WriteString(w, `{"presets":[{"id":1,"name":"A"},{"id":2,"name":"B"}]}`)
+			return
+		}
+		cancel()
+		<-r.Context().Done()
+	})
+	if rows, err := c.Campaigns(ctx, 0); !errors.Is(err, context.Canceled) || len(rows) != 0 {
+		t.Fatalf("canceled summary requests: %+v, %v", rows, err)
+	}
+}
