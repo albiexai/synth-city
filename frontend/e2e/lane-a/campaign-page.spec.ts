@@ -400,11 +400,12 @@ test('@active the Director starts the next campaign from Retrospectives', async 
     started_at: '2026-11-01T08:00:00', finished_at: '2026-11-02T08:00:00', merged: recorded, in_scope: recorded,
     repositories: [], repositories_unknown_reason: 'no_repositories_watched', source: null }
   const backdated = '2026-11-03T09:30'
-  const effectiveStart = await page.evaluate((value) => new Date(value).toISOString(), backdated)
+  const effectiveStart = await page.evaluate((value) => new Date(value).toISOString(), `${backdated}:27.303`)
   const live = { ...previous, id: 2, selector: 'milestone:Example 2.0', status: 'active',
     started_at: effectiveStart, finished_at: null }
   let posted: unknown = null
   let adjusted: unknown = null
+  let offerFirstDispatch = false
   await page.route('**/api/v1/factory/repositories?*', (route) => route.fulfill({ json: { has_more: false,
     repositories: [{ scope_id: 1, github: { owner: 'example-org', name: 'example-app' }, team }] } }))
   await page.route('**/api/v1/factory/campaigns?*', (route) => {
@@ -423,7 +424,9 @@ test('@active the Director starts the next campaign from Retrospectives', async 
       await route.fulfill({ json: { campaign_id: live.id, status: 'active', started_at: (adjusted as { started_at: string }).started_at } })
       return
     }
-    await route.fulfill({ json: { selectors: ['milestone:Example 2.0'] } })
+    await route.fulfill({ json: { selectors: ['milestone:Example 2.0'],
+      ...(offerFirstDispatch ? { first_dispatch: { started_at: effectiveStart, source: 'dispatch_audit' } } : {}),
+    } })
   })
   await page.route('**/api/v1/agent-teams/901/campaign', async (route) => {
     expect(route.request().method()).toBe('POST')
@@ -438,8 +441,22 @@ test('@active the Director starts the next campaign from Retrospectives', async 
   await enterDirectorKey(page)
   const dialog = page.getByRole('dialog', { name: 'Start a campaign' })
   await expect(dialog.getByLabel('GitHub selector')).toHaveValue('milestone:Example 2.0')
-  await expect(dialog.getByLabel('Start time (local)')).not.toHaveValue('')
-  await dialog.getByLabel('Start time (local)').fill(backdated)
+  const startTime = dialog.getByLabel('Start time (local)')
+  const firstDispatch = dialog.getByRole('button', { name: "Use the team's first dispatch" })
+  await expect(startTime).not.toHaveValue('')
+  await expect(firstDispatch).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+
+  offerFirstDispatch = true
+  await page.getByRole('button', { name: 'Start a campaign' }).click()
+  await expect(dialog.getByText('Set this to when the team started work; you can choose a time in the past.')).toBeVisible()
+  await expect(startTime).not.toHaveValue(backdated)
+  await dialog.getByLabel('GitHub selector').fill('label:another')
+  await expect(firstDispatch).toHaveCount(0)
+  await dialog.getByLabel('GitHub selector').fill('milestone:Example 2.0')
+  await firstDispatch.click()
+  await expect(startTime).toHaveValue(backdated)
   await expect(dialog.getByRole('button', { name: 'Start campaign' })).toBeDisabled()
   await dialog.getByLabel('Type START to confirm').fill('START')
   await dialog.getByRole('button', { name: 'Start campaign' }).click()
