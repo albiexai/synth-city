@@ -70,7 +70,7 @@ async function expectNoSidewaysScroll(page: Page): Promise<void> {
 }
 
 /** The status line is the first section under the title, above every section that answers a question. */
-async function expectStatusLineFirst(page: Page, status: ReturnType<Page['locator']>, below: ReturnType<Page['locator']>): Promise<void> {
+async function expectStatusLineFirst(status: ReturnType<Page['locator']>, below: ReturnType<Page['locator']>): Promise<void> {
   const [a, b] = [await status.boundingBox(), await below.boundingBox()]
   expect(a && b && a.y < b.y, 'the status line sits above the section it introduces').toBe(true)
 }
@@ -100,7 +100,7 @@ test('@active all clear: the factory runs, nothing needs the Director and no ope
     await expect(main).not.toContainText(/scheduler is stopped/i)
     await expect(page.getByRole('heading', { name: 'Teams at a glance' })).toBeVisible()
     await expect(page.getByRole('link', { name: /^Needs attention/ })).toBeVisible()
-    await expectStatusLineFirst(page, status, page.getByRole('heading', { name: 'Teams at a glance' }))
+    await expectStatusLineFirst(status, page.getByRole('heading', { name: 'Teams at a glance' }))
     if (width === 1440) await expect(clear).toBeInViewport()
   })
 })
@@ -116,7 +116,7 @@ test('@active needs you: the factory runs and the teams report Director actions,
     await expect(main.getByRole('link', { name: /^Open #\d+/ }).first()).toBeVisible()
     await expect(main.getByText('Nothing needs you right now.')).toHaveCount(0)
     await expect(page.getByRole('heading', { name: /Needs a look: operations/ })).toHaveCount(0)
-    await expectStatusLineFirst(page, main.getByText('Factory running.', { exact: true }), heading)
+    await expectStatusLineFirst(main.getByText('Factory running.', { exact: true }), heading)
     if (width === 1440) await expect(heading).toBeInViewport()
   })
 })
@@ -132,7 +132,7 @@ test('@active problems: a stopped scheduler shows in the status line, an operati
     const finding = page.getByRole('heading', { name: /Needs a look: operations/ })
     await expect(finding).toBeVisible()
     await expect(main.getByText('poll_rolled_back')).toBeVisible()
-    await expectStatusLineFirst(page, status, finding)
+    await expectStatusLineFirst(status, finding)
     // Without opening any details the stopped scheduler is already said. The button opens them by keyboard and moves focus there.
     const button = page.getByRole('button', { name: 'Automation details' })
     await expect(button).toHaveAttribute('aria-expanded', 'false')
