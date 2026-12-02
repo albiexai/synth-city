@@ -13,7 +13,7 @@ import { useState } from 'react'
 
 const STATUSES = [['all', 'Live and finished'], ['live', 'Live'], ['finished', 'Finished']] as const
 const GROUPS = [['team', 'Team'], ['repository', 'Repository'], ['none', 'No grouping']] as const
-const RECORDING_DATE: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', year: 'numeric' }
+const RECORDING_DATE: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }
 const select = 'h-9 max-w-64 rounded-md border bg-background px-2'
 
 /** A repository once, whatever the spelling of its owner and name (GitHub names are not case-sensitive). */

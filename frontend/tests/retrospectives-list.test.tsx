@@ -105,7 +105,7 @@ describe("the rows", () => { // invariant
 
 describe("the summary line", () => { // invariant
   it("counts campaigns, live and finished, and names the evidenced ones that ended before recording", async () => {
-    open("/insights/retrospectives", () => jsonResponse(reply([LIVE, FROZEN], { finished_before_recording: 2, recording_began_at: "2026-11-26T09:30:00" })));
+    open("/insights/retrospectives", () => jsonResponse(reply([LIVE, FROZEN], { finished_before_recording: 2, recording_began_at: "2026-11-26T23:30:00" })));
     expect(await screen.findByRole("status")).toHaveTextContent("2 campaigns · 1 live · 1 finished (2 before recording began on 26 Nov 2026)");
   });
 
