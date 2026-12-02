@@ -8,7 +8,7 @@
     {"key":"commands","specs":["settings/commands.spec.ts"]},
     {"key":"config","specs":["g1/project-selector.spec.ts","settings/config.spec.ts"]},
     {"key":"context","specs":["settings/context.spec.ts"]},
-    {"key":"factory","specs":["lane-a/overview.spec.ts","lane-a/work-list.spec.ts","lane-a/item-page.spec.ts","lane-a/repositories.spec.ts","lane-a/campaign-page.spec.ts","lane-a/main-screen-states.spec.ts","lane-c/unlock.spec.ts"]},
+    {"key":"factory","specs":["lane-a/overview.spec.ts","lane-a/overview-states.spec.ts","lane-a/work-list.spec.ts","lane-a/item-page.spec.ts","lane-a/repositories.spec.ts","lane-a/campaign-page.spec.ts","lane-a/main-screen-states.spec.ts","lane-c/unlock.spec.ts"]},
     {"key":"harnesses","specs":["lane-f/harness-list.spec.ts","lane-f/loading.spec.ts","lane-d/harness-mail-setup.spec.ts"]},
     {"key":"hooks","specs":["settings/hooks.spec.ts"]},
     {"key":"mcp","specs":["settings/mcp.spec.ts"]},
@@ -26,7 +26,7 @@
     {"key":"usage","specs":["settings/usage.spec.ts"]}
   ],
   "routes": [
-    {"key":"/","specs":["lane-a/overview.spec.ts","lane-a/main-screen-states.spec.ts"]},
+    {"key":"/","specs":["lane-a/overview.spec.ts","lane-a/overview-states.spec.ts","lane-a/main-screen-states.spec.ts"]},
     {"key":"/agent-bridge","specs":["lane-e/new-session.spec.ts","lane-e/session-list.spec.ts","lane-e/team-lanes.spec.ts","workflows/bridge.spec.ts","workflows/providers.spec.ts"]},
     {"key":"/agent-mail","specs":["g0/routes.spec.ts","lane-d/conversations.spec.ts","lane-g/mail-auth-flow.spec.ts","workflows/mail.spec.ts"]},
     {"key":"/agent-mail/external-actors","specs":["lane-d/external-actors.spec.ts"]},
