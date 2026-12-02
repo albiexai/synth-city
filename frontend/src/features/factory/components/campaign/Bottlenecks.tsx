@@ -56,6 +56,20 @@ function remember(campaignId: number, key: string) {
   }
 }
 
+/** A part of the queue that rounds to 0% or 100% says so, so that it never reads as none or all of the queue. */
+const queueShare = (share: number) => {
+  const rounded = Math.round(share * 100);
+  return share > 0 && rounded === 0 ? "less than 1%" : share < 1 && rounded === 100 ? "more than 99%" : percent(share);
+};
+/** #1906: what the free-builder wait (#1853) cannot show: the queue is measured per team scope, and time whose limit or
+ * occupancy is unknown is never counted below the limit. */
+function queueNotes(stage: HealthBottleneckStage): string[] {
+  if (stage.stage !== "dispatch_builder_free") return [];
+  const unknown = stage.queue_unknown_share;
+  return ["Queue measured per team scope, not per repository",
+    ...(unknown != null ? [`Partial: ${queueShare(unknown)} of the queue had an unknown limit or occupancy`] : [])];
+}
+
 /** The plain text of one card: exactly the figures that the card shows, and the rule that counted them. */
 function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBottleneckWindow, minShare: number, minItems: number,
   labels?: ActorLabels) {
@@ -70,6 +84,7 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
     ...(stage.small_sample ? ["Small sample: yes"] : []),
     `Counted at ${percent(minShare)} or more and ${minItems} or more items`,
     `Coverage: ${stage.coverage}`,
+    ...queueNotes(stage),
   ].join("\n");
 }
 
@@ -97,6 +112,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, rep
   const settings = stage.group === "waiting"
     ? { to: teamId === null ? "/teams" : `/teams/${teamId}`, label: "Open the team's settings" }
     : { to: "/repositories", label: "Open repository settings" };
+  const [scopeNote, ...shareNotes] = queueNotes(stage); // the scope note fits the short group line, the share sits by coverage
   return (
     <article className="min-w-0 space-y-2 border-t pt-3 first:border-t-0 first:pt-0">
       <div className="flex min-w-0 items-start gap-2">
@@ -108,6 +124,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, rep
           </h4>
           <p className="text-xs text-muted-foreground">
             {groupLabel(stage)}
+            {scopeNote && ` · ${scopeNote}`}
             {isNew && <> · <span className="rounded border px-1.5">New since your last visit</span></>}
           </p>
           <p className="text-sm wrap-anywhere">
@@ -117,6 +134,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, rep
             median {formatDuration(stage.median_seconds)} per item
             {stage.small_sample && " · small sample"}
             {" · coverage "}<Coverage coverage={stage.coverage} />
+            {shareNotes.map((note) => ` · ${note}`).join("")}
           </p>
         </div>
       </div>

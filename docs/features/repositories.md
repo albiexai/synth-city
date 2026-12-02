@@ -73,6 +73,8 @@ The static detector counts matching source lines as test definitions. The built-
 
 Use source globs that select the actual definitions. The static reader accepts up to 1,024 matching regular files, 512 KiB per file, and 48 MiB of source per observation. An incomplete read or a glob that selects no regular file gives unknown evidence. A complete read of matching files can establish zero definitions.
 
+The campaign retrospective shows how each suite grew, its CI time and the tests added per pull request. See [Test growth](/guide/factory-audit-and-metrics#test-growth).
+
 Read more about [GitHub Actions artifacts](https://docs.github.com/en/rest/actions/artifacts), [CTest JUnit output](https://cmake.org/cmake/help/latest/manual/ctest.1.html#cmdoption-ctest-output-junit), and [Google Test XML output](https://google.github.io/googletest/advanced.html#generating-an-xml-report).
 
 ## Review hold label and effort ceiling

@@ -79,11 +79,13 @@ for (const width of [1280, 390]) {
         })),
       } }))
       await page.goto('/work')
+      await page.getByRole('button', { name: 'Filter', exact: true }).click()
       const select = page.getByRole('combobox', { name: 'Owner', exact: true })
       await select.selectOption(owner)
       await page.getByRole('button', { name: 'Queued', exact: true }).click()
       await expect(page).toHaveURL(/owner_slot_id=\d+/)
       await page.reload()
+      await page.getByRole('button', { name: 'Filter', exact: true }).click()
       await expect(select).toHaveValue(owner)
       const rows = page.locator(ROW)
       await expect(rows).toHaveCount(2)
