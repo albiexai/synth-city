@@ -406,12 +406,14 @@ async def test_health_carries_the_snapshots_actor_names(db, world, client, monke
     version without them reads as none."""
     campaign = await _campaign(db, world)
     snapshot = _snapshot(campaign, actor_labels={"member:57": "V1 GPT-6.2 Astra reviewer"})
+    snapshot.item_time = None
     if frozen:
         await _finish(db, campaign, snapshot.model_dump(mode="json"))
     else:
         monkeypatch.setattr(snapshots, "_build", AsyncMock(return_value=snapshot))
     data = (await client.get(f"{PATH}/{campaign.id}/health")).json()
     assert data["actor_labels"] == {"member:57": "V1 GPT-6.2 Astra reviewer"}
+    assert (data["item_time"], data["item_time_reason"]) == (None, "snapshot_without_item_time")
 
 
 async def test_health_of_a_version_without_actor_names_has_none(db, world, client):

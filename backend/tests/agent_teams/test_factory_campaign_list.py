@@ -95,7 +95,7 @@ async def test_a_frozen_snapshot_beats_a_live_one(db, world):
     assert _by_repo(row) == {"o/a1": (2, None), "o/a2": (1, None)}
 
 
-async def test_the_list_transfers_only_the_latest_final_snapshot(db, world):
+async def test_the_list_transfers_only_the_latest_final_snapshot(db, world, client):
     campaign = await _start(db, world.team)
     snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
     payload = snapshot.model_dump(mode="json")
@@ -105,7 +105,17 @@ async def test_the_list_transfers_only_the_latest_final_snapshot(db, world):
         db.add(CampaignSnapshot(campaign_id=campaign.id, version=version, purpose=purpose, created_by="operator",
                                 calculation_version=snapshot.calculation_version,
                                 payload={**payload, "as_of": (AS_OF + timedelta(days=offset)).isoformat()}))
+    campaign.status, campaign.finished_at = "finished", AS_OF
+    ask_only = await _start(db, world.other)
+    db.add(CampaignSnapshot(campaign_id=ask_only.id, version=-1, purpose="ask", created_by="operator",
+                            calculation_version=snapshot.calculation_version,
+                            payload={**payload, "campaign_id": ask_only.id}))
     await db.commit()
+
+    health = await client.get(f"/api/v1/factory/campaigns/{campaign.id}/health")
+    assert health.status_code == 200
+    assert (health.json()["source"], health.json()["as_of"]) == ("frozen", AS_OF.isoformat())
+
     statements = []
 
     def observe_statement(_conn, _cursor, statement, params, _context, _executemany):
@@ -115,10 +125,13 @@ async def test_the_list_transfers_only_the_latest_final_snapshot(db, world):
     engine = db.bind.sync_engine
     event.listen(engine, "before_cursor_execute", observe_statement)
     try:
-        row, = (await _list(db)).campaigns
+        rows = {row.id: row for row in (await _list(db)).campaigns}
     finally:
         event.remove(engine, "before_cursor_execute", observe_statement)
-    assert (row.source.kind, row.source.as_of) == ("frozen", AS_OF)
+    latest = rows[campaign.id]
+    assert (latest.source.kind, latest.source.as_of) == ("frozen", AS_OF)
+    live = rows[ask_only.id]
+    assert (live.status, live.source, live.merged.value, live.merged.reason) == ("active", None, None, "not_read_yet")
     (statement, params), = statements
     async with db.bind.connect() as connection:
         result = await connection.exec_driver_sql(statement, params)
