@@ -1372,7 +1372,8 @@ export function AgentTeamsPage() {
             <BookOpen className="mr-2 h-4 w-4" />
             How it works
           </Button>
-          <Button variant="outline" onClick={async () => {
+          {/* Initial team selection retires pending Director key prompts. */}
+          <Button variant="outline" disabled={loading && !hasTeamParam && selectedPresetId === null} onClick={async () => {
             try {
               if (!getOperatorToken()) {
                 const mode = await fetchAgentMailAuthenticationStatus()
