@@ -1,4 +1,4 @@
-import type { CampaignCost, CampaignSnapshot, CampaignSuiteGrowth, SnapshotMetric, SuiteCount, SuiteCountUnit, SuiteGrowthTotal } from "@/types/factory";
+import type { CampaignCost, CampaignSnapshot, CampaignSuiteGrowth, RepositoryGrowth, SnapshotMetric, SuiteCount, SuiteCountUnit, SuiteGrowthTotal } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { formatUsd } from "./campaignFormat";
 import { reasonsText, Unknown } from "./campaignReasons";
@@ -152,20 +152,20 @@ const sign = (value: number) => (value > 0 ? "+" : value < 0 ? "−" : "");
 const signed = (value: number) => `${sign(value)}${number.format(Math.abs(value))}`;
 const minutes = (seconds: number | null | undefined) => (seconds == null ? "Unknown" : (seconds / 60).toFixed(1));
 
-/** The recorded sources of the counts of one unit, over every suite of every repository. */
+/** A repository whose suite list is empty for any reason but "nothing configured": its suites are unknown, not absent. */
+const unreadable = (row: RepositoryGrowth) => row.suites.length === 0 && !row.unknown_reasons?.includes("suites_not_configured");
+const repositoriesText = (count: number) => `${count} ${count === 1 ? "repository" : "repositories"}`;
+
+/** The sources of one unit's counts: only the same-unit start and end counts of suites that have both, the pairs that make the change. */
 function sourcesOf(growth: CampaignSuiteGrowth, unit: SuiteCountUnit): string {
   const sources = new Set<string>();
   for (const row of growth.repositories) {
-    for (const suite of row.suites) {
-      for (const count of [suite.start, suite.end]) if (count && count.unit === unit) sources.add(SOURCE[count.source]);
+    for (const { start, end } of row.suites) {
+      if (start && end && start.unit === unit && end.unit === unit) { sources.add(SOURCE[start.source]); sources.add(SOURCE[end.source]); }
     }
   }
   return sources.size === 0 ? "source not recorded" : [...sources].join(", ");
 }
-
-/** A repository whose suites could not be read: its suites are missing, which is not the same as no required suite. */
-const unreadable = (growth: CampaignSuiteGrowth) =>
-  growth.repositories.some((row) => row.unknown_reasons?.includes("repository_suite_evidence_unavailable"));
 
 /** The campaign tests change in one unit: "+1,662 (+28.9%) test definitions", with the sources of its counts. */
 function change(growth: CampaignSuiteGrowth, total: SuiteGrowthTotal) {
@@ -176,17 +176,19 @@ function change(growth: CampaignSuiteGrowth, total: SuiteGrowthTotal) {
 
 type CiHeadline = { figure: string; changes: { text: string; source: string }[]; slowest: string; partial: string; measured: string | null };
 
-/** The slowest required suite by its CI time in the last two days, with its first two days beside it. */
+/** The slowest required suite by its CI time in the last two days, with its first two days beside it. "No required suite" only when every
+ * repository was read. With a repository that could not be read, the slowest observed suite stays and the note says how many are missing. */
 function slowestRequired(growth: CampaignSuiteGrowth): { text: string; partial: string } {
-  if (unreadable(growth)) return { text: "Unknown (a repository's suites could not be read)", partial: "" };
+  const missing = growth.repositories.filter(unreadable).length;
+  const unread = missing ? ` · ${repositoriesText(missing)} could not be read` : "";
   const required = growth.repositories.flatMap((row) => row.suites.filter((suite) => suite.required));
-  if (required.length === 0) return { text: "no required suite", partial: "" };
+  if (required.length === 0) return missing ? { text: "Unknown", partial: unread } : { text: "no required suite", partial: "" };
   const timed = required.filter((suite) => suite.last_two_days?.median_seconds != null);
-  if (timed.length === 0) return { text: "Unknown", partial: "" };
+  if (timed.length === 0) return { text: "Unknown", partial: unread };
   const slowest = timed.reduce((a, b) => (b.last_two_days!.median_seconds! > a.last_two_days!.median_seconds! ? b : a));
   return {
-    text: `${slowest.name} ${minutes(slowest.first_two_days?.median_seconds)} → ${minutes(slowest.last_two_days!.median_seconds)} min`,
-    partial: timed.length < required.length ? ` · timed for ${timed.length} of ${required.length} required suites` : "",
+    text: `${slowest.name} ${minutes(slowest.first_two_days?.median_seconds)} → ${minutes(slowest.last_two_days!.median_seconds)} min${missing ? " (slowest observed)" : ""}`,
+    partial: `${timed.length < required.length ? ` · timed for ${timed.length} of ${required.length} required suites` : ""}${unread}`,
   };
 }
 
@@ -198,7 +200,7 @@ function ciHeadline(growth: CampaignSuiteGrowth | null | undefined): CiHeadline 
     ? `${growth.repositories_with_counts} of ${growth.expected_repositories} repositories measured` : null;
   const { text: slowest, partial } = slowestRequired(growth);
   const said = changes.length ? changes.map(({ text, source }) => `${text}, ${source}`).join("; ") : "Unknown";
-  return { figure: `${said}, slowest required suite ${slowest}${partial.replace(" · ", ", ")}${measured ? `, ${measured}` : ""}`, changes, slowest, partial, measured };
+  return { figure: `${said}, slowest required suite ${slowest}${partial.replaceAll(" · ", ", ")}${measured ? `, ${measured}` : ""}`, changes, slowest, partial, measured };
 }
 
 /** #1924: the tests change and the slowest required suite's CI time. No tile for a snapshot without suite growth. */
@@ -212,7 +214,7 @@ function Tests({ snapshot }: { snapshot: CampaignSnapshot }) {
       ))}
       <Note>slowest required suite: {headline.slowest}</Note>
       <Note>median CI time of job runs, first two days → last two days</Note>
-      {headline.partial && <Note>{headline.partial.replace(" · ", "")}</Note>}
+      {headline.partial && <Note>{headline.partial.replace(/^ · /, "")}</Note>}
       {headline.measured && <Note>{headline.measured}</Note>}
     </Tile>
   );
