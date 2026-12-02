@@ -62,6 +62,36 @@ async def final_for(db, campaign):
     return await snapshots.latest(db, campaign.id)
 
 
+async def test_leader_finish_request_uses_its_own_records_and_verifier_keeps_its_question(monkeypatch):
+    sender = AsyncMock(return_value=SimpleNamespace(id=1))
+    monkeypatch.setattr(asks.agent_mail_service, "send_message", sender)
+    version = SimpleNamespace(
+        campaign_id=1, id=2, version=1, calculation_version="test",
+        payload={"metrics": [{"name": "issues_in_scope", "value": 2, "coverage": "full", "sample_count": 2}]},
+    )
+
+    await asks._send_ask(None, 1, version, "leader", "member:10", 10, None, 1, finish=True)
+    await asks._send_ask(None, 1, version, "verifier", "member:11", 11, None, 1, finish=True)
+    leader, verifier = (call.args[1].body_markdown for call in sender.await_args_list)
+    leader_question = leader.partition("**Question**\n")[2].lower()
+    verifier_question = verifier.partition("**Question**\n")[2]
+
+    assert "**Key numbers**\n- issues_in_scope: 2" in leader
+    assert asks.page_link(version.campaign_id, version.id) in leader
+    assert "use your own records" in leader_question and "the snapshot numbers are context" in leader_question
+    assert "plan approvals and rejections" in leader_question and "scope amendments" in leader_question
+    assert "which plans did you send back, and why" in leader_question
+    assert "which items did you reassign or split, and what triggered each change" in leader_question
+    assert "where did you wait on the director or supervisor" in leader_question
+    assert "what decision would have removed the wait" in leader_question
+    assert "what one change to the charter or team setup" in leader_question
+    assert "give the item numbers as evidence" in leader_question
+    assert "cite an item number or pr number for every claim" in leader_question
+    assert '"not recorded"' in leader_question
+    assert verifier_question == asks.ROLE_QUESTIONS["verifier"]
+    assert verifier_question.lower() != leader_question
+
+
 @pytest.mark.invariant
 async def test_finish_asks_each_role_once_and_all_valid_replies_freeze(db, team, client, github, live_member, page):
     campaign = team.campaign
@@ -402,8 +432,11 @@ async def test_every_ask_is_listed_with_its_kind_and_a_late_reply_does_not_reope
     assert {listed[request_id].kind for request_id in run.request_ids} == {"finish"}
     # #1575: every ask shows the standard question that it stored, and only that section of its body.
     assert listed[director.id].role_question == asks.ROLE_QUESTIONS["leader"]
-    assert all(listed[request_id].role_question == asks.ROLE_QUESTIONS[listed[request_id].role] for request_id in run.request_ids)
-    assert all("Key numbers" not in (view.role_question or "") and "Director" not in (view.role_question or "") for view in listed.values())
+    finish_questions = {**asks.ROLE_QUESTIONS, "leader": asks.LEADER_FINISH_QUESTION}
+    assert all(listed[request_id].role_question == finish_questions[listed[request_id].role]
+               for request_id in run.request_ids)
+    assert all("Key numbers" not in (view.role_question or "") and "**The Director also asks**" not in (view.role_question or "")
+               for view in listed.values())
     assert asks._role_question("A body in an older format, without the heading.") is None
     # The reply is kept, but the request stays closed: Record a lesson is not offered for it.
     assert listed[supervisor_finish].reply is not None and listed[supervisor_finish].status == "superseded"

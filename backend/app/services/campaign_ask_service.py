@@ -55,6 +55,16 @@ ROLE_QUESTIONS = {
                  "unclear acceptance, scope drift, item size, builder or model patterns), and what would have "
                  "prevented it. Answer from the snapshot's numbers."),
 }
+LEADER_FINISH_QUESTION = (
+    "Use your own records for this campaign, including plan approvals and rejections, assignments and "
+    "reassignments, splits, scope amendments, and escalations to the Director or Supervisor. "
+    "The snapshot numbers are context.\n\n"
+    "1. Which plans did you send back, and why?\n"
+    "2. Which items did you reassign or split, and what triggered each change?\n"
+    "3. Where did you wait on the Director or Supervisor, and what decision would have removed the wait?\n"
+    "4. What one change to the charter or team setup would have saved the most time? Give the item numbers as evidence.\n\n"
+    'Cite an item number or PR number for every claim. Say "not recorded" when the evidence is missing.'
+)
 VERIFIER_WARNING = ("This request takes the verifier from review. Review is often the busiest lane. Ask a verifier "
                     "in a live campaign only when you need the answer now.")
 DEFAULT_VERIFIER_ROLES = frozenset({"verifier"})
@@ -264,10 +274,11 @@ async def _send_ask(db, preset_id, version, role, agent_key, member, supervisor,
     payload = {"kind": "campaign_ask", "campaign_id": campaign_id, "snapshot_version_id": version.id,
                "snapshot_version": version.version, "calculation_version": version.calculation_version, "role": role,
                "agent_key": agent_key, "request_token": uuid.uuid4().hex}
+    question = LEADER_FINISH_QUESTION if finish and role == "leader" else ROLE_QUESTIONS[role]
     body = (f"**Campaign {campaign_id}: a question for you ({role}).**\n\n"
             f"Snapshot version {version.id}, calculated up to {version.payload.get('as_of')}. "
             f"Page: {page_link(campaign_id, version.id)}\n\n**Key numbers**\n{_numbers(version.payload, role)}\n\n"
-            f"**Question**\n{ROLE_QUESTIONS[role]}")
+            f"**Question**\n{question}")
     if director_question:
         body += f"\n\n**The Director also asks**\n{director_question}"
     key = f"{KEY_PREFIX}{campaign_id}:{agent_key}:{number}"
