@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { ChartContainer } from "@/components/ui/chart";
 import { formatServerTime, parseServerTime } from "@/lib/serverTime";
 import type {
-  CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, SuiteDay, SnapshotMarkerShareSide, SnapshotMarkerSide,
+  CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, CampaignSuiteGrowth, SnapshotMarkerShareSide, SnapshotMarkerSide,
   SnapshotMarkerStage, SnapshotMarkerStageSide, SnapshotPausedSpan, SnapshotQueueMeasure, SnapshotQueueSplit,
 } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
@@ -37,10 +37,11 @@ function buckets(flow: SnapshotFlow, startedAt: string, asOf: string) {
   return { daily, width, rows, name: daily ? "Daily" : "Weekly", unit: daily ? "day" : "week" };
 }
 
-function Throughput({ flow, startedAt, asOf, suiteDays }: { flow: SnapshotFlow; startedAt: string; asOf: string; suiteDays?: SuiteDay[] }) {
+function Throughput({ flow, startedAt, asOf, suiteGrowth }: { flow: SnapshotFlow; startedAt: string; asOf: string; suiteGrowth?: CampaignSuiteGrowth | null }) {
   const { width, rows, name, unit } = buckets(flow, startedAt, asOf);
   if (flow.coverage === "unavailable" || rows.length === 0) {
-    return <p className="text-sm text-muted-foreground">{name} merges are unknown.</p>;
+    // The suite measurements do not depend on the merge counts, so the trend stays reachable.
+    return <><p className="text-sm text-muted-foreground">{name} merges are unknown.</p><DailyTrend growth={suiteGrowth} /></>;
   }
   const start = rows[0].start;
   const end = rows[rows.length - 1].start + width;
@@ -72,7 +73,7 @@ function Throughput({ flow, startedAt, asOf, suiteDays }: { flow: SnapshotFlow; 
         )}
       </figure>
       <details className="text-sm">
-        <summary className="w-fit cursor-pointer">{name} merge counts</summary>
+        <summary className="w-fit cursor-pointer">{name} merge counts{suiteGrowth?.daily?.length ? ", test suites" : ""}</summary>
         <ul className="mt-1 grid gap-1 sm:grid-cols-2">
           {rows.map((row) => (
             <li key={row.key}>
@@ -82,7 +83,7 @@ function Throughput({ flow, startedAt, asOf, suiteDays }: { flow: SnapshotFlow; 
           ))}
         </ul>
         {/* #1924: the daily test suite trend sits inside this closed details, so Analysis gets no longer. */}
-        <DailyTrend days={suiteDays} />
+        <DailyTrend growth={suiteGrowth} />
       </details>
     </>
   );
@@ -358,7 +359,7 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
   });
   return (
     <Section id="campaign-flow" title="Flow">
-      {flow == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_flow"]} /></p> : (
+      {flow == null ? <><p className="text-sm"><Unknown reasons={["snapshot_without_flow"]} /></p><DailyTrend growth={snapshot.ci?.suite_growth} /></> : (
         <>
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
             <p>{flow.coverage === "unavailable" ? "Unknown" : `${flow.merges} observed merges`} · <Coverage coverage={flow.coverage} /> coverage</p>
@@ -372,7 +373,7 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
           {flow.unknown_reasons.length > 0 && (
             <p className="text-sm text-muted-foreground wrap-anywhere">{reasonsText(flow.unknown_reasons)}</p>
           )}
-          <Throughput flow={flow} startedAt={snapshot.started_at} asOf={snapshot.as_of} suiteDays={snapshot.ci?.suite_growth?.daily} />
+          <Throughput flow={flow} startedAt={snapshot.started_at} asOf={snapshot.as_of} suiteGrowth={snapshot.ci?.suite_growth} />
           {flow.queued && <QueuedBeforeDispatch queued={flow.queued} />}
           <h4 className="text-sm font-semibold">Before and after each change</h4>
           {flow.marker_coverage !== "full" && <p className="text-sm text-muted-foreground">Change marker coverage is {flow.marker_coverage}.</p>}

@@ -1,4 +1,4 @@
-import type { CampaignCost, CampaignSnapshot, CampaignSuiteGrowth, SnapshotMetric, SuiteCountUnit, SuiteGrowthTotal } from "@/types/factory";
+import type { CampaignCost, CampaignSnapshot, CampaignSuiteGrowth, SnapshotMetric, SuiteCount, SuiteCountUnit, SuiteGrowthTotal } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { formatUsd } from "./campaignFormat";
 import { reasonsText, Unknown } from "./campaignReasons";
@@ -9,12 +9,10 @@ import { Section } from "./SectionShell";
 // what the snapshot records. A number that is not recorded reads "unknown" with its reason, never zero.
 
 /** #1571 part 3: a tile is a group with one spoken name, "Merged against scope: 144 of 145, partial". */
-function Tile({ name, figure, children, className = "", source }: {
-  name: string; figure: string; children: React.ReactNode; className?: string; source?: string; // source: said beside the name
-}) {
+function Tile({ name, figure, children, className = "" }: { name: string; figure: string; children: React.ReactNode; className?: string }) {
   return (
     <div role="group" aria-label={`${name}: ${figure}`} className={`min-w-0 space-y-1 rounded-lg border bg-card p-3 ${className}`}>
-      <p className="text-xs font-medium text-muted-foreground">{name}{source && <span className="font-normal"> · {source}</span>}</p>
+      <p className="text-xs font-medium text-muted-foreground">{name}</p>
       {children}
     </div>
   );
@@ -97,7 +95,7 @@ function Cost({ cost, teamWide, className }: { cost: CampaignCost; teamWide: boo
   );
 }
 
-function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
+function Friction({ snapshot, className }: { snapshot: CampaignSnapshot; className?: string }) {
   const friction = snapshot.friction;
   const none = <Unknown reasons={["snapshot_without_friction"]} />;
   const hand = friction?.hand_merges ?? null;
@@ -108,7 +106,7 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
   const spread = (sample: SnapshotMetric | null) => (sample?.value == null ? "unknown" : formatDuration(sample.value));
   return (
     <>
-      <Tile name="Hand merges" figure={spoken(hand?.value == null ? null
+      <Tile className={className} name="Hand merges" figure={spoken(hand?.value == null ? null
         : `${hand.value} of ${hand.sample_count} pull requests classified`, ["", hand?.coverage])}>
         {friction === null ? none : (
           <>
@@ -121,7 +119,7 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
           </>
         )}
       </Tile>
-      <Tile name="Waits on a decision" figure={spoken(waits?.value == null ? null
+      <Tile className={className} name="Waits on a decision" figure={spoken(waits?.value == null ? null
         : `${waits.value} waits, ${seconds?.value == null ? "time unknown" : formatDuration(seconds.value)}`, ["", waits?.coverage],
         ["time", seconds?.value == null ? undefined : seconds.coverage])}>
         {friction === null ? none : (
@@ -149,40 +147,58 @@ function Friction({ snapshot }: { snapshot: CampaignSnapshot }) {
 // #1924: the headline CI figures come from the snapshot's suite growth. A figure that is not recorded reads "Unknown", never zero.
 const number = new Intl.NumberFormat("en-GB");
 const UNIT: Record<SuiteCountUnit, string> = { test_cases: "test cases", test_definitions: "test definitions" };
+const SOURCE: Record<SuiteCount["source"], string> = { report: "from test reports", check_output: "from check output", source: "counted from source" };
 const sign = (value: number) => (value > 0 ? "+" : value < 0 ? "−" : "");
 const signed = (value: number) => `${sign(value)}${number.format(Math.abs(value))}`;
 const minutes = (seconds: number | null | undefined) => (seconds == null ? "Unknown" : (seconds / 60).toFixed(1));
 
-/** The campaign tests change in one unit: "+1,662 (+28.9%) test definitions". Null when no unit has a known change. */
-function change(total: SuiteGrowthTotal) {
-  if (total.change === null) return null;
-  const percent = total.change_percent === null ? "" : ` (${sign(total.change_percent)}${Math.abs(total.change_percent).toFixed(1)}%)`;
-  return `${signed(total.change)}${percent} ${UNIT[total.unit]}`;
+/** The recorded sources of the counts of one unit, over every suite of every repository. */
+function sourcesOf(growth: CampaignSuiteGrowth, unit: SuiteCountUnit): string {
+  const sources = new Set<string>();
+  for (const row of growth.repositories) {
+    for (const suite of row.suites) {
+      for (const count of [suite.start, suite.end]) if (count && count.unit === unit) sources.add(SOURCE[count.source]);
+    }
+  }
+  return sources.size === 0 ? "source not recorded" : [...sources].join(", ");
 }
 
-type CiHeadline = { figure: string; changes: string[]; slowest: string; measured: string | null };
+/** A repository whose suites could not be read: its suites are missing, which is not the same as no required suite. */
+const unreadable = (growth: CampaignSuiteGrowth) =>
+  growth.repositories.some((row) => row.unknown_reasons?.includes("repository_suite_evidence_unavailable"));
+
+/** The campaign tests change in one unit: "+1,662 (+28.9%) test definitions", with the sources of its counts. */
+function change(growth: CampaignSuiteGrowth, total: SuiteGrowthTotal) {
+  if (total.change === null) return null;
+  const percent = total.change_percent === null ? "" : ` (${sign(total.change_percent)}${Math.abs(total.change_percent).toFixed(1)}%)`;
+  return { text: `${signed(total.change)}${percent} ${UNIT[total.unit]}`, source: sourcesOf(growth, total.unit) };
+}
+
+type CiHeadline = { figure: string; changes: { text: string; source: string }[]; slowest: string; partial: string; measured: string | null };
 
 /** The slowest required suite by its CI time in the last two days, with its first two days beside it. */
-function slowestRequired(growth: CampaignSuiteGrowth): string {
+function slowestRequired(growth: CampaignSuiteGrowth): { text: string; partial: string } {
+  if (unreadable(growth)) return { text: "Unknown (a repository's suites could not be read)", partial: "" };
   const required = growth.repositories.flatMap((row) => row.suites.filter((suite) => suite.required));
-  if (required.length === 0) return "no required suite";
+  if (required.length === 0) return { text: "no required suite", partial: "" };
   const timed = required.filter((suite) => suite.last_two_days?.median_seconds != null);
-  if (timed.length === 0) return "Unknown";
+  if (timed.length === 0) return { text: "Unknown", partial: "" };
   const slowest = timed.reduce((a, b) => (b.last_two_days!.median_seconds! > a.last_two_days!.median_seconds! ? b : a));
-  return `${slowest.name} ${minutes(slowest.first_two_days?.median_seconds)} → ${minutes(slowest.last_two_days!.median_seconds)} min`;
+  return {
+    text: `${slowest.name} ${minutes(slowest.first_two_days?.median_seconds)} → ${minutes(slowest.last_two_days!.median_seconds)} min`,
+    partial: timed.length < required.length ? ` · timed for ${timed.length} of ${required.length} required suites` : "",
+  };
 }
 
 /** Null when the snapshot has no suite growth at all, so an older snapshot shows no tile. */
 function ciHeadline(growth: CampaignSuiteGrowth | null | undefined): CiHeadline | null {
   if (!growth) return null;
-  const changes = growth.size.flatMap((total) => { const text = change(total); return text === null ? [] : [text]; });
+  const changes = growth.size.flatMap((total) => change(growth, total) ?? []);
   const measured = growth.expected_repositories > 1 && growth.repositories_with_counts < growth.expected_repositories
     ? `${growth.repositories_with_counts} of ${growth.expected_repositories} repositories measured` : null;
-  const slowest = slowestRequired(growth);
-  return {
-    figure: `${changes.length ? changes.join("; ") : "Unknown"}, slowest required suite ${slowest}${measured ? `, ${measured}` : ""}`,
-    changes, slowest, measured,
-  };
+  const { text: slowest, partial } = slowestRequired(growth);
+  const said = changes.length ? changes.map(({ text, source }) => `${text}, ${source}`).join("; ") : "Unknown";
+  return { figure: `${said}, slowest required suite ${slowest}${partial.replace(" · ", ", ")}${measured ? `, ${measured}` : ""}`, changes, slowest, partial, measured };
 }
 
 /** #1924: the tests change and the slowest required suite's CI time. No tile for a snapshot without suite growth. */
@@ -190,11 +206,13 @@ function Tests({ snapshot }: { snapshot: CampaignSnapshot }) {
   const headline = ciHeadline(snapshot.ci?.suite_growth);
   if (!headline) return null;
   return (
-    <Tile name="Tests" figure={headline.figure} className="xl:col-span-2" source="from the campaign's suite measurements">
-      {headline.changes.length === 0 ? <Unknown reasons={["suite_counts_not_recorded"]} /> : headline.changes.map((text) => (
-        <p key={text} className="text-lg font-semibold wrap-anywhere">{text}</p>
+    <Tile name="Tests" figure={headline.figure} className="xl:col-span-2">
+      {headline.changes.length === 0 ? <Unknown reasons={["suite_counts_not_recorded"]} /> : headline.changes.map(({ text, source }) => (
+        <p key={text} className="wrap-anywhere"><span className="text-sm font-semibold">{text}</span> <span className="text-xs text-muted-foreground">· {source}</span></p>
       ))}
       <Note>slowest required suite: {headline.slowest}</Note>
+      <Note>median CI time of job runs, first two days → last two days</Note>
+      {headline.partial && <Note>{headline.partial.replace(" · ", "")}</Note>}
       {headline.measured && <Note>{headline.measured}</Note>}
     </Tile>
   );
@@ -205,6 +223,8 @@ export function CampaignTiles({ snapshot, teamWide = false, hideTitle = false }:
   const cost = snapshot.cost ?? { value_usd: null, coverage: "unavailable" as const, members_total: null, members_known: null,
     unknown_members: [], prices_as_of: null, reasons: ["cost_not_recorded"] };
   const tall = snapshot.ci?.suite_growth ? "xl:row-span-2" : "";
+  // Below xl the Tests tile sits beside the tall Cost tile (it fits in the space under it) and the two Friction tiles follow it.
+  const after = snapshot.ci?.suite_growth ? "order-1 xl:order-none" : "";
   return (
     <Section id="campaign-overview" title="Overview" surface="bare" hideTitle={hideTitle}>
       {/* #1924: the Tests tile sits under Hand merges and Waits (two columns wide), and the three taller tiles span both rows, so the
@@ -213,7 +233,7 @@ export function CampaignTiles({ snapshot, teamWide = false, hideTitle = false }:
         <Merged snapshot={snapshot} className={tall} />
         <ItemTime snapshot={snapshot} className={tall} />
         <Cost cost={cost} teamWide={teamWide} className={tall} />
-        <Friction snapshot={snapshot} />
+        <Friction snapshot={snapshot} className={after} />
         <Tests snapshot={snapshot} />
       </div>
     </Section>
