@@ -119,8 +119,6 @@ async def _record_result(
     confirmed_proof = {**proof.model_dump(), "confirmed_at": confirmed_at.isoformat()}
     for peer in peers:
         peer.issue_difficulty_provenance = None if uncertain else confirmed_proof
-        if not uncertain:
-            peer.issue_difficulty = proof.difficulty
     before = difficulty_from_labels(previous) or "unset"
     if context_changed:
         reason = f"Factory context changed while GitHub handled the change from {before} to {proof.difficulty}."
@@ -180,9 +178,6 @@ async def set_issue_difficulty(
         requested = f"difficulty:{difficulty}"
         async with db.begin():
             actor = await authorize()
-            proof = IssueDifficultyProvenance(
-                difficulty=difficulty, source=source, actor_reference=actor["actor_reference"],
-            )
             peers = await _issue_peers(db, owner, repo, number, url)
             if any(
                 peer.issue_difficulty_provenance
@@ -191,6 +186,9 @@ async def set_issue_difficulty(
             ):
                 raise CoordinationError("difficulty_target_changed")
 
+            proof = IssueDifficultyProvenance(
+                difficulty=difficulty, source=source, actor_reference=actor["actor_reference"],
+            )
             # Keep the observation even when the Leader encounters a protected override.
             for peer in peers:
                 observe_issue_difficulty(peer, previous)

@@ -2679,68 +2679,68 @@ class GithubApprovalService:
             )
             .execution_options(synchronize_session=False)
         )
+        decided = result.rowcount == 1
         handoff_notice = None
         try:
-            if result.rowcount == 1 and decision == "approved":
-                paths_required = await db.scalar(select(TeamGithubScope.initial_paths_required)
-                                                 .where(TeamGithubScope.id == decision_scope_id))
-                if paths_required:
-                    root = await db.get(MailMessage, request.request_message_id, populate_existing=True)
-                    if root is None or not self.matches_linked_request_message(
-                        request, root, delivery_key=f"github-approval:{request.id}:request"
-                    ):
-                        raise GithubApprovalError("initial_plan_unverifiable")
-                    paths = self.linked_initial_plan_paths(root)
-                    if paths is None:
-                        raise GithubApprovalError("plan_allowed_paths_missing")
-                    self._canonical_paths(paths)
-                # Read the ceiling in the decision transaction and keep the missing estimate as NULL.
-                defaulted = await db.execute(
-                    update(GithubWorkItem)
-                    .where(*item_conditions, GithubWorkItem.effort_estimate_minutes.is_(None),
-                           GithubWorkItem.effort_limit_minutes.is_(None))
-                    .values(effort_limit_minutes=select(TeamGithubScope.max_item_effort_minutes)
-                            .where(TeamGithubScope.id == GithubWorkItem.scope_id).scalar_subquery())
-                    .execution_options(synchronize_session=False)
-                )
-                if defaulted.rowcount == 1:
-                    await db.refresh(item, attribute_names=["effort_limit_minutes"])
-            if result.rowcount == 1 and actor is not None:
-                await _record_decision_fact(
-                    db,
-                    event_kind="approval_decision",
-                    source="github_approval_service.decide",
-                    actor=actor,
-                    scope_id=decision_scope_id,
-                    item_id=decision_item_id,
-                    request_id=request_id,
-                    revision_id=None,
-                    request_kind="initial_plan",
-                    decision=decision,
-                )
-            if result.rowcount == 1:
+            if decided:
+                if decision == "approved":
+                    paths_required = await db.scalar(select(TeamGithubScope.initial_paths_required)
+                                                     .where(TeamGithubScope.id == decision_scope_id))
+                    if paths_required:
+                        root = await db.get(MailMessage, request.request_message_id, populate_existing=True)
+                        if root is None or not self.matches_linked_request_message(
+                            request, root, delivery_key=f"github-approval:{request.id}:request"
+                        ):
+                            raise GithubApprovalError("initial_plan_unverifiable")
+                        paths = self.linked_initial_plan_paths(root)
+                        if paths is None:
+                            raise GithubApprovalError("plan_allowed_paths_missing")
+                        self._canonical_paths(paths)
+                    # Read the ceiling in the decision transaction and keep the missing estimate as NULL.
+                    defaulted = await db.execute(
+                        update(GithubWorkItem)
+                        .where(*item_conditions, GithubWorkItem.effort_estimate_minutes.is_(None),
+                               GithubWorkItem.effort_limit_minutes.is_(None))
+                        .values(effort_limit_minutes=select(TeamGithubScope.max_item_effort_minutes)
+                                .where(TeamGithubScope.id == GithubWorkItem.scope_id).scalar_subquery())
+                        .execution_options(synchronize_session=False)
+                    )
+                    if defaulted.rowcount == 1:
+                        await db.refresh(item, attribute_names=["effort_limit_minutes"])
+                if actor is not None:
+                    await _record_decision_fact(
+                        db,
+                        event_kind="approval_decision",
+                        source="github_approval_service.decide",
+                        actor=actor,
+                        scope_id=decision_scope_id,
+                        item_id=decision_item_id,
+                        request_id=request_id,
+                        revision_id=None,
+                        request_kind="initial_plan",
+                        decision=decision,
+                    )
                 await db.refresh(request)
                 await decision_waits.record_wait_ended(
                     db, [request_id], outcome=decision, answered_by_member_id=authenticated_leader_member_id,
                     ended_at=request.decided_at, source="github_approval_service.decide")
-            if (escalated_rejection or reroute) and result.rowcount == 1:
-                # Keep retry blocked until the decision and its linked Mail answer are both durable.
-                await db.refresh(request)
-                message = await agent_mail_service._send_message(
-                    db, self.initial_decision_message(request, reassign_to_slot_id),
-                    auto_nudge=False, authenticated_sender_member_id=leader.id,
-                    authoritative_approval_round=request.approval_round,
-                    delivery_key=f"github-approval:{request.id}:decision", commit=False)
-                request.decision_message_id = message.id
-                if reroute:
-                    handoff_notice = await github_dispatch_service.stage_plan_reroute(
-                        db, item, scope, reassign_to_slot_id, actor=actor, request_id=request_id,
-                    )
+                if escalated_rejection or reroute:
+                    # Keep retry blocked until the decision and its linked Mail answer are both durable.
+                    message = await agent_mail_service._send_message(
+                        db, self.initial_decision_message(request, reassign_to_slot_id),
+                        auto_nudge=False, authenticated_sender_member_id=leader.id,
+                        authoritative_approval_round=request.approval_round,
+                        delivery_key=f"github-approval:{request.id}:decision", commit=False)
+                    request.decision_message_id = message.id
+                    if reroute:
+                        handoff_notice = await github_dispatch_service.stage_plan_reroute(
+                            db, item, scope, reassign_to_slot_id, actor=actor, request_id=request_id,
+                        )
             if (escalated_rejection or reroute) and (stop := hold_code()):
                 raise GithubApprovalError(stop)
             await db.commit()
         except Exception:
-            if reroute or escalated_rejection or (result.rowcount == 1 and decision == "approved"):
+            if reroute or escalated_rejection or (decided and decision == "approved"):
                 await db.rollback()
             raise
         if handoff_notice is not None:
@@ -2753,7 +2753,7 @@ class GithubApprovalService:
                 logger.warning("plan_reroute_notice_unsettled work_item_id=%s request_id=%s",
                                decision_item_id, request_id)
         await db.refresh(request)
-        if result.rowcount == 1:
+        if decided:
             return request, True
         if request.status == decision and request.reason == reason:
             return request, False
