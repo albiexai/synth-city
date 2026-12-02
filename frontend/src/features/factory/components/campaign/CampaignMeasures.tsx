@@ -119,22 +119,17 @@ export function CostDetails({ cost, headline, surface, teamWide = false, unknown
   // The price date only when a price was applied (the backend sets it only then).
   const line = [covers, cost.prices_as_of && `prices as of ${cost.prices_as_of}`].filter(Boolean).join(" · ");
   const unattributed = cost.unattributed;
-  const perMember = (
-    <>
-      {cost.unknown_members.map((member, index) => (
-        <Note key={`${member.member}-${index}`}>{member.member} unknown: {reasonText(member.reason)}</Note>
-      ))}
-      {unattributed && (
-        <Note>
-          Unattributed: {unattributed.value_usd === null ? "unknown cost" : `≈ ${formatUsd(unattributed.value_usd)}`}
-          {unattributed.events !== null && ` · ${unattributed.events} usage records`}
-          {unattributed.reasons.length > 0 && ` · ${reasonsText(unattributed.reasons)}`}
-        </Note>
-      )}
-    </>
+  const members = cost.unknown_members.map((member, index) => (
+    <Note key={`${member.member}-${index}`}>{member.member} unknown: {reasonText(member.reason)}</Note>
+  ));
+  // #1509: the unattributed usage stays in view, with its amount or its unknown reason, also on the tile.
+  const unattributedNote = unattributed && (
+    <Note>
+      Unattributed: {unattributed.value_usd === null ? "unknown cost" : `≈ ${formatUsd(unattributed.value_usd)}`}
+      {unattributed.events !== null && ` · ${unattributed.events} usage records`}
+      {unattributed.reasons.length > 0 && ` · ${reasonsText(unattributed.reasons)}`}
+    </Note>
   );
-  // #1839: a tile is narrow, so the per-member lines sit behind a summary there. The Overview card keeps them in view.
-  const hasPerMember = cost.unknown_members.length > 0 || Boolean(unattributed);
   return (
     <>
       {cost.value_usd === null ? unknown : (
@@ -147,12 +142,14 @@ export function CostDetails({ cost, headline, surface, teamWide = false, unknown
       {cost.value_usd !== null && cost.reasons.length > 0 && <Note>{reasonsText(cost.reasons)}</Note>}
       {cost.current_session_only && <Note>current session only: each member's earlier sessions are not read</Note>}
       {teamWide && <Note>team-wide, not split by repository</Note>}
-      {surface === "tile" && hasPerMember ? (
+      {unattributedNote}
+      {/* #1839: a tile is narrow, so the unknown members sit behind a summary there. The Overview card keeps them in view. */}
+      {surface === "tile" && cost.unknown_members.length > 0 ? (
         <details className="text-xs">
           <summary className="min-h-6 w-fit cursor-pointer text-muted-foreground">Per-member details</summary>
-          {perMember}
+          {members}
         </details>
-      ) : perMember}
+      ) : members}
     </>
   );
 }

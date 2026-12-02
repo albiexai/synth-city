@@ -121,6 +121,38 @@ def ids(view):
     return [item.request_id for item in view.items]
 
 
+@pytest.mark.asyncio
+async def test_work_item_request_view_keeps_linked_and_unbound_requests(db):
+    team, (sender, recipient, other_recipient) = await make_team(db)
+    target, other = 101, 102
+    own = await add_request(db, sender, recipient, payload={"work_item_id": target})
+    unbound = await add_request(db, sender, recipient, kind="handoff")
+    legacy = await add_request(db, sender, recipient, payload={"work_item_id": str(other)})
+    unrelated = await add_request(db, sender, other_recipient, payload={"work_item_id": other})
+    await db.commit()
+    own_id = own.id
+    own_ids = {own.id, unbound.id, legacy.id}
+    unrelated_id = unrelated.id
+    team_id = team.id
+    native_states = states((sender, recipient, other_recipient))
+    stall = MailRequestStallService()
+    observed = await stall.observe(db, team_id, now=datetime.now(timezone.utc),
+        native_states=native_states, native_ok=True, work_item_id=target)
+    assert observed.complete
+    assert set(ids(observed)) == own_ids
+    full = await observe(db, await db.get(AgentTeamPreset, team_id), native_states)
+    assert full.complete
+    assert set(ids(full)) == own_ids | {unrelated_id}
+
+    initial_fence = await stall.request_fence(db, team_id, target)
+    await add_reply(db, other_recipient, unrelated_id)
+    await db.commit()
+    assert await stall.request_fence(db, team_id, target) == initial_fence
+    await add_reply(db, recipient, own_id)
+    await db.commit()
+    assert await stall.request_fence(db, team_id, target) != initial_fence
+
+
 # --- threshold and recipient state -----------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -1846,16 +1878,40 @@ async def test_unrelated_summary_reads_do_not_spend_the_stall_budget(db, monkeyp
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_summary_native_await_itself_stops_at_the_stall_budget(db, monkeypatch):
+    from app.services import agent_activity_service as activity_module
+    from app.services import agent_team_summary_service as summary_module
+    from app.services import mail_request_stall_service as stall_module
+
     team, people = await make_team(db)
     await add_request(db, people[0], people[1])
     await db.commit()
-    fake_native(monkeypatch, people, delay=2.0)          # far longer than the stall budget, shorter than eight seconds
-    from app.services.mail_request_stall_service import mail_request_stall_service
+    fake_native(monkeypatch, people, delay=2.0)
+    run_native_observation = activity_module.observe_team
+    native_observation = None
+    native_timeouts = []
 
-    monkeypatch.setattr(mail_request_stall_service, "deadline_seconds", 0.2)
-    summary, elapsed = await summary_for(db, monkeypatch, people, team)
-    assert elapsed < 1.0
+    def observe_native(*args, **kwargs):
+        nonlocal native_observation
+        native_observation = run_native_observation(*args, **kwargs)
+        return native_observation
+
+    async def wait_for_native_only(awaitable, *, timeout):
+        if awaitable is native_observation:
+            native_timeouts.append(timeout)
+            return await asyncio.wait_for(awaitable, timeout=timeout)
+        return await awaitable
+
+    # Keep real cancellation on the native await and exclude unrelated database latency.
+    loop = SimpleNamespace(time=lambda: 100.0)
+    virtual_asyncio = SimpleNamespace(get_running_loop=lambda: loop, wait_for=wait_for_native_only)
+    monkeypatch.setattr(activity_module, "observe_team", observe_native)
+    monkeypatch.setattr(summary_module, "asyncio", virtual_asyncio)
+    monkeypatch.setattr(stall_module, "asyncio", virtual_asyncio)
+    monkeypatch.setattr(stall_module.mail_request_stall_service, "deadline_seconds", 0.2)
+    summary, _ = await summary_for(db, monkeypatch, people, team)
+    assert native_timeouts == pytest.approx([0.2])
     assert summary.coverage_complete is False
+    assert any(reason.code == "observation_timeout" and reason.source == "native" for reason in summary.coverage_reason)
     view = summary.supervisor_observation.unanswered_requests
     assert view.items == [] and view.reason == "stall_timeout" and view.complete is False
 

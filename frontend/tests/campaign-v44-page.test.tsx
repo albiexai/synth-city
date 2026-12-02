@@ -245,6 +245,20 @@ describe("the cost tile (#1565 item 13)", () => { // invariant
     expect(cost).toHaveTextContent("current session only");
   });
 
+  // #1509: the unattributed usage stays in view on the tile, with its amount or its unknown reason; it is not behind the disclosure.
+  it.each([
+    ["unknown", (cost: Json) => { void cost }, "Unattributed: unknown cost · native log unreadable, another team shares the workspace"],
+    ["available", (cost: Json) => { cost.unattributed = { value_usd: 12.5, events: 40, reasons: [] } }, "Unattributed: ≈ $12.50 · 40 usage records"],
+  ] as [string, (cost: Json) => void, string][])("shows the %s unattributed usage in view, not behind Per-member details", async (_name, change, line) => {
+    open(page((snapshot) => change(snapshot.cost as Json)))
+    mount()
+    const cost = await tile()
+    const note = within(cost).getByText(line)
+    expect(note.closest("details")).toBeNull()
+    // The unknown members stay behind the disclosure.
+    expect(within(cost).getByText(/L1 GPT-6.1 Terra Leader unknown/).closest("details")).not.toBeNull()
+  })
+
   it("counts the priced members when the snapshot does not, and says nothing of a session that was not read", async () => {
     open(page((snapshot) => {
       Object.assign(snapshot.cost as Json, { members_known: null, current_session_only: false });

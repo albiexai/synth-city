@@ -779,7 +779,19 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
 // #1571 part 7a (#1839): at 1440x900 on the v4.4 campaign the headline tiles and the Size section are in the first screen. The
 // Recording notice stays behind the coverage line, and Enter opens it.
 test('@active at 1440 px the tiles and Size are in the first screen, and the Recording notice opens by keyboard', async ({ page }) => {
-  await open(page, 1440, 'light', v44)
+  await open(page, 1440, 'light', {
+    ...v44,
+    snapshot: {
+      ...v44.snapshot,
+      size: {
+        ...v44.snapshot.size,
+        pull_line_sizes: [
+          { artifact: 'o/r/pull/42', all_lines: 2030, counted_lines: 30, excluded_lines: 2000, filtered: true },
+          { artifact: 'o/r/pull/43', all_lines: 5370, counted_lines: 5370, excluded_lines: null, filtered: false },
+        ],
+      },
+    },
+  })
   await expect(page.getByRole('group', { name: 'Headline' })).toBeInViewport({ ratio: 1 })
   await expect(page.getByRole('heading', { name: 'Size', exact: true })).toBeInViewport({ ratio: 1 })
   const summary = page.locator('summary', { hasText: /^Coverage: / })
@@ -789,4 +801,9 @@ test('@active at 1440 px the tiles and Size are in the first screen, and the Rec
   await page.keyboard.press('Enter')
   await expect(notice).toBeVisible()
   await expect(notice).toContainText('Recording began during this campaign')
+  const excluded = page.getByText('2000 lines excluded', { exact: false })
+  await expect(excluded).toBeHidden()
+  await page.locator('summary', { hasText: 'Pull request line counts' }).click()
+  await expect(excluded).toBeVisible()
+  await expect(page.getByText('Not filtered', { exact: false })).toBeVisible()
 })

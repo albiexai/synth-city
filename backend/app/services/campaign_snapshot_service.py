@@ -44,7 +44,8 @@ from itertools import groupby, pairwise
 from statistics import median
 from typing import Literal
 
-from pydantic import BaseModel, PrivateAttr
+import httpx
+from pydantic import BaseModel, Field, PrivateAttr
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import IntegrityError
@@ -84,6 +85,8 @@ from app.services import retro_diagnosis_service as diagnosis
 from app.services.campaign_suite_metrics_service import CampaignSuiteGrowth, collect_campaign_suite_growth
 from app.services.factory_metrics_service import _coverage, _naive_utc
 from app.services.github_check_observation import ACTIONS_APP_ID
+from app.services.github_client import GithubClientResponseError
+from app.services.github_pr_size import PullLineSize, observe_pull_size, unfiltered_size
 from app.services.github_rate_limit_history import campaign_rate_limit_time
 from app.services.retro_bottleneck_service import (
     BottleneckStage, CampaignBottleneckResponse, CampaignBottlenecks, RankingAttempt, build_bottlenecks,
@@ -370,13 +373,19 @@ class MailRoleCount(BaseModel):
     messages: int
 
 
+class PullLineDetail(PullLineSize):
+    artifact: str
+
+
 class SizeSection(BaseModel):
     """#1454: the campaign's size. Absent in snapshots frozen before v7."""
     prs_merged: int | None  # distinct merged PRs of the members' sourced merges in the campaign; None if unreadable
     prs_coverage: str  # full: exact; partial: an observed lower bound; unavailable: no member could be read
     unknown_prs: int  # members' merges whose PR or time is unknown
-    lines: SizeMeasure  # additions plus deletions per merged PR, from its R2 facts
+    lines: SizeMeasure  # counted changed lines per merged PR, with unfiltered fallbacks identified in the detail
     files: SizeMeasure  # changed files per merged PR
+    pull_line_sizes: list[PullLineDetail] | None = Field(default=None, exclude_if=lambda value: value is None)
+    line_size_calculation_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
     team_size: int | None
     # Slots keep no history: today's configured slots, disabled ones included; not active members, not the cutoff's
     team_size_basis: str = "current_configured_slots_including_disabled"
@@ -683,7 +692,7 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
 
 async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | None = None, observed_at: datetime | None = None,
                          cached: bool = True, membership=None, repository: str | None = None,
-                         include_suite_growth: bool | None = None) -> Snapshot:
+                         include_suite_growth: bool | None = None, historical_sizes: bool = False) -> Snapshot:
     """The campaign's snapshot up to ``as_of``; served from the cache while no record it reads has changed.
 
     Omit ``as_of`` for a current read that can reuse a fresh, matching live cutoff.
@@ -699,7 +708,7 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     """
     staged_finish = membership is not None and as_of is not None and not cached
     collect_suite_growth = staged_finish if include_suite_growth is None else include_suite_growth
-    cached = cached and membership is None
+    cached = cached and membership is None and not historical_sizes
     live_read = as_of is None and observed_at is None
     as_of = _naive_utc(as_of if as_of is not None else datetime.now(UTC))
     observed = _naive_utc(observed_at) if observed_at is not None else as_of
@@ -733,6 +742,8 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
         options = {} if repository is None else {"repository": repository}
         if collect_suite_growth:
             options["collect_suite_growth"] = True
+        if historical_sizes:
+            options["historical_sizes"] = True
         snapshot = await _build(*args, **options)
     except BaseException as error:
         if future is not None:
@@ -789,7 +800,7 @@ class _ScopeMeasures:
 
 
 async def _measure_scope(db, campaign, membership, coverage, as_of, observed, collected,
-                         only: str | None) -> _ScopeMeasures:
+                         only: str | None, pull_facts: dict[str, dict], *, facts: _Deliveries | None = None) -> _ScopeMeasures:
     """The counts and timings used by both a snapshot and a row in its repository table."""
     gaps = [f"{repository.reason}: {repository.repo}" for repository in membership.repositories
             if not repository.complete]
@@ -797,7 +808,8 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
         gaps.append(membership.unavailable)
     complete = membership.complete
     # ``only`` is passed to the evidence readers only for a repository view, so a double with the old signature is valid.
-    facts = await _deliveries(db, campaign, **({} if only is None else {"only": only}))
+    if facts is None:
+        facts = await _deliveries(db, campaign, **({} if only is None else {"only": only}))
     # One member per GitHub issue: two scopes may spell the same repository differently (V1 review 6086115646).
     members: dict[tuple[str, int], campaigns.CampaignMember] = {}
     for m in membership.members:
@@ -849,7 +861,8 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
     spans: list[tuple[datetime | None, datetime | None, list[str]]] = []
     span_members: list[tuple[str, int]] = []
     item_time = await _item_time(db, campaign, list(members), facts, coverage, as_of,
-                                 gaps + delivery_gaps, label, spans, span_members)  # both kept (V1 review 115)
+                                 gaps + delivery_gaps, label, spans, span_members,
+                                 pull_facts=pull_facts)  # both kept (V1 review 115)
     time_went, bottlenecks, wait_durations, placed_required_runs = await _time_went(
         db, campaign, list(members), coverage, as_of, gaps, collected=collected)
     scoped = {} if only is None else {"only": only}
@@ -863,7 +876,8 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
 
 
 async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None,
-                 repository: str | None = None, *, collect_suite_growth: bool = False) -> Snapshot:
+                 repository: str | None = None, *, collect_suite_growth: bool = False,
+                 historical_sizes: bool = False) -> Snapshot:
     started = _naive_utc(campaign.started_at)
     if membership is None:
         membership = await campaigns.members(db, campaign, client)
@@ -871,9 +885,16 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         membership = _restrict(membership, repository)
     only = None if repository is None else repository.lower()
     coverage = await upgrade.recorded_coverage(db, campaign)
+    pull_facts = await _recorded_pull_facts(db, campaign.team_context_key)
+    facts = None
+    if historical_sizes:
+        facts = await _deliveries(db, campaign, **({} if only is None else {"only": only}))
+        members = {_identity(member.repo, member.issue_number) for member in membership.members}
+        pull_facts.update(await _historical_pull_sizes(db, campaign, client, members, facts, as_of, pull_facts))
     collected = await retro_attempt_collector.collect_team_attempts(
         db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
-    measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only)
+    measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only,
+                                    pull_facts, facts=facts)
     gap_reasons = measured.gaps + measured.delivery_gaps
     rate_limit = await _rate_limited(db, coverage, started, as_of)
     marker = await audit.instrumentation_start(db)
@@ -891,7 +912,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
                        queued=_queue_measure(queue, measured.gaps, split),  # merge-history gaps don't bear on it
                        span_members=measured.span_members, time_went=measured.time_went,
                        ci_share=measured.ci.item_time_share if measured.ci is not None else None, recorded=coverage)
-    size = await _size(db, campaign, list(measured.members), measured.facts, coverage, as_of, gap_reasons, measured.coverage)
+    size = await _size(db, campaign, list(measured.members), measured.facts, coverage, as_of, gap_reasons,
+                       measured.coverage, pull_facts)
     scoped = {} if only is None else {"only": only}
     ci, time_went = measured.ci, measured.time_went
     if collect_suite_growth:
@@ -913,7 +935,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         evidence = None
         if row.issues is not None:
             evidence = measured if only is not None else await _measure_scope(
-                db, campaign, _restrict(membership, row.repo), coverage, as_of, observed, collected, row.repo.lower())
+                db, campaign, _restrict(membership, row.repo), coverage, as_of, observed, collected,
+                row.repo.lower(), pull_facts)
         repositories.append(_repository_row(row, evidence))
     snapshot = Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
@@ -1268,7 +1291,8 @@ def _band_of(lines: int) -> str:
 
 async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,
                      as_of: datetime, gaps: list[str], membership: str,
-                     spans: list | None = None, span_members: list | None = None) -> ItemTimeSection:
+                     spans: list | None = None, span_members: list | None = None, *,
+                     pull_facts: dict[str, dict]) -> ItemTimeSection:
     """Each member delivered by the cutoff, from its evidenced first dispatch to its earliest merge, by size band.
     ``spans`` receives each merged member's (first dispatch or None, first merge or None when GitHub gave no time,
     why the start is unknown), and ``span_members`` the member of each, in the same order (#1570)."""
@@ -1286,13 +1310,6 @@ async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], fac
         .join(_item_keys, (_item_keys.key_kind == "item") & (_item_keys.numeric_id == GithubWorkItem.id)
               & _item_keys.retired_at.is_(None))
         .with_only_columns(GithubWorkItem.id, GithubWorkItem.created_at, _item_keys.context_key))).all()}
-    sizes = {}
-    for row in (await db.execute(select(FactoryAuditEvent.context_snapshot, FactoryAuditEvent.after_values).where(
-            FactoryAuditEvent.event_kind == audit.PULL_FACTS_KIND,
-            FactoryAuditEvent.team_context_key == campaign.team_context_key))).all():
-        artifact = str((row.context_snapshot or {}).get("artifact") or "").lower()
-        values = row.after_values or {}
-        sizes.setdefault(artifact, (values.get("additions"), values.get("deletions")))
     rows: dict[str, list[tuple[float | None, list[str]]]] = {name: [] for name, _ in BANDS}
     rows["unknown"] = []
     for key in members:
@@ -1314,21 +1331,16 @@ async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], fac
             start, reasons = None, ["ambiguous_tracking"]
         else:
             start, reasons = await _first_dispatch(db, live, next(iter(lifetimes)), marker, began, end)
-        size = sizes.get(next(iter(artifacts))) if len(artifacts) == 1 else None
+        size = pull_facts.get(next(iter(artifacts))) if len(artifacts) == 1 else None
+        line_size, why = _pull_line_size(size, end, facts_from)
         if len(artifacts) > 1:
             band, why = "unknown", "conflicting_artifacts"
-        elif facts_from is None:
-            band, why = "unknown", "pull_facts_recording_not_installed"
-        elif end < facts_from:
-            band, why = "unknown", "merged_before_pull_facts_recording"
-        elif not artifacts:
+        elif not artifacts and why == "pull_request_facts_missing":
             band, why = "unknown", "artifact_not_recorded"
-        elif size is None:
-            band, why = "unknown", "pull_request_facts_missing"
-        elif None in size:
-            band, why = "unknown", "pull_request_facts_incomplete"
+        elif line_size is None or line_size.counted_lines is None:
+            band = "unknown"
         else:
-            band, why = _band_of(size[0] + size[1]), None
+            band = _band_of(line_size.counted_lines)
         rows[band].append(((end - start).total_seconds() if start is not None else None,
                            reasons + ([why] if why else [])))
         if spans is not None:
@@ -1816,14 +1828,9 @@ async def _markers(db, campaign: Campaign, began: datetime, as_of: datetime
     return _same_change(found), sorted(paused, key=lambda span: (span.start, span.field))
 
 
-async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,
-                as_of: datetime, gaps: list[str], membership: str) -> SizeSection:
-    """PRs merged, lines and files per merged PR, team size and team-wide Agent Mail by sender role (#1454)."""
-    began = _naive_utc(campaign.started_at)
-    facts_entry = next(c for c in coverage if c.measure == "pull_request_facts")
-    facts_from = facts_entry.started_at and _naive_utc(facts_entry.started_at)
+def _campaign_prs(members, facts: _Deliveries, began: datetime, as_of: datetime) -> tuple[dict[str, datetime], set[tuple]]:
+    """Place each PR once, at its earliest known merge in the campaign's population."""
     merged: dict[str, datetime] = {}  # each PR once, at its earliest merge in the campaign
-    reasons = set(gaps)
     # V1 reviews 480, 483: each PR's earliest known merge time from any tracked issue of the team lifetime places it,
     # before the campaign window is applied
     dated: dict[str, datetime] = {}
@@ -1853,9 +1860,19 @@ async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _
             elif at >= began:  # dated nowhere: its record time places it, unknown (V1 review 478: even beside a known
                 unresolved.add((artifact.lower(), None, "merge_time_not_recorded") if artifact  # merge), once per PR
                                else (key, at, "merge_time_not_recorded"))
+    return merged, unresolved
+
+
+async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,
+                as_of: datetime, gaps: list[str], membership: str, pull_facts: dict[str, dict]) -> SizeSection:
+    """PRs merged, lines and files per merged PR, team size and team-wide Agent Mail by sender role (#1454)."""
+    began = _naive_utc(campaign.started_at)
+    facts_entry = next(c for c in coverage if c.measure == "pull_request_facts")
+    facts_from = facts_entry.started_at and _naive_utc(facts_entry.started_at)
+    merged, unresolved = _campaign_prs(members, facts, began, as_of)
     unknown_prs = len(unresolved)
-    reasons |= {why for *_, why in unresolved}
-    lines, files = await _pr_sizes(db, campaign, merged, facts_from)
+    reasons = set(gaps) | {why for *_, why in unresolved}
+    lines, files, detail = _pr_sizes(pull_facts, merged, facts_from)
     # V1 review 478: zero only for a complete, empty population; a lower bound while some members are unread
     prs_coverage = membership if membership != "full" else ("partial" if unknown_prs or set(gaps) else "full")
     if prs_coverage != "full":  # V1 reviews 478, 480: the PRs not counted are missing from the measures too
@@ -1874,41 +1891,110 @@ async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _
     label = "unavailable" if membership == "unavailable" else ("partial" if reasons else "full")
     return SizeSection(prs_merged=None if membership == "unavailable" else len(merged), prs_coverage=prs_coverage,
                        unknown_prs=unknown_prs, lines=lines, files=files, team_size=team_size,
+                       pull_line_sizes=detail or None,
+                       line_size_calculation_version="pull-file-exclusions-v1" if detail else None,
                        mail_messages=sum(row.messages for row in by_role) if by_role is not None else None,
                        mail_by_role=by_role or [], coverage=label, unknown_reasons=sorted(reasons))
 
 
-async def _pr_sizes(db, campaign: Campaign, merged: dict[str, datetime],
-                    facts_from: datetime | None) -> tuple[SizeMeasure, SizeMeasure]:
-    """Each merged PR's lines and files from its R2 facts; one without complete facts is unknown, with item time's
-    reason names."""
+async def _recorded_pull_facts(db, team_context_key: str) -> dict[str, dict]:
     recorded: dict[str, dict] = {}
     for row in (await db.execute(select(FactoryAuditEvent.context_snapshot, FactoryAuditEvent.after_values).where(
             FactoryAuditEvent.event_kind == audit.PULL_FACTS_KIND,
-            FactoryAuditEvent.team_context_key == campaign.team_context_key))).all():
+            FactoryAuditEvent.team_context_key == team_context_key).order_by(FactoryAuditEvent.id))).all():
         recorded.setdefault(str((row.context_snapshot or {}).get("artifact") or "").lower(), row.after_values or {})
+    return recorded
+
+
+def _pull_line_size(facts: dict | None, at: datetime, facts_from: datetime | None) -> tuple[PullLineSize | None, str | None]:
+    # Historical recomputation can observe a validated merged PR whose counts predate the original recorder.
+    size = PullLineSize.from_audit(facts) if facts is not None else None
+    if size is not None:
+        return size, "pull_request_facts_incomplete" if size.counted_lines is None else None
+    if facts_from is None:
+        return None, "pull_facts_recording_not_installed"
+    if at < facts_from:
+        return None, "merged_before_pull_facts_recording"
+    if facts is None:
+        return None, "pull_request_facts_missing"
+    size = unfiltered_size(facts.get("additions"), facts.get("deletions"), "filtering_not_recorded")
+    return size, "pull_request_facts_incomplete" if size.counted_lines is None else None
+
+
+def _pr_sizes(recorded: dict[str, dict], merged: dict[str, datetime],
+              facts_from: datetime | None) -> tuple[SizeMeasure, SizeMeasure, list[PullLineDetail]]:
+    """Report each PR's counted lines and original file count with the item-time evidence rules."""
     values: dict[str, list[int]] = {"lines": [], "files": []}
     missing: dict[str, list[str]] = {"lines": [], "files": []}
-    for artifact, at in merged.items():
+    detail: list[PullLineDetail] = []
+    for artifact, at in sorted(merged.items()):
         facts = recorded.get(artifact)
-        why = ("pull_facts_recording_not_installed" if facts_from is None
-               else "merged_before_pull_facts_recording" if at < facts_from
-               else "pull_request_facts_missing" if facts is None else None)
-        if why is None:
-            additions, deletions = facts.get("additions"), facts.get("deletions")
-            measured = {"lines": additions + deletions if None not in (additions, deletions) else None,
-                        "files": facts.get("changed_files")}
-        for name in ("lines", "files"):
-            value = None if why else measured[name]
+        size, why = _pull_line_size(facts, at, facts_from)
+        if size is not None:
+            detail.append(PullLineDetail(artifact=artifact, **size.model_dump()))
+        measured = (("lines", size.counted_lines if size else None),
+                    ("files", facts.get("changed_files") if size is not None and facts is not None else None))
+        for name, value in measured:
             if value is None:
                 missing[name].append(why or "pull_request_facts_incomplete")
             else:
                 values[name].append(value)
-    return tuple(SizeMeasure(
+    lines, files = (SizeMeasure(
         items=len(values[name]), median=median(values[name]) if values[name] else None,
         largest=max(values[name]) if values[name] else None, unknown=len(missing[name]),
         coverage="full" if not missing[name] else ("partial" if values[name] else "unavailable"),
         unknown_reasons=sorted(set(missing[name]))) for name in ("lines", "files"))
+    return lines, files, detail
+
+
+_HISTORICAL_SIZE_LIMIT = 256
+_HISTORICAL_SIZE_SECONDS = 45
+
+
+async def _historical_pull_sizes(db, campaign, client, members, facts, as_of, recorded) -> dict[str, dict]:
+    """Read immutable merged PRs for an explicit frozen recompute; never enrich a live page read."""
+    merged, _ = _campaign_prs(members, facts, _naive_utc(campaign.started_at), as_of)
+    if not merged:
+        return {}
+    rows = (await db.execute(select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, TeamGithubScope.size_exclusion_globs)
+                            .join(FactoryContextKey, _lifetime(campaign.team_context_key)))).all()
+    scope_globs = {f"{owner}/{repo}".lower(): globs or [] for owner, repo, globs in rows}
+    observations: dict[str, dict] = {}
+    attribute_cache: dict[tuple[str, str, str], bytes] = {}
+    concurrency = asyncio.Semaphore(4)
+
+    async def read(artifact: str, merged_at: datetime):
+        identity = _pull_identity(artifact)
+        if identity is None or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", identity[0]):
+            return
+        repository, number = identity
+        owner, repo = repository.split("/")
+        async with concurrency:
+            try:
+                pull = await client.get_pull(owner, repo, number)
+                base = pull.get("base")
+                base_repo = base.get("repo") if isinstance(base, dict) else None
+                full_name = base_repo.get("full_name") if isinstance(base_repo, dict) else None
+                if (pull.get("number") != number or pull.get("merged") is not True or pull.get("state") != "closed"
+                        or not isinstance(full_name, str) or full_name.lower() != repository
+                        or audit._parse_time(pull.get("merged_at")) != merged_at):
+                    return
+                line_size = await observe_pull_size(client, owner, repo, pull, scope_globs.get(repository, []),
+                                                    attribute_cache=attribute_cache)
+            except (GithubClientResponseError, httpx.HTTPError):
+                return
+        old = recorded.get(artifact, {})
+        if not line_size.filtered and old.get("size_filtered") is True:
+            return  # A failed fresh read does not discard an earlier exact-head observation.
+        observations[artifact] = {**old, **line_size.audit_values(),
+                                  "changed_files": audit._count(pull.get("changed_files"))}
+
+    try:
+        async with asyncio.timeout(_HISTORICAL_SIZE_SECONDS):
+            await asyncio.gather(*(read(artifact, at) for artifact, at in sorted(merged.items())[:_HISTORICAL_SIZE_LIMIT]))
+    except TimeoutError:
+        pass  # Completed observations still count. Other PRs use the recorded evidence or remain unknown.
+    return observations
 
 
 def _not_an_ask(campaign_id: int):
@@ -2676,7 +2762,7 @@ async def recompute(db, campaign: Campaign, client, *, actor: dict, as_of: datet
     now = datetime.now(UTC).replace(tzinfo=None)
     # GitHub is read now (V1 review 6080664549): today's membership is never attributed to an earlier cutoff.
     snapshot = await build_snapshot(db, campaign, client, as_of=end, observed_at=observed_at or now, cached=False,
-                                    include_suite_growth=True)
+                                    include_suite_growth=True, historical_sizes=True)
     if previous.payload.get("early_open_issues") is not None or previous.payload.get("lessons") is not None:
         frozen = Snapshot.model_validate(previous.payload)
         snapshot.early_open_issues = frozen.early_open_issues

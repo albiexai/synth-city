@@ -1654,14 +1654,52 @@ async def test_review_http_routes_derive_identity_and_hide_private_binding(db, s
     await db.commit()
     response = await agent_teams.record_github_revision_review(a.item.id, GithubRevisionReviewCreate(
         dispatch_nonce=a.item.dispatch_nonce, revision=a.revision.revision, head_sha=a.head,
-        summary="Changes required", evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-123"),
+        summary="Changes required", evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-123",
+        cause="missing or wrong test"),
         reviewer_session, db)
     assert response.reviewer_member_id == a.reviewer.id
+    assert response.cause_label == "missing or wrong test" and response.cause in response.cause_options
     assert not {"expected_lease_token_hash", "dispatch_nonce", "watch_id"} & response.model_dump().keys()
     leader_session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == a.leader.id))
     ended = await agent_teams.end_github_submitted_revision(a.item.id, GithubSubmittedRevisionEnd(
         review_id=response.id, dispatch_nonce=a.item.dispatch_nonce, reason="Settle negative review"), leader_session, db)
     assert ended.status == "superseded" and ended.origin_kind == "scope_amendment"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_revision_review_records_custom_cause_and_links_a_prior_head_finding(db, submitted_attempt):
+    from app.models.database import GithubHeadReview
+    from app.models.schemas import GithubReviewCorrection
+    from app.services.github_review_causes import blocking_reviews
+
+    a = submitted_attempt
+    previous = GithubHeadReview(
+        work_item_id=a.item.id, dispatch_nonce=a.item.dispatch_nonce, pr_number=a.item.pr_number,
+        head_sha="e" * 40 if a.head != "e" * 40 else "f" * 40,
+        reviewer_member_id=a.reviewer.id, verdict="changes_required", summary="Prior finding",
+        evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-122",
+    )
+    a.scope.review_causes = ["Expected output differs", "Missing boundary case"]
+    db.add(previous)
+    await db.commit()
+    negative = await record_changes(db, a, cause="Expected output differs")
+    assert negative.cause_options == ["Expected output differs", "Missing boundary case"]
+    a.scope.review_causes = ["Changed for later reviews"]
+    await db.commit()
+    replay = await record_changes(db, a, cause=negative.cause)
+    assert replay.id == negative.id and replay.cause_options == ["Expected output differs", "Missing boundary case"]
+    findings = {(row.review_kind, row.review_id): row for row in await blocking_reviews(db, a.item)}
+    assert findings["revision", negative.id].cause_label == "Expected output differs"
+    assert findings["head", previous.id].cause_label == "cause not recorded"
+
+    correction = GithubReviewCorrection(review_kind="head", review_id=previous.id,
+                                        regression_test="tests/test_output.py::test_edge")
+    accepted = await record_accepted(db, a, corrections=[correction])
+    assert accepted.verdict == "accepted" and previous.corrected_head_sha == a.head
+    assert previous.regression_test == "tests/test_output.py::test_edge" and previous.cause_options is None
+    await db.refresh(negative)
+    assert negative.cause == "Expected output differs" and negative.corrected_head_sha is None
 
 
 @pytest.mark.invariant

@@ -1,5 +1,5 @@
 import { Link, useSearchParams } from 'react-router-dom'
-import { formatServerTime } from '@/lib/serverTime'
+import { formatServerTime, parseServerTime } from '@/lib/serverTime'
 import type { CampaignListResponse, CampaignMeasure, CampaignRepositoryCount, CampaignRow } from '@/types/factory'
 import { RelativeTime } from './components/RelativeTime'
 import { ReadStatus } from './components/ReadStatus'
@@ -13,6 +13,7 @@ import { useState } from 'react'
 
 const STATUSES = [['all', 'Live and finished'], ['live', 'Live'], ['finished', 'Finished']] as const
 const GROUPS = [['team', 'Team'], ['repository', 'Repository'], ['none', 'No grouping']] as const
+const RECORDING_DATE: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }
 const select = 'h-9 max-w-64 rounded-md border bg-background px-2'
 
 /** A repository once, whatever the spelling of its owner and name (GitHub names are not case-sensitive). */
@@ -141,7 +142,7 @@ function Summary({ data, shown, filtered }: { data: CampaignListResponse; shown:
   const parts = [
     `${data.total} ${data.total === 1 ? 'campaign' : 'campaigns'}`,
     `${data.counts.live} live`,
-    `${data.counts.finished} finished${data.finished_before_recording > 0 ? ` (${data.finished_before_recording} before recording began in 4.4)` : ''}`,
+    `${data.counts.finished} finished${data.finished_before_recording > 0 ? ` (${data.finished_before_recording} before recording began${data.recording_began_at ? ` on ${parseServerTime(data.recording_began_at).toLocaleDateString('en-GB', RECORDING_DATE)}` : ''})` : ''}`,
   ]
   return (
     <div role="status" className="space-y-1 text-sm text-muted-foreground">

@@ -238,6 +238,16 @@ class GithubDispatchScheduler:
                     logger.warning("backlog_coordination_failed scope=%s error_type=%s",
                                    coordination_scope_id, type(error).__name__)
                 try:
+                    from app.services.campaign_design_review_service import (
+                        reconcile_scope,
+                    )
+
+                    await reconcile_scope(db, coordination_scope_id, client)
+                except Exception as error:  # noqa: BLE001  (design evidence must leave dispatch running)
+                    await db.rollback()
+                    logger.warning("campaign_design_review_failed scope=%s error_type=%s",
+                                   coordination_scope_id, type(error).__name__)
+                try:
                     from app.services.github_owner_followup_service import github_owner_followup_service
                     await github_owner_followup_service.poll(db, coordination_scope_id)
                 except Exception as error:

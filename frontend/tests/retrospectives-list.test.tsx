@@ -29,7 +29,7 @@ const REPOSITORIES = [
 ];
 const reply = (rows: CampaignRow[], over: Partial<CampaignListResponse> = {}): CampaignListResponse => ({
   schema_version: 1, generated_at: NOW, campaigns: rows, total: rows.length, counts: { live: rows.filter((r) => r.status !== "finished").length,
-    finished: rows.filter((r) => r.status === "finished").length }, hidden_unknown_repositories: 0, finished_before_recording: 0, has_more: false, next_cursor: null, ...over,
+    finished: rows.filter((r) => r.status === "finished").length }, hidden_unknown_repositories: 0, finished_before_recording: 0, recording_began_at: null, has_more: false, next_cursor: null, ...over,
 });
 
 let answer: (query: URLSearchParams) => Response = () => jsonResponse(reply([]));
@@ -105,8 +105,8 @@ describe("the rows", () => { // invariant
 
 describe("the summary line", () => { // invariant
   it("counts campaigns, live and finished, and names the evidenced ones that ended before recording", async () => {
-    open("/insights/retrospectives", () => jsonResponse(reply([LIVE, FROZEN], { finished_before_recording: 2 })));
-    expect(await screen.findByRole("status")).toHaveTextContent("2 campaigns · 1 live · 1 finished (2 before recording began in 4.4)");
+    open("/insights/retrospectives", () => jsonResponse(reply([LIVE, FROZEN], { finished_before_recording: 2, recording_began_at: "2026-11-26T23:30:00" })));
+    expect(await screen.findByRole("status")).toHaveTextContent("2 campaigns · 1 live · 1 finished (2 before recording began on 26 Nov 2026)");
   });
 
   it("does not mention recording when no campaign has that evidence", async () => {

@@ -1,5 +1,5 @@
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
@@ -13,7 +13,7 @@ import {
 import { setOperatorToken, clearOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { groupPickItems, isTemporaryPath, sessionsToSlots } from '../src/features/agent-teams/teamSources'
 import type { MailMemberResponse } from '../src/types/agentMail'
-import type { AgentTeamPreset } from '../src/types/agentTeams'
+import type { AgentTeamPreset, AgentTeamPresetListResponse } from '../src/types/agentTeams'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import { fixtureFetch, jsonResponse } from './helpers/factory'
 
@@ -184,6 +184,29 @@ describe('From Mail', () => { // invariant
     member(4, 'scratch', '/tmp/b2-head-check/backend'),
   ]
   beforeEach(() => vi.mocked(fetchAgentMailTeam).mockResolvedValue({ members }))
+
+  it('waits for the initial team before asking for the Director key', async () => {
+    const user = userEvent.setup()
+    clearOperatorToken()
+    fixtureFetch(path => path === 'agent-mail/authentication-status'
+      ? jsonResponse({ director_key_configured: true })
+      : jsonResponse({ detail: 'x' }, 404))
+    let resolvePresets!: (response: AgentTeamPresetListResponse) => void
+    const pendingPresets = new Promise<AgentTeamPresetListResponse>(resolve => { resolvePresets = resolve })
+    vi.mocked(fetchAgentTeamPresets).mockReturnValueOnce(pendingPresets)
+
+    open()
+    const fromMail = screen.getByRole('button', { name: 'From Mail' })
+    expect(fromMail).toBeDisabled()
+
+    await act(async () => { resolvePresets({ presets: [created] }) })
+    expect(fromMail).toBeEnabled()
+    await user.click(fromMail)
+    const keyDialog = within(await screen.findByRole('dialog', { name: 'Director key' }))
+    await user.type(keyDialog.getByLabelText(/^Director key/), 'test-key')
+    await user.click(keyDialog.getByRole('button', { name: 'Use key' }))
+    expect(await screen.findByRole('dialog', { name: 'Create From Agent Mail' })).toBeVisible()
+  })
 
   it('hides offline and temporary members and preselects only members that are not in a team', async () => {
     const user = userEvent.setup()

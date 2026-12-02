@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from mcp_shim.work_remaining_protocol import MAX_AGE
 
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubOwnerObservationPause,
+    AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubBacklogCoordination, GithubOwnerObservationPause,
     GithubWorkItem, GithubWorkspace, MailExternalActor, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.models.factory_schemas import (
@@ -53,6 +53,7 @@ _ACTIVITY_REASONS = frozenset(get_args(TeamSummaryActivityReason))
 _SUMMARY_VALIDITY_SECONDS = 30
 _SUMMARY_CACHE_SECONDS = 10
 _SUMMARY_CACHE_ENTRIES = 128
+_SCOPED_SOURCE_ATTEMPTS = 3
 logger = logging.getLogger(__name__)
 
 
@@ -125,6 +126,27 @@ class _PublicationFence:
     snapshot: tuple | None = None
     native: dict | None = None
     native_busy: bool = False
+    initial_decisions: tuple | None = None
+    retry_source: bool = False
+
+
+@dataclass(frozen=True)
+class _ScopedFence:
+    decisions: tuple
+    requests: tuple
+
+
+def _changed_source(before, after, work_item_id, *, decision_changed=False):
+    if before == after and not decision_changed:
+        return None
+    attributed = None
+    if work_item_id is not None and not decision_changed and before[:2] == after[:2]:
+        previous, current = before[6], after[6]
+        if (previous.decisions == current.decisions
+                and tuple(row for row in previous.requests if row[2] != work_item_id)
+                == tuple(row for row in current.requests if row[2] != work_item_id)):
+            attributed = work_item_id
+    return TeamSummaryCoverageReason(code="source_changed", work_item_id=attributed)
 
 
 @dataclass
@@ -143,14 +165,25 @@ def _summary_engine(db):
     return bind.engine if isinstance(bind, AsyncConnection) else bind
 
 
-def _incomplete_summary(result, reason, current_hold):
+def _incomplete_summary(result, reason, current_hold, *, work_item_id=None, scoped=False):
     coverage = list(result.coverage_reason)
     if not any(row.code == reason for row in coverage):
-        coverage.append(TeamSummaryCoverageReason(code=reason))
+        coverage.append(TeamSummaryCoverageReason(code=reason, work_item_id=work_item_id))
+    scope_updates = {}
+    if scoped and reason == "source_changed":
+        stall = UnansweredRequestView(complete=False, reason="fence_changed")
+        if result.supervisor_observation is not None:
+            scope_updates["supervisor_observation"] = result.supervisor_observation.model_copy(update={
+                "unanswered_requests": stall,
+            })
+        scope_updates["attention"] = [row for row in result.attention if row.code not in {
+            "unanswered_request", "unanswered_request_incomplete", "team_idle",
+        }] + [TeamSummaryAttention(code="unanswered_request_incomplete", coverage_reason=stall.reason)]
     return result.model_copy(update={
         "coverage_complete": False, "coverage_reason": coverage,
         "hold_code": current_hold, "next_actor_coverage_complete": False,
         "waiting_input": None,
+        **scope_updates,
         "remaining_work": result.remaining_work.model_copy(update={
             "state": "unknown", "confidence": "unknown",
             "effort_low_minutes": None, "effort_high_minutes": None,
@@ -185,7 +218,7 @@ class AgentTeamSummaryService:
                 TeamGithubScope.preset_id == preset_id))).all()}
         return _FilterMatch(scope_id, provider, team_scopes, slots, owners)
 
-    async def _snapshot(self, db, preset_id, scope_id=None, provider=None):
+    async def _snapshot(self, db, preset_id, scope_id=None, provider=None, *, work_item_id=None):
         team = (await db.execute(select(AgentTeamPreset.id, AgentTeamPreset.description,
             AgentTeamPreset.parent_issue_url, AgentTeamPreset.autonomy_enabled, AgentTeamPreset.updated_at,
             AgentTeamPreset.backlog_milestone, AgentTeamPreset.planned_decisions,
@@ -209,6 +242,8 @@ class AgentTeamSummaryService:
         # actors and coverage are computed over the same work. A harness keeps only owned work.
         if scope_id is not None:
             selected = selected.where(GithubWorkItem.scope_id == scope_id)
+        if work_item_id is not None:
+            selected = selected.where(GithubWorkItem.id == work_item_id)
         if provider is not None:
             selected = selected.join(AgentTeamSlot, AgentTeamSlot.id == GithubWorkItem.owner_slot_id).where(
                 AgentTeamSlot.preset_id == preset_id, AgentTeamSlot.provider == provider)
@@ -224,12 +259,14 @@ class AgentTeamSummaryService:
             GithubWorkspace.leased_at, GithubWorkspace.path,
         ).outerjoin(GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id)
             .order_by(GithubWorkItem.id).limit(self.item_limit + 1))).all())
-        approvals = tuple((await db.execute(select(GithubApprovalRequest.id, GithubApprovalRequest.status,
+        pending_approvals = (select(GithubApprovalRequest.id, GithubApprovalRequest.status,
             GithubApprovalRequest.dispatch_nonce, GithubApprovalRequest.approval_round)
             .join(GithubWorkItem, GithubWorkItem.id == GithubApprovalRequest.work_item_id)
             .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
-            .where(TeamGithubScope.preset_id == preset_id, GithubApprovalRequest.status == "pending")
-            .order_by(GithubApprovalRequest.id).limit(65))).all())
+            .where(TeamGithubScope.preset_id == preset_id, GithubApprovalRequest.status == "pending"))
+        if work_item_id is not None:
+            pending_approvals = pending_approvals.where(GithubApprovalRequest.work_item_id == work_item_id)
+        approvals = tuple((await db.execute(pending_approvals.order_by(GithubApprovalRequest.id).limit(65))).all())
         # A repository or harness filter cannot prove that an excluded slot has no work.
         owners_with_work = select(GithubWorkItem.owner_slot_id).join(TeamGithubScope,
             TeamGithubScope.id == GithubWorkItem.scope_id).outerjoin(
@@ -240,8 +277,31 @@ class AgentTeamSummaryService:
             MailMessage, MailMessage.recipient_member_id == MailTeamMember.id).where(
             MailTeamMember.team_preset_id == preset_id, MailTeamMember.team_slot_id.is_not(None),
             MailMessage.kind.in_(MAIL_REQUEST_KINDS), MailMessage.request_status == "pending")
+        if work_item_id is not None:
+            from app.services.mail_request_stall_service import mail_request_stall_service
+
+            owners_with_work = owners_with_work.where(GithubWorkItem.id == work_item_id)
+            pending_recipients = pending_recipients.where(mail_request_stall_service.request_scope_filter(work_item_id))
         occupied_slots = frozenset((await db.execute(owners_with_work.union(pending_recipients))).scalars())
-        return team, scopes, items, count, approvals, occupied_slots
+        snapshot = team, scopes, items, count, approvals, occupied_slots
+        if work_item_id is None:
+            return snapshot
+        return (*snapshot, await self._scoped_fence(db, preset_id, scopes, work_item_id))
+
+    async def _scoped_fence(self, db, preset_id, scopes, work_item_id):
+        from app.services.mail_request_stall_service import mail_request_stall_service
+
+        coordination = GithubBacklogCoordination
+        # A poll can update the row version without changing the current assessment or any action.
+        assessments = tuple(await db.execute(select(coordination.scope_id, coordination.enabled,
+            coordination.policy_revision, coordination.assessment_revision, coordination.generation,
+            coordination.request_sequence, coordination.error_code).where(
+            coordination.scope_id.in_(row.id for row in scopes[:32])).order_by(coordination.scope_id)))
+        dispatch = await self.attention.dispatch_snapshot(db, [SimpleNamespace(**row._mapping) for row in scopes[:32]])
+        decisions = (await self._pauses(db, preset_id), assessments, dispatch["complete"], dispatch["actions"],
+                     dispatch.get("continuation_deadline"))
+        requests = await mail_request_stall_service.request_fence(db, preset_id, work_item_id)
+        return _ScopedFence(decisions, requests)
 
     async def _pauses(self, db, preset_id):
         return tuple((await db.execute(select(GithubOwnerObservationPause.id,
@@ -285,18 +345,36 @@ class AgentTeamSummaryService:
                 reasons[key] = row.escalation_reason
         return reasons
 
-    async def summary(self, db, preset_id, scope_id=None, provider=None, *, publication=None):
+    async def summary(self, db, preset_id, scope_id=None, provider=None, *, publication=None, work_item_id=None):
         sessions = async_sessionmaker(_summary_engine(db), expire_on_commit=False, autoflush=False)
         # The revalidation reads reset their transaction. Keep that rollback off the caller's session.
         async with sessions() as observation_db:
-            return await self._observe_summary(observation_db, preset_id, scope_id, provider, publication)
+            if work_item_id is None:
+                return await self._observe_summary(observation_db, preset_id, scope_id, provider, publication)
+            fence = publication if publication is not None else _PublicationFence()
+            deadline = asyncio.get_running_loop().time() + self.observation_seconds
+            result = None
+            try:
+                async with asyncio.timeout_at(deadline):
+                    for _ in range(_SCOPED_SOURCE_ATTEMPTS):
+                        fence.retry_source = False
+                        result = await self._observe_summary(observation_db, preset_id, scope_id, provider, fence,
+                            work_item_id=work_item_id, deadline=deadline)
+                        if not fence.retry_source:
+                            break
+            except TimeoutError:
+                if result is None:
+                    raise
+            return result
 
     async def _collect_cached_summary(self, db, team, key, source):
         _, preset_id = team
-        scope_id, provider = key
+        scope_id, provider = key[:2]
         fence = _PublicationFence()
         try:
-            args = {"scope_id": scope_id, "provider": provider} if key != (None, None) else {}
+            args = {"scope_id": scope_id, "provider": provider} if (scope_id, provider) != (None, None) else {}
+            if len(key) == 3:
+                args["work_item_id"] = key[2]
             result = await self.summary(db, preset_id, publication=fence, **args)
         except TimeoutError:
             operations_health_service.note_team_summary_failure(preset_id, source, "timeout")
@@ -318,9 +396,9 @@ class AgentTeamSummaryService:
         return entry
 
     async def _shared_summary(self, db, preset_id, *, scope_id=None, provider=None,
-                              force=False, source="team", verify_cached=False):
+                              force=False, source="team", work_item_id=None):
         team = (_summary_engine(db), preset_id)
-        key = (scope_id, provider)
+        key = (scope_id, provider) if work_item_id is None else (scope_id, provider, work_item_id)
         cache_key = (team, key)
         wait_until = self._clock() + self.observation_seconds
         while True:
@@ -335,8 +413,8 @@ class AgentTeamSummaryService:
                     and _utc(entry.result.valid_until) > datetime.now(timezone.utc)
                     and entry.result.hold_code == current_hold):
                 self._cache.move_to_end(cache_key)
-                if verify_cached and entry.result.coverage_complete:
-                    return await self._verify_cached_summary(db, preset_id, entry)
+                if work_item_id is not None and entry.result.coverage_complete:
+                    return await self._verify_cached_summary(db, preset_id, entry, work_item_id)
                 return entry.result
 
             pending = self._flights.get(team)
@@ -358,35 +436,52 @@ class AgentTeamSummaryService:
         result = observed.result
         current_hold = hold_code()
         if current_hold != result.hold_code:
-            return _incomplete_summary(result, "source_changed", current_hold)
+            return _incomplete_summary(result, "source_changed", current_hold, scoped=work_item_id is not None)
         return result
 
-    async def _verify_cached_summary(self, db, preset_id, entry):
+    async def _verify_cached_summary(self, db, preset_id, entry, work_item_id):
         from app.services.agent_activity_service import _team_inputs
 
         result = entry.result
         deadline = self._clock() + self.observation_seconds
         try:
-            snapshot = await asyncio.wait_for(self._snapshot(db, preset_id), timeout=self.observation_seconds)
+            native = await asyncio.wait_for(_team_inputs(db, preset_id, 256), timeout=self.observation_seconds)
+            snapshot = await asyncio.wait_for(self._snapshot(db, preset_id, work_item_id=work_item_id),
+                                              timeout=max(0, deadline - self._clock()))
             if snapshot is None:
                 return None
-            if snapshot != entry.fence.snapshot:
-                return _incomplete_summary(result, "source_changed", hold_code())
-            native = await asyncio.wait_for(_team_inputs(db, preset_id, 256), timeout=max(0, deadline - self._clock()))
+            current_hold = hold_code()
+            change = _changed_source(entry.fence.snapshot, snapshot, work_item_id,
+                                     decision_changed=current_hold != result.hold_code)
+            if change is not None:
+                return _incomplete_summary(result, "source_changed", current_hold, scoped=True,
+                                           work_item_id=change.work_item_id)
             if {row[0]: row for row in native} != entry.fence.native:
-                return _incomplete_summary(result, "source_changed", hold_code())
+                return _incomplete_summary(result, "source_changed", current_hold, scoped=True)
         except (TimeoutError, OSError, ValueError, OperationalError):
             return _incomplete_summary(result, "observation_failed", hold_code())
         return result
 
-    async def _observe_summary(self, db, preset_id, scope_id, provider, publication=None):
+    async def _observe_summary(self, db, preset_id, scope_id, provider, publication=None, *,
+                               work_item_id=None, deadline=None):
         started = datetime.now(timezone.utc)
-        deadline = asyncio.get_running_loop().time() + self.observation_seconds
+        loop = asyncio.get_running_loop()
+        if deadline is None:
+            deadline = loop.time() + self.observation_seconds
+        scoped = {"work_item_id": work_item_id} if work_item_id is not None else {}
+        snapshot = partial(self._snapshot, db, preset_id, scope_id, provider, **scoped)
+        hold = hold_code() if work_item_id is not None else None
         matcher = await self._matcher(db, preset_id, scope_id, provider)
-        initial = await self._snapshot(db, preset_id, scope_id, provider)
+        initial = await snapshot()
         if initial is None:
             return None
-        team, scope_rows, items, total, approvals, occupied_slots = initial
+        team, scope_rows, items, total, approvals, occupied_slots = initial[:6]
+        decisions_changed = False
+        if work_item_id is not None and publication is not None:
+            decisions = initial[:2], initial[6].decisions, hold
+            if publication.initial_decisions is None:
+                publication.initial_decisions = decisions
+            decisions_changed = decisions != publication.initial_decisions
         scopes = [SimpleNamespace(**row._mapping) for row in scope_rows[:32]]
         attention, visible_actions, actors, observations = [], [], set(), []
         if team.backlog_milestone:
@@ -413,13 +508,13 @@ class AgentTeamSummaryService:
             coverage.append(TeamSummaryCoverageReason(code="scope_limit"))
         if len(approvals) > 64:
             coverage.append(TeamSummaryCoverageReason(code="approval_limit"))
-        hold = hold_code()
+        if work_item_id is None:
+            hold = hold_code()
 
         # Reserve five seconds of the eight-second overall deadline for native evidence and mail.
         # Recheck mail near publication. Charge the native and mail phases to their shared budget,
         # without charging intervening GitHub calls to it as well.
         from app.services.mail_request_stall_service import mail_request_stall_service
-        loop = asyncio.get_running_loop()
         stall_deadline = min(deadline, loop.time() + mail_request_stall_service.deadline_seconds)
 
         async def bounded(read, limit=None):
@@ -431,7 +526,7 @@ class AgentTeamSummaryService:
         # The identity baseline is taken BEFORE the native await, inside the stall budget. A failed
         # capture stays None (untrusted): the stall view never takes a replacement baseline.
         native_baseline, native_failure = await mail_request_stall_service.capture_baseline(
-            db, preset_id, stall_deadline)
+            db, preset_id, stall_deadline, **scoped)
         native_states = {}
         stall_time_left = None
         source = "native"
@@ -546,7 +641,7 @@ class AgentTeamSummaryService:
         # Reuse fresh scalar rows after all asynchronous reads. Never use expired ORM attributes.
         if db.in_transaction():
             await db.rollback()
-        final = await self._snapshot(db, preset_id, scope_id, provider)
+        final = await snapshot()
         if final is None:
             return None
         try:
@@ -564,13 +659,13 @@ class AgentTeamSummaryService:
             # Existing action data also contains private context and prose. Use a narrow allowlist.
             kind, state = action["kind"], action["state"]
             action_scope_id, issue_number = action["scope_id"], action["issue_number"]
-            work_item_id = action.get("work_item_id")
+            action_work_item_id = action.get("work_item_id")
             assessment_current = action.get("assessment_current") is True
             reason = None
             if kind == "inspect_attempt" and state in {"requested", "context_pending"} and assessment_current:
-                reason = attempt_reasons.get((action_scope_id, issue_number, work_item_id, action.get("dispatch_epoch")))
+                reason = attempt_reasons.get((action_scope_id, issue_number, action_work_item_id, action.get("dispatch_epoch")))
             human_actions.append(TeamSummaryHumanAction(
-                scope_id=action_scope_id, issue_number=issue_number, work_item_id=work_item_id,
+                scope_id=action_scope_id, issue_number=issue_number, work_item_id=action_work_item_id,
                 kind=kind, state=state, source=action.get("source") if action.get("source") in {"leader", "dispatch"}
                 else "unknown", assessment_current=assessment_current,
                 pull_request_number=action.get("pull_request_number"), escalation_reason=reason))
@@ -578,10 +673,12 @@ class AgentTeamSummaryService:
                                   and (action_scope_id, issue_number) in stopped_items)
             if state not in {"resolved", "historical"} and not stopped_inspection:
                 actors.add("operator")
-        changed = final != initial or hold_code() != hold
+        early_change = _changed_source(initial, final, work_item_id,
+                                       decision_changed=decisions_changed or hold_code() != hold)
+        changed = early_change is not None
         now = datetime.now(timezone.utc)
         if changed:
-            coverage.append(TeamSummaryCoverageReason(code="source_changed"))
+            coverage.append(early_change)
         items_complete = items_complete and not changed and min(item_expires) > now
         current = [value for value in observations if value.remaining_work.state == "current"
             and value.remaining_work.reported_at is not None
@@ -634,7 +731,7 @@ class AgentTeamSummaryService:
             stall = await mail_request_stall_service.observe(
                 db, preset_id, now=now, native_states=native_states, native_ok=stall_time_left is not None,
                 deadline=mail_deadline, native_fence=native_fence, native_baseline=native_baseline,
-                native_failure=native_failure)
+                native_failure=native_failure, **scoped)
         # The unfiltered call keeps its exact arguments; a filter is passed only when set (#1142).
         campaign_filter = {"scope_id": scope_id, "provider": provider} if matcher is not None else {}
         campaign = await self.campaign.summary(db, preset_id, human_actions if not changed else (), **campaign_filter)
@@ -653,11 +750,15 @@ class AgentTeamSummaryService:
         publication_error = None
         rechecking_native = native_changed = False
         try:
-            published = await bounded(lambda: self._snapshot(db, preset_id, scope_id, provider))
+            if work_item_id is None:
+                published = await bounded(snapshot)
             if published is not None and stall_time_left is not None:
                 rechecking_native = True
                 published_native = {entry[0]: entry for entry in await bounded(lambda: _team_inputs(db, preset_id, 256))}
                 native_changed = published_native != native_fence
+            if work_item_id is not None:
+                rechecking_native = False
+                published = await bounded(snapshot)
         except (TimeoutError, OSError, ValueError, OperationalError) as error:
             _log_observation_error(preset_id, "publication/native" if rechecking_native else "publication", error)
             publication_error = error
@@ -666,9 +767,13 @@ class AgentTeamSummaryService:
         if published is None:
             return None
         published_hold = hold_code()
-        late_change = published != final or published_hold != hold
-        if late_change and not changed:
-            coverage.append(TeamSummaryCoverageReason(code="source_changed"))
+        publication_change = _changed_source(final, published, work_item_id, decision_changed=published_hold != hold)
+        late_change = publication_change is not None
+        if publication_change is not None:
+            if early_change is None:
+                coverage.append(publication_change)
+            elif publication_change.work_item_id is None:
+                coverage[coverage.index(early_change)] = publication_change
         if native_changed and not any(reason.code == "fence_changed" and reason.source == "native" for reason in coverage):
             coverage.append(TeamSummaryCoverageReason(code="fence_changed", source="native"))
         if publication_error is not None:
@@ -706,9 +811,13 @@ class AgentTeamSummaryService:
         if valid_until <= datetime.now(timezone.utc):
             coverage.append(TeamSummaryCoverageReason(code="window_expired"))
         complete = not coverage
-        if publication is not None and complete:
-            publication.snapshot = published
-            publication.native = native_fence
+        if publication is not None:
+            if complete:
+                publication.snapshot = published
+                publication.native = native_fence
+            # A fresh observation can settle item progress churn. It cannot erase a decision-gate change.
+            publication.retry_source = (work_item_id is not None and bool(coverage) and
+                all(reason.code == "source_changed" and reason.work_item_id == work_item_id for reason in coverage))
         return AgentTeamSummaryResponse(preset_id=preset_id, description=final_team.description,
             parent_issue_url=final_team.parent_issue_url, checked_at=now, valid_until=valid_until,
             coverage_complete=complete, coverage_reason=coverage, hold_code=published_hold, attention=attention,
@@ -720,16 +829,17 @@ class AgentTeamSummaryService:
             next_actor_coverage_complete=complete and len(observations) == total, campaign=campaign)
 
     async def for_work_item(self, db, preset_id, work_item_id, *, force=None):
-        """Keep this item's CI warnings and relevant blockers over the same team observation."""
+        """Observe this item's progress and requests alongside the team decision gates."""
         tracked_items = select(GithubWorkItem.id, GithubWorkItem.scope_id, GithubWorkItem.issue_number).join(
             TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id).where(
                 TeamGithubScope.preset_id == preset_id)
         if (await db.execute(tracked_items.where(GithubWorkItem.id == work_item_id))).one_or_none() is None:
             return None
         if force is None:
-            result = await self.summary(db, preset_id)
+            result = await self.summary(db, preset_id, work_item_id=work_item_id)
         else:
-            result = await self._shared_summary(db, preset_id, force=force, source="work_item", verify_cached=True)
+            result = await self._shared_summary(db, preset_id, force=force, source="work_item",
+                                                work_item_id=work_item_id)
         if result is None:
             return None
         # A Leader-reported action can carry a tracked issue's identity before it carries the work item id.
@@ -746,6 +856,10 @@ class AgentTeamSummaryService:
         def relevant(row):
             return (row.work_item_id or bindings.get((row.scope_id, row.issue_number))) in (None, work_item_id)
 
+        # The issue-to-item binding read can wait after the observation has been published.
+        current_hold = hold_code()
+        if current_hold != result.hold_code:
+            result = _incomplete_summary(result, "source_changed", current_hold, scoped=True)
         updates = {
             "attention": [row for row in result.attention if relevant(row)],
             "human_actions": [row for row in result.human_actions if relevant(row)],
@@ -753,22 +867,12 @@ class AgentTeamSummaryService:
                 row for row in result.required_ci_unreadable if row.work_item_id == work_item_id
             ],
         }
-        # Binding an issue to a work item may await after the team observation. Preserve its timestamp
-        # and fail closed if the coverage expired or the hold changed while the bindings were read.
-        current_hold = hold_code()
-        hold_changed = current_hold != result.hold_code
-        window_expired = _utc(result.valid_until) <= datetime.now(timezone.utc)
-        if hold_changed or window_expired:
+        if _utc(result.valid_until) <= datetime.now(timezone.utc):
             coverage = list(result.coverage_reason)
-            existing_codes = {reason.code for reason in coverage}
-            if hold_changed and "source_changed" not in existing_codes:
-                coverage.append(TeamSummaryCoverageReason(code="source_changed"))
-            if window_expired and "window_expired" not in existing_codes:
+            if not any(reason.code == "window_expired" for reason in coverage):
                 coverage.append(TeamSummaryCoverageReason(code="window_expired"))
             updates.update(coverage_complete=False, coverage_reason=coverage,
                            next_actor_coverage_complete=False, waiting_input=None)
-            if current_hold is not None:
-                updates["hold_code"] = current_hold
         return result.model_copy(update=updates)
 
     async def needs_you(self, db, preset_id, *, scope_id=None, provider=None, force=None):

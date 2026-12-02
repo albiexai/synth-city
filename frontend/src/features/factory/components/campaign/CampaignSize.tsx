@@ -61,6 +61,22 @@ export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
               )}
             </div>
           </dl>
+          {!!size.pull_line_sizes?.length && (
+            <details className="text-sm">
+              <summary className="cursor-pointer font-medium">Pull request line counts</summary>
+              <ul className="mt-2 space-y-2">
+                {size.pull_line_sizes.map((pull) => (
+                  <li key={pull.artifact} className="wrap-anywhere">
+                    <a className="underline" href={`https://github.com/${pull.artifact}`}>{pull.artifact.replace("/pull/", "#")}</a>
+                    {" · "}{pull.counted_lines ?? "Unknown"} counted lines · {pull.all_lines ?? "unknown"} total
+                    {" · "}{pull.filtered
+                      ? `${pull.excluded_lines} lines excluded (generated, vendored or lock files)`
+                      : "Not filtered"}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
         </>
       )}
     </Section>

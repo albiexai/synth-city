@@ -45,7 +45,7 @@ export function CampaignCIPage() {
               No snapshot is available for this campaign: {reasonText(data.reason ?? "no_snapshot")}.
             </p>
           ) : (
-            <CampaignCIDetail ci={data.snapshot.ci} linked={linked} />
+            <CampaignCIDetail ci={data.snapshot.ci} linked={linked} team={data.campaign.team?.id ?? null} />
           ))}
           <Link className={`${anchor} text-sm`} to={back}>‹ Back to the campaign</Link>
         </>

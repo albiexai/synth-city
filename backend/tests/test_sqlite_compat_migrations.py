@@ -1219,16 +1219,46 @@ async def test_legacy_scope_defaults_preserve_custom_settings_on_repeat_migratio
             values = text("SELECT id, merge_check_wait_minutes, effort_extension_cap_minutes, "
                           "effort_extension_cap_percent, max_scope_amendments, max_scope_amendment_requests, "
                           "max_amendment_added_paths, max_companion_paths, "
-                          "continuation_allowed_reasons, verifier_roles FROM team_github_scopes")
+                          "continuation_allowed_reasons, verifier_roles, size_exclusion_globs FROM team_github_scopes")
             await _run_sqlite_compat_migrations(conn)
-            assert (await conn.execute(values)).one() == (1, 60, 30, 25, 3, 8, 16, 32, None, None)
+            assert (await conn.execute(values)).one() == (1, 60, 30, 25, 3, 8, 16, 32, None, None, "[]")
             await conn.execute(text("UPDATE team_github_scopes SET merge_check_wait_minutes=12, "
                                     "effort_extension_cap_minutes=7, effort_extension_cap_percent=10, "
                                     "max_scope_amendments=2, max_scope_amendment_requests=5, "
                                     "max_amendment_added_paths=0, max_companion_paths=12, "
-                                    "continuation_allowed_reasons='[]', verifier_roles='[\"verifier\"]'"))
+                                    "continuation_allowed_reasons='[]', verifier_roles='[\"verifier\"]', "
+                                    "size_exclusion_globs='[\"subprojects/**\"]'"))
             await _run_sqlite_compat_migrations(conn)
-            assert (await conn.execute(values)).one() == (1, 12, 7, 10, 2, 5, 0, 12, "[]", '["verifier"]')
+            assert (await conn.execute(values)).one() == (
+                1, 12, 7, 10, 2, 5, 0, 12, "[]", '["verifier"]', '["subprojects/**"]')
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_review_cause_migration_preserves_legacy_verdicts_and_snapshots_on_repeat():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("CREATE TABLE team_github_scopes (id INTEGER PRIMARY KEY)"))
+            await conn.execute(text("INSERT INTO team_github_scopes VALUES (1)"))
+            tables = ("github_head_reviews", "github_revision_reviews")
+            for table in tables:
+                await conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, "
+                                        "work_item_id INTEGER NOT NULL, verdict VARCHAR NOT NULL)"))
+                await conn.execute(text(f"INSERT INTO {table} VALUES (1, 7, 'changes_required')"))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == (None,)
+            await conn.execute(text("UPDATE team_github_scopes SET review_causes='[\"Test gap\"]'"))
+            for table in tables:
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                assert (await conn.execute(query)).one() == ("changes_required", None, None, None, None)
+                await conn.execute(text(f"UPDATE {table} SET cause='Test gap', cause_options='[\"Test gap\"]'"))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == ('["Test gap"]',)
+            for table in tables:
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                assert (await conn.execute(query)).one() == ("changes_required", "Test gap", '["Test gap"]', None, None)
     finally:
         await engine.dispose()
 

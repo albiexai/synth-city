@@ -488,6 +488,23 @@ Next) that the owner publishes. Only the current Leader may read it.
 - **No GitHub write.** The tool and the route write nothing to GitHub. The owner publishes the block, or the
   system-owned PR comment shows the generated summary.
 
+### Campaign feature design verdicts
+
+An independent verifier uses `synth_city_list_campaign_design_reviews` to find features whose tracked work has
+merged. The list includes the design reference, the integration branch, preview and seed instructions, and
+viewport widths. The verifier runs that repository's preview separately. If the repository provides no recipe,
+use its own instructions and describe the run in the verdict.
+
+`synth_city_record_campaign_design_verdict` records `matches`, `differs`, or `missing` for the exact integration
+commit it reviewed. Attach a stable HTTPS screenshot link for each viewport or an output link for a nonvisual
+review. List each difference with its element, severity and a short description. Share only evidence and
+descriptions that the campaign can safely publish.
+
+The repository poll creates a linked issue in the same campaign for each unresolved finding. A lost GitHub
+response leaves the finding uncertain until the poll can read the original issue. The Director can accept a
+specific finding with a reason through `POST /api/v1/agent-teams/campaign-design-findings/{finding_id}/accept`.
+An acceptance preserves any existing follow-up link.
+
 ### Set issue difficulty during triage
 
 Send `{"difficulty":"low"}` with any one of `low`, `medium`, or `high` to the route

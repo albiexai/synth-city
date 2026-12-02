@@ -290,8 +290,8 @@ async def test_pr_guard_ignores_other_items_and_keeps_team_coverage(db, world, c
                                   "valid_until": observed_at + timedelta(seconds=30),
                                   "human_actions": actions, "attention": attention})
 
-    async def summary(db, preset_id, *, publication):
-        publication.snapshot = await agent_team_summary_service._snapshot(db, preset_id)
+    async def summary(db, preset_id, *, publication, work_item_id=None):
+        publication.snapshot = await agent_team_summary_service._snapshot(db, preset_id, work_item_id=work_item_id)
         publication.native = {row[0]: row for row in await _team_inputs(db, preset_id, 256)}
         return full
 
@@ -316,7 +316,9 @@ async def test_pr_guard_ignores_other_items_and_keeps_team_coverage(db, world, c
     assert changed["checked_at"] == scoped["checked_at"]
     assert not changed["coverage_complete"]
     assert changed["remaining_work"]["state"] == "unknown"
-    assert "source_changed" in {reason["code"] for reason in changed["coverage_reason"]}
+    assert [(reason["code"], reason["work_item_id"]) for reason in changed["coverage_reason"]] == [
+        ("source_changed", items["i1"]),
+    ]
 
 
 @pytest.mark.asyncio
@@ -327,7 +329,8 @@ async def test_pr_guard_preserves_global_hold_waits_and_unknown_coverage(db, wor
                                   "valid_until": datetime.now(timezone.utc) + timedelta(seconds=30)})
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: "hold")
 
-    async def summary(db, preset_id):
+    async def summary(db, preset_id, *, work_item_id):
+        assert work_item_id == world.items["i1"]
         return full
 
     monkeypatch.setattr(service, "summary", summary)
@@ -361,8 +364,9 @@ async def test_pr_guard_explains_changes_during_action_binding(db, world, monkey
     original_execute = db.execute
     summary_returned = False
 
-    async def summary(db, preset_id):
+    async def summary(db, preset_id, *, work_item_id):
         nonlocal summary_returned
+        assert work_item_id == world.items["i1"]
         summary_returned = True
         return full
 

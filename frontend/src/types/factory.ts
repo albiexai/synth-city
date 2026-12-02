@@ -473,6 +473,53 @@ export type SnapshotCI = {
     quiet_queue_seconds: SnapshotMetric;
     loaded_queue_seconds: SnapshotMetric;
   };
+  suite_growth?: CampaignSuiteGrowth | null; // #1580: only a frozen or recomputed snapshot measures it
+};
+// #1580 part 4a: the growth of each repository's test suites from the campaign start to its end.
+export type SuiteCountUnit = "test_cases" | "test_definitions";
+export type SuiteCount = { value: number; unit: SuiteCountUnit; source: "report" | "check_output" | "source"; sha: string };
+export type SuiteGrowth = {
+  name: string;
+  workflow: string;
+  job: string;
+  required: boolean;
+  start: SuiteCount | null;
+  end: SuiteCount | null;
+  change: number | null;
+  change_percent: number | null;
+};
+export type SuiteGrowthTotal = {
+  unit: SuiteCountUnit;
+  start: number | null;
+  end: number | null;
+  change: number | null;
+  change_percent: number | null;
+  known_suites: number;
+  expected_suites: number;
+};
+export type PullGrowth = { url: string; net_tests: number };
+export type PullGrowthSummary = {
+  unit: SuiteCountUnit;
+  bands: Record<string, number> | null;
+  median: number | null;
+  top: PullGrowth[];
+  known_pulls: number;
+  expected_pulls: number;
+};
+export type RepositoryGrowth = {
+  repository: string;
+  suites: SuiteGrowth[];
+  size: SuiteGrowthTotal[];
+  pulls: PullGrowthSummary[];
+  unknown_reasons: string[];
+};
+export type CampaignSuiteGrowth = {
+  repositories: RepositoryGrowth[];
+  size: SuiteGrowthTotal[];
+  pulls: PullGrowthSummary[];
+  expected_repositories: number;
+  repositories_with_counts: number;
+  unknown_reasons: string[];
 };
 export type TimeWentGroup = "waiting" | "process" | "active";
 export type TimeWentStage = {
@@ -551,6 +598,14 @@ export type SnapshotSize = {
   unknown_prs: number;
   lines: SnapshotSizeMeasure;
   files: SnapshotSizeMeasure;
+  pull_line_sizes?: {
+    artifact: string;
+    all_lines: number | null;
+    counted_lines: number | null;
+    excluded_lines: number | null;
+    filtered: boolean;
+    reason: string | null;
+  }[] | null;
   team_size: number | null;
   team_size_basis: string;
   model_changes: number | null;
@@ -680,6 +735,7 @@ export type CampaignListResponse = {
   counts: { live: number; finished: number };
   hidden_unknown_repositories: number;
   finished_before_recording: number;
+  recording_began_at: string | null;
   has_more: boolean;
   next_cursor: string | null;
 };

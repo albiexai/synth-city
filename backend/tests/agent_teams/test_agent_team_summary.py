@@ -8,13 +8,14 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubBacklogCoordination,
+    GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace,
     MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.models.github_work_progress_schemas import GithubPublicationObservation, GithubWorkProgressResponse, GithubWorkRemainingView
@@ -479,6 +480,174 @@ async def test_request_arriving_during_the_summary_invalidates_quiet_coverage(db
     assert not result.coverage_complete
     assert [row.code for row in result.coverage_reason] == ["source_changed"]
     assert result.waiting_input is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_work_item_summary_stays_complete_during_unrelated_progress_writes(db, monkeypatch):
+    await db.execute(text("PRAGMA journal_mode=WAL"))
+    await db.commit()
+    team, _, (target, other) = await seed(db, ("dispatched", "dispatched"))
+    member = await bind_quiet_summary_member(db, team, monkeypatch, reason="native_event_stale")
+    target_id, other_id, member_id = target.id, other.id, member.id
+    other_nonce = other.dispatch_nonce
+    writer_sessions = async_sessionmaker(db.bind)
+    writes = []
+
+    async def write_progress(stage):
+        async with writer_sessions() as writer:
+            await writer.execute(update(GithubWorkItem).where(GithubWorkItem.id == other_id)
+                                 .values(updated_at=datetime.utcnow()))
+            if stage == "campaign":
+                request = request_for(member_id)
+                request.payload = {"work_item_id": other_id}
+                writer.add(request)
+                await writer.execute(update(GithubApprovalRequest).where(GithubApprovalRequest.work_item_id == other_id,
+                    GithubApprovalRequest.status == "pending").values(status="superseded"))
+                approval_round = writes.count("campaign") + 1
+                writer.add(GithubApprovalRequest(work_item_id=other_id, request_kind="initial_plan",
+                    dispatch_nonce=other_nonce, approval_round=approval_round, owner_member_id=member_id,
+                    leader_member_id=member_id, request_fingerprint=f"unrelated-approval-{approval_round}"))
+            await writer.commit()
+        writes.append(stage)
+
+    async def read_progress(db, item_id):
+        await write_progress("progress")
+        return progress(item_id)
+
+    native_inputs = activity._team_inputs
+
+    async def read_native(db, preset_id, max_rows=None, identity=None):
+        result = await native_inputs(db, preset_id, max_rows, identity=identity)
+        if identity is not None:
+            await write_progress("baseline")
+        return result
+
+    def idle(slot_id, provider, session_id, bindings, duplicate, now, *, provenance=None):
+        return AgentActivityObservation(slot_id=slot_id, state="idle", reason="turn_completed", observed_at=now)
+
+    class WritingCampaign:
+        async def summary(self, db, preset_id, actions, **kwargs):
+            await write_progress("campaign")
+            return await agent_team_campaign_service.summary(db, preset_id, actions, **kwargs)
+
+    monkeypatch.setattr(activity, "_team_inputs", read_native)
+    monkeypatch.setattr(activity, "_observe", idle)
+    summary, reads = service(monkeypatch, {target_id: read_progress}, campaign=WritingCampaign())
+    result = await summary.for_work_item(db, team.id, target_id)
+    assert result.coverage_complete, result.coverage_reason
+    assert result.supervisor_observation.unanswered_requests.complete
+    assert reads.calls == [target_id]
+    assert writes == ["baseline", "progress", "campaign"]
+
+    full = await summary.summary(db, team.id)
+    assert not full.coverage_complete
+    assert any(reason.code == "source_changed" for reason in full.coverage_reason)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["item_once", "item_repeated", "request_repeated", "decision_between_attempts"])
+async def test_work_item_summary_retries_only_within_the_scoped_source_limit(db, monkeypatch, scenario):
+    team, scope, (target,) = await seed(db)
+    item_id = target.id
+    scope_id = scope.id
+    recipient_id = None
+    writes = 0
+    if scenario == "request_repeated":
+        recipient = MailTeamMember(identity_key="scoped-request-recipient", repo_id="fixture", repo_path="/fixture",
+            repo_name="repo", display_name="Recipient", team_preset_id=team.id, team_slot_id=target.owner_slot_id)
+        db.add(recipient)
+        await db.commit()
+        recipient_id = recipient.id
+
+    async def read_progress(db, item_id):
+        nonlocal writes
+        if scenario != "request_repeated" and (not writes or scenario == "item_repeated"):
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
+                             .values(updated_at=datetime.utcnow()))
+            await db.commit()
+            writes += 1
+        return progress(item_id)
+
+    class RequestDuringPublication:
+        async def summary(self, db, preset_id, actions, **kwargs):
+            result = await agent_team_campaign_service.summary(db, preset_id, actions, **kwargs)
+            # The Mail read has already run, so only the publication fence sees this unanswered request.
+            request = request_for(recipient_id)
+            request.payload = {"work_item_id": item_id}
+            request.created_at = datetime.utcnow() - timedelta(days=1)
+            db.add(request)
+            await db.commit()
+            return result
+
+    campaign = RequestDuringPublication() if scenario == "request_repeated" else None
+    summary, reads = service(monkeypatch, {item_id: read_progress}, campaign=campaign)
+    if scenario == "decision_between_attempts":
+        observe = summary._observe_summary
+
+        async def observe_with_late_decision(*args, **kwargs):
+            result = await observe(*args, **kwargs)
+            if len(reads.calls) == 1:
+                # Both snapshots on the next attempt see the same decision. Compare with the first attempt too.
+                db.add(GithubBacklogCoordination(scope_id=scope_id, enabled=True, assessment_revision=1))
+                await db.commit()
+            return result
+
+        monkeypatch.setattr(summary, "_observe_summary", observe_with_late_decision)
+
+    result = await summary.for_work_item(db, team.id, item_id)
+    complete = scenario == "item_once"
+    repeated = scenario in {"item_repeated", "request_repeated"}
+    changed_item = None if scenario == "decision_between_attempts" else item_id
+    assert result.coverage_complete is complete
+    assert reads.calls == [item_id] * (3 if repeated else 2)
+    assert [(reason.code, reason.work_item_id) for reason in result.coverage_reason] == (
+        [] if complete else [("source_changed", changed_item)])
+    assert result.supervisor_observation.unanswered_requests.reason == (None if complete else "fence_changed")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["hold", "pause", "dispatch_action", "leader_assessment"])
+async def test_work_item_summary_fails_closed_on_a_late_team_decision_gate(db, monkeypatch, gate):
+    team, scope, (target, other) = await seed(db, ("dispatched", "dispatched"))
+    target_id, other_id, scope_id = target.id, other.id, scope.id
+    hold = None
+
+    class DecisionCampaign:
+        async def summary(self, db, preset_id, actions, **kwargs):
+            nonlocal hold
+            result = await agent_team_campaign_service.summary(db, preset_id, actions, **kwargs)
+            if gate == "hold":
+                hold = "hold"
+            elif gate == "leader_assessment":
+                db.add(GithubBacklogCoordination(scope_id=scope_id, enabled=True, assessment_revision=1))
+            elif gate == "dispatch_action":
+                item = await db.get(GithubWorkItem, other_id)
+                item.dispatch_status = "awaiting_human_review"
+                item.pr_number = 7
+            else:
+                item = await db.get(GithubWorkItem, other_id)
+                item.dispatch_status = "escalated"
+                item.escalation_reason = "owner_observation_pause"
+                now = datetime.utcnow()
+                db.add(GithubOwnerObservationPause(work_item_id=other_id, wait_key="fixture",
+                    authority_sha256="fixture", status="paused", deadline=now, paused_at=now,
+                    resume_deadline=now + timedelta(minutes=15)))
+            await db.commit()
+            return result
+
+    attention = Attention() if gate == "pause" else InspectionAttention()
+    summary, reads = service(monkeypatch, attention=attention, campaign=DecisionCampaign())
+    monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: hold)
+    result = await summary.for_work_item(db, team.id, target_id)
+    assert not result.coverage_complete
+    assert reads.calls == [target_id]
+    assert [(reason.code, reason.work_item_id) for reason in result.coverage_reason] == [("source_changed", None)]
+    assert result.hold_code == hold
+    assert result.waiting_input is None
+    assert result.supervisor_observation.unanswered_requests.reason == "fence_changed"
 
 
 @pytest.mark.invariant

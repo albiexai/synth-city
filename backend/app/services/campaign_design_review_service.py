@@ -1,0 +1,522 @@
+"""Integration-build design verdicts and their campaign follow-up evidence."""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from secrets import token_hex
+
+import httpx
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.database import (
+    AgentTeamPreset,
+    AgentTeamSlot,
+    Campaign,
+    CampaignDesignFinding,
+    CampaignDesignReview,
+    GithubWorkItem,
+    MailAgentSession,
+    MailTeamMember,
+    TeamGithubScope,
+)
+from app.models.schemas import (
+    DEFAULT_HEAD_VERIFIER_ROLES,
+    CampaignDesignVerdict,
+    GithubDesignReviewSettings,
+)
+from app.services import campaign_record_service as campaigns
+from app.services import factory_audit_service as audit
+from app.services.github_app_auth_service import (
+    GithubAppAuthError,
+    github_app_auth_service,
+)
+from app.services.github_approval_service import (
+    GithubApprovalError,
+    github_approval_service,
+    reviewer_role_matches,
+)
+from app.services.github_client import GithubClient, GithubClientResponseError
+from app.services.github_coordination_service import hold_code
+from app.services.github_rate_limit_service import GithubRateLimited
+
+logger = logging.getLogger(__name__)
+_SHA = re.compile(r"[0-9a-f]{40}")
+_REMOTE_ERRORS = (httpx.HTTPError, GithubClientResponseError, GithubAppAuthError, GithubRateLimited)
+_DEFAULT_ROLES = (*DEFAULT_HEAD_VERIFIER_ROLES, "design-verifier")
+
+
+class DesignReviewError(ValueError):
+    def __init__(self, code: str, status: int = 409):
+        super().__init__(code)
+        self.code = code
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Feature:
+    issue_number: int
+    digest: str
+    reference: dict
+    deliveries: list[dict]
+    ready: bool
+
+
+@dataclass(frozen=True)
+class ScopeObservation:
+    campaign_id: int
+    scope_key: str
+    owner: str
+    repo: str
+    integration_ref: str
+    preview: dict
+    issue_numbers: frozenset[int]
+    auth_mode: str
+    installation_id: int | None
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _settings(scope: TeamGithubScope) -> dict:
+    settings = GithubDesignReviewSettings.model_validate(scope.design_review or {})
+    return settings.model_dump(include={"preview_command", "seed_command", "viewports"}, mode="json")
+
+
+def _integration_ref(scope: TeamGithubScope) -> str:
+    return scope.base_ref.removeprefix("origin/")
+
+
+async def _scope_context(
+    db: AsyncSession, scope_id: int,
+) -> tuple[TeamGithubScope, Campaign, str] | None:
+    if hold_code():
+        return None
+    scope = await db.get(TeamGithubScope, scope_id, populate_existing=True)
+    if scope is None or not scope.enabled:
+        return None
+    team = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
+    if team is None or team.dispatch_paused:
+        return None
+    campaign = await campaigns.current(db, scope.preset_id)
+    scope_key = await audit.current_context_key(db, "scope", scope_id)
+    if campaign is None or scope_key is None:
+        return None
+    return scope, campaign, scope_key
+
+
+def _snapshot_scope(scope: TeamGithubScope, campaign: Campaign, scope_key: str) -> ScopeObservation:
+    return ScopeObservation(campaign.id, scope_key, scope.repo_owner, scope.repo_name,
+                            _integration_ref(scope), _settings(scope), frozenset(),
+                            scope.github_auth_mode, scope.github_app_installation_id)
+
+
+async def _observe_scope(
+    db: AsyncSession, scope: TeamGithubScope, campaign: Campaign, scope_key: str, client: GithubClient,
+) -> ScopeObservation | None:
+    observed = _snapshot_scope(scope, campaign, scope_key)
+    membership = await campaigns.members(db, campaign, client)
+    full_repo = f"{observed.owner}/{observed.repo}"
+    if membership.unavailable or not any(row.repo == full_repo and row.complete for row in membership.repositories):
+        return None
+    numbers = frozenset(row.issue_number for row in membership.members if row.repo == full_repo)
+    return replace(observed, issue_numbers=numbers)
+
+
+def _reference(item: GithubWorkItem) -> dict | None:
+    ref = item.design_reference
+    if not isinstance(ref, dict):
+        return None
+    kind, value = ref.get("kind"), ref.get("value")
+    number, url = ref.get("source_issue_number"), ref.get("source_issue_url")
+    if (kind not in {"url", "text"} or not isinstance(value, str) or not value
+            or type(number) is not int or number < 1 or not isinstance(url, str)):
+        return None
+    return {"kind": kind, "value": value, "source_issue_number": number, "source_issue_url": url}
+
+
+async def _features(db: AsyncSession, scope_id: int, observation: ScopeObservation) -> dict[int, Feature] | None:
+    items = (await db.scalars(select(GithubWorkItem).where(
+        GithubWorkItem.scope_id == scope_id, GithubWorkItem.milestone_replaced_at.is_(None),
+    ).order_by(GithubWorkItem.issue_number, GithubWorkItem.id).execution_options(populate_existing=True))).all()
+    groups: dict[int, list[tuple[GithubWorkItem, dict]]] = defaultdict(list)
+    for item in items:
+        if item.issue_number not in observation.issue_numbers:
+            continue
+        if not item.design_reference_observed:
+            # An unreadable reference could name any feature's shared source.
+            return None
+        if item.design_reference is not None:
+            reference = _reference(item)
+            if reference is None:
+                return None
+            groups[reference["source_issue_number"]].append((item, reference))
+
+    features = {}
+    for number, group in groups.items():
+        reference = group[0][1]
+        if any(other != reference for _, other in group):
+            return None
+        ready = all(item.dispatch_status == "merged" and item.pr_number is not None for item, _ in group)
+        deliveries = [
+            {"work_item_id": item.id, "issue_number": item.issue_number, "pr_number": item.pr_number,
+             "head_sha": item.last_verified_sha, "owner_slot_id": item.owner_slot_id}
+            for item, _ in group
+        ]
+        identity = [reference, deliveries, observation.integration_ref, observation.preview]
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        features[number] = Feature(number, digest, reference, deliveries, ready)
+    return features
+
+
+async def _lock_scope(db: AsyncSession, scope_id: int, observed: ScopeObservation) -> TeamGithubScope:
+    locked = await db.scalar(update(TeamGithubScope).where(
+        TeamGithubScope.id == scope_id, TeamGithubScope.enabled.is_(True),
+    ).values(updated_at=TeamGithubScope.updated_at).returning(TeamGithubScope.id)
+      .execution_options(synchronize_session=False))
+    context = await _scope_context(db, scope_id) if locked == scope_id else None
+    if context is not None:
+        scope, campaign, scope_key = context
+        identity = (campaign.id, scope_key, scope.repo_owner, scope.repo_name, _integration_ref(scope),
+                    _settings(scope), scope.github_auth_mode, scope.github_app_installation_id)
+        if identity == (observed.campaign_id, observed.scope_key, observed.owner, observed.repo,
+                        observed.integration_ref, observed.preview, observed.auth_mode, observed.installation_id):
+            return scope
+    raise DesignReviewError("design_review_context_changed")
+
+
+async def observe_features(db: AsyncSession, scope_id: int, client: GithubClient) -> dict[int, Feature] | None:
+    """Read live feature identity and readiness without changing reviews or publishing issues."""
+    context = await _scope_context(db, scope_id)
+    if context is None:
+        return None
+    scope, campaign, scope_key = context
+    observed = await _observe_scope(db, scope, campaign, scope_key, client)
+    return await _features(db, scope_id, observed) if observed is not None else None
+
+
+async def reconcile_scope(db: AsyncSession, scope_id: int, client: GithubClient) -> None:
+    """Open durable reviews and publish their pending follow-ups during the repository poll."""
+    context = await _scope_context(db, scope_id)
+    if context is None:
+        return
+    scope, campaign, scope_key = context
+    has_design = await db.scalar(select(GithubWorkItem.id).where(
+        GithubWorkItem.scope_id == scope_id, GithubWorkItem.design_reference_observed.is_(True),
+        GithubWorkItem.design_reference.is_not(None), GithubWorkItem.milestone_replaced_at.is_(None),
+    ).limit(1))
+    if has_design is None:
+        return
+    observed = await _observe_scope(db, scope, campaign, scope_key, client)
+    if observed is None:
+        return
+    await db.commit()
+    async with db.begin():
+        await _lock_scope(db, scope_id, observed)
+        features = await _features(db, scope_id, observed)
+        existing = set(await db.scalars(select(CampaignDesignReview.feature_digest).where(
+            CampaignDesignReview.campaign_id == campaign.id, CampaignDesignReview.scope_context_key == scope_key,
+        )))
+        for feature in (features or {}).values():
+            if not feature.ready or feature.digest in existing:
+                continue
+            db.add(CampaignDesignReview(
+                campaign_id=campaign.id, scope_id=scope_id, scope_context_key=scope_key,
+                repo_owner=observed.owner, repo_name=observed.repo, source_issue_number=feature.issue_number,
+                feature_digest=feature.digest, reference=feature.reference, deliveries=feature.deliveries,
+                integration_ref=observed.integration_ref, preview=observed.preview,
+            ))
+    await _publish_followups(db, scope_id, observed, campaign.selector, client)
+
+
+async def _reviewer(
+    db: AsyncSession, session: MailAgentSession, scope: TeamGithubScope, owner_slots: set[int],
+) -> bool:
+    if session.team_slot_id is None or session.team_preset_id != scope.preset_id:
+        return False
+    binding = (session.member_id, session.team_slot_id, session.team_preset_id, session.capability_token_hash,
+               session.bound_pane_pid, session.bound_pane_proc_start)
+    current = (await db.execute(select(
+        MailAgentSession.member_id, MailAgentSession.team_slot_id, MailAgentSession.team_preset_id,
+        MailAgentSession.capability_token_hash, MailAgentSession.bound_pane_pid, MailAgentSession.bound_pane_proc_start,
+    ).where(MailAgentSession.id == session.id, MailAgentSession.closed_at.is_(None),
+            MailAgentSession.mailbox_status != "offline"))).one_or_none()
+    if current is None or tuple(current) != binding:
+        return False
+    roles = _DEFAULT_ROLES if scope.verifier_roles is None else scope.verifier_roles
+    slot_id = await db.scalar(select(AgentTeamSlot.id).join(
+        AgentTeamPreset, AgentTeamPreset.id == AgentTeamSlot.preset_id,
+    ).where(
+        AgentTeamSlot.id == session.team_slot_id, AgentTeamSlot.preset_id == scope.preset_id,
+        AgentTeamSlot.enabled.is_(True), reviewer_role_matches(roles),
+        AgentTeamPreset.leader_slot_id.is_distinct_from(AgentTeamSlot.id),
+    ))
+    if slot_id is None or slot_id in owner_slots:
+        return False
+    member = (await db.execute(select(MailTeamMember.id, MailTeamMember.participant_kind).where(
+        MailTeamMember.team_slot_id == slot_id, MailTeamMember.team_preset_id == scope.preset_id,
+    ).order_by(MailTeamMember.updated_at.desc(), MailTeamMember.id.desc()).limit(1))).one_or_none()
+    return member is not None and (member.id, member.participant_kind) == (session.member_id, "team_slot")
+
+
+def _owners(review: CampaignDesignReview) -> set[int]:
+    return {entry["owner_slot_id"] for entry in review.deliveries if entry["owner_slot_id"] is not None}
+
+
+async def _integration_head(scope: TeamGithubScope, ref: str, client: GithubClient) -> str:
+    try:
+        token = await github_approval_service.github_read_token(scope)
+        result = await client.get_ref(scope.repo_owner, scope.repo_name, ref, token=token)
+    except (*_REMOTE_ERRORS, GithubApprovalError):
+        raise DesignReviewError("design_integration_head_unavailable") from None
+    ref_object = result.get("object") if isinstance(result, dict) else None
+    sha = ref_object.get("sha") if isinstance(ref_object, dict) else None
+    if (not isinstance(result, dict) or result.get("ref") != f"refs/heads/{ref}"
+            or not isinstance(ref_object, dict) or ref_object.get("type") != "commit"
+            or not isinstance(sha, str) or not _SHA.fullmatch(sha)):
+        raise DesignReviewError("design_integration_head_unavailable")
+    return sha
+
+
+def _review_data(review: CampaignDesignReview) -> dict:
+    return {key: getattr(review, key) for key in (
+        "id", "campaign_id", "repo_owner", "repo_name", "source_issue_number", "reference",
+        "deliveries", "feature_digest", "integration_ref", "preview", "opened_at", "verdict", "reviewed_head_sha",
+        "reviewer_member_id", "reviewed_at", "run_notes", "evidence",
+    )}
+
+
+def _finding_data(finding: CampaignDesignFinding) -> dict:
+    return {key: getattr(finding, key) for key in (
+        "id", "review_id", "element", "kind", "severity", "detail", "publication", "followup_issue_number",
+        "followup_issue_url", "accepted_at", "accepted_by", "acceptance_reason",
+    )}
+
+
+async def review_evidence(db: AsyncSession, campaign_id: int) -> list[dict]:
+    """Durable evidence for campaign finish consumers, including earlier decisions and their findings."""
+    reviews = (await db.scalars(select(CampaignDesignReview).where(
+        CampaignDesignReview.campaign_id == campaign_id,
+    ).order_by(CampaignDesignReview.id).execution_options(populate_existing=True))).all()
+    findings = (await db.scalars(select(CampaignDesignFinding).join(CampaignDesignReview).where(
+        CampaignDesignReview.campaign_id == campaign_id,
+    ).order_by(CampaignDesignFinding.position).execution_options(populate_existing=True))).all()
+    by_review = defaultdict(list)
+    for finding in findings:
+        by_review[finding.review_id].append(_finding_data(finding))
+    return [_review_data(review) | {"findings": by_review[review.id]} for review in reviews]
+
+
+async def list_reviews(db: AsyncSession, session: MailAgentSession) -> list[dict]:
+    if session.team_preset_id is None:
+        raise DesignReviewError("design_reviewer_required", 403)
+    campaign = await campaigns.current(db, session.team_preset_id)
+    if campaign is None:
+        return []
+    entries = (await db.scalars(select(CampaignDesignReview).where(
+        CampaignDesignReview.campaign_id == campaign.id,
+    ).order_by(CampaignDesignReview.id.desc()))).all()
+    result = []
+    seen = set()
+    for review in entries:
+        identity = (review.scope_context_key, review.source_issue_number)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        context = await _scope_context(db, review.scope_id)
+        if context is None:
+            continue
+        scope, live_campaign, scope_key = context
+        if (live_campaign.id, scope_key) == (campaign.id, review.scope_context_key) and await _reviewer(
+            db, session, scope, _owners(review),
+        ):
+            result.append(_review_data(review))
+    return result
+
+
+async def record_verdict(
+    db: AsyncSession, review_id: int, session: MailAgentSession, request: CampaignDesignVerdict, client: GithubClient,
+) -> dict:
+    review = await db.get(CampaignDesignReview, review_id, populate_existing=True) if 0 < review_id < 2**63 else None
+    if review is None:
+        raise DesignReviewError("design_review_not_found", 404)
+    context = await _scope_context(db, review.scope_id)
+    if context is None:
+        raise DesignReviewError("design_review_context_changed")
+    scope, campaign, scope_key = context
+    if not await _reviewer(db, session, scope, _owners(review)):
+        raise DesignReviewError("design_reviewer_required", 403)
+    if (campaign.id, scope_key) != (review.campaign_id, review.scope_context_key):
+        raise DesignReviewError("design_review_context_changed")
+    expected = set(review.preview["viewports"])
+    supplied = {evidence.viewport for evidence in request.evidence if evidence.viewport is not None}
+    if expected != supplied:
+        raise DesignReviewError("design_evidence_viewports_mismatch", 422)
+    if await _same_verdict(db, review, session.member_id, request):
+        return _review_data(review)
+    if review.verdict is not None:
+        raise DesignReviewError("design_verdict_already_recorded")
+    observation = await _observe_scope(db, scope, campaign, scope_key, client)
+    if observation is None:
+        raise DesignReviewError("design_membership_unavailable")
+    if request.head_sha != await _integration_head(scope, observation.integration_ref, client):
+        raise DesignReviewError("design_integration_head_changed")
+    await db.commit()
+    async with db.begin():
+        scope = await _lock_scope(db, review.scope_id, observation)
+        features = await _features(db, scope.id, observation)
+        feature = (features or {}).get(review.source_issue_number)
+        if feature is None or not feature.ready or feature.digest != review.feature_digest:
+            raise DesignReviewError("design_review_context_changed")
+        if not await _reviewer(db, session, scope, _owners(review)):
+            raise DesignReviewError("design_reviewer_required", 403)
+        await db.refresh(review)
+        if review.verdict is not None:
+            if await _same_verdict(db, review, session.member_id, request):
+                return _review_data(review)
+            raise DesignReviewError("design_verdict_already_recorded")
+        review.verdict = request.verdict
+        review.reviewed_head_sha = request.head_sha
+        review.reviewer_member_id = session.member_id
+        review.reviewed_at = _now()
+        review.run_notes = request.run_notes
+        review.evidence = [entry.model_dump(mode="json") for entry in request.evidence]
+        for position, finding in enumerate(request.findings):
+            db.add(CampaignDesignFinding(
+                review_id=review.id, position=position, marker=f"<!-- synth-city:design-finding:{token_hex(24)} -->",
+                **finding.model_dump(),
+            ))
+    return _review_data(review)
+
+
+async def _same_verdict(
+    db: AsyncSession, review: CampaignDesignReview, member_id: int, request: CampaignDesignVerdict,
+) -> bool:
+    if (review.reviewer_member_id, review.verdict, review.reviewed_head_sha, review.run_notes, review.evidence) != (
+        member_id, request.verdict, request.head_sha, request.run_notes,
+        [entry.model_dump(mode="json") for entry in request.evidence],
+    ):
+        return False
+    findings = (await db.scalars(select(CampaignDesignFinding).where(
+        CampaignDesignFinding.review_id == review.id,
+    ).order_by(CampaignDesignFinding.position))).all()
+    keys = ("element", "kind", "severity", "detail")
+    return [{key: getattr(row, key) for key in keys} for row in findings] == [
+        entry.model_dump() for entry in request.findings
+    ]
+
+
+async def accept_finding(db: AsyncSession, finding_id: int, reason: str, actor: dict) -> dict:
+    if actor.get("actor_kind") != "operator" or actor.get("via") == "mail_tool":
+        raise DesignReviewError("design_acceptance_director_required", 403)
+    if not reason.strip():
+        raise DesignReviewError("design_acceptance_reason_required", 422)
+    finding = await db.get(CampaignDesignFinding, finding_id, populate_existing=True) if 0 < finding_id < 2**63 else None
+    if finding is None:
+        raise DesignReviewError("design_finding_not_found", 404)
+    review = await db.get(CampaignDesignReview, finding.review_id)
+    if review is None:
+        raise DesignReviewError("design_review_context_changed")
+    context = await _scope_context(db, review.scope_id)
+    if context is None:
+        raise DesignReviewError("design_review_context_changed")
+    scope, campaign, scope_key = context
+    if (campaign.id, scope_key) != (review.campaign_id, review.scope_context_key):
+        raise DesignReviewError("design_review_context_changed")
+    await _lock_scope(db, scope.id, _snapshot_scope(scope, campaign, scope_key))
+    accepted_id = await db.scalar(update(CampaignDesignFinding).where(
+        CampaignDesignFinding.id == finding_id, CampaignDesignFinding.accepted_at.is_(None),
+    ).values(accepted_at=_now(), accepted_by=actor["actor_reference"], acceptance_reason=reason)
+      .returning(CampaignDesignFinding.id).execution_options(synchronize_session=False))
+    await db.refresh(finding)
+    if accepted_id is None and (finding.accepted_by, finding.acceptance_reason) != (actor["actor_reference"], reason):
+        raise DesignReviewError("design_finding_already_accepted")
+    await db.commit()
+    return _finding_data(finding)
+
+
+async def _destination(
+    client: GithubClient, owner: str, repo: str, selector: str,
+) -> tuple[list[str], int | None, list[dict]]:
+    kind, value = campaigns.parse_selector(selector)
+    if kind == "label":
+        return [value], None, await client.list_label_issues(owner, repo, value)
+    milestones = [row for row in await client.list_milestones(owner, repo) if row["title"] == value]
+    if len(milestones) != 1:
+        raise DesignReviewError("design_followup_milestone_unavailable")
+    milestone = milestones[0]["number"]
+    return [], milestone, await client.list_milestone_issues(owner, repo, milestone)
+
+
+def _issue_matches(issue: dict, owner: str, repo: str, marker: str) -> bool:
+    number, body = issue.get("number"), issue.get("body")
+    return (type(number) is int and number > 0
+            and issue.get("html_url") == f"https://github.com/{owner}/{repo}/issues/{number}"
+            and isinstance(body, str) and body.partition("\n")[0] == marker)
+
+
+async def _publish_followups(
+    db: AsyncSession, scope_id: int, observed: ScopeObservation, selector: str, client: GithubClient,
+) -> None:
+    outstanding = (await db.execute(select(CampaignDesignFinding, CampaignDesignReview.source_issue_number)
+        .join(CampaignDesignReview).where(
+            CampaignDesignReview.campaign_id == observed.campaign_id,
+            CampaignDesignReview.scope_context_key == observed.scope_key,
+            CampaignDesignFinding.publication != "linked",
+            (CampaignDesignFinding.accepted_at.is_(None) | (CampaignDesignFinding.publication == "uncertain")),
+        ).order_by(CampaignDesignFinding.id))).all()
+    if not outstanding:
+        return
+    labels, milestone, issues = await _destination(client, observed.owner, observed.repo, selector)
+    for finding, source in outstanding:
+        matches = [issue for issue in issues if _issue_matches(issue, observed.owner, observed.repo, finding.marker)]
+        if len(matches) == 1:
+            await _link_issue(db, finding, matches[0])
+            continue
+        if matches or finding.publication != "pending":
+            continue
+        token = None
+        if observed.auth_mode == "app":
+            if observed.installation_id is None:
+                raise DesignReviewError("design_followup_token_unavailable")
+            # This existing token profile grants repository issue writes only.
+            token = await github_app_auth_service.mint_repository_token(
+                observed.installation_id, observed.owner, observed.repo,
+                purpose="issue_difficulty", cache_subject="campaign_design_followup",
+            )
+        await _lock_scope(db, scope_id, observed)
+        claimed = await db.scalar(update(CampaignDesignFinding).where(
+            CampaignDesignFinding.id == finding.id, CampaignDesignFinding.publication == "pending",
+            CampaignDesignFinding.accepted_at.is_(None),
+        ).values(publication="uncertain").returning(CampaignDesignFinding.id)
+          .execution_options(synchronize_session=False))
+        await db.commit()
+        if claimed is None:
+            continue
+        title = f"Design {finding.kind} — {finding.element}".splitlines()[0][:240]
+        body = (f"{finding.marker}\n\nDesign review follow-up for #{source}.\n\n"
+                f"## {finding.element}\n\nSeverity is {finding.severity}.\n\n{finding.detail}")
+        try:
+            issue = await client.create_issue(
+                observed.owner, observed.repo, title=title, body=body, labels=labels, milestone=milestone, token=token,
+            )
+        except _REMOTE_ERRORS as error:
+            logger.warning("design_followup_create_uncertain finding_id=%s error_type=%s",
+                           finding.id, type(error).__name__)
+            continue
+        if _issue_matches(issue, observed.owner, observed.repo, finding.marker):
+            await _link_issue(db, finding, issue)
+
+
+async def _link_issue(db: AsyncSession, finding: CampaignDesignFinding, issue: dict) -> None:
+    await db.execute(update(CampaignDesignFinding).where(
+        CampaignDesignFinding.id == finding.id, CampaignDesignFinding.publication != "linked",
+    ).values(publication="linked", followup_issue_number=issue["number"], followup_issue_url=issue["html_url"])
+      .execution_options(synchronize_session=False))
+    await db.commit()
