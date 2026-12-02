@@ -594,6 +594,31 @@ async def test_a_cache_hit_reports_rate_limit_coverage_that_became_incomplete(db
     assert second.friction.rate_limited_time == rate
 
 
+@pytest.mark.parametrize("late, seconds, reasons, coverage", [
+    (True, 120.0, ["before_recording"], "partial"),
+    (True, None, ["before_recording", "rate_limit_history_incomplete"], "unavailable"),
+    (False, 120.0, [], "full"),
+    (False, None, ["rate_limit_history_incomplete"], "partial"),
+])
+async def test_the_rate_limit_time_is_read_once_from_the_recording_or_the_campaign_start(
+        monkeypatch, late, seconds, reasons, coverage):
+    """#1946: one read of the rate-limit time, from the recording start when recording began inside the campaign,
+    else from the campaign start, with each case's own reasons and coverage."""
+    asked = []
+
+    async def rate_limit_time(session, since, until):
+        asked.append(since)
+        return SimpleNamespace(seconds=seconds, sample_count=3)
+
+    monkeypatch.setattr(snapshots, "campaign_rate_limit_time", rate_limit_time)
+    recording = T0 + timedelta(days=2) if late else T0 - timedelta(days=1)
+    entry = SimpleNamespace(measure="rate_limit_windows", started_at=recording, covered=not late,
+                            reason=snapshots.BEFORE_RECORDING if late else None)
+    sample = await snapshots._rate_limited(None, [entry], T0, AS_OF)
+    assert asked == [(recording if late else T0).replace(tzinfo=UTC)]
+    assert (sample.value, sample.sample_count, sample.unknown_reasons, sample.coverage) == (seconds, 3, reasons, coverage)
+
+
 @pytest.mark.invariant
 async def test_a_frozen_snapshot_is_never_rewritten(tmp_path, monkeypatch):
     # Scenario: a repeated finish, then two simultaneous first finishes on a second session of that variant's own file,
