@@ -384,6 +384,22 @@ describe('status tiles', () => { // invariant
     expect(within(finished).getByText('13')).not.toHaveClass('text-muted-foreground')
   })
 
+  // #1799: the grid follows the tile count, so no tile is alone in a row. Below md an odd last tile spans both columns.
+  it.each([
+    ['five tiles', 0, 'xl:grid-cols-5', true],
+    ['six tiles, with Unknown', 2, 'xl:grid-cols-6', false],
+  ])('leaves no single tile in a row with %s', async (_name, unknown, xl, spans) => {
+    serve({ presets: [], summaries: {}, overview: overviewWith({}, counts({ unknown })) })
+    await open()
+    const tiles = screen.getAllByRole('link', { name: /^(Needs attention|In progress|Needs review|Queued|Finished|Unknown)/ })
+    expect(tiles).toHaveLength(unknown ? 6 : 5)
+    expect(tiles[0].parentElement).toHaveClass('grid-cols-2', 'md:grid-cols-3', xl)
+    const last = tiles[tiles.length - 1]
+    if (spans) expect(last).toHaveClass('col-span-2', 'md:col-span-1')
+    else expect(last).not.toHaveClass('col-span-2')
+    for (const tile of tiles.slice(0, -1)) expect(tile).not.toHaveClass('col-span-2')
+  })
+
   it('shows Unknown when it is above zero', async () => {
     serve({ presets: [], summaries: {}, overview: overviewWith({}, counts({ unknown: 2 })) })
     await open()
