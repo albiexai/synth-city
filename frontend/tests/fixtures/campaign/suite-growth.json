@@ -137,10 +137,24 @@
       "median": 0,
       "top": [
        {
-        "url": "https://github.com/albiexai/synth-city/pull/1560",
+        "url": "https://github.com/albiexai/synth-city/pull/1301",
         "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 14,
+        "changed_lines": null
+       },
+       {
+        "url": "https://github.com/albiexai/synth-city/pull/1302",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "previous_base_sha": "0000000000000000000000000000000000000000",
+        "net_tests": 9,
+        "changed_lines": null
+       },
+       {
+        "url": "https://github.com/albiexai/synth-city/pull/1303",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "previous_base_sha": "0000000000000000000000000000000000000000",
+        "net_tests": 6,
         "changed_lines": null
        }
       ],
@@ -153,9 +167,9 @@
       "unit": "test_definitions",
       "bands": {
        "below 0": 2,
-       "0": 61,
-       "1–5": 38,
-       "6–20": 17,
+       "0": 53,
+       "1–5": 32,
+       "6–20": 15,
        "over 20": 6
       },
       "median": 1,
@@ -169,35 +183,35 @@
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1432",
-        "merge_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 48,
         "changed_lines": null
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1511",
-        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 41,
         "changed_lines": null
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1390",
-        "merge_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 37,
         "changed_lines": null
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1477",
-        "merge_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 33,
         "changed_lines": null
        }
       ],
       "net_tests_per_100_lines": null,
-      "known_pulls": 124,
+      "known_pulls": 108,
       "expected_pulls": 124,
       "pulls_with_changed_lines": 0
      }
@@ -239,10 +253,24 @@
     "median": 0,
     "top": [
      {
-      "url": "https://github.com/albiexai/synth-city/pull/1560",
+      "url": "https://github.com/albiexai/synth-city/pull/1301",
       "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 14,
+      "changed_lines": null
+     },
+     {
+      "url": "https://github.com/albiexai/synth-city/pull/1302",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "previous_base_sha": "0000000000000000000000000000000000000000",
+      "net_tests": 9,
+      "changed_lines": null
+     },
+     {
+      "url": "https://github.com/albiexai/synth-city/pull/1303",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "previous_base_sha": "0000000000000000000000000000000000000000",
+      "net_tests": 6,
       "changed_lines": null
      }
     ],
@@ -255,9 +283,9 @@
     "unit": "test_definitions",
     "bands": {
      "below 0": 2,
-     "0": 61,
-     "1–5": 38,
-     "6–20": 17,
+     "0": 53,
+     "1–5": 32,
+     "6–20": 15,
      "over 20": 6
     },
     "median": 1,
@@ -271,35 +299,35 @@
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1432",
-      "merge_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 48,
       "changed_lines": null
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1511",
-      "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 41,
       "changed_lines": null
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1390",
-      "merge_sha": "dddddddddddddddddddddddddddddddddddddddd",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 37,
       "changed_lines": null
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1477",
-      "merge_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 33,
       "changed_lines": null
      }
     ],
     "net_tests_per_100_lines": null,
-    "known_pulls": 124,
+    "known_pulls": 108,
     "expected_pulls": 124,
     "pulls_with_changed_lines": 0
    }
@@ -408,8 +436,8 @@
       "unit": "test_cases",
       "bands": {
        "below 0": 0,
-       "0": 3,
-       "1–5": 2,
+       "0": 2,
+       "1–5": 1,
        "6–20": 1,
        "over 20": 0
       },
@@ -417,28 +445,21 @@
       "top": [
        {
         "url": "https://github.com/acme/robot-native/pull/88",
-        "merge_sha": "ffffffffffffffffffffffffffffffffffffffff",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 12,
         "changed_lines": null
        },
        {
         "url": "https://github.com/acme/robot-native/pull/71",
-        "merge_sha": "ffffffffffffffffffffffffffffffffffffffff",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 4,
-        "changed_lines": null
-       },
-       {
-        "url": "https://github.com/acme/robot-native/pull/90",
-        "merge_sha": "ffffffffffffffffffffffffffffffffffffffff",
-        "previous_base_sha": "0000000000000000000000000000000000000000",
-        "net_tests": 2,
         "changed_lines": null
        }
       ],
       "net_tests_per_100_lines": null,
-      "known_pulls": 6,
+      "known_pulls": 4,
       "expected_pulls": 6,
       "pulls_with_changed_lines": 0
      },
@@ -446,23 +467,23 @@
       "unit": "test_definitions",
       "bands": {
        "below 0": 0,
-       "0": 3,
-       "1–5": 2,
+       "0": 1,
+       "1–5": 0,
        "6–20": 1,
        "over 20": 0
       },
-      "median": 1,
+      "median": 5,
       "top": [
        {
-        "url": "https://github.com/acme/robot-native/pull/88",
-        "merge_sha": "ffffffffffffffffffffffffffffffffffffffff",
+        "url": "https://github.com/acme/robot-native/pull/95",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
-        "net_tests": 12,
+        "net_tests": 9,
         "changed_lines": null
        }
       ],
       "net_tests_per_100_lines": null,
-      "known_pulls": 6,
+      "known_pulls": 2,
       "expected_pulls": 6,
       "pulls_with_changed_lines": 0
      }
@@ -496,8 +517,8 @@
     "unit": "test_cases",
     "bands": {
      "below 0": 0,
-     "0": 3,
-     "1–5": 2,
+     "0": 2,
+     "1–5": 1,
      "6–20": 1,
      "over 20": 0
     },
@@ -505,28 +526,21 @@
     "top": [
      {
       "url": "https://github.com/acme/robot-native/pull/88",
-      "merge_sha": "ffffffffffffffffffffffffffffffffffffffff",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 12,
       "changed_lines": null
      },
      {
       "url": "https://github.com/acme/robot-native/pull/71",
-      "merge_sha": "ffffffffffffffffffffffffffffffffffffffff",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 4,
-      "changed_lines": null
-     },
-     {
-      "url": "https://github.com/acme/robot-native/pull/90",
-      "merge_sha": "ffffffffffffffffffffffffffffffffffffffff",
-      "previous_base_sha": "0000000000000000000000000000000000000000",
-      "net_tests": 2,
       "changed_lines": null
      }
     ],
     "net_tests_per_100_lines": null,
-    "known_pulls": 6,
+    "known_pulls": 4,
     "expected_pulls": 6,
     "pulls_with_changed_lines": 0
    },
@@ -534,23 +548,23 @@
     "unit": "test_definitions",
     "bands": {
      "below 0": 0,
-     "0": 3,
-     "1–5": 2,
+     "0": 1,
+     "1–5": 0,
      "6–20": 1,
      "over 20": 0
     },
-    "median": 1,
+    "median": 5,
     "top": [
      {
-      "url": "https://github.com/acme/robot-native/pull/88",
-      "merge_sha": "ffffffffffffffffffffffffffffffffffffffff",
+      "url": "https://github.com/acme/robot-native/pull/95",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
-      "net_tests": 12,
+      "net_tests": 9,
       "changed_lines": null
      }
     ],
     "net_tests_per_100_lines": null,
-    "known_pulls": 6,
+    "known_pulls": 2,
     "expected_pulls": 6,
     "pulls_with_changed_lines": 0
    }
@@ -699,10 +713,24 @@
       "median": 0,
       "top": [
        {
-        "url": "https://github.com/albiexai/synth-city/pull/1560",
+        "url": "https://github.com/albiexai/synth-city/pull/1301",
         "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 14,
+        "changed_lines": null
+       },
+       {
+        "url": "https://github.com/albiexai/synth-city/pull/1302",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "previous_base_sha": "0000000000000000000000000000000000000000",
+        "net_tests": 9,
+        "changed_lines": null
+       },
+       {
+        "url": "https://github.com/albiexai/synth-city/pull/1303",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "previous_base_sha": "0000000000000000000000000000000000000000",
+        "net_tests": 6,
         "changed_lines": null
        }
       ],
@@ -715,9 +743,9 @@
       "unit": "test_definitions",
       "bands": {
        "below 0": 2,
-       "0": 61,
-       "1–5": 38,
-       "6–20": 17,
+       "0": 53,
+       "1–5": 32,
+       "6–20": 15,
        "over 20": 6
       },
       "median": 1,
@@ -731,35 +759,35 @@
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1432",
-        "merge_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 48,
         "changed_lines": null
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1511",
-        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 41,
         "changed_lines": null
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1390",
-        "merge_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 37,
         "changed_lines": null
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1477",
-        "merge_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "previous_base_sha": "0000000000000000000000000000000000000000",
         "net_tests": 33,
         "changed_lines": null
        }
       ],
       "net_tests_per_100_lines": null,
-      "known_pulls": 124,
+      "known_pulls": 108,
       "expected_pulls": 124,
       "pulls_with_changed_lines": 0
      }
@@ -814,10 +842,24 @@
     "median": 0,
     "top": [
      {
-      "url": "https://github.com/albiexai/synth-city/pull/1560",
+      "url": "https://github.com/albiexai/synth-city/pull/1301",
       "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 14,
+      "changed_lines": null
+     },
+     {
+      "url": "https://github.com/albiexai/synth-city/pull/1302",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "previous_base_sha": "0000000000000000000000000000000000000000",
+      "net_tests": 9,
+      "changed_lines": null
+     },
+     {
+      "url": "https://github.com/albiexai/synth-city/pull/1303",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "previous_base_sha": "0000000000000000000000000000000000000000",
+      "net_tests": 6,
       "changed_lines": null
      }
     ],
@@ -830,9 +872,9 @@
     "unit": "test_definitions",
     "bands": {
      "below 0": 2,
-     "0": 61,
-     "1–5": 38,
-     "6–20": 17,
+     "0": 53,
+     "1–5": 32,
+     "6–20": 15,
      "over 20": 6
     },
     "median": 1,
@@ -846,39 +888,127 @@
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1432",
-      "merge_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 48,
       "changed_lines": null
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1511",
-      "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 41,
       "changed_lines": null
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1390",
-      "merge_sha": "dddddddddddddddddddddddddddddddddddddddd",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 37,
       "changed_lines": null
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1477",
-      "merge_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "previous_base_sha": "0000000000000000000000000000000000000000",
       "net_tests": 33,
       "changed_lines": null
      }
     ],
     "net_tests_per_100_lines": null,
-    "known_pulls": 124,
+    "known_pulls": 108,
     "expected_pulls": 124,
     "pulls_with_changed_lines": 0
    }
   ],
+  "daily": [],
+  "expected_repositories": 2,
+  "repositories_with_counts": 1,
+  "unknown_merge_attribution": 0,
+  "unknown_reasons": []
+ },
+ "partial": {
+  "repositories": [
+   {
+    "repository": "albiexai/partial",
+    "branch": "release/v4.4",
+    "start_sha": "1111111111111111111111111111111111111111",
+    "end_sha": "2222222222222222222222222222222222222222",
+    "suites": [
+     {
+      "name": "backend (pytest)",
+      "workflow": "CI",
+      "job": "Full backend regression tests",
+      "required": true,
+      "start": {
+       "value": 4360,
+       "unit": "test_definitions",
+       "source": "source",
+       "sha": "1111111111111111111111111111111111111111"
+      },
+      "end": null,
+      "change": null,
+      "change_percent": null,
+      "first_two_days": {
+       "median_seconds": null,
+       "p85_seconds": null,
+       "n": 0,
+       "unknown": 0
+      },
+      "last_two_days": {
+       "median_seconds": null,
+       "p85_seconds": null,
+       "n": 0,
+       "unknown": 0
+      }
+     }
+    ],
+    "size": [
+     {
+      "unit": "test_cases",
+      "start": null,
+      "end": null,
+      "change": null,
+      "change_percent": null,
+      "known_suites": 0,
+      "expected_suites": 1
+     },
+     {
+      "unit": "test_definitions",
+      "start": null,
+      "end": null,
+      "change": null,
+      "change_percent": null,
+      "known_suites": 0,
+      "expected_suites": 1
+     }
+    ],
+    "pulls": [],
+    "daily": [],
+    "unknown_reasons": []
+   }
+  ],
+  "size": [
+   {
+    "unit": "test_cases",
+    "start": null,
+    "end": null,
+    "change": null,
+    "change_percent": null,
+    "known_suites": 0,
+    "expected_suites": 1
+   },
+   {
+    "unit": "test_definitions",
+    "start": null,
+    "end": null,
+    "change": null,
+    "change_percent": null,
+    "known_suites": 0,
+    "expected_suites": 1
+   }
+  ],
+  "pulls": [],
   "daily": [],
   "expected_repositories": 2,
   "repositories_with_counts": 1,

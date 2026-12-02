@@ -164,7 +164,7 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
         {lessons}
         <CampaignCI ci={snapshot.ci} detail={ciPage} />
         {/* A pinned snapshot has no page of its own: its recorded detail follows the summary, from the pinned snapshot. */}
-        {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline />}
+        {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline team={teamId ?? null} />}
         <CampaignFriction friction={snapshot.friction} />
         {asks}
       </Panel>

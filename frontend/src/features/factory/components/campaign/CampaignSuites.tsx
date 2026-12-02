@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 import type {
-  CampaignSuiteGrowth, PullGrowthSummary, RepositoryGrowth, RepositoryListResponse, SuiteCount, SuiteCountUnit, SuiteGrowth,
-  SuiteGrowthTotal,
+  CampaignSuiteGrowth, PullGrowthSummary, RepositoryGrowth, RepositoryListResponse, RepositoryProjection, SuiteCount, SuiteCountUnit,
+  SuiteGrowth, SuiteGrowthTotal,
 } from "@/types/factory";
 import { useObservation } from "../../reads";
 import { anchor } from "../styles";
@@ -31,23 +31,42 @@ function Range({ start, end, change, changePercent, unit }: {
   );
 }
 
+function End({ label, count }: { label: string; count: SuiteCount | null }) {
+  return (
+    <p>
+      {label} {count === null ? <span className="font-semibold">Unknown</span> : (
+        <>
+          <span className="font-semibold">{number.format(count.value)} {UNIT[count.unit]}</span>
+          <span className="block text-xs text-muted-foreground">{SOURCE[count.source]}</span>
+        </>
+      )}
+    </p>
+  );
+}
+
 function SuiteRow({ suite }: { suite: SuiteGrowth }) {
   const { start, end } = suite;
-  const unit = (end ?? start)?.unit;
   const comparable = start !== null && end !== null && start.unit === end.unit;
   return (
     <li className="space-y-1 border-t pt-2 text-sm wrap-anywhere">
       <h5 className="font-semibold">{suite.name}</h5>
       <p className="text-xs text-muted-foreground">{suite.workflow} · {suite.job}{suite.required ? " · required" : ""}</p>
-      <p>
-        <Range start={comparable ? start.value : null} end={comparable ? end.value : null} change={comparable ? suite.change : null}
-          changePercent={suite.change_percent} unit={comparable ? unit : undefined} />
-      </p>
-      <p className="text-xs text-muted-foreground">
-        {comparable
-          ? start.source === end.source ? SOURCE[end.source] : `start ${SOURCE[start.source]} · end ${SOURCE[end.source]}`
-          : "Unknown · the start and the end are not counted the same way"}
-      </p>
+      {comparable ? (
+        <>
+          <p><Range start={start.value} end={end.value} change={suite.change} changePercent={suite.change_percent} unit={start.unit} /></p>
+          <p className="text-xs text-muted-foreground">
+            {start.source === end.source ? SOURCE[end.source] : `start ${SOURCE[start.source]} · end ${SOURCE[end.source]}`}
+          </p>
+        </>
+      ) : (
+        <>
+          <End label="Start" count={start} />
+          <End label="End" count={end} />
+          <p className="text-xs text-muted-foreground">
+            Unknown change · {start !== null && end !== null ? "the start and the end are not counted the same way" : "one end is not recorded"}
+          </p>
+        </>
+      )}
     </li>
   );
 }
@@ -79,14 +98,27 @@ function Pulls({ summary }: { summary: PullGrowthSummary }) {
   );
 }
 
-function SettingsLink({ repository }: { repository: string }) {
-  const options = useObservation<RepositoryListResponse>("factory/repositories?limit=100");
-  const [owner, name] = repository.toLowerCase().split("/");
-  const scope = (options.data?.repositories ?? []).find((row) => row.github.owner.toLowerCase() === owner && row.github.name.toLowerCase() === name);
-  return scope ? <Link className={`${anchor} text-sm`} to={`/repositories/${scope.scope_id}`}>Open the scope settings of {repository} ›</Link> : null;
+const PAGE = (team: number) => `factory/repositories?limit=100&team_id=${team}`;
+const sameRepository = (row: RepositoryProjection, repository: string) =>
+  `${row.github.owner}/${row.github.name}`.toLowerCase() === repository.toLowerCase();
+
+/** Reads the campaign team's repository list page by page. The link is shown only when exactly one of its scopes has this owner and name. */
+function SettingsLink({ repository, team, cursor = null, found = [] }: { repository: string; team: number | null; cursor?: string | null; found?: number[] }) {
+  const page = useObservation<RepositoryListResponse>(team === null ? null : cursor ? `${PAGE(team)}&cursor=${encodeURIComponent(cursor)}` : PAGE(team), false);
+  if (team === null) return <p className="text-xs text-muted-foreground">The campaign's team is not known here, so there is no settings link.</p>;
+  if (!page.data) return page.error ? <p className="text-xs text-muted-foreground">The repository list could not be read, so there is no settings link.</p> : null;
+  const scopes = [...found, ...page.data.repositories.filter((row) => sameRepository(row, repository)).map((row) => row.scope_id)];
+  if (page.data.has_more && page.data.next_cursor) return <SettingsLink repository={repository} team={team} cursor={page.data.next_cursor} found={scopes} />;
+  const ids = [...new Set(scopes)];
+  if (ids.length === 1) return <Link className={`${anchor} text-sm`} to={`/repositories/${ids[0]}`}>Open the scope settings of {repository} ›</Link>;
+  return (
+    <p className="text-xs text-muted-foreground">
+      {ids.length === 0 ? "The campaign's team has no scope for this repository." : "More than one scope of the campaign's team has this repository. Open it from Repositories."}
+    </p>
+  );
 }
 
-function Repository({ row }: { row: RepositoryGrowth }) {
+function Repository({ row, team }: { row: RepositoryGrowth; team: number | null }) {
   const unconfigured = row.unknown_reasons.includes("suites_not_configured");
   const other = row.unknown_reasons.filter((reason) => reason !== "suites_not_configured");
   return (
@@ -95,10 +127,11 @@ function Repository({ row }: { row: RepositoryGrowth }) {
       {unconfigured ? (
         <div className="space-y-1">
           <p className="text-sm">Suites not configured</p>
-          <SettingsLink repository={row.repository} />
+          <SettingsLink repository={row.repository} team={team} />
         </div>
       ) : (
         <>
+          <Totals label="Repository total" totals={row.size} />
           {row.suites.length === 0
             ? <p className="text-sm text-muted-foreground">Unknown · no suite size is recorded.</p>
             : <ul className="space-y-2" aria-label={`Suites of ${row.repository}`}>{row.suites.map((suite) => <SuiteRow key={`${suite.name}/${suite.job}`} suite={suite} />)}</ul>}
@@ -122,8 +155,22 @@ function Total({ total }: { total: SuiteGrowthTotal }) {
   );
 }
 
-export function CampaignSuites({ growth }: { growth?: CampaignSuiteGrowth | null }) {
-  const totals = (growth?.size ?? []).filter((total) => total.known_suites > 0);
+function Totals({ label, totals, children }: { label: string; totals: SuiteGrowthTotal[]; children?: React.ReactNode }) {
+  const known = totals.filter((total) => total.known_suites > 0);
+  return (
+    <div role="group" aria-label={label} className="space-y-1">
+      <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {known.length === 0
+          ? <p className="text-sm text-muted-foreground">Unknown · no suite size is recorded.</p>
+          : known.map((total) => <Total key={total.unit} total={total} />)}
+      </dl>
+      {children}
+    </div>
+  );
+}
+
+/** ``team`` is the campaign's team id, or null when the team was retired. It picks the scope that a settings link opens. */
+export function CampaignSuites({ growth, team }: { growth?: CampaignSuiteGrowth | null; team: number | null }) {
   return (
     <section aria-label="Test growth" className="space-y-3">
       <h4 className="text-sm font-semibold">Test growth</h4>
@@ -131,17 +178,12 @@ export function CampaignSuites({ growth }: { growth?: CampaignSuiteGrowth | null
         <p className="text-sm text-muted-foreground">Unknown · test growth is measured when the snapshot is frozen.</p>
       ) : (
         <>
-          <div role="group" aria-label="Campaign total" className="space-y-1">
-            <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {totals.length === 0
-                ? <p className="text-sm text-muted-foreground">Unknown · no suite size is recorded.</p>
-                : totals.map((total) => <Total key={total.unit} total={total} />)}
-            </dl>
+          <Totals label="Campaign total" totals={growth.size}>
             <p className="text-xs text-muted-foreground">
               {growth.repositories_with_counts} of {growth.expected_repositories} repositories have counts
             </p>
-          </div>
-          {growth.repositories.map((row) => <Repository key={row.repository} row={row} />)}
+          </Totals>
+          {growth.repositories.map((row) => <Repository key={row.repository} row={row} team={team} />)}
         </>
       )}
     </section>

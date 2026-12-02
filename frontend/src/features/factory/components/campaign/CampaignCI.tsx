@@ -241,7 +241,7 @@ export function CampaignCI({ ci, detail }: { ci?: SnapshotCI | null; detail?: st
 }
 
 /** The per-check CI detail, on its own page. ``linked`` is the required check that a bottleneck card pointed to. */
-export function CampaignCIDetail({ ci, linked, inline = false }: { ci?: SnapshotCI | null; linked?: string | null; inline?: boolean }) {
+export function CampaignCIDetail({ ci, linked, inline = false, team = null }: { ci?: SnapshotCI | null; linked?: string | null; inline?: boolean; team?: number | null }) {
   // ``inline``: a pinned snapshot has no page of its own, so its detail follows the summary on the same page.
   return (
     <Section id={inline ? "campaign-ci-detail" : "campaign-ci"} title={inline ? "CI checks" : "CI"} surface="detail"
@@ -258,7 +258,7 @@ export function CampaignCIDetail({ ci, linked, inline = false }: { ci?: Snapshot
               <SnapshotSample label="Median queue with three or more PRs" sample={ci.queue_under_load.loaded_queue_seconds} />
             </dl>
           </div>
-          <CampaignSuites growth={ci.suite_growth} />
+          <CampaignSuites growth={ci.suite_growth} team={team} />
           <CheckTimings checks={ci.required_checks} required coverage={ci.observed_checks.coverage} linked={linked} />
           <CheckTimings checks={ci.non_required_checks} required={false} coverage={ci.observed_checks.coverage} />
           <div className="space-y-2">
