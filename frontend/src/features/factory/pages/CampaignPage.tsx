@@ -136,7 +136,7 @@ function recordingNote(snapshot: CampaignSnapshot): string | null {
 /** One tab's sections. The other tabs stay mounted and hidden, so a disclosure, a selection or an open dialog keeps its
  * state when you change tab. ``all`` (a pinned snapshot) shows every panel. */
 const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab | "all"; children: ReactNode }) => (
-  <div className={show === "all" || show === name ? "flex min-w-0 flex-col gap-7" : "hidden"} data-tab={name}>{children}</div>
+  <div className={show === "all" || show === name ? "flex min-w-0 flex-col gap-6" : "hidden"} data-tab={name}>{children}</div>
 );
 
 function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, ciPage, tab = "all", asks, atTop }: {
