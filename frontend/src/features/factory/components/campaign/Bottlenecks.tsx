@@ -6,7 +6,7 @@ import { actorEvidence, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
-import { ASK_ROLE, bottleneckStageLabel, stageName } from "./campaignFormat";
+import { ASK_ROLE, bottleneckStageLabel, reviewEvidence, stageName } from "./campaignFormat";
 import { Coverage, UnrankedBottleneck } from "./CampaignMeasures";
 import { Section } from "./SectionShell";
 import { reasonsText, Unknown } from "./campaignReasons";
@@ -73,18 +73,20 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
   ].join("\n");
 }
 
-function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, repository, isNew, onAsk, supervisor = false, verifiers, pinned, labels }: {
+function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, repository, isNew, onAsk, supervisor = false, verifiers, pinned, labels, reviewText }: {
   rank: number; campaignId: number; repository: string | null; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
   teamId: number | null; isNew: boolean; onAsk?: BottleneckAsk; supervisor?: boolean; verifiers: Verifier[]; pinned: boolean;
   labels?: ActorLabels;
+  reviewText?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);
   // The text is made from the card as it is now, so a refresh cannot leave stale evidence in the box.
   const body = evidence(rank, stage, window, minShare, minItems, labels);
+  const clipboardBody = reviewText ? `${body}\n\n${reviewText}` : body;
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(body);
+      await navigator.clipboard.writeText(clipboardBody);
       setCopied(true);
       setManual(false);
     } catch {
@@ -140,7 +142,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, rep
         ))}
       </div>
       {manual && (
-        <textarea readOnly aria-label="Evidence to copy" value={body} rows={9} onFocus={(event) => event.currentTarget.select()}
+        <textarea readOnly aria-label="Evidence to copy" value={clipboardBody} rows={9} onFocus={(event) => event.currentTarget.select()}
           className="w-full rounded border bg-background p-2 font-mono text-xs" />
       )}
     </article>
@@ -152,6 +154,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, repository = null, o
   onAsk?: BottleneckAsk; supervisor?: boolean; verifiers?: Verifier[]; pinned?: boolean;
 }) {
   const section = snapshot.bottlenecks ?? null;
+  const reviewText = snapshot.reviews ? reviewEvidence(snapshot.reviews) : undefined;
   const labels = snapshot.actor_labels;
   const window = section?.whole_campaign ?? null;
   // The stage that the Director saw last time, read once for this view. A change shows only on a complete read.
@@ -186,7 +189,7 @@ export function Bottlenecks({ snapshot, campaignId, teamId, repository = null, o
                 {window.stages.slice(0, SHOWN).map((stage, index) => (
                   <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
                     minItems={section.minimum_items} teamId={teamId} campaignId={campaignId} repository={repository} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
-                    supervisor={supervisor} verifiers={verifiers} pinned={pinned} labels={labels} />
+                    supervisor={supervisor} verifiers={verifiers} pinned={pinned} labels={labels} reviewText={reviewText} />
                 ))}
               </div>
               {window.stages.length > SHOWN && (
