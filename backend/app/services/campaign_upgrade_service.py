@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.models.database import (
@@ -56,16 +56,14 @@ async def install(db) -> int:
     except IntegrityError:  # another process installed it first
         await db.rollback()
         return 0
+    # #1659 (SIMP-07): the SQL filter holds the whole rule, an empty value counting as none, so no team is read again
     teams = (await db.scalars(select(AgentTeamPreset.id).where(or_(
-        AgentTeamPreset.backlog_milestone.is_not(None), AgentTeamPreset.parent_issue_url.is_not(None),
+        and_(AgentTeamPreset.backlog_milestone.is_not(None), AgentTeamPreset.backlog_milestone != ""),
+        and_(AgentTeamPreset.parent_issue_url.is_not(None), AgentTeamPreset.parent_issue_url != ""),
     )).order_by(AgentTeamPreset.id))).all()
     count = 0
     for preset_id in teams:
-        team = await db.get(AgentTeamPreset, preset_id)
-        if not (team.backlog_milestone or team.parent_issue_url):
-            continue
-        key = await audit.current_context_key(db, "team", preset_id) or await audit.context_key_for(
-            db, "team", preset_id)
+        key = await audit.context_key_for(db, "team", preset_id)  # it reuses the current key first
         if await db.scalar(select(Campaign.id).where(Campaign.team_context_key == key,
                                                      Campaign.status.in_(campaigns.OPEN_STATUSES))) is not None:
             continue
@@ -180,7 +178,8 @@ async def _first_admission(db, key: str, members: set[tuple[str, int]]) -> datet
         .join(GithubWorkItem, GithubWorkItem.scope_id == TeamGithubScope.id)
         .join(FactoryContextKey, (FactoryContextKey.key_kind == "team")
               & (FactoryContextKey.numeric_id == TeamGithubScope.preset_id)
-              & (FactoryContextKey.context_key == key) & FactoryContextKey.retired_at.is_(None)))).all()
+              & (FactoryContextKey.context_key == key) & FactoryContextKey.retired_at.is_(None))
+        .where(GithubWorkItem.issue_number.in_({number for _, number in members})))).all()  # #1659 (SIMP-07)
     admitted = [row.created_at for row in rows if (f"{row.repo_owner}/{row.repo_name}", row.issue_number) in members]
     return min(admitted) if admitted else None
 

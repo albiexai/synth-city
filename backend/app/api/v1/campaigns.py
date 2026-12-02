@@ -1,4 +1,5 @@
 """#1243: the Director's campaign actions. Director only: the operator key over the UI or the operator API."""
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -33,6 +34,15 @@ _STATUS = {"campaign_not_found": 404, "campaign_team_not_found": 404,
            "campaign_not_active": 409, "campaign_start_changed": 409, "campaign_already_active": 409,
            "campaign_selector_invalid": 422, "campaign_start_invalid": 422,
            "campaign_start_in_future": 422, "campaign_finish_deadline_invalid": 422}
+
+
+@contextmanager
+def _campaign_errors():
+    """#1659 (DUP-09): a campaign service error is the same HTTP error on every route that raises it plainly."""
+    try:
+        yield
+    except campaigns.CampaignError as error:
+        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
 
 
 class CampaignCreateRequest(BaseModel):
@@ -70,10 +80,8 @@ async def start_campaign(preset_id: int, request: CampaignCreateRequest,
     if started > now.replace(tzinfo=None):
         raise HTTPException(422, "campaign_start_in_future")
     actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
-    try:
+    with _campaign_errors():
         campaign = await campaigns.start(db, preset_id, request.selector, started_at=started_at, actor=actor)
-    except campaigns.CampaignError as error:
-        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
     return {"campaign_id": campaign.id, "preset_id": campaign.preset_id, "selector": campaign.selector,
             "status": campaign.status, "started_at": campaign.started_at}
 
@@ -86,11 +94,9 @@ async def adjust_campaign_start(preset_id: int, request: CampaignStartUpdate,
     if not 0 < preset_id < 2**63:
         raise HTTPException(404, "campaign_not_found")
     actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
-    try:
+    with _campaign_errors():
         campaign = await campaigns.adjust_start(db, preset_id, started_at=request.started_at,
                                                 expected_started_at=request.expected_started_at, actor=actor)
-    except campaigns.CampaignError as error:
-        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
     return {"campaign_id": campaign.id, "preset_id": campaign.preset_id, "selector": campaign.selector,
             "status": campaign.status, "started_at": campaign.started_at}
 
@@ -105,10 +111,8 @@ class CampaignFinishTimeLimit(BaseModel):
 
 @router.get("/campaigns/{campaign_id}/finish", dependencies=[Depends(require_director_action())])
 async def preview_campaign_finish(campaign_id: int, db: AsyncSession = Depends(get_db)):
-    try:
+    with _campaign_errors():
         return await finish.preview(db, campaign_id, github_client)
-    except campaigns.CampaignError as error:
-        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
 
 
 @router.patch("/campaigns/{campaign_id}/finish/time-limit", dependencies=[Depends(require_director_action())])
@@ -116,20 +120,16 @@ async def update_campaign_finish_time_limit(campaign_id: int, request: CampaignF
                                            context: dict = Depends(operator_write_context),
                                            db: AsyncSession = Depends(get_db)):
     actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
-    try:
+    with _campaign_errors():
         return await finish.set_time_limit(db, campaign_id, duration_seconds=request.duration_seconds, actor=actor)
-    except campaigns.CampaignError as error:
-        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
 
 
 @router.post("/campaigns/{campaign_id}/finish/freeze-now", dependencies=[Depends(require_director_action())])
 async def freeze_campaign_now(campaign_id: int, context: dict = Depends(operator_write_context),
                               db: AsyncSession = Depends(get_db)):
     actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
-    try:
+    with _campaign_errors():
         return await finish.freeze(db, campaign_id, actor=actor)
-    except campaigns.CampaignError as error:
-        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
 
 
 @router.post("/campaigns/{campaign_id}/finish", dependencies=[Depends(require_director_action("FINISH"))])
@@ -160,10 +160,8 @@ async def recompute_campaign_snapshot(campaign_id: int, context: dict = Depends(
     if campaign.status != "finished":
         raise HTTPException(409, "campaign_snapshot_not_frozen")
     actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
-    try:
+    with _campaign_errors():
         await snapshots.recompute(db, campaign, github_client, actor=actor)
-    except campaigns.CampaignError as error:
-        raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
     return Response(status_code=204)
 
 
