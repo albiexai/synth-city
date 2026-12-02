@@ -199,8 +199,20 @@ async def test_global_work_order_and_cursor(factory_client, factory_store, order
             await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == ids[offset]).values(
                 dispatch_priority=priority, updated_at=NOW.replace(tzinfo=None) + timedelta(days=offset == 0)))
         await db.commit()
+    if order == "status":
+        # A split parent is escalated but displays as split (#1904); status sort must follow the display.
+        before = await get_ok(factory_client, "work-items", team_id=team, category="attention", limit=100)
+        parent = before["items"][0]["item"]
+        async with factory_store.maker() as db:
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == parent["id"]).values(
+                attention_disposition={"kind": "split", "part_issue_numbers": [parent["issue_number"] + 1000,
+                                                                               parent["issue_number"] + 1001],
+                                       "reason": "test split"}))
+            await db.commit()
     baseline = await get_ok(factory_client, "work-items", team_id=team, limit=100)
     original = baseline["items"]  # already in descending updated_at, id order
+    if order == "status":
+        assert any(row["category"] == "split" for row in original)
     rank = [*projection.BOARD_STATUS_ORDER, "unknown"]
     expected = sorted(original, key=lambda row: row["item"].get("dispatch_priority", 10000)
                       if order == "priority" else rank.index(row["category"]))
