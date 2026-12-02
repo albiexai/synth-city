@@ -11,7 +11,7 @@ from datetime import timedelta
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, update
+from sqlalchemy import delete, event, update
 
 from app.database import get_db
 from app.main import app
@@ -93,6 +93,37 @@ async def test_a_frozen_snapshot_beats_a_live_one(db, world):
     row = (await _list(db)).campaigns[0]
     assert row.source.kind == "frozen"
     assert _by_repo(row) == {"o/a1": (2, None), "o/a2": (1, None)}
+
+
+async def test_the_list_transfers_only_the_latest_final_snapshot(db, world):
+    campaign = await _start(db, world.team)
+    snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
+    payload = snapshot.model_dump(mode="json")
+    # Older data can have unused entries after the two measures this view reads.
+    payload["metrics"].append(None)
+    for version, offset, purpose in ((-1, 2, "ask"), (1, 1, "final"), (2, 0, "final")):
+        db.add(CampaignSnapshot(campaign_id=campaign.id, version=version, purpose=purpose, created_by="operator",
+                                calculation_version=snapshot.calculation_version,
+                                payload={**payload, "as_of": (AS_OF + timedelta(days=offset)).isoformat()}))
+    await db.commit()
+    statements = []
+
+    def observe_statement(_conn, _cursor, statement, params, _context, _executemany):
+        if "FROM campaign_snapshots" in statement:
+            statements.append((statement, params))
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", observe_statement)
+    try:
+        row, = (await _list(db)).campaigns
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_statement)
+    assert (row.source.kind, row.source.as_of) == ("frozen", AS_OF)
+    (statement, params), = statements
+    async with db.bind.connect() as connection:
+        result = await connection.exec_driver_sql(statement, params)
+        assert result.keys() == ["campaign_id", "payload", "created_at"]
+        assert len(result.all()) == 1
 
 
 async def test_a_repository_that_could_not_be_read_has_no_count_and_its_reason(db, world):

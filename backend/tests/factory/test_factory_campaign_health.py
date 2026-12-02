@@ -1,7 +1,7 @@
 """#1256: the read-only health route behind the Overview campaign health block."""
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import httpx
@@ -12,6 +12,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.database import get_db
 from app.main import app
 from app.models.database import CampaignSnapshot, GithubWorkItem
+from app.models.schemas import FactoryMetricSample
+from app.services.campaign_cost_service import CampaignCost, UnattributedCost
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from tests.agent_teams.test_campaign_record import db, world  # noqa: F401  (fixtures)
@@ -96,6 +98,50 @@ async def test_a_live_campaign_reports_item_time_the_window_and_an_unrecorded_co
                             "unknown_members": [], "prices_as_of": None, "reasons": ["cost_not_recorded"]}
     assert (data["bottleneck"]["label"], data["bottleneck"]["window"]) == ("Last 4 hours", "last_four_hours")
     assert data["item_time_reason"] is None and data["bottleneck_reason"] is None
+
+
+async def test_live_health_and_list_project_only_the_fields_they_expose(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    cutoff = CUTOFF.replace(tzinfo=timezone(timedelta(hours=2)))
+    snapshot = _snapshot(
+        campaign, actor_labels={"member:57": "Fixture reviewer"},
+        repositories=[
+            snapshots.SnapshotRepository(repo="o/a1", issues=7, complete=True),
+            snapshots.SnapshotRepository(repo="o/a2", issues=None, complete=False, cutoff_gaps=["cutoff_gap"]),
+        ],
+        cost=CampaignCost(value_usd=5.75, coverage="partial", members_total=2, members_known=1,
+                          unattributed=UnattributedCost(events=2, value_usd=0.25, reasons=["fixture_gap"])),
+    ).model_copy(update={"as_of": cutoff, "metrics": [
+        FactoryMetricSample(name="merged", counting_unit="issue", value=3,
+                            coverage="partial", unknown_count=1, unknown_reasons=["delivery_history_missing"]),
+        FactoryMetricSample(name="issues_in_scope", counting_unit="issue", value=7),
+        FactoryMetricSample(name="merged", counting_unit="issue", value=99),
+    ]})
+
+    def refuse_snapshot_dump(*_args, **_kwargs):
+        raise AssertionError("Poll projections must not dump the full live snapshot")
+
+    monkeypatch.setattr(snapshots, "read_live_snapshot", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(snapshots, "cached_snapshot", lambda _id: snapshot)
+    monkeypatch.setattr(snapshots.Snapshot, "model_dump", refuse_snapshot_dump)
+    health = await client.get(f"{PATH}/{campaign.id}/health")
+    listed = await client.get(PATH)
+    assert health.status_code == listed.status_code == 200
+    data = health.json()
+    assert data["as_of"] == cutoff.isoformat()
+    assert data["item_time"] == snapshot.item_time.model_dump(mode="json")
+    assert data["bottleneck"] == snapshot.bottlenecks.last_four_hours.model_dump(mode="json")
+    assert data["actor_labels"] == snapshot.actor_labels
+    assert data["cost"] == {"value_usd": 5.75, "coverage": "partial", "members_total": 2, "members_known": 1,
+                            "unknown_members": [], "prices_as_of": None, "reasons": [],
+                            "unattributed": {"events": 2, "value_usd": 0.25, "reasons": ["fixture_gap"]}}
+    row, = listed.json()["campaigns"]
+    assert row["source"] == {"kind": "live", "as_of": (CUTOFF - timedelta(hours=2)).isoformat(), "frozen_at": None}
+    assert row["merged"] == {"value": 3, "reason": None, "coverage": "partial", "unknown_count": 1,
+                             "reasons": ["delivery_history_missing"]}
+    assert row["in_scope"]["value"] == 7
+    assert row["repositories"] == [{"repo": "o/a1", "issues": 7, "reason": None},
+                                   {"repo": "o/a2", "issues": None, "reason": "cutoff_gap"}]
 
 
 async def test_snapshot_isolation_drains_a_detached_build_before_the_next_route_read(db, world, client, monkeypatch):

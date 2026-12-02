@@ -13,8 +13,9 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ValidationError
+from sqlalchemy import select
 
-from app.models.database import Campaign
+from app.models.database import Campaign, CampaignSnapshot
 from app.services import campaign_snapshot_service as snapshots
 from app.services.campaign_cost_service import HealthCost, HealthCostWithUnattributed
 from app.services.retro_bottleneck_service import BottleneckWindow
@@ -55,15 +56,24 @@ def _section(model, payload: dict | None, key: str, missing: str):
         return None, f"{key}_invalid"
 
 
-async def campaign_health(db, campaign: Campaign, client) -> CampaignHealthResponse:
-    if campaign.status == "finished":
-        stored = await snapshots.latest(db, campaign.id)
-        payload = stored.payload if stored is not None else None
-        source = "frozen" if stored is not None else "unavailable"
+def _live_health(campaign_id: int, snapshot: snapshots.Snapshot) -> CampaignHealthResponse:
+    cost = snapshot.cost
+    if cost is None:
+        headline = HealthCost(reasons=["cost_not_recorded"])
     else:
-        snapshot = await snapshots.read_live_snapshot(db, campaign, client)
-        payload = snapshot.model_dump(mode="json") if snapshot is not None else None
-        source = "live" if snapshot is not None else "building"
+        fields = {name: getattr(cost, name) for name in HealthCost.model_fields}
+        headline = (HealthCostWithUnattributed(**fields, unattributed=cost.unattributed)
+                    if cost.unattributed is not None else HealthCost(**fields))
+    window = snapshot.bottlenecks.last_four_hours if snapshot.bottlenecks is not None else None
+    return CampaignHealthResponse(
+        campaign_id=campaign_id, source="live", as_of=snapshot.as_of, item_time=snapshot.item_time,
+        item_time_reason="snapshot_without_item_time" if snapshot.item_time is None else None,
+        cost=headline, bottleneck=window, bottleneck_reason="snapshot_without_bottlenecks" if window is None else None,
+        actor_labels=snapshot.actor_labels)
+
+
+def _stored_health(campaign_id: int, payload: dict | None,
+                   source: Literal["frozen", "building", "unavailable"]) -> CampaignHealthResponse:
     missing = {"building": "snapshot_building", "unavailable": "no_snapshot"}.get(source)
     item_time, item_reason = _section(snapshots.ItemTimeSection, payload, "item_time", missing or "snapshot_without_item_time")
     bottlenecks = (payload or {}).get("bottlenecks")
@@ -74,6 +84,20 @@ async def campaign_health(db, campaign: Campaign, client) -> CampaignHealthRespo
         if isinstance(labels, dict) else {}
     as_of = datetime.fromisoformat(payload["as_of"]) if payload and payload.get("as_of") else None
     return CampaignHealthResponse(
-        campaign_id=campaign.id, source=source, as_of=as_of, item_time=item_time, item_time_reason=item_reason,
+        campaign_id=campaign_id, source=source, as_of=as_of, item_time=item_time, item_time_reason=item_reason,
         cost=_cost(payload, missing or "cost_not_recorded"), bottleneck=window, bottleneck_reason=window_reason,
         actor_labels=labels)
+
+
+async def campaign_health(db, campaign: Campaign, client) -> CampaignHealthResponse:
+    if campaign.status == "finished":
+        stored = (await db.execute(select(CampaignSnapshot.payload)
+            .where(CampaignSnapshot.campaign_id == campaign.id, CampaignSnapshot.purpose == snapshots.FINAL)
+            .order_by(CampaignSnapshot.version.desc()).limit(1))).one_or_none()
+        if stored is None:
+            return _stored_health(campaign.id, None, "unavailable")
+        return _stored_health(campaign.id, stored.payload, "frozen")
+    snapshot = await snapshots.read_live_snapshot(db, campaign, client)
+    if snapshot is None:
+        return _stored_health(campaign.id, None, "building")
+    return _live_health(campaign.id, snapshot)

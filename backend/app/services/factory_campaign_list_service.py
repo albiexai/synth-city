@@ -8,11 +8,12 @@ there are none. The row says which and when (``source``), so the page can show i
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 
 from app.models.database import (
     AgentTeamPreset,
@@ -22,6 +23,7 @@ from app.models.database import (
     FactoryContextKey,
     TeamGithubScope,
 )
+from app.models.schemas import FactoryMetricSample
 from app.services import campaign_snapshot_service as snapshots
 from app.services.factory_metrics_service import _naive_utc
 from app.services.factory_projection_service import FactoryReadError
@@ -94,24 +96,37 @@ class CampaignListResponse(BaseModel):
     next_cursor: str | None
 
 
-def _measure(metrics: list[dict], name: str, missing: str) -> CampaignMeasure:
+def _metric_index(metrics: Iterable[FactoryMetricSample | dict]) -> dict[str, dict]:
+    indexed = {}
     for metric in metrics:
-        if metric.get("name") == name:
-            reasons = list(metric.get("unknown_reasons") or [])
-            value = metric.get("value")
-            return CampaignMeasure(
-                value=None if value is None else int(value), reason=(reasons[0] if reasons else "unknown") if value is None else None,
-                coverage=metric.get("coverage"), unknown_count=metric.get("unknown_count"), reasons=reasons)
-    return CampaignMeasure(value=None, reason=missing)
+        name = metric.get("name") if isinstance(metric, dict) else metric.name
+        if name in ("merged", "issues_in_scope") and name not in indexed:
+            indexed[name] = metric if isinstance(metric, dict) else {
+                "value": metric.value, "unknown_reasons": metric.unknown_reasons,
+                "coverage": metric.coverage, "unknown_count": metric.unknown_count,
+            }
+            if len(indexed) == 2:
+                break
+    return indexed
 
 
-def _cutoff(payload: dict, stored) -> datetime:
+def _measure(metric: dict | None, missing: str) -> CampaignMeasure:
+    if metric is None:
+        return CampaignMeasure(value=None, reason=missing)
+    reasons = list(metric.get("unknown_reasons") or [])
+    value = metric.get("value")
+    return CampaignMeasure(
+        value=None if value is None else int(value), reason=(reasons[0] if reasons else "unknown") if value is None else None,
+        coverage=metric.get("coverage"), unknown_count=metric.get("unknown_count"), reasons=reasons)
+
+
+def _cutoff(payload: dict, created_at: datetime) -> datetime:
     """The cutoff that a snapshot's counts describe. A payload without one falls back to its storage time."""
     value = payload.get("as_of")
     try:
-        return _naive_utc(datetime.fromisoformat(value)) if value else _naive_utc(stored.created_at)
+        return _naive_utc(datetime.fromisoformat(value)) if value else _naive_utc(created_at)
     except (TypeError, ValueError):
-        return _naive_utc(stored.created_at)
+        return _naive_utc(created_at)
 
 
 def _once(names: list[str]) -> list[str]:
@@ -122,16 +137,75 @@ def _once(names: list[str]) -> list[str]:
     return list(seen.values())
 
 
-async def _latest_frozen(db, ids: list[int]) -> dict[int, CampaignSnapshot]:
-    found: dict[int, CampaignSnapshot] = {}
+async def _latest_frozen(db, ids: list[int]):
     if not ids:
-        return found
-    rows = await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id.in_(ids),
-                                                            CampaignSnapshot.purpose == snapshots.FINAL)
-                            .order_by(CampaignSnapshot.version.desc()))
-    for row in rows:
-        found.setdefault(row.campaign_id, row)
-    return found
+        return {}
+    latest = (select(CampaignSnapshot.campaign_id, func.max(CampaignSnapshot.version).label("version"))
+              .where(CampaignSnapshot.campaign_id.in_(ids), CampaignSnapshot.purpose == snapshots.FINAL)
+              .group_by(CampaignSnapshot.campaign_id).subquery())
+    rows = await db.execute(select(CampaignSnapshot.campaign_id, CampaignSnapshot.payload, CampaignSnapshot.created_at)
+                            .join(latest, and_(CampaignSnapshot.campaign_id == latest.c.campaign_id,
+                                               CampaignSnapshot.version == latest.c.version)))
+    return {row.campaign_id: row for row in rows}
+
+
+def _snapshot_inputs(campaign_id, stored):
+    if stored is not None:
+        payload = stored.payload
+        source = CampaignCountSource(kind="frozen", as_of=_cutoff(payload, stored.created_at),
+                                     frozen_at=_naive_utc(stored.created_at))
+        # A recorded empty list is known; only an absent key is old (#1466).
+        return source, payload.get("metrics") or [], payload.get("repositories") or [], "repositories" in payload
+    live = snapshots.cached_snapshot(campaign_id)
+    if live is not None:
+        source = CampaignCountSource(kind="live", as_of=_naive_utc(live.as_of))
+        return source, live.metrics, live.repositories, True
+    return None, (), (), False
+
+
+def _repository_counts(items: Iterable[snapshots.SnapshotRepository | dict]) -> dict[str, CampaignRepositoryCount]:
+    counted = {}
+    for item in items:
+        if isinstance(item, dict):
+            repo, issues, reason, gaps = item["repo"], item.get("issues"), item.get("reason"), item.get("cutoff_gaps")
+        else:
+            repo, issues, reason, gaps = item.repo, item.issues, item.reason, item.cutoff_gaps
+        reason = None if issues is not None else reason or (gaps or [None])[0] or "incomplete_read"
+        counted.setdefault(repo.lower(), CampaignRepositoryCount(repo=repo, issues=issues, reason=reason))
+    return counted
+
+
+def _campaign_row(campaign, team, stored, watched, marker) -> CampaignRow:
+    source, samples, items, counts_made = _snapshot_inputs(campaign.id, stored)
+    metrics = _metric_index(samples)
+    counted = _repository_counts(items)
+    scope_total = metrics.get("issues_in_scope", {})
+    recorded_empty = counts_made and scope_total.get("value") == 0 and scope_total.get("coverage") == "full"
+    unknown = None
+    if watched is not None:
+        # The current scopes prove inclusion even when the last snapshot missed a repository or there are no scopes.
+        absent = ("not_read_yet" if source is None else
+                  "repository_added_after_snapshot" if counts_made else "snapshot_without_repository_counts")
+        repositories = [counted.get(name.lower()) or CampaignRepositoryCount(repo=name, issues=None, reason=absent)
+                        for name in _once(watched)]
+    else:
+        repositories = list(counted.values())
+    if not repositories:
+        if watched is not None or recorded_empty:
+            unknown = "no_repositories_watched"
+        elif source is not None:
+            unknown = "snapshot_without_repository_counts"
+        elif marker is not None and _naive_utc(campaign.started_at) < marker:
+            unknown = "before_recording"
+        else:
+            unknown = "no_snapshot"
+    missing = "not_read_yet" if campaign.status in LIVE else (unknown or "no_snapshot")
+    return CampaignRow(
+        id=campaign.id, team=team, selector=campaign.selector, status=campaign.status,
+        started_at=_naive_utc(campaign.started_at),
+        finished_at=_naive_utc(campaign.finished_at) if campaign.finished_at is not None else None,
+        merged=_measure(metrics.get("merged"), missing), in_scope=_measure(metrics.get("issues_in_scope"), missing),
+        repositories=repositories, repositories_unknown_reason=unknown, source=source)
 
 
 async def campaign_list(db, *, team_id: int | None, scope_id: int | None, status: str, limit: int,
@@ -155,10 +229,10 @@ async def campaign_list(db, *, team_id: int | None, scope_id: int | None, status
     # The current team lifetimes: a campaign of a retired team has no name.
     keys = dict((await db.execute(select(FactoryContextKey.numeric_id, FactoryContextKey.context_key).where(
         FactoryContextKey.key_kind == "team", FactoryContextKey.retired_at.is_(None)))).all())
-    teams = {team.id: team for team in await db.scalars(select(AgentTeamPreset))}
+    teams = {team_id: CampaignTeam(id=team_id, name=name)
+             for team_id, name in await db.execute(select(AgentTeamPreset.id, AgentTeamPreset.name))}
     open_keys = set(await db.scalars(select(Campaign.team_context_key).where(Campaign.status.in_(LIVE))))
-    startable_teams = [CampaignTeam(id=team.id, name=team.name)
-                       for team in sorted(teams.values(), key=lambda team: (team.name.casefold(), team.id))
+    startable_teams = [team for team in sorted(teams.values(), key=lambda team: (team.name.casefold(), team.id))
                        if keys.get(team.id) not in open_keys]
     scopes_by_team: dict[int, list[str]] = {}
     for scope_row in await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id)):
@@ -176,50 +250,12 @@ async def campaign_list(db, *, team_id: int | None, scope_id: int | None, status
     for campaign in campaigns:
         current = keys.get(campaign.preset_id) == campaign.team_context_key
         team = teams.get(campaign.preset_id) if current else None
-        stored = frozen.get(campaign.id)
-        live = None if stored is not None else snapshots.cached_snapshot(campaign.id)
-        evidenced = marker is not None and _naive_utc(campaign.started_at) < marker
-        is_live = campaign.status in LIVE
-        unknown: str | None = None
-        source = None
-        metrics: list[dict] = []
-        counted: dict[str, CampaignRepositoryCount] = {}
-        counts_made = False
-        if stored is not None or live is not None:
-            payload = stored.payload if stored is not None else live.model_dump(mode="json")
-            source = CampaignCountSource(kind="frozen" if stored is not None else "live", as_of=_cutoff(payload, stored or live),
-                                         frozen_at=_naive_utc(stored.created_at) if stored is not None else None)
-            metrics = payload.get("metrics") or []
-            counts_made = "repositories" in payload  # a recorded empty list is known; only an absent key is old (#1466)
-            for item in payload.get("repositories") or []:
-                reason = None if item.get("issues") is not None else (
-                    item.get("reason") or (item.get("cutoff_gaps") or [None])[0] or "incomplete_read")
-                counted.setdefault(item["repo"].lower(), CampaignRepositoryCount(repo=item["repo"], issues=item.get("issues"), reason=reason))
-        scope_total = next((m for m in metrics if m.get("name") == "issues_in_scope"), {})
-        recorded_empty = counts_made and scope_total.get("value") == 0 and scope_total.get("coverage") == "full"
-        now = is_live and current  # a live campaign of a current team covers exactly the repositories it watches now
-        if now:
-            # Never the older snapshot's list, even when the team watches none (V1 review 116). A repository that the
-            # snapshot does not list proves inclusion with an unknown count: added after it, or none was read yet.
-            names = _once(scopes_by_team.get(campaign.preset_id, []))
-            absent = ("not_read_yet" if source is None else
-                      "repository_added_after_snapshot" if counts_made else "snapshot_without_repository_counts")
-            repositories = [counted.get(name.lower()) or CampaignRepositoryCount(repo=name, issues=None, reason=absent) for name in names]
-        else:
-            repositories = list(counted.values())
-        if not repositories:
-            # An empty membership is known when it is the current one, or a snapshot recorded an empty list with a known
-            # zero total. The other reasons are missing evidence.
-            unknown = ("no_repositories_watched" if now or recorded_empty else "snapshot_without_repository_counts" if source is not None
-                       else "before_recording" if evidenced else "no_snapshot")
-        missing = "not_read_yet" if is_live else (unknown or "no_snapshot")
-        rows.append(CampaignRow(
-            id=campaign.id, team=CampaignTeam(id=team.id, name=team.name) if team is not None else None,
-            selector=campaign.selector, status=campaign.status, started_at=_naive_utc(campaign.started_at),
-            finished_at=_naive_utc(campaign.finished_at) if campaign.finished_at is not None else None,
-            merged=_measure(metrics, "merged", missing), in_scope=_measure(metrics, "issues_in_scope", missing),
-            repositories=repositories, repositories_unknown_reason=unknown, source=source))
+        watched = scopes_by_team.get(campaign.preset_id, []) if current and campaign.status in LIVE else None
+        rows.append(_campaign_row(campaign, team, frozen.get(campaign.id), watched, marker))
+    return _list_response(rows, startable_teams, wanted_repository, status, marker, offset, limit)
 
+
+def _list_response(rows, startable_teams, wanted_repository, status, marker, offset, limit):
     def shown(row: CampaignRow) -> bool:
         return status == "all" or (row.status in LIVE) == (status == "live")
 
