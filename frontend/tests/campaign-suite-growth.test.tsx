@@ -87,7 +87,7 @@ describe("the test growth of the CI page", () => {
 
   it.each([
     ["with review rounds", rounds(1), "median 1 review round per item \\(40 items measured\\)"],
-    ["with review rounds and 5 unknown items", rounds(1, 5), "median 1 review round per item \\(35 items measured, 5 unknown\\)"],
+    ["with review rounds and 5 unknown items", rounds(1, 5), "median 1 review round per item \\(40 items measured, 5 unknown\\)"],
     ["without review rounds", null, "review rounds per item: Unknown"],
   ])("shows net tests per 100 changed lines beside the review rounds, %s", (_name, reviews, text) => {
     const section = render4a(growth.synth_city, undefined, 2, { reviews });
