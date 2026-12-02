@@ -46,12 +46,31 @@ func plain(text string) string { return strings.TrimSpace(factory.Plain(text)) }
 func workID(id int64) string { return "#" + strconv.FormatInt(id, 10) }
 
 func section(p ink, label string, width int) string {
-	label = clip(label, width)
+	return panelHeading(p, heading, label, width)
+}
+
+func panelHeading(p ink, style lipgloss.Style, label string, width int) string {
+	return ruledLabel(p, p.apply(style, clip(label, width)), width)
+}
+
+func ruledLabel(p ink, label string, width int) string {
 	rule := width - ansi.StringWidth(label) - 2
 	if rule < 2 {
-		return p.apply(heading, label)
+		return label
 	}
-	return p.apply(heading, label) + "  " + p.apply(quiet, strings.Repeat("─", rule))
+	return label + "  " + frameRule(p, "─", rule)
+}
+
+func frameRule(p ink, glyph string, width int) string {
+	return p.apply(rail, strings.Repeat(glyph, width))
+}
+
+func panelTitle(p ink, title, scope string, width int) string {
+	return clip(p.apply(accent, title)+p.apply(quiet, " · "+scope), width)
+}
+
+func frameRails(height, available int) bool {
+	return height >= 18 && available >= 14
 }
 
 // The header and feed reserve their rows before allocating the panes. A new
@@ -59,6 +78,7 @@ func section(p ink, label string, width int) string {
 type frame struct {
 	header                  []string
 	body, feed, left, right int
+	rails                   bool
 }
 
 func compose(s screen, p ink) frame {
@@ -136,6 +156,12 @@ func compose(s screen, p ink) frame {
 		f.header = append(f.header, p.apply(alert, clip(plain(s.Note), w)))
 	}
 	remaining := h - len(f.header) - 1 // key strip
+	// Reserve both frame rules together; the list takes priority on short terminals.
+	f.rails = frameRails(h, remaining)
+	if f.rails {
+		f.header = append(f.header, frameRule(p, "━", w))
+		remaining -= 2
+	}
 	if remaining >= 8 && !s.Help && !s.FeedHidden {
 		f.feed = min(5, max(2, remaining/4))
 	}
@@ -194,26 +220,33 @@ func render(s screen) string {
 		body = listRows(s, p, s.Width, f.body)
 	}
 	lines = append(lines, body[:min(len(body), f.body)]...)
-	for len(lines) < s.Height-1-f.feed {
+	footerStart := s.Height - 1
+	if f.rails {
+		footerStart--
+	}
+	for len(lines) < footerStart-f.feed {
 		lines = append(lines, "")
 	}
 	if f.feed > 0 {
-		lines = append(lines, section(p, "Observed changes   v hide", s.Width))
+		lines = append(lines, panelHeading(p, changes.Bold(true), "Observed changes   v hide", s.Width))
 		if len(s.Events) == 0 {
 			lines = append(lines, p.apply(quiet, "No changes observed yet."))
 		} else {
 			for i, event := range s.Events[:min(len(s.Events), f.feed-1)] {
 				text := clip(plain(event), s.Width-2)
 				if i == 0 {
-					lines = append(lines, p.apply(accent, "› ")+text)
+					lines = append(lines, p.apply(changes, "› ")+text)
 				} else {
 					lines = append(lines, "  "+p.apply(quiet, text))
 				}
 			}
 		}
 	}
-	for len(lines) < s.Height-1 {
+	for len(lines) < footerStart {
 		lines = append(lines, "")
+	}
+	if f.rails {
+		lines = append(lines, frameRule(p, "─", s.Width))
 	}
 	if len(lines) < s.Height {
 		lines = append(lines, keyStrip(s, p))
@@ -285,8 +318,11 @@ func listRows(s screen, p ink, width, height int) []string {
 	idWidth = min(idWidth, max(3, width/4))
 	issueWidth = min(issueWidth, max(6, width/4))
 	headers := height >= 5 && width >= 28
-	row := func(mark, id, issue, category, title string, colorState bool) string {
+	row := func(mark, id, issue, category, title string, colored bool) string {
 		line := mark + pad(clip(id, idWidth), idWidth) + "  "
+		if colored && issue != "—" {
+			issue = p.apply(link, issue)
+		}
 		if width >= 28 {
 			line += pad(clip(issue, issueWidth), issueWidth) + "  "
 		} else if issue != "—" {
@@ -294,7 +330,7 @@ func listRows(s screen, p ink, width, height int) []string {
 		}
 		if width >= 40 {
 			cell := pad(clip(category, 9), 9)
-			if colorState {
+			if colored {
 				cell = p.apply(stateStyle(category), cell)
 			}
 			line += cell + "  "
@@ -396,7 +432,7 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 	}
 	add("", work.Title, heading)
 	if ref := work.GitHubRef(); ref != "" {
-		add("GitHub", ref, accent)
+		add("GitHub", ref, link)
 	}
 	add("State", work.Category, stateStyle(work.Category))
 	text := lipgloss.NewStyle()
@@ -427,9 +463,28 @@ func maxDetailScroll(s screen) int {
 	return limit
 }
 
-func binding(p ink, hint string) string {
-	key, action, _ := strings.Cut(hint, " ")
-	return p.apply(accent, key) + " " + action
+// Keep the shortcuts on one continuous surface, even where individual keys are bold.
+// Monochrome retains the group spacing and doesn't emit padding or style escapes.
+func commandBar(p ink, hints string, width int) string {
+	hints = clip(hints, width)
+	if !p {
+		return hints
+	}
+	var b strings.Builder
+	first := true
+	for hint := range strings.SplitSeq(hints, "  ") {
+		if !first {
+			b.WriteString(p.apply(command, "  "))
+		}
+		first = false
+		key, rest, ok := strings.Cut(hint, " ")
+		b.WriteString(p.apply(keycap, key))
+		if ok {
+			b.WriteString(p.apply(command, " "+rest))
+		}
+	}
+	b.WriteString(p.apply(command, strings.Repeat(" ", max(0, width-ansi.StringWidth(hints)))))
+	return b.String()
 }
 
 func keyStrip(s screen, p ink) string {
@@ -474,15 +529,15 @@ func keyStrip(s screen, p ink) string {
 		if used+len(hint)+2 > s.Width {
 			continue
 		}
-		strip.WriteString(binding(p, hint))
+		strip.WriteString(hint)
 		strip.WriteString("  ")
 		used += len(hint) + 2
 	}
 	if showHelp {
-		strip.WriteString(binding(p, "? help") + "  ")
+		strip.WriteString("? help  ")
 	}
-	strip.WriteString(binding(p, end))
-	return clip(strip.String(), s.Width)
+	strip.WriteString(end)
+	return commandBar(p, strip.String(), s.Width)
 }
 
 func helpRows(s screen, p ink) []string {

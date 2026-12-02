@@ -144,7 +144,7 @@ func renderSearch(sc screen, p ink) string {
 	if sc.Category != "" && sc.Category != "all" {
 		scope += " · " + sc.Category
 	}
-	lines := []string{section(p, "Find GitHub issue · "+plain(scope), w)}
+	lines := []string{panelHeading(p, link.Bold(true), "Find GitHub issue · "+plain(scope), w)}
 	add := func(line string) {
 		if len(lines) < h {
 			lines = append(lines, clip(line, w))
@@ -184,6 +184,6 @@ func renderSearch(sc screen, p ink) string {
 	for len(lines) < h-1 {
 		lines = append(lines, "")
 	}
-	add(p.apply(heading, hint))
+	add(commandBar(p, hint, w))
 	return strings.Join(lines, "\n")
 }

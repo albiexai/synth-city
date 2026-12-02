@@ -139,9 +139,6 @@ func renderPicker(s screen, p ink) string {
 	if picker.cancel != nil {
 		hints = []string{"Esc cancel"}
 	}
-	for i, hint := range hints {
-		hints[i] = binding(p, hint)
-	}
-	lines = append(lines[:min(h-1, len(lines))], clip(strings.Join(hints, "  "), w))
+	lines = append(lines[:min(h-1, len(lines))], commandBar(p, strings.Join(hints, "  "), w))
 	return strings.Join(lines, "\n")
 }

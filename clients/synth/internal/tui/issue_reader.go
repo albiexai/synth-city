@@ -305,7 +305,7 @@ func renderIssue(s screen, p ink) string {
 		ref = workID(v.work.IssueNumber) + " · " + label
 	}
 	rows := make([]string, 0, h)
-	rows = append(rows, section(p, ref, w))
+	rows = append(rows, panelHeading(p, link.Bold(true), ref, w))
 	if h == 1 {
 		return rows[0]
 	}
@@ -335,6 +335,6 @@ func renderIssue(s screen, p ink) string {
 		rows = append(rows, p.apply(heading, clip(v.linkNotice, w)))
 		return strings.Join(rows, "\n")
 	}
-	rows = append(rows, p.apply(heading, clip(hint, w)))
+	rows = append(rows, commandBar(p, hint, w))
 	return strings.Join(rows, "\n")
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	"synth.local/client/internal/agentterm"
 	"synth.local/client/internal/factory"
 )
@@ -98,15 +99,26 @@ func renderAgents(s screen, p ink) string {
 	a, w, h := s.agents, s.Width, s.Height
 	scope := "All teams"
 	if a.team > 0 {
-		scope = fmt.Sprintf("Team #%d", a.team)
+		scope = s.TeamLabel
+		if scope == "" {
+			scope = fmt.Sprintf("Team #%d", a.team)
+		}
 	}
-	lines := []string{section(p, "Agent terminals · "+scope, w)}
+	lines := []string{panelTitle(p, "Agent terminals", scope, w)}
+	bottom := h - 1
+	rails := frameRails(h, h-2)
+	if rails {
+		lines = append(lines, frameRule(p, "━", w))
+		bottom--
+	}
 	add := func(line string) {
-		if len(lines) < h-1 {
+		if len(lines) < bottom {
 			lines = append(lines, clip(line, w))
 		}
 	}
-	add(p.apply(quiet, "Enter watches without sending keys. Ctrl-] returns to this list."))
+	if h >= 7 {
+		add(p.apply(quiet, "Enter watches without sending keys. Ctrl-] returns to this list."))
+	}
 	if a.err != nil {
 		add(p.apply(danger, plain(a.err.Error())))
 	}
@@ -115,26 +127,99 @@ func renderAgents(s screen, p ink) string {
 	} else if len(a.panes) == 0 && a.err == nil {
 		add("No live agent panes in this scope.")
 	}
-	room := max(0, h-len(lines)-1)
+	// Reserve the pane ID even when long agent names or tmux targets don't fit.
+	paneWidth := min(8, w/4)
+	providerWidth, modelWidth, effortWidth, targetWidth := 0, 0, 0, 0
+	if w >= 48 {
+		providerWidth = min(16, w/5)
+	}
+	if w >= 82 {
+		modelWidth, effortWidth = min(28, w/4), 8
+	}
+	if w >= 130 {
+		targetWidth = min(30, w/5)
+	}
+	nameWidth := max(1, w-4-paneWidth)
+	for _, field := range []int{providerWidth, modelWidth, effortWidth, targetWidth} {
+		if field > 0 {
+			nameWidth -= field + 2
+		}
+	}
+	row := func(c ink, name, provider, model, effort, target, pane string) string {
+		text := pad(clip(name, nameWidth), nameWidth)
+		if providerWidth > 0 {
+			text += "  " + c.apply(heading, pad(clip(provider, providerWidth), providerWidth))
+		}
+		if modelWidth > 0 {
+			text += "  " + c.apply(link, pad(clip(model, modelWidth), modelWidth))
+			text += "  " + c.apply(review, pad(clip(effort, effortWidth), effortWidth))
+		}
+		if targetWidth > 0 {
+			text += "  " + c.apply(quiet, pad(clip(target, targetWidth), targetWidth))
+		}
+		return text + "  " + c.apply(changes, clip(pane, paneWidth))
+	}
+	if len(a.panes) > 0 && bottom-len(lines) >= 3 {
+		add(p.apply(quiet, "  "+row(false, "AGENT", "PROVIDER", "MODEL", "EFFORT", "TMUX TARGET", "PANE")))
+	}
+	var details []string
+	room := bottom - len(lines)
+	if len(a.panes) > 0 && room >= 3 {
+		pane := a.panes[a.row]
+		identity := pane.Target
+		if identity == "" {
+			identity = pane.Pane
+		}
+		if pane.Team != "" {
+			identity += " · " + pane.Team
+		}
+		if providerWidth == 0 && pane.Provider != "" {
+			identity += " · " + pane.Provider
+		}
+		details = append(details, p.apply(quiet, "Selected: ")+p.apply(heading, clip(identity, max(1, w-10))))
+		meta := "Provider settings not reported"
+		if pane.MetadataSource != "" {
+			meta = pane.MetadataSource + " · Model: " + metadataValue(pane.Model) + "  Effort: " + metadataValue(pane.Effort) +
+				"  Platform: " + metadataValue(pane.Platform) + "  Subscription: " + metadataValue(pane.Subscription)
+		}
+		for line := range strings.SplitSeq(ansi.Hardwrap(ansi.Wrap(meta, w, ""), w, true), "\n") {
+			if len(details) >= room-1 {
+				break // keep at least one selectable terminal
+			}
+			details = append(details, p.apply(quiet, line))
+		}
+		room -= len(details)
+	}
 	start := max(0, a.row-room+1)
-	for i := start; i < len(a.panes) && len(lines) < h-1; i++ {
+	for i := start; i < len(a.panes) && i < start+room; i++ {
 		pane := a.panes[i]
-		label := fmt.Sprintf("%s · %s · %s · %s %s", pane.Name, pane.Team, pane.Provider, pane.Target, pane.Pane)
+		label := row(p && i != a.row, pane.Name, pane.Provider, pane.Model, pane.Effort, pane.Target, pane.Pane)
 		if i == a.row {
 			add(p.selection("> "+label, w))
 		} else {
 			add("  " + label)
 		}
 	}
-	for len(lines) < h-1 {
+	for len(lines) < bottom-len(details) {
 		lines = append(lines, "")
+	}
+	lines = append(lines, details...)
+	if rails {
+		lines = append(lines, frameRule(p, "─", w))
 	}
 	if h > 1 {
 		hints := "Esc back  r refresh"
 		if len(a.panes) > 0 {
 			hints = "Enter watch  w interactive  ↑/↓ select  " + hints
 		}
-		lines = append(lines, clip(p.apply(accent, hints), w))
+		lines = append(lines, commandBar(p, hints, w))
 	}
 	return strings.Join(lines, "\n")
+}
+
+func metadataValue(value string) string {
+	if value == "" {
+		return "not reported"
+	}
+	return value
 }

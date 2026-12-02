@@ -12,6 +12,11 @@ var (
 	danger  = tone("#A52C44", "#FF93A3").Bold(true)
 	review  = tone("#6940A0", "#CDA4FF")
 	ready   = tone("#15643F", "#8FE2A8")
+	link    = tone("#81296D", "#F5ABEB")
+	changes = tone("#884622", "#F3B38D")
+	rail    = tone("#457582", "#557F90")
+	command = tone("#353568", "#D5DCFF").Background(lipgloss.AdaptiveColor{Light: "#E8E9FA", Dark: "#272C49"})
+	keycap  = command.Bold(true)
 	focus   = accent.Reverse(true)
 )
 

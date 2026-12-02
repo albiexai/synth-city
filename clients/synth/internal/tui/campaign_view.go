@@ -122,10 +122,10 @@ func campaignLines(row factory.CampaignProgress, p ink, w int) []string {
 	} else {
 		title += p.apply(heading, team)
 	}
-	lines = append(lines, clip(title, w))
+	lines = append(lines, ruledLabel(p, clip(title, w), w))
 	if row.ParentIssue != "" {
 		for part := range strings.SplitSeq(ansi.Wrap("Parent issue: "+row.ParentIssue, w, ""), "\n") {
-			lines = append(lines, p.apply(accent, part))
+			lines = append(lines, p.apply(link, part))
 		}
 	}
 
@@ -151,6 +151,9 @@ func campaignLines(row factory.CampaignProgress, p ink, w int) []string {
 		}
 		add(text, style)
 	}
+	if bar != "" && w >= 32 {
+		lines = append(lines, bar)
+	}
 	metric(0, strconv.Itoa(row.Done)+" done", ready)
 	metric(1, strconv.Itoa(row.UnderWay)+" under way", accent)
 	todo := strconv.Itoa(row.ToDo)
@@ -175,17 +178,21 @@ func campaignLines(row factory.CampaignProgress, p ink, w int) []string {
 		add("backlog known", quiet)
 	}
 	lines = append(lines, line)
-	if bar != "" {
+	if bar != "" && w < 32 {
 		lines = append(lines, bar)
 	}
 	timing := campaignTiming(row)
+	forecast := campaignETA(row)
+	if len(timing)+len(forecast)+3 <= w {
+		return append(lines, p.apply(quiet, timing)+"   "+p.apply(heading, forecast))
+	}
 	if len(timing) > w {
 		timing = strings.Replace(timing, " · ", "\n", 1)
 	}
 	for part := range strings.SplitSeq(ansi.Wrap(timing, w, ""), "\n") {
 		lines = append(lines, p.apply(quiet, clip(part, w)))
 	}
-	for part := range strings.SplitSeq(ansi.Wrap(campaignETA(row), w, ""), "\n") {
+	for part := range strings.SplitSeq(ansi.Wrap(forecast, w, ""), "\n") {
 		lines = append(lines, p.apply(heading, clip(part, w)))
 	}
 	return lines
@@ -214,12 +221,17 @@ func renderCampaigns(s screen, p ink) string {
 	// last one reachable via End. Other campaigns are shown only in full.
 	spare := h - max(1, len(row))
 	if spare > 0 {
-		lines = append(lines, section(p, "Campaign progress · "+scope, w))
+		lines = append(lines, panelTitle(p, "Campaign progress", scope, w))
 		spare--
 	}
 	footer := spare > 0
 	if footer {
 		spare--
+	}
+	rails := footer && spare >= 3 && frameRails(h, h-2)
+	if rails {
+		lines = append(lines, frameRule(p, "━", w))
+		spare -= 2
 	}
 	if panel.err != nil {
 		lines = append(lines, p.apply(danger, clip("Refresh failed: "+plain(panel.err.Error()), w)))
@@ -228,6 +240,9 @@ func renderCampaigns(s screen, p ink) string {
 	}
 	limit := h
 	if footer {
+		limit--
+	}
+	if rails {
 		limit--
 	}
 	if !panel.lastGood.IsZero() && limit-len(lines) > max(1, len(row)) {
@@ -261,16 +276,18 @@ func renderCampaigns(s screen, p ink) string {
 		lines = append(lines, "")
 	}
 	if footer {
+		if rails {
+			lines = append(lines, frameRule(p, "─", w))
+		}
 		position := ""
 		if first > 0 || end < len(panel.rows) {
 			position = strconv.Itoa(first + 1)
 			if end > first+1 {
 				position += "–" + strconv.Itoa(end)
 			}
-			position = p.apply(quiet, position+"/"+strconv.Itoa(len(panel.rows))+"  ")
+			position += "/" + strconv.Itoa(len(panel.rows)) + "  "
 		}
-		keys := binding(p, "Esc/p back") + "  " + binding(p, "r reload") + "  " + binding(p, "↑/↓/j/k scroll") + "  " + binding(p, "Home/End first/last")
-		lines = append(lines, clip(position+keys, w))
+		lines = append(lines, commandBar(p, position+"Esc/p back  r reload  ↑/↓/j/k scroll  Home/End first/last", w))
 	}
 	return strings.Join(lines, "\n")
 }

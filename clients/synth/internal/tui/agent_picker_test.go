@@ -59,3 +59,29 @@ func TestAgentPickerEmptyAndLateDiscovery(t *testing.T) {
 		t.Fatal(m.View())
 	}
 }
+
+func TestAgentTerminalShowsMetadataForSelectedPane(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	m, c := testModel(t, 0)
+	m.width, m.height = 140, 24
+	c.panes = []factory.AgentPane{
+		{Name: "Builder", Pane: "%7", Model: "launch-model", Effort: "high", Platform: "bedrock", MetadataSource: "At launch"},
+		{Name: "Reviewer", Pane: "%9", Model: "configured-model", MetadataSource: "Slot config"},
+		{Name: "Ad hoc", Pane: "%11"},
+	}
+	m.receiveAgents(m.key("m", epoch)().(agentResult))
+	for _, want := range []string{"MODEL", "EFFORT", "At launch · Model: launch-model", "Effort: high", "Platform: bedrock", "Subscription: not reported"} {
+		if !strings.Contains(m.View(), want) {
+			t.Fatalf("missing %q:\n%s", want, m.View())
+		}
+	}
+	m.width, m.height = 42, 12
+	m.key("down", epoch)
+	if v := m.View(); !strings.Contains(v, "Slot config · Model: configured-model") || strings.Contains(v, "bedrock") || !strings.Contains(v, "> Reviewer") {
+		t.Fatal(v)
+	}
+	m.key("down", epoch)
+	if v := m.View(); !strings.Contains(v, "Provider settings not reported") || strings.Contains(v, "Slot config") {
+		t.Fatal(v)
+	}
+}
