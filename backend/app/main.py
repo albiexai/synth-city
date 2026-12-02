@@ -2,6 +2,7 @@
 import logging
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import asdict
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +18,7 @@ from app.services.agent_bridge.attachments import agent_bridge_attachment_servic
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
+from app.services.heavy_read_admission import heavy_read_admission
 from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
@@ -97,10 +99,10 @@ async def health():
         "version": settings.app_version,
         "status": "running"
     }
-    # 'status' keeps its value: deploy tooling and the E2E harness read it, and this body keeps its exact shape
-    # while nothing is wrong. While #941 findings are open, or cannot be read, it adds 'health': 'degraded', the
-    # reason codes ('findings_unreadable' when the store fails) and the count.
+    # Deploy tooling and the E2E harness read the liveness status. Open or
+    # unreadable findings add separate health details.
     findings = await operations_health_service.health()
+    body["read_admission"] = asdict(heavy_read_admission.health_limits(findings["reasons"]))
     if findings["reasons"]:
         body.update(findings)
     if settings.test_instance:

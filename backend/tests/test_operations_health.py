@@ -492,7 +492,7 @@ async def test_health_reports_remaining_github_quota_and_the_reset_on_exhaustion
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.github.com") as http:
         client = GithubClient(http=http)
         await client.list_issues_with_label("o", "r", "ready")
-        assert set(await root_health()) == {"name", "version", "status"}
+        assert set(await root_health()) == {"name", "version", "status", "read_admission"}
         healthy = await health_check()
         assert healthy["github_rate_limit"]["remaining"] == 7
         assert healthy["status"] == "ok"
@@ -530,8 +530,8 @@ async def test_health_is_degraded_with_reason_codes_while_a_finding_is_open_and_
     seeded = await _seed(ops)
     healthy = await health_check()
     assert healthy["status"] == "ok" and healthy["health"] == "ok" and healthy["reasons"] == []
-    # The root liveness body keeps its exact shape while nothing is wrong.
-    assert set(await root_health()) == {"name", "version", "status"}
+    # The root liveness body also reports the effective factory read limits.
+    assert set(await root_health()) == {"name", "version", "status", "read_admission"}
 
     await ops.service.record_poll_failure("o", "r", RuntimeError("x"))
     await ops.service.record_admissions(seeded.scope_id, {9})
@@ -614,7 +614,7 @@ async def test_a_store_that_does_not_exist_yet_is_not_a_finding_and_keeps_the_ex
     monkeypatch.setattr(ops_module.operations_health_service, "_session", async_sessionmaker(engine, expire_on_commit=False))
     body = await health_check()
     assert body["health"] == "ok" and body["reasons"] == [] and body["open_findings"] == 0
-    assert set(await root_health()) == {"name", "version", "status"}
+    assert set(await root_health()) == {"name", "version", "status", "read_admission"}
     await engine.dispose()
 
 

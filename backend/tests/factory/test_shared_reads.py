@@ -2,7 +2,9 @@
 
 import asyncio
 from contextvars import ContextVar
+from datetime import datetime, timezone
 
+import httpx
 import pytest
 from fastapi import Depends, Header
 from sqlalchemy import select, update
@@ -11,12 +13,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.deps import factory_read_visibility
 from app.config import settings
 from app.database import get_db
+from app import main
 from app.main import app
-from app.models.database import GithubWorkItem, MailAgentSession
+from app.models.database import GithubWorkItem, MailAgentSession, OperationsFinding
+from app.models.schemas import AgentActivityObservation
+from app.services import agent_activity_service as activity
 from app.services import factory_projection_service as projection
+from app.services import heavy_read_admission as admission_module
 from app.services import shared_read_cache as cache_module
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_operator_attention_service import github_operator_attention_service
+from app.services.operations_health_service import TEAM_SUMMARY_OVERLOAD, operations_health_service
 from app.utils import peer_process
 
 
@@ -194,3 +201,162 @@ async def test_human_action_templates_reobserve_even_with_a_conditional_panel_re
         assert fresh.status_code == 200 and fresh.json() == {"observation": n}
         assert "etag" not in fresh.headers and fresh.headers["cache-control"] == "no-store"
     assert calls == [(1, False), (1, True), (1, True)]
+
+
+def _read_admission(monkeypatch, store):
+    admission = admission_module.HeavyReadAdmission()
+    monkeypatch.setattr(cache_module, "heavy_read_admission", admission)
+    monkeypatch.setattr(main, "heavy_read_admission", admission)
+    monkeypatch.setattr(operations_health_service, "_session", store.maker)
+    return admission
+
+
+async def _mail_tokens(store, monkeypatch):
+    panes = set()
+    tokens = []
+    async with store.maker() as db:
+        for index, slot_id in enumerate(store.ids.owners):
+            session = await db.scalar(select(MailAgentSession).where(MailAgentSession.team_slot_id == slot_id))
+            token = f"synthetic-admission-session-{index}"
+            session.capability_token_hash = agent_mail_service.hash_capability_token(token)
+            session.last_seen_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            panes.add((session.bound_pane_pid, session.bound_pane_proc_start))
+            tokens.append(token)
+        await db.commit()
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    monkeypatch.setattr(peer_process, "pane_is_alive", lambda pid, start: (pid, start) in panes)
+    return tokens
+
+
+async def test_heavy_read_budgets_partition_verified_clients_and_refill(factory_client, factory_store, monkeypatch):
+    _read_admission(monkeypatch, factory_store)
+    now = 0.0
+    monkeypatch.setattr(admission_module, "monotonic", lambda: now)
+    monkeypatch.setattr(settings, "factory_read_burst", 1)
+    monkeypatch.setattr(settings, "factory_read_requests_per_second", 0.5)
+    token_a, token_b = await _mail_tokens(factory_store, monkeypatch)
+
+    anonymous = await factory_client.get(WORK_ITEMS)
+    assert anonymous.status_code == 200
+    for header in (
+        {"X-Synth-City-Session-Token": "synthetic-invalid"},
+        {"X-Synth-City-Operator-Token": "synthetic-invalid", "X-Forwarded-For": "192.0.2.120"},
+    ):
+        denied = await factory_client.get(WORK_ITEMS, headers={**header, "If-None-Match": anonymous.headers["etag"]})
+        assert denied.status_code == 429 and denied.headers["retry-after"] == "2"
+        assert denied.json()["detail"] == "read_budget_exceeded"
+
+    transport = httpx.ASGITransport(app=app, client=("192.0.2.120", 51000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://fixture") as other:
+        assert (await other.get(WORK_ITEMS)).status_code == 200
+
+    for credentials in (
+        {"X-Synth-City-Session-Token": token_a},
+        {"X-Synth-City-Session-Token": token_b},
+        {"X-Synth-City-Operator-Token": "synthetic-factory-operator"},
+    ):
+        assert (await factory_client.get(WORK_ITEMS, headers=credentials)).status_code == 200
+        assert (await factory_client.get(WORK_ITEMS, headers=credentials)).status_code == 429
+    now = 2.0
+    assert (await factory_client.get(WORK_ITEMS, headers={"If-None-Match": anonymous.headers["etag"]})).status_code == 304
+
+
+async def test_critical_mail_and_owner_latency_under_saturated_heavy_reads(factory_client, factory_store, monkeypatch):
+    _read_admission(monkeypatch, factory_store)
+    monkeypatch.setattr(settings, "factory_read_concurrency", 1)
+    tokens = await _mail_tokens(factory_store, monkeypatch)
+    ids = factory_store.ids
+    async with factory_store.maker() as db:
+        item = await db.get(GithubWorkItem, ids.by_status["dispatched"])
+        team_index = ids.scopes.index(item.scope_id)
+        assert team_index < len(ids.teams)
+    owner_url = f"/api/v1/agent-teams/presets/{ids.teams[team_index]}/summary"
+    templates_url = f"/api/v1/agent-teams/presets/{ids.teams[team_index]}/human-actions?include_templates=true"
+
+    async def no_nudge(*args, **kwargs):
+        return []
+
+    original_attention = github_operator_attention_service.summary
+
+    async def templates(db, preset_id, *, include_templates=False, **filters):
+        if include_templates:
+            return {"preset_id": preset_id}
+        return await original_attention(db, preset_id, **filters)
+
+    def observe(slot_id, _provider, _session_id, _bindings, _duplicate, now, **_):
+        return AgentActivityObservation(slot_id=slot_id, state="idle", reason="native_turn_completed", observed_at=now)
+
+    monkeypatch.setattr(agent_mail_service, "auto_nudge_members", no_nudge)
+    monkeypatch.setattr(activity, "_observe", observe)
+    monkeypatch.setattr(github_operator_attention_service, "summary", templates)
+    warm = await factory_client.get(f"{WORK_ITEMS}?limit=10")
+    assert warm.status_code == 200
+    entered, finish = asyncio.Event(), asyncio.Event()
+    original = projection.work_list
+
+    async def slow(*args):
+        entered.set()
+        await finish.wait()
+        return await original(*args)
+
+    monkeypatch.setattr(projection, "work_list", slow)
+    producer = asyncio.create_task(factory_client.get(f"{WORK_ITEMS}?limit=11"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        async with asyncio.timeout(3):
+            denied = await factory_client.get(f"{WORK_ITEMS}?limit=12")
+            assert denied.status_code == 429 and denied.json()["detail"] == "read_pool_busy"
+            assert denied.headers["retry-after"] == "1"
+            cached = await factory_client.get(f"{WORK_ITEMS}?limit=10", headers={"If-None-Match": warm.headers["etag"]})
+            assert cached.status_code == 304
+            mail = await factory_client.post("/api/v1/agent-mail/messages", json={
+                "recipient_member_id": ids.members[2 * team_index], "body_markdown": "Synthetic latency probe",
+            }, headers={"X-Synth-City-Session-Token": tokens[team_index]})
+            assert mail.status_code == 200, mail.text
+            owner = await factory_client.get(owner_url, params={"work_item_id": item.id, "force": "true"})
+            assert owner.status_code == 200, owner.text
+            assert not any(reason["code"] == "observation_timeout" for reason in owner.json()["coverage_reason"])
+            assert (await factory_client.get(templates_url)).status_code == 200
+            assert not producer.done()
+    finally:
+        producer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await producer
+    finish.set()
+    assert (await factory_client.get(f"{WORK_ITEMS}?limit=12")).status_code == 200
+
+
+async def test_open_overload_tightens_admission_and_resolves(factory_client, factory_store, monkeypatch):
+    _read_admission(monkeypatch, factory_store)
+    now = 0.0
+    monkeypatch.setattr(admission_module, "monotonic", lambda: now)
+    monkeypatch.setattr(settings, "factory_read_burst", 2)
+    monkeypatch.setattr(settings, "factory_read_requests_per_second", 1)
+    monkeypatch.setattr(settings, "factory_read_overload_factor", 0.5)
+
+    normal = (await factory_client.get("/health")).json()["read_admission"]
+    assert normal == {"overloaded": False, "max_concurrent": 3, "requests_per_second": 1.0,
+                      "burst": 2, "retry_after_seconds": 1}
+    async with factory_store.maker() as db:
+        db.add(OperationsFinding(kind=TEAM_SUMMARY_OVERLOAD, subject="team:1", detail="Synthetic overload"))
+        await db.commit()
+
+    now = 2.0
+    # Admission sees the durable finding even before /health is called.
+    assert (await factory_client.get(WORK_ITEMS)).status_code == 200
+    denied = await factory_client.get(WORK_ITEMS)
+    assert denied.status_code == 429 and denied.headers["retry-after"] == "2"
+    health = (await factory_client.get("/health")).json()
+    assert TEAM_SUMMARY_OVERLOAD in health["reasons"]
+    assert health["read_admission"] == {**normal, "requests_per_second": 0.5, "burst": 1,
+                                        "retry_after_seconds": 2, "overloaded": True}
+
+    async with factory_store.maker() as db:
+        await db.execute(update(OperationsFinding).where(OperationsFinding.kind == TEAM_SUMMARY_OVERLOAD)
+                         .values(status="resolved"))
+        await db.commit()
+    now = 4.0
+    assert (await factory_client.get(WORK_ITEMS)).status_code == 200
+    assert (await factory_client.get(WORK_ITEMS)).status_code == 200
+    assert (await factory_client.get(WORK_ITEMS)).headers["retry-after"] == "1"
+    assert (await factory_client.get("/health")).json()["read_admission"] == normal

@@ -2,6 +2,7 @@
 import asyncio
 import re
 import subprocess
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.database import get_db
 from app.api.v1.deps import factory_read_visibility, operator_audit_actor, operator_write_context, require_operator
@@ -376,12 +377,18 @@ async def setup_preflight(
     )
 
 
-async def read_snapshot(db: AsyncSession = Depends(get_db)):
+@asynccontextmanager
+async def _read_snapshot(db: AsyncSession):
     # sqlite3's legacy mode does not begin on SELECT. Establish a real read
     # snapshot before counts/records/authority reads; never acquire a writer.
     if db.get_bind().dialect.name == "sqlite" and not db.in_transaction():
         await db.execute(text("BEGIN"))
     with db.no_autoflush:
+        yield db
+
+
+async def read_snapshot(db: AsyncSession = Depends(get_db)):
+    async with _read_snapshot(db):
         yield db
 
 
@@ -402,17 +409,25 @@ def work_filters(
 
 
 async def _shared_projection(request, db, visibility, query, model, load, *, retain=None):
+    async def load_snapshot():
+        # Cache hits, denied requests and single-flight waiters do not hold a
+        # read transaction. The producer owns its snapshot after admission.
+        sessions = async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)
+        async with sessions() as snapshot, _read_snapshot(snapshot):
+            return await load(snapshot)
+
     return await shared_read_cache.response(
         database=db.get_bind(), visibility=visibility, query=query,
-        condition=",".join(request.headers.getlist("if-none-match")), model=model, load=load, retain=retain,
+        condition=",".join(request.headers.getlist("if-none-match")), model=model, load=load_snapshot, retain=retain,
+        remote_address=request.client.host if request.client else "",
     )
 
 
 @router.get("/overview", response_model=wire.OverviewResponse)
-async def overview(request: Request, selected: wire.FactoryFilters = Depends(filters), db=Depends(read_snapshot),
+async def overview(request: Request, selected: wire.FactoryFilters = Depends(filters), db=Depends(get_db),
                    visibility: tuple = Depends(factory_read_visibility)):
     return await _shared_projection(request, db, visibility, ("overview", *selected.model_dump().values()),
-                                    wire.OverviewResponse, lambda: projections.overview(db, selected))
+                                    wire.OverviewResponse, lambda snapshot: projections.overview(snapshot, selected))
 
 
 @router.get("/work-items", response_model=wire.WorkListResponse)
@@ -420,20 +435,20 @@ async def work_items(
     request: Request,
     selected: wire.WorkFilters = Depends(work_filters),
     limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None),
-    db=Depends(read_snapshot), visibility: tuple = Depends(factory_read_visibility),
+    db=Depends(get_db), visibility: tuple = Depends(factory_read_visibility),
 ):
     query = ("work-list", *selected.model_dump().values(), limit, cursor)
     return await _shared_projection(request, db, visibility, query, wire.WorkListResponse,
-                                    lambda: projections.work_list(db, selected, limit, cursor))
+                                    lambda snapshot: projections.work_list(snapshot, selected, limit, cursor))
 
 
 @router.get("/work-items/{item_id}", response_model=wire.WorkDetailResponse)
-async def work_item(item_id: int, request: Request, db=Depends(read_snapshot),
+async def work_item(item_id: int, request: Request, db=Depends(get_db),
                     visibility: tuple = Depends(factory_read_visibility)):
     if not 0 < item_id < 2**63:
         raise projections.FactoryReadError("invalid_filter", 422)
     return await _shared_projection(request, db, visibility, ("work-detail", item_id), wire.WorkDetailResponse,
-                                    lambda: projections.work_detail(db, item_id))
+                                    lambda snapshot: projections.work_detail(snapshot, item_id))
 
 
 @router.get("/milestone-states", response_model=wire.MilestoneStatesResponse)
@@ -462,13 +477,13 @@ async def campaigns(
     selected: wire.FactoryFilters = Depends(filters),
     status: str = Query("all"),
     limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None),
-    db=Depends(read_snapshot), visibility: tuple = Depends(factory_read_visibility),
+    db=Depends(get_db), visibility: tuple = Depends(factory_read_visibility),
 ):
     """#1252: the campaigns list. It reads the database and the snapshot cache only, never GitHub."""
-    async def load():
-        await projections.validate_filters(db, selected)
+    async def load(snapshot):
+        await projections.validate_filters(snapshot, selected)
         return await campaign_list_service.campaign_list(
-            db, team_id=selected.team_id, scope_id=selected.scope_id, status=status, limit=limit, cursor=cursor)
+            snapshot, team_id=selected.team_id, scope_id=selected.scope_id, status=status, limit=limit, cursor=cursor)
 
     try:
         offset = int(cursor) if cursor else 0
@@ -493,16 +508,16 @@ async def campaign_bottlenecks(
 
 
 @router.get("/campaigns/{campaign_id}/health", response_model=campaign_health_service.CampaignHealthResponse)
-async def campaign_health(campaign_id: int, request: Request, db=Depends(read_snapshot),
+async def campaign_health(campaign_id: int, request: Request, db=Depends(get_db),
                           visibility: tuple = Depends(factory_read_visibility)):
     """#1256: item time, cost and the last-four-hours bottleneck for the Overview health block. Read only."""
     if not 0 < campaign_id < 2**63:
         raise projections.FactoryReadError("invalid_filter", 422)
-    async def load():
-        campaign = await db.get(Campaign, campaign_id)
+    async def load(snapshot):
+        campaign = await snapshot.get(Campaign, campaign_id)
         if campaign is None:
             raise projections.FactoryReadError("resource_not_found", 404)
-        return await campaign_health_service.campaign_health(db, campaign, github_client)
+        return await campaign_health_service.campaign_health(snapshot, campaign, github_client)
 
     return await _shared_projection(
         request, db, visibility, ("campaign-health", campaign_id), campaign_health_service.CampaignHealthResponse,
