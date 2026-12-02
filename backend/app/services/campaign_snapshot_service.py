@@ -109,7 +109,8 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # row names its workflow file; a sample lists each unknown reason once; friction adds the median and the longest
 # decision wait
 # v15 (#1765): exact-head commit status timing and CI source provenance.
-CALCULATION_VERSION = "campaign-snapshot-v19"
+# v20 (#1853): the ranking credits the queue's below-the-limit time as "waiting for dispatch (a builder was free)".
+CALCULATION_VERSION = "campaign-snapshot-v20"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -219,6 +220,7 @@ class TimeWentSection(BaseModel):
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
     _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
     _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
+    _rankings_without_queue: CampaignBottlenecks | None = PrivateAttr(default=None)  # #1853: never serialized
     _member_stages: dict | None = PrivateAttr(default=None)  # #1570: never serialized
 
     @property
@@ -237,6 +239,12 @@ class TimeWentSection(BaseModel):
         """#1570: per timed member, each attempt's window with its share of each marker stage (``MARKER_STAGES`` but
         rework) and its time (``total``), so a marker side can keep only the attempts inside the item time."""
         return self._member_stages
+
+    @property
+    def rankings_without_queue(self) -> CampaignBottlenecks | None:
+        """#1853 (V1 review 6146314067): the ranking without the queue before dispatch, as a repository row reads it in
+        every view until #1906; None when no queue piece was ranked (the ranking is then the same) or from a double."""
+        return self._rankings_without_queue
 
     @property
     def waiting_exact(self) -> Fraction | None:
@@ -956,8 +964,10 @@ class _ScopeMeasures:
 
 
 async def _measure_scope(db, campaign, membership, coverage, as_of, observed, collected,
-                         only: str | None, pull_facts: dict[str, dict], *, facts: _Deliveries | None = None) -> _ScopeMeasures:
-    """The counts and timings used by both a snapshot and a row in its repository table."""
+                         only: str | None, pull_facts: dict[str, dict], *, facts: _Deliveries | None = None,
+                         queue_pieces: list[QueuePiece] | None = None) -> _ScopeMeasures:
+    """The counts and timings used by both a snapshot and a row in its repository table. ``queue_pieces`` are the
+    snapshot's queue split (#1853); a repository row passes none (#1906)."""
     gaps = [f"{repository.reason}: {repository.repo}" for repository in membership.repositories
             if not repository.complete]
     if membership.unavailable:
@@ -1021,7 +1031,8 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
                                  gaps + delivery_gaps, label, spans, span_members,
                                  pull_facts=pull_facts, item_bands=item_bands)
     time_went, bottlenecks, wait_durations, placed_required_runs = await _time_went(
-        db, campaign, list(members), coverage, as_of, gaps, collected=collected)
+        db, campaign, list(members), coverage, as_of, gaps, collected=collected,
+        **({} if queue_pieces is None else {"queue_pieces": queue_pieces}))
     scoped = {} if only is None else {"only": only}
     ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs, **scoped)
     ready = None
@@ -1136,27 +1147,28 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     coverage = await upgrade.recorded_coverage(db, campaign)
     pull_facts = await _recorded_pull_facts(db, campaign.team_context_key)
     facts = None
+    members = {_identity(member.repo, member.issue_number) for member in membership.members}  # as _measure_scope
     if historical_sizes:
         facts = await _deliveries(db, campaign, **({} if only is None else {"only": only}))
-        members = {_identity(member.repo, member.issue_number) for member in membership.members}
         pull_facts.update(await _historical_pull_sizes(db, campaign, client, members, facts, as_of, pull_facts))
     collected = await retro_attempt_collector.collect_team_attempts(
         db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
-    measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only,
-                                    pull_facts, facts=facts)
-    gap_reasons = measured.gaps + measured.delivery_gaps
-    rate_limit = await _rate_limited(db, coverage, started, as_of)
+    # #1853: the queue and its split come first, so the ranking can credit the below-the-limit time
     marker = await audit.instrumentation_start(db)
-    queue = queued_before_dispatch(collected, set(measured.members), started, as_of, marker and _naive_utc(marker))
+    queue = queued_before_dispatch(collected, members, started, as_of, marker and _naive_utc(marker))
     scope_ids = {collected.item_scope[i.item_id] for i in queue if i.item_id in collected.item_scope}
-    split = None
+    split, pieces = None, []
     if scope_ids:
         limits, autonomy, leases = await _queue_split_inputs(db, campaign, scope_ids, as_of)
         coverage_from = max(LEASE_AUDIT_SINCE, _naive_utc(marker)) if marker else as_of
         measurable = [i for i in queue if i.reason in (None, "open_at_cutoff") and i.start is not None]
         if measurable:  # V1 review 729: no measurable queue is unavailable, never four zero durations
-            split = _queue_split(split_queue(measurable, collected.item_scope, limits, autonomy, leases, coverage_from,
-                                             as_of))
+            pieces = split_queue(measurable, collected.item_scope, limits, autonomy, leases, coverage_from, as_of)
+            split = _queue_split(pieces)
+    measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only,
+                                    pull_facts, facts=facts, queue_pieces=pieces)
+    gap_reasons = measured.gaps + measured.delivery_gaps
+    rate_limit = await _rate_limited(db, coverage, started, as_of)
     flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage,
                        queued=_queue_measure(queue, measured.gaps, split),  # merge-history gaps don't bear on it
                        span_members=measured.span_members, time_went=measured.time_went,
@@ -1300,7 +1312,8 @@ def _repository_row(row: SnapshotRepository, measured: _ScopeMeasures | None) ->
                          | ({"merge_time_not_recorded"} if any(end is None for _, end, _ in spans) else set()))
     item_time = _retro_stat("median_item_time_seconds", "second", durations, "first_dispatch_to_merge",
                             timing_gaps, missing=len(spans) - len(durations))
-    window = measured.bottlenecks.whole_campaign
+    # #1853 (V1 review 6146314067): a row ranks without the queue in the whole and the filtered snapshot alike (#1906)
+    window = (measured.time_went.rankings_without_queue or measured.bottlenecks).whole_campaign
     stage = window.stages[0] if window.stages else None
     top = RepositoryBottleneck(state=window.state, coverage=window.coverage,
                                sample_count=stage.items if stage is not None else window.items,
@@ -1405,7 +1418,8 @@ def _marker_stage(row) -> str | None:
 
 
 async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], coverage, as_of: datetime,
-                     gaps: list[str], *, collected: retro_attempt_collector.TeamAttempts | None = None
+                     gaps: list[str], *, collected: retro_attempt_collector.TeamAttempts | None = None,
+                     queue_pieces: list | None = None
                      ) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], Counter[tuple[str, int]]]:
     """The campaign members' attempt time, split by the stage engine and summed; it reconciles with item time.
 
@@ -1495,6 +1509,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
             group_coverage[group] = "partial"
         reasons.add(f"{group}: unattributed_evidence")
     known = bool(attempts)
+    recorded = dict(group_coverage)  # #1853: what the recorders cover, whether or not an attempt was seen
     if not known:
         group_coverage = dict.fromkeys(GROUPS, "unavailable")
     section = TimeWentSection(
@@ -1518,8 +1533,15 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     whole_population = len(timed) == len(wanted) and not gaps and not reasons & _POPULATION_GAPS
     section._waiting_exact = (waiting_exact if known and group_coverage["waiting"] == "full" and whole_population
                               else None)
+    # #1853 (V1 review 6146314067): queue time measured before any dispatch still ranks under its recorders' coverage,
+    # while item time stays unknown
     rankings = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
-                                 group_coverage=group_coverage, unknown_reasons=section.unknown_reasons)
+                                 group_coverage=recorded if queue_pieces else group_coverage,
+                                 unknown_reasons=section.unknown_reasons, queue=queue_pieces or ())
+    if queue_pieces:  # without a queue the rows read ``rankings`` itself; set only when it differs, like the others
+        section._rankings_without_queue = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
+                                                            group_coverage=group_coverage,
+                                                            unknown_reasons=section.unknown_reasons)
     return section, rankings, wait_durations, placed_required_runs
 
 

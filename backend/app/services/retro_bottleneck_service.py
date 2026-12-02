@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
@@ -14,7 +15,7 @@ from typing import Literal
 from pydantic import BaseModel, PrivateAttr
 
 from app.services.retro_diagnosis_service import StageDiagnosis
-from app.services.retro_stage_engine import AttemptStages, AttemptWindow, StageInterval, breakdown
+from app.services.retro_stage_engine import AttemptStages, AttemptWindow, StageInterval, breakdown, exact_seconds
 
 MINIMUM_SHARE = 0.10
 MINIMUM_ITEMS = 5
@@ -23,6 +24,11 @@ RANKED_GROUPS = ("waiting", "process")
 Coverage = Literal["full", "partial", "unavailable"]
 StageKey = tuple[str, str, str]
 IssueKey = tuple[str, int]  # canonical repository and issue number, shared across retries
+# #1853: "Waiting for dispatch (a builder was free)", the backlog queue before a member's first dispatch while a slot
+# was free (#1852's below-the-limit pieces). Outside item time, it still joins the ranking's denominator (Supervisor
+# 42910). Time at the limit, paused or unknown is never ranked. The re-dispatch wait inside item time stays the
+# separate ("waiting", "dispatch", "dispatch") stage.
+BUILDER_FREE: StageKey = ("waiting", "dispatch_builder_free", "dispatch")
 
 
 @dataclass(frozen=True)
@@ -107,8 +113,10 @@ def _utc(value: datetime) -> datetime:
 
 def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datetime,
                 window: Literal["whole_campaign", "last_four_hours"],
-                group_coverage: dict[str, Coverage], unknown_reasons: list[str]) -> BottleneckWindow:
-    """Clip before applying the shared stage credits. Samples are distinct issues with credited time."""
+                group_coverage: dict[str, Coverage], unknown_reasons: list[str],
+                queue: Iterable = ()) -> BottleneckWindow:
+    """Clip before applying the shared stage credits. Samples are distinct issues with credited time. ``queue`` holds
+    #1852's queue pieces (``member``, ``start``, ``end``, ``kind``); only below-the-limit ones are credited (#1853)."""
     label = "Whole campaign" if window == "whole_campaign" else "Last 4 hours"
     included_groups = {group for group in RANKED_GROUPS if group_coverage[group] != "unavailable"}
     by_stage: dict[StageKey, dict[IssueKey, list[float]]] = defaultdict(lambda: defaultdict(list))
@@ -132,6 +140,13 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
                     if part > 0:
                         classes[row.group, row.stage, row.actor][correction] += part
                         class_issues[row.group, row.stage, row.actor][correction].add(attempt.issue)
+    for piece in queue:  # #1853: clipped to the window like an attempt
+        left, right = max(start, piece.start), min(as_of, piece.end)
+        if piece.kind != "below_limit" or BUILDER_FREE[0] not in included_groups or left >= right:
+            continue
+        observed_items.add(piece.member)
+        by_stage[BUILDER_FREE][piece.member].append((right - left).total_seconds())
+        exact[BUILDER_FREE] += exact_seconds(right - left)
 
     samples = {key: [fsum(parts) for parts in issues.values()] for key, issues in by_stage.items()}
     totals = {key: fsum(times) for key, times in samples.items()}
@@ -183,12 +198,13 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
 
 
 def build_bottlenecks(attempts: list[RankingAttempt], *, start: datetime, as_of: datetime,
-                      group_coverage: dict[str, Coverage], unknown_reasons: list[str]) -> CampaignBottlenecks:
-    """Recalculate the recent window's stage credits after clipping its intervals."""
-    start = min(start, as_of)
+                      group_coverage: dict[str, Coverage], unknown_reasons: list[str],
+                      queue: Iterable = ()) -> CampaignBottlenecks:
+    """Recalculate the recent window's stage credits after clipping its intervals and queue pieces."""
+    start, queue = min(start, as_of), list(queue)
     return CampaignBottlenecks(
         whole_campaign=rank_window(attempts, start=start, as_of=as_of, window="whole_campaign",
-                                   group_coverage=group_coverage, unknown_reasons=unknown_reasons),
+                                   group_coverage=group_coverage, unknown_reasons=unknown_reasons, queue=queue),
         last_four_hours=rank_window(attempts, start=max(start, as_of - PANEL_WINDOW), as_of=as_of,
                                     window="last_four_hours", group_coverage=group_coverage,
-                                    unknown_reasons=unknown_reasons))
+                                    unknown_reasons=unknown_reasons, queue=queue))
