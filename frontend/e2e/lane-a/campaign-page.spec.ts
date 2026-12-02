@@ -926,13 +926,24 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
     await expect(showAll).toBeFocused()
     await inPanel(showAll)
   }
-  // #1883: a v19 snapshot. Each marker carries two shown stages and the CI share, and Flow its disclosed limits. Analysis stays
-  // within the same target at 1440 px, and nothing scrolls sideways at 390 px with every change open.
+  // #1883, #1854: a v20 snapshot. Each marker carries two shown stages and the CI share, and Flow its disclosed limits and the
+  // queue before dispatch with all four parts of its split; the ranking leads with the free-builder wait (#1853). Analysis
+  // stays within the same target at 1440 px, and nothing scrolls sideways at 390 px with every change and the queue open.
   const side = (minutes: number) => ({ items: 6, median_seconds: minutes * 60, coverage: 'full', unknown_reasons: [] })
   const unrecorded = { items: 0, median_seconds: null, coverage: 'unavailable', unknown_reasons: ['stage_not_recorded'] }
-  const v19 = { ...v44, snapshot: { ...v44.snapshot, reviews: REVIEWS, flow: {
+  const whole = v44.snapshot.bottlenecks.whole_campaign
+  const builderFree = { ...whole.stages[0], key: 'builder-free', group: 'waiting', stage: 'dispatch_builder_free',
+    actor: 'dispatch', credited_seconds: 90_000, share: 0.31, items: 40, median_seconds: 1800, small_sample: false }
+  const v19 = { ...v44, snapshot: { ...v44.snapshot, reviews: REVIEWS,
+    bottlenecks: { ...v44.snapshot.bottlenecks, whole_campaign: { ...whole, stages: [builderFree, ...whole.stages] } },
+    flow: {
     ...v44.snapshot.flow,
     marker_limits: ['required_check_changes_not_marker_sources', 'decision_waits_share_pause_overlap'],
+    queued: { items: 40, median_seconds: 10_800, p85_seconds: 36_000, small_sample: false, open: 3, unknown: 2,
+      coverage: 'partial', unknown_reasons: ['before_lease_coverage'],
+      basis: 'from admission (the later of the campaign start and item creation) to the first dispatch; outside item time',
+      split: { at_limit_seconds: 216_000, below_limit_seconds: 90_000, paused_seconds: 14_400, unknown_seconds: 28_800,
+        unknown_reasons: ['before_lease_coverage', 'lease_start_not_recorded'] } },
     markers: v44.snapshot.flow.markers.map(marker => ({ ...marker,
       stages: [
         { stage: 'review', before: side(42), after: side(18), changed: true, mapped: true, shown: true },
@@ -951,11 +962,16 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
     await expect(summaries).toHaveCount(3)
     if (width === 1440) {  // the default view: the stage waits wait behind their closed details controls
       const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
-      expect(screens, 'Analysis on a v19 snapshot is at most 4.1 screens').toBeLessThanOrEqual(4.1)
+      expect(screens, 'Analysis on a v20 snapshot is at most 4.1 screens').toBeLessThanOrEqual(4.1)
       await summaries.first().click()
       await expect(page.getByText('Review · median 42 min → 18 min (n 6 → 6)').first()).toBeVisible()
       await expect(page.getByText('CI share · 21% → 34% (n 6 → 6)').first()).toBeVisible()
-    } else {  // every change and every details control open: nothing scrolls sideways
+      await page.getByText(/^Queued before dispatch · median 3 h · p85 10 h · n 40/).click()
+      await expect(page.getByRole('list', { name: 'Queue split' }).getByRole('listitem')).toHaveText([
+        'At the dispatch limit · 2 d 12 h', 'Below the limit (a builder was free) · 25 h', 'Paused · 4 h',
+        /^Unknown · 8 h \(/])
+    } else {  // every change, every details control and the queue open: nothing scrolls sideways
+      await page.getByText(/^Queued before dispatch/).click()
       await page.getByRole('button', { name: /^Show all \d+ changes$/ }).click()
       await expect(summaries).toHaveCount(11)
       for (const summary of await summaries.all()) await summary.click()
