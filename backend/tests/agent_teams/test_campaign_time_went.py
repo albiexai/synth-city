@@ -606,6 +606,57 @@ async def test_the_queue_before_lease_coverage_is_unknown(db, world, monkeypatch
     assert split.unknown_reasons == ["before_lease_coverage"]
 
 
+# #1853: the queue's below-the-limit time feeds the ranking's "waiting for dispatch (a builder was free)"
+async def _builder_free(db, world, *, held):
+    """Member 10 queued from the campaign start to its dispatch at 180, with ``held`` of 4 slots leased throughout."""
+    await _recording(db)
+    await _policy(db, world, -60, limit=4, autonomy=True)
+    for n in range(20, 20 + held):
+        await _released(db, world, n, leased=-30, released=300, dispatched=-20)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 180, launch=a.launch_id)
+    return await _build(db, world, [10], as_of=_m(240))
+
+
+@pytest.mark.parametrize("case", ["free_slot", "full_team"])
+async def test_only_the_queue_below_the_limit_is_ranked(db, world, case):
+    snapshot = await _builder_free(db, world, held=2 if case == "free_slot" else 4)
+    whole = snapshot.bottlenecks.whole_campaign
+    queued = snapshot.flow.queued.split
+    if case == "free_slot":
+        assert queued.below_limit_seconds == 180 * MIN
+        observed = whole.largest_observed  # one item: below the 5-item threshold, so observed, not ranked
+        assert (observed.stage, observed.actor, observed.items, observed.credited_seconds) == (
+            "dispatch_builder_free", "dispatch", 1, 180 * MIN)
+    else:  # the wait at the limit is context beside the team size, never a ranked stage
+        assert (queued.at_limit_seconds, queued.below_limit_seconds) == (180 * MIN, 0)
+        assert (whole.largest_observed, whole.credited_seconds) == (None, 0)
+    assert snapshot.time_went.total_seconds == 60 * MIN  # the queue stays outside item time
+
+
+async def test_a_recompute_of_a_v19_frozen_version_keeps_its_cutoff_and_ranks_the_free_builder_wait(db, world):
+    """#1531: a recompute measures to version 1's cutoff; under v20 its ranking carries the below-the-limit queue."""
+    snapshot = await _builder_free(db, world, held=2)
+    old = snapshot.model_dump(mode="json")
+    for window in ("whole_campaign", "last_four_hours"):
+        old["bottlenecks"][window].update(largest_observed=None, credited_seconds=0.0, items=1)
+    old["calculation_version"] = "campaign-snapshot-v19"
+    campaign = await campaigns.current(db, world.team)
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v19",
+                            payload=old, created_by="operator"))
+    await db.commit()
+    labelled = [_issue("a1", 10, state="closed")]
+    again = await snapshots.recompute(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR)
+    rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
+                             .order_by(CampaignSnapshot.version))).all()
+    assert [(row.version, row.calculation_version) for row in rows] == [
+        (1, "campaign-snapshot-v19"), (2, snapshots.CALCULATION_VERSION)]
+    assert rows[0].payload == old
+    assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
+    observed = rows[1].payload["bottlenecks"]["whole_campaign"]["largest_observed"]
+    assert (observed["stage"], observed["credited_seconds"]) == ("dispatch_builder_free", 180 * MIN)
+
+
 async def test_check_runs_recorded_too_late_make_the_section_partial(db, world):
     await _recording(db, checks=False)
     a = await _item(db, world, 10, nonce="nonce-a", launch=True)
