@@ -59,6 +59,25 @@ describe("one Filter button with chips (#1798)", () => {
     expect(within(screen.getByRole("group", { name: "Active filters" })).getAllByRole("button")).toHaveLength(2);
   });
 
+  it("draws a numbered chip with a remove button for a valid value that is not in the first page of names", async () => {
+    const { requests } = fixtureFetch((path) =>
+      path === "factory/repositories"
+        ? jsonResponse({ ...repositories.normal.response, has_more: true })
+        : jsonResponse(work.first_page.response),
+    );
+    renderRoute(<WorkPage />, "/work?scope_id=99&provider=codex-cli");
+    await settle();
+    const chips = within(screen.getByRole("group", { name: "Active filters" }));
+    expect(chips.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual([
+      "Remove filter Repository: scope 99",
+      "Remove filter Harness: Codex CLI",
+    ]);
+    expect(lastQuery(requests).get("scope_id")).toBe("99");
+    fireEvent.click(chips.getByRole("button", { name: "Remove filter Repository: scope 99" }));
+    await settle();
+    expect(lastQuery(requests).get("scope_id")).toBeNull();
+  });
+
   it("draws no chip for a link value that names nothing, and keeps one Reset link and the notice", async () => {
     const { requests } = serve();
     renderRoute(<WorkPage />, "/work?team_id=999");

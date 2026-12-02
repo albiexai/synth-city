@@ -83,15 +83,15 @@ function CategoryChips({
 function FilterChips({ chips, onRemove }: { chips: { key: string; text: string }[]; onRemove: (key: string) => void }) {
   if (chips.length === 0) return null;
   return (
-    <div role="group" aria-label="Active filters" className="flex flex-wrap items-center gap-2">
+    <div role="group" aria-label="Active filters" className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
       {chips.map(({ key, text }) => (
-        <span key={key} className="inline-flex min-h-9 items-center rounded-full border border-primary bg-accent pl-3 text-sm">
-          <span className="break-words py-1">{text}</span>
+        <span key={key} className="inline-flex min-h-9 min-w-0 max-w-full items-center rounded-full border border-primary bg-accent pl-3 text-sm">
+          <span className="min-w-0 py-1 [overflow-wrap:anywhere]">{text}</span>
           <button
             type="button"
             aria-label={`Remove filter ${text}`}
             onClick={() => onRemove(key)}
-            className="h-9 rounded-full px-3 text-muted-foreground hover:text-foreground"
+            className="h-9 shrink-0 rounded-full px-3 text-muted-foreground hover:text-foreground"
           >
             ×
           </button>
@@ -109,7 +109,7 @@ export function FactoryFilters({
 }) {
   const [raw, setParams] = useSearchParams();
   const location = useLocation();
-  const { params, unknown, teams, repositories, owners } = useFactoryFilters(work);
+  const { params, unknown, teams, repositories, owners, ready } = useFactoryFilters(work);
   const [open, setOpen] = useState(false);
   const owner = params.get("owner_slot_id") ?? "";
   const update = (name: string, value: string) => {
@@ -124,15 +124,17 @@ export function FactoryFilters({
     raw.has(key),
   ) || (work && raw.has("owner_slot_id")) || (raw.has("category") && raw.get("category") !== "open");
   const names = unknown.map((key) => ({ team_id: "team", scope_id: "repository", owner_slot_id: "owner" })[key]);
-  // The chips read the same name lists as the selects. A value with no name is not drawn.
-  const named = (list: { value: string; label: string }[], value: string | null) =>
-    list.find((option) => option.value === value)?.label;
+  // The chips read the same name lists as the selects. A value that passed the check but is not in the list (the
+  // list can be one page of many) still draws a chip, named by its number, so it can be removed. While the names load
+  // no such chip is drawn, so a name does not flash as a number.
+  const named = (list: { value: string; label: string }[], value: string | null, noun: string) =>
+    value ? list.find((option) => option.value === value)?.label ?? (ready ? `${noun} ${value}` : undefined) : undefined;
   const provider = params.get("provider");
   const chips = [
-    { key: "team_id", prefix: "Team", text: named(teams, params.get("team_id")) },
-    { key: "scope_id", prefix: "Repository", text: named(repositories, params.get("scope_id")) },
+    { key: "team_id", prefix: "Team", text: named(teams, params.get("team_id"), "team") },
+    { key: "scope_id", prefix: "Repository", text: named(repositories, params.get("scope_id"), "scope") },
     { key: "provider", prefix: "Harness", text: provider ? harnesses[provider as keyof typeof harnesses] ?? provider : undefined },
-    { key: "owner_slot_id", prefix: "Owner", text: work ? named(owners, owner) : undefined },
+    { key: "owner_slot_id", prefix: "Owner", text: work ? named(owners, owner || null, "slot") : undefined },
   ].flatMap(({ key, prefix, text }) => (text ? [{ key, text: `${prefix}: ${text}` }] : []));
   return (
     <div className="space-y-2">
