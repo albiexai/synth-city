@@ -220,6 +220,7 @@ class TimeWentSection(BaseModel):
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
     _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
     _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
+    _rankings_without_queue: CampaignBottlenecks | None = PrivateAttr(default=None)  # #1853: never serialized
     _member_stages: dict | None = PrivateAttr(default=None)  # #1570: never serialized
 
     @property
@@ -238,6 +239,12 @@ class TimeWentSection(BaseModel):
         """#1570: per timed member, each attempt's window with its share of each marker stage (``MARKER_STAGES`` but
         rework) and its time (``total``), so a marker side can keep only the attempts inside the item time."""
         return self._member_stages
+
+    @property
+    def rankings_without_queue(self) -> CampaignBottlenecks | None:
+        """#1853 (V1 review 6146314067): the ranking without the queue before dispatch, as a repository row reads it in
+        every view until #1906; None when no queue piece was ranked (the ranking is then the same) or from a double."""
+        return self._rankings_without_queue
 
     @property
     def waiting_exact(self) -> Fraction | None:
@@ -1178,7 +1185,8 @@ def _repository_row(row: SnapshotRepository, measured: _ScopeMeasures | None) ->
                          | ({"merge_time_not_recorded"} if any(end is None for _, end, _ in spans) else set()))
     item_time = _retro_stat("median_item_time_seconds", "second", durations, "first_dispatch_to_merge",
                             timing_gaps, missing=len(spans) - len(durations))
-    window = measured.bottlenecks.whole_campaign
+    # #1853 (V1 review 6146314067): a row ranks without the queue in the whole and the filtered snapshot alike (#1906)
+    window = (measured.time_went.rankings_without_queue or measured.bottlenecks).whole_campaign
     stage = window.stages[0] if window.stages else None
     top = RepositoryBottleneck(state=window.state, coverage=window.coverage,
                                sample_count=stage.items if stage is not None else window.items,
@@ -1381,6 +1389,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
             group_coverage[group] = "partial"
         reasons.add(f"{group}: unattributed_evidence")
     known = bool(attempts)
+    recorded = dict(group_coverage)  # #1853: what the recorders cover, whether or not an attempt was seen
     if not known:
         group_coverage = dict.fromkeys(GROUPS, "unavailable")
     section = TimeWentSection(
@@ -1404,8 +1413,15 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     whole_population = len(timed) == len(wanted) and not gaps and not reasons & _POPULATION_GAPS
     section._waiting_exact = (waiting_exact if known and group_coverage["waiting"] == "full" and whole_population
                               else None)
-    rankings = build_bottlenecks(ranking_attempts, start=started, as_of=as_of, group_coverage=group_coverage,
-                                 unknown_reasons=section.unknown_reasons, queue=queue_pieces or ())  # #1853
+    # #1853 (V1 review 6146314067): queue time measured before any dispatch still ranks under its recorders' coverage,
+    # while item time stays unknown
+    rankings = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
+                                 group_coverage=recorded if queue_pieces else group_coverage,
+                                 unknown_reasons=section.unknown_reasons, queue=queue_pieces or ())
+    if queue_pieces:  # without a queue the rows read ``rankings`` itself; set only when it differs, like the others
+        section._rankings_without_queue = build_bottlenecks(ranking_attempts, start=started, as_of=as_of,
+                                                            group_coverage=group_coverage,
+                                                            unknown_reasons=section.unknown_reasons)
     return section, rankings, wait_durations, placed_required_runs
 
 

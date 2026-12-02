@@ -607,31 +607,50 @@ async def test_the_queue_before_lease_coverage_is_unknown(db, world, monkeypatch
 
 
 # #1853: the queue's below-the-limit time feeds the ranking's "waiting for dispatch (a builder was free)"
-async def _builder_free(db, world, *, held):
-    """Member 10 queued from the campaign start to its dispatch at 180, with ``held`` of 4 slots leased throughout."""
+async def _builder_free(db, world, *, held, numbers=(10,), dispatched=180):
+    """Members queued from the campaign start to their dispatch at ``dispatched`` (None: still queued at the cutoff
+    240), with ``held`` of 4 slots leased throughout."""
     await _recording(db)
     await _policy(db, world, -60, limit=4, autonomy=True)
     for n in range(20, 20 + held):
         await _released(db, world, n, leased=-30, released=300, dispatched=-20)
-    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
-    await _dispatch(db, a.id, 180, launch=a.launch_id)
-    return await _build(db, world, [10], as_of=_m(240))
+    for number in numbers:
+        item = await _item(db, world, number, nonce=f"nonce-{number}", launch=True)
+        if dispatched is not None:
+            await _dispatch(db, item.id, dispatched, launch=item.launch_id)
+    return await _build(db, world, list(numbers), as_of=_m(240))
 
 
-@pytest.mark.parametrize("case", ["free_slot", "full_team"])
+@pytest.mark.parametrize("case", ["free_slot", "full_team", "never_dispatched", "repository_view"])
 async def test_only_the_queue_below_the_limit_is_ranked(db, world, case):
-    snapshot = await _builder_free(db, world, held=2 if case == "free_slot" else 4)
+    if case == "repository_view":  # V1 review 6146314067: a repository row reads the same in both views (#1906)
+        numbers = tuple(range(10, 15))
+        whole = await _builder_free(db, world, held=2, numbers=numbers)
+        top = whole.bottlenecks.whole_campaign.stages[0]
+        assert (top.stage, top.items, top.share) == ("dispatch_builder_free", 5, 1.0)  # the snapshot ranks it
+        row = next(row for row in whole.repositories if row.repo == "o/a1")
+        labelled = [_issue("a1", number, state="closed") for number in numbers]
+        filtered = await snapshots.build_snapshot(db, await campaigns.current(db, world.team),
+                                                  FakeGithub(labelled={"a1": labelled}), as_of=_m(240),
+                                                  cached=False, repository=row.repo)
+        assert next(row for row in filtered.repositories if row.repo == "o/a1").top_bottleneck == row.top_bottleneck
+        assert row.top_bottleneck.stage is None  # the row ranks without the queue in both views
+        return
+    snapshot = await _builder_free(db, world, held=4 if case == "full_team" else 2,
+                                   dispatched=None if case == "never_dispatched" else 180)
     whole = snapshot.bottlenecks.whole_campaign
     queued = snapshot.flow.queued.split
-    if case == "free_slot":
-        assert queued.below_limit_seconds == 180 * MIN
-        observed = whole.largest_observed  # one item: below the 5-item threshold, so observed, not ranked
-        assert (observed.stage, observed.actor, observed.items, observed.credited_seconds) == (
-            "dispatch_builder_free", "dispatch", 1, 180 * MIN)
-    else:  # the wait at the limit is context beside the team size, never a ranked stage
+    if case == "full_team":  # the wait at the limit is context beside the team size, never a ranked stage
         assert (queued.at_limit_seconds, queued.below_limit_seconds) == (180 * MIN, 0)
         assert (whole.largest_observed, whole.credited_seconds) == (None, 0)
-    assert snapshot.time_went.total_seconds == 60 * MIN  # the queue stays outside item time
+    else:  # V1 review 6146314067: a queue measured before any dispatch still ranks, item time unknown
+        waited = 240 if case == "never_dispatched" else 180
+        assert queued.below_limit_seconds == waited * MIN
+        observed = whole.largest_observed  # one item: below the 5-item threshold, so observed, not ranked
+        assert (observed.stage, observed.actor, observed.items, observed.credited_seconds) == (
+            "dispatch_builder_free", "dispatch", 1, waited * MIN)
+    # the queue stays outside item time
+    assert snapshot.time_went.total_seconds == (None if case == "never_dispatched" else 60 * MIN)
 
 
 async def test_a_recompute_of_a_v19_frozen_version_keeps_its_cutoff_and_ranks_the_free_builder_wait(db, world):
