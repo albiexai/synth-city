@@ -3451,6 +3451,50 @@ class IssueDifficultyProvenance(BaseModel):
     actor_reference: str | None
 
 
+_DispositionIssue = Annotated[int, Field(strict=True, gt=0, le=2**31 - 1)]
+
+
+class SplitWorkItemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["split"]
+    part_issue_numbers: list[_DispositionIssue] = Field(min_length=2, max_length=32)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class WaitWorkItemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["waiting"]
+    dependency_issue_number: _DispositionIssue
+    reason: str = Field(min_length=1, max_length=500)
+
+
+WorkItemDispositionRequest = Annotated[
+    SplitWorkItemRequest | WaitWorkItemRequest, Field(discriminator="kind")]
+
+
+class SplitWorkItemDisplay(BaseModel):
+    kind: Literal["split"] = "split"
+    part_issue_numbers: list[_DispositionIssue]
+    merged_count: int
+    total_count: int
+    ready_to_end: bool
+
+
+class WaitingWorkItemDisplay(BaseModel):
+    kind: Literal["waiting"] = "waiting"
+    dependency_issue_number: _DispositionIssue
+
+
+WorkItemDisplayState = Annotated[SplitWorkItemDisplay | WaitingWorkItemDisplay, Field(discriminator="kind")]
+
+
+class WorkItemDispositionResult(BaseModel):
+    display_state: WorkItemDisplayState
+    audit_event_id: int
+
+
 class GithubWorkItemResponse(BaseModel):
     id: int
     scope_id: int
@@ -3464,6 +3508,7 @@ class GithubWorkItemResponse(BaseModel):
     github_updated_at: datetime
     issue_type: str
     dispatch_status: str
+    display_state: WorkItemDisplayState | None = Field(default=None, exclude_if=lambda value: value is None)
     difficulty_provenance: IssueDifficultyProvenance | None = Field(default=None, exclude_if=lambda value: value is None)
     pending_reason: Optional[str] = None
     workspace_wait_reason: str | None = None
