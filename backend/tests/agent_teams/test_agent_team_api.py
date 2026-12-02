@@ -417,6 +417,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
             "design_label": "deck-design",
             "merge_policy": "auto",
             "review_causes": [" Missing boundary case ", "Incorrect data"],
+            "size_exclusion_globs": [" subprojects/** ", "subprojects/**"],
             "max_approval_rounds": 4,
             "max_concurrent_dispatched": 2,
             "max_verification_retries": 3,
@@ -436,6 +437,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert scope["merge_policy"] == "auto"
     assert scope["github_auth_mode"] == "app"
     assert scope["review_causes"] == ["Missing boundary case", "Incorrect data"]
+    assert scope["size_exclusion_globs"] == ["subprojects/**"]
     assert (await db.get(TeamGithubScope, scope["id"])).github_app_installation_id == 73
     assert isinstance(scope["github_poll_token_configured"], bool)
     assert scope["max_verification_retries"] == 3
@@ -474,12 +476,20 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
         "seed_command": "./example-cli --load fixtures",
         "viewports": [],
     }
+    assert list_response.json()["scopes"][0]["size_exclusion_globs"] == ["subprojects/**"]
+
+    invalid_glob = await client.patch(
+        f"/api/v1/agent-teams/github-scopes/{scope['id']}",
+        json={"size_exclusion_globs": ["../subprojects/**"]},
+    )
+    assert invalid_glob.status_code == 422
 
     update_response = await client.patch(
         f"/api/v1/agent-teams/github-scopes/{scope['id']}",
         json={
             "merge_policy": "human",
             "review_causes": None,
+            "size_exclusion_globs": [],
             "build_dir_template": "build",
             "max_build_parallelism": 4,
             "github_auth_mode": "ambient",
@@ -490,6 +500,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert update_response.status_code == 200
     assert "missing or wrong test" in update_response.json()["review_causes"]
     assert update_response.json()["merge_policy"] == "human"
+    assert update_response.json()["size_exclusion_globs"] == []
     assert update_response.json()["build_dir_template"] == "build"
     assert update_response.json()["max_build_parallelism"] == 4
     assert update_response.json()["github_auth_mode"] == "ambient"

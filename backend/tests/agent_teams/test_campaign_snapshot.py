@@ -1805,6 +1805,10 @@ class _SuiteHistory(FakeGithub):
         assert (owner, repo, head_sha) == ("o", "a1", self.tip)
         return self.history
 
+    async def get_pull(self, owner, repo, number):
+        pull = await self.read_test_evidence_object(f"/repos/{owner}/{repo}/pulls/{number}", token=None)
+        return {**pull, "state": "closed"}
+
     async def read_test_evidence_object(self, endpoint, *, token, params=None):
         if endpoint.startswith("/repos/o/a1/pulls/"):
             number = int(endpoint.rsplit("/", 1)[1])

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -12,6 +13,7 @@ from sqlalchemy import event, text
 from app.models.database import AgentTeamPreset, GithubWorkItem, TeamGithubScope
 from app.services import factory_audit_service as audit
 from app.services import factory_metrics_service as metrics
+from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubPullFile, GithubTreeEntry
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_watcher_service import GithubWatcherService
 from tests.factory.test_factory_audit_metrics import (  # noqa: F401  (fixtures and helpers of the audit tests)
@@ -39,8 +41,9 @@ def _pull(number, *, repo=REPO, head_repo=None, **values):
 class _Client:
     """Answers get_pull from a table; an exception in the table is raised."""
 
-    def __init__(self, pulls=None):
+    def __init__(self, pulls=None, file_lists=None):
         self.pulls = pulls or {}
+        self.file_lists = file_lists or {}
         self.reads = []
 
     async def get_pull(self, owner, repo, number, *, token=None):
@@ -49,6 +52,11 @@ class _Client:
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    async def list_pull_files(self, owner, repo, number, changed_files):
+        if number not in self.file_lists:
+            raise GithubClientResponseError("pull files unavailable")
+        return self.file_lists[number]
 
 
 async def _start(store):
@@ -125,14 +133,56 @@ async def test_a_rolled_back_merge_leaves_nothing_due(store):
 
 # 2
 @pytest.mark.invariant
-async def test_a_due_pull_gets_one_event_with_every_value(store):
+@pytest.mark.parametrize("scenario, counted, reason", [
+    pytest.param("default_paths", 0, None, id="lock-and-generated-directories"),
+    pytest.param("unavailable", 150, "file_list_unavailable", id="unavailable-files"),
+    pytest.param("inconsistent", 150, "inconsistent_totals", id="inconsistent-file-totals"),
+    pytest.param("generated_names", 50, None, id="default-generated-filenames"),
+    pytest.param("file_limit", 150, "file_limit", id="over-3000-files"),
+    pytest.param("attribute_limit", 150, "attributes_unavailable", id="over-32-attribute-files"),
+])
+async def test_a_due_pull_gets_one_event_with_every_value(store, scenario, counted, reason):
     await _start(store)
     await _merge(store, 203, 73)
-    await _poll(store, _Client())
+    files = [GithubPullFile(path, lines) for path, lines in (
+        ("pnpm-lock.yaml", 120), ("dist/generated.js", 30), ("logo.bin", 0), ("doc.pdf", 0))]
+    attributes = {}
+    if scenario == "inconsistent":
+        files[0] = GithubPullFile("pnpm-lock.yaml", 119)
+    elif scenario == "generated_names":
+        generated = ("app.min.js", "app.min.css", "item.pb.go", "item_pb2.py", "item_pb2_grpc.py")
+        files = [GithubPullFile(f"src/{name}", 20) for name in generated] + [GithubPullFile("src/app.py", 50)]
+    elif scenario == "attribute_limit":
+        files = [GithubPullFile("nested/" * 33 + "app.py", 150)]
+        for depth in range(1, 34):
+            path = "nested/" * depth + ".gitattributes"
+            attributes[path] = GithubTreeEntry(path, "100644", "blob", "a" * 40)
+
+    changed_files = 3001 if scenario == "file_limit" else len(files)
+    client = _Client(
+        pulls={73: _pull(73, changed_files=changed_files)},
+        file_lists={} if scenario == "unavailable" else {73: files},
+    )
+    client.list_pull_files = AsyncMock(side_effect=client.list_pull_files)
+    client.get_commit_snapshot = AsyncMock(return_value=GithubCommitSnapshot("d" * 40, "b" * 40))
+    client.get_recursive_tree = AsyncMock(return_value=attributes)
+    client.get_attribute_blob = AsyncMock(return_value=b"")
+    await _poll(store, client)
+
+    if scenario == "file_limit":
+        client.list_pull_files.assert_not_awaited()
+    if scenario == "attribute_limit":
+        client.get_recursive_tree.assert_awaited_once()
+        client.get_attribute_blob.assert_not_awaited()
+
     (fact,) = await _facts(store)
+    filtered = reason is None
     assert fact["after"] == {
-        "additions": 120, "deletions": 30, "changed_files": 4, "commit_count": 3,
-        "merged_by": "shared-account", "merged_by_type": "User", "merge_path": "unknown"}
+        "additions": 120, "deletions": 30, "changed_files": changed_files, "commit_count": 3,
+        "merged_by": "shared-account", "merged_by_type": "User", "merge_path": "unknown",
+        "size_all_lines": 150, "size_counted_lines": counted,
+        "size_excluded_lines": 150 - counted if filtered else None, "size_filtered": filtered,
+        "size_filter_reason": reason}
     assert fact["snapshot"]["artifact"] == f"{REPO}/pull/73"
     assert fact["snapshot"]["attempt"] == "item:203:launch:None:revision:None"
     assert fact["fact_time"].startswith("2026-10-07 09:00:00")
