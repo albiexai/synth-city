@@ -1477,6 +1477,9 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await install_forward_coverage(conn)
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
+    check_columns = await _sqlite_columns(conn, "github_check_run_history")
+    if check_columns and "workflow_run_id" not in check_columns:
+        await conn.execute(text("ALTER TABLE github_check_run_history ADD COLUMN workflow_run_id BIGINT"))
     await _sqlite_migrate_hot_lookup_indexes(conn)
     await conn.commit()
 
@@ -1497,6 +1500,8 @@ async def init_db() -> None:
             if conn.dialect.name == "postgresql":
                 await conn.execute(text(
                     "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
+                await conn.execute(text(
+                    "ALTER TABLE github_check_run_history ADD COLUMN IF NOT EXISTS workflow_run_id BIGINT"))
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)
             await install_rate_limit_history_coverage(conn)

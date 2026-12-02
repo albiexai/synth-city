@@ -620,6 +620,7 @@ class GithubCheckRunHistory(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime)
     job_created_at: Mapped[datetime | None] = mapped_column(DateTime)
     run_attempt: Mapped[int | None] = mapped_column(Integer)
+    workflow_run_id: Mapped[int | None] = mapped_column(BigInteger)
     workflow_name: Mapped[str | None] = mapped_column(String)
     workflow_path: Mapped[str | None] = mapped_column(String)
     observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
