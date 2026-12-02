@@ -5,6 +5,7 @@ import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
 import v44 from '../../tests/fixtures/campaign/v44-campaign-page.json' with { type: 'json' }
+import growth from '../../tests/fixtures/campaign/suite-growth.json' with { type: 'json' }
 import type { SnapshotReviews, SnapshotReviewStats } from '../../src/types/factory'
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
@@ -1068,4 +1069,34 @@ test('@active at 1440 px the tiles and Size are in the first screen, and the Rec
   await page.locator('summary', { hasText: 'Pull request line counts' }).click()
   await expect(excluded).toBeVisible()
   await expect(page.getByText('Not filtered', { exact: false })).toBeVisible()
+})
+
+// #1924 (#1580 part 4b-ii): the geometry gates with the Tests tile in the Headline group (the Supervisor's criteria, 44695). At
+// 1440x900 the whole Size heading fits within 900 px and Analysis is at most 4.1 screens (#1848). At 390 px the Size heading moves
+// down by at most the tile's height (80 px) compared with the same snapshot without suite growth, Analysis is not longer, and the
+// page does not scroll sideways.
+test('@active the Tests tile keeps the geometry gates at 1440 px and at 390 px', async ({ page }) => {
+  const without = { ...v44, snapshot: { ...v44.snapshot, reviews: REVIEWS } }
+  const withTile = { ...without, snapshot: { ...without.snapshot, ci: { ...v44.snapshot.ci, suite_growth: growth.synth_city } } }
+  const measure = async (body: object, width: number, height: number) => {
+    await page.setViewportSize({ width, height })
+    await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: body }))
+    await page.goto('/insights/retrospectives/41')
+    await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
+    const heading = await page.getByRole('heading', { name: 'Size', exact: true }).boundingBox()
+    await tabLink(page, 'Analysis').click()
+    const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+    return { sizeBottom: heading!.y + heading!.height, screens, overflow }
+  }
+  await open(page, 1440, 'light', withTile)
+  await expect(page.getByRole('group', { name: /^Tests: / })).toContainText('+1,662 (+28.9%)')
+  const wide = await measure(withTile, 1440, 900)
+  expect(wide.sizeBottom, 'the whole Size heading fits within 900 px at 1440 px').toBeLessThanOrEqual(900)
+  expect(wide.screens, 'Analysis is at most 4.1 screens').toBeLessThanOrEqual(4.1)
+  const before = await measure(without, 390, 844)
+  const after = await measure(withTile, 390, 844)
+  expect(after.sizeBottom - before.sizeBottom, 'the Size heading moves down by at most the tile height at 390 px').toBeLessThanOrEqual(80)
+  expect(after.screens, 'Analysis is not longer at 390 px').toBeLessThanOrEqual(before.screens)
+  expect(after.overflow, 'the page does not scroll sideways at 390 px').toBe(0)
 })

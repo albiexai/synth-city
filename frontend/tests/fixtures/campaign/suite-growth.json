@@ -188,7 +188,13 @@
       "pulls_with_changed_lines": 124
      }
     ],
-    "daily": [],
+    "daily": [
+     {"date": "2026-11-26", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 5760, "known_suites": 3, "expected_suites": 3}], "suite_counts": {"backend (pytest)": {"value": 4360, "unit": "test_definitions", "source": "source", "sha": "198a450308225399fa14178ce3e470cc282964c5"}, "frontend unit (Vitest)": {"value": 1190, "unit": "test_definitions", "source": "source", "sha": "b1e8b2bd191ebd33b4c601f16e7e7f9c4a576bd4"}, "e2e (Playwright)": {"value": 210, "unit": "test_definitions", "source": "source", "sha": "139a198983476f8e24fcc400e8a45168a2625e73"}}, "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 552.0, "n": 4}, "known_required_suites": 2, "expected_required_suites": 2},
+     {"date": "2026-11-27", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 6092, "known_suites": 3, "expected_suites": 3}], "suite_counts": {"backend (pytest)": {"value": 4620, "unit": "test_definitions", "source": "source", "sha": "3ab5060b18d210d9d20472c74a5cc1b1867ccc97"}, "frontend unit (Vitest)": {"value": 1250, "unit": "test_definitions", "source": "source", "sha": "73a4690041905939a5b39c3fbb63a47b36573e7a"}, "e2e (Playwright)": {"value": 222, "unit": "test_definitions", "source": "source", "sha": "8c906e9d2826f3ed8245fa42e8397711ee127ea3"}}, "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 570.0, "n": 5}, "known_required_suites": 2, "expected_required_suites": 2},
+     {"date": "2026-11-28", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 6460, "known_suites": 3, "expected_suites": 3}], "suite_counts": {"backend (pytest)": {"value": 4890, "unit": "test_definitions", "source": "source", "sha": "fcb00ed38d16a884221b49886b413441065cc2f0"}, "frontend unit (Vitest)": {"value": 1330, "unit": "test_definitions", "source": "source", "sha": "d6fb1af94e7014be8d1a36b27a9f02d1bfe345e6"}, "e2e (Playwright)": {"value": 240, "unit": "test_definitions", "source": "source", "sha": "8c8428321142fe0086a862198c949f0ea5e915bd"}}, "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 640.0, "n": 4}, "known_required_suites": 2, "expected_required_suites": 2},
+     {"date": "2026-11-29", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 6955, "known_suites": 3, "expected_suites": 3}], "suite_counts": {"backend (pytest)": {"value": 5300, "unit": "test_definitions", "source": "source", "sha": "f2ff03f63d40b6bba61a3311456a90c85391198c"}, "frontend unit (Vitest)": {"value": 1400, "unit": "test_definitions", "source": "source", "sha": "290b2b32e4528b7fb6c8d95b8a35030a21bb22ef"}, "e2e (Playwright)": {"value": 255, "unit": "test_definitions", "source": "source", "sha": "da652a76e7a3061a5df535064624df2208798654"}}, "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 700.0, "n": 6}, "known_required_suites": 1, "expected_required_suites": 2},
+     {"date": "2026-11-30", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 7422, "known_suites": 3, "expected_suites": 3}], "suite_counts": {"backend (pytest)": {"value": 5677, "unit": "test_definitions", "source": "source", "sha": "ac55b2a5e22f1a9406eb20604fc4a8c4a58d1c69"}, "frontend unit (Vitest)": {"value": 1477, "unit": "test_definitions", "source": "source", "sha": "d4c72e2c892dca299731ffdca76a2ce7b7c971f3"}, "e2e (Playwright)": {"value": 268, "unit": "test_definitions", "source": "source", "sha": "bc2432f2278c54a7359efb91cac1dcddcc67f21d"}}, "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 756.0, "n": 3}, "known_required_suites": 1, "expected_required_suites": 2}
+    ],
     "unknown_reasons": []
    }
   ],
@@ -276,7 +282,13 @@
     "pulls_with_changed_lines": 124
    }
   ],
-  "daily": [],
+  "daily": [
+   {"date": "2026-11-26", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 5760, "known_suites": 3, "expected_suites": 3}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 552.0, "n": 4}, "known_required_suites": 2, "expected_required_suites": 2},
+   {"date": "2026-11-27", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 6092, "known_suites": 3, "expected_suites": 3}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 570.0, "n": 5}, "known_required_suites": 2, "expected_required_suites": 2},
+   {"date": "2026-11-28", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 6460, "known_suites": 3, "expected_suites": 3}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 640.0, "n": 4}, "known_required_suites": 2, "expected_required_suites": 2},
+   {"date": "2026-11-29", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 6955, "known_suites": 3, "expected_suites": 3}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 700.0, "n": 6}, "known_required_suites": 1, "expected_required_suites": 2},
+   {"date": "2026-11-30", "size": [{"unit": "test_cases", "value": null, "known_suites": 0, "expected_suites": 3}, {"unit": "test_definitions", "value": 7422, "known_suites": 3, "expected_suites": 3}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 756.0, "n": 3}, "known_required_suites": 1, "expected_required_suites": 2}
+  ],
   "expected_repositories": 1,
   "repositories_with_counts": 1,
   "unknown_merge_attribution": 0,
@@ -400,7 +412,13 @@
       "pulls_with_changed_lines": 0
      }
     ],
-    "daily": [],
+    "daily": [
+     {"date": "2026-11-26", "size": [{"unit": "test_cases", "value": 1800, "known_suites": 1, "expected_suites": 1}, {"unit": "test_definitions", "value": null, "known_suites": 0, "expected_suites": 1}], "suite_counts": {"native (Google Test, CTest JUnit)": {"value": 1800, "unit": "test_cases", "source": "source", "sha": "78e525b2e414a82038dceec01b59ef5088685c28"}}, "slowest_required_suite": null, "known_required_suites": 0, "expected_required_suites": 0},
+     {"date": "2026-11-27", "size": [{"unit": "test_cases", "value": 1900, "known_suites": 1, "expected_suites": 1}, {"unit": "test_definitions", "value": null, "known_suites": 0, "expected_suites": 1}], "suite_counts": {"native (Google Test, CTest JUnit)": {"value": 1900, "unit": "test_cases", "source": "source", "sha": "226b9450fdd577a8c01c687d1bfbef9ebc0486d1"}}, "slowest_required_suite": null, "known_required_suites": 0, "expected_required_suites": 0},
+     {"date": "2026-11-28", "size": [{"unit": "test_cases", "value": 2000, "known_suites": 1, "expected_suites": 1}, {"unit": "test_definitions", "value": null, "known_suites": 0, "expected_suites": 1}], "suite_counts": {"native (Google Test, CTest JUnit)": {"value": 2000, "unit": "test_cases", "source": "source", "sha": "008e9a2ddee9c0c58849ee4e62f990fa85a07605"}}, "slowest_required_suite": null, "known_required_suites": 0, "expected_required_suites": 0},
+     {"date": "2026-11-29", "size": [{"unit": "test_cases", "value": 2090, "known_suites": 1, "expected_suites": 1}, {"unit": "test_definitions", "value": null, "known_suites": 0, "expected_suites": 1}], "suite_counts": {"native (Google Test, CTest JUnit)": {"value": 2090, "unit": "test_cases", "source": "source", "sha": "9c879d25716153345f4b8448c90105277060d34e"}}, "slowest_required_suite": null, "known_required_suites": 0, "expected_required_suites": 0},
+     {"date": "2026-11-30", "size": [{"unit": "test_cases", "value": 2140, "known_suites": 1, "expected_suites": 1}, {"unit": "test_definitions", "value": null, "known_suites": 0, "expected_suites": 1}], "suite_counts": {"native (Google Test, CTest JUnit)": {"value": 2140, "unit": "test_cases", "source": "source", "sha": "8731530b1de772f80e174ea1922d24433ed54d03"}}, "slowest_required_suite": null, "known_required_suites": 0, "expected_required_suites": 0}
+    ],
     "unknown_reasons": []
    }
   ],
@@ -940,5 +958,12 @@
   "unknown_reasons": [
    "repository_suite_counts_incomplete"
   ]
- }
+ },
+ "two_units_daily": [
+  {"date": "2026-11-26", "size": [{"unit": "test_cases", "value": 1800, "known_suites": 1, "expected_suites": 4}, {"unit": "test_definitions", "value": 5760, "known_suites": 3, "expected_suites": 4}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 552.0, "n": 4}, "known_required_suites": 2, "expected_required_suites": 2},
+  {"date": "2026-11-27", "size": [{"unit": "test_cases", "value": 1900, "known_suites": 1, "expected_suites": 4}, {"unit": "test_definitions", "value": 6092, "known_suites": 3, "expected_suites": 4}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 570.0, "n": 5}, "known_required_suites": 2, "expected_required_suites": 2},
+  {"date": "2026-11-28", "size": [{"unit": "test_cases", "value": 2000, "known_suites": 1, "expected_suites": 4}, {"unit": "test_definitions", "value": 6460, "known_suites": 3, "expected_suites": 4}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 640.0, "n": 4}, "known_required_suites": 2, "expected_required_suites": 2},
+  {"date": "2026-11-29", "size": [{"unit": "test_cases", "value": 2090, "known_suites": 1, "expected_suites": 4}, {"unit": "test_definitions", "value": 6955, "known_suites": 3, "expected_suites": 4}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 700.0, "n": 6}, "known_required_suites": 1, "expected_required_suites": 2},
+  {"date": "2026-11-30", "size": [{"unit": "test_cases", "value": 2140, "known_suites": 1, "expected_suites": 4}, {"unit": "test_definitions", "value": 7422, "known_suites": 3, "expected_suites": 4}], "slowest_required_suite": {"repository": "albiexai/synth-city", "suite": "backend (pytest)", "median_seconds": 756.0, "n": 3}, "known_required_suites": 1, "expected_required_suites": 2}
+ ]
 }
