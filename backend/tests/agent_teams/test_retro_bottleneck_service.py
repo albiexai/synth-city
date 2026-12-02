@@ -201,6 +201,20 @@ def test_queue_time_at_the_limit_paused_or_unknown_adds_nothing_to_the_ranking(k
     assert queued(reviewed(range(5)), [piece(issue, 0, 90, kind) for issue in range(6)]) == plain
 
 
+# #1906: queue time with an unknown limit or occupancy is never credited, and it leaves the free-builder wait partial
+def test_unknown_queue_time_leaves_the_free_builder_wait_partial_with_its_share_of_the_queue():
+    pieces = [piece(issue, 0, 90) for issue in range(5)] + [piece(0, 90, 120, "unknown")]
+    whole = queued(reviewed(range(5)), pieces).whole_campaign
+    rows = {row.stage: row for row in whole.stages}
+    builder_free = rows["dispatch_builder_free"]
+    assert (builder_free.credited_seconds, builder_free.coverage) == (5 * 90 * 60, "partial")
+    assert builder_free.queue_unknown_share == pytest.approx(30 / (5 * 90 + 30))
+    assert all((row.coverage, row.queue_unknown_share) == ("full", None)
+               for row in whole.stages if row.stage != "dispatch_builder_free")
+    known = queued(reviewed(range(5)), pieces[:-1]).whole_campaign.stages[0]
+    assert (known.coverage, known.queue_unknown_share) == ("full", None)
+
+
 def test_the_recent_window_clips_queue_time_to_its_start():
     # the last four hours start at minute 360: a piece across it counts from there, one before it only in the whole
     result = queued([], [piece(issue, 300, 420) for issue in range(5)] + [piece(5, 0, 100)])
