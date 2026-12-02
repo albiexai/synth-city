@@ -32,9 +32,9 @@ afterEach(() => { cleanup(); resetFactoryReads(); });
 
 describe("the test growth of the CI page", () => {
   it.each([
-    ["Synth City", growth.synth_city, "albiexai/synth-city", "4,360 → 5,677 test definitions", "counted from source", "4,570 → 5,945",
-      [["1301", "1302", "1303"], ["1560", "1432", "1511", "1390", "1477"]]],
-    ["a C/C++ project", growth.cpp, "acme/robot-native", "1,800 → 2,140 test cases", "from test reports", "1,800 → 2,140", [["88", "71"], ["95"]]],
+    ["Synth City", growth.synth_city, "albiexai/synth-city", "4,360 → 5,677 test definitions", "counted from source", "5,760 → 7,422",
+      [["1423", "1422", "1421", "1420", "1419"]]],
+    ["a C/C++ project", growth.cpp, "acme/robot-native", "1,800 → 2,140 test cases", "from test reports", "1,800 → 2,140", [["65", "64", "63", "62"]]],
   ])("shows each suite's size from start to end with its source, the repository and campaign totals, the bands and the largest PRs: %s", (_name, body, repo, size, source, total, tops) => {
     const section = render4a(body);
     const repository = within(section).getByRole("group", { name: repo });
