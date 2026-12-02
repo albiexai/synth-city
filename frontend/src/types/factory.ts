@@ -574,6 +574,17 @@ export type SnapshotMarkerStage = {
 export type SnapshotMarkerShareSide = { items: number; share: number | null; coverage: HealthCoverage; unknown_reasons?: string[] };
 // #1565: an operator pause of the team (autonomy off, or the dispatch limit at 0), from start to end (null: still paused).
 export type SnapshotPausedSpan = { field: string; source: string; start: string; end: string | null };
+// #1852: the queue's time by why it waited; unknown is never counted as either side of the limit. Absent before v18.
+export type SnapshotQueueSplit = {
+  at_limit_seconds: number; below_limit_seconds: number; paused_seconds: number; unknown_seconds: number;
+  unknown_reasons: string[];
+};
+// #1569: from admission to each member's first dispatch, outside item time.
+export type SnapshotQueueMeasure = {
+  items: number; median_seconds: number | null; p85_seconds: number | null; small_sample: boolean;
+  open: number; unknown: number; coverage: HealthCoverage; unknown_reasons: string[]; basis?: string;
+  split?: SnapshotQueueSplit | null;
+};
 export type SnapshotFlow = {
   merges: number;
   unknown_merges: number;
@@ -594,6 +605,7 @@ export type SnapshotFlow = {
   }[];
   marker_coverage: string;
   marker_limits?: string[]; // #1570: the comparison's disclosed limits; absent before v19
+  queued?: SnapshotQueueMeasure | null; // #1569: the backlog queue before each first dispatch; absent before v17
   coverage: string;
   unknown_reasons: string[];
 };

@@ -6,7 +6,7 @@ import { ChartContainer } from "@/components/ui/chart";
 import { formatServerTime, parseServerTime } from "@/lib/serverTime";
 import type {
   CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, SnapshotMarkerShareSide, SnapshotMarkerSide,
-  SnapshotMarkerStageSide, SnapshotPausedSpan,
+  SnapshotMarkerStageSide, SnapshotPausedSpan, SnapshotQueueMeasure, SnapshotQueueSplit,
 } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
@@ -217,6 +217,44 @@ export function CampaignChangeComparisons({ markers }: { markers: Marker[] }) {
   });
 }
 
+// #1854: the queue before dispatch and its split (#1852). A recorded zero reads "0 min", never "under 1 min"; unknown time
+// has its own plain row, never styled as either side of the limit.
+const queueTime = (seconds: number | null) =>
+  seconds === null ? "unknown" : seconds === 0 ? "0 min" : formatDuration(seconds);
+const SPLIT_ROWS: [keyof Omit<SnapshotQueueSplit, "unknown_reasons">, string][] = [
+  ["at_limit_seconds", "At the dispatch limit"], ["below_limit_seconds", "Below the limit (a builder was free)"],
+  ["paused_seconds", "Paused"],
+];
+
+function QueuedBeforeDispatch({ queued }: { queued: SnapshotQueueMeasure }) {
+  const { split } = queued;
+  return (
+    <details className="text-sm">
+      <summary className="cursor-pointer wrap-anywhere">
+        Queued before dispatch · median {queueTime(queued.median_seconds)} · p85 {queueTime(queued.p85_seconds)} · n {queued.items}
+        {queued.small_sample ? " · small sample" : ""} · outside item time
+      </summary>
+      <div className="mt-1 space-y-1 text-xs">
+        <p>
+          {queued.open} still queued at the snapshot, not in the median · {queued.unknown} with unknown queue time ·{" "}
+          <Coverage coverage={queued.coverage} /> coverage
+        </p>
+        {queued.unknown_reasons.length > 0 && <p className="text-muted-foreground wrap-anywhere">{reasonsText(queued.unknown_reasons)}</p>}
+        {queued.basis && <p className="text-muted-foreground">Measured {queued.basis}.</p>}
+        {split && (
+          <ul aria-label="Queue split" className="space-y-0.5">
+            {SPLIT_ROWS.map(([key, label]) => <li key={key}>{label} · {queueTime(split[key])}</li>)}
+            <li className="text-muted-foreground wrap-anywhere">
+              Unknown · {queueTime(split.unknown_seconds)}
+              {split.unknown_reasons.length > 0 && <> ({reasonsText(split.unknown_reasons)})</>}
+            </li>
+          </ul>
+        )}
+      </div>
+    </details>
+  );
+}
+
 const PAUSED: Record<string, string> = { autonomy_enabled: "autonomy off", max_concurrent_dispatched: "dispatch limit 0" };
 
 function PausedSpans({ spans, asOf }: { spans: SnapshotPausedSpan[]; asOf: string }) {
@@ -289,6 +327,7 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
             <p className="text-sm text-muted-foreground wrap-anywhere">{reasonsText(flow.unknown_reasons)}</p>
           )}
           <Throughput flow={flow} startedAt={snapshot.started_at} asOf={snapshot.as_of} />
+          {flow.queued && <QueuedBeforeDispatch queued={flow.queued} />}
           <h4 className="text-sm font-semibold">Before and after each change</h4>
           {flow.marker_coverage !== "full" && <p className="text-sm text-muted-foreground">Change marker coverage is {flow.marker_coverage}.</p>}
           {(flow.marker_limits ?? []).length > 0 && (

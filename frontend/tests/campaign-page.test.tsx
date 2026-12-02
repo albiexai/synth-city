@@ -724,6 +724,45 @@ describe("flow and size", () => {
     else expect(region).not.toHaveTextContent("Required-check changes are not recorded");
   });
 
+  // #1854: the queue before dispatch, outside item time, and its four-way split (#1852)
+  const queuedOf = (extra: object = {}) => ({
+    items: 12, median_seconds: 10800, p85_seconds: 18000, small_sample: false, open: 2, unknown: 1, coverage: "full",
+    unknown_reasons: [], basis: "from admission to the first dispatch; outside item time",
+    split: { at_limit_seconds: 14400, below_limit_seconds: 7200, paused_seconds: 0, unknown_seconds: 1800,
+      unknown_reasons: ["before_lease_coverage"] }, ...extra });
+
+  it("the queue measure shows its median, p85 and n outside item time, and each part of the split with its time", async () => {
+    const region = await openFlow(flowOf([], { queued: queuedOf() }));
+    const summary = within(region).getByText(/^Queued before dispatch/);
+    expect(summary).toHaveTextContent("Queued before dispatch · median 3 h · p85 5 h · n 12 · outside item time");
+    fireEvent.click(summary); // a closed details control (#1848's length target)
+    const split = within(region).getByRole("list", { name: "Queue split" });
+    expect(within(split).getAllByRole("listitem").map((row) => row.textContent)).toEqual([
+      "At the dispatch limit · 4 h", "Below the limit (a builder was free) · 2 h", "Paused · 0 min",
+      "Unknown · 30 min (before lease coverage)"]);
+    expect(region).toHaveTextContent("2 still queued at the snapshot, not in the median · 1 with unknown queue time");
+  });
+
+  it("unknown queue time is never 0 and never styled as either side of the limit", async () => {
+    const region = await openFlow(flowOf([], { queued: queuedOf({
+      items: 0, median_seconds: null, p85_seconds: null, coverage: "unavailable", unknown_reasons: ["no_marker"] }) }));
+    const summary = within(region).getByText(/^Queued before dispatch/);
+    expect(summary).toHaveTextContent("median unknown · p85 unknown · n 0");
+    fireEvent.click(summary);
+    const rows = within(within(region).getByRole("list", { name: "Queue split" })).getAllByRole("listitem");
+    const unknown = rows[3];
+    expect(unknown.className).toBe("text-muted-foreground wrap-anywhere"); // its own plain style
+    for (const side of rows.slice(0, 2)) expect(side.className).not.toBe(unknown.className);
+  });
+
+  it.each([["no queue", {}], ["a queue without its split", { queued: queuedOf({ split: null }) }]])(
+    "a snapshot with %s renders without empty rows", async (_, extra) => {
+    const region = await openFlow(flowOf([], extra));
+    expect(within(region).queryByRole("list", { name: "Queue split" })).toBeNull();
+    if ("queued" in extra) expect(region).toHaveTextContent("Queued before dispatch · median 3 h");
+    else expect(within(region).queryByText(/Queued before dispatch/)).toBeNull();
+  });
+
   it("labels old snapshots unknown without generating zero counts", async () => { // invariant
     open(page({ source: "frozen", snapshot: snapshot({ flow: null }) }));
     mount();
