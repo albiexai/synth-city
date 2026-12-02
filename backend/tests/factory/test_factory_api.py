@@ -492,10 +492,31 @@ async def test_sql_query_count_bounded_between_one_and_hundred_rows(factory_clie
         response = await get_ok(factory_client, "work-items", limit=limit)
         assert len(response["items"]) == limit
         measured.append(len(factory_store.statements))
-    assert measured[0] == measured[1]
-    # Work uses one bulk read for the displayed owner queues.
+    # Only the hundred-row fixture page has pending items with owner queues.
+    assert measured[1] == measured[0] + 1
     assert measured[1] <= 13
     record_property("query_counts_one_hundred", measured)
+
+
+async def test_empty_owner_queue_projections_skip_empty_set_joins(factory_client, factory_store):
+    factory_store.statements.clear()
+    async with factory_store.maker() as db:
+        assert await projection._owner_queue_positions(db, []) == {}
+        assert await projection._owner_queue_positions(db, {None}) == {}
+        empty_slot_reads = len(factory_store.statements)
+        owners = factory_store.ids.owners
+        ranks = await projection._owner_queue_positions(db, owners)
+        assert ranks and await projection._owner_queue_positions(db, [None, *owners]) == ranks
+
+    factory_store.statements.clear()
+    page = await get_ok(factory_client, "work-items", owner_slot_id=factory_store.ids.leaders[0], category="queued")
+    assert page["items"] == [] and page["total"] == page["counts"]["queued"] == 0
+    assert not page["has_more"] and page["next_cursor"] is None
+    empty_page_joins = sum(
+        "github_work_items.id IN" in statement and "WHERE 1!=1" in statement
+        for statement in factory_store.statements
+    )
+    assert (empty_slot_reads, empty_page_joins) == (0, 0)
 
 
 async def test_factory_gets_do_not_write_or_call_runtime_mutations(factory_client, factory_store, monkeypatch):
