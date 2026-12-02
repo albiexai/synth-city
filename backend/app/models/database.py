@@ -1334,6 +1334,62 @@ class Campaign(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class CampaignDesignReview(Base):
+    """Review of one delivered generation of a campaign feature."""
+
+    __tablename__ = "campaign_design_reviews"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "scope_context_key", "feature_digest", name="uq_campaign_design_generation"),
+        CheckConstraint("verdict IN ('matches', 'differs', 'missing')", name="ck_campaign_design_verdict"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"), index=True)
+    scope_id: Mapped[int] = mapped_column(Integer, index=True)
+    scope_context_key: Mapped[str] = mapped_column(String)
+    repo_owner: Mapped[str] = mapped_column(String)
+    repo_name: Mapped[str] = mapped_column(String)
+    source_issue_number: Mapped[int] = mapped_column(Integer)
+    feature_digest: Mapped[str] = mapped_column(String)
+    reference: Mapped[dict] = mapped_column(JSON)
+    deliveries: Mapped[list[dict]] = mapped_column(JSON)
+    integration_ref: Mapped[str] = mapped_column(String)
+    preview: Mapped[dict] = mapped_column(JSON)
+    opened_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    verdict: Mapped[str | None] = mapped_column(String)
+    reviewed_head_sha: Mapped[str | None] = mapped_column(String)
+    reviewer_member_id: Mapped[int | None] = mapped_column(Integer)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    run_notes: Mapped[str | None] = mapped_column(Text)
+    evidence: Mapped[list[dict] | None] = mapped_column(JSON)
+
+
+class CampaignDesignFinding(Base):
+    """An element that differs from the reference, with its follow-up or acceptance."""
+
+    __tablename__ = "campaign_design_findings"
+    __table_args__ = (
+        UniqueConstraint("review_id", "position", name="uq_campaign_design_finding_position"),
+        CheckConstraint("kind IN ('differs', 'missing')", name="ck_campaign_design_finding_kind"),
+        CheckConstraint("publication IN ('pending', 'uncertain', 'linked')", name="ck_campaign_design_publication"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    review_id: Mapped[int] = mapped_column(ForeignKey("campaign_design_reviews.id", ondelete="CASCADE"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    element: Mapped[str] = mapped_column(String)
+    kind: Mapped[str] = mapped_column(String)
+    severity: Mapped[str] = mapped_column(String)
+    detail: Mapped[str] = mapped_column(Text)
+    marker: Mapped[str] = mapped_column(String, unique=True)
+    publication: Mapped[str] = mapped_column(String, default="pending")
+    followup_issue_number: Mapped[int | None] = mapped_column(Integer)
+    followup_issue_url: Mapped[str | None] = mapped_column(String)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime)
+    accepted_by: Mapped[str | None] = mapped_column(String)
+    acceptance_reason: Mapped[str | None] = mapped_column(Text)
+
+
 class CampaignUpgradeBackfill(Base):
     """#1243: a team that had a backlog milestone or a parent issue when this version was first started.
 

@@ -644,6 +644,11 @@
     "title": "synth_city_list_bridge_attachmentsArguments",
     "type": "object"
   },
+  "synth_city_list_campaign_design_reviews": {
+    "properties": {},
+    "title": "synth_city_list_campaign_design_reviewsArguments",
+    "type": "object"
+  },
   "synth_city_list_scope_revisions": {
     "properties": {
       "work_item_id": {
@@ -1021,6 +1026,64 @@
       "pull_number"
     ],
     "title": "synth_city_publish_pull_summaryArguments",
+    "type": "object"
+  },
+  "synth_city_record_campaign_design_verdict": {
+    "properties": {
+      "evidence": {
+        "items": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "title": "Evidence",
+        "type": "array"
+      },
+      "findings": {
+        "anyOf": [
+          {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Findings"
+      },
+      "head_sha": {
+        "title": "Head Sha",
+        "type": "string"
+      },
+      "review_id": {
+        "title": "Review Id",
+        "type": "integer"
+      },
+      "run_notes": {
+        "title": "Run Notes",
+        "type": "string"
+      },
+      "verdict": {
+        "enum": [
+          "matches",
+          "differs",
+          "missing"
+        ],
+        "title": "Verdict",
+        "type": "string"
+      }
+    },
+    "required": [
+      "review_id",
+      "head_sha",
+      "verdict",
+      "run_notes",
+      "evidence"
+    ],
+    "title": "synth_city_record_campaign_design_verdictArguments",
     "type": "object"
   },
   "synth_city_record_head_review": {

@@ -729,6 +729,15 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_list_campaign_design_reviews",
+    "description": "List current campaign feature reviews for an independent verifier.\n\n    Use the repository's integration branch and preview instructions. If no recipe is set,\n    follow the repository's own instructions. Run the preview separately from this tool.\n    ",
+    "inputSchema": {
+      "properties": {},
+      "title": "synth_city_list_campaign_design_reviewsArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_list_scope_revisions",
     "description": "List safe continuation authority history for one work item.",
     "inputSchema": {
@@ -1144,6 +1153,68 @@ export const manifest = [
         "pull_number"
       ],
       "title": "synth_city_publish_pull_summaryArguments",
+      "type": "object"
+    }
+  },
+  {
+    "name": "synth_city_record_campaign_design_verdict",
+    "description": "Record a verdict for the exact integration build you reviewed.\n\n    Describe how you ran the preview. For each configured viewport use evidence with\n    kind screenshot, viewport width, and a stable HTTPS url. Use kind output and a\n    stable HTTPS url for nonvisual evidence. Findings have element, kind, severity\n    (minor, major, or blocking), and detail. Use a finding for each differs or missing\n    element. Evidence links and descriptions must be safe to share with the campaign.\n    ",
+    "inputSchema": {
+      "properties": {
+        "review_id": {
+          "title": "Review Id",
+          "type": "integer"
+        },
+        "head_sha": {
+          "title": "Head Sha",
+          "type": "string"
+        },
+        "verdict": {
+          "enum": [
+            "matches",
+            "differs",
+            "missing"
+          ],
+          "title": "Verdict",
+          "type": "string"
+        },
+        "run_notes": {
+          "title": "Run Notes",
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "findings": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Findings"
+        }
+      },
+      "required": [
+        "review_id",
+        "head_sha",
+        "verdict",
+        "run_notes",
+        "evidence"
+      ],
+      "title": "synth_city_record_campaign_design_verdictArguments",
       "type": "object"
     }
   },
