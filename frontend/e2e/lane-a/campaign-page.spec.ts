@@ -5,6 +5,7 @@ import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
 import v44 from '../../tests/fixtures/campaign/v44-campaign-page.json' with { type: 'json' }
+import growth from '../../tests/fixtures/campaign/suite-growth.json' with { type: 'json' }
 import type { SnapshotReviews, SnapshotReviewStats } from '../../src/types/factory'
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
@@ -1068,4 +1069,30 @@ test('@active at 1440 px the tiles and Size are in the first screen, and the Rec
   await page.locator('summary', { hasText: 'Pull request line counts' }).click()
   await expect(excluded).toBeVisible()
   await expect(page.getByText('Not filtered', { exact: false })).toBeVisible()
+})
+
+// #1924 (#1580 part 4b-ii): with the Tests tile in the Headline group the geometry gates hold. At 1440x900 the tiles and the Size
+// heading are still in the first screen and Analysis is at most 4.1 screens (the daily trend is closed details). At 390 px the tile
+// is inside the page, which does not scroll sideways.
+test('@active the Tests tile keeps Size in the first screen and Analysis within 4.1 screens at 1440 px, and fits at 390 px', async ({ page }) => {
+  const body = {
+    ...v44,
+    snapshot: { ...v44.snapshot, reviews: REVIEWS, ci: { ...v44.snapshot.ci, suite_growth: growth.synth_city } },
+  }
+  await open(page, 1440, 'light', body)
+  const tile = page.getByRole('group', { name: /^Tests: / })
+  await expect(tile).toContainText('+1,662 (+28.9%)')
+  await expect(page.getByRole('group', { name: 'Headline' })).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('heading', { name: 'Size', exact: true })).toBeInViewport({ ratio: 1 })
+  await tabLink(page, 'Analysis').click()
+  const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
+  expect(screens, 'Analysis is at most 4.1 screens').toBeLessThanOrEqual(4.1)
+  await expect(page.getByRole('table', { name: 'Test suite size and CI time by day' })).toBeHidden()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/insights/retrospectives/41')
+  await expect(tile).toBeVisible()
+  const box = await tile.boundingBox()
+  expect(box!.x + box!.width, 'the tile ends inside the page at 390 px').toBeLessThanOrEqual(390)
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+  expect(overflow, 'the page does not scroll sideways at 390 px').toBe(0)
 })

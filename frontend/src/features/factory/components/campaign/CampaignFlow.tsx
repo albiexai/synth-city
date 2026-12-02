@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { ChartContainer } from "@/components/ui/chart";
 import { formatServerTime, parseServerTime } from "@/lib/serverTime";
 import type {
-  CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, SnapshotMarkerShareSide, SnapshotMarkerSide,
+  CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, SuiteDay, SnapshotMarkerShareSide, SnapshotMarkerSide,
   SnapshotMarkerStage, SnapshotMarkerStageSide, SnapshotPausedSpan, SnapshotQueueMeasure, SnapshotQueueSplit,
 } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
@@ -13,6 +13,7 @@ import { anchor } from "../styles";
 import { Coverage } from "./CampaignMeasures";
 import { reasonsText, Unknown } from "./campaignReasons";
 import { Section } from "./SectionShell";
+import { DailyTrend } from "./CampaignSuiteTrend";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
@@ -36,7 +37,7 @@ function buckets(flow: SnapshotFlow, startedAt: string, asOf: string) {
   return { daily, width, rows, name: daily ? "Daily" : "Weekly", unit: daily ? "day" : "week" };
 }
 
-function Throughput({ flow, startedAt, asOf }: { flow: SnapshotFlow; startedAt: string; asOf: string }) {
+function Throughput({ flow, startedAt, asOf, suiteDays }: { flow: SnapshotFlow; startedAt: string; asOf: string; suiteDays?: SuiteDay[] }) {
   const { width, rows, name, unit } = buckets(flow, startedAt, asOf);
   if (flow.coverage === "unavailable" || rows.length === 0) {
     return <p className="text-sm text-muted-foreground">{name} merges are unknown.</p>;
@@ -80,6 +81,8 @@ function Throughput({ flow, startedAt, asOf }: { flow: SnapshotFlow; startedAt: 
             </li>
           ))}
         </ul>
+        {/* #1924: the daily test suite trend sits inside this closed details, so Analysis gets no longer. */}
+        <DailyTrend days={suiteDays} />
       </details>
     </>
   );
@@ -369,7 +372,7 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
           {flow.unknown_reasons.length > 0 && (
             <p className="text-sm text-muted-foreground wrap-anywhere">{reasonsText(flow.unknown_reasons)}</p>
           )}
-          <Throughput flow={flow} startedAt={snapshot.started_at} asOf={snapshot.as_of} />
+          <Throughput flow={flow} startedAt={snapshot.started_at} asOf={snapshot.as_of} suiteDays={snapshot.ci?.suite_growth?.daily} />
           {flow.queued && <QueuedBeforeDispatch queued={flow.queued} />}
           <h4 className="text-sm font-semibold">Before and after each change</h4>
           {flow.marker_coverage !== "full" && <p className="text-sm text-muted-foreground">Change marker coverage is {flow.marker_coverage}.</p>}

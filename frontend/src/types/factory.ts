@@ -529,12 +529,24 @@ export type RepositoryGrowth = {
   suites: SuiteGrowth[];
   size: SuiteGrowthTotal[];
   pulls: PullGrowthSummary[];
+  daily?: SuiteDay[];
   unknown_reasons: string[];
+};
+// #1924: one UTC day of the campaign: the size of the suites and the slowest required suite's CI time that day.
+export type SlowestSuite = { repository: string; suite: string; median_seconds: number; n: number };
+export type SuiteDay = {
+  date: string;
+  size: { unit: SuiteCountUnit; value: number | null; known_suites: number; expected_suites: number }[];
+  suite_counts?: Record<string, SuiteCount | null> | null;
+  slowest_required_suite: SlowestSuite | null;
+  known_required_suites: number;
+  expected_required_suites: number;
 };
 export type CampaignSuiteGrowth = {
   repositories: RepositoryGrowth[];
   size: SuiteGrowthTotal[];
   pulls: PullGrowthSummary[];
+  daily?: SuiteDay[]; // absent in a snapshot from before the daily series was recorded
   expected_repositories: number;
   repositories_with_counts: number;
   unknown_reasons: string[];
