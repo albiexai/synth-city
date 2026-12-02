@@ -1,4 +1,4 @@
-import type { HealthBottleneckStage } from "@/types/factory";
+import type { HealthBottleneckStage, SnapshotReviewStats, SnapshotReviews } from "@/types/factory";
 import { actorText, type ActorLabels } from "../../actorNames";
 
 // #1663 part B: the campaign views format money, lists, stage labels, percentages and role names in one place.
@@ -40,6 +40,27 @@ export const isTinyPercent = (percent: number) => percent > 0 && percent < 0.1;
 /** A share, in percent, to one decimal. */
 export function formatPercent(percent: number): string {
   return isTinyPercent(percent) ? "<0.1%" : `${Number(percent.toFixed(1))}%`;
+}
+
+export const REVIEW_ROUNDS = ["0", "1", "2", "3+"] as const;
+export const reviewBand = { "0-100": "0–100", "101-400": "101–400", "over-400": "Over 400", unknown: "Unknown" };
+
+export function reviewFirstPass(stats: SnapshotReviewStats): string {
+  return stats.first_pass_rate === null ? "Unavailable"
+    : `${stats.first_pass_accepted} of ${stats.items} (${formatPercent(stats.first_pass_rate * 100)})`;
+}
+
+export const reviewCause = (cause: string | null) => cause ?? "Cause not recorded";
+
+export function reviewEvidence(reviews: SnapshotReviews): string {
+  const row = (label: string, stats: SnapshotReviewStats) => {
+    const rounds = REVIEW_ROUNDS.map((round) => `${round} rounds = ${stats.rounds[round]}`).join(", ");
+    const causes = stats.causes.map(({ cause, count }) => `${reviewCause(cause)} (${count})`).join(", ") || "None";
+    return `${label} · n = ${stats.items} · ${rounds} · Median ${stats.median_rounds ?? "unavailable"} · First pass ${reviewFirstPass(stats)} · Blocking causes ${causes}`;
+  };
+  const coverage = [reviews.coverage, ...reviews.unknown_reasons.map((reason) => reason.replaceAll("_", " "))];
+  return ["Review rounds and first-pass acceptance", row("Overall", reviews.overall),
+    ...reviews.by_size.map((stats) => row(reviewBand[stats.band], stats)), `Coverage · ${coverage.join(" · ")}`].join("\n");
 }
 
 export const CAMPAIGN_STATUS = { active: "Live", finishing: "Finishing", finished: "Finished" } as const;

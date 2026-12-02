@@ -9,7 +9,9 @@ from sqlalchemy.exc import OperationalError
 from app.api.v1 import campaigns as campaigns_api
 from app.api.v1 import factory as factory_api
 from app.config import settings
-from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey, TeamGithubScope
+from app.models.database import (
+    AgentTeamLaunch, Campaign, CampaignSnapshot, FactoryContextKey, GithubHeadReview, GithubWorkItem, TeamGithubScope,
+)
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
@@ -19,6 +21,7 @@ from tests.agent_teams.test_campaign_record import FakeGithub, _issue, _stopped
 from tests.agent_teams.test_campaign_record import db as db
 from tests.agent_teams.test_campaign_record import world as world
 from tests.agent_teams.test_campaign_snapshot import _deliver, _record_merge_fixture
+from tests.agent_teams.test_retro_attempt_collector import _dispatch
 from tests.factory.test_factory_campaign_health import CUTOFF, START, _campaign, _finish, _snapshot
 from tests.factory.test_factory_campaign_health import client as client
 from tests.factory.test_factory_campaign_health import fresh_cache as fresh_cache
@@ -302,6 +305,70 @@ async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, w
     expected_file_reads = {43} if historical_read == "different_merge_time" else {42, 43}
     assert {call.args[2] for call in github.list_pull_files.await_args_list} == expected_file_reads
     assert all(call.args == ("o", "a1", head) for call in github.get_commit_snapshot.await_args_list)
+
+
+@pytest.mark.parametrize("recorded_cause", [None, "Missing boundary case"])
+async def test_recompute_adds_review_rounds_by_size_without_moving_the_cutoff(db, world, client, monkeypatch, recorded_cause):
+    monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
+    campaign = await _campaign(db, world)
+    original = _snapshot(campaign).model_dump(mode="json")
+    assert "reviews" not in original
+    github = FakeGithub(labelled={"a1": [_issue("a1", 1, "closed"), _issue("a1", 2, "closed")],
+                                  "a2": [_issue("a2", 3)]})
+    monkeypatch.setattr(campaigns_api, "github_client", github)
+    launch = AgentTeamLaunch(preset_id=world.team, plan_hash="fixture-1869")
+    db.add(launch)
+    await db.flush()
+
+    for repo, issue, pr, verdicts in (
+        ("a1", 1, 42, [("a", 1, "accepted", None)]),
+        ("a1", 2, 43, [("b", 1, "changes_required", None), ("b", 2, "changes_required", recorded_cause),
+                       ("b", 3, "accepted", None), ("c", 4, "changes_required", None), ("d", 5, "accepted", None)]),
+        ("a2", 3, 44, [("e", 11, "accepted", None)]),  # after the frozen cutoff
+    ):
+        item = await db.get(GithubWorkItem, world.items[(repo, issue)])
+        nonce = f"review-fixture-{issue}"
+        await _dispatch(db, item, launch.id, START, current_nonce=nonce)
+        db.add_all(GithubHeadReview(work_item_id=item.id, dispatch_nonce=nonce, pr_number=pr,
+                                   head_sha=head * 40, reviewer_member_id=57, verdict=verdict, cause=cause,
+                                   summary="fixture review", evidence_url="https://example.test/review",
+                                   created_at=START + timedelta(hours=hour))
+                   for head, hour, verdict, cause in verdicts)
+        if repo == "a1":
+            merged = START + timedelta(hours=6)
+            artifact = f"o/{repo}/pull/{pr}"
+            await _record_merge_fixture(db, item.id, observed_at=merged, fact_time=merged, artifact=artifact,
+                                        launch_attempt=audit.launch_attempt_key(item.id, launch.id))
+            size = PullLineSize(all_lines=2030, counted_lines=30, excluded_lines=2000, filtered=True) if pr == 42 else (
+                PullLineSize(all_lines=420, counted_lines=420, excluded_lines=None, filtered=False))
+            await audit.record_event(
+                db, event_kind=audit.PULL_FACTS_KIND, source="test", occurred_at=merged, fact_time=merged,
+                actor=audit.derive_actor(actor_kind="system"), scope_id=item.scope_id,
+                context_snapshot={"artifact": artifact}, after_values={"changed_files": 2, **size.audit_values()},
+            )
+
+    await _finish(db, campaign, original)
+    result = await client.post(f"{RECOMPUTE}/{campaign.id}/snapshot/recompute",
+                               headers={"X-Synth-City-Operator-Token": OPERATOR_KEY})
+    assert result.status_code == 204, result.text
+    data = (await client.get(f"{PATH}/{campaign.id}/snapshot")).json()
+    assert data["snapshot_version"] == 2 and data["snapshot"]["as_of"] == original["as_of"]
+    assert (await snapshots._first(db, campaign.id)).payload == original
+
+    reviews = data["snapshot"]["reviews"]
+    overall = reviews["overall"]
+    assert overall["rounds"] == {"0": 1, "1": 1, "2": 0, "3+": 1}
+    assert overall["median_rounds"] == 1 and overall["first_pass_rate"] == pytest.approx(1 / 3)
+    assert (overall["first_pass_accepted"], overall["items"]) == (1, 3)
+    expected_causes = [{"cause": None, "count": 2}] if recorded_cause is None else [
+        {"cause": recorded_cause, "count": 1}, {"cause": None, "count": 1}]
+    assert overall["causes"] == expected_causes
+    bands = {row["band"]: row for row in reviews["by_size"]}
+    assert {name: row["items"] for name, row in bands.items()} == {"0-100": 1, "101-400": 0, "over-400": 1, "unknown": 1}
+    assert bands["0-100"]["first_pass_rate"] == 1
+    assert bands["101-400"]["first_pass_rate"] is None
+    assert bands["over-400"]["causes"] == expected_causes
+    assert bands["unknown"]["rounds"]["0"] == 1
 
 
 @pytest.mark.parametrize("cutoff", [None, "unreadable"])

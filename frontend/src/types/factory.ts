@@ -637,6 +637,23 @@ export type SnapshotRepositoryRow = {
   ci_share?: SnapshotMetric | null;
   top_bottleneck?: SnapshotRepositoryBottleneck | null;
 };
+export type SnapshotReviewRound = "0" | "1" | "2" | "3+";
+export type SnapshotReviewBand = "0-100" | "101-400" | "over-400" | "unknown";
+export type SnapshotReviewStats = {
+  items: number;
+  rounds: Record<SnapshotReviewRound, number>;
+  median_rounds: number | null;
+  first_pass_accepted: number;
+  first_pass_rate: number | null;
+  causes: { cause: string | null; count: number }[];
+};
+export type SnapshotReviews = {
+  overall: SnapshotReviewStats;
+  by_size: (SnapshotReviewStats & { band: SnapshotReviewBand })[];
+  coverage: string;
+  unknown_reasons: string[];
+};
+
 export type CampaignSnapshot = {
   repositories?: SnapshotRepositoryRow[];
   campaign_id: number;
@@ -653,6 +670,7 @@ export type CampaignSnapshot = {
   bottlenecks?: CampaignBottlenecksSection | null;
   flow?: SnapshotFlow | null;
   size?: SnapshotSize | null;
+  reviews?: SnapshotReviews | null;
   lessons?: CampaignLessons | null;
   actor_labels?: Record<string, string>; // #1565: "member:57" -> its slot's display name; absent before v4.4.1
 };

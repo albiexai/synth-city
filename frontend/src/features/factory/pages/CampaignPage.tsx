@@ -17,6 +17,7 @@ import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFin
 import { FinishingStatus, FreezeNow } from "../components/campaign/CampaignFinishing";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignRepositories } from "../components/campaign/CampaignRepositories";
+import { CampaignReviews } from "../components/campaign/CampaignReviews";
 import { CampaignSize } from "../components/campaign/CampaignSize";
 import { CampaignTabs, CoverageLine, tabFromValue, type CampaignTab } from "../components/campaign/CampaignTabs";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
@@ -156,6 +157,7 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
       </Panel>
       <Panel name="analysis" show={tab}>
         {diagnosis}
+        <CampaignReviews reviews={snapshot.reviews} />
         <CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} />
         <CampaignFlow snapshot={snapshot} teamId={teamId} />
         {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}

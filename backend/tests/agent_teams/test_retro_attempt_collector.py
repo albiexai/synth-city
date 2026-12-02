@@ -171,10 +171,12 @@ async def _watch(db, item, nonce, sha, at, *, pr=5):
     return row
 
 
-async def _revision_verdict(db, item, revision, watch, at, *, nonce="nonce-a", verdict="changes_required", status=None):
+async def _revision_verdict(db, item, revision, watch, at, *, nonce="nonce-a", verdict="changes_required", status=None,
+                            ended_at=None, cause=None):
     db.add(GithubRevisionReview(work_item_id=item.id, revision_id=revision.id, watch_id=watch.id, dispatch_nonce=nonce,
                                 head_sha=watch.head_sha, reviewer_member_id=57, expected_lease_token_hash="h",
                                 verdict=verdict, summary="s", evidence_url="u", created_at=at,
+                                ended_at=ended_at, cause=cause,
                                 **({"status": status} if status else {})))
     await db.flush()
 
@@ -311,11 +313,17 @@ async def test_a_withdrawn_verdict_is_no_rework_and_two_verdicts_on_one_head_are
     revision = await _revision(db, item, "nonce-a")
     watch = await _watch(db, item, "nonce-a", "h1", _at(5))
     await _head(db, item, "nonce-a", "h1", _at(5), verdict="changes_required", reviewed=_at(10))
-    await _revision_verdict(db, item, revision, watch, _at(11))  # the same head again: still one rework
+    await _revision_verdict(db, item, revision, watch, _at(11), cause="Missing test")
     other = await _watch(db, item, "nonce-a", "h2", _at(20))
     await _revision_verdict(db, item, revision, other, _at(25), status="withdrawn")  # retracted: none
+    later = await _watch(db, item, "nonce-a", "h3", _at(30))
+    await _revision_verdict(db, item, revision, later, _at(35), status="withdrawn", ended_at=_at(80))
     (attempt,) = (await _collect(db, team, as_of=60)).attempts
     assert attempt.changes_required == 1
+    assert [(review.pr_number, review.head_sha, review.cause) for review in attempt.reviews] == [
+        (5, "h1", None), (5, "h1", "Missing test"), (5, "h3", None)]
+    (after_withdrawal,) = (await _collect(db, team, as_of=90)).attempts
+    assert [review.head_sha for review in after_withdrawal.reviews] == ["h1", "h1"]
 
 
 # Several attempts: windows and evidence-only attribution
