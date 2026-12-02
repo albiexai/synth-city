@@ -499,7 +499,7 @@ class GithubClient:
         repo: str,
         head: str,
         *,
-        token: str,
+        token: str | None,
     ) -> dict | None:
         client = self._client()
         encoded_ref = quote(f"heads/{head}", safe="")
@@ -1141,6 +1141,24 @@ class GithubClient:
                 return None
             resp.raise_for_status()
             return self._json_object(resp, "issue comment")
+        finally:
+            if self._http is None:
+                await client.aclose()
+
+    async def create_issue(
+        self, owner: str, repo: str, *, title: str, body: str,
+        labels: list[str], milestone: int | None, token: str | None = None,
+    ) -> dict:
+        payload: dict[str, str | list[str] | int] = {"title": title, "body": body, "labels": labels}
+        if milestone is not None:
+            payload["milestone"] = milestone
+        client = self._client()
+        try:
+            response = await client.post(
+                f"/repos/{owner}/{repo}/issues", headers=self._headers(token), json=payload,
+            )
+            response.raise_for_status()
+            return self._json_object(response, "design follow-up issue")
         finally:
             if self._http is None:
                 await client.aclose()

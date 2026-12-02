@@ -1,14 +1,25 @@
 """#1243: the Director's campaign actions. Director only: the operator key over the UI or the operator API."""
 from datetime import UTC, datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, PositiveInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import operator_write_context, require_director_action
+from app.api.v1.deps import (
+    operator_write_context,
+    require_director_action,
+    require_mail_session,
+    require_session_slot,
+)
 from app.database import get_db
-from app.models.database import AgentTeamPreset, Campaign
-from app.models.schemas import CampaignStartUpdate
+from app.models.database import AgentTeamPreset, Campaign, MailAgentSession
+from app.models.schemas import (
+    CampaignDesignAcceptance,
+    CampaignDesignVerdict,
+    CampaignStartUpdate,
+)
+from app.services import campaign_design_review_service as design_reviews
 from app.services import campaign_finish_service as finish
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
@@ -144,3 +155,37 @@ async def recompute_campaign_snapshot(campaign_id: int, context: dict = Depends(
     except campaigns.CampaignError as error:
         raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
     return Response(status_code=204)
+
+
+@router.get("/campaign-design-reviews")
+async def list_campaign_design_reviews(session: Annotated[MailAgentSession, Depends(require_mail_session)],
+                                       db: Annotated[AsyncSession, Depends(get_db)]):
+    require_session_slot(session)
+    try:
+        return await design_reviews.list_reviews(db, session)
+    except design_reviews.DesignReviewError as error:
+        raise HTTPException(error.status, error.code) from None
+
+
+@router.post("/campaign-design-reviews/{review_id}/verdict")
+async def record_campaign_design_verdict(review_id: int, request: CampaignDesignVerdict,
+                                         session: Annotated[MailAgentSession, Depends(require_mail_session)],
+                                         db: Annotated[AsyncSession, Depends(get_db)]):
+    require_session_slot(session)
+    try:
+        return await design_reviews.record_verdict(db, review_id, session, request, github_client)
+    except design_reviews.DesignReviewError as error:
+        await db.rollback()
+        raise HTTPException(error.status, error.code) from None
+
+
+@router.post("/campaign-design-findings/{finding_id}/accept", dependencies=[Depends(require_director_action())])
+async def accept_campaign_design_finding(finding_id: int, request: CampaignDesignAcceptance,
+                                         context: Annotated[dict, Depends(operator_write_context)],
+                                         db: Annotated[AsyncSession, Depends(get_db)]):
+    actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
+    try:
+        return await design_reviews.accept_finding(db, finding_id, request.reason, actor)
+    except design_reviews.DesignReviewError as error:
+        await db.rollback()
+        raise HTTPException(error.status, error.code) from None

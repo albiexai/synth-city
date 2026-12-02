@@ -45,6 +45,7 @@ _SUFFIXES = {
     "end_submitted_revision", "settle_accepted_revision", "record_head_review", "preflight_request",
     "set_issue_difficulty",
     "get_review_binding",
+    "list_campaign_design_reviews", "record_campaign_design_verdict",
     "extend_effort_limit", "render_pull_summary", "publish_pull_summary",
     "leader_cancel_revision", "leader_end_stopped", "leader_finalize_merged", "leader_release_workspace",
 }

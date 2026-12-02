@@ -1,6 +1,7 @@
 """Pydantic schemas for API models."""
 from datetime import datetime
 from typing import Annotated, Any, Dict, List, Literal, Optional, get_args
+from urllib.parse import urlsplit
 from pydantic import AfterValidator, BaseModel as PydanticBaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from app.models.api_model import ApiModel as BaseModel, naive_utc_confirmation
 from app.models.repository_test_suites import RepositoryTestSuite, RepositoryTestSuites
@@ -2967,6 +2968,62 @@ class TeamGithubScopeSafetyBounds(BaseModel):
     max_scope_amendment_requests: _ScopeAmendmentRequests = 8
     max_amendment_added_paths: _ScopeAmendmentAddedPaths = 16
     max_companion_paths: _ScopeCompanionPaths = 32
+
+
+class CampaignDesignEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    kind: Literal["screenshot", "output"]
+    url: str = Field(min_length=1, max_length=2048)
+    viewport: int | None = Field(default=None, gt=0)
+
+    @field_validator("url")
+    @classmethod
+    def validate_evidence_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or any(char.isspace() for char in value)):
+            raise ValueError("Evidence must be a stable HTTPS link without credentials or query values")
+        return value
+
+    @model_validator(mode="after")
+    def validate_viewport(self):
+        if (self.kind == "screenshot") != (self.viewport is not None):
+            raise ValueError("Screenshot evidence has a viewport and output evidence has none")
+        return self
+
+
+class CampaignDesignDifference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    element: str = Field(min_length=1, max_length=160)
+    kind: Literal["differs", "missing"]
+    severity: Literal["minor", "major", "blocking"]
+    detail: str = Field(min_length=1, max_length=2000)
+
+
+class CampaignDesignVerdict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    verdict: Literal["matches", "differs", "missing"]
+    run_notes: str = Field(min_length=1, max_length=2000)
+    evidence: list[CampaignDesignEvidence] = Field(min_length=1)
+    findings: list[CampaignDesignDifference] = Field(default_factory=list, max_length=50)
+
+    @model_validator(mode="after")
+    def validate_findings(self):
+        if bool(self.findings) != (self.verdict != "matches"):
+            raise ValueError("Differences and missing elements require explicit findings")
+        if self.findings and self.verdict not in {finding.kind for finding in self.findings}:
+            raise ValueError("The verdict must agree with at least one finding")
+        return self
+
+
+class CampaignDesignAcceptance(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    reason: str = Field(min_length=1, max_length=2000)
 
 
 class GithubDesignReviewSettings(BaseModel):

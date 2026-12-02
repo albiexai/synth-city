@@ -1801,6 +1801,41 @@ def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_s
 
 
 @mcp.tool()
+def synth_city_list_campaign_design_reviews() -> dict:
+    """List current campaign feature reviews for an independent verifier.
+
+    Use the repository's integration branch and preview instructions. If no recipe is set,
+    follow the repository's own instructions. Run the preview separately from this tool.
+    """
+    error = _guard()
+    if error:
+        return error
+    result = _dispatch_request("GET", "/campaign-design-reviews")
+    if not result["ok"]:
+        return result
+    return {"ok": True, "reviews": result["data"], **_counts()}
+
+
+@mcp.tool()
+def synth_city_record_campaign_design_verdict(
+    review_id: int, head_sha: str, verdict: Literal["matches", "differs", "missing"],
+    run_notes: str, evidence: list[dict], findings: list[dict] | None = None,
+) -> dict:
+    """Record a verdict for the exact integration build you reviewed.
+
+    Describe how you ran the preview. For each configured viewport use evidence with
+    kind screenshot, viewport width, and a stable HTTPS url. Use kind output and a
+    stable HTTPS url for nonvisual evidence. Findings have element, kind, severity
+    (minor, major, or blocking), and detail. Use a finding for each differs or missing
+    element. Evidence links and descriptions must be safe to share with the campaign.
+    """
+    return _revision_review_request(f"/campaign-design-reviews/{review_id}/verdict", {
+        "head_sha": head_sha, "verdict": verdict, "run_notes": run_notes,
+        "evidence": evidence, "findings": findings or [],
+    })
+
+
+@mcp.tool()
 def synth_city_get_review_binding(work_item_id: int) -> dict:
     """Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).
 
