@@ -12,7 +12,9 @@ from app.config import settings
 from app.models.database import Campaign, CampaignSnapshot, FactoryContextKey, TeamGithubScope
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
-from app.services.github_client import GithubCommitSnapshot, GithubPullFile, GithubTreeEntry
+from app.services import factory_audit_service as audit
+from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubPullFile, GithubTreeEntry
+from app.services.github_pr_size import PullLineSize
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue, _stopped
 from tests.agent_teams.test_campaign_record import db as db
 from tests.agent_teams.test_campaign_record import world as world
@@ -219,7 +221,8 @@ async def test_recompute_uses_version_ones_cutoff_after_finish(db, world, client
     assert (await snapshots._first(db, campaign.id)).payload == original
 
 
-async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, world, client, monkeypatch):
+@pytest.mark.parametrize("historical_read", ["matching", "unfiltered", "different_merge_time"])
+async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, world, client, monkeypatch, historical_read):
     monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)
     campaign = await campaigns.start(db, world.team, "milestone:v4.4", started_at=START,
                                      actor={"actor_kind": "operator"})
@@ -239,6 +242,16 @@ async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, w
     ]:
         await _record_merge_fixture(db, world.items[(repo, issue)], observed_at=at, fact_time=at,
                                     artifact=f"o/{repo}/pull/{number}")
+    counted_first = 30
+    if historical_read != "matching":
+        counted_first = 25
+        stored_size = PullLineSize(all_lines=2030, counted_lines=25, excluded_lines=2005, filtered=True)
+        await audit.record_event(
+            db, event_kind=audit.PULL_FACTS_KIND, source="test", occurred_at=merged_at, fact_time=merged_at,
+            actor=audit.derive_actor(actor_kind="system"), scope_id=scope.id,
+            context_snapshot={"artifact": "o/a1/pull/42"},
+            after_values={"changed_files": 2, **stored_size.audit_values()},
+        )
     await _finish(db, campaign, original)
     github = FakeGithub(
         milestones={"a1": [{"number": 7, "title": "v4.4"}], "a2": [{"number": 2, "title": "v4.4"}]},
@@ -249,12 +262,20 @@ async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, w
     async def get_pull(owner, repo, number):
         assert (owner, repo) == ("o", "a1")
         files = cases[number]
-        return {"number": number, "state": "closed", "merged": True, "merged_at": merged_at.isoformat() + "Z",
+        reported_merge_time = merged_at
+        if number == 42 and historical_read == "different_merge_time":
+            reported_merge_time += timedelta(seconds=1)
+        return {"number": number, "state": "closed", "merged": True, "merged_at": reported_merge_time.isoformat() + "Z",
                 "base": {"repo": {"full_name": "o/a1"}}, "head": {"sha": head},
                 "changed_files": len(files), "additions": sum(file.lines for file in files), "deletions": 0}
 
+    async def get_files(owner, repo, number, changed_files):
+        if number == 42 and historical_read == "unfiltered":
+            raise GithubClientResponseError("pull files unavailable")
+        return cases[number]
+
     github.get_pull = AsyncMock(side_effect=get_pull)
-    github.list_pull_files = AsyncMock(side_effect=lambda owner, repo, number, changed_files: cases[number])
+    github.list_pull_files = AsyncMock(side_effect=get_files)
     github.get_commit_snapshot = AsyncMock(return_value=GithubCommitSnapshot(head, tree))
     github.get_recursive_tree = AsyncMock(return_value={
         path: GithubTreeEntry(path, "100644", "blob", sha) for path, sha in
@@ -272,12 +293,14 @@ async def test_recompute_uses_excluded_lines_in_size_and_item_time_for_v44(db, w
     assert data["snapshot_version"] == 2 and data["snapshot"]["as_of"] == original["as_of"]
     assert (await snapshots._first(db, campaign.id)).payload == original
     size = data["snapshot"]["size"]
-    assert size["lines"]["median"] == 20.5 and size["lines"]["largest"] == 30
+    assert size["lines"]["median"] == (counted_first + 11) / 2 and size["lines"]["largest"] == counted_first
     assert [(row["all_lines"], row["counted_lines"], row["excluded_lines"], row["filtered"])
-            for row in size["pull_line_sizes"]] == [(2030, 30, 2000, True), (170, 11, 159, True)]
+            for row in size["pull_line_sizes"]] == [(2030, counted_first, 2030 - counted_first, True), (170, 11, 159, True)]
     bands = {band["band"]: band["items"] for band in data["snapshot"]["item_time"]["bands"]}
     assert bands == {"0-100": 2, "101-400": 0, "over-400": 0, "unknown": 0}
     assert {call.args for call in github.get_pull.await_args_list} == {("o", "a1", 42), ("o", "a1", 43)}
+    expected_file_reads = {43} if historical_read == "different_merge_time" else {42, 43}
+    assert {call.args[2] for call in github.list_pull_files.await_args_list} == expected_file_reads
     assert all(call.args == ("o", "a1", head) for call in github.get_commit_snapshot.await_args_list)
 
 
