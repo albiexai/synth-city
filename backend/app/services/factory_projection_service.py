@@ -390,6 +390,9 @@ def actions(legacy, *, stopped_actor=None):
 
 
 async def _owner_queue_positions(db, slot_ids):
+    slot_ids = {slot_id for slot_id in slot_ids if slot_id is not None}
+    if not slot_ids:
+        return {}
     item = GithubWorkItem
     queued = (await db.execute(
         select(item.id, item.scope_id, item.owner_slot_id, item.issue_number, item.dispatch_priority)
@@ -563,8 +566,11 @@ async def work_list(db, filters, limit, cursor):
         if after and after[1] not in visible:
             raise FactoryReadError("invalid_cursor", 422)
         start = visible.index(after[1]) + 1 if after else 0
-        rows = (await db.execute(query.where(GithubWorkItem.id.in_(visible[start:start + limit + 1])))).all()
-        rows.sort(key=lambda row: owner_positions[row[0].id])
+        page_ids = visible[start:start + limit + 1]
+        rows = []
+        if page_ids:
+            rows = (await db.execute(query.where(GithubWorkItem.id.in_(page_ids)))).all()
+            rows.sort(key=lambda row: owner_positions[row[0].id])
         selected_counts = wire.FactoryCounts(total=len(visible), queued=len(visible))
     else:
         after = decode_cursor(cursor, kind, filters)
