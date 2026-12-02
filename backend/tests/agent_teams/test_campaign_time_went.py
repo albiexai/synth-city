@@ -1117,3 +1117,166 @@ async def test_a_stored_snapshot_without_actor_labels_reads_back_with_none(db, w
     payload = (await _build(db, world, [10, 11, 12])).model_dump(mode="json")
     payload.pop("actor_labels")
     assert snapshots.Snapshot.model_validate(payload).actor_labels == {}
+
+
+# #1570: stage waits and the CI share on each side of a change marker, over the item-time comparison's items
+async def _reviewed(db, world, number, dispatched, review):
+    """A member dispatched at ``dispatched``: a 10-minute required check, a ``review``-minute review, merged 5 later."""
+    nonce, head = f"nonce-{number}", f"h{number}"
+    item = await _item(db, world, number, nonce=nonce, launch=True)
+    await _dispatch(db, item.id, dispatched, launch=item.launch_id)
+    watch = await _watch(db, item, nonce, head, completion="success", reviewer=57)
+    await _run(db, world, head, "e2e", dispatched + 5, dispatched + 15, app_slug="github-actions")
+    await _review(db, item, nonce, watch, dispatched + 20, dispatched + 20 + review)
+    await _merged(db, item, dispatched + 25 + review, launch=item.launch_id)
+    return item
+
+
+async def _paused(db, item, start, end):
+    for kind, at in (("pause_wait_started", start), ("pause_wait_ended", end)):
+        await audit.record_event(
+            db, event_kind=kind, source="test", occurred_at=_m(at), fact_time=_m(at),
+            actor=audit.derive_actor(actor_kind="system"), item_id=item.id, after_values={"awaited_role": "operator"},
+            operation_id=f"{kind}:pause:{item.id}", action_outcome="applied")
+
+
+async def _changed(db, world, minutes, field, before, after):
+    await audit.record_event(
+        db, event_kind="policy_change", source="agent_teams.update_github_scope", occurred_at=_m(minutes),
+        actor=audit.derive_actor(actor_kind="operator"), team_preset_id=world.team, scope_id=world.scopes["a1"],
+        before_values={field: before}, after_values={field: after}, operation_id=f"change:{minutes}:{field}",
+        action_outcome="applied")
+
+
+async def _marker_stages(db, world, reviews, *, field="max_approval_rounds", at=100, checks=True, paused=False,
+                         checks_from=None, redispatched=False):
+    """Members 10 and 11 dispatched at 0 and 10, the marker at ``at``, members 12 and 13 at 110 and 120. They share
+    the watched PR 5, so its required runs are theirs. ``paused``: member 10 waits on an effort decision 16-20 and is
+    paused 18-20. ``checks_from``: check runs recorded from that minute. ``redispatched``: member 11 is dispatched
+    again at 170 after its merge, waits on an effort decision 175-195 and merges again at 195."""
+    await _recording(db, checks=checks and checks_from is None)
+    if checks_from is not None:
+        db.add(GithubCheckRunHistoryCoverage(id=1, started_at=_m(checks_from)))
+    (await db.get(TeamGithubScope, world.scopes["a1"])).created_at = T0 - timedelta(days=1)  # before its runs
+    for number, dispatched, review in zip((10, 11, 12, 13), (0, 10, 110, 120), reviews, strict=True):
+        item = await _reviewed(db, world, number, dispatched, review)
+        if paused and number == 10:
+            await _effort(db, item, 16, 20)
+            await _paused(db, item, 18, 20)
+        if redispatched and number == 11:
+            again = await _launch(db, world, 111)
+            await _dispatch(db, item.id, 170, launch=again)
+            await _effort(db, item, 175, 195)
+            await _merged(db, item, 195, launch=again)
+    await _changed(db, world, at, field, 3, 2)
+    snapshot = await _build(db, world, [10, 11, 12, 13], as_of=_m(240))
+    [marker] = snapshot.flow.markers
+    return snapshot, marker, {row.stage: row for row in marker.stages}
+
+
+def _side(side):
+    return side.items, side.median_seconds, side.coverage, side.unknown_reasons
+
+
+# V1 review 6143436430: member 11's later attempt is outside its completed item time, so the before side is unchanged
+@pytest.mark.parametrize("case", ["once", "redispatched_after_merge"])
+async def test_a_review_setting_marker_records_review_waits_and_the_ci_share_on_each_side(db, world, case):
+    redispatched = case == "redispatched_after_merge"
+    snapshot, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), paused=True,
+                                                    redispatched=redispatched)
+    review = stages["review"]
+    assert (_side(review.before), _side(review.after)) == ((2, 30 * MIN, "full", []), (2, 10 * MIN, "full", []))
+    assert (review.changed, review.mapped, review.shown) == (True, True, True)
+    assert [row.stage for row in marker.stages if row.shown] == ["review"]  # the 10-minute checks didn't move
+    # The headline's allocation (Supervisor 42189): member 10's decision wait is its 2 unpaused minutes plus half of
+    # the 2 paused ones, as in the headline's stage rows; a disclosed limit
+    headline = {row.stage: row.share_seconds for row in snapshot.time_went.stages}
+    assert (headline["effort"], headline["pause"]) == ((23 if redispatched else 3) * MIN, 1 * MIN)
+    assert (stages["decision"].before.median_seconds, stages["decision"].before.items) == (1.5 * MIN, 2)
+    # The headline's definition: required-check seconds over attempt seconds, 20 of 110 minutes, then 20 of 70
+    share = marker.ci_share
+    assert (share.before.items, share.before.share, share.before.coverage) == (2, pytest.approx(20 / 110), "full")
+    assert (share.after.items, share.after.share, share.after.coverage) == (2, pytest.approx(20 / 70), "full")
+    # Both sides together are the headline tile. The later attempt, contiguous from the first merge at 65 to 195, is
+    # only in the headline
+    assert snapshot.ci.item_time_share.value == pytest.approx(40 / (310 if redispatched else 180))
+    assert snapshot.flow.marker_limits == ["required_check_changes_not_marker_sources",
+                                           "decision_waits_share_pause_overlap"]
+
+
+async def test_a_marker_with_nothing_dispatched_after_it_says_so_for_every_stage(db, world):
+    _, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), at=200)
+    assert (marker.before.items, marker.after.items) == (4, 0)
+    assert {stage: _side(row.after) for stage, row in stages.items()} == {
+        **{stage: (0, None, "unavailable", ["no_item_dispatched_and_merged_since"])
+           for stage in ("review", "required_check", "decision")},
+        "rework": (0, None, "unavailable", ["stage_not_recorded"])}
+    after = marker.ci_share.after
+    assert (after.items, after.share, after.unknown_reasons) == (0, None, ["no_item_dispatched_and_merged_since"])
+    assert stages["review"].before.items == 4 and not any(row.changed for row in marker.stages)
+
+
+# V1 review 6143436430: items that merged before the recorder started have no recorded wait, never a zero
+@pytest.mark.parametrize("case", ["not_installed", "started_after_the_before_side"])
+async def test_a_stage_without_a_recorder_is_not_recorded_never_zero(db, world, case):
+    late = case == "started_after_the_before_side"
+    _, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), checks=False,
+                                             checks_from=100 if late else None)
+    unrecorded = (0, None, "unavailable",
+                  [f"check_runs: {'recording_started_late' if late else 'recording_not_installed'}"])
+    for stage in ("review", "required_check"):
+        assert _side(stages[stage].before) == unrecorded
+        assert _side(stages[stage].after) == ((2, 10 * MIN, "full", []) if late else unrecorded)
+        assert not stages[stage].changed
+    assert _side(stages["rework"].before) == (0, None, "unavailable", ["stage_not_recorded"])
+    assert _side(stages["decision"].after) == (2, 0, "full", [])  # its recorder is installed: a recorded zero
+    review = stages["review"]
+    assert (review.changed, review.mapped, review.shown) == (False, True, True)
+    assert (marker.ci_share.before.share, marker.ci_share.before.coverage) == (None, "unavailable")
+
+
+# A stage is changed only when its median moved by at least 20% and 5 minutes; the setting's stage is always shown
+@pytest.mark.parametrize("case", ["under_20_percent", "under_five_minutes", "mapped_unchanged"])
+async def test_a_stage_is_shown_when_it_moved_past_the_threshold_or_the_setting_is_about_it(db, world, case):
+    reviews, field, expected = {
+        "under_20_percent": ((60, 60, 54, 54), "dispatch_label", (False, False, False)),  # 6 minutes, 10%
+        "under_five_minutes": ((10, 10, 7, 7), "dispatch_label", (False, False, False)),  # 30%, 3 minutes
+        "mapped_unchanged": ((30, 30, 30, 30), "max_approval_rounds", (False, True, True)),
+    }[case]
+    _, marker, stages = await _marker_stages(db, world, reviews, field=field)
+    review = stages["review"]
+    assert (review.before.median_seconds, review.after.median_seconds) == (reviews[0] * MIN, reviews[2] * MIN)
+    assert (review.changed, review.mapped, review.shown) == expected
+    assert not any(row.shown for row in marker.stages if row.stage != "review")
+
+
+async def test_a_recompute_of_a_v18_frozen_version_keeps_its_cutoff_and_adds_the_marker_stages(db, world):
+    """#1531: a recompute measures to version 1's cutoff; under v19 its markers carry stage waits and the CI share."""
+    snapshot, _, _ = await _marker_stages(db, world, (30, 30, 10, 10))
+    old = snapshot.model_dump(mode="json")
+    for marker in old["flow"]["markers"]:
+        marker.pop("stages")
+        marker.pop("ci_share")
+    old["flow"].pop("marker_limits")
+    old["calculation_version"] = "campaign-snapshot-v18"
+    campaign = await campaigns.current(db, world.team)
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v18",
+                            payload=old, created_by="operator"))
+    await db.commit()
+    labelled = [_issue("a1", number, state="closed") for number in (10, 11, 12, 13)]
+    again = await snapshots.recompute(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR)
+    rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
+                             .order_by(CampaignSnapshot.version))).all()
+    assert [(row.version, row.calculation_version) for row in rows] == [
+        (1, "campaign-snapshot-v18"), (2, snapshots.CALCULATION_VERSION)]
+    assert rows[0].payload == old
+    assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
+    [marker] = rows[1].payload["flow"]["markers"]
+    assert [(row["stage"], row["shown"]) for row in marker["stages"]] == [
+        ("review", True), ("required_check", False), ("decision", False), ("rework", False)]
+    assert marker["stages"][0]["after"]["median_seconds"] == 10 * MIN
+    # Read after the cutoff, the headline share is unknown, and so is the marker's, for the same reason
+    headline = rows[1].payload["ci"]["item_time_share"]
+    assert (headline["value"], marker["ci_share"]["after"]["share"]) == (None, None)
+    assert marker["ci_share"]["after"]["unknown_reasons"] == headline["unknown_reasons"] == [
+        "membership_read_after_cutoff"]

@@ -330,7 +330,8 @@ async def test_a_side_under_five_items_is_labelled_a_small_sample_not_hidden(db,
 async def test_a_marker_carries_no_verdict(db, world):
     await _policy(db, world, 1000)
     (marker,) = (await _flow(db, world, [(10, 0, 100, True)])).flow.markers
-    assert set(marker.model_dump()) == {"at", "source", "fields", "changes", "before", "after", "straddling", "unknown"}
+    assert set(marker.model_dump()) == {"at", "source", "fields", "changes", "before", "after", "straddling", "unknown",
+                                        "stages", "ci_share"}
     assert set(marker.before.model_dump()) == {"items", "median_seconds", "small_sample"}
 
 
