@@ -3160,6 +3160,20 @@
               ],
               "default": null
             },
+            "dispatch_priority": {
+              "anyOf": [
+                {
+                  "maximum": 9999,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dispatch Priority"
+            },
             "dispatch_status": {
               "title": "Dispatch Status",
               "type": "string"
@@ -4329,6 +4343,20 @@
               ],
               "default": null
             },
+            "dispatch_priority": {
+              "anyOf": [
+                {
+                  "maximum": 9999,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dispatch Priority"
+            },
             "dispatch_status": {
               "title": "Dispatch Status",
               "type": "string"
@@ -4672,6 +4700,16 @@
               ],
               "default": null,
               "title": "Scope Id"
+            },
+            "sort": {
+              "default": "updated",
+              "enum": [
+                "updated",
+                "status",
+                "priority"
+              ],
+              "title": "Sort",
+              "type": "string"
             },
             "team_id": {
               "anyOf": [

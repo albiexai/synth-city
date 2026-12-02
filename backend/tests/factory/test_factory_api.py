@@ -19,7 +19,7 @@ PRIVATE = "synthetic-private-forbidden"
 # Effort fields that the wire leaves out when they are empty.
 OPTIONAL_WORK_ITEM_FIELDS = {
     "scope_default_effort_limit_minutes", "plan_estimate_minutes", "plan_limit_minutes", "plan_refusal",
-    "difficulty_provenance",
+    "difficulty_provenance", "dispatch_priority",
 }
 
 pytestmark = pytest.mark.asyncio
@@ -182,6 +182,39 @@ async def test_complete_counts_and_timestamp_id_pagination(factory_client, facto
     overview = await get_ok(factory_client, "overview")
     assert overview["counts"] == first["counts"]
     assert first["generated_at"].endswith("Z")
+
+
+@pytest.mark.parametrize("order", ["priority", "status"])
+async def test_global_work_order_and_cursor(factory_client, factory_store, order):
+    team = factory_store.ids.teams[0]
+    ids = factory_store.ids.items
+    async with factory_store.maker() as db:
+        for offset, priority in ((0, 1), (2, 1), (4, 1), (6, 9999), (8, 10001), (10, 0)):
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == ids[offset]).values(
+                dispatch_priority=priority, updated_at=NOW.replace(tzinfo=None) + timedelta(days=offset == 0)))
+        await db.commit()
+    baseline = await get_ok(factory_client, "work-items", team_id=team, limit=100)
+    original = baseline["items"]  # already in descending updated_at, id order
+    rank = ["attention", "review", "active", "queued", "finished", "unknown"]
+    expected = sorted(original, key=lambda row: row["item"].get("dispatch_priority", 10000)
+                      if order == "priority" else rank.index(row["category"]))
+    params = {"sort": order, "team_id": team, "limit": 2}
+    first = await get_ok(factory_client, "work-items", **params)
+    cursor = first["next_cursor"]
+    for changed in ({"sort": "updated"}, {"sort": "status" if order == "priority" else "priority"},
+                    {"team_id": factory_store.ids.teams[1]}):
+        response = await factory_client.get("/api/v1/factory/work-items", params={**params, **changed, "cursor": cursor})
+        assert response.status_code == 422 and response.json()["detail"]["code"] == "invalid_cursor"
+    rows = first["items"]
+    while cursor:
+        page = await get_ok(factory_client, "work-items", sort=order, team_id=team, limit=17, cursor=cursor)
+        assert page["filters"]["sort"] == order and page["total"] == len(original)
+        rows.extend(page["items"])
+        cursor = page["next_cursor"]
+    assert [r["item"]["id"] for r in rows] == [r["item"]["id"] for r in expected]
+    if order == "priority":
+        assert [r["item"]["id"] for r in rows[:4]] == [ids[0], ids[4], ids[2], ids[6]]
+        assert all("dispatch_priority" not in r["item"] for r in rows[4:])
 
 
 @pytest.mark.parametrize("category", (*projection.CATEGORY_STATUSES, "unknown"))
