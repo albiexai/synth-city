@@ -5,7 +5,7 @@ import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
 import v44 from '../../tests/fixtures/campaign/v44-campaign-page.json' with { type: 'json' }
-import type { SnapshotReviews, SnapshotReviewStats } from '@/types/factory'
+import type { SnapshotReviews, SnapshotReviewStats } from '../../src/types/factory'
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
 // top bottlenecks with their evidence. The snapshot route is mocked. The page reads recorded data only and applies nothing.
