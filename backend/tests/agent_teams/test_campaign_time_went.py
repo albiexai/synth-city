@@ -1148,17 +1148,26 @@ async def _changed(db, world, minutes, field, before, after):
         action_outcome="applied")
 
 
-async def _marker_stages(db, world, reviews, *, field="max_approval_rounds", at=100, checks=True, paused=False):
+async def _marker_stages(db, world, reviews, *, field="max_approval_rounds", at=100, checks=True, paused=False,
+                         checks_from=None, redispatched=False):
     """Members 10 and 11 dispatched at 0 and 10, the marker at ``at``, members 12 and 13 at 110 and 120. They share
     the watched PR 5, so its required runs are theirs. ``paused``: member 10 waits on an effort decision 16-20 and is
-    paused 18-20."""
-    await _recording(db, checks=checks)
+    paused 18-20. ``checks_from``: check runs recorded from that minute. ``redispatched``: member 11 is dispatched
+    again at 170 after its merge, waits on an effort decision 175-195 and merges again at 195."""
+    await _recording(db, checks=checks and checks_from is None)
+    if checks_from is not None:
+        db.add(GithubCheckRunHistoryCoverage(id=1, started_at=_m(checks_from)))
     (await db.get(TeamGithubScope, world.scopes["a1"])).created_at = T0 - timedelta(days=1)  # before its runs
     for number, dispatched, review in zip((10, 11, 12, 13), (0, 10, 110, 120), reviews, strict=True):
         item = await _reviewed(db, world, number, dispatched, review)
         if paused and number == 10:
             await _effort(db, item, 16, 20)
             await _paused(db, item, 18, 20)
+        if redispatched and number == 11:
+            again = await _launch(db, world, 111)
+            await _dispatch(db, item.id, 170, launch=again)
+            await _effort(db, item, 175, 195)
+            await _merged(db, item, 195, launch=again)
     await _changed(db, world, at, field, 3, 2)
     snapshot = await _build(db, world, [10, 11, 12, 13], as_of=_m(240))
     [marker] = snapshot.flow.markers
@@ -1169,8 +1178,12 @@ def _side(side):
     return side.items, side.median_seconds, side.coverage, side.unknown_reasons
 
 
-async def test_a_review_setting_marker_records_review_waits_and_the_ci_share_on_each_side(db, world):
-    snapshot, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), paused=True)
+# V1 review 6143436430: member 11's later attempt is outside its completed item time, so the before side is unchanged
+@pytest.mark.parametrize("case", ["once", "redispatched_after_merge"])
+async def test_a_review_setting_marker_records_review_waits_and_the_ci_share_on_each_side(db, world, case):
+    redispatched = case == "redispatched_after_merge"
+    snapshot, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), paused=True,
+                                                    redispatched=redispatched)
     review = stages["review"]
     assert (_side(review.before), _side(review.after)) == ((2, 30 * MIN, "full", []), (2, 10 * MIN, "full", []))
     assert (review.changed, review.mapped, review.shown) == (True, True, True)
@@ -1178,13 +1191,15 @@ async def test_a_review_setting_marker_records_review_waits_and_the_ci_share_on_
     # The headline's allocation (Supervisor 42189): member 10's decision wait is its 2 unpaused minutes plus half of
     # the 2 paused ones, as in the headline's stage rows; a disclosed limit
     headline = {row.stage: row.share_seconds for row in snapshot.time_went.stages}
-    assert (headline["effort"], headline["pause"]) == (3 * MIN, 1 * MIN)
+    assert (headline["effort"], headline["pause"]) == ((23 if redispatched else 3) * MIN, 1 * MIN)
     assert (stages["decision"].before.median_seconds, stages["decision"].before.items) == (1.5 * MIN, 2)
     # The headline's definition: required-check seconds over attempt seconds, 20 of 110 minutes, then 20 of 70
     share = marker.ci_share
     assert (share.before.items, share.before.share, share.before.coverage) == (2, pytest.approx(20 / 110), "full")
     assert (share.after.items, share.after.share, share.after.coverage) == (2, pytest.approx(20 / 70), "full")
-    assert snapshot.ci.item_time_share.value == pytest.approx(40 / 180)  # both sides together: the headline tile
+    # Both sides together are the headline tile. The later attempt, contiguous from the first merge at 65 to 195, is
+    # only in the headline
+    assert snapshot.ci.item_time_share.value == pytest.approx(40 / (310 if redispatched else 180))
     assert snapshot.flow.marker_limits == ["required_check_changes_not_marker_sources",
                                            "decision_waits_share_pause_overlap"]
 
@@ -1201,11 +1216,18 @@ async def test_a_marker_with_nothing_dispatched_after_it_says_so_for_every_stage
     assert stages["review"].before.items == 4 and not any(row.changed for row in marker.stages)
 
 
-async def test_a_stage_without_a_recorder_is_not_recorded_never_zero(db, world):
-    _, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), checks=False)
+# V1 review 6143436430: items that merged before the recorder started have no recorded wait, never a zero
+@pytest.mark.parametrize("case", ["not_installed", "started_after_the_before_side"])
+async def test_a_stage_without_a_recorder_is_not_recorded_never_zero(db, world, case):
+    late = case == "started_after_the_before_side"
+    _, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), checks=False,
+                                             checks_from=100 if late else None)
+    unrecorded = (0, None, "unavailable",
+                  [f"check_runs: {'recording_started_late' if late else 'recording_not_installed'}"])
     for stage in ("review", "required_check"):
-        for side in (stages[stage].before, stages[stage].after):
-            assert _side(side) == (0, None, "unavailable", ["check_runs: recording_not_installed"])
+        assert _side(stages[stage].before) == unrecorded
+        assert _side(stages[stage].after) == ((2, 10 * MIN, "full", []) if late else unrecorded)
+        assert not stages[stage].changed
     assert _side(stages["rework"].before) == (0, None, "unavailable", ["stage_not_recorded"])
     assert _side(stages["decision"].after) == (2, 0, "full", [])  # its recorder is installed: a recorded zero
     review = stages["review"]

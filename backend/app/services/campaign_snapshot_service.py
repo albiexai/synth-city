@@ -220,9 +220,9 @@ class TimeWentSection(BaseModel):
         return self._factory_results
 
     @property
-    def member_stages(self) -> dict[tuple[str, int], dict[str, float]] | None:
-        """#1570: per timed member, its attempts' summed share of each marker stage (``MARKER_STAGES`` but rework) and
-        its attempt time (``total``)."""
+    def member_stages(self) -> dict[tuple[str, int], list[tuple[datetime, datetime, dict[str, float]]]] | None:
+        """#1570: per timed member, each attempt's window with its share of each marker stage (``MARKER_STAGES`` but
+        rework) and its time (``total``), so a marker side can keep only the attempts inside the item time."""
         return self._member_stages
 
     @property
@@ -1175,16 +1175,17 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     wait_durations: list[float] = []
     gapped: list[tuple[int, list[tuple[datetime, datetime]]]] = []  # #1564: each attempt's unaccounted spans
     placed_required_runs: Counter[RequiredRunKey] = Counter()
-    member_stages: dict[tuple[str, int], dict[str, float]] = {}  # #1570
+    member_stages: dict[tuple[str, int], list[tuple[datetime, datetime, dict[str, float]]]] = {}  # #1570
     for attempt in attempts:
         wait_durations.extend((span.end - span.start).total_seconds() for span in attempt.intervals
                               if _is_decision_wait(span))
         placed_required_runs.update(attempt.placed_required_runs)
         result = breakdown(attempt.window, attempt.intervals)
         gapped.append((attempt.item_id, result.gaps))
-        summed = member_stages.setdefault(member_items[attempt.item_id],
-                                          dict.fromkeys((*_RECORDED_MARKER_STAGES, "total"), 0.0))
-        summed["total"] += result.total_seconds
+        summed = dict.fromkeys((*_RECORDED_MARKER_STAGES, "total"), 0.0)
+        member_stages.setdefault(member_items[attempt.item_id], []).append(
+            (attempt.window.start, attempt.window.end, summed))
+        summed["total"] = result.total_seconds
         for row in result.stages:
             if (stage := _marker_stage(row)) is not None:
                 summed[stage] += row.share_seconds
@@ -1645,23 +1646,52 @@ def _marker_measures(fields: list[str], before: list, after: list, time_went: Ti
         return {}
     recorders = {c.measure: c for c in recorded}
     members = time_went.member_stages or {}
+    sides = [_within_item_time(side, members) for side in (before, after)]
     mapped = {_MARKER_STAGE_FIELDS.get(name) for name in fields}
     stages = []
     for stage in MARKER_STAGES:
-        was, now = (_stage_side(stage, side, empty, members, recorders, time_went.unknown_reasons)
-                    for side, empty in zip((before, after), _EMPTY_SIDES, strict=True))
+        was, now = (_stage_side(stage, side, empty, recorders, time_went.unknown_reasons)
+                    for side, empty in zip(sides, _EMPTY_SIDES, strict=True))
         moved = None if was.median_seconds is None or now.median_seconds is None else abs(
             now.median_seconds - was.median_seconds)
         changed = (moved is not None and moved >= MARKER_STAGE_SECONDS
                    and moved >= MARKER_STAGE_CHANGE * was.median_seconds)
         stages.append(MarkerStage(stage=stage, before=was, after=now, changed=changed, mapped=stage in mapped,
                                   shown=changed or stage in mapped))
-    share = MarkerShare(before=_share_side(before, _EMPTY_SIDES[0], members, ci_share),
-                        after=_share_side(after, _EMPTY_SIDES[1], members, ci_share))
+    share = MarkerShare(before=_share_side(sides[0], _EMPTY_SIDES[0], ci_share),
+                        after=_share_side(sides[1], _EMPTY_SIDES[1], ci_share))
     return {"stages": stages, "ci_share": share}
 
 
-def _stage_side(stage: str, side: list, empty: str, members: dict, recorders: dict,
+@dataclass
+class _MarkerSideItems:
+    timed: int  # the side's timed items
+    rows: list[tuple[datetime, datetime, dict[str, float]]]  # each kept item's span and its attempts' sums inside it
+    reasons: set[str]  # why an item was left out
+
+
+def _within_item_time(side: list, members: dict) -> _MarkerSideItems:
+    """#1570 (V1 review 6143436430): each item's attempts inside its item time, from its first dispatch to its first
+    merge, summed. A later dispatch adds nothing to a completed span; an item with an attempt across the span's edge
+    is left out with its reason, never clipped by a guess."""
+    rows, reasons = [], set()
+    for start, end, key in side:
+        attempts = members.get(key)
+        if attempts is None:
+            reasons.add("no_attempt_recorded")
+            continue
+        inside = [sums for begun, ended, sums in attempts if start <= begun and ended <= end]
+        if any(begun < end and not (start <= begun and ended <= end) for begun, ended, _ in attempts):
+            reasons.add("attempt_outside_item_time")
+            continue
+        if not inside:
+            reasons.add("no_attempt_recorded")
+            continue
+        rows.append((start, end, {name: sum(sums[name] for sums in inside) for name in inside[0]}))
+    return _MarkerSideItems(timed=len(side), rows=rows, reasons=reasons)
+
+
+def _stage_side(stage: str, side: _MarkerSideItems, empty: str, recorders: dict,
                 section_reasons: list[str]) -> MarkerStageSide:
     """The side's median of each item's summed share of the stage over its attempts: the headline's stage allocation
     (Supervisor 42189). A pause is its own waiting stage, never summed into these: it takes all of an overlapping review
@@ -1672,39 +1702,42 @@ def _stage_side(stage: str, side: list, empty: str, members: dict, recorders: di
 
     if stage not in _RECORDED_MARKER_STAGES:
         return unknown("stage_not_recorded")
-    if not side:
+    if not side.timed:
         return unknown(empty)
     group, measure = _RECORDED_MARKER_STAGES[stage]
     entry = recorders.get(measure)
     if entry is None or entry.started_at is None:
         return unknown(f"{measure}: {entry.reason if entry else 'recording_not_installed'}")
-    values = [members[key][stage] for _, _, key in side if key in members]
-    if not values:
-        return unknown("no_attempt_recorded")
-    reasons = {"no_attempt_recorded"} if len(values) < len(side) else set()
-    if _naive_utc(entry.started_at) > min(start for start, _, _ in side):
-        reasons.add(f"{measure}: recording_started_late")  # what was recorded is kept, as a lower bound
+    # V1 review 6143436430: an item that merged before the recorder started has no recorded wait: it leaves the
+    # sample; one it started inside is kept as a lower bound; a recorded zero stays zero
+    recording = _naive_utc(entry.started_at)
+    late = f"{measure}: recording_started_late"
+    reasons = set(side.reasons) | ({late} if any(end <= recording for _, end, _ in side.rows) else set())
+    values = [sums[stage] for _, end, sums in side.rows if end > recording]
+    if not values:  # nothing recorded on this side: unknown, so no change can be inferred from it
+        return MarkerStageSide(items=0, median_seconds=None, coverage="unavailable",
+                               unknown_reasons=sorted(reasons) or ["no_attempt_recorded"])
+    if any(start < recording < end for start, end, _ in side.rows):
+        reasons.add(late)  # what was recorded is kept, as a lower bound
     reasons |= {why for why in section_reasons if why == f"{group}: unattributed_evidence"}
     return MarkerStageSide(items=len(values), median_seconds=median(values),
                            coverage="partial" if reasons else "full", unknown_reasons=sorted(reasons))
 
 
-def _share_side(side: list, empty: str, members: dict, ci_share: FactoryMetricSample | None) -> MarkerShareSide:
-    """The side's required-check seconds over its attempt seconds, known only where the headline share is, so the two
-    are on one basis (Supervisor 42131, option A)."""
-    if not side:
+def _share_side(side: _MarkerSideItems, empty: str, ci_share: FactoryMetricSample | None) -> MarkerShareSide:
+    """The side's required-check seconds over its attempt seconds inside the items' item time, known only where the
+    headline share is, so the two are on one basis (Supervisor 42131, option A)."""
+    if not side.timed:
         return MarkerShareSide(items=0, share=None, coverage="unavailable", unknown_reasons=[empty])
     if ci_share is None or ci_share.value is None:
         return MarkerShareSide(items=0, share=None, coverage="unavailable",
                                unknown_reasons=sorted(ci_share.unknown_reasons) if ci_share else ["ci_not_measured"])
-    rows = [members[key] for _, _, key in side if key in members]
-    total = sum(row["total"] for row in rows)
+    total = sum(sums["total"] for _, _, sums in side.rows)
     if not total:
-        return MarkerShareSide(items=0, share=None, coverage="unavailable", unknown_reasons=["no_attempt_recorded"])
-    missing = len(rows) < len(side)
-    return MarkerShareSide(items=len(rows), share=sum(row["required_check"] for row in rows) / total,
-                           coverage="partial" if missing else "full",
-                           unknown_reasons=["no_attempt_recorded"] if missing else [])
+        return MarkerShareSide(items=0, share=None, coverage="unavailable",
+                               unknown_reasons=sorted(side.reasons) or ["no_attempt_recorded"])
+    return MarkerShareSide(items=len(side.rows), share=sum(sums["required_check"] for _, _, sums in side.rows) / total,
+                           coverage="partial" if side.reasons else "full", unknown_reasons=sorted(side.reasons))
 
 
 # #1565 (the Director's decision): pause and resume, not configuration changes. Each field's value when paused.
