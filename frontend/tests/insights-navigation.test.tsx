@@ -16,7 +16,7 @@ function openApp(url: string) {
   window.history.replaceState({}, "", url);
   fixtureFetch((path) => path === "factory/campaigns"
     ? jsonResponse({ schema_version: 1, generated_at: "2026-11-27T00:00:00", campaigns: [], total: 0, counts: { live: 0, finished: 0 },
-      hidden_unknown_repositories: 0, finished_before_recording: 0, has_more: false, next_cursor: null })
+      hidden_unknown_repositories: 0, finished_before_recording: 0, recording_began_at: null, has_more: false, next_cursor: null })
     : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }));
   return render(<ThemeProvider><App /></ThemeProvider>);
 }

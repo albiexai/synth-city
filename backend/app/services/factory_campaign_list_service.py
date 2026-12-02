@@ -88,6 +88,8 @@ class CampaignListResponse(BaseModel):
     hidden_unknown_repositories: int
     # Finished campaigns that ended before recording began, by the recording marker. Never inferred from a missing snapshot.
     finished_before_recording: int
+    # When this factory began recording: the marker the count above uses. None until it exists.
+    recording_began_at: datetime | None
     has_more: bool
     next_cursor: str | None
 
@@ -242,5 +244,5 @@ async def campaign_list(db, *, team_id: int | None, scope_id: int | None, status
     return CampaignListResponse(
         generated_at=datetime.now(timezone.utc).replace(tzinfo=None), campaigns=page, startable_teams=startable_teams,
         total=len(rows), counts=counts,
-        hidden_unknown_repositories=hidden, finished_before_recording=before, has_more=more,
+        hidden_unknown_repositories=hidden, finished_before_recording=before, recording_began_at=marker, has_more=more,
         next_cursor=str(offset + limit) if more else None)
