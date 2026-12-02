@@ -20,7 +20,7 @@ PRIVATE = "synthetic-private-forbidden"
 # Effort fields that the wire leaves out when they are empty.
 OPTIONAL_WORK_ITEM_FIELDS = {
     "scope_default_effort_limit_minutes", "plan_estimate_minutes", "plan_limit_minutes", "plan_refusal",
-    "difficulty_provenance",
+    "difficulty_provenance", "dispatch_priority",
 }
 
 pytestmark = pytest.mark.asyncio
@@ -190,6 +190,51 @@ async def test_complete_counts_and_timestamp_id_pagination(factory_client, facto
     assert first["generated_at"].endswith("Z")
 
 
+@pytest.mark.parametrize("order", ["priority", "status"])
+async def test_global_work_order_and_cursor(factory_client, factory_store, order):
+    team = factory_store.ids.teams[0]
+    ids = factory_store.ids.items
+    async with factory_store.maker() as db:
+        for offset, priority in ((0, 1), (2, 1), (4, 1), (6, 9999), (8, 10001), (10, 0)):
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == ids[offset]).values(
+                dispatch_priority=priority, updated_at=NOW.replace(tzinfo=None) + timedelta(days=offset == 0)))
+        await db.commit()
+    if order == "status":
+        # A split parent is escalated but displays as split (#1904); status sort must follow the display.
+        before = await get_ok(factory_client, "work-items", team_id=team, category="attention", limit=100)
+        parent = before["items"][0]["item"]
+        async with factory_store.maker() as db:
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == parent["id"]).values(
+                attention_disposition={"kind": "split", "part_issue_numbers": [parent["issue_number"] + 1000,
+                                                                               parent["issue_number"] + 1001],
+                                       "reason": "test split"}))
+            await db.commit()
+    baseline = await get_ok(factory_client, "work-items", team_id=team, limit=100)
+    original = baseline["items"]  # already in descending updated_at, id order
+    if order == "status":
+        assert any(row["category"] == "split" for row in original)
+    rank = [*projection.BOARD_STATUS_ORDER, "unknown"]
+    expected = sorted(original, key=lambda row: row["item"].get("dispatch_priority", 10000)
+                      if order == "priority" else rank.index(row["category"]))
+    params = {"sort": order, "team_id": team, "limit": 2}
+    first = await get_ok(factory_client, "work-items", **params)
+    cursor = first["next_cursor"]
+    for changed in ({"sort": "updated"}, {"sort": "status" if order == "priority" else "priority"},
+                    {"team_id": factory_store.ids.teams[1]}):
+        response = await factory_client.get("/api/v1/factory/work-items", params={**params, **changed, "cursor": cursor})
+        assert response.status_code == 422 and response.json()["detail"]["code"] == "invalid_cursor"
+    rows = first["items"]
+    while cursor:
+        page = await get_ok(factory_client, "work-items", sort=order, team_id=team, limit=17, cursor=cursor)
+        assert page["filters"]["sort"] == order and page["total"] == len(original)
+        rows.extend(page["items"])
+        cursor = page["next_cursor"]
+    assert [r["item"]["id"] for r in rows] == [r["item"]["id"] for r in expected]
+    if order == "priority":
+        assert [r["item"]["id"] for r in rows[:4]] == [ids[0], ids[4], ids[2], ids[6]]
+        assert all("dispatch_priority" not in r["item"] for r in rows[4:])
+
+
 async def test_category_counts_cover_complete_selected_set(factory_client):
     statuses = tuple(projection.STATUS_CATEGORY) + ("future_status",)
     for category in (*projection.CATEGORY_STATUSES, "unknown"):
@@ -231,6 +276,54 @@ async def test_open_category_is_every_item_that_is_not_finished(factory_client, 
     # A status that Deck does not know yet is not finished, so it is open.
     assert "future_status" in {r["item"]["dispatch_status"] for r in rows}
     assert {r["category"] for r in rows} == {"queued", "active", "review", "attention", "unknown"}
+
+
+async def test_issue_number_filters_before_counts_and_pagination(factory_client, factory_store):
+    ids = factory_store.ids
+    number = ids.items[0]
+    stamp = NOW - timedelta(days=1)
+    async with factory_store.maker() as db:
+        # A newer, unrelated Factory item has this ID (and a prefix-matching issue number).
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == number)
+                         .values(issue_number=1000 + number))
+        matches = [GithubWorkItem(
+            scope_id=scope, issue_number=number, issue_title="Matching issue",
+            issue_url=f"https://github.com/fixture/{repo}/issues/{number}",
+            github_updated_at=stamp, updated_at=stamp, dispatch_status=status,
+        ) for scope, repo, status in zip(ids.scopes, ("shared", "shared", "paused"),
+                                         ("dispatched", "dispatched", "completed"), strict=True)]
+        db.add_all(matches)
+        await db.commit()
+
+    first = await get_ok(factory_client, "work-items", issue_number=number, limit=1)
+    cursor = first["next_cursor"]
+    assert first["filters"]["issue_number"] == number and cursor
+    second = await get_ok(factory_client, "work-items", issue_number=number, cursor=cursor, limit=2)
+    assert not second["has_more"]
+    assert first["counts"] == second["counts"]
+    assert first["total"] == first["counts"]["total"] == 3
+    assert first["counts"]["active"] == 2 and first["counts"]["finished"] == 1
+    assert [r["item"]["id"] for r in first["items"] + second["items"]] == [m.id for m in reversed(matches)]
+
+    opened = await get_ok(factory_client, "work-items", issue_number=number, team_id=ids.teams[0], category="open")
+    assert opened["total"] == opened["counts"]["active"] == 1 and opened["counts"]["finished"] == 0
+    assert [r["item"]["id"] for r in opened["items"]] == [matches[0].id]
+    scoped = await get_ok(factory_client, "work-items", issue_number=number, scope_id=ids.scopes[2])
+    assert [r["item"]["id"] for r in scoped["items"]] == [matches[2].id]
+
+    for changed in ({}, {"issue_number": number + 1}):
+        response = await factory_client.get("/api/v1/factory/work-items", params=dict(changed, cursor=cursor))
+        assert response.status_code == 422 and response.json()["detail"]["code"] == "invalid_cursor"
+
+
+async def test_shared_reads_never_mix_owner_and_issue_number_filters(factory_client, factory_store):
+    # Both optional filters drop out of model_dump() when unset; the shared-read key must still
+    # tell owner_slot_id=N from issue_number=N within one cache window.
+    value = factory_store.ids.items[0]
+    by_owner = await get_ok(factory_client, "work-items", owner_slot_id=value)
+    by_issue = await get_ok(factory_client, "work-items", issue_number=value)
+    assert by_owner["filters"].get("owner_slot_id") == value and "issue_number" not in by_owner["filters"]
+    assert by_issue["filters"].get("issue_number") == value and "owner_slot_id" not in by_issue["filters"]
 
 
 async def test_provider_filter_matches_only_current_owner_and_repo_roster(factory_client, factory_store, expire_shared_reads):
@@ -354,6 +447,9 @@ async def test_read_error_envelopes(factory_client, factory_store):
         ("work-items", {"limit": 101}, 422, "invalid_filter"),
         ("work-items", {"team_id": -1}, 422, "invalid_filter"),
         ("work-items", {"scope_id": 2**64}, 422, "invalid_filter"),
+        ("work-items", {"issue_number": 0}, 422, "invalid_filter"),
+        ("work-items", {"issue_number": 2**63}, 422, "invalid_filter"),
+        ("work-items", {"issue_number": "abc"}, 422, "invalid_filter"),
         ("work-items", {"provider": "made-up"}, 422, "invalid_filter"),
         ("work-items", {"category": "made-up"}, 422, "invalid_filter"),
         ("work-items", {"cursor": "!not-base64"}, 422, "invalid_cursor"),

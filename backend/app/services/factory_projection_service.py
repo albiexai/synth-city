@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
-from sqlalchemy import and_, case, exists, func, or_, select
+from sqlalchemy import Integer, and_, case, cast, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -21,7 +21,7 @@ from app.models.database import (
 from app.models import factory_schemas as wire
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
 from app.services.github_coordination_service import hold_code
-from app.services.github_dispatch_priority import dispatch_order_key
+from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_dispatch_service import ESCALATION_REASONS
 from app.services.github_plan_refusal_service import current_plan_refusal_id
@@ -38,6 +38,9 @@ CATEGORY_STATUSES = {
     "attention": ATTENTION_STATUSES, "finished": FINISHED_STATUSES,
 }
 STATUS_CATEGORY = {status: category for category, statuses in CATEGORY_STATUSES.items() for status in statuses}
+# Status sort follows the displayed category, so split parents and deliberate holds (#1904)
+# never sort as attention.
+BOARD_STATUS_ORDER = ("attention", "review", "active", "queued", "waiting", "split", "finished")
 
 # Schema-v1 summaries never interpolate freeform persisted/private diagnostics.
 REASON_SUMMARIES = {
@@ -123,9 +126,11 @@ def github_identity(scope: TeamGithubScope) -> wire.GithubIdentity:
     return wire.GithubIdentity(owner=owner, name=name)
 
 
-def encode_cursor(kind: str, filters: wire.FactoryFilters, row) -> str:
+def encode_cursor(kind: str, filters: wire.FactoryFilters, row, rank: int | None = None) -> str:
     value = {"v": 1, "kind": kind, "filters": filters.model_dump(),
              "updated_at": row.updated_at.replace(tzinfo=timezone.utc).isoformat(), "id": row.id}
+    if rank is not None:
+        value["rank"] = rank
     return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).decode().rstrip("=")
 
 
@@ -136,7 +141,11 @@ def decode_cursor(cursor: str | None, kind: str, filters: wire.FactoryFilters):
         if not cursor or len(cursor) > 2048:
             raise ValueError
         value = json.loads(base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True))
-        if (type(value) is not dict or set(value) != {"v", "kind", "filters", "updated_at", "id"}
+        ranked = isinstance(filters, wire.WorkFilters) and filters.sort != "updated"
+        keys = {"v", "kind", "filters", "updated_at", "id"}
+        if ranked:
+            keys.add("rank")
+        if (type(value) is not dict or set(value) != keys
                 or type(value["v"]) is not int or value["v"] != 1 or value["kind"] != kind
                 or json.dumps(value["filters"], sort_keys=True) != json.dumps(filters.model_dump(), sort_keys=True)
                 or type(value["id"]) is not int
@@ -145,7 +154,12 @@ def decode_cursor(cursor: str | None, kind: str, filters: wire.FactoryFilters):
         timestamp = datetime.fromisoformat(value["updated_at"])
         if timestamp.tzinfo is None:
             raise ValueError
-        return naive_utc(timestamp), value["id"]
+        rank = value.get("rank")
+        if ranked:
+            low, high = (0, len(BOARD_STATUS_ORDER)) if filters.sort == "status" else (1, 10000)
+            if type(rank) is not int or not low <= rank <= high:
+                raise ValueError
+        return naive_utc(timestamp), value["id"], rank
     except (ValueError, TypeError, KeyError, binascii.Error, OverflowError):
         raise FactoryReadError("invalid_cursor", 422) from None
 
@@ -184,10 +198,13 @@ def work_query(filters: wire.FactoryFilters):
         query = query.where(TeamGithubScope.id == filters.scope_id)
     if filters.provider is not None:
         query = query.where(AgentTeamSlot.provider == filters.provider)
-    owner_slot_id = getattr(filters, "owner_slot_id", None)
-    if owner_slot_id is not None:
-        query = query.where(AgentTeamSlot.id == owner_slot_id)
-    category = getattr(filters, "category", "all")
+    if not isinstance(filters, wire.WorkFilters):
+        return query
+    if filters.owner_slot_id is not None:
+        query = query.where(AgentTeamSlot.id == filters.owner_slot_id)
+    if filters.issue_number is not None:
+        query = query.where(GithubWorkItem.issue_number == filters.issue_number)
+    category = filters.category
     if category == "unknown":
         query = query.where(GithubWorkItem.dispatch_status.not_in(tuple(STATUS_CATEGORY)))
     elif category == "open":
@@ -487,7 +504,9 @@ async def work_projections(db, rows, now, owner_positions=None):
         leader_session.agent_status = display_statuses.get(leader_member.id) if leader_member else None
         offline_slot = (slot if owner_session.state == "offline" else
                         leader_slot if leader_session.state == "offline" else None)
-        safe = {name: getattr(legacy, name) for name in wire.SafeWorkItem.model_fields if name != "plan_refusal"}
+        safe = {name: getattr(legacy, name) for name in wire.SafeWorkItem.model_fields
+                if name not in ("plan_refusal", "dispatch_priority")}
+        safe["dispatch_priority"] = effective_priority(item.dispatch_priority)
         if refusal is not None:
             safe["plan_refusal"] = wire.PlanRefusal(
                 code=refusal.code, estimate_minutes=refusal.estimate_minutes,
@@ -551,11 +570,28 @@ async def overview(db, filters):
         reminder_attention=reminders["rows"], reminder_attention_complete=reminders["complete"])
 
 
+def _board_rank(sort: str):
+    if sort == "status":
+        rank = BOARD_STATUS_ORDER.index
+        return case(
+            (disposition_condition("split"), rank("split")),
+            (disposition_condition("waiting"), rank("waiting")),
+            *((GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[c]), rank(c))
+              for c in BOARD_STATUS_ORDER if c in CATEGORY_STATUSES),
+            else_=len(BOARD_STATUS_ORDER))
+    if sort == "priority":
+        p = GithubWorkItem.dispatch_priority
+        # SQLite can store non-integral values even in an INTEGER column.
+        return case((and_(p.between(1, 9999), p == cast(p, Integer)), p), else_=10000)
+    return None
+
+
 async def work_list(db, filters, limit, cursor):
     await validate_filters(db, filters)
     query = work_query(filters)
     kind, owner_positions = "work", None
-    if filters.owner_slot_id is not None and filters.category == "queued":
+    cursor_rank = None
+    if filters.owner_slot_id is not None and filters.category == "queued" and filters.sort == "updated":
         owner_positions = await _owner_queue_positions(db, [filters.owner_slot_id])
         selected_ids = (await db.scalars(query.with_only_columns(GithubWorkItem.id))).all()
         visible = sorted(owner_positions.keys() & set(selected_ids), key=owner_positions.__getitem__)
@@ -575,16 +611,26 @@ async def work_list(db, filters, limit, cursor):
     else:
         after = decode_cursor(cursor, kind, filters)
         selected_counts = await counts(db, query)
+        rank = _board_rank(filters.sort)
         if after:
-            timestamp, row_id = after
-            query = query.where(or_(GithubWorkItem.updated_at < timestamp,
-                                   and_(GithubWorkItem.updated_at == timestamp, GithubWorkItem.id < row_id)))
+            timestamp, row_id, last_rank = after
+            later = or_(GithubWorkItem.updated_at < timestamp,
+                        and_(GithubWorkItem.updated_at == timestamp, GithubWorkItem.id < row_id))
+            if rank is not None:
+                later = or_(rank > last_rank, and_(rank == last_rank, later))
+            query = query.where(later)
+        if rank is not None:
+            query = query.add_columns(rank).order_by(rank)
         rows = (await db.execute(query.order_by(
             GithubWorkItem.updated_at.desc(), GithubWorkItem.id.desc()).limit(limit + 1))).all()
+        if rank is not None:
+            if len(rows) > limit:
+                cursor_rank = rows[limit - 1][-1]
+            rows = [r[:3] for r in rows]
     has_more, rows = len(rows) > limit, rows[:limit]
     now = utc_now()
     return wire.WorkListResponse(generated_at=now, filters=filters, total=selected_counts.total,
-        has_more=has_more, next_cursor=encode_cursor(kind, filters, rows[-1][0]) if has_more else None,
+        has_more=has_more, next_cursor=encode_cursor(kind, filters, rows[-1][0], cursor_rank) if has_more else None,
         counts=selected_counts, items=await work_projections(db, rows, now, owner_positions))
 
 
@@ -603,7 +649,7 @@ async def repositories(db, filters, limit, cursor):
     query = repository_query(filters)
     total = (await db.execute(select(func.count()).select_from(query.subquery()))).scalar_one()
     if after:
-        timestamp, row_id = after
+        timestamp, row_id, _ = after
         query = query.where(or_(TeamGithubScope.updated_at < timestamp,
                                and_(TeamGithubScope.updated_at == timestamp, TeamGithubScope.id < row_id)))
     rows = (await db.execute(query.order_by(TeamGithubScope.updated_at.desc(), TeamGithubScope.id.desc()).limit(limit + 1))).all()

@@ -36,7 +36,7 @@ def test_claude_worktree_uses_generated_session_name_when_blank(monkeypatch, tmp
         str(tmp_path),
         "-P",
         "-F",
-        "#{pane_pid}",
+        spawn._PANE_IDENTITY_FORMAT,
     ]
     assert "--worktree repo-abcd" in calls[0][-1]
     assert spawn.get_spawned_sessions()["repo-abcd"]["worktree_name"] == "repo-abcd"
@@ -89,7 +89,7 @@ def test_claude_resume_resolves_directory_from_transcript_cwd(monkeypatch, tmp_p
         str(project_dir),
         "-P",
         "-F",
-        "#{pane_pid}",
+        spawn._PANE_IDENTITY_FORMAT,
     ]
     assert "--resume session-123" in calls[0][-1]
 
@@ -150,7 +150,7 @@ def test_legacy_claude_bridge_uses_provider_spawn_and_kill(monkeypatch, tmp_path
 
     def fake_run(args, capture_output=True, text=True, timeout=10):
         calls.append(args)
-        return SimpleNamespace(returncode=0, stdout="4321\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="4321|%9|0.0\n", stderr="")
 
     monkeypatch.setattr(provider_spawn, "_session_name_for", lambda directory: "repo-abcd")
     monkeypatch.setattr(provider_spawn.subprocess, "run", fake_run)
@@ -162,7 +162,7 @@ def test_legacy_claude_bridge_uses_provider_spawn_and_kill(monkeypatch, tmp_path
 
     assert result == {"tmux_target": "repo-abcd:0.0", "session_name": "repo-abcd"}
     assert calls[0][:10] == [
-        "tmux", "new-session", "-d", "-s", "repo-abcd", "-c", str(tmp_path), "-P", "-F", "#{pane_pid}"
+        "tmux", "new-session", "-d", "-s", "repo-abcd", "-c", str(tmp_path), "-P", "-F", provider_spawn._PANE_IDENTITY_FORMAT
     ]
     assert "--worktree feature-x" in calls[0][-1]
     assert claude_spawn.get_spawned_sessions()["repo-abcd"]["worktree_name"] == "feature-x"
@@ -216,7 +216,7 @@ def test_bedrock_platform_injects_env_flags(monkeypatch, tmp_path):
     assert "CLAUDE_CODE_USE_BEDROCK=1" in argv
     assert "AWS_REGION=us-east-1" in argv
     assert "AWS_PROFILE=bedrock-prod" in argv
-    assert spawn.get_spawned_sessions()["repo-abcd"]["platform"] == "bedrock"
+    assert spawn.get_spawned_sessions()["repo-abcd"]["launch_metadata"] == {"platform": "bedrock"}
 
 
 def test_codex_bedrock_platform_sets_config_override_and_aws_env(monkeypatch, tmp_path):
@@ -241,6 +241,7 @@ def test_codex_bedrock_platform_sets_config_override_and_aws_env(monkeypatch, tm
             platform="bedrock",
             aws_region="us-east-2",
             aws_profile="codex-bedrock",
+            model="gpt-5.5",
             bedrock_model="openai.gpt-5.5",
         ),
     )
@@ -256,7 +257,9 @@ def test_codex_bedrock_platform_sets_config_override_and_aws_env(monkeypatch, tm
     assert command_parts[:3] == ["codex", "--cd", str(tmp_path)]
     assert command_parts[command_parts.index("--config") + 1] == 'model_provider="amazon-bedrock"'
     assert command_parts[command_parts.index("--model") + 1] == "openai.gpt-5.5"
-    assert spawn.get_spawned_sessions()["repo-abcd"]["platform"] == "bedrock"
+    assert spawn.get_spawned_sessions()["repo-abcd"]["launch_metadata"] == {
+        "platform": "bedrock", "model": "openai.gpt-5.5",
+    }
 
 
 def test_codex_spawn_sets_reasoning_effort(monkeypatch, tmp_path):
@@ -416,6 +419,9 @@ def test_opencode_spawn_builds_the_v2_member_command_and_env(monkeypatch, tmp_pa
         "permissions": [{"action": "question", "resource": "*", "effect": "deny"}],
     }
     assert result["session_id"] == "ses_e2e111c0dffe5XAqhRWBFFBZDf"
+    assert spawn.get_spawned_sessions()["repo-abcd"]["launch_metadata"] == {
+        "model": "anthropic/claude-sonnet-4.6#high",
+    }
 
 
 @pytest.mark.invariant
@@ -528,10 +534,10 @@ def test_anthropic_platform_adds_no_env_flags(monkeypatch, tmp_path):
         str(tmp_path),
         "-P",
         "-F",
-        "#{pane_pid}",
+        spawn._PANE_IDENTITY_FORMAT,
     ]
     assert len(argv) == 11
-    assert spawn.get_spawned_sessions()["repo-abcd"]["platform"] == "anthropic"
+    assert spawn.get_spawned_sessions()["repo-abcd"]["launch_metadata"] == {"platform": "anthropic"}
 
 
 def test_spawn_session_returns_the_pane_pid(monkeypatch, tmp_path):
@@ -540,7 +546,7 @@ def test_spawn_session_returns_the_pane_pid(monkeypatch, tmp_path):
     from app.services.providers.base import SpawnCommandOptions
 
     def fake_run(args, capture_output=True, text=True, timeout=10):
-        return SimpleNamespace(returncode=0, stdout="49769\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="49769|%9|1.1\n", stderr="")
 
     monkeypatch.setattr(spawn, "_session_name_for", lambda directory: "repo-abcd")
     monkeypatch.setattr(spawn.subprocess, "run", fake_run)
@@ -551,6 +557,7 @@ def test_spawn_session_returns_the_pane_pid(monkeypatch, tmp_path):
         SpawnCommandOptions(directory=str(tmp_path), mode="plain"),
     )
     assert result["pane_pid"] == 49769
+    assert result["tmux_target"] == "repo-abcd:1.1"
     assert "tools_on_launch_path" not in result
 
 
@@ -567,9 +574,9 @@ def test_team_launch_reads_the_wrapper_check_without_changing_path(monkeypatch, 
     from app.services.providers.base import SpawnCommandOptions
 
     def fake_run(args, **kwargs):
-        assert args[args.index("-F") + 1] == "#{pane_pid}"
+        assert args[args.index("-F") + 1] == spawn._PANE_IDENTITY_FORMAT
         assert not any(arg.startswith("PATH=") for arg in args)
-        return SimpleNamespace(returncode=0, stdout="49769\n", stderr=stderr)
+        return SimpleNamespace(returncode=0, stdout="49769|%9|0.0\n", stderr=stderr)
 
     monkeypatch.setattr(spawn.subprocess, "run", fake_run)
     result = spawn.spawn_session(
