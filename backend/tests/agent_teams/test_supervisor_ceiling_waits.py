@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import delete, select, text, update
+from sqlalchemy.exc import OperationalError
 
 from app.api.v1 import agent_teams
 from app.models.database import AgentTeamLaunch, FactoryAuditEvent, GithubWorkItem, MailMessage, TeamGithubScope
@@ -306,25 +307,36 @@ async def test_a_change_after_the_step_already_fits_is_not_a_raise(tmp_path_fact
 
 
 @pytest.mark.invariant
-async def test_a_change_committed_before_the_notice_leaves_no_notice_and_no_wait(tmp_path_factory):
-    """V1 review 6069720545: the refusal releases the writer; a raise or a new attempt can land before the notice."""
-    for gap in (
-        "raised",
-        "redispatched",
-    ):
-        async with _isolated_ceiling_case(tmp_path_factory) as (fx, monkeypatch):
-            original = effort_limit_service._add_ceiling_notice
+@pytest.mark.parametrize("change", ["raise", "redispatch"])
+async def test_the_refusal_holds_the_writer_from_validation_through_the_notice(fx, monkeypatch, change):
+    original = effort_limit_service._add_ceiling_notice
+    observed_transaction = None
 
-            async def raised_first(db, **kwargs):
-                if gap == "raised":  # another session, in the gap: the asked step fits now
-                    await _scope_ceiling(fx, 90)
-                else:  # or the refused attempt was replaced: its request is gone
-                    await _set(fx, dispatch_nonce="the-next-attempt")
-                return await original(db, **kwargs)
+    async def observe_participants(db, item):
+        nonlocal observed_transaction
+        observed_transaction = db.sync_session.get_transaction()
+        return await dispatch_participants(db, item)
 
-            monkeypatch.setattr(effort_limit_service, "_add_ceiling_notice", raised_first)
-            await _refused(fx)
-            assert await _ceiling_notices(fx) == [] and await _events(fx) == []
+    async def add_notice(db, **kwargs):
+        assert observed_transaction is not None and db.sync_session.get_transaction() is observed_transaction
+        statement = (update(TeamGithubScope).where(TeamGithubScope.id == fx.scope_id)
+                     .values(max_item_effort_minutes=90) if change == "raise" else
+                     update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id)
+                     .values(dispatch_nonce="the-next-attempt"))
+        async with fx.maker() as other:
+            await other.execute(text("PRAGMA busy_timeout=50"))
+            with pytest.raises(OperationalError, match="database is locked"):
+                await other.execute(statement)
+        return await original(db, **kwargs)
+
+    from app.services.agent_mail_service import agent_mail_service
+
+    dispatch_participants = agent_mail_service._dispatch_participants
+    monkeypatch.setattr(agent_mail_service, "_dispatch_participants", observe_participants)
+    monkeypatch.setattr(effort_limit_service, "_add_ceiling_notice", add_notice)
+    await _refused(fx)
+    assert len(await _ceiling_notices(fx)) == 1
+    assert [event.event_kind for event in await _events(fx)] == [waits.CEILING_STARTED]
 
 
 # The item's end and the attempt's replacement
