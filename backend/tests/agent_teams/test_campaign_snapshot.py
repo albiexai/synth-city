@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 
 from app.database import Base
 from app.models.database import (
@@ -1020,6 +1020,28 @@ async def test_a_snapshot_counts_the_issues_of_each_repository(db, world):
     assert [(r.repo, r.issues, r.complete, r.reason) for r in snapshot.repositories] == [
         ("o/a1", 2, True, None), ("o/a2", 1, True, None)]
     assert sum(r.issues for r in snapshot.repositories) == _measures(snapshot)["issues_in_scope"].value
+
+
+async def test_a_build_reads_the_pr_facts_and_the_coverage_marker_once_for_every_repository_row(db, world):
+    """#1685: the team lifetime's PR facts and the forward-coverage marker are read once per build; the recorded PR
+    facts, each repository row's merge times and the friction observations share them."""
+    campaign = await _campaign(db, world)
+    statements: list[tuple[str, str]] = []
+
+    def record(conn, cursor, statement, parameters, *args):
+        statements.append((statement, repr(parameters)))
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert [(row.repo, row.issues) for row in snapshot.repositories] == [("o/a1", 2), ("o/a2", 1)]
+    pull_reads = [sql for sql, params in statements if "FROM factory_audit_events" in sql
+                  and audit.PULL_FACTS_KIND in params and "event_kind != " not in sql]  # friction excludes them
+    marker_reads = [sql for sql, _ in statements if "deck_compat_migrations" in sql and "sqlite_master" in sql]
+    assert (len(pull_reads), len(marker_reads)) == (1, 1)
 
 
 @pytest.mark.invariant
