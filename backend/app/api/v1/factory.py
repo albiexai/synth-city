@@ -397,8 +397,11 @@ def work_filters(
     selected: wire.FactoryFilters = Depends(filters),
     category: str = Query("all", pattern="^(all|open|queued|active|review|attention|split|waiting|finished|unknown)$"),
     owner_slot_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    issue_number: int | None = Query(None, ge=1, le=2**63 - 1),
+    sort: str = Query("updated", pattern="^(updated|status|priority)$"),
 ):
-    return wire.WorkFilters(**selected.model_dump(), category=category, owner_slot_id=owner_slot_id)
+    return wire.WorkFilters(**selected.model_dump(), category=category, owner_slot_id=owner_slot_id,
+                            issue_number=issue_number, sort=sort)
 
 
 async def _shared_projection(request, db, visibility, query, model, load, *, retain=None):
@@ -422,7 +425,9 @@ async def work_items(
     limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None),
     db=Depends(read_snapshot), visibility: tuple = Depends(factory_read_visibility),
 ):
-    query = ("work-list", *selected.model_dump().values(), limit, cursor)
+    # Key by field name: model_dump() omits unset optional filters, so positional values alone would
+    # give owner_slot_id=N and issue_number=N the same shared-read key.
+    query = ("work-list", tuple(selected.model_dump().items()), limit, cursor)
     return await _shared_projection(request, db, visibility, query, wire.WorkListResponse,
                                     lambda: projections.work_list(db, selected, limit, cursor))
 

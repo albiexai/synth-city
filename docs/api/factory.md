@@ -47,10 +47,15 @@ For work counts/lists, provider matches the assigned owner's currently configure
 
 The work list also accepts `category`: `all` (default), `queued`, `active`, `review`, `attention`, `finished` or `unknown`. Both lists accept `limit` from 1 to 100 (default 50) and optional `cursor`. Details accept their path ID, without list filters or pagination.
 
-List records sort by updated timestamp descending, then ID descending. Treat the cursor as opaque; pass `next_cursor` back with the same filters and list type. A changed filter, malformed cursor or incompatible cursor requires a fresh request from the start. A response's count/list/authority reads share a database snapshot; subsequent pages can observe later changes. `updated_at` describes a persisted record update, not an execution heartbeat.
+Pass `issue_number` to search the work list by exact GitHub issue number, not Factory work item ID. It combines with the other filters. Since issue numbers are local to a repository, more than one work item can match.
+
+The workboard defaults to `sort=updated`: most recently updated first, higher Factory ID first on ties. `sort=status` groups by attention, review, active, queued, finished, then unknown. `sort=priority` puts the smallest recorded `priority:N` first (1–9999), then items without a recorded priority. Both alternative sorts break ties by update time and Factory ID, newest first. Ordering applies to the complete filtered set, before pagination; it does not change dispatch order. An owner-filtered queued list keeps its dispatch-queue order by default. Repository lists retain update-time order.
+
+Treat the cursor as opaque; pass `next_cursor` back with the same filters, sort and list type. Changing any of them requires starting from the first page. A response's count/list/authority reads share a database snapshot; subsequent pages can observe later changes. `updated_at` describes a persisted record update, not an execution heartbeat.
 
 ```text
 GET /api/v1/factory/work-items?team_id=1&category=attention&limit=50
+GET /api/v1/factory/work-items?issue_number=1574&team_id=1
 GET /api/v1/factory/repositories?provider=codex-cli&limit=50
 ```
 

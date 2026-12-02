@@ -11,6 +11,10 @@ from app.services.providers.base import AgentProvider, ProviderLaunchError, Spaw
 PI_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
+def pi_launch_model(model: str | None) -> str:
+    return (model or "moonshotai/kimi-k3").strip().removeprefix("openrouter/")
+
+
 def pi_home() -> Path:
     return Path(os.environ.get("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
 
@@ -131,7 +135,7 @@ class PiCliProvider(AgentProvider):
         )
         if any(getattr(options, field) not in (None, False, "") for field in unsupported):
             raise ProviderLaunchError("Unsupported Pi launch option", "pi_option_unsupported")
-        model = (options.model or "moonshotai/kimi-k3").strip().removeprefix("openrouter/")
+        model = pi_launch_model(options.model)
         if not model or any(character in model for character in "\n\r\x00"):
             raise ProviderLaunchError("Invalid Pi model", "invalid_model")
         command = ["pi", "--provider", "openrouter", "--model", model]

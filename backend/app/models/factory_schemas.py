@@ -32,7 +32,10 @@ class FactoryFilters(FactoryModel):
 
 class WorkFilters(FactoryFilters):
     owner_slot_id: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
+    issue_number: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
     category: Literal["all", "open", "queued", "active", "review", "attention", "split", "waiting", "finished", "unknown"] = "all"
+    sort: Literal["updated", "status", "priority"] = Field(default="updated", exclude_if=lambda value: value == "updated")
 
 
 class FactoryCounts(FactoryModel):
@@ -169,6 +172,7 @@ class SafeWorkItem(FactoryModel):
     issue_title: str
     issue_type: str
     dispatch_status: str
+    dispatch_priority: int | None = Field(default=None, ge=1, le=9999, exclude_if=lambda value: value is None)
     attempt_phase: str
     pr_number: PositiveId | None
     retry_count: int
