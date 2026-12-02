@@ -16,6 +16,7 @@ import { CampaignLessons } from "../components/campaign/CampaignLessons";
 import { CampaignDesignReviews } from "../components/campaign/CampaignDesignReviews";
 import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFinish";
 import { FinishingStatus, FreezeNow } from "../components/campaign/CampaignFinishing";
+import { CampaignAdjustStart } from "../components/campaign/CampaignAdjustStart";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignRepositories } from "../components/campaign/CampaignRepositories";
 import { CampaignSize } from "../components/campaign/CampaignSize";
@@ -79,6 +80,9 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
           <Button variant="outline" size="sm" className="min-h-11" onClick={onRefresh}>Refresh</Button>
           {frozenSnapshot && campaign.status === "finished" && (
             <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
+          )}
+          {campaign.status === "active" && campaign.team && (
+            <CampaignAdjustStart key={`adjust-${campaign.id}`} teamId={campaign.team.id} startedAt={campaign.started_at} onChanged={onRefresh} />
           )}
           {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} />}
           {freezable && <FreezeNow key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} views={data.finishing?.views ?? null} />}

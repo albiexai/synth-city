@@ -74,6 +74,8 @@ const WITH_CI = { ...SNAPSHOT, snapshot: { ...SNAPSHOT.snapshot, ci: {
 test('@active the page shows the header, the five tiles and the top three bottlenecks, and without the Director key no Ask or Finish control', async ({ page }) => {
   await open(page, 1440, 'light', WITH_CI)
   await expect(page.getByRole('heading', { name: /label:release-candidate/ })).toBeVisible()
+  // #1637 part A: an active campaign of a team has one Adjust start action in the header.
+  await expect(page.getByRole('button', { name: 'Adjust start' })).toHaveCount(1)
   const tiles = page.getByRole('group', { name: 'Headline' })
   for (const name of ['Merged against scope', 'Item time, dispatch to merge', 'Cost so far (API-equivalent)', 'Hand merges', 'Waits on a decision']) {
     await expect(tiles.getByText(name)).toBeVisible()
@@ -376,6 +378,7 @@ test('@active the Director starts the next campaign from Retrospectives', async 
   const live = { ...previous, id: 2, selector: 'milestone:Example 2.0', status: 'active',
     started_at: effectiveStart, finished_at: null }
   let posted: unknown = null
+  let adjusted: unknown = null
   await page.route('**/api/v1/factory/repositories?*', (route) => route.fulfill({ json: { has_more: false,
     repositories: [{ scope_id: 1, github: { owner: 'example-org', name: 'example-app' }, team }] } }))
   await page.route('**/api/v1/factory/campaigns?*', (route) => {
@@ -389,6 +392,11 @@ test('@active the Director starts the next campaign from Retrospectives', async 
   })
   await page.route('**/api/v1/agent-teams/901/campaign/start', async (route) => {
     expect(route.request().headers()['x-synth-city-operator-token']).toBe(DIRECTOR_KEY)
+    if (route.request().method() === 'PATCH') {
+      adjusted = route.request().postDataJSON()
+      await route.fulfill({ json: { campaign_id: live.id, status: 'active', started_at: (adjusted as { started_at: string }).started_at } })
+      return
+    }
     await route.fulfill({ json: { selectors: ['milestone:Example 2.0'] } })
   })
   await page.route('**/api/v1/agent-teams/901/campaign', async (route) => {
@@ -412,6 +420,14 @@ test('@active the Director starts the next campaign from Retrospectives', async 
   await expect(page.getByRole('row', { name: /Example 2\.0/ })).toContainText('Live')
   await expect(page.getByRole('button', { name: 'Start a campaign' })).toHaveCount(0)
   expect(posted).toEqual({ selector: 'milestone:Example 2.0', started_at: effectiveStart, confirm: 'START' })
+  // #1637 part A: the Director moves the start of the new campaign from its row. The request names the start that the row showed.
+  const earlier = '2026-11-02T10:55'
+  await page.getByRole('row', { name: /Example 2\.0/ }).getByRole('button', { name: 'Adjust start' }).click()
+  const adjust = page.getByRole('dialog', { name: 'Adjust the start of this campaign' })
+  await adjust.getByLabel('New start (local)').fill(earlier)
+  await adjust.getByRole('button', { name: 'Move the start' }).click()
+  await expect(adjust).toBeHidden()
+  expect(adjusted).toEqual({ started_at: await page.evaluate((value) => new Date(value).toISOString(), earlier), expected_started_at: effectiveStart })
 })
 
 // V1 review 550: Finish addresses the whole campaign, so a failed repository view does not offer it.
