@@ -413,7 +413,7 @@ export type HealthBottleneckWindow = {
 export type CampaignHealthResponse = {
   schema_version: 1;
   campaign_id: number;
-  source: "live" | "frozen" | "unavailable";
+  source: "live" | "frozen" | "building" | "unavailable";
   as_of: string | null;
   item_time: HealthItemTime | null;
   item_time_reason: string | null;
@@ -695,7 +695,7 @@ export type CampaignPageResponse = {
   };
   // #1254: what the read covers. ``team_wide`` lists the field paths that a repository read does not split.
   scope?: { kind: "campaign" | "repository"; repository: string | null; team_wide: string[] };
-  source: "live" | "frozen" | "unavailable";
+  source: "live" | "frozen" | "building" | "unavailable";
   frozen_at: string | null;
   snapshot_version?: number | null;
   snapshot: CampaignSnapshot | null;

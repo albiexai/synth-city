@@ -40,7 +40,9 @@ export function CampaignCIPage() {
       ) : (
         <>
           <ReadStatus state={state} missing="campaign" back={{ to: "/insights/retrospectives", label: "Back to Retrospectives" }} />
-          {data && (data.snapshot === null ? (
+          {data && (data.source === "building" ? (
+            <p role="status" className="rounded border p-3 text-sm">Building the campaign snapshot…</p>
+          ) : data.snapshot === null ? (
             <p className="rounded border p-3 text-sm">
               No snapshot is available for this campaign: {reasonText(data.reason ?? "no_snapshot")}.
             </p>

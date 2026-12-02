@@ -76,7 +76,7 @@ class CampaignPageResponse(BaseModel):
     schema_version: Literal[1] = 1
     campaign: CampaignPageHeader
     scope: CampaignPageScope = CampaignPageScope()
-    source: Literal["live", "frozen", "unavailable"]
+    source: Literal["live", "frozen", "building", "unavailable"]
     frozen_at: datetime | None  # when the frozen version was stored
     snapshot_version: int | None = None
     snapshot: snapshots.Snapshot | None
@@ -114,14 +114,14 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
     if repository is not None:
         scope = CampaignPageScope(kind="repository", repository=repository, team_wide=TEAM_WIDE)
     if campaign.status != "finished":
-        snapshot = await (snapshots.build_snapshot(db, campaign, client) if repository is None
-                          else snapshots.build_snapshot(db, campaign, client, repository=repository))
-        if repository is not None and snapshot.repositories:
+        snapshot = await snapshots.read_live_snapshot(db, campaign, client, repository=repository)
+        if repository is not None and snapshot is not None and snapshot.repositories:
             scope = scope.model_copy(update={"repository": snapshot.repositories[0].repo})
         status = await finishing_status(db, campaign.id) if campaign.status == "finishing" and repository is None else None
         return CampaignPageResponse(
-            campaign=header, scope=scope, source="live", frozen_at=None, snapshot=snapshot, reason=None,
-            ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" else None,
+            campaign=header, scope=scope, source="live" if snapshot is not None else "building",
+            frozen_at=None, snapshot=snapshot, reason=None if snapshot is not None else "snapshot_building",
+            ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" and snapshot is not None else None,
             finishing=CampaignFinishingStatus.model_validate(status) if status is not None else None)
     if repository is not None:  # a finished campaign has only its campaign-wide frozen version: never rebuilt or guessed
         try:
