@@ -1,17 +1,27 @@
+import type { WorkItemDisplayState } from "@/types/factory";
+
 export const categories = {
   all: "All work",
   queued: "Queued",
   active: "In progress",
   review: "Needs review",
   attention: "Needs attention",
+  split: "Split",
+  waiting: "Waiting",
   finished: "Finished",
   unknown: "Unknown",
 };
 // The plain word for the state of one work item. Merged work reads "Merged".
 export function stateLabel(work: {
   category: keyof typeof categories;
+  display_state?: WorkItemDisplayState;
   item: { dispatch_status: string };
 }) {
+  const state = work.display_state;
+  if (state?.kind === "split") {
+    return `Split into ${state.total_count} ${state.total_count === 1 ? "part" : "parts"} · ${state.merged_count} merged`;
+  }
+  if (state?.kind === "waiting") return `Waiting for #${state.dependency_issue_number}`;
   return work.item.dispatch_status === "merged"
     ? "Merged"
     : categories[work.category];

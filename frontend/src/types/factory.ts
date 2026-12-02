@@ -32,8 +32,11 @@ export type FactoryCounts = {
   finished: number;
   queued: number;
   review: number;
+  // #1905: a split parent and a deliberate hold are counted apart from attention. Absent when zero.
+  split?: number;
   total: number;
   unknown: number;
+  waiting?: number;
 };
 
 export type FactoryFilters = {
@@ -226,12 +229,18 @@ export type WorkPolicy = {
   merge_policy: string;
 };
 
+// #1905: what a split parent or a held item shows instead of an attention state.
+export type WorkItemDisplayState =
+  | { kind: "split"; part_issue_numbers: number[]; merged_count: number; total_count: number; ready_to_end: boolean }
+  | { kind: "waiting"; dependency_issue_number: number };
+
 export type WorkProjection = {
   actions: FactoryAction[];
   approver: ApproverReference | null;
   approver_session: SessionAssociation;
   category:
-    "queued" | "active" | "review" | "attention" | "finished" | "unknown";
+    "queued" | "active" | "review" | "attention" | "split" | "waiting" | "finished" | "unknown";
+  display_state?: WorkItemDisplayState;
   item: SafeWorkItem;
   links: LinkHints;
   owner: OwnerReference | null;
@@ -278,6 +287,8 @@ export type WorkFilters = {
     | "active"
     | "review"
     | "attention"
+    | "split"
+    | "waiting"
     | "finished"
     | "unknown";
   provider: string | null;

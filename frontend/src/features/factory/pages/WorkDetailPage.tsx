@@ -9,7 +9,7 @@ import { ReadStatus } from "../components/ReadStatus";
 import { PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "../components/ScopeEffortLimit";
 import { anchor, panel } from "../components/styles";
 import { Time } from "../components/Time";
-import { stateLabel } from "../filterHelpers";
+import { SplitParts, StateText } from "../components/WorkTable";
 import { useObservation } from "../reads";
 import { ownerSessionEvidence, useNow } from "../sessionEvidence";
 import { waitingActorLabel } from "../waitingActor";
@@ -46,7 +46,7 @@ export function WorkDetailPage() {
         <>
           <article className={panel}>
             <p>
-              <strong>{stateLabel(w)}</strong>
+              <strong><StateText work={w} /></strong>
               {w.item.pr_number ? ` · PR #${w.item.pr_number}` : ""} ·{" "}
               {w.repository.display_name} · {w.team.name} ·{" "}
               {w.owner
@@ -56,7 +56,8 @@ export function WorkDetailPage() {
             <ScopeEffortLimit minutes={w.item.scope_default_effort_limit_minutes} />
             <PlanEstimate estimate={w.item.plan_estimate_minutes} limit={w.item.plan_limit_minutes} />
             <PlanRefusalNotice refusal={w.item.plan_refusal} />
-            {w.waiting && (
+            <SplitParts work={w} />
+            {w.waiting && !w.display_state && (
               <p>
                 Waiting for {waitingActorLabel(w.waiting.actor)}
                 : {w.waiting.summary}
