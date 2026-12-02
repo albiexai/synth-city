@@ -683,6 +683,9 @@ describe("flow and size", () => {
       after: { items: 0, median_seconds: null, small_sample: false },
       stages: [
         stage("review", side(6, 1800), side(0, null, "unavailable", ["no_item_dispatched_and_merged_since"]), true),
+        // V1 review 6149310325: an incomplete sample can move either way, so it is observed, never a lower bound
+        stage("decision", side(6, 2400, "partial", ["no_attempt_recorded"]),
+          side(0, null, "unavailable", ["no_item_dispatched_and_merged_since"]), true),
         stage("rework", side(0, null, "unavailable", ["stage_not_recorded"]),
           side(0, null, "unavailable", ["stage_not_recorded"]), false, true),
       ],
@@ -691,18 +694,22 @@ describe("flow and size", () => {
     })]));
     fireEvent.click(within(region).getByRole("button", { name: "Show the change" }));
     expect(region).toHaveTextContent("Item time · median 2 h → no item dispatched and merged since (n 6 → 0)");
-    fireEvent.click(within(region).getByText("Stage waits and CI share (3)"));
+    fireEvent.click(within(region).getByText("Stage waits and CI share (4)"));
     const rows = within(region).getByRole("list", { name: "Stage waits and CI share" });
-    const [review, rework, share] = within(rows).getAllByRole("listitem").map((row) => row.textContent ?? "");
+    const [review, decision, rework, share] = within(rows).getAllByRole("listitem").map((row) => row.textContent ?? "");
     expect(review).toBe("Review · median 30 min → no item dispatched and merged since (n 6 → 0)");
-    expect(rework).toBe("Rework · not recorded (stage not recorded)");
+    expect(decision).toBe("Decisions · median 40 min (observed, partial coverage) → no item dispatched and merged since (n 6 → 0)");
+    expect(rework).toBe("Rework · not recorded (stage not recorded) · n 0 → 0"); // the counts kept (V1 review 6149310325)
+    expect(rows).not.toHaveTextContent("lower bound");
     expect(share).toBe("CI share · not recorded (required checks not reconciled with attempt intervals) → no item dispatched "
       + "and merged since (n 0 → 0)");
     expect(rows).not.toHaveTextContent(/\b0 min|\b0%/);
   });
 
-  it("a marker from before the stage fields renders as before", async () => {
-    const region = await openFlow(flowOf([marker(["max_approval_rounds"], {})]));
+  // V1 review 6149310325: the frozen snapshot endpoint normalizes an older marker to stages [] and ci_share null
+  it.each([["without the fields", {}], ["as the API normalizes it", { stages: [], ci_share: null }]])(
+    "a marker from before the stage fields renders as before, %s", async (_, fields) => {
+    const region = await openFlow(flowOf([marker(["max_approval_rounds"], fields)]));
     expect(within(region).queryByRole("list", { name: "Stage waits and CI share" })).toBeNull();
     expect(within(region).queryByText(/Item time ·/)).toBeNull(); // the two-column comparison, as before
     expect(region).toHaveTextContent("2 h · n = 6");

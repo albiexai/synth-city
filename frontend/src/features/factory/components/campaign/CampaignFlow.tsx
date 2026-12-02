@@ -117,21 +117,24 @@ const NO_ITEM: Record<string, string> = {
   no_item_merged_before: "no item merged before", no_item_dispatched_and_merged_since: "no item dispatched and merged since",
 };
 
-/** A side as recorded: its value (a lower bound under partial coverage), no item, or not recorded with why; never 0. */
+/** A side as recorded: its value (observed from an incomplete sample under partial coverage, which can move either way:
+ * V1 review 6149310325), no item, or not recorded with why; never 0. */
 function sideText(value: string | null, side: SnapshotMarkerStageSide | SnapshotMarkerShareSide) {
-  if (value !== null) return side.coverage === "partial" ? `${value} (lower bound)` : value;
+  if (value !== null) return side.coverage === "partial" ? `${value} (observed, partial coverage)` : value;
   const reasons = side.unknown_reasons ?? [];
   const empty = reasons.find((reason) => reason in NO_ITEM);
   return empty ? NO_ITEM[empty] : `not recorded (${reasonsText(reasons)})`;
 }
 
-/** "Review · median 30 min → 10 min (n 2 → 2)"; one "not recorded" when neither side has a value. */
+/** "Review · median 30 min → 10 min (n 2 → 2)"; one "not recorded" when neither side has a value, with its counts kept
+ * (V1 review 6149310325): "Rework · not recorded (stage not recorded) · n 0 → 0". */
 function compared(name: string, before: string, after: string, items: [number, number], measure = "") {
-  if (before === after && before.startsWith("not recorded")) return `${name} · ${before}`;
+  if (before === after && before.startsWith("not recorded")) return `${name} · ${before} · n ${items[0]} → ${items[1]}`;
   return `${name} · ${measure}${before} → ${after} (n ${items[0]} → ${items[1]})`;
 }
 
-const hasStages = (marker: Marker) => marker.stages !== undefined || marker.ci_share != null;
+// V1 review 6149310325: a frozen older snapshot reads back with stages [] and ci_share null; only entries make it v19
+const hasStages = (marker: Marker) => (marker.stages?.length ?? 0) > 0 || marker.ci_share != null;
 
 /** v19 (#1883): the time, the item time and its exclusions on one line, so the stage waits fit the Analysis length target
  * (#1848). */
