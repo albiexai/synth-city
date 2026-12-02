@@ -154,6 +154,7 @@ describe("compact Work list", () => { // invariant
     const initial = `team_id=${repo.team.id}&scope_id=${repo.scope_id}&provider=codex-cli`;
     renderRoute(<WorkPage />, `/work?${initial}`);
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     fireEvent.change(screen.getByRole("combobox", { name: "Owner" }), { target: { value: "23" } });
     fireEvent.click(screen.getByRole("button", { name: "Queued" }));
     await settle();
@@ -166,6 +167,7 @@ describe("compact Work list", () => { // invariant
     resetFactoryReads();
     renderRoute(<WorkPage />, `/work?${query}`);
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     expect(screen.getByRole("combobox", { name: "Owner" })).toHaveValue("23");
     expect(screen.getByRole("option", { name: "Avery · Builder" })).toBeInTheDocument();
     expect(screen.getByText(/Expected order, recomputed on each poll/)).toBeInTheDocument();
