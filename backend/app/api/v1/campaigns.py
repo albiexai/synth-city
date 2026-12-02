@@ -134,6 +134,9 @@ async def start_campaign_finish(campaign_id: int, request: CampaignFinishRequest
         return await finish.start(db, campaign_id, github_client, actor=actor,
                                   expected_open_issues=request.expected_open_issues)
     except campaigns.CampaignError as error:
+        if error.code == "campaign_finish_design_blocked":
+            raise HTTPException(409, {"code": error.code, "message":
+                "Design review work still blocks this campaign. Reopen the finish preview to see what remains."}) from None
         raise HTTPException(_STATUS.get(error.code, 409), error.code) from None
 
 

@@ -14,7 +14,17 @@ import { operatorHeaders } from "@/features/agent-teams/api";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { ApiHttpError, apiClient } from "@/lib/api";
 import { MODAL_SIZES } from "@/lib/constants";
-import type { CampaignFinishState } from "@/types/factory";
+import type { CampaignDesignBlocker, CampaignFinishState } from "@/types/factory";
+import { DesignIssueLink } from "./CampaignDesignReviews";
+
+const DESIGN_BLOCKERS: Record<CampaignDesignBlocker["reason"], string> = {
+  design_evidence_unavailable: "Design review evidence is unavailable.",
+  design_delivery_pending: "The feature is waiting for its work to merge.",
+  design_verdict_required: "This feature needs a verdict for its current delivery.",
+  design_followup_unlinked: "The follow-up issue is still awaiting publication.",
+  design_followup_open: "The follow-up issue is open.",
+  design_followup_unavailable: "The follow-up issue state is unavailable.",
+};
 
 // #1502 (design §7): Synth City prompts when every member issue is finished; the Director finishes, after confirming
 // the open issues, which are frozen as open. The prompt is shown to everyone. #1571 part 3: the Finish control sits in
@@ -55,12 +65,14 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
   const working = useRef(false);
   const [preview, setPreview] = useState<CampaignFinishState | null>(null);
   const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
+  const [acceptance, setAcceptance] = useState<{ id: number; reason: string } | null>(null);
+  const [acceptanceError, setAcceptanceError] = useState<string | null>(null);
   const endpoint = `agent-teams/campaigns/${campaignId}/finish`;
 
   const failure = (error: unknown, write: boolean) =>
     directorFailure(error, { write, action: "Finish", retry: "finishing", clearStoredToken, onRefresh });
 
-  async function run(action: (token: string) => Promise<void>, write: boolean) {
+  async function run(action: (token: string) => Promise<void>, write: boolean, onError?: (error: unknown) => void) {
     if (working.current) return;
     working.current = true;
     setResult(null);
@@ -68,16 +80,19 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
       const token = await requestToken();
       if (token) await action(token);
     } catch (error) {
-      setResult({ kind: "error", message: failure(error, write) });
+      if (onError) onError(error);
+      else setResult({ kind: "error", message: failure(error, write) });
     } finally {
       working.current = false;
     }
   }
 
+  const readPreview = (token: string) => apiClient<CampaignFinishState>(endpoint, { headers: operatorHeaders(token) });
+
   // The preview is a Director-only read: reads never carry the key, so it is sent here. Only an active campaign can be
   // confirmed; a later state (another Director finished meanwhile) is reported and the page reads it.
   const open = () => run(async (token) => {
-    const state = await apiClient<CampaignFinishState>(endpoint, { headers: operatorHeaders(token) });
+    const state = await readPreview(token);
     if (state.status === "active") {
       setPreview(state);
       return;
@@ -85,6 +100,36 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
     setResult({ kind: "success", message: `The campaign is already ${state.status}.` });
     onRefresh();
   }, false);
+
+  function acceptFinding() {
+    const reason = acceptance?.reason.trim();
+    if (!acceptance || !reason) return;
+    setAcceptanceError(null);
+    void run(async (token) => {
+      await apiClient(`agent-teams/campaign-design-findings/${acceptance.id}/accept`, {
+        method: "POST",
+        headers: operatorHeaders(token),
+        body: JSON.stringify({ reason }),
+      });
+      setAcceptance(null);
+      try {
+        const state = await readPreview(token);
+        setPreview((current) => current && state.status === "active" ? state : null);
+        if (state.status !== "active") onRefresh();
+      } catch (error) {
+        setPreview(null);
+        setResult({ kind: "error", message: `The finding was accepted. ${failure(error, false)}` });
+      }
+    }, true, (error) => {
+      setAcceptanceError(directorFailure(error, {
+        write: true, action: "Acceptance", retry: "accepting", clearStoredToken,
+        onRefresh: () => { setPreview(null); onRefresh(); },
+      }));
+      if (!(error instanceof ApiHttpError) || error.status >= 500) {
+        setResult({ kind: "error", message: "The acceptance outcome is unknown. Reopen the finish preview to check it." });
+      }
+    });
+  }
 
   // The result states only what the response establishes.
   const confirm = (issues: CampaignFinishState["open_issues"]) => run(async (token) => {
@@ -101,13 +146,20 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
   }, true);
 
   const issues = preview?.open_issues ?? [];
+  const blockers = preview?.design_blockers ?? [];
   return (
     <div className="space-y-2">
       {operatorTokenStored
         ? <Button variant="outline" size="sm" className="min-h-11" onClick={() => void open()}>Finish campaign…</Button>
         : <Button variant="ghost" size="sm" className="min-h-11" onClick={() => void requestToken()}>Enter the Director key</Button>}
-      <AlertDialog open={preview !== null} onOpenChange={(next) => { if (!next) setPreview(null); }}>
-        <AlertDialogContent className={MODAL_SIZES.SM}>
+      <AlertDialog open={preview !== null} onOpenChange={(next) => {
+        if (!next) {
+          setPreview(null);
+          setAcceptance(null);
+          setAcceptanceError(null);
+        }
+      }}>
+        <AlertDialogContent className={`${MODAL_SIZES.SM} max-h-[85dvh] overflow-y-auto`}>
           <AlertDialogHeader>
             <AlertDialogTitle>Finish the campaign?</AlertDialogTitle>
             <AlertDialogDescription>
@@ -115,6 +167,42 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
               then becomes a read-only snapshot.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {blockers.length > 0 && (
+            <section aria-label="Design review blockers" className="space-y-2 rounded border border-amber-500/60 p-3 text-sm">
+              <p className="font-medium">Resolve these design review blockers before finishing.</p>
+              <ul className="space-y-3">
+                {blockers.map(({ repo, source_issue_number, reason, finding }) => (
+                  <li key={`${repo}:${source_issue_number}:${finding?.id ?? reason}`} className="space-y-1 wrap-anywhere">
+                    <p><DesignIssueLink repo={repo} number={source_issue_number} /> · {DESIGN_BLOCKERS[reason]}</p>
+                    {finding && (
+                      <>
+                        <p><strong>{finding.element}</strong> · {finding.kind} · {finding.severity}</p>
+                        <p>{finding.detail}</p>
+                        {finding.followup_issue_number !== null && (
+                          <p>Follow-up <DesignIssueLink repo={repo} number={finding.followup_issue_number} /></p>
+                        )}
+                        {acceptance?.id === finding.id ? (
+                          <div className="space-y-2">
+                            <label className="block" htmlFor="design-acceptance-reason">Reason for acceptance</label>
+                            <textarea id="design-acceptance-reason" className="w-full rounded border bg-background p-2"
+                              maxLength={2000} value={acceptance.reason}
+                              onChange={(event) => setAcceptance({ id: finding.id, reason: event.target.value })} />
+                            <Button size="sm" disabled={!acceptance.reason.trim()} onClick={acceptFinding}>Accept finding</Button>
+                            {acceptanceError && <p role="alert">{acceptanceError}</p>}
+                          </div>
+                        ) : (
+                          <Button variant="outline" size="sm" onClick={() => {
+                            setAcceptance({ id: finding.id, reason: "" });
+                            setAcceptanceError(null);
+                          }}>Review acceptance for {finding.element}</Button>
+                        )}
+                      </>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           {issues.length > 0 && (
             <div className="space-y-2 rounded border border-amber-500/60 p-3 text-sm">
               <p>{issues.length} {issues.length === 1 ? "issue is" : "issues are"} still open. They are frozen as open, not
@@ -130,7 +218,7 @@ export function CampaignFinish({ campaignId, onRefresh }: { campaignId: number; 
           )}
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void confirm(issues)}>Finish campaign</AlertDialogAction>
+            <AlertDialogAction disabled={blockers.length > 0} onClick={() => void confirm(issues)}>Finish campaign</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
