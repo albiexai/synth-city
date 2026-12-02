@@ -25,6 +25,7 @@ from app.models.database import (
 )
 from app.models.schemas import DispatchStatusReport, MailApprovalRequestCreate
 from app.services import agent_activity_service as activity
+from app.services import decision_wait_service as waits
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_effort_limit_service import (
@@ -1172,6 +1173,68 @@ async def test_the_scope_monitor_advances_the_ledger_and_keeps_the_callers_rows_
         assert scope.id == fx.scope_id  # still loaded: the tick expired nothing the monitor holds
     async with fx.maker() as db:
         assert 85 <= (await _item(fx, db)).effort_elapsed_seconds <= 95
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", ["last_tick", "effort", "notice", "ceiling", "provider"])
+async def test_terminal_scope_tick_settles_pending_work_once_and_keeps_the_scope_loaded(fx, monkeypatch, pending):
+    await _limited(fx, effort_last_tick_at=T0 if pending == "last_tick" else None)
+    if pending == "ceiling":
+        await _scope_ceiling(fx, 70)
+        await _bind_supervisor(fx)
+        assert await _code(_extend(fx, 15)) == "extension_exceeds_ceiling"
+
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        if pending in ("effort", "notice"):
+            notice = MailMessage(kind="message", sender_type="system", recipient_member_id=fx.leader,
+                                 subject="Effort limit reached", body_markdown="Test notice", created_at=item.created_at,
+                                 delivery_key=f"github-effort:{item.id}:{fx.nonce}:0:leader")
+            db.add(notice)
+            await db.flush()
+            if pending == "effort":
+                await waits.record_effort_wait_started(
+                    db, item_id=item.id, notice_id=notice.id, noticed_at=notice.created_at,
+                    owner_member_id=fx.owner, leader_member_id=fx.leader, source="test")
+        elif pending == "provider":
+            await waits.reconcile_provider_wait(db, item, lease_at=T0, blocked_at=T0, recovered_at=None, now=T0)
+        item.dispatch_status = "merged"
+        await db.commit()
+
+    async with fx.maker(expire_on_commit=True) as db:
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        tick = service.tick_item
+        calls = []
+
+        async def record_tick(db, item_id, **kwargs):
+            calls.append(item_id)
+            return await tick(db, item_id, **kwargs)
+
+        monkeypatch.setattr(service, "tick_item", record_tick)
+        now = datetime.utcnow()
+        await service.tick_scope(db, scope, now=now)
+        assert scope.id == fx.scope_id
+        await service.tick_scope(db, scope, now=now + timedelta(seconds=1))
+        assert calls == [fx.item_id]
+
+        execute = db.execute
+
+        async def reject_update(statement, *args, **kwargs):
+            assert not statement.is_update
+            return await execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(db, "execute", reject_update)
+        assert await tick(db, fx.item_id, now=now + timedelta(seconds=2)) == "reset"
+        assert (await _item(fx, db)).effort_last_tick_at is None
+        assert scope.id == fx.scope_id
+
+    ended = {"effort": waits.EFFORT_ENDED, "notice": waits.EFFORT_ENDED,
+             "ceiling": waits.CEILING_ENDED, "provider": waits.PROVIDER_ENDED}.get(pending)
+    if ended is not None:
+        async with fx.maker() as db:
+            assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent).where(
+                FactoryAuditEvent.event_kind == ended, FactoryAuditEvent.item_id == fx.item_id)) == 1
 
 
 @pytest.mark.invariant
