@@ -87,3 +87,23 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     }
   })
 }
+
+// #1799 (#1647 part 5): the status tiles leave no tile alone in a half row at 390 px (the odd last tile spans both columns), and at
+// 1440 px all tiles share one row. The seed has five tiles.
+test('@active the status tiles fill every row at 390 px and share one row at 1440 px', async ({ page }) => {
+  const tiles = page.getByRole('link', { name: /^(Needs attention|In progress|Needs review|Queued|Finished)\s*\d/ })
+  for (const [width, height] of [[390, 844], [1440, 900]]) {
+    await page.setViewportSize({ width, height })
+    await page.goto('/')
+    await expect(tiles).toHaveCount(5)
+    const { rows, gridRight } = await tiles.evaluateAll(elements => {
+      const boxes = elements.map(element => element.getBoundingClientRect())
+      const grid = elements[0].parentElement!.getBoundingClientRect()
+      const rows = [...new Set(boxes.map(box => Math.round(box.y)))].map(y => boxes.filter(box => Math.round(box.y) === y))
+      return { rows: rows.map(row => ({ count: row.length, right: Math.round(Math.max(...row.map(box => box.right))) })), gridRight: Math.round(grid.right) }
+    })
+    for (const row of rows) expect(row.right, `a row at ${width} px ends at the grid edge`).toBe(gridRight)
+    if (width === 1440) expect(rows.map(row => row.count), 'one row at 1440 px').toEqual([5])
+    else expect(rows.map(row => row.count), 'two, two, then one wide tile at 390 px').toEqual([2, 2, 1])
+  }
+})
