@@ -646,11 +646,13 @@ def _place_required_run(out, period, attempt: CollectedAttempt, actor: str, star
 
 
 def _workflow_run(run) -> tuple | None:
-    """An Actions job's workflow run on its head: (PR, SHA, workflow file, run attempt); None for another app's run or
-    a job whose workflow file isn't recorded. A rerun is another run attempt, so it starts again."""
-    if run.app_id != ACTIONS_APP_ID or run.app_slug != "github-actions" or not run.workflow_path:
+    """Identify an Actions run attempt on its watched head, using the workflow path for legacy rows."""
+    if run.app_id != ACTIONS_APP_ID or run.app_slug != "github-actions":
         return None
-    return run.pr_number, run.head_sha, run.workflow_path, run.run_attempt
+    workflow = run.workflow_run_id if run.workflow_run_id is not None else run.workflow_path
+    if not workflow:
+        return None
+    return run.pr_number, run.head_sha, workflow, run.run_attempt
 
 
 async def _workflow_run_starts(db, item: _ItemRow, repository: str | None,

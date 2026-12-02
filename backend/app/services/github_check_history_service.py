@@ -74,12 +74,14 @@ def _completed_rows(
         app_slug = _string(app.get("slug")) if isinstance(app, dict) else None
         name = _string(check.get("name"))
         attempt, job_created_at, workflow_name, path = None, None, None, None
+        workflow_run_id = None
         if app_id == ACTIONS_APP_ID and app_slug == "github-actions":
             attempt, created = observation.jobs.get(check_id, (None, None))
             job_created_at = _timestamp(created)
             suite = check.get("check_suite")
             workflow = observation.workflows.get(_identifier(suite.get("id")) or 0) if isinstance(suite, dict) else None
             if workflow is not None:
+                workflow_run_id = _identifier(workflow.id)
                 workflow_name = _string(workflow.name)
                 path = _string(workflow.path)
                 if path is not None:
@@ -99,6 +101,7 @@ def _completed_rows(
             "completed_at": _timestamp(check.get("completed_at")),
             "job_created_at": job_created_at,
             "run_attempt": _identifier(attempt),
+            "workflow_run_id": workflow_run_id,
             "workflow_name": workflow_name,
             "workflow_path": path,
         })
