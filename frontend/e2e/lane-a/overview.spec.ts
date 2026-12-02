@@ -70,20 +70,25 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
       await page.goto(path)
       await expect(main.getByRole('heading', { name: title, exact: true })).toBeVisible()
       await expect(main.getByText(loaded, { exact: false }).first()).toBeVisible()
-      const layout = await main.evaluate(element => {
-        element.scrollTop = element.scrollHeight
-        window.scrollTo(0, document.documentElement.scrollHeight)
-        return {
-          documentHeight: document.documentElement.scrollHeight,
-          documentScroll: window.scrollY,
-          mainScroll: element.scrollTop,
-          mainEnd: element.scrollHeight - element.clientHeight,
-        }
-      })
-      expect(layout.documentHeight, title).toBe(viewport.height)
-      expect(layout.documentScroll, title).toBe(0)
-      expect(layout.mainScroll, title).toBeCloseTo(layout.mainEnd, 0)
-      if (title === 'Overview') expect(layout.mainScroll).toBeGreaterThan(0)
+      if (title === 'Overview') {
+        await expect(main.locator('summary').filter({ hasText: /^Automation details$/ })).toBeVisible()
+      }
+      await expect(async () => {
+        const layout = await main.evaluate(element => {
+          element.scrollTop = element.scrollHeight
+          window.scrollTo(0, document.documentElement.scrollHeight)
+          return {
+            documentHeight: document.documentElement.scrollHeight,
+            documentScroll: window.scrollY,
+            mainScroll: element.scrollTop,
+            mainEnd: element.scrollHeight - element.clientHeight,
+          }
+        })
+        expect(layout.documentHeight, title).toBe(viewport.height)
+        expect(layout.documentScroll, title).toBe(0)
+        expect(layout.mainScroll, title).toBeCloseTo(layout.mainEnd, 0)
+        if (title === 'Overview') expect(layout.mainScroll).toBeGreaterThan(0)
+      }).toPass({ timeout: 10_000 })
     }
   })
 }
