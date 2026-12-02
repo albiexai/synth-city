@@ -105,7 +105,7 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # row names its workflow file; a sample lists each unknown reason once; friction adds the median and the longest
 # decision wait
 # v15 (#1765): exact-head commit status timing and CI source provenance.
-CALCULATION_VERSION = "campaign-snapshot-v18"
+CALCULATION_VERSION = "campaign-snapshot-v19"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -206,6 +206,7 @@ class TimeWentSection(BaseModel):
     _total_exact: Fraction | None = PrivateAttr(default=None)  # #1495: never serialized
     _waiting_exact: Fraction | None = PrivateAttr(default=None)  # #1496: never serialized
     _factory_results: list | None = PrivateAttr(default=None)  # #1497: never serialized
+    _member_stages: dict | None = PrivateAttr(default=None)  # #1570: never serialized
 
     @property
     def total_exact(self) -> Fraction | None:
@@ -217,6 +218,12 @@ class TimeWentSection(BaseModel):
         """#1497: per attempt that reached its effort limit or ceiling, (issue, factory time, attempt time, spans):
         the union of its recorded factory-caused spans and its time from dispatch to the limit, exactly."""
         return self._factory_results
+
+    @property
+    def member_stages(self) -> dict[tuple[str, int], dict[str, float]] | None:
+        """#1570: per timed member, its attempts' summed share of each marker stage (``MARKER_STAGES`` but rework) and
+        its attempt time (``total``)."""
+        return self._member_stages
 
     @property
     def waiting_exact(self) -> Fraction | None:
@@ -252,6 +259,36 @@ class FieldChange(BaseModel):
     recorded: bool = False  # both values are in the ledger
 
 
+class MarkerStageSide(BaseModel):
+    items: int  # the side's timed items with a recorded attempt
+    median_seconds: float | None  # the median of their summed wait in the stage; None is "not recorded", never 0
+    coverage: str  # full, partial (a lower bound) or unavailable
+    unknown_reasons: list[str] = []
+
+
+class MarkerStage(BaseModel):
+    """#1570: one ranked stage's wait on each side of a marker, over the item-time comparison's items."""
+    stage: str  # review, required_check, decision or rework
+    before: MarkerStageSide
+    after: MarkerStageSide
+    changed: bool  # both medians known and moved by at least MARKER_STAGE_CHANGE and MARKER_STAGE_SECONDS
+    mapped: bool  # a changed field is about this stage (``_MARKER_STAGE_FIELDS``)
+    shown: bool  # changed or mapped; every stage stays in the copied evidence
+
+
+class MarkerShareSide(BaseModel):
+    items: int
+    share: float | None  # the side's required-check seconds over its attempt seconds; None when unknown
+    coverage: str
+    unknown_reasons: list[str] = []
+
+
+class MarkerShare(BaseModel):
+    """#1570: the CI share on each side of a marker, by the headline's definition (pause waits included)."""
+    before: MarkerShareSide
+    after: MarkerShareSide
+
+
 class ChangeMarker(BaseModel):
     """An applied configuration change, with the item time on each side of it. Never a verdict (design §8)."""
     at: datetime
@@ -262,6 +299,8 @@ class ChangeMarker(BaseModel):
     after: MarkerSide  # dispatched at or after it
     straddling: int  # dispatched before it, merged at or after it: excluded (design answer Q3)
     unknown: int  # merged in the campaign with an unknown item time: excluded
+    stages: list[MarkerStage] = []  # additive (#1570): none in versions before it
+    ci_share: MarkerShare | None = None  # additive (#1570): None in versions before it
 
 
 class PausedSpan(BaseModel):
@@ -310,6 +349,9 @@ class FlowSection(BaseModel):
     paused: list[PausedSpan] = []  # additive (#1565): an older payload reads back with none
     queued: QueueMeasure | None = None  # additive (#1569): None in versions before it
     marker_coverage: str  # partial when audit recording began after the campaign start, or isn't marked
+    # additive (#1570): the comparison's disclosed limits (``MARKER_LIMITS``): required-check changes are in the
+    # delivery policy, which is not a marker source, and a decision wait shares its overlap with a pause (#1885)
+    marker_limits: list[str] = []
     coverage: str
     unknown_reasons: list[str]
 
@@ -743,6 +785,7 @@ class _ScopeMeasures:
     wait_durations: list[float]
     ci: CiSection
     ready_to_finish: bool | None
+    span_members: list[tuple[str, int]] = field(default_factory=list)  # #1570: each span's member, in order
 
 
 async def _measure_scope(db, campaign, membership, coverage, as_of, observed, collected,
@@ -804,8 +847,9 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
     # Missing delivery history the counts already know of makes item time partial too (V1 review 448).
     delivery_gaps = [reason] if unknown else []
     spans: list[tuple[datetime | None, datetime | None, list[str]]] = []
+    span_members: list[tuple[str, int]] = []
     item_time = await _item_time(db, campaign, list(members), facts, coverage, as_of,
-                                 gaps + delivery_gaps, label, spans)  # both kept (V1 review 115)
+                                 gaps + delivery_gaps, label, spans, span_members)  # both kept (V1 review 115)
     time_went, bottlenecks, wait_durations, placed_required_runs = await _time_went(
         db, campaign, list(members), coverage, as_of, gaps, collected=collected)
     scoped = {} if only is None else {"only": only}
@@ -815,7 +859,7 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
         ready = bool(members or membership.departures) and all(
             member.state == "closed" or key in done for key, member in members.items())
     return _ScopeMeasures(members, facts, label, gaps, delivery_gaps, metrics, item_time, spans, time_went,
-                          bottlenecks, wait_durations, ci, ready)
+                          bottlenecks, wait_durations, ci, ready, span_members)
 
 
 async def _build(db, campaign: Campaign, client, as_of: datetime, observed: datetime, membership=None,
@@ -844,7 +888,9 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
             split = _queue_split(split_queue(measurable, collected.item_scope, limits, autonomy, leases, coverage_from,
                                              as_of))
     flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage,
-                       queued=_queue_measure(queue, measured.gaps, split))  # merge-history gaps don't bear on it
+                       queued=_queue_measure(queue, measured.gaps, split),  # merge-history gaps don't bear on it
+                       span_members=measured.span_members, time_went=measured.time_went,
+                       ci_share=measured.ci.item_time_share if measured.ci is not None else None, recorded=coverage)
     size = await _size(db, campaign, list(measured.members), measured.facts, coverage, as_of, gap_reasons, measured.coverage)
     scoped = {} if only is None else {"only": only}
     ci, time_went = measured.ci, measured.time_went
@@ -1070,6 +1116,21 @@ def _is_decision_wait(span) -> bool:
     return span.group == "waiting" and span.stage in _DECISIONS
 
 
+# #1570: the ranked stages a change marker compares, each with the recorder that feeds it. A decision is the "Waits on a
+# decision" allowlist. Rework has no recorded duration yet (Supervisor 42060): it reads not recorded, never 0.
+MARKER_STAGES = ("review", "required_check", "decision", "rework")
+_RECORDED_MARKER_STAGES = {"review": ("process", "check_runs"), "required_check": ("process", "check_runs"),
+                           "decision": ("waiting", "decision_waits")}
+MARKER_STAGE_CHANGE = 0.2  # a stage is changed when its median moved by at least this share of before
+MARKER_STAGE_SECONDS = 300.0  # and by at least this
+
+
+def _marker_stage(row) -> str | None:
+    if _is_decision_wait(row):
+        return "decision"
+    return row.stage if row.group == "process" and row.stage in ("review", "required_check") else None
+
+
 async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], coverage, as_of: datetime,
                      gaps: list[str], *, collected: retro_attempt_collector.TeamAttempts | None = None
                      ) -> tuple[TimeWentSection, CampaignBottlenecks, list[float], Counter[tuple[str, int]]]:
@@ -1114,12 +1175,19 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
     wait_durations: list[float] = []
     gapped: list[tuple[int, list[tuple[datetime, datetime]]]] = []  # #1564: each attempt's unaccounted spans
     placed_required_runs: Counter[RequiredRunKey] = Counter()
+    member_stages: dict[tuple[str, int], dict[str, float]] = {}  # #1570
     for attempt in attempts:
         wait_durations.extend((span.end - span.start).total_seconds() for span in attempt.intervals
                               if _is_decision_wait(span))
         placed_required_runs.update(attempt.placed_required_runs)
         result = breakdown(attempt.window, attempt.intervals)
         gapped.append((attempt.item_id, result.gaps))
+        summed = member_stages.setdefault(member_items[attempt.item_id],
+                                          dict.fromkeys((*_RECORDED_MARKER_STAGES, "total"), 0.0))
+        summed["total"] += result.total_seconds
+        for row in result.stages:
+            if (stage := _marker_stage(row)) is not None:
+                summed[stage] += row.share_seconds
         ranking_attempts.append(RankingAttempt(member_items[attempt.item_id], attempt.window, attempt.intervals, result))
         total, unaccounted, overlap = (total + result.total_seconds, unaccounted + result.unaccounted_seconds,
                                        overlap + result.overlap_seconds)
@@ -1176,6 +1244,7 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         unaccounted_by_reason=_unaccounted_by_reason(gapped, lost, recorders) if known else None)
     section._total_exact = total_exact if known else None
     section._factory_results = factory_results if known else None
+    section._member_stages = member_stages if known else None
     # The waiting denominator needs the whole population: every member timed, the membership read complete and no
     # earlier attempt possibly missing (V1 reviews 523, 527). The waiting group's coverage already carries its own
     # recording gaps and unplaced waits; process-only gaps don't bear on it.
@@ -1198,10 +1267,10 @@ def _band_of(lines: int) -> str:
 
 async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], facts: _Deliveries, coverage,
                      as_of: datetime, gaps: list[str], membership: str,
-                     spans: list | None = None) -> ItemTimeSection:
+                     spans: list | None = None, span_members: list | None = None) -> ItemTimeSection:
     """Each member delivered by the cutoff, from its evidenced first dispatch to its earliest merge, by size band.
     ``spans`` receives each merged member's (first dispatch or None, first merge or None when GitHub gave no time,
-    why the start is unknown)."""
+    why the start is unknown), and ``span_members`` the member of each, in the same order (#1570)."""
     marker = await audit.instrumentation_start(db)
     marker = marker and _naive_utc(marker)
     facts_entry = next(c for c in coverage if c.measure == "pull_request_facts")
@@ -1233,6 +1302,8 @@ async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], fac
                 rows["unknown"].append((None, ["merge_time_not_recorded"]))
                 if spans is not None:
                     spans.append((None, None, []))
+                if span_members is not None:
+                    span_members.append(key)
             continue
         end = min(at for at, _, _ in merges)
         tied = [merge for merge in merges if merge[0] == end]
@@ -1261,6 +1332,8 @@ async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], fac
                            reasons + ([why] if why else [])))
         if spans is not None:
             spans.append((start, end, reasons))
+        if span_members is not None:
+            span_members.append(key)
     bands = []
     for band, entries in rows.items():
         times = [seconds for seconds, _ in entries if seconds is not None]
@@ -1283,6 +1356,20 @@ async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], fac
 # registration transitions share the kind but are not settings, and a dispatch pause is an operator intervention.
 _MARKER_SOURCES = ("agent_teams.update_github_scope", "agent_teams.update_github_scope_continuation_policy",
                    "agent_team_service.update_preset", "agent_team_service.update_work_settings")
+
+
+# #1570 (Supervisor 41999): the explicit mapping of a changed field to the stage it is about; any other maps to none.
+_MARKER_STAGE_FIELDS = {
+    **dict.fromkeys(("review_hold_label", "max_approval_rounds", "verifier_roles"), "review"),
+    **dict.fromkeys(("max_plan_estimate_minutes", "max_item_effort_minutes", "effort_extension_cap_minutes",
+                     "effort_extension_cap_percent"), "decision"),
+    **dict.fromkeys(("continuation_enabled", "max_continuation_revisions", "max_continuation_failed_heads",
+                     "max_failed_heads_per_revision"), "rework"),
+    "required_checks": "required_check",  # in the delivery policy, which no marker source records yet (#1885)
+}
+# The disclosed limits of the marker comparison, for the UI copy (#1883). The second (Supervisor 42189): a decision
+# wait keeps the headline's equal split of any overlap with a pause; strict subtraction is follow-up #1885.
+MARKER_LIMITS = ["required_check_changes_not_marker_sources", "decision_waits_share_pause_overlap"]
 
 
 @dataclass(frozen=True)
@@ -1492,9 +1579,11 @@ def _queue_measure(queue: list[QueuedInterval], gaps: list[str], split: QueueSpl
 
 
 async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list[str], membership: str,
-                *, queued: QueueMeasure | None = None) -> FlowSection:
+                *, queued: QueueMeasure | None = None, span_members: list | None = None,
+                time_went: TimeWentSection | None = None, ci_share: FactoryMetricSample | None = None,
+                recorded=()) -> FlowSection:
     """Merges per UTC ISO week and per UTC day, each member once in its first merge's, and before-and-after at each
-    marker."""
+    marker: the item time and, given ``time_went``, its stage waits and CI share over the same items (#1570)."""
     began = _naive_utc(campaign.started_at)
     ends = [end for _, end, _ in spans if end is not None]
     unknown_merges = len(spans) - len(ends)
@@ -1510,16 +1599,20 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
         days.append(DayRow(day=midnight.date(), merges=sum(midnight <= end < following for end in ends),
                            partial=began > midnight or as_of < following))
         midnight = following
-    timed = [(start, end) for start, end, _ in spans if start is not None and end is not None]
+    keys = span_members if span_members is not None else [None] * len(spans)
+    timed = [(start, end, key) for (start, end, _), key in zip(spans, keys, strict=True)
+             if start is not None and end is not None]
     markers = []
     changes, paused = await _markers(db, campaign, began, as_of)
     for at, source, fields, values in changes:
-        before = [(end - start).total_seconds() for start, end in timed if end < at]
-        after = [(end - start).total_seconds() for start, end in timed if start >= at]
+        before = [(start, end, key) for start, end, key in timed if end < at]
+        after = [(start, end, key) for start, end, key in timed if start >= at]
         markers.append(ChangeMarker(at=at, source=source, fields=fields, changes=values,
-                                    before=_side(before), after=_side(after),
-                                    straddling=sum(start < at <= end for start, end in timed),
-                                    unknown=len(spans) - len(timed)))
+                                    before=_side([(end - start).total_seconds() for start, end, _ in before]),
+                                    after=_side([(end - start).total_seconds() for start, end, _ in after]),
+                                    straddling=sum(start < at <= end for start, end, _ in timed),
+                                    unknown=len(spans) - len(timed),
+                                    **_marker_measures(fields, before, after, time_went, ci_share, recorded)))
     # Changes before audit recording began are unknown, so the marker list is only complete from its start on
     # (V2 review 473); and an item whose time is unknown leaves the comparison incomplete with its reason.
     recording = await audit.instrumentation_start(db)
@@ -1531,13 +1624,87 @@ async def _flow(db, campaign: Campaign, spans: list, as_of: datetime, gaps: list
                      | ({marker_gap} if marker_gap else set()))
     label = "unavailable" if membership == "unavailable" else ("partial" if reasons else "full")
     return FlowSection(merges=len(ends), unknown_merges=unknown_merges, weeks=weeks, days=days, markers=markers,
-                       paused=paused, queued=queued,
+                       paused=paused, queued=queued, marker_limits=list(MARKER_LIMITS),
                        marker_coverage="partial" if marker_gap else "full", coverage=label, unknown_reasons=reasons)
 
 
 def _side(seconds: list[float]) -> MarkerSide:
     return MarkerSide(items=len(seconds), median_seconds=median(seconds) if seconds else None,
                       small_sample=0 < len(seconds) < SMALL_SAMPLE)
+
+
+_EMPTY_SIDES = ("no_item_merged_before", "no_item_dispatched_and_merged_since")
+
+
+def _marker_measures(fields: list[str], before: list, after: list, time_went: TimeWentSection | None,
+                     ci_share: FactoryMetricSample | None, recorded) -> dict:
+    """#1570: each marker stage's median wait and the CI share over the marker's item-time sides. A stage is changed
+    when both medians are known and moved by at least 20% and 5 minutes; it is shown when changed or when a changed
+    field is about it."""
+    if time_went is None:
+        return {}
+    recorders = {c.measure: c for c in recorded}
+    members = time_went.member_stages or {}
+    mapped = {_MARKER_STAGE_FIELDS.get(name) for name in fields}
+    stages = []
+    for stage in MARKER_STAGES:
+        was, now = (_stage_side(stage, side, empty, members, recorders, time_went.unknown_reasons)
+                    for side, empty in zip((before, after), _EMPTY_SIDES, strict=True))
+        moved = None if was.median_seconds is None or now.median_seconds is None else abs(
+            now.median_seconds - was.median_seconds)
+        changed = (moved is not None and moved >= MARKER_STAGE_SECONDS
+                   and moved >= MARKER_STAGE_CHANGE * was.median_seconds)
+        stages.append(MarkerStage(stage=stage, before=was, after=now, changed=changed, mapped=stage in mapped,
+                                  shown=changed or stage in mapped))
+    share = MarkerShare(before=_share_side(before, _EMPTY_SIDES[0], members, ci_share),
+                        after=_share_side(after, _EMPTY_SIDES[1], members, ci_share))
+    return {"stages": stages, "ci_share": share}
+
+
+def _stage_side(stage: str, side: list, empty: str, members: dict, recorders: dict,
+                section_reasons: list[str]) -> MarkerStageSide:
+    """The side's median of each item's summed share of the stage over its attempts: the headline's stage allocation
+    (Supervisor 42189). A pause is its own waiting stage, never summed into these: it takes all of an overlapping review
+    or required check (waiting comes first) and shares an overlapping decision wait equally, a disclosed limit
+    (``MARKER_LIMITS``; strict subtraction is #1885). Unknown is never 0."""
+    def unknown(reason: str) -> MarkerStageSide:
+        return MarkerStageSide(items=0, median_seconds=None, coverage="unavailable", unknown_reasons=[reason])
+
+    if stage not in _RECORDED_MARKER_STAGES:
+        return unknown("stage_not_recorded")
+    if not side:
+        return unknown(empty)
+    group, measure = _RECORDED_MARKER_STAGES[stage]
+    entry = recorders.get(measure)
+    if entry is None or entry.started_at is None:
+        return unknown(f"{measure}: {entry.reason if entry else 'recording_not_installed'}")
+    values = [members[key][stage] for _, _, key in side if key in members]
+    if not values:
+        return unknown("no_attempt_recorded")
+    reasons = {"no_attempt_recorded"} if len(values) < len(side) else set()
+    if _naive_utc(entry.started_at) > min(start for start, _, _ in side):
+        reasons.add(f"{measure}: recording_started_late")  # what was recorded is kept, as a lower bound
+    reasons |= {why for why in section_reasons if why == f"{group}: unattributed_evidence"}
+    return MarkerStageSide(items=len(values), median_seconds=median(values),
+                           coverage="partial" if reasons else "full", unknown_reasons=sorted(reasons))
+
+
+def _share_side(side: list, empty: str, members: dict, ci_share: FactoryMetricSample | None) -> MarkerShareSide:
+    """The side's required-check seconds over its attempt seconds, known only where the headline share is, so the two
+    are on one basis (Supervisor 42131, option A)."""
+    if not side:
+        return MarkerShareSide(items=0, share=None, coverage="unavailable", unknown_reasons=[empty])
+    if ci_share is None or ci_share.value is None:
+        return MarkerShareSide(items=0, share=None, coverage="unavailable",
+                               unknown_reasons=sorted(ci_share.unknown_reasons) if ci_share else ["ci_not_measured"])
+    rows = [members[key] for _, _, key in side if key in members]
+    total = sum(row["total"] for row in rows)
+    if not total:
+        return MarkerShareSide(items=0, share=None, coverage="unavailable", unknown_reasons=["no_attempt_recorded"])
+    missing = len(rows) < len(side)
+    return MarkerShareSide(items=len(rows), share=sum(row["required_check"] for row in rows) / total,
+                           coverage="partial" if missing else "full",
+                           unknown_reasons=["no_attempt_recorded"] if missing else [])
 
 
 # #1565 (the Director's decision): pause and resume, not configuration changes. Each field's value when paused.
