@@ -213,7 +213,7 @@ async def test_health_is_unchanged_on_a_normal_installation(monkeypatch):
     transport = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         body = (await client.get("/health")).json()
-    assert set(body) == {"name", "version", "status"}
+    assert set(body) == {"name", "version", "status", "read_admission"}
 
 
 @pytest.mark.invariant

@@ -13,6 +13,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
+from app.services.heavy_read_admission import heavy_read_admission
+
 
 READ_TTL_SECONDS = 5
 _ENTRY_LIMIT = 128
@@ -99,8 +101,18 @@ class SharedReadCache:
         self, *, database: Hashable, visibility: Hashable, query: Hashable, condition: str,
         load: Callable[[], Awaitable[Any]], model: type[BaseModel] | None = None,
         retain: Callable[[Any], bool] | None = None, cache_control: str = "private, no-cache",
+        remote_address: str | None = None,
     ) -> Response:
-        entry = await self._read((database, visibility, query), load, model, retain)
+        loader = load
+        if remote_address is not None:
+            limits = await heavy_read_admission.admit(database, visibility, remote_address)
+
+            async def admitted_load():
+                with heavy_read_admission.producer(limits):
+                    return await load()
+
+            loader = admitted_load
+        entry = await self._read((database, visibility, query), loader, model, retain)
         headers = {"ETag": entry.etag, "Cache-Control": cache_control, "Vary": _VARY}
         if _not_modified(condition, entry.etag):
             return Response(status_code=304, headers=headers)

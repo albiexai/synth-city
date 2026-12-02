@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic
 
 from sqlalchemy import func, select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal, Base
@@ -404,6 +404,18 @@ class OperationsHealthService:
                 self._failed("team summary overload sweep")
 
     # ---- reading ---------------------------------------------------------------------------------------
+
+    async def team_summary_overloaded(self) -> bool | None:
+        """Read the durable overload signal without running the health sweep."""
+        try:
+            async with self._session() as db:
+                exists = select(OperationsFinding.id).where(
+                    OperationsFinding.kind == TEAM_SUMMARY_OVERLOAD,
+                    OperationsFinding.status == "open",
+                ).exists()
+                return bool(await db.scalar(select(exists)))
+        except SQLAlchemyError:
+            return None
 
     async def health(self) -> dict:
         """health, reasons and open_findings for /health. Unreadable findings are themselves degraded."""

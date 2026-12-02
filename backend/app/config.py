@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     # Database settings
     database_url: str = Field(default="sqlite+aiosqlite:///./synth_city.db", repr=False)
 
+    # Process-local admission for the shared factory read projections.
+    factory_read_concurrency: int = Field(default=3, ge=1, le=32)
+    factory_read_requests_per_second: float = Field(default=4, ge=0.1, le=100)
+    factory_read_burst: int = Field(default=24, ge=1, le=1000)
+    factory_read_overload_factor: float = Field(default=0.5, ge=0.1, lt=1)
+
     # The OS user whose ~/.claude the Harnesses pages show as "global". Unset: the controller's own user.
     # Set it on a two-user install (controller and agents run as different users) to the agent user.
     harness_agent_user: str | None = None

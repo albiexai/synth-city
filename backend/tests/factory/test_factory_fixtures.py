@@ -11,7 +11,9 @@ from app.main import app
 from app.models import factory_schemas as wire
 from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScope
 from app.services import factory_projection_service as projection
+from app.services import heavy_read_admission as admission_module
 from app.services import shared_read_cache as cache_module
+from app.services.operations_health_service import operations_health_service
 
 pytestmark = pytest.mark.asyncio
 FIXTURES = Path(__file__).parent / "fixtures" / "v1-p04"
@@ -50,6 +52,9 @@ async def test_frozen_response_contract(factory_client, factory_store, monkeypat
     ids = factory_store.ids
     now = 0.0
     monkeypatch.setattr(cache_module, "monotonic", lambda: now)
+    monkeypatch.setattr(admission_module, "monotonic", lambda: now)
+    monkeypatch.setattr(cache_module, "heavy_read_admission", admission_module.HeavyReadAdmission())
+    monkeypatch.setattr(operations_health_service, "_session", factory_store.maker)
 
     async def record(file, scenario, endpoint, query=None, status=200, method="GET", **kwargs):
         nonlocal now

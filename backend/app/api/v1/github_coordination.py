@@ -87,6 +87,7 @@ async def human_actions(preset_id: int, request: Request, response: Response, in
     return await shared_read_cache.response(
         database=db.get_bind(), visibility=visibility, query=("human-actions", preset_id), load=load,
         condition=",".join(request.headers.getlist("if-none-match")), cache_control="no-store",
+        remote_address=request.client.host if request.client else "",
     )
 
 
