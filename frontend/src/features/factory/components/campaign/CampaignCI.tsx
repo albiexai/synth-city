@@ -4,6 +4,7 @@ import { withoutExpressions } from "../../actorNames";
 import { anchor } from "../styles";
 import { Unknown } from "./campaignReasons";
 import { Section } from "./SectionShell";
+import { CampaignSuites } from "./CampaignSuites";
 import { SnapshotSample, SnapshotSampleValues } from "./SnapshotSample";
 
 const columns = "grid grid-cols-1 gap-3 text-sm sm:grid-cols-2";
@@ -257,6 +258,7 @@ export function CampaignCIDetail({ ci, linked, inline = false }: { ci?: Snapshot
               <SnapshotSample label="Median queue with three or more PRs" sample={ci.queue_under_load.loaded_queue_seconds} />
             </dl>
           </div>
+          <CampaignSuites growth={ci.suite_growth} />
           <CheckTimings checks={ci.required_checks} required coverage={ci.observed_checks.coverage} linked={linked} />
           <CheckTimings checks={ci.non_required_checks} required={false} coverage={ci.observed_checks.coverage} />
           <div className="space-y-2">
