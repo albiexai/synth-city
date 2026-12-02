@@ -466,7 +466,6 @@ async def _install_recording(maker, at):
             await db.merge(model(id=1, started_at=at))
         coverage = await db.get(CampaignUpgradeCoverage, 1)
         coverage.started_at = at
-        await audit.install_slot_change_coverage(await db.connection(), installed_at=at)
         await db.commit()
 
 

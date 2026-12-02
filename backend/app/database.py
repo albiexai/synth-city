@@ -4,7 +4,7 @@ import json
 import logging
 import re
 
-from sqlalchemy import event, select, text
+from sqlalchemy import Column, DateTime, Integer, Table, event, select, text
 from sqlalchemy.exc import OperationalError
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
@@ -19,6 +19,13 @@ logger = logging.getLogger(__name__)
 class Base(DeclarativeBase):
     """Base class for all database models."""
     pass
+
+
+SLOT_CHANGE_COVERAGE = Table(
+    "slot_change_coverage", Base.metadata,
+    Column("id", Integer, primary_key=True),
+    Column("started_at", DateTime, nullable=False),
+)
 
 
 # Settle the default file set before any engine can open or create a database.

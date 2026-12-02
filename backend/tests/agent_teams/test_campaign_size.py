@@ -13,12 +13,13 @@ import inspect
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from app.models.database import (
     AgentTeamSlot,
     CampaignSnapshot,
     CampaignUpgradeCoverage,
+    FactoryAuditEvent,
     GithubWorkItem,
     MailExternalActor,
     MailMessage,
@@ -487,10 +488,13 @@ async def test_team_size_is_todays_configured_slot_count_with_disabled_slots_and
 @pytest.mark.parametrize("recording_minute", [-1, 1], ids=["full", "before-recording"])
 async def test_slot_change_counts_require_coverage_and_keep_the_team_lifetime_and_cutoff(db, world, monkeypatch,
                                                                                        recording_minute):
+    event_count = select(func.count()).select_from(FactoryAuditEvent)
+    before = await db.scalar(event_count)
     conn = await db.connection()
     await audit.install_slot_change_coverage(conn, installed_at=_m(recording_minute))
     await audit.install_slot_change_coverage(conn, installed_at=_m(90))
     assert await audit.slot_change_recording_start(db) == _m(recording_minute)
+    assert await db.scalar(event_count) == before
     empty = await _size(db, world, [], as_of=_m(10))
     if recording_minute < 0:
         assert (empty.model_changes, empty.harness_changes, empty.member_changes, empty.changes_reason) == (0, 0, 0, None)

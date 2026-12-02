@@ -634,6 +634,9 @@ async def _fingerprint(db, campaign: Campaign, *, scoped: bool = False) -> tuple
                                      .join(FactoryContextKey, _lifetime(campaign.team_context_key))
                                      .order_by(GithubWorkspace.id))).all())
     markers = tuple((entry.measure, entry.started_at) for entry in await upgrade.recorded_coverage(db, campaign))
+    slot_recording = await audit.slot_change_recording_start(db)
+    if slot_recording is not None:
+        markers += (("slot_changes", slot_recording),)
     # Retiring the team ends the cache even with no repositories or work items (V1 review 6080664549).
     live = await audit.current_context_key(db, "team", campaign.preset_id) == campaign.team_context_key
     # #1246: installing the lifecycle coverage marker changes item time without any new event (V1 review 448).
@@ -1989,18 +1992,19 @@ def _campaign_prs(members, facts: _Deliveries, began: datetime, as_of: datetime)
     return merged, unresolved
 
 
-async def _slot_change_counts(db, campaign: Campaign, coverage, as_of: datetime) -> tuple[
+async def _slot_change_counts(db, campaign: Campaign, as_of: datetime) -> tuple[
         int | None, int | None, int | None, str | None]:
-    entry = next((row for row in coverage if row.measure == "slot_changes"), None)
-    if entry is None or entry.started_at is None:
+    recording_start = await audit.slot_change_recording_start(db)
+    if recording_start is None:
         return None, None, None, "slot_history_not_recorded"
-    if not entry.covered or as_of < _naive_utc(entry.started_at):
+    began = _naive_utc(campaign.started_at)
+    if min(began, as_of) < _naive_utc(recording_start):
         return None, None, None, "before_recording"
     recorded = (await db.scalars(select(FactoryAuditEvent.after_values).where(
         FactoryAuditEvent.event_kind == audit.SLOT_CHANGE_KIND,
         FactoryAuditEvent.action_outcome == "applied",
         FactoryAuditEvent.team_context_key == campaign.team_context_key,
-        FactoryAuditEvent.occurred_at >= _naive_utc(campaign.started_at),
+        FactoryAuditEvent.occurred_at >= began,
         FactoryAuditEvent.occurred_at <= as_of,
     ))).all()
     counts = Counter(key for values in recorded for key in audit.SLOT_CHANGE_FIELDS if key in (values or {}))
@@ -2033,7 +2037,7 @@ async def _size(db, campaign: Campaign, members: list[tuple[str, int]], facts: _
         team_size, by_role = None, None
         reasons.add("team_retired")
     model_changes, harness_changes, member_changes, changes_reason = await _slot_change_counts(
-        db, campaign, coverage, as_of)
+        db, campaign, as_of)
     label = "unavailable" if membership == "unavailable" else ("partial" if reasons else "full")
     return SizeSection(prs_merged=None if membership == "unavailable" else len(merged), prs_coverage=prs_coverage,
                        unknown_prs=unknown_prs, lines=lines, files=files, team_size=team_size,

@@ -20,6 +20,7 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
+from app.database import SLOT_CHANGE_COVERAGE
 from app.models.database import FactoryAuditEvent, FactoryContextKey
 
 if TYPE_CHECKING:
@@ -1097,7 +1098,6 @@ async def record_event(
 
 SLOT_CHANGE_KIND = "slot_change"
 SLOT_CHANGE_FIELDS = ("slot_model", "provider", "slot_member_id")
-_SLOT_CHANGE_COVERAGE = "slot_change_recording_started"
 _SLOT_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+#-]{0,255}")
 
 
@@ -1131,19 +1131,16 @@ async def record_slot_change(
 
 async def install_slot_change_coverage(conn: AsyncConnection, *, installed_at: datetime | None = None) -> None:
     """Install the independent start of slot history without importing previous configuration."""
-    table = FactoryAuditEvent.__table__
+    table = SLOT_CHANGE_COVERAGE
     marker = _naive(installed_at) if installed_at is not None else datetime.utcnow()
     insert = postgres_insert if conn.dialect.name == "postgresql" else sqlite_insert
-    await conn.execute(insert(table).values(
-        occurred_at=marker, recorded_at=marker, event_kind=_SLOT_CHANGE_COVERAGE,
-        source="factory_audit_service.install_slot_change_coverage", actor_kind="system", action_outcome="applied",
-        replay_key=_SLOT_CHANGE_COVERAGE,
-    ).on_conflict_do_nothing(index_elements=[table.c.replay_key]))
+    await conn.execute(insert(table).values(id=1, started_at=marker).on_conflict_do_nothing(
+        index_elements=[table.c.id]))
 
 
 async def slot_change_recording_start(db: AsyncSession) -> datetime | None:
-    return await db.scalar(select(FactoryAuditEvent.occurred_at).where(
-        FactoryAuditEvent.replay_key == _SLOT_CHANGE_COVERAGE))
+    table = SLOT_CHANGE_COVERAGE
+    return await db.scalar(select(table.c.started_at).where(table.c.id == 1))
 
 
 async def record_observation(db: AsyncSession, **fields: Any) -> FactoryAuditEvent | None:
