@@ -376,6 +376,7 @@ class ReviewCauseCount(BaseModel):
 
 class ReviewRoundStats(BaseModel):
     items: int
+    unknown_items: int = 0
     rounds: dict[str, int]
     median_rounds: float | None
     first_pass_accepted: int
@@ -1036,14 +1037,15 @@ class _ItemReviews:
     causes: list[str | None]
 
 
-def _review_stats(items: list[_ItemReviews]) -> ReviewRoundStats:
+def _review_stats(items: list[_ItemReviews], unknown_items: int) -> ReviewRoundStats:
     rounds = dict.fromkeys(("0", "1", "2", "3+"), 0)
     for item in items:
         rounds[str(item.rounds) if item.rounds < 3 else "3+"] += 1
     accepted = sum(item.first_pass for item in items)
     causes = Counter(cause for item in items for cause in item.causes)
     return ReviewRoundStats(
-        items=len(items), rounds=rounds, median_rounds=median(item.rounds for item in items) if items else None,
+        items=len(items), unknown_items=unknown_items, rounds=rounds,
+        median_rounds=median(item.rounds for item in items) if items else None,
         first_pass_accepted=accepted, first_pass_rate=accepted / len(items) if items else None,
         causes=[ReviewCauseCount(cause=cause, count=count)
                 for cause, count in sorted(causes.items(), key=lambda entry: (entry[0] is None, entry[0] or ""))],
@@ -1065,20 +1067,35 @@ def _member_attempts(collected: retro_attempt_collector.TeamAttempts, wanted: se
 
 def _campaign_reviews(measured: _ScopeMeasures, collected: retro_attempt_collector.TeamAttempts) -> CampaignReviews:
     """Use the already-bound reviews and the same changed-line bands as item time."""
-    by_item = defaultdict(lambda: defaultdict(list))
-    by_member, ambiguous = _member_attempts(collected, set(measured.members))
-    for key, attempts in by_member.items():
-        if key in ambiguous:
-            continue
-        for attempt in attempts:
-            for review in attempt.reviews:
-                by_item[key][(review.pr_number, review.head_sha)].append(review)
+    wanted = set(measured.members)
+    by_member, ambiguous = _member_attempts(collected, wanted)
+    unstable = {collected.item_identity[item_id] for item_id in collected.unstable_items
+                if collected.item_identity.get(item_id) in wanted}
+    missing = wanted - by_member.keys() - unstable
+    unknown = missing | ambiguous | unstable
+    reasons = set(measured.gaps) | (set(measured.time_went.unknown_reasons) & {
+        "no_forward_coverage_marker", "dispatch_before_instrumentation"})
+    if missing:
+        reasons.add("no_attempt_recorded")
+    if ambiguous:
+        reasons.add("ambiguous_tracking")
+    if unstable:
+        reasons.add("item_lifetime_changed_during_read")
+    for item_id, gaps in collected.review_gaps.items():
+        key = collected.item_identity.get(item_id)
+        if key in wanted:
+            unknown.add(key)
+            reasons.update(gaps)
 
     by_band: dict[str, list[_ItemReviews]] = {band: [] for band, _ in BANDS}
     by_band["unknown"] = []
+    unknown_by_band = Counter(measured.item_bands.get(key, "unknown") for key in unknown)
     all_items: list[_ItemReviews] = []
-    for key in measured.members:
-        heads = by_item[key]
+    for key in wanted - unknown:
+        heads = defaultdict(list)
+        for attempt in by_member[key]:
+            for review in attempt.reviews:
+                heads[(review.pr_number, review.head_sha)].append(review)
         ordered = sorted(heads, key=lambda head: (min(review.at for review in heads[head]), head))
         first_pass = bool(ordered) and {review.verdict for review in heads[ordered[0]]} == {"accepted"}
         causes = []
@@ -1092,19 +1109,15 @@ def _campaign_reviews(measured: _ScopeMeasures, collected: retro_attempt_collect
         all_items.append(sample)
         by_band[measured.item_bands.get(key, "unknown")].append(sample)
 
-    reasons = set(measured.gaps) | (set(measured.time_went.unknown_reasons) & {
-        "no_attempt_recorded", "no_forward_coverage_marker", "dispatch_before_instrumentation"})
-    if ambiguous:
-        reasons.add("ambiguous_tracking")
-    relevant = {item for item, key in collected.item_identity.items() if key in measured.members}
-    reasons.update(row.reason for row in collected.unattributed
-                   if row.item_id in relevant and row.source in {"head_review", "revision_review"})
-    if collected.unstable_items & relevant:
-        reasons.add("item_lifetime_changed_during_read")
-    coverage = "partial" if measured.coverage == "full" and reasons else measured.coverage
+    coverage = measured.coverage
+    if unknown and not all_items:
+        coverage = "unavailable"
+    elif coverage == "full" and reasons:
+        coverage = "partial"
     return CampaignReviews(
-        overall=_review_stats(all_items),
-        by_size=[ReviewSizeBand(band=band, **_review_stats(items).model_dump()) for band, items in by_band.items()],
+        overall=_review_stats(all_items, len(unknown)),
+        by_size=[ReviewSizeBand(band=band, **_review_stats(items, unknown_by_band[band]).model_dump())
+                 for band, items in by_band.items()],
         coverage=coverage, unknown_reasons=sorted(reasons),
     )
 

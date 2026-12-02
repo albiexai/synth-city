@@ -66,7 +66,7 @@ const EMPTY_REVIEW_STATS: SnapshotReviewStats = {
 }
 const REVIEWS: SnapshotReviews = {
   overall: {
-    items: 3, rounds: { '0': 1, '1': 1, '2': 0, '3+': 1 }, median_rounds: 1,
+    items: 3, unknown_items: 1, rounds: { '0': 1, '1': 1, '2': 0, '3+': 1 }, median_rounds: 1,
     first_pass_accepted: 1, first_pass_rate: 1 / 3, causes: [{ cause: null, count: 2 }],
   },
   by_size: [
@@ -75,10 +75,10 @@ const REVIEWS: SnapshotReviews = {
     { ...EMPTY_REVIEW_STATS, band: '101-400' },
     { ...EMPTY_REVIEW_STATS, band: 'over-400', items: 1, rounds: { ...EMPTY_REVIEW_STATS.rounds, '3+': 1 },
       median_rounds: 3, first_pass_rate: 0, causes: [{ cause: null, count: 2 }] },
-    { ...EMPTY_REVIEW_STATS, band: 'unknown', items: 1, rounds: { ...EMPTY_REVIEW_STATS.rounds, '0': 1 },
+    { ...EMPTY_REVIEW_STATS, band: 'unknown', items: 1, unknown_items: 1, rounds: { ...EMPTY_REVIEW_STATS.rounds, '0': 1 },
       median_rounds: 0, first_pass_rate: 0 },
   ],
-  coverage: 'full', unknown_reasons: [],
+  coverage: 'partial', unknown_reasons: ['attempt_unproven'],
 }
 
 // #1571 part 4: the per-check CI detail has its own page. This snapshot has one required check, named like a bottleneck stage.
@@ -143,7 +143,7 @@ test('@active Copy evidence copies the text that the card shows, and the setting
   expect(copied[0]).toContain('Review rounds and first-pass acceptance')
   expect(copied[0]).toContain('Overall · n = 3 · 0 rounds = 1, 1 rounds = 1, 2 rounds = 0, 3+ rounds = 1')
   expect(copied[0]).toContain('First pass 1 of 3 (33.3%) · Blocking causes Cause not recorded (2)')
-  expect(copied[0]).toContain('Unknown · n = 1')
+  expect(copied[0]).toMatch(/Unknown · n = 1[^\n]*Unknown review evidence 1/)
   await expect(card).toContainText('4 h 12 min · 27% of waiting and process time · 14 items')
   await expect(card.getByRole('link', { name: /settings/i })).toHaveAttribute('href', '/teams/9')
 })
@@ -781,7 +781,10 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
     await expect(reviews).toBeHidden()
     await summary.focus()
     await page.keyboard.press('Enter')
-    await expect(reviews.getByRole('row').filter({ hasText: 'Overall' })).toContainText('1 of 3 (33.3%)')
+    const overall = reviews.getByRole('row').filter({ hasText: 'Overall' })
+    await expect(overall).toContainText('1 of 3 (33.3%)')
+    await expect(reviews.getByRole('columnheader', { name: 'Unknown review evidence' })).toBeVisible()
+    await expect(overall.getByRole('cell').nth(1)).toHaveText('1')
     await expect(reviews.getByRole('row').filter({ hasText: 'Over 400' })).toContainText('Cause not recorded · 2')
     await expect(reviews.getByRole('row').filter({ hasText: 'Unknown' }).getByRole('cell').first()).toHaveText('1')
     expect(await page.locator('main').evaluate(element => element.scrollWidth)).toBeLessThanOrEqual(

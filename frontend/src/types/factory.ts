@@ -641,6 +641,7 @@ export type SnapshotReviewRound = "0" | "1" | "2" | "3+";
 export type SnapshotReviewBand = "0-100" | "101-400" | "over-400" | "unknown";
 export type SnapshotReviewStats = {
   items: number;
+  unknown_items?: number;
   rounds: Record<SnapshotReviewRound, number>;
   median_rounds: number | null;
   first_pass_accepted: number;

@@ -56,7 +56,7 @@ export function reviewEvidence(reviews: SnapshotReviews): string {
   const row = (label: string, stats: SnapshotReviewStats) => {
     const rounds = REVIEW_ROUNDS.map((round) => `${round} rounds = ${stats.rounds[round]}`).join(", ");
     const causes = stats.causes.map(({ cause, count }) => `${reviewCause(cause)} (${count})`).join(", ") || "None";
-    return `${label} · n = ${stats.items} · ${rounds} · Median ${stats.median_rounds ?? "unavailable"} · First pass ${reviewFirstPass(stats)} · Blocking causes ${causes}`;
+    return `${label} · n = ${stats.items} · ${rounds} · Median ${stats.median_rounds ?? "unavailable"} · First pass ${reviewFirstPass(stats)} · Blocking causes ${causes} · Unknown review evidence ${stats.unknown_items ?? 0}`;
   };
   const coverage = [reviews.coverage, ...reviews.unknown_reasons.map((reason) => reason.replaceAll("_", " "))];
   return ["Review rounds and first-pass acceptance", row("Overall", reviews.overall),

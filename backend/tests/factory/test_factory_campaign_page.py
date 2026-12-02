@@ -371,6 +371,51 @@ async def test_recompute_adds_review_rounds_by_size_without_moving_the_cutoff(db
     assert bands["unknown"]["rounds"]["0"] == 1
 
 
+async def test_review_rounds_exclude_members_with_unknown_review_evidence(db, world):
+    campaign = await _campaign(db, world)
+    twin_scope = TeamGithubScope(preset_id=world.team, repo_owner="O", repo_name="A1",
+                                 repo_path="/twin", enabled=True)
+    launch = AgentTeamLaunch(preset_id=world.team, plan_hash="fixture-1869-unknown")
+    db.add_all([twin_scope, launch])
+    await db.flush()
+    overlap = await db.get(GithubWorkItem, world.items[("a1", 1)])
+    no_attempt = await db.get(GithubWorkItem, world.items[("a1", 2)])
+    unbound = await db.get(GithubWorkItem, world.items[("a2", 3)])
+    twin = GithubWorkItem(scope_id=twin_scope.id, issue_number=1, issue_title="Twin",
+                          issue_url="https://example.test/twin", github_updated_at=START, dispatch_status="pending")
+    known = GithubWorkItem(scope_id=world.scopes["a2"], issue_number=4, issue_title="Known",
+                           issue_url="https://example.test/known", github_updated_at=START, dispatch_status="pending")
+    db.add_all([twin, known])
+    await db.flush()
+    for item, nonce in ((overlap, "overlap"), (twin, "twin"), (unbound, "bound"), (known, "known")):
+        await _dispatch(db, item, launch.id, START, current_nonce=nonce)
+    recorded_at = START + timedelta(hours=1)
+    for item, nonce, head, at, status, ended in (
+        (overlap, "overlap", "a", recorded_at, "active", None),
+        (no_attempt, "missing", "b", recorded_at, "active", None),
+        (unbound, "unrelated", "c", CUTOFF, "active", None),
+        (known, "known", "d", recorded_at, "active", None),
+        (known, "unrelated", "e", recorded_at, "withdrawn", CUTOFF),
+        (known, "unrelated", "f", CUTOFF + timedelta(seconds=1), "active", None),
+    ):
+        db.add(GithubHeadReview(work_item_id=item.id, dispatch_nonce=nonce, pr_number=40 + item.issue_number,
+                                head_sha=head * 40, reviewer_member_id=57, verdict="accepted",
+                                summary="fixture review", evidence_url="https://example.test/review",
+                                created_at=at, status=status, ended_at=ended))
+    await db.commit()
+    github = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 2)],
+                                  "a2": [_issue("a2", 3), _issue("a2", 4)]})
+    reviews = (await snapshots.build_snapshot(db, campaign, github, as_of=CUTOFF)).reviews
+    overall = reviews.overall
+    assert overall.items == 1
+    assert overall.unknown_items == 3
+    assert overall.rounds == {"0": 0, "1": 1, "2": 0, "3+": 0}
+    assert (overall.median_rounds, overall.first_pass_accepted, overall.first_pass_rate) == (1, 1, 1)
+    assert {"no_attempt_recorded", "ambiguous_tracking", "attempt_unproven"} <= set(reviews.unknown_reasons)
+    by_size = {row.band: (row.items, row.unknown_items) for row in reviews.by_size}
+    assert by_size == {"0-100": (0, 0), "101-400": (0, 0), "over-400": (0, 0), "unknown": (1, 3)}
+
+
 @pytest.mark.parametrize("cutoff", [None, "unreadable"])
 async def test_recompute_needs_a_readable_original_cutoff(db, world, client, monkeypatch, cutoff):
     monkeypatch.setattr(settings, "operator_token", OPERATOR_KEY)

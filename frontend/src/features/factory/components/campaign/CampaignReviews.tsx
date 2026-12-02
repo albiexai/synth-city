@@ -15,7 +15,8 @@ export function CampaignReviews({ reviews }: { reviews?: SnapshotReviews | null 
       <div className="space-y-2 py-2">
         <p className="text-xs text-muted-foreground">
           One round per reviewed pull request head. First pass counts items whose first reviewed head was accepted
-          without a blocking verdict. <Coverage coverage={reviews.coverage} />
+          without a blocking verdict. Items with unknown review evidence are excluded from n.
+          {" "}<Coverage coverage={reviews.coverage} />
           {reviews.unknown_reasons.length > 0 && ` · ${reasonsText(reviews.unknown_reasons)}`}
         </p>
         <div className="max-w-full overflow-x-auto rounded-sm" role="region" aria-label="Review table scroll area" tabIndex={0}>
@@ -24,6 +25,7 @@ export function CampaignReviews({ reviews }: { reviews?: SnapshotReviews | null 
               <tr className="border-b align-bottom">
                 <th scope="col" className="p-2 whitespace-nowrap">Changed lines</th>
                 <th scope="col" className="p-2">n</th>
+                <th scope="col" className="p-2">Unknown review evidence</th>
                 {REVIEW_ROUNDS.map((round) => <th scope="col" className="p-2" key={round}>{round}</th>)}
                 <th scope="col" className="p-2">Median</th>
                 <th scope="col" className="p-2 whitespace-nowrap">First-pass acceptance</th>
@@ -35,6 +37,7 @@ export function CampaignReviews({ reviews }: { reviews?: SnapshotReviews | null 
                 <tr className="border-b align-top last:border-b-0" key={row.label}>
                   <th scope="row" className="p-2 font-medium whitespace-nowrap">{row.label}</th>
                   <td className="p-2">{row.items}</td>
+                  <td className="p-2">{row.unknown_items ?? 0}</td>
                   {REVIEW_ROUNDS.map((round) => <td className="p-2" key={round}>{row.rounds[round]}</td>)}
                   <td className="p-2">{row.median_rounds ?? "Unavailable"}</td>
                   <td className="p-2 whitespace-nowrap">{reviewFirstPass(row)}</td>
