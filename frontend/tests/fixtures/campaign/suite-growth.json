@@ -27,15 +27,15 @@
       "change": 1317,
       "change_percent": 30.206422018348626,
       "first_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 552.0,
+       "p85_seconds": 600.0,
+       "n": 20,
        "unknown": 0
       },
       "last_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 756.0,
+       "p85_seconds": 840.0,
+       "n": 18,
        "unknown": 0
       }
      },
@@ -59,15 +59,15 @@
       "change": 287,
       "change_percent": 24.11764705882353,
       "first_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 180.0,
+       "p85_seconds": 220.0,
+       "n": 15,
        "unknown": 0
       },
       "last_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 190.0,
+       "p85_seconds": 230.0,
+       "n": 14,
        "unknown": 0
       }
      },
@@ -91,16 +91,16 @@
       "change": 58,
       "change_percent": 27.61904761904762,
       "first_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 420.0,
+       "p85_seconds": 480.0,
+       "n": 12,
        "unknown": 0
       },
       "last_two_days": {
        "median_seconds": null,
        "p85_seconds": null,
        "n": 0,
-       "unknown": 0
+       "unknown": 3
       }
      }
     ],
@@ -151,41 +151,41 @@
         "merge_sha": "49facf32e6bd3b3966d398cafe4acec2b382ae25",
         "previous_base_sha": "96bd88b29be15d8b5a89b2c8827c75064af2d28d",
         "net_tests": 64,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1422",
         "merge_sha": "e099942bdf1ff7b989f6c2d29ab5f3c7afc3cf3b",
         "previous_base_sha": "36817c456d2ece5260148176f717e64829a5ef51",
         "net_tests": 48,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1421",
         "merge_sha": "f70cbc7514f5ba9a8c623df644b0cd17b5a8c52c",
         "previous_base_sha": "b9aeccc4368d8d24414688bfc72bbd7dcc080683",
         "net_tests": 41,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1420",
         "merge_sha": "394979be6a284e8309bd17a63145aaa77ac2905b",
         "previous_base_sha": "a2238f7c5b187148bfb847e82c40b0dd13389e76",
         "net_tests": 37,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1419",
         "merge_sha": "e45ce3679364a9b71122f77963e5f1930be2242b",
         "previous_base_sha": "8eb17fe33a27853c8ef41aaf80902e3ab394cfec",
         "net_tests": 33,
-        "changed_lines": null
+        "changed_lines": 40
        }
       ],
-      "net_tests_per_100_lines": null,
+      "net_tests_per_100_lines": 11.814516129032258,
       "known_pulls": 124,
       "expected_pulls": 124,
-      "pulls_with_changed_lines": 0
+      "pulls_with_changed_lines": 124
      }
     ],
     "daily": [],
@@ -239,41 +239,41 @@
       "merge_sha": "49facf32e6bd3b3966d398cafe4acec2b382ae25",
       "previous_base_sha": "96bd88b29be15d8b5a89b2c8827c75064af2d28d",
       "net_tests": 64,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1422",
       "merge_sha": "e099942bdf1ff7b989f6c2d29ab5f3c7afc3cf3b",
       "previous_base_sha": "36817c456d2ece5260148176f717e64829a5ef51",
       "net_tests": 48,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1421",
       "merge_sha": "f70cbc7514f5ba9a8c623df644b0cd17b5a8c52c",
       "previous_base_sha": "b9aeccc4368d8d24414688bfc72bbd7dcc080683",
       "net_tests": 41,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1420",
       "merge_sha": "394979be6a284e8309bd17a63145aaa77ac2905b",
       "previous_base_sha": "a2238f7c5b187148bfb847e82c40b0dd13389e76",
       "net_tests": 37,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1419",
       "merge_sha": "e45ce3679364a9b71122f77963e5f1930be2242b",
       "previous_base_sha": "8eb17fe33a27853c8ef41aaf80902e3ab394cfec",
       "net_tests": 33,
-      "changed_lines": null
+      "changed_lines": 40
      }
     ],
-    "net_tests_per_100_lines": null,
+    "net_tests_per_100_lines": 11.814516129032258,
     "known_pulls": 124,
     "expected_pulls": 124,
-    "pulls_with_changed_lines": 0
+    "pulls_with_changed_lines": 124
    }
   ],
   "daily": [],
@@ -310,15 +310,15 @@
       "change": 340,
       "change_percent": 18.88888888888889,
       "first_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 95.0,
+       "p85_seconds": 120.0,
+       "n": 8,
        "unknown": 0
       },
       "last_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 130.0,
+       "p85_seconds": 170.0,
+       "n": 9,
        "unknown": 0
       }
      }
@@ -360,34 +360,34 @@
         "merge_sha": "44bc56c98c9569fab39c737cf3d932b449fd41df",
         "previous_base_sha": "863fd7a5cee3b0274eb70328e5c8835f4c37447c",
         "net_tests": 12,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/acme/robot-native/pull/64",
         "merge_sha": "e942a27842327815ce6fc3dbc0b730dcdeab9c7b",
         "previous_base_sha": "5c503fe37b2e74cc7a7319cc87bc1622e1846de1",
         "net_tests": 4,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/acme/robot-native/pull/63",
         "merge_sha": "244632595033127cecee986fe7ea0b1ba37577e6",
         "previous_base_sha": "0211e44e1f29b2772e474d2509da6da6b0236abf",
         "net_tests": 3,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/acme/robot-native/pull/62",
         "merge_sha": "b81fce45171b4d2ad5dfa10ac675e48b3c6b5b18",
         "previous_base_sha": "ab5089a20749d9693df81a75396865d0af0f806b",
         "net_tests": 2,
-        "changed_lines": null
+        "changed_lines": 40
        }
       ],
-      "net_tests_per_100_lines": null,
+      "net_tests_per_100_lines": 8.75,
       "known_pulls": 6,
       "expected_pulls": 6,
-      "pulls_with_changed_lines": 0
+      "pulls_with_changed_lines": 6
      },
      {
       "unit": "test_definitions",
@@ -441,34 +441,34 @@
       "merge_sha": "44bc56c98c9569fab39c737cf3d932b449fd41df",
       "previous_base_sha": "863fd7a5cee3b0274eb70328e5c8835f4c37447c",
       "net_tests": 12,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/acme/robot-native/pull/64",
       "merge_sha": "e942a27842327815ce6fc3dbc0b730dcdeab9c7b",
       "previous_base_sha": "5c503fe37b2e74cc7a7319cc87bc1622e1846de1",
       "net_tests": 4,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/acme/robot-native/pull/63",
       "merge_sha": "244632595033127cecee986fe7ea0b1ba37577e6",
       "previous_base_sha": "0211e44e1f29b2772e474d2509da6da6b0236abf",
       "net_tests": 3,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/acme/robot-native/pull/62",
       "merge_sha": "b81fce45171b4d2ad5dfa10ac675e48b3c6b5b18",
       "previous_base_sha": "ab5089a20749d9693df81a75396865d0af0f806b",
       "net_tests": 2,
-      "changed_lines": null
+      "changed_lines": 40
      }
     ],
-    "net_tests_per_100_lines": null,
+    "net_tests_per_100_lines": 8.75,
     "known_pulls": 6,
     "expected_pulls": 6,
-    "pulls_with_changed_lines": 0
+    "pulls_with_changed_lines": 6
    },
    {
     "unit": "test_definitions",
@@ -515,15 +515,15 @@
       "change": 1317,
       "change_percent": 30.206422018348626,
       "first_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 552.0,
+       "p85_seconds": 600.0,
+       "n": 20,
        "unknown": 0
       },
       "last_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 756.0,
+       "p85_seconds": 840.0,
+       "n": 18,
        "unknown": 0
       }
      },
@@ -547,15 +547,15 @@
       "change": 287,
       "change_percent": 24.11764705882353,
       "first_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 180.0,
+       "p85_seconds": 220.0,
+       "n": 15,
        "unknown": 0
       },
       "last_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 190.0,
+       "p85_seconds": 230.0,
+       "n": 14,
        "unknown": 0
       }
      },
@@ -579,16 +579,16 @@
       "change": 58,
       "change_percent": 27.61904761904762,
       "first_two_days": {
-       "median_seconds": null,
-       "p85_seconds": null,
-       "n": 0,
+       "median_seconds": 420.0,
+       "p85_seconds": 480.0,
+       "n": 12,
        "unknown": 0
       },
       "last_two_days": {
        "median_seconds": null,
        "p85_seconds": null,
        "n": 0,
-       "unknown": 0
+       "unknown": 3
       }
      }
     ],
@@ -639,41 +639,41 @@
         "merge_sha": "49facf32e6bd3b3966d398cafe4acec2b382ae25",
         "previous_base_sha": "96bd88b29be15d8b5a89b2c8827c75064af2d28d",
         "net_tests": 64,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1422",
         "merge_sha": "e099942bdf1ff7b989f6c2d29ab5f3c7afc3cf3b",
         "previous_base_sha": "36817c456d2ece5260148176f717e64829a5ef51",
         "net_tests": 48,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1421",
         "merge_sha": "f70cbc7514f5ba9a8c623df644b0cd17b5a8c52c",
         "previous_base_sha": "b9aeccc4368d8d24414688bfc72bbd7dcc080683",
         "net_tests": 41,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1420",
         "merge_sha": "394979be6a284e8309bd17a63145aaa77ac2905b",
         "previous_base_sha": "a2238f7c5b187148bfb847e82c40b0dd13389e76",
         "net_tests": 37,
-        "changed_lines": null
+        "changed_lines": 40
        },
        {
         "url": "https://github.com/albiexai/synth-city/pull/1419",
         "merge_sha": "e45ce3679364a9b71122f77963e5f1930be2242b",
         "previous_base_sha": "8eb17fe33a27853c8ef41aaf80902e3ab394cfec",
         "net_tests": 33,
-        "changed_lines": null
+        "changed_lines": 40
        }
       ],
-      "net_tests_per_100_lines": null,
+      "net_tests_per_100_lines": 11.814516129032258,
       "known_pulls": 124,
       "expected_pulls": 124,
-      "pulls_with_changed_lines": 0
+      "pulls_with_changed_lines": 124
      }
     ],
     "daily": [],
@@ -761,41 +761,41 @@
       "merge_sha": "49facf32e6bd3b3966d398cafe4acec2b382ae25",
       "previous_base_sha": "96bd88b29be15d8b5a89b2c8827c75064af2d28d",
       "net_tests": 64,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1422",
       "merge_sha": "e099942bdf1ff7b989f6c2d29ab5f3c7afc3cf3b",
       "previous_base_sha": "36817c456d2ece5260148176f717e64829a5ef51",
       "net_tests": 48,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1421",
       "merge_sha": "f70cbc7514f5ba9a8c623df644b0cd17b5a8c52c",
       "previous_base_sha": "b9aeccc4368d8d24414688bfc72bbd7dcc080683",
       "net_tests": 41,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1420",
       "merge_sha": "394979be6a284e8309bd17a63145aaa77ac2905b",
       "previous_base_sha": "a2238f7c5b187148bfb847e82c40b0dd13389e76",
       "net_tests": 37,
-      "changed_lines": null
+      "changed_lines": 40
      },
      {
       "url": "https://github.com/albiexai/synth-city/pull/1419",
       "merge_sha": "e45ce3679364a9b71122f77963e5f1930be2242b",
       "previous_base_sha": "8eb17fe33a27853c8ef41aaf80902e3ab394cfec",
       "net_tests": 33,
-      "changed_lines": null
+      "changed_lines": 40
      }
     ],
-    "net_tests_per_100_lines": null,
+    "net_tests_per_100_lines": 11.814516129032258,
     "known_pulls": 124,
     "expected_pulls": 128,
-    "pulls_with_changed_lines": 0
+    "pulls_with_changed_lines": 124
    }
   ],
   "daily": [],

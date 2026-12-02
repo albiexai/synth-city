@@ -145,8 +145,9 @@ const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab 
   <div className={show === "all" || show === name ? "flex min-w-0 flex-col gap-6" : "hidden"} data-tab={name}>{children}</div>
 );
 
-function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, ciPage, tab = "all", asks, atTop }: {
+function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, version, ciPage, tab = "all", asks, atTop }: {
   snapshot: CampaignSnapshot; diagnosis: ReactNode; lessons?: ReactNode; repositoryView?: boolean; teamId?: number;
+  version?: number | null; // the snapshot version: 1 is the freeze, a later one a Director's recomputation (#1889)
   ciPage?: string; // where the per-check CI detail is (#1571 part 4); none for a pinned snapshot
   tab?: CampaignTab | "all"; asks?: ReactNode;
   atTop?: ReactNode; // the Finish prompt and the finishing status: the first section of Overview (#1571 section table)
@@ -172,7 +173,7 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
         {!repositoryView && <CampaignDesignReviews reviews={snapshot.design_reviews} notes={snapshot.design_review_notes} />}
         <CampaignCI ci={snapshot.ci} detail={ciPage} />
         {/* A pinned snapshot has no page of its own: its recorded detail follows the summary, from the pinned snapshot. */}
-        {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline team={teamId ?? null} />}
+        {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline team={teamId ?? null} version={version ?? null} reviews={snapshot.reviews ?? null} />}
         <CampaignFriction friction={snapshot.friction} />
         {asks}
       </Panel>
@@ -255,7 +256,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
       ) : (
         <>
           <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"} />
-          <SnapshotSections tab={tab} atTop={finishing} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id}
+          <SnapshotSections tab={tab} atTop={finishing} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id} version={data.snapshot_version}
             asks={around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
             verifiers={around.ask?.verifiers} />}
             ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}
@@ -330,7 +331,7 @@ function PinnedCampaignPage({ campaignId, version }: { campaignId: string; versi
             }}>Retry</Button>}
           </div>
         ) : (
-          <SnapshotSections snapshot={current.snapshot}
+          <SnapshotSections snapshot={current.snapshot} version={current.snapshot_version}
             diagnosis={<Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />}
             lessons={current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />} />
         )}

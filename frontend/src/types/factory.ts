@@ -489,6 +489,8 @@ export type SnapshotCI = {
 // #1580 part 4a: the growth of each repository's test suites from the campaign start to its end.
 export type SuiteCountUnit = "test_cases" | "test_definitions";
 export type SuiteCount = { value: number; unit: SuiteCountUnit; source: "report" | "check_output" | "source"; sha: string };
+// #1889: the CI time of a suite job in the first or the last two days of the campaign. Only runs with tests count.
+export type RuntimeSummary = { median_seconds: number | null; p85_seconds: number | null; n: number; unknown: number };
 export type SuiteGrowth = {
   name: string;
   workflow: string;
@@ -498,6 +500,8 @@ export type SuiteGrowth = {
   end: SuiteCount | null;
   change: number | null;
   change_percent: number | null;
+  first_two_days?: RuntimeSummary; // absent in a snapshot from before #1859 part 4b
+  last_two_days?: RuntimeSummary;
 };
 export type SuiteGrowthTotal = {
   unit: SuiteCountUnit;
@@ -516,6 +520,7 @@ export type PullGrowthSummary = {
   top: PullGrowth[];
   known_pulls: number;
   expected_pulls: number;
+  net_tests_per_100_lines?: number | null;
 };
 export type RepositoryGrowth = {
   repository: string;

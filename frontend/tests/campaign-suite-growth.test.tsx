@@ -3,7 +3,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CampaignCIDetail } from "../src/features/factory/components/campaign/CampaignCI";
 import { resetFactoryReads } from "../src/features/factory/reads";
-import type { SnapshotCI } from "../src/types/factory";
+import type { SnapshotCI, SnapshotReviews } from "../src/types/factory";
 import page from "./fixtures/campaign/v44-campaign-page.json";
 import growth from "./fixtures/campaign/suite-growth.json";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
@@ -14,7 +14,8 @@ import { fixtureFetch, jsonResponse } from "./helpers/factory";
 const row = (scope_id: number, team: number) => ({ scope_id, github: { owner: "acme", name: "docs-site" }, team: { id: team, name: `team ${team}` } });
 const other = { scope_id: 5, github: { owner: "acme", name: "other" }, team: { id: 1, name: "team 1" } };
 type Scope = ReturnType<typeof row>;
-const render4a = (suite_growth: unknown, pages: Record<string, { repositories: Scope[]; next_cursor: string | null }> = { "": { repositories: [row(21, 2)], next_cursor: null } }, team: number | null = 2) => {
+const render4a = (suite_growth: unknown, pages: Record<string, { repositories: Scope[]; next_cursor: string | null }> = { "": { repositories: [row(21, 2)], next_cursor: null } }, team: number | null = 2,
+  extra: { version?: number | null; reviews?: SnapshotReviews | null } = {}) => {
   fixtureFetch((path, query) => {
     if (path !== "factory/repositories") return jsonResponse({});
     const page = pages[query.get("cursor") ?? ""];
@@ -23,7 +24,7 @@ const render4a = (suite_growth: unknown, pages: Record<string, { repositories: S
     return jsonResponse({ repositories: rows, next_cursor: page.next_cursor, has_more: page.next_cursor !== null });
   });
   const ci = { ...page.snapshot.ci, suite_growth } as unknown as SnapshotCI;
-  render(<MemoryRouter><CampaignCIDetail ci={ci} team={team} /></MemoryRouter>);
+  render(<MemoryRouter><CampaignCIDetail ci={ci} team={team} version={extra.version} reviews={extra.reviews} /></MemoryRouter>);
   return screen.getByRole("region", { name: "Test growth" });
 };
 
@@ -53,7 +54,7 @@ describe("the test growth of the CI page", () => {
     expect(repository).toHaveTextContent("Start 4,360 test definitions");
     expect(repository).toHaveTextContent("counted from source");
     expect(repository).toHaveTextContent("End Unknown");
-    expect(repository).not.toHaveTextContent("→");
+    expect(repository).not.toHaveTextContent("4,360 →");
   });
 
   it.each([
@@ -70,5 +71,46 @@ describe("the test growth of the CI page", () => {
       expect(within(repository).queryByRole("link")).toBeNull();
     }
     expect(repository).not.toHaveTextContent(/\d/);
+  });
+
+  // #1889 (#1580 part 4b-i): the CI time of each suite, the value line and the recompute marker.
+  const rounds = (median: number | null) => ({ overall: { items: 40, rounds: { "0": 20, "1": 12, "2": 6, "3+": 2 }, median_rounds: median, first_pass_accepted: 20,
+    first_pass_rate: 0.5, causes: [] }, by_size: [], coverage: "full", unknown_reasons: [] }) as SnapshotReviews;
+
+  it("shows each suite's CI time in the first and the last two days with the number of runs, and Unknown when no run had tests", () => {
+    const repository = within(render4a(growth.synth_city)).getByRole("group", { name: "albiexai/synth-city" });
+    const [backend, , e2e] = within(repository).getAllByRole("listitem").filter((item) => item.querySelector("h5"));
+    expect(backend).toHaveTextContent("CI time in minutes: median 9.2 → 12.6 · p85 10.0 → 14.0 · runs 20 → 18");
+    expect(e2e).toHaveTextContent("CI time in minutes: median 7.0 → Unknown · p85 8.0 → Unknown · runs 12 → 0");
+    expect(repository).toHaveTextContent("Only runs with at least one test count");
+  });
+
+  it.each([
+    ["with review rounds", rounds(1), "median 1 review round per item"],
+    ["without review rounds", null, "review rounds per item: Unknown"],
+  ])("shows net tests per 100 changed lines beside the review rounds, %s", (_name, reviews, text) => {
+    const section = render4a(growth.synth_city, undefined, 2, { reviews });
+    const value = within(section).getByRole("group", { name: "Growth against value" });
+    expect(value).toHaveTextContent("11.8 net test definitions per 100 changed lines");
+    expect(value).toHaveTextContent(new RegExp(text, "i"));
+  });
+
+  it.each([
+    [1, "Measured when the snapshot was frozen (version 1)."],
+    [3, "From the Director's recomputation (version 3)."],
+    [undefined, null],
+  ])("says whether the figures come from a freeze or a recomputation: version %s", (version, text) => {
+    const section = render4a(growth.synth_city, undefined, 2, { version });
+    const marker = within(section).queryByTestId("suite-growth-source");
+    if (text) expect(marker).toHaveTextContent(text);
+    else expect(marker).toBeNull();
+  });
+
+  it("renders a snapshot from before the runtime fields as before: sizes, no CI time line", () => {
+    const old = structuredClone(growth.synth_city);
+    for (const suite of old.repositories[0].suites as Record<string, unknown>[]) { delete suite.first_two_days; delete suite.last_two_days; }
+    const repository = within(render4a(old)).getByRole("group", { name: "albiexai/synth-city" });
+    expect(repository).toHaveTextContent("4,360 → 5,677 test definitions");
+    expect(repository).not.toHaveTextContent("CI time");
   });
 });
