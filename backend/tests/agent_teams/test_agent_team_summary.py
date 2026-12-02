@@ -8,13 +8,14 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubBacklogCoordination, GithubOwnerObservationPause,
+    GithubWorkItem, GithubWorkspace,
     MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.models.github_work_progress_schemas import GithubPublicationObservation, GithubWorkProgressResponse, GithubWorkRemainingView
@@ -479,6 +480,131 @@ async def test_request_arriving_during_the_summary_invalidates_quiet_coverage(db
     assert not result.coverage_complete
     assert [row.code for row in result.coverage_reason] == ["source_changed"]
     assert result.waiting_input is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_work_item_summary_stays_complete_during_unrelated_progress_writes(db, monkeypatch):
+    await db.execute(text("PRAGMA journal_mode=WAL"))
+    await db.commit()
+    team, _, (target, other) = await seed(db, ("dispatched", "dispatched"))
+    member = await bind_quiet_summary_member(db, team, monkeypatch, reason="native_event_stale")
+    target_id, other_id, member_id = target.id, other.id, member.id
+    writer_sessions = async_sessionmaker(db.bind)
+    writes = []
+
+    async def write_progress(stage):
+        async with writer_sessions() as writer:
+            await writer.execute(update(GithubWorkItem).where(GithubWorkItem.id == other_id)
+                                 .values(updated_at=datetime.utcnow()))
+            if stage == "campaign":
+                request = request_for(member_id)
+                request.payload = {"work_item_id": other_id}
+                writer.add(request)
+            await writer.commit()
+        writes.append(stage)
+
+    async def read_progress(db, item_id):
+        await write_progress("progress")
+        return progress(item_id)
+
+    native_inputs = activity._team_inputs
+
+    async def read_native(db, preset_id, max_rows=None, identity=None):
+        result = await native_inputs(db, preset_id, max_rows, identity=identity)
+        if identity is not None:
+            await write_progress("baseline")
+        return result
+
+    def idle(slot_id, provider, session_id, bindings, duplicate, now, *, provenance=None):
+        return AgentActivityObservation(slot_id=slot_id, state="idle", reason="turn_completed", observed_at=now)
+
+    class WritingCampaign:
+        async def summary(self, db, preset_id, actions, **kwargs):
+            await write_progress("campaign")
+            return await agent_team_campaign_service.summary(db, preset_id, actions, **kwargs)
+
+    monkeypatch.setattr(activity, "_team_inputs", read_native)
+    monkeypatch.setattr(activity, "_observe", idle)
+    summary, reads = service(monkeypatch, {target_id: read_progress}, campaign=WritingCampaign())
+    result = await summary.for_work_item(db, team.id, target_id)
+    assert result.coverage_complete, result.coverage_reason
+    assert result.supervisor_observation.unanswered_requests.complete
+    assert reads.calls == [target_id]
+    assert writes == ["baseline", "progress", "campaign"]
+
+    full = await summary.summary(db, team.id)
+    assert not full.coverage_complete
+    assert any(reason.code == "source_changed" for reason in full.coverage_reason)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_work_item_summary_retries_only_within_the_scoped_source_limit(db, monkeypatch, persistent):
+    team, _, (target,) = await seed(db)
+    item_id = target.id
+    writes = 0
+
+    async def read_progress(db, item_id):
+        nonlocal writes
+        if not writes or persistent:
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
+                             .values(updated_at=datetime.utcnow()))
+            await db.commit()
+            writes += 1
+        return progress(item_id)
+
+    summary, reads = service(monkeypatch, {item_id: read_progress})
+    result = await summary.for_work_item(db, team.id, item_id)
+    assert result.coverage_complete is not persistent
+    assert reads.calls == [item_id] * (3 if persistent else 2)
+    assert [(reason.code, reason.work_item_id) for reason in result.coverage_reason] == (
+        [("source_changed", item_id)] if persistent else [])
+    assert result.supervisor_observation.unanswered_requests.reason == ("fence_changed" if persistent else None)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["hold", "pause", "dispatch_action", "leader_assessment"])
+async def test_work_item_summary_fails_closed_on_a_late_team_decision_gate(db, monkeypatch, gate):
+    team, scope, (target, other) = await seed(db, ("dispatched", "dispatched"))
+    target_id, other_id, scope_id = target.id, other.id, scope.id
+    hold = None
+
+    class DecisionCampaign:
+        async def summary(self, db, preset_id, actions, **kwargs):
+            nonlocal hold
+            result = await agent_team_campaign_service.summary(db, preset_id, actions, **kwargs)
+            if gate == "hold":
+                hold = "hold"
+            elif gate == "leader_assessment":
+                db.add(GithubBacklogCoordination(scope_id=scope_id, enabled=True, assessment_revision=1))
+            elif gate == "dispatch_action":
+                item = await db.get(GithubWorkItem, other_id)
+                item.dispatch_status = "awaiting_human_review"
+                item.pr_number = 7
+            else:
+                item = await db.get(GithubWorkItem, other_id)
+                item.dispatch_status = "escalated"
+                item.escalation_reason = "owner_observation_pause"
+                now = datetime.utcnow()
+                db.add(GithubOwnerObservationPause(work_item_id=other_id, wait_key="fixture",
+                    authority_sha256="fixture", status="paused", deadline=now, paused_at=now,
+                    resume_deadline=now + timedelta(minutes=15)))
+            await db.commit()
+            return result
+
+    attention = Attention() if gate == "pause" else InspectionAttention()
+    summary, reads = service(monkeypatch, attention=attention, campaign=DecisionCampaign())
+    monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: hold)
+    result = await summary.for_work_item(db, team.id, target_id)
+    assert not result.coverage_complete
+    assert reads.calls == [target_id]
+    assert [(reason.code, reason.work_item_id) for reason in result.coverage_reason] == [("source_changed", None)]
+    assert result.hold_code == hold
+    assert result.waiting_input is None
+    assert result.supervisor_observation.unanswered_requests.reason == "fence_changed"
 
 
 @pytest.mark.invariant

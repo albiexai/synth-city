@@ -121,6 +121,38 @@ def ids(view):
     return [item.request_id for item in view.items]
 
 
+@pytest.mark.asyncio
+async def test_work_item_request_view_keeps_linked_and_unbound_requests(db):
+    team, (sender, recipient, other_recipient) = await make_team(db)
+    target, other = 101, 102
+    own = await add_request(db, sender, recipient, payload={"work_item_id": target})
+    unbound = await add_request(db, sender, recipient, kind="handoff")
+    legacy = await add_request(db, sender, recipient, payload={"work_item_id": str(other)})
+    unrelated = await add_request(db, sender, other_recipient, payload={"work_item_id": other})
+    await db.commit()
+    own_id = own.id
+    own_ids = {own.id, unbound.id, legacy.id}
+    unrelated_id = unrelated.id
+    team_id = team.id
+    native_states = states((sender, recipient, other_recipient))
+    stall = MailRequestStallService()
+    observed = await stall.observe(db, team_id, now=datetime.now(timezone.utc),
+        native_states=native_states, native_ok=True, work_item_id=target)
+    assert observed.complete
+    assert set(ids(observed)) == own_ids
+    full = await observe(db, await db.get(AgentTeamPreset, team_id), native_states)
+    assert full.complete
+    assert set(ids(full)) == own_ids | {unrelated_id}
+
+    initial_fence = await stall.request_fence(db, team_id, target)
+    await add_reply(db, other_recipient, unrelated_id)
+    await db.commit()
+    assert await stall.request_fence(db, team_id, target) == initial_fence
+    await add_reply(db, recipient, own_id)
+    await db.commit()
+    assert await stall.request_fence(db, team_id, target) != initial_fence
+
+
 # --- threshold and recipient state -----------------------------------------------------------
 
 @pytest.mark.asyncio
