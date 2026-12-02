@@ -16,11 +16,14 @@ from datetime import UTC, datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, literal, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.models.database import FactoryAuditEvent, FactoryContextKey
 
 if TYPE_CHECKING:
+    from app.models.database import AgentTeamSlot
     from app.services.github_pr_size import PullLineSize
 
 # Allowlisted value keys for before/after snapshots. Values outside this
@@ -28,6 +31,7 @@ if TYPE_CHECKING:
 SAFE_VALUE_FIELDS = {
     "status", "dispatch_status", "attempt_phase", "enabled", "autonomy_enabled", "dispatch_paused",
     "reminder_count", "reminder_cap", "lease_held_seconds",
+    "slot_model", "slot_member_id",
     "leader_slot_id", "owner_slot_id", "owner_member_id", "approval_round",
     "approval_round_count", "retry_count", "diagnostic_retry_count",
     "delivery_outcome", "completion_kind", "action_outcome", "provider",
@@ -1089,6 +1093,57 @@ async def record_event(
     db.add(event)
     await db.flush()
     return event
+
+
+SLOT_CHANGE_KIND = "slot_change"
+SLOT_CHANGE_FIELDS = ("slot_model", "provider", "slot_member_id")
+_SLOT_CHANGE_COVERAGE = "slot_change_recording_started"
+_SLOT_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+#-]{0,255}")
+
+
+async def record_slot_change(
+    db: AsyncSession,
+    slot: AgentTeamSlot,
+    *,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    source: str,
+    actor: dict[str, Any],
+) -> None:
+    changed = [key for key in SLOT_CHANGE_FIELDS if key in before and key in after and before[key] != after[key]]
+    if not changed:
+        return
+
+    def project(values: dict[str, Any]) -> dict[str, Any]:
+        result = {key: values[key] for key in changed}
+        model = result.get("slot_model")
+        if model is not None and (not isinstance(model, str) or not _SLOT_MODEL_ID.fullmatch(model)):
+            result["slot_model"] = None
+        return result
+
+    await record_event(
+        db, event_kind=SLOT_CHANGE_KIND, source=source, occurred_at=datetime.utcnow(),
+        actor=actor, action_outcome="applied", team_preset_id=slot.preset_id, team_slot_id=slot.id,
+        context_snapshot={"original_slot_id": slot.id, "slot_created_at": slot.created_at.isoformat()},
+        before_values=project(before), after_values=project(after),
+    )
+
+
+async def install_slot_change_coverage(conn: AsyncConnection, *, installed_at: datetime | None = None) -> None:
+    """Install the independent start of slot history without importing previous configuration."""
+    table = FactoryAuditEvent.__table__
+    marker = _naive(installed_at) if installed_at is not None else datetime.utcnow()
+    insert = postgres_insert if conn.dialect.name == "postgresql" else sqlite_insert
+    await conn.execute(insert(table).values(
+        occurred_at=marker, recorded_at=marker, event_kind=_SLOT_CHANGE_COVERAGE,
+        source="factory_audit_service.install_slot_change_coverage", actor_kind="system", action_outcome="applied",
+        replay_key=_SLOT_CHANGE_COVERAGE,
+    ).on_conflict_do_nothing(index_elements=[table.c.replay_key]))
+
+
+async def slot_change_recording_start(db: AsyncSession) -> datetime | None:
+    return await db.scalar(select(FactoryAuditEvent.occurred_at).where(
+        FactoryAuditEvent.replay_key == _SLOT_CHANGE_COVERAGE))
 
 
 async def record_observation(db: AsyncSession, **fields: Any) -> FactoryAuditEvent | None:

@@ -38,7 +38,8 @@ logger = logging.getLogger(__name__)
 
 PENDING, CREATED, NONE = "pending", "created", "none"
 SOURCE = "campaign_upgrade_service.resolve_pending"
-RECORDED_MEASURES = ("check_runs", "merge_path", "rate_limit_windows", "pull_request_facts", "decision_waits")
+RECORDED_MEASURES = ("check_runs", "merge_path", "rate_limit_windows", "pull_request_facts", "decision_waits",
+                     "slot_changes")
 _READ_ERRORS = (GithubClientResponseError, httpx.HTTPError)
 
 
@@ -209,6 +210,7 @@ async def recorded_coverage(db, campaign: Campaign) -> tuple[MeasureCoverage, ..
             GithubRateLimitHistoryCoverage.id == 1)),
         "pull_request_facts": upgraded,
         "decision_waits": upgraded,
+        "slot_changes": await audit.slot_change_recording_start(db),
     }
     began = audit._naive(campaign.started_at)
     result = []

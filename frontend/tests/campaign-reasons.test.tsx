@@ -95,6 +95,11 @@ describe('campaign reason codes', () => {
     expect(container).toHaveTextContent('no attempt is recorded for the item')
     expect(container).toHaveTextContent('slot changes are not recorded yet')
     cleanup()
+    const { container: recordedSize } = render(<CampaignSize size={{
+      ...size, model_changes: 2, harness_changes: 0, member_changes: 1, changes_reason: null,
+    } as never} />)
+    expect(recordedSize).toHaveTextContent('2 model · 0 harness · 1 member · team-wide')
+    cleanup()
     const flow = { merges: 2, unknown_merges: 0, coverage: 'partial', marker_coverage: 'full', unknown_reasons: ['merge_time_not_recorded'],
       weeks: [], days: [], markers: [], paused: [] }
     const snapshot = { flow, started_at: '2026-11-26T08:00:00', as_of: '2026-11-28T14:20:00' } as unknown as CampaignSnapshot
