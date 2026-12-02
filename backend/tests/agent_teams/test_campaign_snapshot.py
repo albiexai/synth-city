@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from contextlib import asynccontextmanager
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import func, select, text
@@ -31,12 +33,16 @@ from app.models.database import (
     MailTeamMember,
     TeamGithubScope,
 )
+from app.models.repository_test_suites import RepositoryTestSuite
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
+from app.services import campaign_suite_metrics_service as suite_metrics
 from app.services import factory_audit_service as audit
 from app.services.factory_metrics_service import build_metrics_window
 from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.github_rate_limit_history import _active_writers
+from app.services.repository_test_evidence import RepositoryTestEvidence
+from app.services.repository_test_reports import SuiteCounts
 from tests.agent_teams.test_campaign_record import (  # noqa: F401  (fixtures)
     FakeGithub,
     _issue,
@@ -1753,3 +1759,294 @@ def _case_only_a_wait_for_a_decision_counts_as_a_decision_wait(stage, counted):
     from types import SimpleNamespace
     assert snapshots._is_decision_wait(SimpleNamespace(group="waiting", stage=stage)) is counted
     assert snapshots._is_decision_wait(SimpleNamespace(group="process", stage=stage)) is False
+
+
+def _suite_time(at):
+    return at.replace(tzinfo=UTC).isoformat()
+
+
+def _suite_commit(sha, at, *parents):
+    return {"sha": sha, "commit": {"committer": {"date": _suite_time(at)}},
+            "parents": [{"sha": parent} for parent in parents]}
+
+
+class _SuiteHistory(FakeGithub):
+    def __init__(self):
+        super().__init__(labelled=_client().labelled)
+        self.cutoff = T0 + timedelta(days=5)
+        self.tip, self.merge, self.base, self.side = (character * 40 for character in "abcd")
+        self.merge_time = self.cutoff - timedelta(hours=8)
+        self.history = [
+            _suite_commit(self.tip, self.cutoff + timedelta(hours=1), self.merge),
+            _suite_commit(self.merge, self.merge_time, self.base, self.side),
+            _suite_commit(self.side, self.cutoff - timedelta(days=2), self.base),
+            _suite_commit(self.base, T0 - timedelta(hours=2)),
+        ]
+        self.push_queries = []
+        self.pull_numbers = {42}
+        self.linked_checks = {104: (self.side, 200)}
+        self.workflow_path = ".github/workflows/build.yml"
+        self.push_runs = [
+            (100, T0 - timedelta(hours=1), self.base, self.workflow_path),
+            (101, T0 + timedelta(hours=1), self.base, self.workflow_path),
+            (102, self.merge_time + timedelta(hours=1), self.merge, self.workflow_path),
+            (103, self.cutoff + timedelta(hours=2), self.tip, self.workflow_path),
+        ]
+
+    @asynccontextmanager
+    async def test_evidence_session(self):
+        yield self
+
+    async def get_ref(self, owner, repo, branch, *, token):
+        assert (owner, repo, branch) == ("o", "a1", "release/historical")
+        return {"ref": f"refs/heads/{branch}", "object": {"type": "commit", "sha": self.tip}}
+
+    async def read_suite_commit_page(self, owner, repo, head_sha, *, token):
+        assert (owner, repo, head_sha) == ("o", "a1", self.tip)
+        return self.history
+
+    async def read_test_evidence_object(self, endpoint, *, token, params=None):
+        if endpoint.startswith("/repos/o/a1/pulls/"):
+            number = int(endpoint.rsplit("/", 1)[1])
+            assert number in self.pull_numbers
+            return {"number": number, "merged": True, "merged_at": _suite_time(self.merge_time),
+                    "merge_commit_sha": self.merge, "commits": 2, "additions": 75, "deletions": 25,
+                    "base": {"ref": "release/historical", "sha": self.side, "repo": {"full_name": "o/a1"}}}
+        if endpoint.startswith("/repos/o/a1/check-runs/"):
+            check_id = int(endpoint.rsplit("/", 1)[1])
+            sha, run_id = self.linked_checks[check_id]
+            return {"id": check_id, "head_sha": sha, "name": "unit", "status": "completed",
+                    "app": {"id": ACTIONS_APP_ID, "slug": "github-actions"},
+                    "details_url": f"https://github.com/o/a1/actions/runs/{run_id}/job/{check_id}"}
+        assert endpoint == "/repos/o/a1/actions/runs"
+        assert params["branch"] == "release/historical" and params["event"] == "push"
+        assert params["status"] == "completed" and params["page"] == 1
+        self.push_queries.append(params)
+        lower, upper = [datetime.fromisoformat(value) for value in params["created"].split("..")]
+        runs = []
+        for identity, at, sha, workflow_path in self.push_runs:
+            if lower <= at.replace(tzinfo=UTC) <= upper:
+                runs.append({"id": identity, "run_attempt": 1, "head_sha": sha, "created_at": _suite_time(at),
+                             "name": "Build", "path": workflow_path, "event": "push",
+                             "head_branch": "release/historical", "status": "completed",
+                             "repository": {"full_name": "o/a1"}})
+        return {"workflow_runs": runs, "total_count": len(runs)}
+
+
+async def test_suite_growth_resolves_first_parent_anchors_at_the_historical_cutoff():
+    client = _SuiteHistory()
+    history = await suite_metrics._first_parent_history(client, "o", "a1", "release/historical", T0, None)
+    assert [commit.sha for commit in history] == [client.tip, client.merge, client.base]
+    assert suite_metrics._anchor(history, T0).sha == client.base
+    assert suite_metrics._anchor(history, client.cutoff).sha == client.merge
+    assert suite_metrics._anchor(history, T0 - timedelta(days=1)) is None
+    pull = await suite_metrics._read_pull(client, "o/a1", 42, T0, client.cutoff, None)
+    assert pull.base_sha == client.side
+    assert suite_metrics._previous_base(pull, {commit.sha: commit for commit in history}, client.cutoff) == client.base
+    one_parent = suite_metrics._Commit(client.merge, client.merge_time, (client.base,))
+    assert suite_metrics._previous_base(pull, {client.merge: one_parent}, client.cutoff) is None
+    assert await suite_metrics._read_pull(client, "o/a1", 42, client.merge_time + timedelta(seconds=1),
+                                          client.cutoff, None) is None
+    assert await suite_metrics._read_pull(client, "o/a1", 42, T0, client.merge_time - timedelta(seconds=1), None) is None
+
+    client.history[1] = _suite_commit(client.merge, client.cutoff + timedelta(hours=2), client.base, client.side)
+    skewed = await suite_metrics._first_parent_history(client, "o", "a1", "release/historical", T0, None)
+    assert skewed == []
+
+
+async def _suite_review_result(client, names):
+    scope = SimpleNamespace(
+        repo_owner="o", repo_name="a1", base_ref="origin/release/historical", github_auth_mode="ambient",
+        delivery_policy={},
+        test_suites=[{"name": name, "workflow": "Build", "job": name,
+                      "detector": "pytest", "source_globs": ["tests/test_*.py"]} for name in names],
+    )
+    merges = {("o/a1", number): (f"o/a1/pull/{number}", client.merge_time) for number in client.pull_numbers}
+    growth = await suite_metrics.collect_campaign_suite_growth(
+        client, ["o/a1"], {"o/a1": [scope]}, merges, [], 0, T0, client.cutoff, membership_complete=True,
+    )
+    return growth.repositories[0]
+
+
+async def test_suite_growth_keeps_missing_and_incompatible_counts_explicit(monkeypatch):
+    before, after = "a" * 40, "b" * 40
+    reported = suite_metrics.SuiteCount(value=12, unit="test_cases", source="report", sha=before)
+    old = suite_metrics.SuiteCount(value=0, unit="test_definitions", source="source", sha=before)
+    new = suite_metrics.SuiteCount(value=20, unit="test_definitions", source="source", sha=after)
+    measured = {before: [(T0, reported)]}
+    assert suite_metrics._count_pair(measured, {after: new}, before, after, T0, AS_OF) == (reported, new)
+    assert suite_metrics._count_pair(measured, {before: old, after: new}, before, after, T0, AS_OF) == (old, new)
+    assert suite_metrics._count_pair({}, {}, before, after, T0, AS_OF) == (None, None)
+    assert suite_metrics._size_totals([old, None])[1].model_dump() == {
+        "unit": "test_definitions", "value": 0, "known_suites": 1, "expected_suites": 2,
+    }
+    daily = suite_metrics._size_totals([old, reported, None])
+    assert [(row.unit, row.value, row.known_suites, row.expected_suites) for row in daily] == [
+        ("test_cases", 12, 1, 3), ("test_definitions", 0, 1, 3),
+    ]
+    end_report = suite_metrics.SuiteCount(value=35, unit="test_cases", source="check_output", sha=after)
+    suites = [suite_metrics.SuiteGrowth(
+        name=name, workflow="Build", job=name, required=False, start=start, end=end,
+        first_two_days=suite_metrics.RuntimeSummary(), last_two_days=suite_metrics.RuntimeSummary(),
+    ) for name, start, end in [("cases", reported, end_report), ("definitions", old, new), ("mixed", reported, new)]]
+    totals = suite_metrics._growth_totals(suites)
+    assert [(row.unit, row.start, row.end, row.change, row.known_suites, row.expected_suites) for row in totals] == [
+        ("test_cases", 12, 35, 23, 1, 3), ("test_definitions", 0, 20, 20, 1, 3),
+    ]
+    unknown = suite_metrics._pull_summary({}, 2)[0]
+    assert (unknown.bands, unknown.median, unknown.known_pulls, unknown.expected_pulls) == (None, None, 0, 2)
+
+    async def evidence(reader, owner, repo, suite, sha, *, token, run_id=None, run_attempt=None, source_cache=None):
+        source, count, started = "unknown", None, None
+        if run_id is None:
+            if suite.name == "definitions" or suite.name == "mixed" and sha == reader.merge:
+                source, count = "source", 5 if sha == reader.base else 15
+        elif suite.name == "cases" or suite.name == "mixed" and sha == reader.base:
+            source, count = "report", 6 if sha == reader.base else 30
+            started = next(at for identity, at, _, _ in reader.push_runs if identity == run_id).replace(tzinfo=UTC)
+        return RepositoryTestEvidence(
+            "o/a1", suite.workflow, suite.job, sha, source, SuiteCounts(count) if count is not None else None,
+            job_seconds=30 if started else None, job_started_at=started,
+            job_completed_at=started + timedelta(seconds=30) if started else None,
+        )
+
+    monkeypatch.setattr(suite_metrics, "observe_repository_test_evidence", evidence)
+    for names in [("mixed",), ("cases", "absent"), ("cases", "definitions")]:
+        row = await _suite_review_result(_SuiteHistory(), names)
+        assert [(pull.known_pulls, pull.expected_pulls, pull.bands) for pull in row.pulls] == [(0, 1, None)] * 2, names
+        if names == ("mixed",):
+            suite = row.suites[0]
+            assert (suite.start.unit, suite.end.unit, suite.change) == ("test_cases", "test_definitions", None)
+
+    client = _SuiteHistory()
+    row = await _suite_review_result(client, ("cases",))
+    assert row.pulls[0].known_pulls == 1
+    client.pull_numbers.add(43)
+    row = await _suite_review_result(client, ("cases",))
+    assert [(pull.known_pulls, pull.expected_pulls) for pull in row.pulls] == [(0, 2)] * 2
+    assert "previous_merge_base_unknown" in row.unknown_reasons
+
+    client = _SuiteHistory()
+    client.push_runs.append((106, client.merge_time + timedelta(hours=2), client.merge, ".github/workflows/other.yml"))
+    row = await _suite_review_result(client, ("cases",))
+    assert "workflow_name_ambiguous" in row.unknown_reasons
+    assert (row.suites[0].start, row.suites[0].end, row.suites[0].last_two_days.n) == (None, None, 0)
+
+
+async def test_suite_runtime_excludes_zero_and_source_counts(monkeypatch):
+    at = T0 + timedelta(hours=1)
+    sha = "a" * 40
+    rows = []
+    positive = [("report", 3, seconds) for seconds in (10, 20, 30, 40, 50, 60, 70)]
+    for identity, (source, value, seconds) in enumerate(
+        [*positive, ("check_output", 12, 120), ("report", 0, 999), ("source", 200, None)], 1,
+    ):
+        run = suite_metrics._Run(identity, 1, sha, at, "Build", ".github/workflows/build.yml")
+        rows.append((run, RepositoryTestEvidence("o/a1", "Build", "unit", sha, source, SuiteCounts(value),
+                                                job_seconds=seconds, job_started_at=at.replace(tzinfo=UTC))))
+    assert suite_metrics._runtime(rows, T0, AS_OF).model_dump() == {
+        "median_seconds": 45, "p85_seconds": 70, "n": 8, "unknown": 1,
+    }
+    assert suite_metrics._runtime(rows, T0, at, end_exclusive=True).n == 0
+
+    async def crosses_cutoff(*args, **kwargs):
+        return RepositoryTestEvidence(
+            "o/a1", "Build", "unit", sha, "report", SuiteCounts(15), job_seconds=120,
+            job_started_at=(AS_OF - timedelta(minutes=1)).replace(tzinfo=UTC),
+            job_completed_at=(AS_OF + timedelta(minutes=1)).replace(tzinfo=UTC),
+        )
+
+    monkeypatch.setattr(suite_metrics, "observe_repository_test_evidence", crosses_cutoff)
+    scope = SimpleNamespace(repo_owner="o", repo_name="a1")
+    suite = RepositoryTestSuite(name="unit", workflow="Build", job="unit")
+    run = suite_metrics._Run(12, 1, sha, AS_OF - timedelta(minutes=1), "Build", ".github/workflows/build.yml")
+    assert await suite_metrics._observe_run(_SuiteHistory(), scope, suite, run, AS_OF, None) is None
+
+
+async def test_suite_growth_bands_use_net_counts_and_link_the_top_five():
+    pulls = [suite_metrics.PullGrowth(url=f"https://github.com/o/a1/pull/{i}", merge_sha="a" * 40,
+                                     previous_base_sha="b" * 40, net_tests=count, changed_lines=100)
+             for i, count in enumerate((-2, 0, 1, 5, 6, 20, 21, 51), 1)]
+    summary = suite_metrics._pull_summary({"test_cases": pulls}, 9)[0]
+    assert summary.bands == {"below 0": 1, "0": 1, "1–5": 2, "6–20": 2, "over 20": 2}
+    assert summary.median == 5.5
+    assert [pull.url.rsplit("/", 1)[1] for pull in summary.top] == ["8", "7", "6", "5", "4"]
+    assert summary.net_tests_per_100_lines == 12.75
+    assert (summary.known_pulls, summary.expected_pulls, summary.pulls_with_changed_lines) == (8, 9, 8)
+
+
+async def test_frozen_snapshot_adds_suite_growth_and_retains_original_payload(db, world, monkeypatch):
+    client = _SuiteHistory()
+    check_line_at = client.merge_time + timedelta(hours=2)
+    late_pull_at = client.merge_time + timedelta(hours=3)
+    client.push_runs.append((106, check_line_at, client.merge, client.workflow_path))
+    client.linked_checks[105] = (client.merge, 201)
+    scope = await db.get(TeamGithubScope, world.scopes["a1"])
+    scope.created_at = T0 - timedelta(days=1)
+    scope.base_ref = "origin/release/current"
+    scope.test_suites = [{"name": name, "workflow": "Build", "job": name} for name in ("unit", "optional")]
+    scope.delivery_policy = {"required_checks": [{"name": "unit"}]}
+    unconfigured = await db.get(TeamGithubScope, world.scopes["a2"])
+    unconfigured.created_at = scope.created_at
+    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+    await _record_merge_fixture(db, world.items[("a1", 2)], observed_at=client.merge_time,
+                                fact_time=client.merge_time, artifact="o/a1/pull/42")
+    for check_id, started in ((104, 7200), (105, int((late_pull_at - T0).total_seconds()))):
+        check = _ci_run(world, check_id, pr=42, head=client.linked_checks[check_id][0], name="unit", started=started,
+                        completed=started + 45, workflow=client.workflow_path)
+        check.workflow_name = "Build"
+        check.run_attempt = 1
+        db.add(check)
+    await db.commit()
+
+    async def observe(reader, owner, repo, suite, sha, *, token, run_id, run_attempt):
+        assert reader is client and (owner, repo, run_attempt) == ("o", "a1", 1)
+        count, seconds, started = {
+            100: (6, 30, T0 - timedelta(hours=1)), 101: (0, None, T0 + timedelta(hours=1)),
+            102: (30, 45, client.merge_time + timedelta(hours=1)),
+            106: (90, 45, check_line_at),
+            200: (12, 20, T0 + timedelta(hours=2)),
+            201: (80, 45, late_pull_at),
+        }[run_id]
+        if suite.name == "optional":
+            count, seconds = 2, 480
+        check_id = {200: 104, 201: 105}.get(run_id)
+        return RepositoryTestEvidence(
+            "o/a1", "Build", suite.job, sha, "check_output" if run_id == 106 else "report", SuiteCounts(count),
+            job_seconds=seconds, job_id=check_id, check_run_id=check_id,
+            job_started_at=started.replace(tzinfo=UTC),
+            job_completed_at=(started + timedelta(seconds=seconds or 1)).replace(tzinfo=UTC),
+        )
+
+    monkeypatch.setattr(suite_metrics, "observe_repository_test_evidence", observe)
+    assert (await snapshots.build_snapshot(db, campaign, client)).ci.suite_growth is None
+    first = await snapshots.freeze(db, campaign, client, actor=OPERATOR, as_of=client.cutoff)
+    growth = first.ci.suite_growth
+    row, missing = growth.repositories
+    assert (row.branch, row.start_sha, row.end_sha) == ("release/historical", client.base, client.merge)
+    assert missing.unknown_reasons == ["suites_not_configured"]
+    suite, optional = row.suites
+    assert (suite.start.value, suite.end.value, suite.change, suite.change_percent) == (6, 30, 24, 400)
+    assert suite.end.source == "report"
+    assert (suite.first_two_days.n, suite.first_two_days.median_seconds) == (1, 20)
+    assert (suite.last_two_days.n, suite.last_two_days.median_seconds) == (3, 45)
+    assert suite.required and not optional.required
+    assert optional.last_two_days.median_seconds == 480
+    assert growth.pulls[0].bands["over 20"] == 1
+    assert growth.pulls[0].top[0].previous_base_sha == client.base
+    slowest = growth.daily[-1].slowest_required_suite
+    assert (slowest.suite, slowest.median_seconds) == ("unit", 45)
+    assert row.daily[-1].suite_counts["unit"] == suite.end
+    assert (growth.repositories_with_counts, growth.expected_repositories) == (1, 2)
+    assert client.push_queries
+
+    frozen = await snapshots._first(db, campaign.id)
+    old_payload = {**frozen.payload, "ci": dict(frozen.payload["ci"])}
+    old_payload["ci"].pop("suite_growth")
+    assert snapshots.metrics_digest(frozen.payload) == snapshots.metrics_digest(old_payload)
+    frozen.payload = old_payload
+    await db.commit()  # represent a version frozen before suite growth existed
+    assert snapshots.Snapshot.model_validate(old_payload).ci.suite_growth is None
+    recomputed = await snapshots.recompute(db, campaign, client, actor=OPERATOR, observed_at=client.cutoff)
+    assert recomputed.ci.suite_growth == growth
+    assert (await snapshots._first(db, campaign.id)).payload == old_payload

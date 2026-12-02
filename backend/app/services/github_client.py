@@ -746,10 +746,30 @@ class GithubClient:
         return bytes(body)
 
     async def read_test_evidence_object(
-        self, endpoint: str, *, token: str, max_bytes: int = 2 * 1024 * 1024,
+        self, endpoint: str, *, token: str | None, max_bytes: int = 2 * 1024 * 1024,
         params: dict[str, int | str] | None = None,
     ) -> dict:
         """Read a bounded JSON object from the indicated GitHub repository endpoint."""
+        value = await self._read_test_evidence_json(endpoint, token, max_bytes, params)
+        if not isinstance(value, dict):
+            raise GithubClientResponseError("GitHub test evidence is not an object")
+        return value
+
+    async def read_suite_commit_page(
+        self, owner: str, repo: str, head_sha: str, *, token: str | None,
+    ) -> list[dict]:
+        """Read one bounded history page anchored to an exact commit SHA."""
+        sha = self._git_sha(head_sha, "suite history head")
+        endpoint = f"/repos/{owner}/{repo}/commits"
+        value = await self._read_test_evidence_json(endpoint, token, 4 * 1024 * 1024, {"sha": sha, "per_page": 100})
+        if (not isinstance(value, list) or not 1 <= len(value) <= 100
+                or any(not isinstance(commit, dict) for commit in value)):
+            raise GithubClientResponseError("GitHub suite history page is invalid")
+        return value
+
+    async def _read_test_evidence_json(
+        self, endpoint: str, token: str | None, max_bytes: int, params: dict[str, int | str] | None,
+    ) -> object:
         self._test_evidence_path(endpoint)
         client = self._client()
         try:
@@ -761,10 +781,7 @@ class GithubClient:
                 response.raise_for_status()
                 self._require_expected_response(response, endpoint=endpoint, label="test evidence")
                 body = await self._read_bounded_test_bytes(response, max_bytes)
-            value = json.loads(body)
-            if not isinstance(value, dict):
-                raise GithubClientResponseError("GitHub test evidence is not an object")
-            return value
+            return json.loads(body)
         except (ValueError, RecursionError):
             raise GithubClientResponseError("Invalid JSON in GitHub test evidence") from None
         finally:
