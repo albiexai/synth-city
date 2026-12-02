@@ -15,6 +15,7 @@ type AgentPane struct {
 	Pane, Name, Team, Provider, Target                    string
 	TeamID, SlotID                                        int64
 	Model, Effort, Platform, Subscription, MetadataSource string
+	Activity                                              PaneActivity
 }
 
 // AgentPanes discovers current tmux panes, not persisted mail sessions or work bindings.
@@ -34,9 +35,10 @@ func (c *Client) AgentPanes(ctx context.Context, team int64) ([]AgentPane, error
 			Team         string `json:"team_preset_name"`
 			Session      string `json:"session_name"`
 			Provider     string
-			ProviderName string      `json:"provider_display_name"`
-			Target       string      `json:"tmux_target"`
-			Launch       *paneLaunch `json:"launch_metadata"`
+			ProviderName string       `json:"provider_display_name"`
+			Target       string       `json:"tmux_target"`
+			Launch       *paneLaunch  `json:"launch_metadata"`
+			Activity     PaneActivity `json:"agent_status"`
 		}
 	}
 	if json.Unmarshal(raw, &response) != nil || response.Sessions == nil {
@@ -52,7 +54,7 @@ func (c *Client) AgentPanes(ctx context.Context, team int64) ([]AgentPane, error
 		seen[s.Pane] = true
 		p := AgentPane{Pane: s.Pane, TeamID: s.TeamID, SlotID: s.SlotID,
 			Name: paneLabel(s.Slot, s.Role, s.Session, s.Pane), Team: paneLabel(s.Team),
-			Provider: paneLabel(s.ProviderName, s.Provider), Target: s.Target}
+			Provider: paneLabel(s.ProviderName, s.Provider), Target: s.Target, Activity: s.Activity}
 		if p.Team == "" && s.TeamID > 0 {
 			p.Team = fmt.Sprintf("Team %d", s.TeamID)
 		}

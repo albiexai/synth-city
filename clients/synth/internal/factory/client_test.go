@@ -254,7 +254,7 @@ func TestRejectMalformedObservations(t *testing.T) {
 	list := fixture(t, "active")
 	for name, body := range map[string][]byte{"schema": bytes.Replace(list, []byte(`"schema_version": 1`), []byte(`"schema_version": 2`), 1), "shape": []byte(`{"schema_version":1,"items":null}`), "missing title": bytes.Replace(list, []byte(`"issue_title"`), []byte(`"wrong_title"`), 1), "trailing": append(bytes.Clone(list), 'x')} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := decodePage(body); !errors.Is(err, ErrSchema) {
+			if _, err := decodePage(body, ""); !errors.Is(err, ErrSchema) {
 				t.Errorf("got %v", err)
 			}
 		})

@@ -33,11 +33,14 @@ Without a command, open the live workboard. A terminal is required for watch.
 Work list returns one page; pass its next cursor with the same filters to continue.
 Work show and watch work take a Factory work item ID, not a GitHub issue number.
 On the workboard, press / and enter a GitHub issue number to search across pages within your filters.
+Press s on the workboard to cycle updated, status (attention first), and priority (1 first, unreported last).
+Press n on the workboard for Needs you. Enter opens the selected work item or agent list.
 Press p for active campaign progress by team, or r in that view to refresh.
 Press v to hide or show Observed Changes. Hidden changes are still recorded.
 Press i on a work item to read its GitHub description, then c for comments.
 Press o to open the issue in your browser, or y to copy its URL to your clipboard.
 Press m to choose an agent's tmux pane. Enter watches read-only; Ctrl-] returns to the agent list.
+The agent list shows observed activity; v previews the selected pane without attaching.
 Agent settings labeled "At launch" describe that pane's launch; "Slot config" shows the current team
 configuration. Neither confirms in-session changes. Unreported subscription plans are not inferred.
 To type into the pane, set SYNTH_CITY_OPERATOR_TOKEN and press w instead of Enter.

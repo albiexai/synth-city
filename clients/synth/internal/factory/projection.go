@@ -24,6 +24,7 @@ type projection struct {
 	Item struct {
 		ID          int64
 		IssueNumber int64   `json:"issue_number"`
+		Priority    int     `json:"dispatch_priority"`
 		Title       *string `json:"issue_title"`
 		Status      *string `json:"dispatch_status"`
 	}
@@ -57,6 +58,9 @@ func (p projection) work() (Work, error) {
 		return Work{}, fmt.Errorf("%w: invalid work projection", ErrSchema)
 	}
 	w := Work{ID: p.Item.ID, Title: Plain(*p.Item.Title), Category: p.Category, Team: Plain(*p.Team.Name), TeamID: p.Team.ID, Repository: Plain(*p.Repository.Name), Status: Plain(*p.Item.Status), Session: Plain(*p.Session.State)}
+	if p.Item.Priority > 0 && p.Item.Priority <= 9999 {
+		w.Priority = p.Item.Priority
+	}
 	if ref := p.Repository.GitHub; githubissue.ValidRef(ref.Owner, ref.Name, p.Item.IssueNumber) {
 		w.GitHubOwner, w.GitHubRepo, w.IssueNumber = ref.Owner, ref.Name, p.Item.IssueNumber
 	}
@@ -88,9 +92,10 @@ func (e envelope) validate() error {
 	return nil
 }
 
-func decodePage(raw json.RawMessage) (Page, error) {
+func decodePage(raw json.RawMessage, sort string) (Page, error) {
 	var r struct {
 		envelope
+		Filters    struct{ Sort string }
 		Total      *int
 		Counts     map[string]*int
 		HasMore    *bool   `json:"has_more"`
@@ -102,6 +107,9 @@ func decodePage(raw json.RawMessage) (Page, error) {
 	}
 	if err := r.validate(); err != nil {
 		return Page{}, err
+	}
+	if sort != "" && r.Filters.Sort != sort {
+		return Page{}, ErrSortUnsupported
 	}
 	if r.Total == nil || *r.Total < len(r.Items) || r.Items == nil || r.HasMore == nil || *r.HasMore != (r.NextCursor != nil && *r.NextCursor != "") {
 		return Page{}, fmt.Errorf("%w: invalid list envelope", ErrSchema)

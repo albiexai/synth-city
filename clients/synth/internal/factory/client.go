@@ -22,8 +22,9 @@ const workPath = "/api/v1/factory/work-items"
 const maxResponse = 8 << 20
 
 var (
-	ErrUnavailable = errors.New("cannot reach Factory server")
-	ErrSchema      = errors.New("incompatible Factory response")
+	ErrUnavailable     = errors.New("cannot reach Factory server")
+	ErrSchema          = errors.New("incompatible Factory response")
+	ErrSortUnsupported = errors.New("controller does not support this sort; update the controller or press s for updated order")
 )
 
 type Client struct {
@@ -44,8 +45,8 @@ func (c *Client) Hostname() string {
 }
 
 type Query struct {
-	Team             int64
-	Category, Cursor string
+	Team                   int64
+	Category, Cursor, Sort string
 }
 
 type Team struct {
@@ -88,6 +89,7 @@ type Detail struct {
 
 type Work struct {
 	ID                                                                        int64
+	Priority                                                                  int   // 1..9999; zero means no recorded priority.
 	OwnerSlotID, TeamID                                                       int64 `json:"-"`
 	GitHubOwner, GitHubRepo                                                   string
 	IssueNumber                                                               int64
@@ -192,6 +194,13 @@ func listParams(q Query) (url.Values, error) {
 		}
 		params.Set("category", q.Category)
 	}
+	switch q.Sort {
+	case "", "updated":
+	case "status", "priority":
+		params.Set("sort", q.Sort)
+	default:
+		return nil, errors.New("invalid work sort")
+	}
 	if q.Cursor != "" {
 		params.Set("cursor", q.Cursor)
 	}
@@ -211,7 +220,7 @@ func (c *Client) listPage(ctx context.Context, params url.Values) (Page, error) 
 	if err != nil {
 		return Page{}, err
 	}
-	return decodePage(raw)
+	return decodePage(raw, params.Get("sort"))
 }
 
 // SearchIssue finds every linked GitHub issue with this number in the selected
@@ -220,7 +229,7 @@ func (c *Client) SearchIssue(ctx context.Context, q Query, number int64) ([]Work
 	if number <= 0 {
 		return nil, errors.New("issue number must be positive")
 	}
-	q.Cursor = ""
+	q.Cursor, q.Sort = "", ""
 	params, err := listParams(q)
 	if err != nil {
 		return nil, err

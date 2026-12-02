@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 
 type screen struct {
 	Width, Height                          int
+	Now                                    time.Time
+	inbox                                  *inboxPanel
 	Items                                  []factory.Work
 	Counts                                 map[string]int
 	Total                                  int
@@ -22,9 +25,10 @@ type screen struct {
 	Detail                                 *factory.Work
 	DetailScroll                           int
 	Inspect, Follow, Frozen, Loading, Help bool
-	Category, Status, Note                 string
+	Category, Sort, Status, Note           string
 	Events                                 []string
 	FeedHidden                             bool
+	SortUnsupported                        bool
 	HasNext, HasPrev                       bool
 	CanRecall                              bool
 	TeamLabel                              string
@@ -43,6 +47,8 @@ type reader interface {
 	Campaigns(context.Context, int64) ([]factory.CampaignProgress, error)
 	SearchIssue(context.Context, factory.Query, int64) ([]factory.Work, error)
 	AgentPanes(context.Context, int64) ([]factory.AgentPane, error)
+	Inbox(context.Context, int64) (factory.Inbox, error)
+	PreviewPane(context.Context, factory.AgentPane) (string, error)
 }
 
 type resource int
@@ -114,6 +120,7 @@ type model struct {
 	campaigns            *campaignPanel
 	search               *issueSearch
 	agents               *agentPicker
+	inbox                *inboxPanel
 	openTerminal         func(context.Context, factory.AgentPane, bool) (agentterm.Stream, error)
 	teamName             string
 	host                 string
@@ -212,8 +219,7 @@ func (m *model) compare(before, after factory.Work, now time.Time) {
 }
 
 func (m *model) acceptPage(page factory.Page, now time.Time, compare bool) {
-	// The server sorts newest first. Process simultaneous differences in reverse
-	// order so the newest changed row stays at the head of the feed.
+	// Compare bottom-to-top so the highest displayed changed row leads the feed.
 	if compare {
 		for i := len(page.Items) - 1; i >= 0; i-- {
 			w := page.Items[i]
@@ -253,6 +259,9 @@ func (m *model) apply(msg result, now time.Time) {
 	r.cancel = nil
 	if msg.err != nil {
 		r.err = msg.err
+		if errors.Is(msg.err, factory.ErrSortUnsupported) {
+			return // Changing the order or a manual refresh can retry this request.
+		}
 		// Exponential backoff bounded at one minute (or the configured
 		// interval, if longer). Saturate without overflowing durations.
 		r.delay = max(r.delay, m.interval)
@@ -379,6 +388,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		m.closeCampaigns()
 		m.closeSearch()
 		m.closeAgents()
+		m.closeInbox()
 		for i := range m.reads {
 			m.reads[i].stop()
 		}
@@ -401,6 +411,9 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 	if m.campaigns != nil {
 		return m.campaignKey(key)
 	}
+	if m.inbox != nil && m.inspect == nil {
+		return m.inboxKey(key)
+	}
 	if m.search != nil && m.inspect == nil {
 		return m.searchKey(key)
 	}
@@ -415,6 +428,11 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		return nil
 	}
 	switch key {
+	case "n":
+		if m.inspect == nil {
+			m.inbox = &inboxPanel{team: m.query.Team}
+			return m.readInbox()
+		}
 	case "m":
 		return m.pickAgent()
 	case "/":
@@ -484,11 +502,22 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		if m.inspect != nil {
 			return m.back()
 		}
-	case "c", "[", "]":
+	case "s", "c", "[", "]":
 		if m.inspect != nil {
 			return nil
 		}
 		switch key {
+		case "s":
+			switch {
+			case errors.Is(m.reads[board].err, factory.ErrSortUnsupported), m.query.Sort == "priority":
+				m.query.Sort = ""
+			case m.query.Sort == "status":
+				m.query.Sort = "priority"
+			default:
+				m.query.Sort = "status"
+			}
+			m.pages = nil
+			return m.changePage("", sample{})
 		case "c":
 			next := 0
 			for i, c := range categoryCycle {
@@ -537,6 +566,11 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 	}
 	for i := range m.reads {
 		earliest(m.reads[i].due)
+	}
+	earliest(m.agentExpiry(now))
+	earliest(m.agentRefreshDue())
+	if m.inbox != nil && m.inspect == nil && m.agents == nil {
+		earliest(m.inbox.due)
 	}
 	if m.campaigns != nil {
 		earliest(m.campaigns.due)
@@ -598,6 +632,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveIssue(msg)
 	case commentResult:
 		m.receiveComments(msg)
+	case inboxResult:
+		m.receiveInbox(msg, now)
+	case previewResult:
+		m.receivePreview(msg)
 	case agentResult:
 		m.receiveAgents(msg)
 	case agentDetached:
@@ -633,7 +671,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if p := m.campaigns; p != nil && !p.due.IsZero() && !now.Before(p.due) {
 			campaigns = m.readCampaigns()
 		}
-		cmd = tea.Batch(a, b, campaigns)
+		var inbox tea.Cmd
+		if p := m.inbox; p != nil && m.inspect == nil && m.agents == nil && !p.due.IsZero() && !now.Before(p.due) {
+			inbox = m.readInbox()
+		}
+		var agents tea.Cmd
+		if t := m.agentRefreshDue(); !t.IsZero() && !now.Before(t) {
+			agents = m.refreshAgents()
+		}
+		cmd = tea.Batch(a, b, campaigns, inbox, agents)
 	}
 	return m, tea.Batch(cmd, m.schedule(now))
 }
@@ -679,6 +725,12 @@ func (m *model) screen(now time.Time) screen {
 	s := screen{Width: m.width, Height: m.height, Items: m.page.Items, Counts: m.page.Counts, Total: m.page.Total, Selected: m.selected.work.ID,
 		Inspect: m.inspect != nil, Follow: m.follow, Frozen: m.frozen, Loading: r.cancel != nil, Help: m.help,
 		Category: m.query.Category, Note: m.note, Events: m.events.Entries(), HasNext: m.page.NextCursor != "", HasPrev: len(m.pages) > 0}
+	s.Now = now
+	s.Sort = m.query.Sort
+	s.SortUnsupported = errors.Is(m.reads[board].err, factory.ErrSortUnsupported)
+	if m.inspect == nil {
+		s.inbox = m.inbox
+	}
 	s.Host = m.host
 	s.FeedHidden = m.feedHidden
 	s.CanRecall = m.lastPanel != nil
@@ -715,6 +767,8 @@ func (m *model) screen(now time.Time) screen {
 	}
 	fresh := age(seen, now).String()
 	switch {
+	case errors.Is(r.err, factory.ErrSortUnsupported):
+		s.Status = "Sort unavailable"
 	case r.err != nil:
 		s.Status = "Disconnected · " + fresh + " · " + r.err.Error()
 	case m.frozen:

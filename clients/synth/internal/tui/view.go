@@ -191,6 +191,9 @@ func render(s screen) string {
 	if s.campaigns != nil {
 		return renderCampaigns(s, p)
 	}
+	if s.inbox != nil {
+		return renderInbox(s, p)
+	}
 	if s.search != nil {
 		return renderSearch(s, p)
 	}
@@ -265,6 +268,11 @@ func listRows(s screen, p ink, width, height int) []string {
 	if c := plain(s.Category); c != "" && c != "all" {
 		label = "Work · " + c
 	}
+	order := s.Sort
+	if order == "" {
+		order = "updated"
+	}
+	label += " · " + order + " (s)"
 	if s.HasPrev {
 		label += "   [ prev"
 	}
@@ -278,6 +286,9 @@ func listRows(s screen, p ink, width, height int) []string {
 			if s.Loading {
 				message = "Reading work…"
 			}
+		}
+		if s.SortUnsupported {
+			message = "Update controller for sorting; press s for updated order."
 		}
 		if height == 1 {
 			return []string{p.apply(quiet, message)}
@@ -318,8 +329,14 @@ func listRows(s screen, p ink, width, height int) []string {
 	idWidth = min(idWidth, max(3, width/4))
 	issueWidth = min(issueWidth, max(6, width/4))
 	headers := height >= 5 && width >= 28
-	row := func(mark, id, issue, category, title string, colored bool) string {
+	row := func(mark, id, issue, category, priority, title string, colored bool) string {
 		line := mark + pad(clip(id, idWidth), idWidth) + "  "
+		if s.Sort == "priority" {
+			line += pad(priority, 5) + " "
+		}
+		if s.Sort == "status" && width < 40 {
+			line += category + "  "
+		}
 		if colored && issue != "—" {
 			issue = p.apply(link, issue)
 		}
@@ -338,7 +355,7 @@ func listRows(s screen, p ink, width, height int) []string {
 		return line + clip(title, width-ansi.StringWidth(line))
 	}
 	if headers {
-		rows = append(rows, p.apply(quiet, row("  ", "WORK", "GITHUB", "STATE", "TITLE", false)))
+		rows = append(rows, p.apply(quiet, row("  ", "WORK", "GITHUB", "STATE", "PRIO", "TITLE", false)))
 	}
 	for _, work := range s.Items[start:stop] {
 		selected := work.ID == s.Selected
@@ -357,7 +374,11 @@ func listRows(s screen, p ink, width, height int) []string {
 				issue = "GH" + issue
 			}
 		}
-		text := row(mark, workID(work.ID), issue, plain(work.Category), plain(work.Title), !selected)
+		priority := "—"
+		if s.Sort == "priority" && work.Priority != 0 {
+			priority = strconv.Itoa(work.Priority)
+		}
+		text := row(mark, workID(work.ID), issue, plain(work.Category), priority, plain(work.Title), !selected)
 		if selected && !s.Inspect {
 			text = p.selection(text, width)
 		}
@@ -435,6 +456,9 @@ func detailRows(s screen, p ink, width, height int) ([]string, int) {
 		add("GitHub", ref, link)
 	}
 	add("State", work.Category, stateStyle(work.Category))
+	if work.Priority != 0 {
+		add("Priority", strconv.Itoa(work.Priority), heading)
+	}
 	text := lipgloss.NewStyle()
 	waitInk := text
 	if work.Category == "attention" {
@@ -507,7 +531,7 @@ func keyStrip(s screen, p ink) string {
 	case s.Inspect:
 		hints = []string{"d hide", "i issue", "m agents", feedHint, "p campaigns", "Esc back", "j/k scroll", "o browser", "y copy URL", "a attention"}
 	default:
-		hints = []string{"Enter details", "i issue", "/ find", "m agents", feedHint}
+		hints = []string{"Enter details", "n needs you", "i issue", "/ find", "m agents", feedHint}
 		if s.CanRecall {
 			hints = append(hints, "d recall")
 		}
@@ -550,6 +574,8 @@ func helpRows(s screen, p ink) []string {
 	bind("o", "Open GitHub issue in browser")
 	bind("y", "Copy GitHub issue URL to clipboard")
 	if !s.Follow {
+		bind("n", "Open Needs you for the current team filter")
+		bind("s", "Sort board: updated → status → priority")
 		bind("/", "Search workboard by GitHub issue number")
 		bind("↑/↓  j/k", "Select work · scroll in detail")
 		bind("Enter", "Open details for the selected item")

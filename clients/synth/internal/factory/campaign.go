@@ -32,25 +32,28 @@ type CampaignProgress struct {
 // order. A failed summary remains a row; only roster or cancellation failures
 // prevent returning the other teams' observations.
 func (c *Client) Campaigns(ctx context.Context, teamID int64) ([]CampaignProgress, error) {
+	rows, err := readByTeam(ctx, c, teamID, c.readCampaign)
+	return slices.DeleteFunc(rows, func(r CampaignProgress) bool { return r.Status == "" && r.Err == nil }), err
+}
+
+// Keep team reads bounded and results in roster order, including per-team failures.
+func readByTeam[T any](ctx context.Context, c *Client, teamID int64, read func(context.Context, Team) T) ([]T, error) {
 	if teamID < 0 {
 		return nil, errors.New("team ID must be positive")
 	}
 	if teamID != 0 {
 		// The summary identifies the team by ID, but does not include its name.
-		row := c.readCampaign(ctx, Team{ID: teamID, Name: fmt.Sprintf("Team #%d", teamID)})
+		row := read(ctx, Team{ID: teamID, Name: fmt.Sprintf("Team #%d", teamID)})
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if row.Status == "" && row.Err == nil {
-			return nil, nil
-		}
-		return []CampaignProgress{row}, nil
+		return []T{row}, nil
 	}
 	teams, err := c.Teams(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rows := make([]CampaignProgress, len(teams))
+	rows := make([]T, len(teams))
 	const maxParallel = 4
 	jobs := make(chan int)
 	var wg sync.WaitGroup
@@ -59,7 +62,7 @@ func (c *Client) Campaigns(ctx context.Context, teamID int64) ([]CampaignProgres
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				rows[i] = c.readCampaign(ctx, teams[i])
+				rows[i] = read(ctx, teams[i])
 			}
 		}()
 	}
@@ -76,7 +79,7 @@ submit:
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(rows, func(r CampaignProgress) bool { return r.Status == "" && r.Err == nil }), nil
+	return rows, nil
 }
 
 func (c *Client) readCampaign(ctx context.Context, team Team) CampaignProgress {
