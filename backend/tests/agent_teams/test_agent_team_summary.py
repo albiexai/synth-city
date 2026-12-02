@@ -14,8 +14,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubBacklogCoordination, GithubOwnerObservationPause,
-    GithubWorkItem, GithubWorkspace,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubBacklogCoordination,
+    GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace,
     MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.models.github_work_progress_schemas import GithubPublicationObservation, GithubWorkProgressResponse, GithubWorkRemainingView
@@ -490,6 +490,7 @@ async def test_work_item_summary_stays_complete_during_unrelated_progress_writes
     team, _, (target, other) = await seed(db, ("dispatched", "dispatched"))
     member = await bind_quiet_summary_member(db, team, monkeypatch, reason="native_event_stale")
     target_id, other_id, member_id = target.id, other.id, member.id
+    other_nonce = other.dispatch_nonce
     writer_sessions = async_sessionmaker(db.bind)
     writes = []
 
@@ -501,6 +502,12 @@ async def test_work_item_summary_stays_complete_during_unrelated_progress_writes
                 request = request_for(member_id)
                 request.payload = {"work_item_id": other_id}
                 writer.add(request)
+                await writer.execute(update(GithubApprovalRequest).where(GithubApprovalRequest.work_item_id == other_id,
+                    GithubApprovalRequest.status == "pending").values(status="superseded"))
+                approval_round = writes.count("campaign") + 1
+                writer.add(GithubApprovalRequest(work_item_id=other_id, request_kind="initial_plan",
+                    dispatch_nonce=other_nonce, approval_round=approval_round, owner_member_id=member_id,
+                    leader_member_id=member_id, request_fingerprint=f"unrelated-approval-{approval_round}"))
             await writer.commit()
         writes.append(stage)
 
@@ -540,28 +547,64 @@ async def test_work_item_summary_stays_complete_during_unrelated_progress_writes
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("persistent", [False, True])
-async def test_work_item_summary_retries_only_within_the_scoped_source_limit(db, monkeypatch, persistent):
-    team, _, (target,) = await seed(db)
+@pytest.mark.parametrize("scenario", ["item_once", "item_repeated", "request_repeated", "decision_between_attempts"])
+async def test_work_item_summary_retries_only_within_the_scoped_source_limit(db, monkeypatch, scenario):
+    team, scope, (target,) = await seed(db)
     item_id = target.id
+    scope_id = scope.id
+    recipient_id = None
     writes = 0
+    if scenario == "request_repeated":
+        recipient = MailTeamMember(identity_key="scoped-request-recipient", repo_id="fixture", repo_path="/fixture",
+            repo_name="repo", display_name="Recipient", team_preset_id=team.id, team_slot_id=target.owner_slot_id)
+        db.add(recipient)
+        await db.commit()
+        recipient_id = recipient.id
 
     async def read_progress(db, item_id):
         nonlocal writes
-        if not writes or persistent:
+        if scenario != "request_repeated" and (not writes or scenario == "item_repeated"):
             await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
                              .values(updated_at=datetime.utcnow()))
             await db.commit()
             writes += 1
         return progress(item_id)
 
-    summary, reads = service(monkeypatch, {item_id: read_progress})
+    class RequestDuringPublication:
+        async def summary(self, db, preset_id, actions, **kwargs):
+            result = await agent_team_campaign_service.summary(db, preset_id, actions, **kwargs)
+            # The Mail read has already run, so only the publication fence sees this unanswered request.
+            request = request_for(recipient_id)
+            request.payload = {"work_item_id": item_id}
+            request.created_at = datetime.utcnow() - timedelta(days=1)
+            db.add(request)
+            await db.commit()
+            return result
+
+    campaign = RequestDuringPublication() if scenario == "request_repeated" else None
+    summary, reads = service(monkeypatch, {item_id: read_progress}, campaign=campaign)
+    if scenario == "decision_between_attempts":
+        observe = summary._observe_summary
+
+        async def observe_with_late_decision(*args, **kwargs):
+            result = await observe(*args, **kwargs)
+            if len(reads.calls) == 1:
+                # Both snapshots on the next attempt see the same decision. Compare with the first attempt too.
+                db.add(GithubBacklogCoordination(scope_id=scope_id, enabled=True, assessment_revision=1))
+                await db.commit()
+            return result
+
+        monkeypatch.setattr(summary, "_observe_summary", observe_with_late_decision)
+
     result = await summary.for_work_item(db, team.id, item_id)
-    assert result.coverage_complete is not persistent
-    assert reads.calls == [item_id] * (3 if persistent else 2)
+    complete = scenario == "item_once"
+    repeated = scenario in {"item_repeated", "request_repeated"}
+    changed_item = None if scenario == "decision_between_attempts" else item_id
+    assert result.coverage_complete is complete
+    assert reads.calls == [item_id] * (3 if repeated else 2)
     assert [(reason.code, reason.work_item_id) for reason in result.coverage_reason] == (
-        [("source_changed", item_id)] if persistent else [])
-    assert result.supervisor_observation.unanswered_requests.reason == ("fence_changed" if persistent else None)
+        [] if complete else [("source_changed", changed_item)])
+    assert result.supervisor_observation.unanswered_requests.reason == (None if complete else "fence_changed")
 
 
 @pytest.mark.invariant
