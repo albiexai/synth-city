@@ -10,11 +10,12 @@ import pytest_asyncio
 from sqlalchemy import select
 
 from app import main
-from app.models.database import AgentTeamPreset, MailAgentSession, MailMessage
+from app.models.database import AgentTeamPreset, MailAgentSession, MailMessage, OperationsFinding
 from app.services import campaign_ask_service as asks
 from app.services import campaign_finish_service as finish
 from app.services import campaign_snapshot_service as snapshots
 from app.services import provider_upgrade
+from app.services.operations_health_service import CAMPAIGN_FINISH_POLL_FAILED, operations_health_service
 from app.models.schemas import MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
 from tests.agent_teams.test_campaign_asks import _answer, _ask, _supervisor_reply
@@ -289,6 +290,49 @@ async def test_the_poller_enrolls_a_pre_upgrade_finish_once(db, team, client, li
         assert len(recovered) == 4
         await finish.poll_once(sessions)
         assert (await run_for(db, campaign)).request_ids == recovered
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.usefixtures("db")
+async def test_finish_poller_reports_unexpected_error_and_recovers(monkeypatch, caplog, tmp_path):
+    engine, sessions = await _second_session(tmp_path)
+    next_tick = asyncio.Event()
+    allow_success = asyncio.Event()
+    recovered = asyncio.Event()
+    calls = 0
+
+    async def poll():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("private database contents")
+        if calls == 2:
+            next_tick.set()
+            await allow_success.wait()
+            return 0
+        recovered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(operations_health_service, "_session", sessions)
+    monkeypatch.setattr(finish, "poll_once", poll)
+    monkeypatch.setattr(finish, "POLL_INTERVAL_SECONDS", 0)
+    try:
+        async with finish.poller():
+            await asyncio.wait_for(next_tick.wait(), timeout=2)
+            assert CAMPAIGN_FINISH_POLL_FAILED in (await operations_health_service.health())["reasons"]
+            async with sessions() as db:
+                finding = (await db.scalars(select(OperationsFinding))).one()
+                assert finding.status == "open"
+                assert finding.detail == "Campaign finish poll unavailable (RuntimeError)."
+            assert "private database contents" not in caplog.text
+
+            allow_success.set()
+            await asyncio.wait_for(recovered.wait(), timeout=2)
+            assert CAMPAIGN_FINISH_POLL_FAILED not in (await operations_health_service.health())["reasons"]
+            async with sessions() as db:
+                finding = await db.get(OperationsFinding, finding.id)
+                assert finding.status == "resolved"
     finally:
         await engine.dispose()
 
