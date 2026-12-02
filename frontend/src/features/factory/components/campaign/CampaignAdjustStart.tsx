@@ -6,6 +6,7 @@ import { operatorHeaders } from '@/features/agent-teams/api'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { ApiHttpError, apiClient } from '@/lib/api'
 import { MODAL_SIZES } from '@/lib/constants'
+import { supersedeCampaignReads } from '../../reads'
 import { formatServerTime } from '@/lib/serverTime'
 import { directorFailure } from './CampaignFinish'
 
@@ -57,6 +58,7 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
       onChanged()
     } catch (cause) {
       if (cause instanceof ApiHttpError && cause.status === 409 && cause.message === 'campaign_start_changed') {
+        supersedeCampaignReads() // a read that began before this refusal may hold the old start
         setStale(true)
         setError('The start changed since this page loaded. Reload to see the current start.')
       } else {
@@ -89,7 +91,7 @@ export function CampaignAdjustStart({ teamId, startedAt, onChanged }: { teamId: 
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy} onClick={() => setOpen(false)}>Cancel</Button>
               {stale
-                ? <Button type="button" onClick={() => { setOpen(false); onChanged() }}>Reload</Button>
+                ? <Button type="button" onClick={() => { setOpen(false); supersedeCampaignReads(); onChanged() }}>Reload</Button>
                 : <Button type="submit" disabled={busy}>Move the start</Button>}
             </DialogFooter>
           </form>

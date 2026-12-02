@@ -210,6 +210,11 @@ function refreshAfterWrite(named: Set<string>) {
   });
   lists.forEach((list) => list.refreshNow());
 }
+/** Drops every campaign read and list that is in flight and reads again at once, as a successful write does. A read that
+ * began before a refused write (a changed start, #1637) may hold the old value, and an ordinary refresh reuses it. */
+export function supersedeCampaignReads() {
+  refreshAfterWrite(new Set(["campaigns"]));
+}
 function endBurst() {
   burstTimer = null;
   if (!trailing) return;

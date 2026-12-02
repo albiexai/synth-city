@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
 import { CampaignAdjustStart } from "../src/features/factory/components/campaign/CampaignAdjustStart";
-import { resetFactoryReads, useObservation } from "../src/features/factory/reads";
+import { resetFactoryReads, useObservation, useObservations } from "../src/features/factory/reads";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
 
 // #1637 part A: a Director moves an active campaign's start from the page. The request carries the start that the page
@@ -86,5 +86,51 @@ describe("Adjust start", () => {
     held[0](jsonResponse({ start: "the old start" })); // the old answer comes last
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.getByTestId("start")).toHaveTextContent("the new start");
+  });
+
+  it.each([
+    ["the header (a snapshot read)", "factory/campaigns/41/snapshot"],
+    ["the list row (a campaign list read)", "factory/campaigns?status=all"],
+  ])("Reload after a changed start is not answered by a read that began before the conflict: %s", async (_name, endpoint) => {
+    const held: ((response: Response) => void)[] = [];
+    const patched: Record<string, string>[] = [];
+    let reads = 0;
+    fixtureFetch((path, query, options) => {
+      if (options?.method === "PATCH") {
+        patched.push(JSON.parse(String(options.body)));
+        return patched.length === 1 ? jsonResponse({ detail: "campaign_start_changed" }, 409) : jsonResponse({ campaign_id: 41, status: "active" });
+      }
+      if (`${path}${query.size ? `?${query}` : ""}` !== endpoint) return jsonResponse({});
+      reads += 1;
+      if (reads === 1) return new Promise<Response>((resolve) => held.push(resolve)); // began before the conflict
+      return jsonResponse({ start: "2026-11-23T08:00:00" }); // what the other Director set
+    });
+    function Page() {
+      const header = useObservation<{ start: string }>(endpoint.includes("snapshot") ? endpoint : null);
+      const list = useObservations<{ start: string }>(endpoint.includes("snapshot") ? [] : [endpoint]);
+      const state = endpoint.includes("snapshot") ? header : { data: list.states[0]?.data, refresh: list.refresh };
+      const start = state.data?.start ?? SHOWN;
+      return (
+        <>
+          <p data-testid="start">{start}</p>
+          <CampaignAdjustStart teamId={9} startedAt={start} onChanged={() => void state.refresh()} />
+        </>
+      );
+    }
+    render(<Page />);
+    await waitFor(() => expect(held).toHaveLength(1));
+    const adjust = () => {
+      fireEvent.click(screen.getByRole("button", { name: "Adjust start" }));
+      fireEvent.change(screen.getByLabelText("New start (local)"), { target: { value: PAST } });
+      fireEvent.click(screen.getByRole("button", { name: "Move the start" }));
+    };
+    adjust();
+    fireEvent.click(await screen.findByRole("button", { name: "Reload" }));
+    held[0](jsonResponse({ start: SHOWN })); // the old answer comes last
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByTestId("start")).toHaveTextContent("2026-11-23T08:00:00");
+    adjust(); // the next adjustment names the start that is shown now
+    await waitFor(() => expect(patched).toHaveLength(2));
+    expect(patched[1].expected_started_at).toBe("2026-11-23T08:00:00");
   });
 });
