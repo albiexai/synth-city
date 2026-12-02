@@ -74,7 +74,7 @@ describe("the test growth of the CI page", () => {
   });
 
   // #1889 (#1580 part 4b-i): the CI time of each suite, the value line and the recompute marker.
-  const rounds = (median: number | null) => ({ overall: { items: 40, rounds: { "0": 20, "1": 12, "2": 6, "3+": 2 }, median_rounds: median, first_pass_accepted: 20,
+  const rounds = (median: number | null, unknown = 0) => ({ overall: { items: 40, unknown_items: unknown, rounds: { "0": 20, "1": 12, "2": 6, "3+": 2 }, median_rounds: median, first_pass_accepted: 20,
     first_pass_rate: 0.5, causes: [] }, by_size: [], coverage: "full", unknown_reasons: [] }) as SnapshotReviews;
 
   it("shows each suite's CI time in the first and the last two days with the number of runs, and Unknown when no run had tests", () => {
@@ -87,6 +87,7 @@ describe("the test growth of the CI page", () => {
 
   it.each([
     ["with review rounds", rounds(1), "median 1 review round per item \\(40 items measured\\)"],
+    ["with review rounds and 5 unknown items", rounds(1, 5), "median 1 review round per item \\(35 items measured, 5 unknown\\)"],
     ["without review rounds", null, "review rounds per item: Unknown"],
   ])("shows net tests per 100 changed lines beside the review rounds, %s", (_name, reviews, text) => {
     const section = render4a(growth.synth_city, undefined, 2, { reviews });

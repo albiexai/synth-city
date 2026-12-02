@@ -171,6 +171,13 @@ function netTests(pulls: PullGrowthSummary[]) {
   });
 }
 
+/** The review items behind the median: those measured, and those with no recorded rounds (#1889, V1 review 790). */
+function measured(reviews?: SnapshotReviews | null) {
+  const items = reviews?.overall.items ?? 0;
+  const unknown = reviews?.overall.unknown_items ?? 0;
+  return unknown > 0 ? `${items - unknown} items measured, ${unknown} unknown` : `${items} items measured`;
+}
+
 /** Growth against value (#1889): net tests per 100 changed lines beside the review rounds per item. Rounds are Unknown, never 0. */
 function ValueLine({ pulls, reviews }: { pulls: PullGrowthSummary[]; reviews?: SnapshotReviews | null }) {
   const lines = netTests(pulls);
@@ -180,7 +187,7 @@ function ValueLine({ pulls, reviews }: { pulls: PullGrowthSummary[]; reviews?: S
       <p>{lines.length > 0 ? lines.join(" · ") : "Net tests per 100 changed lines: Unknown"}</p>
       <p>
         {median === null ? "Review rounds per item: Unknown"
-          : `Median ${median} review ${median === 1 ? "round" : "rounds"} per item (${reviews?.overall.items ?? 0} items measured)`}
+          : `Median ${median} review ${median === 1 ? "round" : "rounds"} per item (${measured(reviews)})`}
       </p>
     </div>
   );
