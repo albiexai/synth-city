@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
 import { CampaignAdjustStart } from "../src/features/factory/components/campaign/CampaignAdjustStart";
-import { resetFactoryReads } from "../src/features/factory/reads";
+import { resetFactoryReads, useObservation } from "../src/features/factory/reads";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
 
 // #1637 part A: a Director moves an active campaign's start from the page. The request carries the start that the page
@@ -56,5 +56,35 @@ describe("Adjust start", () => {
     expect(page.onChanged).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Reload" }));
     expect(page.onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the new start when a snapshot read that began before the write answers last", async () => {
+    const held: ((response: Response) => void)[] = [];
+    let reads = 0;
+    fixtureFetch((path, _query, options) => {
+      if (options?.method === "PATCH") return jsonResponse({ campaign_id: 41, status: "active" });
+      if (path !== "factory/campaigns/41/snapshot") return jsonResponse({});
+      reads += 1;
+      if (reads === 1) return new Promise<Response>((resolve) => held.push(resolve)); // the read that began before the write
+      return jsonResponse({ start: "the new start" });
+    });
+    function Page() {
+      const snapshot = useObservation<{ start: string }>("factory/campaigns/41/snapshot");
+      return (
+        <>
+          <p data-testid="start">{snapshot.data?.start ?? "no data"}</p>
+          <CampaignAdjustStart teamId={9} startedAt={SHOWN} onChanged={() => void snapshot.refresh()} />
+        </>
+      );
+    }
+    render(<Page />);
+    await waitFor(() => expect(held).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Adjust start" }));
+    fireEvent.change(screen.getByLabelText("New start (local)"), { target: { value: PAST } });
+    fireEvent.click(screen.getByRole("button", { name: "Move the start" }));
+    await waitFor(() => expect(screen.getByTestId("start")).toHaveTextContent("the new start"));
+    held[0](jsonResponse({ start: "the old start" })); // the old answer comes last
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByTestId("start")).toHaveTextContent("the new start");
   });
 });

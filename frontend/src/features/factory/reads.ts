@@ -187,10 +187,13 @@ const observations = new Map<string, Observation<unknown>>();
 const BURST_MS = 1000;
 let burstTimer: ReturnType<typeof setTimeout> | null = null;
 let trailing: Set<string> | null = null;
-// What a write names: "team:7" or "campaign:41". A write that names neither gives nothing.
+// What a write names: "team:7", "campaign:41" or "campaigns". A write that names none of them gives nothing. A write
+// to the campaign of a team (a start or an adjusted start, URL agent-teams/{id}/campaign...) changes the one campaign of
+// that team, which the URL does not number: it names every campaign read on screen (#1637).
 function written(endpoint?: string) {
   const team = endpoint?.match(/^agent-teams\/presets\/(\d+)(\/|\?|$)/);
   if (team) return `team:${team[1]}`;
+  if (endpoint?.match(/^agent-teams\/\d+\/campaign(\/|\?|$)/)) return "campaigns";
   const campaign = endpoint?.match(/^(?:factory|agent-teams)\/campaigns\/(\d+)(\/|\?|$)/);
   return campaign ? `campaign:${campaign[1]}` : null;
 }
@@ -202,7 +205,7 @@ function refreshAfterWrite(named: Set<string>) {
     if (
       LIST_ENDPOINT.test(observation.endpoint) ||
       (summary && named.has(`team:${summary[1]}`)) ||
-      (campaign && named.has(`campaign:${campaign[1]}`))
+      (campaign && (named.has(`campaign:${campaign[1]}`) || named.has("campaigns")))
     ) void observation.refreshNow();
   });
   lists.forEach((list) => list.refreshNow());
