@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
@@ -218,7 +219,22 @@ async def test_a_team_outside_the_filter_has_nothing_to_show(db, world, filters)
     kwargs = {"scope_id": world.scopes[filters["scope"]]} if "scope" in filters else {}
     if "provider" in filters:
         kwargs["provider"] = filters["provider"]
-    result = await service.summary(db, world.team, **kwargs)
+    queries = []
+
+    def observe_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if (
+            "github_work_items.auto_merged_at, agent_team_slots.display_name" in statement
+            or statement.startswith("SELECT agent_team_presets.planned_decisions ")
+        ):
+            queries.append(statement)
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", observe_statement)
+    try:
+        result = await service.summary(db, world.team, **kwargs)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_statement)
+    assert queries == []
     shape = _shape(result)
     assert (shape["done"], shape["under_way"], shape["attention"], shape["queued"]) == (0, 0, 0, 0)
     assert shape["unfinished"] == 0 and shape["actors"] == []

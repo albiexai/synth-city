@@ -202,17 +202,7 @@ class AgentTeamCampaignService:
             for scope in scopes:
                 for number, labels in observations[scope.id].issues:
                     backlog[(scope.repo_owner, scope.repo_name, number)] = labels
-        rows = (await db.execute(select(GithubWorkItem.id, GithubWorkItem.scope_id,
-            GithubWorkItem.issue_number, GithubWorkItem.issue_title, GithubWorkItem.dispatch_status,
-            GithubWorkItem.dispatch_priority, GithubWorkItem.attention_disposition, GithubWorkItem.milestone_replaced_at,
-            GithubWorkItem.dispatch_base_ref, GithubWorkItem.auto_merged_at,
-            AgentTeamSlot.display_name).join(TeamGithubScope,
-                TeamGithubScope.id == GithubWorkItem.scope_id).outerjoin(AgentTeamSlot,
-                AgentTeamSlot.id == GithubWorkItem.owner_slot_id).where(
-                TeamGithubScope.preset_id == preset_id,
-                *([GithubWorkItem.scope_id.in_([scope.id for scope in scopes])] if scope_id is not None or not matches else []),
-                *([AgentTeamSlot.provider == provider] if provider is not None else [])
-            ).order_by(GithubWorkItem.id))).all()
+        rows = await self._work_rows(db, preset_id, scope_id, provider) if scopes else []
         # Dispatch watches the scope, while campaign counts may watch only a
         # milestone. Keep the complete pending queue independent of those counts.
         displays = await load_display_states(db, rows)
@@ -268,22 +258,7 @@ class AgentTeamCampaignService:
             for key, labels in backlog.items():
                 if key not in work:
                     groups[next((area for area in areas if area in labels), "Other")] += 1
-        decisions = []
-        for action in human_actions:
-            if (action.assessment_current and action.state in {"requested", "context_pending"}
-                    and action.kind in _DECISION_TEXT):
-                text = "Complete the action details." if action.state == "context_pending" else _DECISION_TEXT[action.kind]
-                decision = CampaignDecision(text=text, state="now")
-                if decision not in decisions:
-                    decisions.append(decision)
-        planned = await db.scalar(select(AgentTeamPreset.planned_decisions).where(AgentTeamPreset.id == preset_id))
-        for value in (planned or []) if matches else []:
-            # Legacy or manually damaged data cannot insert raw objects into the response.
-            try:
-                decision = PlannedCampaignDecision.model_validate(value)
-            except ValueError:
-                continue
-            decisions.append(CampaignDecision(text=decision.text, state=decision.state))
+        decisions = await self._decisions(db, preset_id, human_actions, matches)
         return TeamCampaignSummary(backlog_state="available" if available else "backlog unavailable",
             backlog_observed_at=oldest_observation.observed_at if oldest_observation else None,
             backlog_stale=oldest_observation is not None and oldest_observation.read_at + self.interval_seconds < now,
@@ -294,6 +269,43 @@ class AgentTeamCampaignService:
             not_started_count=sum(groups.values()) if available else None,
             not_started_groups=[CampaignAreaGroup(area=area, count=count) for area, count in sorted(groups.items())],
             decisions_ahead=decisions, **(await self._campaign_record(db, preset_id) if matches else {}))
+
+    @staticmethod
+    async def _work_rows(db, preset_id, scope_id, provider):
+        query = select(GithubWorkItem.id, GithubWorkItem.scope_id,
+            GithubWorkItem.issue_number, GithubWorkItem.issue_title, GithubWorkItem.dispatch_status,
+            GithubWorkItem.dispatch_priority, GithubWorkItem.attention_disposition, GithubWorkItem.milestone_replaced_at,
+            GithubWorkItem.dispatch_base_ref, GithubWorkItem.auto_merged_at, AgentTeamSlot.display_name
+        ).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id
+        ).outerjoin(AgentTeamSlot, AgentTeamSlot.id == GithubWorkItem.owner_slot_id
+        ).where(TeamGithubScope.preset_id == preset_id)
+        if scope_id is not None:
+            query = query.where(GithubWorkItem.scope_id == scope_id)
+        if provider is not None:
+            query = query.where(AgentTeamSlot.provider == provider)
+        return (await db.execute(query.order_by(GithubWorkItem.id))).all()
+
+    @staticmethod
+    async def _decisions(db, preset_id, human_actions, matches):
+        decisions = []
+        for action in human_actions:
+            if (action.assessment_current and action.state in {"requested", "context_pending"}
+                    and action.kind in _DECISION_TEXT):
+                text = "Complete the action details." if action.state == "context_pending" else _DECISION_TEXT[action.kind]
+                decision = CampaignDecision(text=text, state="now")
+                if decision not in decisions:
+                    decisions.append(decision)
+        if not matches:
+            return decisions
+        planned = await db.scalar(select(AgentTeamPreset.planned_decisions).where(AgentTeamPreset.id == preset_id))
+        for value in planned or []:
+            # Legacy or manually damaged data cannot insert raw objects into the response.
+            try:
+                decision = PlannedCampaignDecision.model_validate(value)
+            except ValueError:
+                continue
+            decisions.append(CampaignDecision(text=decision.text, state=decision.state))
+        return decisions
 
     @staticmethod
     async def _campaign_record(db, preset_id):
