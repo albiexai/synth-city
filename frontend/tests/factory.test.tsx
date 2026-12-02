@@ -136,6 +136,7 @@ describe("delivery read authority and filters", () => {
     );
     renderRoute(<WorkPage />, "/work?team_id=1");
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     fireEvent.change(screen.getByLabelText("Team"), {
       target: { value: "2" },
     });
@@ -239,6 +240,7 @@ describe("cursor browsing V26/V27", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     await settle();
     expect(screen.getByText(/Updates are paused while you browse older results/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     fireEvent.change(screen.getByLabelText("Team"), {
       target: { value: "2" },
     });
@@ -811,6 +813,7 @@ describe("name filters", () => {
     const { requests } = fixtureFetch(withNames);
     renderRoute(<WorkPage />, "/work");
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     expect(screen.queryByLabelText(/ID/)).not.toBeInTheDocument();
     const team = screen.getByLabelText("Team") as HTMLSelectElement;
     expect([...team.options].map((o) => o.text)).toEqual([
@@ -842,6 +845,8 @@ describe("name filters", () => {
     );
     renderRoute(<WorkPage />, "/work");
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    expect(screen.getByLabelText("Assigned harness")).toBeInTheDocument();
     expect(screen.queryByLabelText("Team")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Repository")).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Reset filters" })).not.toBeInTheDocument();
