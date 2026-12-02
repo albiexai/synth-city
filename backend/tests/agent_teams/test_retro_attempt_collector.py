@@ -404,6 +404,7 @@ async def test_an_old_nonce_first_seen_after_the_redispatch_stays_out_of_the_new
     assert all(s[1] != "building" for a in (first, second) for s in _spans(a))
     assert [(u.source, u.reason, u.start, u.end) for u in result.unattributed] == [
         ("building", "after_attempt_end", _at(65), _at(80))]
+    assert result.review_gaps == {item.id: {"outside_attempts"}}
 
 
 async def test_a_late_record_without_evidence_is_unproven_not_the_new_attempt(db):
@@ -570,10 +571,12 @@ async def test_a_revision_verdict_to_the_next_head_is_building_only_with_proof(d
     building = [s for s in _spans(result.attempts[0]) if s[1] == "building"]
     if proof == "proven":
         assert (building, result.unattributed) == ([("active", "building", "owner", 10, 25)], [])
+        assert result.review_gaps == {}
     else:
         assert building == []
         reason = "attempt_unproven" if proof == "unproven" else "attempt_conflict"
         assert ("revision_review", reason) in _lost(result)
+        assert result.review_gaps == {item.id: {reason}}
 
 
 async def test_overlapping_head_and_revision_verdicts_count_their_building_once(db):

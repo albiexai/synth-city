@@ -1,5 +1,6 @@
 """#1253 piece 1: the read-only snapshot route behind the live campaign page."""
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -17,6 +18,7 @@ from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.github_client import GithubClientResponseError, GithubCommitSnapshot, GithubPullFile, GithubTreeEntry
 from app.services.github_pr_size import PullLineSize
+from app.services.retro_attempt_collector import TeamAttempts
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue, _stopped
 from tests.agent_teams.test_campaign_record import db as db
 from tests.agent_teams.test_campaign_record import world as world
@@ -321,8 +323,9 @@ async def test_recompute_adds_review_rounds_by_size_without_moving_the_cutoff(db
     await db.flush()
 
     for repo, issue, pr, verdicts in (
-        ("a1", 1, 42, [("a", 1, "accepted", None)]),
+        ("a1", 1, 42, [("a", 1, "accepted", None), ("a", 2, "accepted", None)]),
         ("a1", 2, 43, [("b", 1, "changes_required", None), ("b", 2, "changes_required", recorded_cause),
+                       ("b", 3, "changes_required", "Later cause" if recorded_cause else None),
                        ("b", 3, "accepted", None), ("c", 4, "changes_required", None), ("d", 5, "accepted", None)]),
         ("a2", 3, 44, [("e", 11, "accepted", None)]),  # after the frozen cutoff
     ):
@@ -389,6 +392,16 @@ async def test_review_rounds_exclude_members_with_unknown_review_evidence(db, wo
     await db.flush()
     for item, nonce in ((overlap, "overlap"), (twin, "twin"), (unbound, "bound"), (known, "known")):
         await _dispatch(db, item, launch.id, START, current_nonce=nonce)
+    merged = START + timedelta(hours=6)
+    artifact = "o/a2/pull/43"
+    await _record_merge_fixture(db, unbound.id, observed_at=merged, fact_time=merged, artifact=artifact,
+                                launch_attempt=audit.launch_attempt_key(unbound.id, launch.id))
+    size = PullLineSize(all_lines=43, counted_lines=43, excluded_lines=None, filtered=False)
+    await audit.record_event(
+        db, event_kind=audit.PULL_FACTS_KIND, source="test", occurred_at=merged, fact_time=merged,
+        actor=audit.derive_actor(actor_kind="system"), scope_id=unbound.scope_id,
+        context_snapshot={"artifact": artifact}, after_values={"changed_files": 2, **size.audit_values()},
+    )
     recorded_at = START + timedelta(hours=1)
     for item, nonce, head, at, status, ended in (
         (overlap, "overlap", "a", recorded_at, "active", None),
@@ -404,7 +417,7 @@ async def test_review_rounds_exclude_members_with_unknown_review_evidence(db, wo
                                 created_at=at, status=status, ended_at=ended))
     await db.commit()
     github = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 2)],
-                                  "a2": [_issue("a2", 3), _issue("a2", 4)]})
+                                  "a2": [_issue("a2", 3, "closed"), _issue("a2", 4)]})
     reviews = (await snapshots.build_snapshot(db, campaign, github, as_of=CUTOFF)).reviews
     overall = reviews.overall
     assert overall.items == 1
@@ -413,7 +426,27 @@ async def test_review_rounds_exclude_members_with_unknown_review_evidence(db, wo
     assert (overall.median_rounds, overall.first_pass_accepted, overall.first_pass_rate) == (1, 1, 1)
     assert {"no_attempt_recorded", "ambiguous_tracking", "attempt_unproven"} <= set(reviews.unknown_reasons)
     by_size = {row.band: (row.items, row.unknown_items) for row in reviews.by_size}
-    assert by_size == {"0-100": (0, 0), "101-400": (0, 0), "over-400": (0, 0), "unknown": (1, 3)}
+    assert by_size == {"0-100": (0, 1), "101-400": (0, 0), "over-400": (0, 0), "unknown": (1, 2)}
+
+
+@pytest.mark.parametrize(("unstable_items", "reason"), [
+    pytest.param(set(), "no_attempt_recorded", id="no-attempt"),
+    pytest.param({1}, "item_lifetime_changed_during_read", id="unstable-lifetime"),
+])
+async def test_review_rounds_are_unavailable_when_all_members_are_unknown(unstable_items, reason):
+    key = ("o/a1", 1)
+    measured = SimpleNamespace(
+        members={key}, item_bands={}, gaps=[],
+        time_went=SimpleNamespace(unknown_reasons=[]), coverage="partial",
+    )
+    collected = TeamAttempts(item_identity={1: key}, unstable_items=unstable_items)
+    reviews = snapshots._campaign_reviews(measured, collected)
+    assert reviews.coverage == "unavailable"
+    assert reviews.unknown_reasons == [reason]
+    overall = reviews.overall
+    assert (overall.items, overall.unknown_items) == (0, 1)
+    assert overall.rounds == {"0": 0, "1": 0, "2": 0, "3+": 0}
+    assert (overall.median_rounds, overall.first_pass_rate) == (None, None)
 
 
 @pytest.mark.parametrize("cutoff", [None, "unreadable"])
