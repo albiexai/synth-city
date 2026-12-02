@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import func, select, text, update
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models.database import (
@@ -872,6 +872,34 @@ async def test_a_lesson_is_recorded_once_on_an_answered_ask(db, team):
         await asks.record_lesson(db, team.campaign, view.id, text="Again.", actor=OPERATOR)
     assert error.value.code == "campaign_ask_lesson_recorded"
     assert (await _list(db, team))[0].lesson.text == "Batch the approvals."
+
+
+# #1659 (SIMP-05): recording a lesson builds only that ask's view, which is the one the ask list shows
+async def test_a_recorded_lesson_returns_the_listed_view_with_queries_that_do_not_grow_with_other_asks(db, team):
+    statements = []
+    engine = db.bind.sync_engine if hasattr(db.bind, "sync_engine") else db.bind
+    listen = lambda *args: statements.append(args[2])  # noqa: E731
+
+    async def counted(view, text):
+        statements.clear()
+        event.listen(engine, "before_cursor_execute", listen)
+        try:
+            lesson = await asks.record_lesson(db, team.campaign, view.id, text=text, actor=OPERATOR, client=_client())
+        finally:
+            event.remove(engine, "before_cursor_execute", listen)
+        return lesson, len(statements)
+
+    first = await _ask(db, team)
+    await _answer(db, first.id, team.leader)
+    lesson, alone = await counted(first, "Batch the approvals.")
+    assert lesson == next(view for view in await _list(db, team) if view.id == first.id)
+    second = await _ask(db, team, role="verifier", member=team.v1, acknowledge_verifier_warning=True)
+    await _ask(db, team, role="verifier", member=team.v2, acknowledge_verifier_warning=True)
+    await _ask(db, team, role="supervisor")
+    await _answer(db, second.id, team.v1)
+    lesson, crowded = await counted(second, "Review earlier.")
+    assert lesson == next(view for view in await _list(db, team) if view.id == second.id)
+    assert crowded == alone  # four asks in the campaign cost what one did
 
 
 @pytest.mark.invariant

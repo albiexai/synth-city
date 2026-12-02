@@ -459,6 +459,36 @@ async def test_the_start_counts_only_the_lifetimes_own_admissions(maker, teams):
     assert (await _open(maker, teams["M"])).started_at == T0 + timedelta(hours=2)
 
 
+# #1659 (SIMP-07): the install reads the configured teams once, and the start reads only member issue numbers
+async def test_the_install_reads_the_teams_once_however_many_are_configured(maker, teams):
+    async with maker() as db:
+        await _team(db, "M2", ("x1",), milestone="v4.5")
+        await _team(db, "P2", ("x2",), parent="https://github.com/o/x2/issues/1")
+    engine = maker.kw["bind"].sync_engine
+    statements = []
+    listen = lambda *args: statements.append(args[2])  # noqa: E731
+    event.listen(engine, "before_cursor_execute", listen)
+    try:
+        await _upgrade(maker)
+    finally:
+        event.remove(engine, "before_cursor_execute", listen)
+    assert sum("FROM agent_team_presets" in sql for sql in statements) == 1  # no per-team read again
+    assert len(await _rows(maker)) == 4  # M, P, M2 and P2; U has no setting
+
+
+async def test_the_start_ignores_the_same_issue_number_in_another_repository(maker, teams):
+    """The SQL reads member issue numbers only; the repository still has to match: o/m2#1 is not o/m1#1."""
+    async with maker() as db:
+        scope = await db.scalar(select(TeamGithubScope.id).where(TeamGithubScope.preset_id == teams["M"],
+                                                                 TeamGithubScope.repo_name == "m2"))
+        db.add(GithubWorkItem(scope_id=scope, issue_number=1, issue_title="Same number", issue_url="https://x/m2/1",
+                              github_updated_at=T0, dispatch_status="pending", created_at=T0))
+        await db.commit()
+    await _upgrade(maker)
+    await _resolve(maker, teams["M"])
+    assert (await _open(maker, teams["M"])).started_at == T0 + timedelta(hours=2)
+
+
 # Recorded-only measures: a campaign from before the recording is unknown, never zero
 async def _install_recording(maker, at):
     async with maker() as db:

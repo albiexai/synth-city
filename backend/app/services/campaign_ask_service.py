@@ -359,14 +359,10 @@ async def finish_views(db, request_ids: list[int]) -> list[dict]:
         if root is None:
             continue
         payload = root.payload
-        if payload["role"] == "supervisor":
-            agent = await db.get(MailExternalActor, payload["supervisor_actor_id"])
-        else:
-            agent = await db.get(MailTeamMember, root.recipient_member_id)
         answered = _valid_reply(root, await _thread(db, root)) is not None
         status = "superseded" if root.request_status == "superseded" else "answered" if answered else "pending"
-        views.append({"role": payload["role"], "name": agent.display_name if agent is not None else payload["agent_key"],
-                      "answered": answered, "status": status})
+        # #1659 (DUP-07): the agent_key names the recipient member or the supervisor actor, as _label reads it
+        views.append({"role": payload["role"], "name": await _label(db, payload), "answered": answered, "status": status})
     return views
 
 
@@ -541,5 +537,6 @@ async def record_lesson(db, campaign: Campaign, request_id: int, *, text: str, a
     except IntegrityError:
         await db.rollback()
         raise AskError("campaign_ask_lesson_recorded", "A lesson is already recorded for this ask.") from None
-    return next(view for view in await list_asks(db, campaign, client) if view.id == request_id)
+    # #1659 (SIMP-05): only this ask's view, from the row as committed; the request loaded before the commit is expired
+    return (await _views(db, campaign, [await db.get(MailMessage, request_id)], client))[0]
 
