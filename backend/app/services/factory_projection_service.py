@@ -183,10 +183,13 @@ def work_query(filters: wire.FactoryFilters):
         query = query.where(TeamGithubScope.id == filters.scope_id)
     if filters.provider is not None:
         query = query.where(AgentTeamSlot.provider == filters.provider)
-    owner_slot_id = getattr(filters, "owner_slot_id", None)
-    if owner_slot_id is not None:
-        query = query.where(AgentTeamSlot.id == owner_slot_id)
-    category = getattr(filters, "category", "all")
+    if not isinstance(filters, wire.WorkFilters):
+        return query
+    if filters.owner_slot_id is not None:
+        query = query.where(AgentTeamSlot.id == filters.owner_slot_id)
+    if filters.issue_number is not None:
+        query = query.where(GithubWorkItem.issue_number == filters.issue_number)
+    category = filters.category
     if category == "unknown":
         query = query.where(GithubWorkItem.dispatch_status.not_in(tuple(STATUS_CATEGORY)))
     elif category == "open":

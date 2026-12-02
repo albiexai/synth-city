@@ -32,6 +32,8 @@ class FactoryFilters(FactoryModel):
 
 class WorkFilters(FactoryFilters):
     owner_slot_id: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
+    issue_number: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
     category: Literal["all", "open", "queued", "active", "review", "attention", "finished", "unknown"] = "all"
 
 

@@ -218,6 +218,44 @@ async def test_open_category_is_every_item_that_is_not_finished(factory_client, 
     assert {r["category"] for r in rows} == {"queued", "active", "review", "attention", "unknown"}
 
 
+async def test_issue_number_filters_before_counts_and_pagination(factory_client, factory_store):
+    ids = factory_store.ids
+    number = ids.items[0]
+    stamp = NOW - timedelta(days=1)
+    async with factory_store.maker() as db:
+        # A newer, unrelated Factory item has this ID (and a prefix-matching issue number).
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == number)
+                         .values(issue_number=1000 + number))
+        matches = [GithubWorkItem(
+            scope_id=scope, issue_number=number, issue_title="Matching issue",
+            issue_url=f"https://github.com/fixture/{repo}/issues/{number}",
+            github_updated_at=stamp, updated_at=stamp, dispatch_status=status,
+        ) for scope, repo, status in zip(ids.scopes, ("shared", "shared", "paused"),
+                                         ("dispatched", "dispatched", "completed"), strict=True)]
+        db.add_all(matches)
+        await db.commit()
+
+    first = await get_ok(factory_client, "work-items", issue_number=number, limit=1)
+    cursor = first["next_cursor"]
+    assert first["filters"]["issue_number"] == number and cursor
+    second = await get_ok(factory_client, "work-items", issue_number=number, cursor=cursor, limit=2)
+    assert not second["has_more"]
+    assert first["counts"] == second["counts"]
+    assert first["total"] == first["counts"]["total"] == 3
+    assert first["counts"]["active"] == 2 and first["counts"]["finished"] == 1
+    assert [r["item"]["id"] for r in first["items"] + second["items"]] == [m.id for m in reversed(matches)]
+
+    opened = await get_ok(factory_client, "work-items", issue_number=number, team_id=ids.teams[0], category="open")
+    assert opened["total"] == opened["counts"]["active"] == 1 and opened["counts"]["finished"] == 0
+    assert [r["item"]["id"] for r in opened["items"]] == [matches[0].id]
+    scoped = await get_ok(factory_client, "work-items", issue_number=number, scope_id=ids.scopes[2])
+    assert [r["item"]["id"] for r in scoped["items"]] == [matches[2].id]
+
+    for changed in ({}, {"issue_number": number + 1}):
+        response = await factory_client.get("/api/v1/factory/work-items", params=dict(changed, cursor=cursor))
+        assert response.status_code == 422 and response.json()["detail"]["code"] == "invalid_cursor"
+
+
 async def test_provider_filter_matches_only_current_owner_and_repo_roster(factory_client, factory_store):
     response = await get_ok(factory_client, "work-items", provider="codex-cli", limit=100)
     assert response["total"] == sum(i % 7 != 0 for i in range(132))
@@ -330,6 +368,9 @@ async def test_paused_scope_is_distinct_from_active_collision(factory_client, fa
     ("work-items", {"limit": 101}, 422, "invalid_filter"),
     ("work-items", {"team_id": -1}, 422, "invalid_filter"),
     ("work-items", {"scope_id": 2**64}, 422, "invalid_filter"),
+    pytest.param("work-items", {"issue_number": 0}, 422, "invalid_filter", id="issue_number_zero"),
+    pytest.param("work-items", {"issue_number": 2**63}, 422, "invalid_filter", id="issue_number_overflow"),
+    pytest.param("work-items", {"issue_number": "abc"}, 422, "invalid_filter", id="issue_number_text"),
     ("work-items", {"provider": "made-up"}, 422, "invalid_filter"),
     ("work-items", {"category": "made-up"}, 422, "invalid_filter"),
     ("work-items", {"cursor": "!not-base64"}, 422, "invalid_cursor"),
