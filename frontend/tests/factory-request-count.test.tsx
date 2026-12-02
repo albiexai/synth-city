@@ -81,7 +81,7 @@ function serve(teamCount: number, intakePausedTeam?: number, retiredSummaryFails
         const list: CampaignListResponse = {
           schema_version: 1, generated_at: stamp, campaigns, total: campaigns.length,
           startable_teams: teams.slice(1), counts: { live: campaigns.length, finished: 0 },
-          hidden_unknown_repositories: 0, finished_before_recording: 0, has_more: false, next_cursor: null,
+          hidden_unknown_repositories: 0, finished_before_recording: 0, recording_began_at: null, has_more: false, next_cursor: null,
         };
         return jsonResponse(list);
       }

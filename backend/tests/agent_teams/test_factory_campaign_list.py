@@ -144,6 +144,7 @@ async def test_only_evidenced_finished_campaigns_are_counted_as_before_recording
     await db.commit()
     response = await _list(db)
     assert response.finished_before_recording == 1  # only the first ended before the marker
+    assert response.recording_began_at == T0 + timedelta(days=4)  # the page names this date
     assert (response.counts.live, response.counts.finished) == (0, 3)
 
 

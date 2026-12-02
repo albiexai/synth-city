@@ -680,6 +680,7 @@ export type CampaignListResponse = {
   counts: { live: number; finished: number };
   hidden_unknown_repositories: number;
   finished_before_recording: number;
+  recording_began_at: string | null;
   has_more: boolean;
   next_cursor: string | null;
 };
