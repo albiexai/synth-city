@@ -57,6 +57,15 @@ function remember(campaignId: number, key: string) {
 }
 
 /** The plain text of one card: exactly the figures that the card shows, and the rule that counted them. */
+/** #1906: what the free-builder wait (#1853) cannot show: the queue is measured per team scope, and time whose limit or
+ * occupancy is unknown is never counted below the limit. */
+function queueNotes(stage: HealthBottleneckStage): string[] {
+  if (stage.stage !== "dispatch_builder_free") return [];
+  const unknown = stage.queue_unknown_share;
+  return ["Queue measured per team scope, not per repository",
+    ...(unknown != null ? [`Partial: ${percent(unknown)} of the queue had an unknown limit or occupancy`] : [])];
+}
+
 function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBottleneckWindow, minShare: number, minItems: number,
   labels?: ActorLabels) {
   return [
@@ -70,6 +79,7 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
     ...(stage.small_sample ? ["Small sample: yes"] : []),
     `Counted at ${percent(minShare)} or more and ${minItems} or more items`,
     `Coverage: ${stage.coverage}`,
+    ...queueNotes(stage),
   ].join("\n");
 }
 
@@ -118,6 +128,9 @@ function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, rep
             {stage.small_sample && " · small sample"}
             {" · coverage "}<Coverage coverage={stage.coverage} />
           </p>
+          {queueNotes(stage).length > 0 && (
+            <p className="text-xs text-muted-foreground wrap-anywhere">{queueNotes(stage).join(" · ")}</p>
+          )}
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2">

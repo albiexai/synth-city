@@ -391,3 +391,27 @@ describe("the settings link", () => {
   });
 
 });
+
+// #1906: the free-builder wait (#1853) says that the queue is measured per team scope, and, under unknown queue time,
+// what share of the queue it was; the copied evidence carries the same
+describe("the free-builder wait", () => {
+  it.each([["with unknown queue time", 0.0625, true], ["fully known", null, false]])(
+    "discloses the team scope and, %s, the unknown share, on the card and in the copied evidence", async (_, share, partial) => {
+    const builderFree = stage({ key: "waiting:dispatch_builder_free:dispatch", stage: "dispatch_builder_free", actor: "dispatch",
+      coverage: partial ? "partial" : "full", queue_unknown_share: share });
+    open(page({ bottlenecks: bottlenecks({ stages: [builderFree, ...ranked.slice(0, 2)] }) }));
+    mount();
+    const top = await section();
+    const builder = card(top, /dispatch builder free|a builder was free/); // the label as now, or as #1923 words it
+    const unknownNote = "Partial: 6% of the queue had an unknown limit or occupancy";
+    expect(builder).toHaveTextContent("Queue measured per team scope, not per repository");
+    if (partial) expect(builder).toHaveTextContent(unknownNote);
+    else expect(builder).not.toHaveTextContent("Partial:");
+    expect(card(top, /Leader/)).not.toHaveTextContent("Queue measured per team scope");  // other stages carry neither
+    fireEvent.click(within(builder).getByRole("button", { name: "Copy evidence" }));
+    await waitFor(() => expect(clipboard.writeText).toHaveBeenCalledTimes(1));
+    const copied = clipboard.writeText.mock.calls[0][0] as string;
+    expect(copied).toContain("Queue measured per team scope, not per repository");
+    expect(copied.includes(unknownNote)).toBe(partial);
+  });
+});

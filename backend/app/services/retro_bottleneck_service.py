@@ -51,6 +51,9 @@ class BottleneckStage(BaseModel):
     small_sample: bool
     coverage: Coverage
     diagnosis: StageDiagnosis | None = None  # additive (#1258): None in snapshots frozen before v9
+    # additive (#1906): on the free-builder wait, the window's queue time with an unknown limit or occupancy, as a
+    # share of all its queue time; None when none is unknown, and on any other stage
+    queue_unknown_share: float | None = None
     # #1495: the credit from recorded microseconds, exactly, for the diagnosis's thresholds. Never serialized, so a
     # stored or frozen snapshot reads back without it.
     _credited_exact: Fraction | None = PrivateAttr(default=None)
@@ -140,9 +143,15 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
                     if part > 0:
                         classes[row.group, row.stage, row.actor][correction] += part
                         class_issues[row.group, row.stage, row.actor][correction].add(attempt.issue)
+    queued_seconds = unknown_seconds = 0.0  # #1906: all the window's queue time, and the part of it that is unknown
     for piece in queue:  # #1853: clipped to the window like an attempt
         left, right = max(start, piece.start), min(as_of, piece.end)
-        if piece.kind != "below_limit" or BUILDER_FREE[0] not in included_groups or left >= right:
+        if left >= right:
+            continue
+        queued_seconds += (right - left).total_seconds()
+        if piece.kind == "unknown":
+            unknown_seconds += (right - left).total_seconds()
+        if piece.kind != "below_limit" or BUILDER_FREE[0] not in included_groups:
             continue
         observed_items.add(piece.member)
         by_stage[BUILDER_FREE][piece.member].append((right - left).total_seconds())
@@ -169,11 +178,15 @@ def rank_window(attempts: list[RankingAttempt], *, start: datetime, as_of: datet
     for key in ordered:
         group, stage, actor = key
         times = samples[key]
+        # #1906: unknown queue time is never counted below the limit, so the free-builder wait is a lower bound then
+        unknown_queue = key == BUILDER_FREE and unknown_seconds > 0
         row = BottleneckStage(
             key=sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest(),
             group=group, stage=stage, actor=actor, credited_seconds=totals[key],
             share=totals[key] / denominator, items=len(times), median_seconds=median(times),
-            small_sample=len(times) < MINIMUM_ITEMS, coverage=coverage)
+            small_sample=len(times) < MINIMUM_ITEMS,
+            coverage="partial" if unknown_queue and coverage == "full" else coverage,
+            queue_unknown_share=unknown_seconds / queued_seconds if unknown_queue else None)
         row._credited_exact = exact[key]
         row._class_exact = dict(classes[key])
         row._class_items = {correction: len(issues) for correction, issues in class_issues[key].items()}
