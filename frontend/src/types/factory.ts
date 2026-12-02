@@ -637,6 +637,24 @@ export type SnapshotRepositoryRow = {
   ci_share?: SnapshotMetric | null;
   top_bottleneck?: SnapshotRepositoryBottleneck | null;
 };
+export type SnapshotReviewRound = "0" | "1" | "2" | "3+";
+export type SnapshotReviewBand = "0-100" | "101-400" | "over-400" | "unknown";
+export type SnapshotReviewStats = {
+  items: number;
+  unknown_items?: number;
+  rounds: Record<SnapshotReviewRound, number>;
+  median_rounds: number | null;
+  first_pass_accepted: number;
+  first_pass_rate: number | null;
+  causes: { cause: string | null; count: number }[];
+};
+export type SnapshotReviews = {
+  overall: SnapshotReviewStats;
+  by_size: (SnapshotReviewStats & { band: SnapshotReviewBand })[];
+  coverage: string;
+  unknown_reasons: string[];
+};
+
 export type CampaignSnapshot = {
   repositories?: SnapshotRepositoryRow[];
   campaign_id: number;
@@ -653,6 +671,7 @@ export type CampaignSnapshot = {
   bottlenecks?: CampaignBottlenecksSection | null;
   flow?: SnapshotFlow | null;
   size?: SnapshotSize | null;
+  reviews?: SnapshotReviews | null;
   lessons?: CampaignLessons | null;
   design_reviews?: CampaignDesignReview[] | null;
   design_review_notes?: CampaignDesignNote[] | null;
