@@ -6,7 +6,7 @@ import { ChartContainer } from "@/components/ui/chart";
 import { formatServerTime, parseServerTime } from "@/lib/serverTime";
 import type {
   CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, SnapshotMarkerShareSide, SnapshotMarkerSide,
-  SnapshotMarkerStageSide, SnapshotPausedSpan, SnapshotQueueMeasure, SnapshotQueueSplit,
+  SnapshotMarkerStage, SnapshotMarkerStageSide, SnapshotPausedSpan, SnapshotQueueMeasure, SnapshotQueueSplit,
 } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
@@ -151,26 +151,31 @@ function ItemTimeLine({ marker }: { marker: Marker }) {
   );
 }
 
+const markerStageName = (stage: string) => STAGE_NAMES[stage] ?? fieldName(stage);
+
+function stageComparison({ stage, before, after }: SnapshotMarkerStage) {
+  const duration = (side: SnapshotMarkerStageSide) =>
+    sideText(side.median_seconds === null ? null : formatDuration(side.median_seconds), side);
+  return compared(markerStageName(stage), duration(before), duration(after), [before.items, after.items], "median ");
+}
+
+function shareComparison({ before, after }: NonNullable<Marker["ci_share"]>) {
+  const percent = (side: SnapshotMarkerShareSide) =>
+    sideText(side.share === null ? null : `${Math.round(side.share * 100)}%`, side);
+  return compared("CI share", percent(before), percent(after), [before.items, after.items]);
+}
+
 function MarkerStages({ marker }: { marker: Marker }) {
   const shown = (marker.stages ?? []).filter((stage) => stage.shown);
   const share = marker.ci_share;
-  const duration = (side: SnapshotMarkerStageSide) =>
-    sideText(side.median_seconds === null ? null : formatDuration(side.median_seconds), side);
-  const percent = (side: SnapshotMarkerShareSide) =>
-    sideText(side.share === null ? null : `${Math.round(side.share * 100)}%`, side);
   const count = shown.length + (share ? 1 : 0);
   if (!count) return null;
   return (
     <details className="text-xs">
       <summary className="cursor-pointer">Stage waits and CI share ({count})</summary>
       <ul aria-label="Stage waits and CI share" className="mt-1 space-y-0.5 wrap-anywhere">
-        {shown.map(({ stage, before, after }) => (
-          <li key={stage}>
-            {compared(STAGE_NAMES[stage] ?? fieldName(stage), duration(before), duration(after), [before.items, after.items],
-              "median ")}
-          </li>
-        ))}
-        {share && <li>{compared("CI share", percent(share.before), percent(share.after), [share.before.items, share.after.items])}</li>}
+        {shown.map((stage) => <li key={stage.stage}>{stageComparison(stage)}</li>)}
+        {share && <li>{shareComparison(share)}</li>}
       </ul>
     </details>
   );
@@ -182,16 +187,53 @@ const LIMITS: Record<string, string> = {
   decision_waits_share_pause_overlap: "A decision wait shares any overlap with a pause.",
 };
 
-export function CampaignChangeComparisons({ markers }: { markers: Marker[] }) {
+function markerEvidence(marker: Marker, disclosures: string[]) {
+  const stages = marker.stages ?? [];
+  const share = marker.ci_share;
+  const mapped = stages.filter((stage) => stage.mapped).map((stage) => markerStageName(stage.stage));
+  return [
+    `Change · ${formatServerTime(marker.at)}`,
+    ...marker.fields.map((field) => changeText(field, marker.changes?.find((change) => change.field === field))),
+    ...stages.map((stage) => `${stageComparison(stage)} · coverage ${stage.before.coverage} → ${stage.after.coverage}`),
+    share ? `${shareComparison(share)} · coverage ${share.before.coverage} → ${share.after.coverage}` : "CI share · not recorded",
+    `Mapped stage · ${mapped.length ? mapped.join(", ") : "not recorded"}`,
+    ...disclosures,
+  ].join("\n");
+}
+
+function CopyMarkerEvidence({ marker, disclosures }: { marker: Marker; disclosures: string[] }) {
+  const [result, setResult] = useState<"Copied" | "Could not copy" | null>(null);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(markerEvidence(marker, disclosures));
+      setResult("Copied");
+    } catch {
+      setResult("Could not copy");
+    }
+  };
+  return (
+    <div className="flex shrink-0 items-center gap-1">
+      <Button type="button" variant="link" size="sm" className="h-5 px-1 leading-5" onClick={() => void copy()}>
+        Copy evidence
+      </Button>
+      {result && <span role="status" className="text-xs text-muted-foreground">{result}</span>}
+    </div>
+  );
+}
+
+export function CampaignChangeComparisons({ markers, disclosures }: { markers: Marker[]; disclosures?: string[] }) {
   return markers.map((marker) => {
     const { at, fields, changes, before, after, straddling, unknown } = marker;
     return (
       <li key={markerKey(marker)} className="space-y-2 border-t pt-3 text-sm">
-        <h5 className="font-medium wrap-anywhere">
-          {fields.map((field) => (
-            <span key={field} className="block">{changeText(field, changes?.find((change) => change.field === field))}</span>
-          ))}
-        </h5>
+        <div className="flex items-start gap-2">
+          <h5 className="min-w-0 flex-1 font-medium wrap-anywhere">
+            {fields.map((field) => (
+              <span key={field} className="block">{changeText(field, changes?.find((change) => change.field === field))}</span>
+            ))}
+          </h5>
+          {disclosures && <CopyMarkerEvidence marker={marker} disclosures={disclosures} />}
+        </div>
         {hasStages(marker) ? (
           <>
             <ItemTimeLine marker={marker} />
@@ -276,7 +318,7 @@ const small = (side: SnapshotMarkerSide) => side.small_sample || side.items === 
 /** The list starts with this many changes (#1848). Show all opens the rest. */
 const SHOWN = 3;
 
-function Changes({ markers }: { markers: Marker[] }) {
+function Changes({ markers, disclosures }: { markers: Marker[]; disclosures: string[] }) {
   const [all, setAll] = useState(false);
   const listId = useId();
   const listed = markers.filter((marker) => !small(marker.before) && !small(marker.after));
@@ -300,13 +342,14 @@ function Changes({ markers }: { markers: Marker[] }) {
           </Button>
         </div>
       )}
-      {shown.length > 0 && <ul id={listId} aria-label="Changes" className="space-y-2"><CampaignChangeComparisons markers={shown} /></ul>}
+      {shown.length > 0 && <ul id={listId} aria-label="Changes" className="space-y-2"><CampaignChangeComparisons markers={shown} disclosures={disclosures} /></ul>}
     </>
   );
 }
 
 export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot; teamId?: number }) {
   const { flow } = snapshot;
+  const disclosures = (flow?.marker_limits ?? []).map((limit) => LIMITS[limit] ?? fieldName(limit));
   const audit = teamId === undefined ? null : new URLSearchParams({
     campaignTeam: String(teamId), campaignFrom: snapshot.started_at, campaignTo: snapshot.as_of,
   });
@@ -330,13 +373,9 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
           {flow.queued && <QueuedBeforeDispatch queued={flow.queued} />}
           <h4 className="text-sm font-semibold">Before and after each change</h4>
           {flow.marker_coverage !== "full" && <p className="text-sm text-muted-foreground">Change marker coverage is {flow.marker_coverage}.</p>}
-          {(flow.marker_limits ?? []).length > 0 && (
-            <p className="text-xs text-muted-foreground">
-              {(flow.marker_limits ?? []).map((limit) => LIMITS[limit] ?? fieldName(limit)).join(" ")}
-            </p>
-          )}
+          {disclosures.length > 0 && <p className="text-xs text-muted-foreground">{disclosures.join(" ")}</p>}
           {flow.markers.length === 0 && <p className="text-sm text-muted-foreground">No configuration changes recorded.</p>}
-          <Changes markers={flow.markers} />
+          <Changes markers={flow.markers} disclosures={disclosures} />
           {(flow.paused ?? []).length > 0 && <PausedSpans spans={flow.paused ?? []} asOf={snapshot.as_of} />}
         </>
       )}

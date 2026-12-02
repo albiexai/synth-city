@@ -952,7 +952,7 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
         { stage: 'rework', before: unrecorded, after: unrecorded, changed: false, mapped: false, shown: false },
       ],
       ci_share: { before: { items: 6, share: 0.21, coverage: 'full', unknown_reasons: [] },
-        after: { items: 6, share: 0.34, coverage: 'full', unknown_reasons: [] } } })) } } }
+        after: { items: 6, share: 0.34, coverage: 'partial', unknown_reasons: [] } } })) } } }
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: v19 }))
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: width > 600 ? 900 : 844 })
@@ -963,9 +963,25 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
     if (width === 1440) {  // the default view: the stage waits wait behind their closed details controls
       const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
       expect(screens, 'Analysis on a v20 snapshot is at most 4.1 screens').toBeLessThanOrEqual(4.1)
+      const firstChange = page.getByRole('list', { name: 'Changes' }).getByRole('listitem').first()
+      const copyEvidence = firstChange.getByRole('button', { name: 'Copy evidence' })
+      await tabTo(page, copyEvidence)
+      await page.keyboard.press('Enter')
+      await expect(firstChange.getByRole('status')).toHaveText('Copied')
+      const [copied] = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied)
+      expect(copied.split('\n')).toEqual(expect.arrayContaining([
+        'Review · median 42 min → 18 min (n 6 → 6) · coverage full → full',
+        'Required checks · median 12 min → 11 min (n 6 → 6) · coverage full → full',
+        'Decisions · median 35 min → 9 min (n 6 → 6) · coverage full → full',
+        'Rework · not recorded (stage not recorded) · n 0 → 0 · coverage unavailable → unavailable',
+        'CI share · 21% → 34% (observed, partial coverage) (n 6 → 6) · coverage full → partial',
+        'Mapped stage · Review',
+        'Required-check changes are not recorded as change markers yet.',
+        'A decision wait shares any overlap with a pause.',
+      ]))
       await summaries.first().click()
       await expect(page.getByText('Review · median 42 min → 18 min (n 6 → 6)').first()).toBeVisible()
-      await expect(page.getByText('CI share · 21% → 34% (n 6 → 6)').first()).toBeVisible()
+      await expect(page.getByText('CI share · 21% → 34% (observed, partial coverage) (n 6 → 6)').first()).toBeVisible()
       await page.getByText(/^Queued before dispatch · median 3 h · p85 10 h · n 40/).click()
       await expect(page.getByRole('list', { name: 'Queue split' }).getByRole('listitem')).toHaveText([
         'At the dispatch limit · 2 d 12 h', 'Below the limit (a builder was free) · 25 h', 'Paused · 4 h',
