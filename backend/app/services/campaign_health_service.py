@@ -23,7 +23,7 @@ from app.services.retro_bottleneck_service import BottleneckWindow
 class CampaignHealthResponse(BaseModel):
     schema_version: Literal[1] = 1
     campaign_id: int
-    source: Literal["live", "frozen", "unavailable"]
+    source: Literal["live", "frozen", "building", "unavailable"]
     as_of: datetime | None  # the cutoff that the numbers describe
     item_time: snapshots.ItemTimeSection | None
     item_time_reason: str | None  # why there is no item time
@@ -61,9 +61,10 @@ async def campaign_health(db, campaign: Campaign, client) -> CampaignHealthRespo
         payload = stored.payload if stored is not None else None
         source = "frozen" if stored is not None else "unavailable"
     else:
-        payload = (await snapshots.build_snapshot(db, campaign, client)).model_dump(mode="json")
-        source = "live"
-    missing = "no_snapshot" if payload is None else None
+        snapshot = await snapshots.read_live_snapshot(db, campaign, client)
+        payload = snapshot.model_dump(mode="json") if snapshot is not None else None
+        source = "live" if snapshot is not None else "building"
+    missing = {"building": "snapshot_building", "unavailable": "no_snapshot"}.get(source)
     item_time, item_reason = _section(snapshots.ItemTimeSection, payload, "item_time", missing or "snapshot_without_item_time")
     bottlenecks = (payload or {}).get("bottlenecks")
     window, window_reason = _section(BottleneckWindow, bottlenecks or {}, "last_four_hours",

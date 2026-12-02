@@ -35,7 +35,7 @@ import math
 import re
 import time
 import uuid
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -45,9 +45,10 @@ from statistics import median
 from typing import Literal
 
 from pydantic import BaseModel, PrivateAttr
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from app.models.database import (
@@ -110,6 +111,9 @@ SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
 ASK_MEMBERSHIP_CACHE_SECONDS = 30.0
+LIVE_RESPONSE_SECONDS = 1.0
+_LIVE_FAILURE_SECONDS = 30.0
+_LIVE_FAILURE_LIMIT = 16
 _clock = time.monotonic
 # The campaign-wide read is keyed by the campaign id. A repository read (#1254) has its own key, so it never replaces
 # the campaign's entry that the Overview, the list and the asks read.
@@ -117,6 +121,9 @@ _cache: dict[int | tuple[int, str], tuple[float, tuple, Snapshot]] = {}
 # #1565: the build running now for a cache key. A second live read of the same campaign waits for it instead of
 # starting its own; before, every concurrent request built in parallel and they slowed each other down.
 _building: dict[int | tuple[int, str], asyncio.Future] = {}
+# Interactive reads share one worker across campaigns and repositories. There is no request queue.
+_live_build: tuple[tuple, asyncio.Task[Snapshot | None]] | None = None
+_live_failures: OrderedDict[tuple, tuple[float, bool]] = OrderedDict()
 _item_keys = aliased(FactoryContextKey)
 
 
@@ -496,6 +503,7 @@ def clear_cache() -> None:
     _cache.clear()
     _building.clear()
     _ask_membership_cache.clear()
+    _live_failures.clear()
 
 
 def cached_snapshot(campaign_id: int) -> Snapshot | None:
@@ -639,6 +647,90 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
     return tuple(rows)
 
 
+async def _reuse_snapshot(db, campaign, cache_key, key):
+    hit = _cache.get(cache_key)
+    if hit is None or hit[0] <= _clock():
+        return None
+    earlier_key = hit[1]
+    live, as_of = key[3], key[1]
+    same_live_cutoff = (live and earlier_key[3] and earlier_key[0] == key[0]
+                        and 0 <= (as_of - hit[2].as_of).total_seconds() < CACHE_SECONDS)
+    if earlier_key == key or same_live_cutoff:
+        # A cache hit still reads pending rate-limit windows, which have no persisted revision.
+        return await _refresh_rate_limited(db, campaign, hit, cache_key)
+    return None
+
+
+async def _build_live_read(engine, campaign_id, team_context_key, client, repository):
+    sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    async with sessions() as db:
+        if engine.dialect.name == "sqlite":
+            await db.execute(text("BEGIN"))
+        campaign = await db.get(Campaign, campaign_id)
+        if campaign is None or campaign.team_context_key != team_context_key or campaign.status == "finished":
+            return None
+        options = {} if repository is None else {"repository": repository}
+        return await build_snapshot(db, campaign, client, **options)
+
+
+def _finish_live_read(key, task):
+    global _live_build
+    if _live_build is not None and _live_build[1] is task:
+        _live_build = None
+    if task.cancelled() or (error := task.exception()) is None:
+        return
+    # Keep a bounded, short-lived failure marker for a poll after a detached build failed.
+    # An exception traceback can keep the worker's entire build in memory.
+    _live_failures[key] = (_clock() + _LIVE_FAILURE_SECONDS, isinstance(error, RepositoryNotInCampaign))
+    _live_failures.move_to_end(key)
+    if len(_live_failures) > _LIVE_FAILURE_LIMIT:
+        _live_failures.popitem(last=False)
+
+
+async def stop_live_snapshot_reads() -> None:
+    active = _live_build
+    if active is not None:
+        active[1].cancel()
+        await asyncio.gather(active[1], return_exceptions=True)
+    _live_failures.clear()
+
+
+async def read_live_snapshot(db, campaign: Campaign, client, *, repository: str | None = None) -> Snapshot | None:
+    """Return a current snapshot within the live read budget, or None while a build is pending."""
+    global _live_build
+    cache_key = _cache_key(campaign, repository)
+    hit = _cache.get(cache_key)
+    if hit is not None and hit[0] > _clock() and hit[1][3]:
+        now = _naive_utc(datetime.now(UTC))
+        fingerprint = await _fingerprint(db, campaign, scoped=True)
+        snapshot = await _reuse_snapshot(db, campaign, cache_key, (fingerprint, now, now, True))
+        if snapshot is not None:
+            return snapshot
+    bind = db.bind
+    engine = bind.engine if isinstance(bind, AsyncConnection) else bind
+    key = (engine, cache_key, campaign.team_context_key)
+    failure = _live_failures.pop(key, None)
+    if failure is not None and failure[0] > _clock():
+        if failure[1]:
+            raise RepositoryNotInCampaign(repository)
+        raise RuntimeError("Campaign snapshot build failed")
+    if _live_build is None:
+        task = asyncio.create_task(_build_live_read(engine, campaign.id, campaign.team_context_key, client, repository))
+        _live_build = (key, task)
+        task.add_done_callback(lambda done: _finish_live_read(key, done))
+    elif _live_build[0] == key:
+        task = _live_build[1]
+    else:
+        return None
+    # A slow or disconnected reader must leave the one build running for the next poll.
+    done, _ = await asyncio.wait((task,), timeout=LIVE_RESPONSE_SECONDS)
+    if task not in done:
+        return None
+    # This caller will see the original failure, so a later retry can build again.
+    _live_failures.pop(key, None)
+    return task.result()
+
+
 async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | None = None, observed_at: datetime | None = None,
                          cached: bool = True, membership=None, repository: str | None = None,
                          include_suite_growth: bool | None = None) -> Snapshot:
@@ -661,20 +753,16 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     live_read = as_of is None and observed_at is None
     as_of = _naive_utc(as_of if as_of is not None else datetime.now(UTC))
     observed = _naive_utc(observed_at) if observed_at is not None else as_of
+    cache_key = _cache_key(campaign, repository)
     if cached:
         # #1565: this team lifetime's own records key the cache. The factory-wide newest audit event changed on almost
         # every request, so the cache never hit; the ask identity already reads the team's events the same way.
         key = (await _fingerprint(db, campaign, scoped=True), as_of, observed, live_read)
-        hit = _cache.get(_cache_key(campaign, repository))
-        if hit is not None and hit[0] > _clock():
-            earlier_key = hit[1]
-            current_live_read = (live_read and earlier_key[3] and earlier_key[0] == key[0]
-                                 and 0 <= (as_of - hit[2].as_of).total_seconds() < CACHE_SECONDS)
-            if earlier_key == key or current_live_read:
-                # The recorder's pending windows are not records: its coverage is read again on every hit.
-                return await _refresh_rate_limited(db, campaign, hit, _cache_key(campaign, repository))
+        hit = await _reuse_snapshot(db, campaign, cache_key, key)
+        if hit is not None:
+            return hit
     single_flight = cached and live_read
-    pending = _building.get(_cache_key(campaign, repository)) if single_flight else None
+    pending = _building.get(cache_key) if single_flight else None
     if pending is not None:
         try:
             return await asyncio.shield(pending)
@@ -684,7 +772,7 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
             # V2 review (PR #1566): the building request was cancelled; this one builds instead of failing with it
     future = asyncio.get_running_loop().create_future() if single_flight else None
     if future is not None:
-        _building[_cache_key(campaign, repository)] = future
+        _building[cache_key] = future
     try:
         # The sixth and seventh arguments are passed only when given, so a build double with five stays valid (#1484).
         args = (db, campaign, client, as_of, observed) + (() if membership is None else (membership,))
@@ -694,7 +782,7 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
         snapshot = await _build(*args, **options)
     except BaseException as error:
         if future is not None:
-            _building.pop(_cache_key(campaign, repository), None)
+            _building.pop(cache_key, None)
             if isinstance(error, asyncio.CancelledError):
                 future.cancel()  # waiters see a cancelled build and build again themselves
             elif not future.done():
@@ -704,9 +792,9 @@ async def build_snapshot(db, campaign: Campaign, client, *, as_of: datetime | No
     if not live_read or repository is not None:
         snapshot._ready_to_finish = None
     if cached:
-        _cache[_cache_key(campaign, repository)] = (_clock() + CACHE_SECONDS, key, snapshot)
+        _cache[cache_key] = (_clock() + CACHE_SECONDS, key, snapshot)
     if future is not None:
-        _building.pop(_cache_key(campaign, repository), None)
+        _building.pop(cache_key, None)
         future.set_result(snapshot)
     return snapshot
 
