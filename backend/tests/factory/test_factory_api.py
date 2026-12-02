@@ -184,6 +184,15 @@ async def test_category_counts_cover_complete_selected_set(factory_client):
         assert response["items"][0]["category"] == category
 
 
+@pytest.mark.parametrize("category", ["split", "waiting"])
+async def test_split_and_waiting_categories_are_accepted_by_the_route(factory_client, category):
+    # #1905: the Overview links to these two lists; the route used to refuse them with 422.
+    response = await get_ok(factory_client, "work-items", category=category, limit=1)
+    assert response["filters"]["category"] == category
+    assert response["items"] == []  # no work item of the fixture is split or held
+    assert response["counts"].get(category, 0) == 0
+
+
 async def test_open_category_is_every_item_that_is_not_finished(factory_client, factory_store):
     statuses = tuple(projection.STATUS_CATEGORY) + ("future_status",)
     expected = sum(1 for i in range(132) if projection.STATUS_CATEGORY.get(
