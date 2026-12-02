@@ -1,16 +1,17 @@
 """Operator configuration, safe observation, and current-Leader assessments."""
 import asyncio
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 import httpx
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import require_mail_session, require_mail_session_or_operator, require_operator
+from app.api.v1.deps import factory_read_visibility, require_mail_session, require_mail_session_or_operator, require_operator
 from app.database import get_db
 from app.models.coordination import CoordinationAssessment, CoordinationPolicy, OperatorActionContextPreparation, OwnerFollowupRequest
 from app.models.database import MailAgentSession
 from app.services.github_coordination_service import CoordinationError, github_coordination_service as service
 from app.services.github_operator_attention_service import github_operator_attention_service
+from app.services.shared_read_cache import shared_read_cache
 
 router = APIRouter()
 
@@ -39,16 +40,26 @@ def conflict(error: CoordinationError):
 
 
 @router.get("/presets/{preset_id}/human-actions")
-async def human_actions(preset_id: int, response: Response, include_templates: bool = False,
-                        db: AsyncSession = Depends(get_db)):
+async def human_actions(preset_id: int, request: Request, response: Response, include_templates: bool = False,
+                        db: AsyncSession = Depends(get_db), visibility: tuple = Depends(factory_read_visibility)):
     response.headers["Cache-Control"] = "no-store"
-    try:
-        return await asyncio.wait_for(github_operator_attention_service.summary(
-            db, preset_id, include_templates=include_templates), timeout=9)
-    except CoordinationError as error:
-        raise conflict(error) from error
-    except TimeoutError:
-        raise HTTPException(status_code=409, detail="human_action_observations_unavailable") from None
+
+    async def load():
+        try:
+            return await asyncio.wait_for(github_operator_attention_service.summary(
+                db, preset_id, include_templates=include_templates), timeout=9)
+        except CoordinationError as error:
+            raise conflict(error) from error
+        except TimeoutError:
+            raise HTTPException(status_code=409, detail="human_action_observations_unavailable") from None
+
+    if include_templates:
+        # Decision gates need a new observation, even if an equivalent read is already running.
+        return await load()
+    return await shared_read_cache.response(
+        database=db.get_bind(), visibility=visibility, query=("human-actions", preset_id), load=load,
+        condition=",".join(request.headers.getlist("if-none-match")), cache_control="no-store",
+    )
 
 
 @router.post("/github-scopes/{scope_id}/operator-action-contexts/prepare")
