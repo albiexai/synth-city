@@ -158,7 +158,7 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
         {atTop}
         <CoverageLine snapshot={snapshot} note={recordingNote(snapshot)} />
         <CampaignTiles snapshot={snapshot} teamWide={repositoryView} hideTitle={tab !== "all"} />
-        <CampaignSize size={snapshot.size} />
+        <CampaignSize size={snapshot.size} atLimitSeconds={snapshot.flow?.queued?.split?.at_limit_seconds} />
       </Panel>
       <Panel name="analysis" show={tab}>
         {diagnosis}
