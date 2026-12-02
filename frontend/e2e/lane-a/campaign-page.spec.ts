@@ -926,6 +926,45 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
     await expect(showAll).toBeFocused()
     await inPanel(showAll)
   }
+  // #1883: a v19 snapshot. Each marker carries two shown stages and the CI share, and Flow its disclosed limits. Analysis stays
+  // within the same target at 1440 px, and nothing scrolls sideways at 390 px with every change open.
+  const side = (minutes: number) => ({ items: 6, median_seconds: minutes * 60, coverage: 'full', unknown_reasons: [] })
+  const unrecorded = { items: 0, median_seconds: null, coverage: 'unavailable', unknown_reasons: ['stage_not_recorded'] }
+  const v19 = { ...v44, snapshot: { ...v44.snapshot, reviews: REVIEWS, flow: {
+    ...v44.snapshot.flow,
+    marker_limits: ['required_check_changes_not_marker_sources', 'decision_waits_share_pause_overlap'],
+    markers: v44.snapshot.flow.markers.map(marker => ({ ...marker,
+      stages: [
+        { stage: 'review', before: side(42), after: side(18), changed: true, mapped: true, shown: true },
+        { stage: 'required_check', before: side(12), after: side(11), changed: false, mapped: false, shown: false },
+        { stage: 'decision', before: side(35), after: side(9), changed: true, mapped: false, shown: true },
+        { stage: 'rework', before: unrecorded, after: unrecorded, changed: false, mapped: false, shown: false },
+      ],
+      ci_share: { before: { items: 6, share: 0.21, coverage: 'full', unknown_reasons: [] },
+        after: { items: 6, share: 0.34, coverage: 'full', unknown_reasons: [] } } })) } } }
+  await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: v19 }))
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: width > 600 ? 900 : 844 })
+    await page.goto('/insights/retrospectives/41?tab=analysis')
+    await tabLink(page, 'Analysis').click()
+    const summaries = page.getByText(/^Stage waits and CI share \(3\)$/)
+    await expect(summaries).toHaveCount(3)
+    if (width === 1440) {  // the default view: the stage waits wait behind their closed details controls
+      const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
+      expect(screens, 'Analysis on a v19 snapshot is at most 4.1 screens').toBeLessThanOrEqual(4.1)
+      await summaries.first().click()
+      await expect(page.getByText('Review · median 42 min → 18 min (n 6 → 6)').first()).toBeVisible()
+      await expect(page.getByText('CI share · 21% → 34% (n 6 → 6)').first()).toBeVisible()
+    } else {  // every change and every details control open: nothing scrolls sideways
+      await page.getByRole('button', { name: /^Show all \d+ changes$/ }).click()
+      await expect(summaries).toHaveCount(11)
+      for (const summary of await summaries.all()) await summary.click()
+      await expect(page.getByText('Review · median 42 min → 18 min (n 6 → 6)')).toHaveCount(11)
+      expect(await page.locator('main').evaluate(element => element.scrollWidth)).toBeLessThanOrEqual(
+        await page.locator('main').evaluate(element => element.clientWidth),
+      )
+    }
+  }
 })
 
 // #1571 part 7a (#1839): at 1440x900 on the v4.4 campaign the headline tiles and the Size section are in the first screen. The

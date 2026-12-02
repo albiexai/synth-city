@@ -5,7 +5,8 @@ import { Button } from "@/components/ui/button";
 import { ChartContainer } from "@/components/ui/chart";
 import { formatServerTime, parseServerTime } from "@/lib/serverTime";
 import type {
-  CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, SnapshotMarkerSide, SnapshotPausedSpan,
+  CampaignSnapshot, SnapshotFieldChange, SnapshotFieldValue, SnapshotFlow, SnapshotMarkerShareSide, SnapshotMarkerSide,
+  SnapshotMarkerStageSide, SnapshotPausedSpan,
 } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
@@ -107,6 +108,80 @@ const changeText = (field: string, change?: SnapshotFieldChange) =>
   change === undefined ? fieldName(field)
     : `${fieldName(field)}: ${change.recorded ? `${value(change.before)} → ${value(change.after)}` : "value not recorded"}`;
 
+// #1570: the ranked stages a marker compares. Every stage stays in the snapshot; a marker shows the ones that moved past
+// the threshold or that the changed setting is about.
+const STAGE_NAMES: Record<string, string> = {
+  review: "Review", required_check: "Required checks", decision: "Decisions", rework: "Rework",
+};
+const NO_ITEM: Record<string, string> = {
+  no_item_merged_before: "no item merged before", no_item_dispatched_and_merged_since: "no item dispatched and merged since",
+};
+
+/** A side as recorded: its value (observed from an incomplete sample under partial coverage, which can move either way:
+ * V1 review 6149310325), no item, or not recorded with why; never 0. */
+function sideText(value: string | null, side: SnapshotMarkerStageSide | SnapshotMarkerShareSide) {
+  if (value !== null) return side.coverage === "partial" ? `${value} (observed, partial coverage)` : value;
+  const reasons = side.unknown_reasons ?? [];
+  const empty = reasons.find((reason) => reason in NO_ITEM);
+  return empty ? NO_ITEM[empty] : `not recorded (${reasonsText(reasons)})`;
+}
+
+/** "Review · median 30 min → 10 min (n 2 → 2)"; one "not recorded" when neither side has a value, with its counts kept
+ * (V1 review 6149310325): "Rework · not recorded (stage not recorded) · n 0 → 0". */
+function compared(name: string, before: string, after: string, items: [number, number], measure = "") {
+  if (before === after && before.startsWith("not recorded")) return `${name} · ${before} · n ${items[0]} → ${items[1]}`;
+  return `${name} · ${measure}${before} → ${after} (n ${items[0]} → ${items[1]})`;
+}
+
+// V1 review 6149310325: a frozen older snapshot reads back with stages [] and ci_share null; only entries make it v19
+const hasStages = (marker: Marker) => (marker.stages?.length ?? 0) > 0 || marker.ci_share != null;
+
+/** v19 (#1883): the time, the item time and its exclusions on one line, so the stage waits fit the Analysis length target
+ * (#1848). */
+function ItemTimeLine({ marker }: { marker: Marker }) {
+  const { at, before, after, straddling, unknown } = marker;
+  const side = (value: SnapshotMarkerSide) => (value.median_seconds === null ? "unknown" : formatDuration(value.median_seconds));
+  const small = before.small_sample || after.small_sample ? " · small sample" : "";
+  return (
+    <p className="wrap-anywhere">
+      <span className="text-xs text-muted-foreground">{formatServerTime(at)} · </span>
+      Item time · median {side(before)} → {after.items === 0 ? "no item dispatched and merged since" : side(after)} (n {before.items} → {after.items}){small}
+      <span className="text-xs text-muted-foreground"> · excluded {straddling} across the change and {unknown} with unknown time</span>
+    </p>
+  );
+}
+
+function MarkerStages({ marker }: { marker: Marker }) {
+  const shown = (marker.stages ?? []).filter((stage) => stage.shown);
+  const share = marker.ci_share;
+  const duration = (side: SnapshotMarkerStageSide) =>
+    sideText(side.median_seconds === null ? null : formatDuration(side.median_seconds), side);
+  const percent = (side: SnapshotMarkerShareSide) =>
+    sideText(side.share === null ? null : `${Math.round(side.share * 100)}%`, side);
+  const count = shown.length + (share ? 1 : 0);
+  if (!count) return null;
+  return (
+    <details className="text-xs">
+      <summary className="cursor-pointer">Stage waits and CI share ({count})</summary>
+      <ul aria-label="Stage waits and CI share" className="mt-1 space-y-0.5 wrap-anywhere">
+        {shown.map(({ stage, before, after }) => (
+          <li key={stage}>
+            {compared(STAGE_NAMES[stage] ?? fieldName(stage), duration(before), duration(after), [before.items, after.items],
+              "median ")}
+          </li>
+        ))}
+        {share && <li>{compared("CI share", percent(share.before), percent(share.after), [share.before.items, share.after.items])}</li>}
+      </ul>
+    </details>
+  );
+}
+
+// #1570: what a marker cannot show yet, said beside the comparison
+const LIMITS: Record<string, string> = {
+  required_check_changes_not_marker_sources: "Required-check changes are not recorded as change markers yet.",
+  decision_waits_share_pause_overlap: "A decision wait shares any overlap with a pause.",
+};
+
 export function CampaignChangeComparisons({ markers }: { markers: Marker[] }) {
   return markers.map((marker) => {
     const { at, fields, changes, before, after, straddling, unknown } = marker;
@@ -117,17 +192,26 @@ export function CampaignChangeComparisons({ markers }: { markers: Marker[] }) {
             <span key={field} className="block">{changeText(field, changes?.find((change) => change.field === field))}</span>
           ))}
         </h5>
-        <p className="text-xs text-muted-foreground">{formatServerTime(at)} · Median item time</p>
-        <dl className="grid grid-cols-2 gap-2">
-          <Comparison label="Before" side={before} />
-          {after.items === 0 ? (
-            <div>
-              <dt className="font-medium">After</dt>
-              <dd className="text-muted-foreground">No item dispatched and merged since</dd>
-            </div>
-          ) : <Comparison label="After" side={after} />}
-        </dl>
-        <p className="text-xs text-muted-foreground">Excluded {straddling} across the change and {unknown} with unknown time.</p>
+        {hasStages(marker) ? (
+          <>
+            <ItemTimeLine marker={marker} />
+            <MarkerStages marker={marker} />
+          </>
+        ) : (
+          <>
+            <p className="text-xs text-muted-foreground">{formatServerTime(at)} · Median item time</p>
+            <dl className="grid grid-cols-2 gap-2">
+              <Comparison label="Before" side={before} />
+              {after.items === 0 ? (
+                <div>
+                  <dt className="font-medium">After</dt>
+                  <dd className="text-muted-foreground">No item dispatched and merged since</dd>
+                </div>
+              ) : <Comparison label="After" side={after} />}
+            </dl>
+            <p className="text-xs text-muted-foreground">Excluded {straddling} across the change and {unknown} with unknown time.</p>
+          </>
+        )}
       </li>
     );
   });
@@ -207,6 +291,11 @@ export function CampaignFlow({ snapshot, teamId }: { snapshot: CampaignSnapshot;
           <Throughput flow={flow} startedAt={snapshot.started_at} asOf={snapshot.as_of} />
           <h4 className="text-sm font-semibold">Before and after each change</h4>
           {flow.marker_coverage !== "full" && <p className="text-sm text-muted-foreground">Change marker coverage is {flow.marker_coverage}.</p>}
+          {(flow.marker_limits ?? []).length > 0 && (
+            <p className="text-xs text-muted-foreground">
+              {(flow.marker_limits ?? []).map((limit) => LIMITS[limit] ?? fieldName(limit)).join(" ")}
+            </p>
+          )}
           {flow.markers.length === 0 && <p className="text-sm text-muted-foreground">No configuration changes recorded.</p>}
           <Changes markers={flow.markers} />
           {(flow.paused ?? []).length > 0 && <PausedSpans spans={flow.paused ?? []} asOf={snapshot.as_of} />}
