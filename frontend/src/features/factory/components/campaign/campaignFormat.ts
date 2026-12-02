@@ -20,7 +20,8 @@ export function joinWithAnd(names: string[]): string {
   return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
-export const stageName = (stage: HealthBottleneckStage) => stage.stage.replaceAll("_", " ");
+export const stageName = (stage: HealthBottleneckStage) =>
+  stage.stage === "dispatch_builder_free" ? "dispatch (a builder was free)" : stage.stage.replaceAll("_", " ");
 
 /**
  * The stage with the actor that had to act, on every surface: "Waiting for the Leader (decision)" or
@@ -28,8 +29,9 @@ export const stageName = (stage: HealthBottleneckStage) => stage.stage.replaceAl
  * of a wait names both.
  */
 export function bottleneckStageLabel(stage: HealthBottleneckStage, labels?: ActorLabels): string {
-  const actor = actorText(stage.actor, labels);
   const name = stageName(stage);
+  if (stage.stage === "dispatch_builder_free") return `Waiting for ${name}`;
+  const actor = actorText(stage.actor, labels);
   if (stage.group === "waiting") return `Waiting for ${actor} (${name})`;
   return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${actor}`;
 }

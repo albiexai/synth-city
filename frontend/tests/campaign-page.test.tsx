@@ -634,6 +634,7 @@ describe("flow and size", () => {
     expect(sizeRegion).toHaveTextContent("Median 12.5 · largest 20");
     expect(sizeRegion).toHaveTextContent("Median unknown · largest unknown");
     expect(sizeRegion).toHaveTextContent("6 · includes disabled slots");
+    expect(sizeRegion).not.toHaveTextContent("Recorded queue time at the dispatch limit");
     expect(sizeRegion).toHaveTextContent("slot changes are not recorded yet");
     expect(sizeRegion).toHaveTextContent("3 · team-wide · excludes campaign asks and replies");
     expect(within(sizeRegion).getByRole("list", { name: "Agent Mail by sender role" })).toHaveTextContent("leader 3");

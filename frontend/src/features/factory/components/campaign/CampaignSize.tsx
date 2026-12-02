@@ -1,4 +1,5 @@
 import type { SnapshotSize, SnapshotSizeMeasure } from "@/types/factory";
+import { formatDuration } from "../../auditSummary";
 import { Section } from "./SectionShell";
 import { Coverage } from "./CampaignMeasures";
 import { reasonsText, Unknown } from "./campaignReasons";
@@ -17,7 +18,7 @@ function Measure({ name, measure }: { name: string; measure: SnapshotSizeMeasure
   );
 }
 
-export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
+export function CampaignSize({ size, atLimitSeconds }: { size?: SnapshotSize | null; atLimitSeconds?: number }) {
   return (
     <Section id="campaign-size" title="Size" surface="overview">
       {size == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_size"]} /></p> : (
@@ -37,6 +38,11 @@ export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
             <div>
               <dt className="font-medium">Configured slots</dt>
               <dd>{size.team_size === null ? "Unknown" : `${size.team_size} · includes disabled slots`}</dd>
+              {atLimitSeconds != null && (
+                <dd className="text-xs text-muted-foreground wrap-anywhere">
+                  Recorded queue time at the dispatch limit · {atLimitSeconds === 0 ? "0 min" : formatDuration(atLimitSeconds)}
+                </dd>
+              )}
             </div>
             <Measure name="Lines changed per PR" measure={size.lines} />
             <Measure name="Files changed per PR" measure={size.files} />
