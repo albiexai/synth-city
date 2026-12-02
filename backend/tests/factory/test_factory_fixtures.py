@@ -11,6 +11,7 @@ from app.main import app
 from app.models import factory_schemas as wire
 from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScope
 from app.services import factory_projection_service as projection
+from app.services import shared_read_cache as cache_module
 
 pytestmark = pytest.mark.asyncio
 FIXTURES = Path(__file__).parent / "fixtures" / "v1-p04"
@@ -47,8 +48,13 @@ async def test_frontend_backend_fixture_parity():
 async def test_frozen_response_contract(factory_client, factory_store, monkeypatch, request):
     files = {}
     ids = factory_store.ids
+    now = 0.0
+    monkeypatch.setattr(cache_module, "monotonic", lambda: now)
 
     async def record(file, scenario, endpoint, query=None, status=200, method="GET", **kwargs):
+        nonlocal now
+        # Each fixture scenario observes its own staged state after any preceding TTL.
+        now += cache_module.READ_TTL_SECONDS
         response = await factory_client.request(method, endpoint, params=query, **kwargs)
         assert response.status_code == status, response.text
         files.setdefault(file, {})[scenario] = {
