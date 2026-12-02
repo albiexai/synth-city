@@ -9,7 +9,13 @@ from app.api.v1 import campaigns as routes
 from app.config import settings
 from app.database import get_db
 from app.main import app
-from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScope
+from app.models.database import (
+    AgentTeamSlot,
+    GithubWorkItem,
+    MailAgentSession,
+    MailTeamMember,
+    TeamGithubScope,
+)
 from app.services import campaign_design_review_service as design
 from app.services import factory_audit_service as audit
 from app.services.agent_mail_service import agent_mail_service
@@ -86,6 +92,7 @@ async def review_case(db, team, monkeypatch):
         await audit.context_key_for(db, "scope", scope_id)
     reviewer, verifier_headers = await _mail_session(db, team.v1)
     _, builder_headers = await _mail_session(db, team.builder)
+    _, leader_headers = await _mail_session(db, team.leader)
     _, outsider = await _member(db, team.world.other, "outside", "verifier", 0)
     _, outsider_headers = await _mail_session(db, outsider)
     await db.commit()
@@ -103,7 +110,7 @@ async def review_case(db, team, monkeypatch):
             db=db, scope=scope, campaign=team.campaign, campaign_id=team.campaign.id,
             items=(first, second), ordinary=ordinary, fake=fake,
             client=client, reviewer=reviewer, verifier=verifier_headers, builder=builder_headers,
-            outsider=outsider_headers,
+            outsider=outsider_headers, leader=leader_headers, leader_slot=team.leader_slot,
         )
 
 
@@ -165,19 +172,47 @@ async def test_one_feature_review_opens_after_known_members_merge(review_case):
     [
         ("builder", 403, "design_reviewer_required"),
         ("outsider", 403, "design_reviewer_required"),
+        ("verifier_owner", 403, "design_reviewer_required"),
+        ("leader_verifier", 403, "design_reviewer_required"),
+        ("non_verifier", 403, "design_reviewer_required"),
+        ("replaced_member", 403, "design_reviewer_required"),
         ("stale_build", 409, "design_integration_head_changed"),
         ("missing_viewport", 422, "design_evidence_viewports_mismatch"),
         ("reopened_item", 409, "design_review_context_changed"),
+        ("changed_delivery", 409, "design_review_context_changed"),
         ("changed_session", 403, "design_reviewer_required"),
     ],
 )
 async def test_design_verdict_refuses_stale_or_unauthorized_evidence(review_case, monkeypatch, case_name, status, code):
     case = review_case
-    review = await _opened(case)
+    if case_name == "verifier_owner":
+        # Capture the verifier's own delivery in the review before submitting the verdict.
+        case.items[0].owner_slot_id = case.reviewer.team_slot_id
+        await case.db.commit()
+        await design.reconcile_scope(case.db, case.scope.id, case.fake)
+        review, = await design.review_evidence(case.db, case.campaign_id)
+    else:
+        review = await _opened(case)
     payload = _visual_verdict()
     headers = case.verifier
     if case_name in {"builder", "outsider"}:
         headers = getattr(case, case_name)
+    elif case_name == "leader_verifier":
+        case.leader_slot.role = "verifier"
+        await case.db.commit()
+        headers = case.leader
+    elif case_name == "non_verifier":
+        slot = await case.db.get(AgentTeamSlot, case.reviewer.team_slot_id)
+        slot.role = "builder"
+        await case.db.commit()
+    elif case_name == "replaced_member":
+        # Keep the original capability and pane live while replacing its member.
+        case.db.add(MailTeamMember(
+            identity_key="fixture-replacement", repo_id="design", repo_path="/fixture/design", repo_name="design",
+            display_name="Replacement", participant_kind="team_slot", team_preset_id=case.reviewer.team_preset_id,
+            team_slot_id=case.reviewer.team_slot_id,
+        ))
+        await case.db.commit()
     elif case_name == "stale_build":
         case.fake.head = "b" * 40
     elif case_name == "missing_viewport":
@@ -185,7 +220,12 @@ async def test_design_verdict_refuses_stale_or_unauthorized_evidence(review_case
     elif case_name == "reopened_item":
         case.items[1].dispatch_status = "dispatched"
         await case.db.commit()
-    else:
+    elif case_name == "changed_delivery":
+        case.items[1].last_verified_sha = "c" * 40
+        await case.db.commit()
+        features = await design.observe_features(case.db, case.scope.id, case.fake)
+        assert features[10].ready and features[10].digest != review["feature_digest"]
+    elif case_name == "changed_session":
         head = case.fake.get_ref
 
         async def change_session(*args, **kwargs):
@@ -228,7 +268,7 @@ async def test_cli_verdict_records_output_on_the_exact_integration_build(review_
 
 @pytest.mark.invariant
 @pytest.mark.parametrize("destination", ["label", "milestone"])
-async def test_findings_publish_in_campaign_once_and_only_director_accepts(review_case, destination):
+async def test_findings_publish_in_campaign_once_and_only_director_accepts(review_case, destination, monkeypatch):
     case = review_case
     if destination == "milestone":
         case.campaign.selector = "milestone:Design release"
@@ -247,6 +287,17 @@ async def test_findings_publish_in_campaign_once_and_only_director_accepts(revie
     accept = f"/api/v1/agent-teams/campaign-design-findings/{allowed['id']}/accept"
     unauthenticated = await case.client.post(accept, headers=case.verifier, json={"reason": "Allow it."})
     assert unauthenticated.status_code in {401, 403}
+    through_mail = await case.client.post(accept, headers=_OPERATOR | case.verifier, json={"reason": "Allow it."})
+    assert through_mail.status_code == 403 and through_mail.json()["detail"]["code"] == "director_action_not_via_mail"
+
+    await case.db.refresh(case.reviewer)
+    for actor in (
+        audit.derive_actor(actor_kind="member", member_id=case.reviewer.member_id, session_id=case.reviewer.id),
+        audit.derive_actor(actor_kind="operator", session_id=case.reviewer.id, via="mail_tool"),
+    ):
+        with pytest.raises(design.DesignReviewError) as refused:
+            await design.accept_finding(case.db, allowed["id"], "Allow it.", actor)
+        assert refused.value.code == "design_acceptance_director_required"
     accepted = await case.client.post(accept, headers=_OPERATOR, json={"reason": "The shorter label is intentional."})
     assert accepted.status_code == 200 and accepted.json()["accepted_at"]
 
@@ -254,9 +305,23 @@ async def test_findings_publish_in_campaign_once_and_only_director_accepts(revie
     await design.reconcile_scope(case.db, case.scope.id, case.fake)
     uncertain, _ = (await design.review_evidence(case.db, case.campaign_id))[0]["findings"]
     assert uncertain["id"] == pending["id"] and uncertain["publication"] == "uncertain"
-    await design.reconcile_scope(case.db, case.scope.id, case.fake)
-    await design.reconcile_scope(case.db, case.scope.id, case.fake)
     created, = case.fake.created
+    visible = case.fake.labelled["a1"] if destination == "label" else case.fake.milestone_issues[("a1", 7)]
+    visible.remove(created)
+    case.scope.github_auth_mode = "app"
+    case.scope.github_app_installation_id = 17
+    await case.db.commit()
+
+    async def no_write_token(*_args, **_kwargs):
+        raise AssertionError("An uncertain finding must not obtain a new issue write token")
+
+    monkeypatch.setattr(design.github_app_auth_service, "mint_repository_token", no_write_token)
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    assert case.fake.created == [created]
+    visible.append(created)
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    await design.reconcile_scope(case.db, case.scope.id, case.fake)
+    assert case.fake.created == [created]
     assert "Design review follow-up for #10." in created["body"]
     if destination == "label":
         assert created["labels"] == [{"name": "v4.4"}]
