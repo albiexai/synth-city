@@ -11,7 +11,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, get_args
 
-from sqlalchemy import func, or_, select, tuple_
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from mcp_shim.work_remaining_protocol import MAX_AGE
@@ -28,6 +28,7 @@ from app.models.schemas import MAIL_REQUEST_KINDS, AgentActivityObservation, Una
 from app.services.github_coordination_service import hold_code
 from app.services.github_dispatch_service import ESCALATION_REASONS
 from app.services.github_operator_attention_service import github_operator_attention_service
+from app.services.github_work_item_disposition_service import disposition_condition
 from app.services.github_operator_context_service import bind_attempt
 from app.services.github_work_progress_service import github_work_progress_service
 from app.services.agent_team_campaign_service import agent_team_campaign_service
@@ -237,7 +238,7 @@ class AgentTeamSummaryService:
             .order_by(TeamGithubScope.id).limit(33))).all())
         selected = (select(GithubWorkItem).join(TeamGithubScope,
             TeamGithubScope.id == GithubWorkItem.scope_id).where(TeamGithubScope.preset_id == preset_id,
-            GithubWorkItem.dispatch_status.not_in(FINISHED_STATUSES)))
+            GithubWorkItem.dispatch_status.not_in(FINISHED_STATUSES), ~disposition_condition()))
         # #1142: a repository or harness filter narrows the unfinished items themselves, so remaining work, next
         # actors and coverage are computed over the same work. A harness keeps only owned work.
         if scope_id is not None:
@@ -263,7 +264,8 @@ class AgentTeamSummaryService:
             GithubApprovalRequest.dispatch_nonce, GithubApprovalRequest.approval_round)
             .join(GithubWorkItem, GithubWorkItem.id == GithubApprovalRequest.work_item_id)
             .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
-            .where(TeamGithubScope.preset_id == preset_id, GithubApprovalRequest.status == "pending"))
+            .where(TeamGithubScope.preset_id == preset_id, GithubApprovalRequest.status == "pending",
+                   ~disposition_condition()))
         if work_item_id is not None:
             pending_approvals = pending_approvals.where(GithubApprovalRequest.work_item_id == work_item_id)
         approvals = tuple((await db.execute(pending_approvals.order_by(GithubApprovalRequest.id).limit(65))).all())
@@ -272,7 +274,8 @@ class AgentTeamSummaryService:
             TeamGithubScope.id == GithubWorkItem.scope_id).outerjoin(
             GithubWorkspace, GithubWorkspace.leased_item_id == GithubWorkItem.id).where(
             TeamGithubScope.preset_id == preset_id, GithubWorkItem.owner_slot_id.is_not(None),
-            or_(GithubWorkItem.dispatch_status.not_in(FINISHED_STATUSES), GithubWorkspace.id.is_not(None)))
+            or_(and_(GithubWorkItem.dispatch_status.not_in(FINISHED_STATUSES), ~disposition_condition()),
+                GithubWorkspace.id.is_not(None)))
         pending_recipients = select(MailTeamMember.team_slot_id).join(
             MailMessage, MailMessage.recipient_member_id == MailTeamMember.id).where(
             MailTeamMember.team_preset_id == preset_id, MailTeamMember.team_slot_id.is_not(None),
@@ -311,7 +314,8 @@ class AgentTeamSummaryService:
             .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
             .where(TeamGithubScope.preset_id == preset_id, GithubOwnerObservationPause.status == "paused",
                    GithubWorkItem.dispatch_status == "escalated",
-                   GithubWorkItem.escalation_reason == _LEGACY_OBSERVATION_PAUSE_REASON)
+                   GithubWorkItem.escalation_reason == _LEGACY_OBSERVATION_PAUSE_REASON,
+                   ~disposition_condition())
             .order_by(GithubOwnerObservationPause.id).limit(65))).all())
 
     async def _inspection_reasons(self, db, preset_id, actions, dispatch_nonces):
@@ -332,7 +336,7 @@ class AgentTeamSummaryService:
         ).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id).where(
             TeamGithubScope.preset_id == preset_id,
             GithubWorkItem.id.in_({key[2] for key in keys}),
-            GithubWorkItem.dispatch_status.in_(ATTENTION_STATUSES),
+            GithubWorkItem.dispatch_status.in_(ATTENTION_STATUSES), ~disposition_condition(),
         ))).all()
         reasons = {}
         for row in rows:

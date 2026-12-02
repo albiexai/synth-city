@@ -13,10 +13,13 @@ import { CampaignCI, CampaignCIDetail } from "../components/campaign/CampaignCI"
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignLessons } from "../components/campaign/CampaignLessons";
+import { CampaignDesignReviews } from "../components/campaign/CampaignDesignReviews";
 import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFinish";
 import { FinishingStatus, FreezeNow } from "../components/campaign/CampaignFinishing";
+import { CampaignAdjustStart } from "../components/campaign/CampaignAdjustStart";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignRepositories } from "../components/campaign/CampaignRepositories";
+import { CampaignReviews } from "../components/campaign/CampaignReviews";
 import { CampaignSize } from "../components/campaign/CampaignSize";
 import { CampaignTabs, CoverageLine, tabFromValue, type CampaignTab } from "../components/campaign/CampaignTabs";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
@@ -78,6 +81,9 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
           <Button variant="outline" size="sm" className="min-h-11" onClick={onRefresh}>Refresh</Button>
           {frozenSnapshot && campaign.status === "finished" && (
             <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
+          )}
+          {campaign.status === "active" && campaign.team && (
+            <CampaignAdjustStart key={`adjust-${campaign.id}`} teamId={campaign.team.id} startedAt={campaign.started_at} onChanged={onRefresh} />
           )}
           {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} />}
           {freezable && <FreezeNow key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} views={data.finishing?.views ?? null} />}
@@ -156,12 +162,14 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
       </Panel>
       <Panel name="analysis" show={tab}>
         {diagnosis}
+        <CampaignReviews reviews={snapshot.reviews} />
         <CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} />
         <CampaignFlow snapshot={snapshot} teamId={teamId} />
         {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
       </Panel>
       <Panel name="details" show={tab}>
         {lessons}
+        {!repositoryView && <CampaignDesignReviews reviews={snapshot.design_reviews} notes={snapshot.design_review_notes} />}
         <CampaignCI ci={snapshot.ci} detail={ciPage} />
         {/* A pinned snapshot has no page of its own: its recorded detail follows the summary, from the pinned snapshot. */}
         {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline team={teamId ?? null} />}

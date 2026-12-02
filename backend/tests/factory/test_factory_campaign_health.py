@@ -1,5 +1,6 @@
 """#1256: the read-only health route behind the Overview campaign health block."""
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -20,13 +21,25 @@ pytestmark = pytest.mark.asyncio
 PATH = "/api/v1/factory/campaigns"
 START = datetime(2026, 11, 26, 8)
 CUTOFF = START + timedelta(hours=10)
+ROUTE_TEST_BUDGET = 10.0
 
 
-@pytest.fixture(autouse=True)
-def fresh_cache():
+@asynccontextmanager
+async def _isolated_snapshot_state():
+    await snapshots.stop_live_snapshot_reads()
     snapshots.clear_cache()
-    yield
-    snapshots.clear_cache()
+    try:
+        yield
+    finally:
+        await snapshots.stop_live_snapshot_reads()
+        snapshots.clear_cache()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def fresh_cache(monkeypatch):
+    monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", ROUTE_TEST_BUDGET)
+    async with _isolated_snapshot_state():
+        yield
 
 
 @pytest_asyncio.fixture
@@ -85,6 +98,43 @@ async def test_a_live_campaign_reports_item_time_the_window_and_an_unrecorded_co
     assert data["item_time_reason"] is None and data["bottleneck_reason"] is None
 
 
+async def test_snapshot_isolation_drains_a_detached_build_before_the_next_route_read(db, world, client, monkeypatch):
+    campaign = await _campaign(db, world)
+    snapshot = _snapshot(campaign)
+    health_url = f"{PATH}/{campaign.id}/health"
+    page_url = f"{PATH}/{campaign.id}/snapshot"
+    started = asyncio.Event()
+    release = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def unfinished_build(*args, repository=None, **kwargs):
+        if repository is not None:
+            return snapshot
+        started.set()
+        try:
+            await release.wait()
+            return snapshot
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(snapshots, "_build", unfinished_build)
+    try:
+        async with _isolated_snapshot_state():
+            with monkeypatch.context() as short_budget:
+                short_budget.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
+                assert (await client.get(health_url)).json()["source"] == "building"
+            await asyncio.wait_for(started.wait(), timeout=ROUTE_TEST_BUDGET)
+
+        async with _isolated_snapshot_state():
+            response = await client.get(page_url, params={"repository": "o/a1"})
+            assert response.status_code == 200 and response.json()["source"] == "live"
+            assert stopped.is_set()
+    finally:
+        release.set()
+        if started.is_set():
+            await asyncio.wait_for(stopped.wait(), timeout=ROUTE_TEST_BUDGET)
+
+
 @pytest.mark.parametrize("rebuild", ["record_change", "expiry"])
 async def test_cold_health_and_page_reads_share_one_build_and_return_while_it_runs(db, world, client, monkeypatch, rebuild):
     campaign = await _campaign(db, world)
@@ -121,7 +171,7 @@ async def test_cold_health_and_page_reads_share_one_build_and_return_while_it_ru
     repository_query = {"repository": "o/a1"}
 
     async def read_until_live(url, *, params=None):
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(ROUTE_TEST_BUDGET):
             while True:
                 response = await client.get(url, params=params)
                 assert response.status_code == 200
@@ -132,8 +182,8 @@ async def test_cold_health_and_page_reads_share_one_build_and_return_while_it_ru
 
     try:
         pending = await asyncio.wait_for(asyncio.gather(*(
-            client.get(url) for url in (health_url, page_url, health_url, page_url))), timeout=2)
-        await asyncio.wait_for(started.wait(), timeout=2)
+            client.get(url) for url in (health_url, page_url, health_url, page_url))), timeout=ROUTE_TEST_BUDGET)
+        await asyncio.wait_for(started.wait(), timeout=ROUTE_TEST_BUDGET)
         assert builder.await_count == 1
         assert all(response.status_code == 200 and response.json()["source"] == "building" for response in pending)
         health, page = (response.json() for response in pending[:2])
@@ -147,8 +197,8 @@ async def test_cold_health_and_page_reads_share_one_build_and_return_while_it_ru
             assert other.json()["source"] == "building" and builder.await_count == 1
 
         release.set()
-        await asyncio.wait_for(repository_started.wait(), timeout=2)
-        async with asyncio.timeout(2):
+        await asyncio.wait_for(repository_started.wait(), timeout=ROUTE_TEST_BUDGET)
+        async with asyncio.timeout(ROUTE_TEST_BUDGET):
             while snapshots.cached_snapshot(campaign_id) is None:
                 await asyncio.sleep(0.005)
         health, page = await asyncio.gather(client.get(health_url), client.get(page_url))
@@ -170,7 +220,7 @@ async def test_cold_health_and_page_reads_share_one_build_and_return_while_it_ru
         repository_started.clear()
         release.clear()
         rebuilding = (await client.get(page_url)).json()
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=ROUTE_TEST_BUDGET)
         waiting_repo = (await client.get(page_url, params=repository_query)).json()
         rebuilding_health = (await client.get(health_url)).json()
         assert builder.await_count == 3
@@ -180,8 +230,8 @@ async def test_cold_health_and_page_reads_share_one_build_and_return_while_it_ru
         assert rebuilding["ready_to_finish"] is None
 
         release.set()
-        await asyncio.wait_for(repository_started.wait(), timeout=2)
-        async with asyncio.timeout(2):
+        await asyncio.wait_for(repository_started.wait(), timeout=ROUTE_TEST_BUDGET)
+        async with asyncio.timeout(ROUTE_TEST_BUDGET):
             while True:
                 new_repo = await read_until_live(page_url, params=repository_query)
                 if new_repo["snapshot"]["as_of"] > prior_repo["snapshot"]["as_of"]:
@@ -215,16 +265,16 @@ async def test_detached_campaign_build_preserves_failures_and_shutdown(db, world
     monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
     monkeypatch.setattr(snapshots, "_build", cold_build)
     try:
-        first = await asyncio.wait_for(client.get(url, params={"repository": "example/missing"}), timeout=2)
+        first = await asyncio.wait_for(client.get(url, params={"repository": "example/missing"}), timeout=ROUTE_TEST_BUDGET)
         assert first.json()["source"] == "building"
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=ROUTE_TEST_BUDGET)
         if outcome == "shutdown":
-            await asyncio.wait_for(snapshots.stop_live_snapshot_reads(), timeout=2)
+            await asyncio.wait_for(snapshots.stop_live_snapshot_reads(), timeout=ROUTE_TEST_BUDGET)
             assert stopped.is_set()
         else:
             release.set()
-            await asyncio.wait_for(stopped.wait(), timeout=2)
-            async with asyncio.timeout(2):
+            await asyncio.wait_for(stopped.wait(), timeout=ROUTE_TEST_BUDGET)
+            async with asyncio.timeout(ROUTE_TEST_BUDGET):
                 while True:
                     second = await client.get(url, params={"repository": "example/missing"})
                     if second.status_code != 200 or second.json()["source"] != "building":

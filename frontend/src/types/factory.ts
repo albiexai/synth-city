@@ -637,6 +637,24 @@ export type SnapshotRepositoryRow = {
   ci_share?: SnapshotMetric | null;
   top_bottleneck?: SnapshotRepositoryBottleneck | null;
 };
+export type SnapshotReviewRound = "0" | "1" | "2" | "3+";
+export type SnapshotReviewBand = "0-100" | "101-400" | "over-400" | "unknown";
+export type SnapshotReviewStats = {
+  items: number;
+  unknown_items?: number;
+  rounds: Record<SnapshotReviewRound, number>;
+  median_rounds: number | null;
+  first_pass_accepted: number;
+  first_pass_rate: number | null;
+  causes: { cause: string | null; count: number }[];
+};
+export type SnapshotReviews = {
+  overall: SnapshotReviewStats;
+  by_size: (SnapshotReviewStats & { band: SnapshotReviewBand })[];
+  coverage: string;
+  unknown_reasons: string[];
+};
+
 export type CampaignSnapshot = {
   repositories?: SnapshotRepositoryRow[];
   campaign_id: number;
@@ -653,7 +671,10 @@ export type CampaignSnapshot = {
   bottlenecks?: CampaignBottlenecksSection | null;
   flow?: SnapshotFlow | null;
   size?: SnapshotSize | null;
+  reviews?: SnapshotReviews | null;
   lessons?: CampaignLessons | null;
+  design_reviews?: CampaignDesignReview[] | null;
+  design_review_notes?: CampaignDesignNote[] | null;
   actor_labels?: Record<string, string>; // #1565: "member:57" -> its slot's display name; absent before v4.4.1
 };
 // #1257: the ranking in two labelled windows. The page of #1493 shows the whole-campaign one.
@@ -674,10 +695,46 @@ export type CampaignFinishingView = {
 };
 export type CampaignFinishingStatus = { snapshot_taken_at: string; deadline_at: string; views: CampaignFinishingView[] };
 export type CampaignOpenIssue = { repo: string; issue_number: number; title: string; state: string };
+export type CampaignDesignFinding = {
+  id: number;
+  element: string;
+  detail: string;
+  kind: "differs" | "missing";
+  severity: "minor" | "major" | "blocking";
+  followup_issue_number: number | null;
+  accepted_at: string | null;
+  acceptance_reason: string | null;
+};
+export type CampaignDesignReview = {
+  id: number;
+  repo_owner: string;
+  repo_name: string;
+  source_issue_number: number;
+  verdict: "matches" | "differs" | "missing";
+  reviewed_head_sha: string;
+  evidence: Array<{ kind: "screenshot" | "output"; url: string; viewport: number | null }>;
+  findings: CampaignDesignFinding[];
+};
+export type CampaignDesignBlocker = {
+  repo: string;
+  source_issue_number: number | null;
+  reason: "design_evidence_unavailable" | "design_delivery_pending" | "design_verdict_required"
+    | "design_followup_unlinked" | "design_followup_open" | "design_followup_unavailable";
+  finding: CampaignDesignFinding | null;
+  delivery?: { scope_id: number; source_issue_number: number; feature_digest: string };
+};
+export type CampaignDesignNote = {
+  repo: string;
+  issue_number: number;
+  kind: "closed_without_reference" | "delivery_accepted";
+  acceptance_reason: string | null;
+};
 export type CampaignFinishState = {
   campaign_id: number;
   status: CampaignStatus;
   open_issues: CampaignOpenIssue[];
+  design_blockers?: CampaignDesignBlocker[];
+  design_review_notes?: CampaignDesignNote[];
   staged_snapshot_id: number | null;
 };
 export type CampaignPageResponse = {

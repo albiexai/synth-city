@@ -5,6 +5,7 @@ import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
 import v44 from '../../tests/fixtures/campaign/v44-campaign-page.json' with { type: 'json' }
+import type { SnapshotReviews, SnapshotReviewStats } from '../../src/types/factory'
 
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
 // top bottlenecks with their evidence. The snapshot route is mocked. The page reads recorded data only and applies nothing.
@@ -59,6 +60,27 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
 const tabLink = (page: import('@playwright/test').Page, name: string) =>
   page.getByRole('navigation', { name: 'Campaign sections' }).getByRole('link', { name })
 
+const EMPTY_REVIEW_STATS: SnapshotReviewStats = {
+  items: 0, rounds: { '0': 0, '1': 0, '2': 0, '3+': 0 }, median_rounds: null,
+  first_pass_accepted: 0, first_pass_rate: null, causes: [],
+}
+const REVIEWS: SnapshotReviews = {
+  overall: {
+    items: 3, unknown_items: 1, rounds: { '0': 1, '1': 1, '2': 0, '3+': 1 }, median_rounds: 1,
+    first_pass_accepted: 1, first_pass_rate: 1 / 3, causes: [{ cause: null, count: 2 }],
+  },
+  by_size: [
+    { ...EMPTY_REVIEW_STATS, band: '0-100', items: 1, rounds: { ...EMPTY_REVIEW_STATS.rounds, '1': 1 },
+      median_rounds: 1, first_pass_accepted: 1, first_pass_rate: 1 },
+    { ...EMPTY_REVIEW_STATS, band: '101-400' },
+    { ...EMPTY_REVIEW_STATS, band: 'over-400', items: 1, rounds: { ...EMPTY_REVIEW_STATS.rounds, '3+': 1 },
+      median_rounds: 3, first_pass_rate: 0, causes: [{ cause: null, count: 2 }] },
+    { ...EMPTY_REVIEW_STATS, band: 'unknown', items: 1, unknown_items: 1, rounds: { ...EMPTY_REVIEW_STATS.rounds, '0': 1 },
+      median_rounds: 0, first_pass_rate: 0 },
+  ],
+  coverage: 'partial', unknown_reasons: ['attempt_unproven'],
+}
+
 // #1571 part 4: the per-check CI detail has its own page. This snapshot has one required check, named like a bottleneck stage.
 const ciMetric = (name: string, value: number, over = {}) => metric(name, value, { counting_unit: 'second', sample_count: 12, ...over })
 const ciCheck = (name: string) => ({ repository: 'o/app', app_id: 15368, app_slug: 'github-actions', check_name: name,
@@ -74,6 +96,8 @@ const WITH_CI = { ...SNAPSHOT, snapshot: { ...SNAPSHOT.snapshot, ci: {
 test('@active the page shows the header, the five tiles and the top three bottlenecks, and without the Director key no Ask or Finish control', async ({ page }) => {
   await open(page, 1440, 'light', WITH_CI)
   await expect(page.getByRole('heading', { name: /label:release-candidate/ })).toBeVisible()
+  // #1637 part A: an active campaign of a team has one Adjust start action in the header.
+  await expect(page.getByRole('button', { name: 'Adjust start' })).toHaveCount(1)
   const tiles = page.getByRole('group', { name: 'Headline' })
   for (const name of ['Merged against scope', 'Item time, dispatch to merge', 'Cost so far (API-equivalent)', 'Hand merges', 'Waits on a decision']) {
     await expect(tiles.getByText(name)).toBeVisible()
@@ -109,7 +133,7 @@ test('@active the page shows the header, the five tiles and the top three bottle
 })
 
 test('@active Copy evidence copies the text that the card shows, and the settings link has no value', async ({ page }) => {
-  await open(page, 1440, 'dark', SNAPSHOT, 'analysis')
+  await open(page, 1440, 'dark', { ...SNAPSHOT, snapshot: { ...SNAPSHOT.snapshot, reviews: REVIEWS } }, 'analysis')
   const card = page.getByRole('region', { name: 'Top bottlenecks' }).getByRole('article').first()
   await card.getByRole('button', { name: 'Copy evidence' }).click()
   await expect(card.getByText('Copied')).toBeVisible()
@@ -118,6 +142,10 @@ test('@active Copy evidence copies the text that the card shows, and the setting
   expect(copied[0]).toContain('Stage: decision (waiting on someone)')
   expect(copied[0]).toContain('Actor: the Leader')
   expect(copied[0]).toContain('Time: 4 h 12 min · 27% of waiting and process time (15 h 30 min across 41 items)')
+  expect(copied[0]).toContain('Review rounds and first-pass acceptance')
+  expect(copied[0]).toContain('Overall · n = 3 · 0 rounds = 1, 1 rounds = 1, 2 rounds = 0, 3+ rounds = 1')
+  expect(copied[0]).toContain('First pass 1 of 3 (33.3%) · Blocking causes Cause not recorded (2)')
+  expect(copied[0]).toMatch(/Unknown · n = 1[^\n]*Unknown review evidence 1/)
   await expect(card).toContainText('4 h 12 min · 27% of waiting and process time · 14 items')
   await expect(card.getByRole('link', { name: /settings/i })).toHaveAttribute('href', '/teams/9')
 })
@@ -289,6 +317,82 @@ test('@active a refused Finish shows the server\'s reason', async ({ page, guard
     .toContainText('Finish was refused: Director actions are not available through Mail.')
 })
 
+test('@active a design finding blocks Finish until the Director accepts it with a reason', async ({ page }) => {
+  await open(page, 390, 'light', READY)
+  const reason = 'The current text fits the narrow layout.'
+  const deliveryReason = 'The campaign closes while the next delivery stays open.'
+  const delivery = { scope_id: 3, source_issue_number: 11, feature_digest: 'b'.repeat(64) }
+  const legacyNote = { repo: 'o/a1', issue_number: 8, kind: 'closed_without_reference', acceptance_reason: null }
+  const acceptedDelivery = { repo: 'o/b2', issue_number: 11, kind: 'delivery_accepted', acceptance_reason: deliveryReason }
+  const finding = { id: 17, element: 'Empty state', detail: 'The current wording differs from the reference.',
+    kind: 'differs', severity: 'minor', followup_issue_number: 14, accepted_at: null, acceptance_reason: null }
+  let acceptance: unknown = null
+  let deliveryAcceptance: unknown = null
+  let confirmation: unknown = null
+  await page.route('**/api/v1/agent-teams/campaign-design-findings/17/accept', async route => {
+    acceptance = route.request().postDataJSON()
+    await route.fulfill({ json: { ...finding, accepted_at: '2026-11-29T11:00:00Z', acceptance_reason: reason } })
+  })
+  await page.route('**/api/v1/agent-teams/campaigns/41/design-delivery/3/11/accept', async route => {
+    deliveryAcceptance = route.request().postDataJSON()
+    await route.fulfill({ json: acceptedDelivery })
+  })
+  await page.route(FINISH, async route => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({ json: { campaign_id: 41, status: 'active', open_issues: OPEN_ISSUES, staged_snapshot_id: null,
+        design_blockers: [
+          ...(acceptance ? [] : [{ repo: 'o/a1', source_issue_number: 9, reason: 'design_followup_open', finding }]),
+          ...(deliveryAcceptance ? [] : [{ repo: 'o/b2', source_issue_number: 11, reason: 'design_delivery_pending', finding: null, delivery }]),
+        ],
+        design_review_notes: deliveryAcceptance ? [legacyNote, acceptedDelivery] : [legacyNote] } })
+      return
+    }
+    confirmation = route.request().postDataJSON()
+    await route.fulfill({ json: { campaign_id: 41, status: 'finished', open_issues: OPEN_ISSUES, staged_snapshot_id: 5 } })
+  })
+  await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: confirmation ? {
+    ...SNAPSHOT, source: 'frozen', snapshot_version: 1, campaign: { ...SNAPSHOT.campaign, status: 'finished' },
+    snapshot: { ...SNAPSHOT.snapshot, design_reviews: [{ id: 3, repo_owner: 'o', repo_name: 'a1', source_issue_number: 9,
+      verdict: 'differs', reviewed_head_sha: 'a'.repeat(40),
+      evidence: [{ kind: 'output', viewport: null, url: 'https://evidence.example/transcript' }],
+      findings: [{ ...finding, accepted_at: '2026-11-29T11:00:00Z', acceptance_reason: reason }] }],
+      design_review_notes: [legacyNote, acceptedDelivery] },
+  } : READY }))
+
+  await enterDirectorKey(page)
+  await page.getByRole('button', { name: 'Finish campaign…' }).click()
+  const dialog = page.getByRole('alertdialog', { name: 'Finish the campaign?' })
+  const blocked = dialog.getByRole('region', { name: 'Design review blockers' })
+  const finish = dialog.getByRole('button', { name: 'Finish campaign', exact: true })
+  await expect(blocked.getByRole('link', { name: 'o/a1#9' })).toBeVisible()
+  await expect(blocked.getByRole('link', { name: 'o/a1#14' })).toBeVisible()
+  await expect(dialog.getByRole('list', { name: 'Design review notes' })).toContainText('o/a1#8 · Design review not applicable.')
+  await expect(finish).toBeDisabled()
+  await blocked.getByRole('button', { name: 'Review acceptance for Empty state' }).click()
+  const accept = blocked.getByRole('button', { name: 'Accept finding' })
+  await expect(accept).toBeDisabled()
+  await blocked.getByLabel('Reason for acceptance').fill(reason)
+  await accept.click()
+  await expect(blocked.getByRole('link', { name: 'o/a1#14' })).toHaveCount(0)
+  expect(acceptance).toEqual({ reason })
+  await expect(finish).toBeDisabled()
+  await blocked.getByRole('button', { name: 'Review delivery acceptance for o/b2#11' }).click()
+  await blocked.getByLabel('Reason for acceptance').fill(deliveryReason)
+  await blocked.getByRole('button', { name: 'Accept undelivered feature' }).click()
+  await expect(finish).toBeEnabled()
+  expect(deliveryAcceptance).toEqual({ feature_digest: delivery.feature_digest, reason: deliveryReason })
+  await finish.click()
+  await expect.poll(() => confirmation).toEqual({ confirm: 'FINISH', expected_open_issues: [['o/a1', 7], ['o/b2', 3]] })
+  await page.getByRole('button', { name: 'Refresh' }).click()
+  await tabLink(page, 'Details').click()
+  const evidence = page.getByRole('region', { name: 'Design reviews' })
+  await expect(evidence).toContainText('o/a1#9 · Differs')
+  await expect(evidence).toContainText(reason)
+  await expect(evidence).toContainText(deliveryReason)
+  await expect(evidence).toContainText('Design review not applicable.')
+  await expect(evidence.getByRole('link', { name: 'Output evidence' })).toHaveAttribute('href', 'https://evidence.example/transcript')
+})
+
 test('@active the Director starts the next campaign from Retrospectives', async ({ page }) => {
   const team = { id: 901, name: 'Example team' }
   const recorded = { value: 1, coverage: 'full', reason: null }
@@ -300,6 +404,7 @@ test('@active the Director starts the next campaign from Retrospectives', async 
   const live = { ...previous, id: 2, selector: 'milestone:Example 2.0', status: 'active',
     started_at: effectiveStart, finished_at: null }
   let posted: unknown = null
+  let adjusted: unknown = null
   await page.route('**/api/v1/factory/repositories?*', (route) => route.fulfill({ json: { has_more: false,
     repositories: [{ scope_id: 1, github: { owner: 'example-org', name: 'example-app' }, team }] } }))
   await page.route('**/api/v1/factory/campaigns?*', (route) => {
@@ -313,6 +418,11 @@ test('@active the Director starts the next campaign from Retrospectives', async 
   })
   await page.route('**/api/v1/agent-teams/901/campaign/start', async (route) => {
     expect(route.request().headers()['x-synth-city-operator-token']).toBe(DIRECTOR_KEY)
+    if (route.request().method() === 'PATCH') {
+      adjusted = route.request().postDataJSON()
+      await route.fulfill({ json: { campaign_id: live.id, status: 'active', started_at: (adjusted as { started_at: string }).started_at } })
+      return
+    }
     await route.fulfill({ json: { selectors: ['milestone:Example 2.0'] } })
   })
   await page.route('**/api/v1/agent-teams/901/campaign', async (route) => {
@@ -336,6 +446,14 @@ test('@active the Director starts the next campaign from Retrospectives', async 
   await expect(page.getByRole('row', { name: /Example 2\.0/ })).toContainText('Live')
   await expect(page.getByRole('button', { name: 'Start a campaign' })).toHaveCount(0)
   expect(posted).toEqual({ selector: 'milestone:Example 2.0', started_at: effectiveStart, confirm: 'START' })
+  // #1637 part A: the Director moves the start of the new campaign from its row. The request names the start that the row showed.
+  const earlier = '2026-11-02T10:55'
+  await page.getByRole('row', { name: /Example 2\.0/ }).getByRole('button', { name: 'Adjust start' }).click()
+  const adjust = page.getByRole('dialog', { name: 'Adjust the start of this campaign' })
+  await adjust.getByLabel('New start (local)').fill(earlier)
+  await adjust.getByRole('button', { name: 'Move the start' }).click()
+  await expect(adjust).toBeHidden()
+  expect(adjusted).toEqual({ started_at: await page.evaluate((value) => new Date(value).toISOString(), earlier), expected_started_at: effectiveStart })
 })
 
 // V1 review 550: Finish addresses the whole campaign, so a failed repository view does not offer it.
@@ -739,7 +857,7 @@ test('@active at 390 px the tab strip and the CI page work by keyboard with visi
 // #1571 part 7b (#1848): at 1440x900 on the v4.4 campaign the Analysis tab is at most about four screens, and Show all opens the
 // whole list of changes by keyboard with focus on the button.
 test('@active at 1440 px the Analysis tab is about four screens, and Show all opens the changes by keyboard', async ({ page }) => {
-  await open(page, 1440, 'light', v44)
+  await open(page, 1440, 'light', { ...v44, snapshot: { ...v44.snapshot, reviews: REVIEWS } })
   for (const width of [1440, 390]) {
     if (width !== 1440) {
       await page.setViewportSize({ width, height: 844 })
@@ -750,6 +868,23 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
       const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
       expect(screens, 'Analysis is at most 4.1 screens').toBeLessThanOrEqual(4.1)
     }
+    const summary = page.getByText('Review rounds and first-pass acceptance', { exact: true })
+    const reviews = page.getByRole('table', { name: 'Review rounds by size band' })
+    await expect(reviews).toBeHidden()
+    await summary.focus()
+    await page.keyboard.press('Enter')
+    const overall = reviews.getByRole('row').filter({ hasText: 'Overall' })
+    await expect(overall).toContainText('1 of 3 (33.3%)')
+    await expect(reviews.getByRole('columnheader', { name: 'Unknown review evidence' })).toBeVisible()
+    await expect(overall.getByRole('cell').nth(1)).toHaveText('1')
+    await expect(reviews.getByRole('row').filter({ hasText: 'Over 400' })).toContainText('Cause not recorded · 2')
+    await expect(reviews.getByRole('row').filter({ hasText: 'Unknown' }).getByRole('cell').first()).toHaveText('1')
+    expect(await page.locator('main').evaluate(element => element.scrollWidth)).toBeLessThanOrEqual(
+      await page.locator('main').evaluate(element => element.clientWidth),
+    )
+    await summary.focus()
+    await page.keyboard.press('Enter')
+    await expect(reviews).toBeHidden()
     const changes = page.getByRole('list', { name: 'Changes' }).getByRole('listitem')
     await expect(changes).toHaveCount(3)
     // The focused button stays inside the visible part of the scroll panel (main), as the list opens and closes.

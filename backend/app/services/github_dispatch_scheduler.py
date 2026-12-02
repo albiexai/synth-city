@@ -30,6 +30,7 @@ from app.services.github_recovery_gate import (
     configured_recovery_only_attempt,
 )
 from app.services.github_verification_service import github_verification_service
+from app.services.github_work_item_disposition_service import pending_dispatch_allowed
 from app.services.github_watcher_service import github_watcher_service
 from app.services.operations_health_service import operations_health_service
 from app.services.wake_followup_service import wake_followup_service
@@ -435,6 +436,7 @@ class GithubDispatchScheduler:
                 select(GithubWorkItem.issue_number).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == "pending",
+                    pending_dispatch_allowed(),
                 )
             )
         ).scalars().all()

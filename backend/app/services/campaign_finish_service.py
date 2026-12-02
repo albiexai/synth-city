@@ -15,6 +15,7 @@ from app.models.database import (
     Campaign, CampaignFinishRun, CampaignSnapshot, FactoryContextKey, MailAgentSession, MailTeamMember,
 )
 from app.services import campaign_ask_service as asks
+from app.services import campaign_design_review_service as design_reviews
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
@@ -96,8 +97,15 @@ async def preview(db: AsyncSession, campaign_id: int, client) -> dict:
     campaign = await _campaign(db, campaign_id)
     if campaign.status != "active":
         return await _recorded_state(db, campaign_id, campaign.status)
-    _, open_issues = await _observe(db, campaign, client)
-    return _state(campaign_id, "active", [asdict(issue) for issue in open_issues])
+    membership, open_issues = await _observe(db, campaign, client)
+    state = _state(campaign_id, "active", [asdict(issue) for issue in open_issues])
+    design = await design_reviews.finish_design_state(db, campaign, membership)
+    blockers = await design_reviews.finish_design_blockers(design, membership, client)
+    if blockers:
+        state["design_blockers"] = blockers
+    if design.notes:
+        state["design_review_notes"] = design.notes
+    return state
 
 
 async def _record_transition(db, campaign_id, team, now, actor, status):
@@ -158,10 +166,15 @@ async def start(db: AsyncSession, campaign_id: int, client, *, actor: dict,
     expected = {(repo.lower(), number) for repo, number in expected_open_issues}
     if expected != {(issue.repo.lower(), issue.issue_number) for issue in open_issues}:
         raise campaigns.CampaignError("campaign_finish_preview_changed")
+    design = await design_reviews.finish_design_state(db, campaign, membership)
+    if await design_reviews.finish_design_blockers(design, membership, client):
+        raise campaigns.CampaignError("campaign_finish_design_blocked")
     observed = _now()
     snapshot = await snapshots.build_snapshot(db, campaign, client, as_of=observed, cached=False,
                                               membership=membership)
     snapshot.early_open_issues = open_issues
+    snapshot.design_reviews = design.snapshot_evidence() or None
+    snapshot.design_review_notes = design.notes or None
     started_at, lifetime = campaign.started_at, campaign.team_context_key
     payload = snapshot.model_dump(mode="json")
     # End the observation transaction before taking a write lock. The compare-and-set
@@ -178,6 +191,9 @@ async def start(db: AsyncSession, campaign_id: int, client, *, actor: dict,
             if current.status == "active":
                 raise campaigns.CampaignError("campaign_finish_preview_changed")
             return await _recorded_state(db, campaign_id, current.status)
+        # The write reservation serializes the final local check with verdict and acceptance writes.
+        if await design_reviews.finish_design_state(db, campaign, membership) != design:
+            raise campaigns.CampaignError("campaign_finish_preview_changed")
         staged = CampaignSnapshot(campaign_id=campaign_id, version=0, purpose=STAGED,
                                   payload=payload, calculation_version=snapshot.calculation_version,
                                   created_at=observed, created_by="operator")

@@ -12,12 +12,13 @@ from app.services.factory_delivery_policy import effective_policy
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import GithubApprovalRequest, GithubAttemptScopeRevision, GithubWorkItem, GithubWorkspace, TeamGithubScope
-from app.models.schemas import GithubWorkItemResponse, InitialPathComparison
+from app.models.schemas import GithubWorkItemResponse, InitialPathComparison, WorkItemDisplayState
 from app.services.github_approval_service import continuation_reasons
 from app.services.github_dispatch_difficulty import project_issue_difficulty
 from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL, github_dispatch_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.services.github_rate_limit_service import github_rate_limit_service
+from app.services.github_work_item_disposition_service import load_display_states
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
 from app.services import required_ci_attention
 
@@ -59,6 +60,7 @@ def _work_item_response(
     pending_revision: GithubAttemptScopeRevision | None = None,
     continuation_revision_count: int = 0,
     continuation_failed_head_count: int = 0,
+    display_state: WorkItemDisplayState | None = None,
 ) -> GithubWorkItemResponse:
     retry_eligibility = github_dispatch_service.retry_eligibility(
         item,
@@ -106,6 +108,7 @@ def _work_item_response(
         issue_type=item.issue_type,
         difficulty_provenance=project_issue_difficulty(item),
         dispatch_status=item.dispatch_status,
+        display_state=display_state,
         pending_reason=item.pending_reason,
         workspace_wait_reason=work_item_workspace_wait_reason(item),
         launch_id=item.launch_id,
@@ -206,6 +209,7 @@ class _WorkItemAuthorityProjection(NamedTuple):
     pending_revision: GithubAttemptScopeRevision | None
     revision_count: int
     failed_head_count: int
+    display_state: WorkItemDisplayState | None
 
 
 async def _load_work_item_authority(
@@ -257,6 +261,8 @@ async def _load_work_item_authority(
                 revision,
             )
 
+    display_states = await load_display_states(db, items)
+
     projections: dict[int, _WorkItemAuthorityProjection] = {}
     for item in items:
         active_revision = None
@@ -277,6 +283,7 @@ async def _load_work_item_authority(
             active_revision=active_revision,
             pending_approval=pending_approval,
             pending_revision=pending_revision,
+            display_state=display_states.get(item.id),
             revision_count=(
                 revision_count_by_attempt.get((item.id, item.dispatch_nonce), 0)
                 if item.dispatch_nonce is not None
@@ -317,4 +324,5 @@ async def _reload_work_item_response(
         pending_revision=authority.pending_revision,
         continuation_revision_count=authority.revision_count,
         continuation_failed_head_count=authority.failed_head_count,
+        display_state=authority.display_state,
     )
