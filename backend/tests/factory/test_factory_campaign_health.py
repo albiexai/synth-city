@@ -1,14 +1,16 @@
 """#1256: the read-only health route behind the Overview campaign health block."""
+import asyncio
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.database import get_db
 from app.main import app
-from app.models.database import CampaignSnapshot
+from app.models.database import CampaignSnapshot, GithubWorkItem
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from tests.agent_teams.test_campaign_record import db, world  # noqa: F401  (fixtures)
@@ -81,6 +83,158 @@ async def test_a_live_campaign_reports_item_time_the_window_and_an_unrecorded_co
                             "unknown_members": [], "prices_as_of": None, "reasons": ["cost_not_recorded"]}
     assert (data["bottleneck"]["label"], data["bottleneck"]["window"]) == ("Last 4 hours", "last_four_hours")
     assert data["item_time_reason"] is None and data["bottleneck_reason"] is None
+
+
+@pytest.mark.parametrize("rebuild", ["record_change", "expiry"])
+async def test_cold_health_and_page_reads_share_one_build_and_return_while_it_runs(db, world, client, monkeypatch, rebuild):
+    campaign = await _campaign(db, world)
+    campaign_id = campaign.id
+    result = _snapshot(campaign)
+    result._ready_to_finish = True
+    clock = 0.0
+    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+    started = asyncio.Event()
+    repository_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def request_db():
+        async with sessions() as session:
+            yield session
+
+    async def cold_build(worker_db, campaign, client, as_of, observed_at, *, repository=None):
+        assert worker_db is not db
+        if repository is None:
+            started.set()
+        else:
+            assert release.is_set()
+            repository_started.set()
+        await release.wait()
+        return result.model_copy(update={"as_of": as_of})
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, request_db)
+    monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
+    monkeypatch.setattr(snapshots, "_clock", lambda: clock)
+    builder = AsyncMock(side_effect=cold_build)
+    monkeypatch.setattr(snapshots, "_build", builder)
+    health_url = f"{PATH}/{campaign_id}/health"
+    page_url = f"{PATH}/{campaign_id}/snapshot"
+    repository_query = {"repository": "o/a1"}
+
+    async def read_until_live(url, *, params=None):
+        async with asyncio.timeout(2):
+            while True:
+                response = await client.get(url, params=params)
+                assert response.status_code == 200
+                data = response.json()
+                if data["source"] == "live":
+                    return data
+                await asyncio.sleep(0.005)
+
+    try:
+        pending = await asyncio.wait_for(asyncio.gather(*(
+            client.get(url) for url in (health_url, page_url, health_url, page_url))), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert builder.await_count == 1
+        assert all(response.status_code == 200 and response.json()["source"] == "building" for response in pending)
+        health, page = (response.json() for response in pending[:2])
+        assert health["item_time"] is None and health["item_time_reason"] == "snapshot_building"
+        assert health["cost"]["value_usd"] is None and health["cost"]["reasons"] == ["snapshot_building"]
+        assert page["snapshot"] is None and page["reason"] == "snapshot_building"
+        assert page["ready_to_finish"] is None
+
+        for _ in range(2):
+            other = await client.get(page_url, params=repository_query)
+            assert other.json()["source"] == "building" and builder.await_count == 1
+
+        release.set()
+        await asyncio.wait_for(repository_started.wait(), timeout=2)
+        async with asyncio.timeout(2):
+            while snapshots.cached_snapshot(campaign_id) is None:
+                await asyncio.sleep(0.005)
+        health, page = await asyncio.gather(client.get(health_url), client.get(page_url))
+        assert health.json()["source"] == page.json()["source"] == "live"
+        assert health.json()["item_time"]["items"] == 5
+        assert page.json()["snapshot"]["campaign_id"] == campaign_id
+        assert builder.await_count == 2
+        prior_page = await read_until_live(page_url)
+        prior_repo = await read_until_live(page_url, params=repository_query)
+        assert prior_page["ready_to_finish"] is True
+
+        if rebuild == "record_change":
+            item = await db.get(GithubWorkItem, world.items[("a1", 1)])
+            item.dispatch_status = "dispatched"
+            await db.commit()
+        else:
+            clock += snapshots.CACHE_SECONDS + 1
+        started.clear()
+        repository_started.clear()
+        release.clear()
+        rebuilding = (await client.get(page_url)).json()
+        await asyncio.wait_for(started.wait(), timeout=2)
+        waiting_repo = (await client.get(page_url, params=repository_query)).json()
+        rebuilding_health = (await client.get(health_url)).json()
+        assert builder.await_count == 3
+        assert rebuilding["source"] == waiting_repo["source"] == rebuilding_health["source"] == "live"
+        assert rebuilding["snapshot"]["as_of"] == rebuilding_health["as_of"] == prior_page["snapshot"]["as_of"]
+        assert waiting_repo["snapshot"]["as_of"] == prior_repo["snapshot"]["as_of"]
+        assert rebuilding["ready_to_finish"] is None
+
+        release.set()
+        await asyncio.wait_for(repository_started.wait(), timeout=2)
+        async with asyncio.timeout(2):
+            while True:
+                new_repo = await read_until_live(page_url, params=repository_query)
+                if new_repo["snapshot"]["as_of"] > prior_repo["snapshot"]["as_of"]:
+                    break
+                await asyncio.sleep(0.005)
+        refreshed = await read_until_live(page_url)
+        assert refreshed["snapshot"]["as_of"] > prior_page["snapshot"]["as_of"]
+        assert refreshed["ready_to_finish"] is True
+        assert builder.await_count == 4
+    finally:
+        release.set()
+        await snapshots.stop_live_snapshot_reads()
+
+
+@pytest.mark.parametrize("outcome", ["missing_repository", "shutdown"])
+async def test_detached_campaign_build_preserves_failures_and_shutdown(db, world, client, monkeypatch, outcome):
+    campaign = await _campaign(db, world)
+    url = f"{PATH}/{campaign.id}/snapshot"
+    started = asyncio.Event()
+    release = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def cold_build(*args, repository=None, **kwargs):
+        started.set()
+        try:
+            await release.wait()
+            raise snapshots.RepositoryNotInCampaign(repository)
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(snapshots, "LIVE_RESPONSE_SECONDS", 0.02)
+    monkeypatch.setattr(snapshots, "_build", cold_build)
+    try:
+        first = await asyncio.wait_for(client.get(url, params={"repository": "example/missing"}), timeout=2)
+        assert first.json()["source"] == "building"
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if outcome == "shutdown":
+            await asyncio.wait_for(snapshots.stop_live_snapshot_reads(), timeout=2)
+            assert stopped.is_set()
+        else:
+            release.set()
+            await asyncio.wait_for(stopped.wait(), timeout=2)
+            async with asyncio.timeout(2):
+                while True:
+                    second = await client.get(url, params={"repository": "example/missing"})
+                    if second.status_code != 200 or second.json()["source"] != "building":
+                        break
+                    await asyncio.sleep(0.005)
+            assert second.status_code == 404
+            assert second.json()["detail"] == "repository_not_in_campaign"
+    finally:
+        release.set()
+        await snapshots.stop_live_snapshot_reads()
 
 
 async def test_a_frozen_campaign_reads_its_version_and_never_builds_a_snapshot(db, world, client, monkeypatch):

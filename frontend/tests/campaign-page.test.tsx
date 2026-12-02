@@ -91,6 +91,29 @@ describe("the campaign page header", () => {
     expect(within(crumbs).getByRole("link", { name: "Retrospectives" })).toHaveAttribute("href", "/insights/retrospectives")
   })
 
+  it("shows a cold snapshot being built and displays its figures after polling", async () => {
+    vi.useFakeTimers()
+    let building = true
+    window.history.replaceState({}, "", "/insights/retrospectives/41")
+    const fixture = fixtureFetch((requested) => requested === "factory/campaigns/41/snapshot"
+      ? jsonResponse(building ? page({ source: "building", snapshot: null, reason: "snapshot_building" }) : page())
+      : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }))
+    try {
+      mount()
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      expect(screen.getByText("Building the campaign snapshot…")).toHaveAttribute("role", "status")
+      expect(screen.queryByRole("group", { name: "Headline" })).not.toBeInTheDocument()
+
+      building = false
+      await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+      expect(screen.getByRole("group", { name: "Headline" })).toBeInTheDocument()
+      expect(screen.queryByText("Building the campaign snapshot…")).not.toBeInTheDocument()
+      expect(fixture.requests.filter((r) => r.path === "factory/campaigns/41/snapshot")).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("has Refresh and, without the Director key, no Ask, Finish or repository picker", async () => { // invariant
     open(page())
     mount()

@@ -238,7 +238,9 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <Button variant="outline" size="sm" onClick={onRefresh}>Retry</Button>
         </p>
       )}
-      {data.snapshot === null ? (
+      {data.source === "building" ? (
+        <p role="status" className="rounded border p-3 text-sm">Building the campaign snapshot…</p>
+      ) : data.snapshot === null ? (
         <p className="rounded border p-3 text-sm">
           {data.reason === "repository_view_not_stored"
             ? "The repository view is not stored for a finished campaign. Choose All repositories to read the campaign's frozen snapshot."

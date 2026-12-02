@@ -19,6 +19,7 @@ from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
+from app.services.campaign_snapshot_service import stop_live_snapshot_reads
 from app.services.test_instance_campaign_service import test_instance_campaign_poller
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ async def lifespan(app: FastAPI):
     history = GithubRateLimitHistory(AsyncSessionLocal)
     async with AsyncExitStack() as cleanup:
         cleanup.push_async_callback(engine.dispose)
+        cleanup.push_async_callback(stop_live_snapshot_reads)
         cleanup.push_async_callback(history.close)
         cleanup.callback(setattr, github_rate_limit_service, "window_observer", github_rate_limit_service.window_observer)
         with history.install_on_startup():
