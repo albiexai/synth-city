@@ -3941,19 +3941,30 @@ async def test_retry_reset_clears_previous_attempt_ci_warning(db):
 
 
 @pytest.mark.asyncio
-async def test_readable_pending_checks_clear_warning_during_merge_fallback(db):
+@pytest.mark.parametrize("named_checks", [False, True], ids=["legacy", "named"])
+async def test_readable_pending_checks_clear_warning_during_merge_fallback(db, named_checks):
     scope = await _scope(db, merge_policy="auto")
     note = "Auto-merge blocked: GitHub checks stalled on this head."
     item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5,
                        last_verified_sha="sha", merge_wait_head_sha="sha", status_note=note,
+                       delivery_policy={"required_checks": [{"name": "ci"}]} if named_checks else None,
                        **_unreadable_ci_fields())
-    client = _Client(check_runs=[{"name": "ci", "status": "in_progress", "conclusion": None}])
+    optional = {"name": "optional", "status": "in_progress", "conclusion": None,
+                "head_sha": "sha", "app": {"slug": "github-actions"}}
+    checks = [optional]
+    if named_checks:
+        checks.append(dict(optional, name="ci", status="completed", conclusion="success"))
+    client = _Client(check_runs=checks)
 
     await github_verification_service.process_scope(db, scope, client=client)
     await db.refresh(item)
 
-    assert item.status_note == note
-    assert client.merge_calls == 0
+    if named_checks:
+        assert item.dispatch_status == "merged"
+        assert client.merge_head_shas == ["sha"]
+    else:
+        assert item.status_note == note
+        assert client.merge_calls == 0
     _assert_unreadable_ci_cleared(item)
 
 
@@ -4158,6 +4169,32 @@ async def test_pending_merge_checks_preserve_retries_and_merge_when_complete():
                 await _assert_pending_merge_checks_preserve_retries_and_merge_when_complete(
                     db, merge_state, signal,
                 )
+
+    async with _database() as db:
+        await _assert_pending_named_merge_runs_wait_only_for_required_runs(db)
+
+
+async def _assert_pending_named_merge_runs_wait_only_for_required_runs(db):
+    scope = await _scope(db, merge_policy="auto", max_verification_retries=2)
+    item = await _item(
+        db, scope, dispatch_status="ready_for_review", pr_number=5, last_verified_sha="sha", retry_count=1,
+        delivery_policy={"required_checks": [{"name": "ci"}]},
+    )
+    required = {"name": "ci", "status": "in_progress", "conclusion": None,
+                "head_sha": "sha", "app": {"slug": "github-actions"}}
+    optional = dict(required, name="optional")
+    client = _Client(check_runs=[required, optional])
+
+    await github_verification_service.process_scope(db, scope, client=client)
+    assert item.dispatch_status == "ready_for_review" and item.retry_count == 1
+    assert "waiting for checks" in item.status_note and "ci" in item.status_note
+    assert "optional" not in item.status_note
+    assert client.merge_calls == 0
+
+    required.update(status="completed", conclusion="success")
+    await github_verification_service.process_scope(db, scope, client=client)
+    assert item.dispatch_status == "merged" and item.retry_count == 1
+    assert client.merge_head_shas == ["sha"]
 
 
 async def _assert_pending_merge_checks_preserve_retries_and_merge_when_complete(db, merge_state, signal):
