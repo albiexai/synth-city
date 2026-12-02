@@ -6,7 +6,7 @@ from pydantic import AfterValidator, ConfigDict, Field, model_validator
 from app.models.api_model import ApiModel as BaseModel
 from app.models.schemas import (
     AgentStatus, InitialPathComparison, IssueDifficultyProvenance, RequiredCIUnreadableSignal,
-    SupervisorObservation, UnansweredRequestReason, wait_label_from_reason,
+    SupervisorObservation, UnansweredRequestReason, WorkItemDisplayState, wait_label_from_reason,
 )
 
 
@@ -16,7 +16,7 @@ def _utc(value: datetime) -> datetime:
 
 Timestamp = Annotated[datetime, AfterValidator(_utc)]
 PositiveId = Annotated[int, Field(gt=0)]
-Category = Literal["queued", "active", "review", "attention", "finished", "unknown"]
+Category = Literal["queued", "active", "review", "attention", "split", "waiting", "finished", "unknown"]
 Eligibility = Literal["eligible", "blocked", "unknown"]
 
 
@@ -32,7 +32,7 @@ class FactoryFilters(FactoryModel):
 
 class WorkFilters(FactoryFilters):
     owner_slot_id: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
-    category: Literal["all", "open", "queued", "active", "review", "attention", "finished", "unknown"] = "all"
+    category: Literal["all", "open", "queued", "active", "review", "attention", "split", "waiting", "finished", "unknown"] = "all"
 
 
 class FactoryCounts(FactoryModel):
@@ -41,6 +41,8 @@ class FactoryCounts(FactoryModel):
     active: int = 0
     review: int = 0
     attention: int = 0
+    split: int = Field(default=0, exclude_if=lambda value: value == 0)
+    waiting: int = Field(default=0, exclude_if=lambda value: value == 0)
     finished: int = 0
     unknown: int = 0
 
@@ -196,6 +198,7 @@ class WorkProjection(FactoryModel):
     team: TeamReference
     repository: WorkRepository
     category: Category
+    display_state: WorkItemDisplayState | None = Field(default=None, exclude_if=lambda value: value is None)
     owner: OwnerReference | None
     approver: ApproverReference | None
     waiting: WaitingActor | None
@@ -400,6 +403,14 @@ class CampaignDispatchItem(CampaignQueuedItem):
     dispatch_position: PositiveId
 
 
+class CampaignDisposition(FactoryModel):
+    title: str
+    scope_id: PositiveId
+    repository: str
+    issue_number: PositiveId
+    display_state: WorkItemDisplayState
+
+
 class CampaignAreaGroup(FactoryModel):
     area: str
     count: int = Field(ge=0)
@@ -425,6 +436,7 @@ class TeamCampaignSummary(FactoryModel):
     queued_count: int = Field(ge=0)
     queued: list[CampaignQueuedItem]
     dispatch_order: list[CampaignDispatchItem] = Field(default_factory=list)
+    dispositions: list[CampaignDisposition] = Field(default_factory=list, exclude_if=lambda value: not value)
     not_started_count: int | None = Field(ge=0)
     not_started_groups: list[CampaignAreaGroup]
     decisions_ahead: list[CampaignDecision]

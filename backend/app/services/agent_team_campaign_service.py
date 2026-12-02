@@ -14,12 +14,13 @@ from sqlalchemy import select
 from app.config import settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, Campaign, GithubWorkItem, TeamGithubScope
 from app.models.factory_schemas import (
-    CampaignAreaGroup, CampaignDecision, CampaignDispatchItem, CampaignDoneItem, CampaignQueuedItem,
+    CampaignAreaGroup, CampaignDecision, CampaignDispatchItem, CampaignDisposition, CampaignDoneItem, CampaignQueuedItem,
     CampaignUnderWayItem, TeamCampaignSummary,
 )
 from app.models.schemas import PlannedCampaignDecision
 from app.services.github_client import GithubCampaignPaginationError
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
+from app.services.github_work_item_disposition_service import load_display_states
 from app.services.work_item_states import is_done, needs_attention
 
 logger = logging.getLogger(__name__)
@@ -203,7 +204,7 @@ class AgentTeamCampaignService:
                     backlog[(scope.repo_owner, scope.repo_name, number)] = labels
         rows = (await db.execute(select(GithubWorkItem.id, GithubWorkItem.scope_id,
             GithubWorkItem.issue_number, GithubWorkItem.issue_title, GithubWorkItem.dispatch_status,
-            GithubWorkItem.dispatch_priority,
+            GithubWorkItem.dispatch_priority, GithubWorkItem.attention_disposition, GithubWorkItem.milestone_replaced_at,
             GithubWorkItem.dispatch_base_ref, GithubWorkItem.auto_merged_at,
             AgentTeamSlot.display_name).join(TeamGithubScope,
                 TeamGithubScope.id == GithubWorkItem.scope_id).outerjoin(AgentTeamSlot,
@@ -214,8 +215,9 @@ class AgentTeamCampaignService:
             ).order_by(GithubWorkItem.id))).all()
         # Dispatch watches the scope, while campaign counts may watch only a
         # milestone. Keep the complete pending queue independent of those counts.
+        displays = await load_display_states(db, rows)
         positions, dispatch_order = Counter(), []
-        pending = sorted((row for row in rows if row.dispatch_status == "pending"),
+        pending = sorted((row for row in rows if row.dispatch_status == "pending" and row.id not in displays),
                          key=lambda row: (row.scope_id, *dispatch_order_key(row)))
         for row in pending:
             scope = by_scope[row.scope_id]
@@ -232,7 +234,7 @@ class AgentTeamCampaignService:
                 continue
             if not available or key in backlog:
                 work[key] = row
-        done, under_way, queued = [], [], []
+        done, under_way, queued, dispositions = [], [], [], []
         other_branch = attention = 0
         for row in work.values():
             scope = by_scope[row.scope_id]
@@ -244,6 +246,10 @@ class AgentTeamCampaignService:
                 merged_base = _branch(row.dispatch_base_ref)
                 if row.dispatch_status == "merged" and merged_base is not None and merged_base != _branch(scope.base_ref):
                     other_branch += 1
+            elif row.id in displays:
+                dispositions.append(CampaignDisposition(title=row.issue_title, scope_id=row.scope_id,
+                    repository=f"{scope.repo_owner}/{scope.repo_name}", issue_number=row.issue_number,
+                    display_state=displays[row.id]))
             elif needs_attention(row.dispatch_status):
                 # Escalated or failed: someone must act, so it is never under way (#1129), as on the tiles.
                 attention += 1
@@ -284,7 +290,7 @@ class AgentTeamCampaignService:
             done_count=len(done), done_on_other_branch_count=other_branch, latest_done=[CampaignDoneItem(title=row.issue_title,
                 merged_at=row.auto_merged_at) for row in done[:3]],
             under_way_count=len(under_way), under_way=under_way, attention_count=attention, queued_count=len(queued), queued=queued,
-            dispatch_order=dispatch_order,
+            dispatch_order=dispatch_order, dispositions=dispositions,
             not_started_count=sum(groups.values()) if available else None,
             not_started_groups=[CampaignAreaGroup(area=area, count=count) for area, count in sorted(groups.items())],
             decisions_ahead=decisions, **(await self._campaign_record(db, preset_id) if matches else {}))

@@ -1325,6 +1325,7 @@ async def test_pr2_base_migration_does_not_invent_historical_attempt_identity():
         ("agent_team_slots", "capability_tier"),
         ("github_work_items", "issue_difficulty"),
         ("github_work_items", "issue_difficulty_provenance"),
+        ("github_work_items", "attention_disposition"),
     ],
 )
 async def test_difficulty_fields_are_added_to_legacy_tables(table, column):

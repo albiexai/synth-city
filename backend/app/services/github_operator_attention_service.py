@@ -4,7 +4,7 @@ import re
 import time
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import or_, select, tuple_
 
 from app.models.coordination import CoordinationDisposition
 from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubAttemptScopeRevision, GithubBacklogCoordination, GithubWorkItem, GithubWorkspace, TeamGithubScope
@@ -14,6 +14,7 @@ from app.services.github_operator_context_service import (
     SECTION_START, SECTION_END, bind_attempt, check as check_context, covered_by_leader,
     describe, github_operator_context_service, instruction_template,
 )
+from app.services.github_work_item_disposition_service import disposition_condition
 from app.services.github_stopped_attempt_actor import (
     StoppedAttemptStep, operator_checkpoint_required, stopped_attempt_policy, stopped_attempt_step,
 )
@@ -151,6 +152,7 @@ class GithubOperatorAttentionService:
         items = list((await db.scalars(select(GithubWorkItem).where(
             GithubWorkItem.scope_id.in_(scope_by_id),
             GithubWorkItem.dispatch_status.in_(["ready_for_review", "awaiting_human_review", "escalated", "failed"]),
+            ~disposition_condition(),
         ).order_by(GithubWorkItem.id).limit(65).execution_options(populate_existing=True))).all())
         if len(items) > 64:
             complete = False
@@ -267,14 +269,7 @@ class GithubOperatorAttentionService:
                         "source":"leader", "assessment_current":current, "assessment_status":summary["status"],
                         "last_assessed_at":summary["last_assessed_at"], "evidence_issue_numbers":entry.evidence_issue_numbers,
                         "state":action["readiness"] if current else "historical"})
-        # Ending a stopped item retires its requests even if an older Leader assessment still lists them.
-        reported_issues = {(action["scope_id"], action["issue_number"]) for action in actions}
-        if reported_issues:
-            keys = (GithubWorkItem.scope_id, GithubWorkItem.issue_number)
-            ended = set((await db.execute(select(*keys).where(GithubWorkItem.dispatch_status == "cancelled",
-                GithubWorkItem.milestone_replaced_at.is_(None),
-                tuple_(*keys).in_(reported_issues)))).all())
-            actions = [action for action in actions if (action["scope_id"], action["issue_number"]) not in ended]
+        actions = await self._without_retired_actions(db, actions)
         snapshot = await self.dispatch_snapshot(db, scopes[:32])
         complete = complete and snapshot["complete"]
         if snapshot["continuation_deadline"] is not None:
@@ -377,6 +372,7 @@ class GithubOperatorAttentionService:
                 if (action["source"]=="dispatch" or scope_changed
                     or action["kind"] in {"inspect_attempt", "inspect_checkpoint"}) and action["state"]!="resolved":
                     action["state"] = "historical"; action["assessment_current"] = False
+        actions = await self._without_retired_actions(db, actions)
         deduped = {}
         rank = {"requested":4,"context_pending":3,"waiting_for_prerequisites":2,"historical":1}
         for action in actions:
@@ -394,6 +390,24 @@ class GithubOperatorAttentionService:
             for action in actions:
                 action["context_template"] = instruction_template(action)
         return result
+
+    @staticmethod
+    async def _without_retired_actions(db, actions):
+        # Older Leader assessments can retain a stopped-attempt request after a disposition was recorded.
+        reported_issues = {(action["scope_id"], action["issue_number"]) for action in actions}
+        if not reported_issues:
+            return actions
+        keys = (GithubWorkItem.scope_id, GithubWorkItem.issue_number)
+        retired = {(scope_id, number): status for scope_id, number, status in await db.execute(
+            select(*keys, GithubWorkItem.dispatch_status).where(
+                GithubWorkItem.milestone_replaced_at.is_(None), tuple_(*keys).in_(reported_issues),
+                or_(GithubWorkItem.dispatch_status == "cancelled", disposition_condition()),
+            ))}
+        return [action for action in actions if (
+            retired.get((action["scope_id"], action["issue_number"])) != "cancelled"
+            and (action["kind"] not in {"inspect_attempt", "inspect_checkpoint"}
+                 or (action["scope_id"], action["issue_number"]) not in retired)
+        )]
 
     async def _scope_pulls(self, scope, refs, client):
         return scope.id, await self.observe_pulls(scope, refs, client)

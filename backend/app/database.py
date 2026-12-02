@@ -1157,6 +1157,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN dispatch_priority INTEGER"))
     if work_item_columns and "issue_difficulty" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN issue_difficulty VARCHAR"))
+    if work_item_columns and "attention_disposition" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN attention_disposition JSON"))
     if work_item_columns and "design_reference" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN design_reference JSON"))
     if work_item_columns and "design_reference_observed" not in work_item_columns:
@@ -1492,6 +1494,9 @@ async def init_db() -> None:
     with reference_startup(settings.database_url, test_instance=settings.test_instance) as phase:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            if conn.dialect.name == "postgresql":
+                await conn.execute(text(
+                    "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)
             await install_rate_limit_history_coverage(conn)

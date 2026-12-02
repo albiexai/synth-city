@@ -5,10 +5,14 @@ import httpx
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import require_mail_session, require_mail_session_or_operator, require_operator
+from app.api.v1.deps import (
+    operator_audit_actor, operator_write_context, require_mail_session, require_mail_session_or_operator, require_operator,
+)
 from app.database import get_db
 from app.models.coordination import CoordinationAssessment, CoordinationPolicy, OperatorActionContextPreparation, OwnerFollowupRequest
 from app.models.database import MailAgentSession
+from app.models.schemas import WorkItemDispositionRequest, WorkItemDispositionResult
+from app.services.factory_audit_service import derive_actor
 from app.services.github_coordination_service import CoordinationError, github_coordination_service as service
 from app.services.github_operator_attention_service import github_operator_attention_service
 
@@ -32,6 +36,29 @@ async def owner_followup(
         raise HTTPException(status_code=409, detail="followup_read_changed") from None
     except (TimeoutError, OSError):
         raise HTTPException(status_code=409, detail="followup_observation_unknown") from None
+
+
+@router.put("/github-scopes/{scope_id}/work-items/{work_item_id}/disposition",
+            response_model=WorkItemDispositionResult)
+async def work_item_disposition(
+    scope_id: int, work_item_id: int, request: WorkItemDispositionRequest,
+    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    write_context: dict = Depends(operator_write_context),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.github_work_item_disposition_service import record_disposition
+
+    try:
+        if principal is not None:
+            leader = await service.require_leader(db, scope_id, principal)
+            actor = derive_actor(actor_kind="member", member_id=leader.member_id,
+                                 session_id=leader.id, via="mail_tool")
+        else:
+            actor = operator_audit_actor(write_context)
+        return await record_disposition(db, scope_id=scope_id, work_item_id=work_item_id, request=request, actor=actor)
+    except CoordinationError as error:
+        await db.rollback()
+        raise conflict(error) from error
 
 
 def conflict(error: CoordinationError):
