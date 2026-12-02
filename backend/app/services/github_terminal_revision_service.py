@@ -340,12 +340,17 @@ async def _claim_review_context(db, context):
 
 
 async def record_revision_review(db, item, *, revision_number, dispatch_nonce, head_sha,
-                                 reviewer_member_id, verdict, summary, evidence_url, actor=None):
+                                 reviewer_member_id, verdict, summary, evidence_url, actor=None,
+                                 cause=None, corrections=None):
     from urllib.parse import urlsplit
     from app.models.database import GithubRevisionReview
     from app.services.github_approval_service import GithubApprovalError, github_approval_service as approval
+    from app.services.github_review_causes import (
+        attach_review_corrections, snapshot_review_causes, validate_review_cause_request,
+    )
     if verdict not in {'changes_required', 'accepted'} or not summary.strip():
         raise GithubApprovalError('structured_review_required', status_code=400)
+    validate_review_cause_request(verdict, cause, corrections)
     scope = await db.get(TeamGithubScope, item.scope_id)
     url = urlsplit(evidence_url)
     if (url.scheme != 'https' or url.netloc != 'github.com' or url.username or url.password
@@ -359,13 +364,20 @@ async def record_revision_review(db, item, *, revision_number, dispatch_nonce, h
         GithubRevisionReview.revision_id == revision.id, GithubRevisionReview.status == 'active'))).all())
     for row in active:
         if (row.reviewer_member_id == reviewer_member_id and row.head_sha == head_sha and row.verdict == verdict
-                and row.summary == summary.strip() and row.evidence_url == evidence_url):
+                and row.summary == summary.strip() and row.evidence_url == evidence_url and row.cause == cause):
+            if corrections:
+                await attach_review_corrections(db, item, head_sha, corrections)
+                await _claim_review_context(db, context)
+                await db.commit()
             return row
+    cause_options = await snapshot_review_causes(db, scope, verdict, cause)
+    await attach_review_corrections(db, item, head_sha, corrections)
+    for row in active:
         row.status, row.ended_at = 'superseded', datetime.utcnow()
     fact = GithubRevisionReview(work_item_id=item.id, revision_id=revision.id, watch_id=watch.id,
         dispatch_nonce=dispatch_nonce, head_sha=head_sha, reviewer_member_id=reviewer_member_id,
         expected_lease_token_hash=approval.lease_token_hash(context['lease_token']), verdict=verdict,
-        summary=summary.strip(), evidence_url=evidence_url)
+        summary=summary.strip(), evidence_url=evidence_url, cause=cause, cause_options=cause_options)
     db.add(fact)
     await db.flush()
     await _review_audit(db, item, revision, fact, 'recorded', actor, reviewer_member_id)

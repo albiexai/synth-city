@@ -1025,6 +1025,17 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     scope_columns = {row[1] for row in result.fetchall()}
     if scope_columns and "review_hold_label" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN review_hold_label VARCHAR"))
+    if scope_columns and "review_causes" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN review_causes JSON"))
+    for review_table in ("github_head_reviews", "github_revision_reviews"):
+        review_columns = await _sqlite_columns(conn, review_table)
+        if review_columns:
+            for name, kind in (
+                ("cause", "VARCHAR(120)"), ("cause_options", "JSON"),
+                ("corrected_head_sha", "VARCHAR(40)"), ("regression_test", "VARCHAR(400)"),
+            ):
+                if name not in review_columns:
+                    await conn.execute(text(f"ALTER TABLE {review_table} ADD COLUMN {name} {kind}"))
     if scope_columns and "delivery_policy" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy JSON DEFAULT '{}' NOT NULL"))
     if scope_columns and "test_suites" not in scope_columns:

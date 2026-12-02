@@ -398,7 +398,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_review_binding",
-    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and\n    the optional current first-plan path comparison for the observed PR head and base.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
+    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and\n    the optional current first-plan path comparison for the observed PR head and base.\n    Also returns the scope's review causes and recent findings with outstanding correction evidence.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1149,7 +1149,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_record_head_review",
-    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    ",
+    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    For changes required, use a cause from the review binding. An acceptance can\n    link earlier findings via corrections with review_kind, review_id and an\n    optional repository-relative regression_test.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1175,6 +1175,34 @@ export const manifest = [
         "evidence_url": {
           "title": "Evidence Url",
           "type": "string"
+        },
+        "cause": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cause"
+        },
+        "corrections": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Corrections"
         }
       },
       "required": [
@@ -1191,7 +1219,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_record_revision_review",
-    "description": "Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.\n\n    This fact grants no source, readiness or merge authority. Link the source review;\n    a separate current-Leader settlement must act on it.\n    ",
+    "description": "Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.\n\n    This fact grants no source, readiness or merge authority. Link the source review;\n    a separate current-Leader settlement must act on it. For changes required,\n    choose a cause from the review binding. On acceptance, corrections can name\n    earlier findings with review_kind, review_id and an optional regression_test.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1222,6 +1250,34 @@ export const manifest = [
           "default": "changes_required",
           "title": "Verdict",
           "type": "string"
+        },
+        "cause": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cause"
+        },
+        "corrections": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Corrections"
         }
       },
       "required": [

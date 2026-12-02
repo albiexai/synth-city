@@ -1776,28 +1776,40 @@ def synth_city_leader_end_stopped(work_item_id: int, expected_dispatch_generatio
 
 @mcp.tool()
 def synth_city_record_revision_review(work_item_id: int, revision: int, dispatch_nonce: str,
-    head_sha: str, summary: str, evidence_url: str, verdict: str = "changes_required") -> dict:
+    head_sha: str, summary: str, evidence_url: str, verdict: str = "changes_required",
+    cause: str | None = None, corrections: list[dict[str, Any]] | None = None) -> dict:
     """Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.
 
     This fact grants no source, readiness or merge authority. Link the source review;
-    a separate current-Leader settlement must act on it.
+    a separate current-Leader settlement must act on it. For changes required,
+    choose a cause from the review binding. On acceptance, corrections can name
+    earlier findings with review_kind, review_id and an optional regression_test.
     """
     return _revision_review_request(f"/github-work-items/{work_item_id}/revision-reviews",
         {"revision": revision, "dispatch_nonce": dispatch_nonce, "head_sha": head_sha,
-         "summary": summary, "evidence_url": evidence_url, "verdict": verdict})
+         "summary": summary, "evidence_url": evidence_url, "verdict": verdict,
+         **_review_cause_fields(cause, corrections)})
 
 
 @mcp.tool()
 def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_sha: str, verdict: str,
-    summary: str, evidence_url: str) -> dict:
+    summary: str, evidence_url: str, cause: str | None = None,
+    corrections: list[dict[str, Any]] | None = None) -> dict:
     """Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.
 
     The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the
     current head. The fact grants no source or readiness authority; link the source review on this PR.
+    For changes required, use a cause from the review binding. An acceptance can
+    link earlier findings via corrections with review_kind, review_id and an
+    optional repository-relative regression_test.
     """
     return _revision_review_request(f"/github-work-items/{work_item_id}/head-reviews",
         {"dispatch_nonce": dispatch_nonce, "head_sha": head_sha, "verdict": verdict,
-         "summary": summary, "evidence_url": evidence_url})
+         "summary": summary, "evidence_url": evidence_url, **_review_cause_fields(cause, corrections)})
+
+
+def _review_cause_fields(cause, corrections) -> dict:
+    return {key: value for key, value in {"cause": cause, "corrections": corrections}.items() if value is not None}
 
 
 @mcp.tool()
@@ -1807,6 +1819,7 @@ def synth_city_get_review_binding(work_item_id: int) -> dict:
     Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the
     PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and
     the optional current first-plan path comparison for the observed PR head and base.
+    Also returns the scope's review causes and recent findings with outstanding correction evidence.
     The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,
     and never publish it.
     """

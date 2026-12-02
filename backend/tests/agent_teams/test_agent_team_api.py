@@ -416,6 +416,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
             "dispatch_label": "deck-ready",
             "design_label": "deck-design",
             "merge_policy": "auto",
+            "review_causes": [" Missing boundary case ", "Incorrect data"],
             "max_approval_rounds": 4,
             "max_concurrent_dispatched": 2,
             "max_verification_retries": 3,
@@ -434,6 +435,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert scope["repo_owner"] == "adrirubio"
     assert scope["merge_policy"] == "auto"
     assert scope["github_auth_mode"] == "app"
+    assert scope["review_causes"] == ["Missing boundary case", "Incorrect data"]
     assert (await db.get(TeamGithubScope, scope["id"])).github_app_installation_id == 73
     assert isinstance(scope["github_poll_token_configured"], bool)
     assert scope["max_verification_retries"] == 3
@@ -452,6 +454,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
     assert list_response.status_code == 200
     assert [item["id"] for item in list_response.json()["scopes"]] == [scope["id"]]
     assert list_response.json()["scopes"][0]["github_auth_mode"] == "app"
+    assert list_response.json()["scopes"][0]["review_causes"] == scope["review_causes"]
     assert list_response.json()["scopes"][0]["design_review"] == scope["design_review"]
 
     invalid_viewport = await client.patch(
@@ -459,6 +462,11 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
         json={"design_review": {"viewports": [0]}},
     )
     assert invalid_viewport.status_code == 422
+    duplicate_causes = await client.patch(
+        f"/api/v1/agent-teams/github-scopes/{scope['id']}",
+        json={"review_causes": ["Wrong data", "wrong data"]},
+    )
+    assert duplicate_causes.status_code == 422
     cli_review = {
         "reference_heading": "Expected output",
         "reference_label": "needs-output-review",
@@ -471,6 +479,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
         f"/api/v1/agent-teams/github-scopes/{scope['id']}",
         json={
             "merge_policy": "human",
+            "review_causes": None,
             "build_dir_template": "build",
             "max_build_parallelism": 4,
             "github_auth_mode": "ambient",
@@ -479,6 +488,7 @@ async def test_github_scope_crud_endpoints(client, db, monkeypatch, tmp_path):
         },
     )
     assert update_response.status_code == 200
+    assert "missing or wrong test" in update_response.json()["review_causes"]
     assert update_response.json()["merge_policy"] == "human"
     assert update_response.json()["build_dir_template"] == "build"
     assert update_response.json()["max_build_parallelism"] == 4
