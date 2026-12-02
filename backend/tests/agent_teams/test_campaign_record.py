@@ -93,6 +93,9 @@ class FakeGithub:
         self._check(repo)
         return self.milestone_issues.get((repo, milestone), [])
 
+    async def get_pull(self, owner, repo, number):
+        raise GithubClientResponseError("Pull request details are not seeded")
+
 
 class World:
     pass
