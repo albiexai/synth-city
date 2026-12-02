@@ -1,0 +1,60 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
+import { CampaignAdjustStart } from "../src/features/factory/components/campaign/CampaignAdjustStart";
+import { resetFactoryReads } from "../src/features/factory/reads";
+import { fixtureFetch, jsonResponse } from "./helpers/factory";
+
+// #1637 part A: a Director moves an active campaign's start from the page. The request carries the start that the page
+// showed, so a change made meanwhile is refused (campaign_start_changed) and the page offers a reload.
+const SHOWN = "2026-11-26T08:00:00";
+const PAST = "2026-11-25T10:55";
+
+function open(answer: (body: Record<string, string>) => Response = () => jsonResponse({ campaign_id: 41, status: "active" })) {
+  const sent: { path: string; method: string; token: string | null; body: Record<string, string> }[] = [];
+  fixtureFetch((path, _query, options) => {
+    const headers = new Headers(options?.headers);
+    const body = typeof options?.body === "string" ? JSON.parse(options.body) : {};
+    sent.push({ path, method: options?.method ?? "GET", token: headers.get("x-synth-city-operator-token"), body });
+    return answer(body);
+  });
+  const onChanged = vi.fn();
+  render(<CampaignAdjustStart teamId={9} startedAt={SHOWN} onChanged={onChanged} />);
+  fireEvent.click(screen.getByRole("button", { name: "Adjust start" }));
+  return { sent, onChanged, input: () => screen.getByLabelText("New start (local)") as HTMLInputElement,
+    submit: () => fireEvent.click(screen.getByRole("button", { name: "Move the start" })) };
+}
+
+beforeEach(() => { resetFactoryReads(); setOperatorToken("director-key"); });
+afterEach(() => { cleanup(); clearOperatorToken(); resetFactoryReads(); });
+
+describe("Adjust start", () => {
+  it("sends the new start with the start that was shown, then closes and refreshes", async () => {
+    const page = open();
+    expect(screen.getByRole("dialog")).toHaveTextContent("Current start");
+    fireEvent.change(page.input(), { target: { value: PAST } });
+    page.submit();
+    await waitFor(() => expect(page.onChanged).toHaveBeenCalledTimes(1));
+    expect(page.sent).toEqual([{ path: "agent-teams/9/campaign/start", method: "PATCH", token: "director-key",
+      body: { started_at: new Date(PAST).toISOString(), expected_started_at: SHOWN } }]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("refuses a start in the future before it sends anything", () => {
+    const page = open();
+    fireEvent.change(page.input(), { target: { value: "2999-01-01T00:00" } });
+    page.submit();
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a start time at or before now.");
+    expect(page.sent).toEqual([]);
+  });
+
+  it("offers a reload when the start changed since the page loaded", async () => {
+    const page = open(() => jsonResponse({ detail: "campaign_start_changed" }, 409));
+    fireEvent.change(page.input(), { target: { value: PAST } });
+    page.submit();
+    expect(await screen.findByRole("alert")).toHaveTextContent("The start changed since this page loaded.");
+    expect(page.onChanged).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(page.onChanged).toHaveBeenCalledTimes(1);
+  });
+});

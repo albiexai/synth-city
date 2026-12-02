@@ -172,6 +172,7 @@ The first start of v4.4 on a factory records each team that has a backlog milest
 - **When it yields:** if the Director started a campaign first, the Director's is kept. A deleted team, or a new team that took its id, gets none. Once a team's outcome is recorded, a slower poll can't overwrite it. Any other storage refusal leaves the team waiting for a later poll.
 
 The Director can adjust a campaign's start with `PATCH /api/v1/agent-teams/{preset_id}/campaign/start`, giving the new `started_at` and the `expected_started_at` they saw.
+- In the UI, use **Adjust start** on the campaign page header or on the campaign's row in the Retrospectives list. It shows the current start, takes a new start that is not in the future, and sends the start it showed as `expected_started_at`. If the start changed meanwhile, it asks for a reload. The measures count again from the new start.
 - It needs the operator token, and a Mail session is refused.
 - Only an `active` campaign of the team's current lifetime changes, and only when the start is still the one the Director saw. Otherwise the answer is 409, or 404 when the team was deleted or its id reused.
 - A start in the future is refused (422).
