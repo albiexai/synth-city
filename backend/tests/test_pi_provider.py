@@ -127,7 +127,10 @@ def test_pi_spawn_readiness_and_explicit_extension(monkeypatch, options):
     captured = []
     monkeypatch.setattr(readiness, "pi_mail_readiness", lambda: (True, None))
     monkeypatch.setattr(spawn.subprocess, "run", lambda argv, **kwargs: captured.append(argv) or SimpleNamespace(returncode=0, stdout="123", stderr=""))
-    spawn_session("pi-cli", options)
+    result = spawn_session("pi-cli", options)
+    assert spawn.get_spawned_sessions()[result["session_name"]]["launch_metadata"] == {
+        "platform": "openrouter", "model": "moonshotai/kimi-k3",
+    }
     assert "--extension" in captured[0][-1]
     assert "SYNTH_CITY_MAIL_OPT_IN=1" in captured[0]
     assert "SYNTH_CITY_PROVIDER=pi-cli" in captured[0]
