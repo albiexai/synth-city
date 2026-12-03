@@ -13,6 +13,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "e2e_shard_identities.py"
+PROOF_STEP_NAME = "Prove that every active journey ran exactly once"
 COMMAND = ["--no-install", "playwright", "test", "--list", "--grep", "@active", "--reporter=json"]
 
 
@@ -68,8 +69,7 @@ def phase_record(entry=FLAKY):
     return {"id": f"{entry[0]}:{entry[2]}", "title": entry[2], "worker": 0, "retry": 0}
 
 
-@pytest.fixture
-def collect(tmp_path, monkeypatch):
+def _prepare_collection(tmp_path, monkeypatch):
     fake = tmp_path / "npx"
     fake.write_text(
         """#!/usr/bin/env python3
@@ -112,6 +112,12 @@ if response is not None:
     return run, output, tmp_path / "calls"
 
 
+@pytest.fixture
+def collect(tmp_path, monkeypatch):
+    return _prepare_collection(tmp_path, monkeypatch)
+
+
+@pytest.mark.invariant
 def test_cli_proves_and_writes_a_deterministic_partition(collect):
     run, output, calls = collect
     both_projects = (*A[:3], (C[3][0], A[3][0]))
@@ -141,9 +147,9 @@ def test_cli_proves_and_writes_a_deterministic_partition(collect):
     assert output.read_text(encoding="utf-8") == first_output
 
 
-@pytest.mark.parametrize(
-    ("full", "first", "second", "messages"),
-    [
+@pytest.mark.invariant
+def test_cli_rejects_unproved_partitions(tmp_path_factory, monkeypatch):
+    cases = [
         (report(A, B), report(A), report(A), ("missing", "duplicate")),
         (report(A, B), report(A), report(C), ("missing", "unexpected")),
         (report(A, A), report(A), report(A), ("collision",)),
@@ -154,15 +160,16 @@ def test_cli_proves_and_writes_a_deterministic_partition(collect):
         (report(A, B), report(A), "{broken JSON", ("invalid Playwright report",)),
         (report(A, B), report(A), None, ("could not read the Playwright report",)),
         (report(A, B), report(A), False, ("exited with status 2",)),
-    ],
-)
-def test_cli_rejects_unproved_partitions(collect, full, first, second, messages):
-    run, output, _ = collect
-    output.write_text("previous manifest\n", encoding="utf-8")
-    result = run(full, first, second)
-    assert result.returncode != 0
-    assert all(message in result.stderr for message in messages), result.stderr
-    assert output.read_text(encoding="utf-8") == "previous manifest\n"
+    ]
+    for full, first, second, messages in cases:
+        tmp_path = tmp_path_factory.mktemp("e2e-shard")
+        with monkeypatch.context() as patch:
+            run, output, _ = _prepare_collection(tmp_path, patch)
+            output.write_text("previous manifest\n", encoding="utf-8")
+            result = run(full, first, second)
+            assert result.returncode != 0
+            assert all(message in result.stderr for message in messages), result.stderr
+            assert output.read_text(encoding="utf-8") == "previous manifest\n"
 
 
 def artifact(root: Path, shard: int, attempt: int, result, *, exit_status="0", phases=()) -> None:
@@ -177,52 +184,61 @@ def artifact(root: Path, shard: int, attempt: int, result, *, exit_status="0", p
         (folder / "journey-phases.json").write_text(json.dumps({"version": 1, "failures": list(phases)}), encoding="utf-8")
 
 
-@pytest.mark.parametrize(("result", "exit_status", "registration", "expected"), [
-    (failing_report(), "1", REGISTRATION, 0),
-    (failing_report("\x1b[31m" + SIGNATURE + "\x1b[39m", step_message=SIGNATURE), "1", REGISTRATION, 0),
-    (failing_report(SIGNATURE + " (different condition)"), "1", REGISTRATION, 1),
-    (failing_report(body_step=None), "1", REGISTRATION, 1),
-    (failing_report(body_step="passed"), "1", REGISTRATION, 1),
-    (failing_report(step_message="TimeoutError: different"), "1",
-     REGISTRATION | {"failure_signature": "TimeoutError: .*"}, 1),
-    (failing_report(step_stack="Error: fixture\n    at afterEach (example.spec.ts:12:5)"), "1", REGISTRATION, 1),
-    (failing_report(stack="", step_stack=""), "1", REGISTRATION, 1),
-    (failing_report(outcome="timedOut", body_step="passed"), "1", REGISTRATION, 1),
-    (failing_report(outcome="timedOut"), "1", REGISTRATION, 1),
-    (failing_report(), "1", REGISTRATION | {"test_id": "different journey @active"}, 1),
-    (failing_report(), "1", REGISTRATION | {"expires_on": "2000-01-01"}, 1),
-    (failing_report(outcome="interrupted"), "1", REGISTRATION, 1),
-    (failing_report(extra_errors=True), "1", REGISTRATION, 1),
-    (failing_report(worker=-1), "1", REGISTRATION, 1),
-    (failing_report() | {"errors": [{"message": "Run error"}]}, "1", REGISTRATION, 1),
-    (failing_report(), "0", REGISTRATION, 1),
-    (failing_report(), None, REGISTRATION, 1),
-    (report(FLAKY, executions=("passed",)), "1", REGISTRATION, 1),
-])
-def test_registry_tolerates_only_a_proven_matching_failure(collect, tmp_path, result, exit_status, registration, expected):
-    run, _, _ = collect
-    artifacts = tmp_path / "artifacts"
-    artifact(artifacts, 1, 1, result, exit_status=exit_status, phases=[phase_record()])
-    artifact(artifacts, 2, 1, report(B, executions=("passed",)))
-    checked = run(report(FLAKY, B), report(FLAKY), report(B), artifacts=artifacts, registry=[registration])
-    assert checked.returncode == expected, checked.stderr
-    if expected == 0:
-        assert "registered failures: 1" in checked.stdout
+@pytest.mark.invariant
+def test_registry_tolerates_only_a_proven_matching_failure(tmp_path_factory, monkeypatch):
+    cases = [
+        (failing_report(), "1", REGISTRATION, 0),
+        (failing_report("\x1b[31m" + SIGNATURE + "\x1b[39m", step_message=SIGNATURE), "1", REGISTRATION, 0),
+        (failing_report(SIGNATURE + " (different condition)"), "1", REGISTRATION, 1),
+        (failing_report(body_step=None), "1", REGISTRATION, 1),
+        (failing_report(body_step="passed"), "1", REGISTRATION, 1),
+        (failing_report(step_message="TimeoutError: different"), "1",
+         REGISTRATION | {"failure_signature": "TimeoutError: .*"}, 1),
+        (failing_report(step_stack="Error: fixture\n    at afterEach (example.spec.ts:12:5)"), "1", REGISTRATION, 1),
+        (failing_report(stack="", step_stack=""), "1", REGISTRATION, 1),
+        (failing_report(outcome="timedOut", body_step="passed"), "1", REGISTRATION, 1),
+        (failing_report(outcome="timedOut"), "1", REGISTRATION, 1),
+        (failing_report(), "1", REGISTRATION | {"test_id": "different journey @active"}, 1),
+        (failing_report(), "1", REGISTRATION | {"expires_on": "2000-01-01"}, 1),
+        (failing_report(outcome="interrupted"), "1", REGISTRATION, 1),
+        (failing_report(extra_errors=True), "1", REGISTRATION, 1),
+        (failing_report(worker=-1), "1", REGISTRATION, 1),
+        (failing_report() | {"errors": [{"message": "Run error"}]}, "1", REGISTRATION, 1),
+        (failing_report(), "0", REGISTRATION, 1),
+        (failing_report(), None, REGISTRATION, 1),
+        (report(FLAKY, executions=("passed",)), "1", REGISTRATION, 1),
+    ]
+    for result, exit_status, registration, expected in cases:
+        tmp_path = tmp_path_factory.mktemp("e2e-shard")
+        with monkeypatch.context() as patch:
+            run, _, _ = _prepare_collection(tmp_path, patch)
+            artifacts = tmp_path / "artifacts"
+            artifact(artifacts, 1, 1, result, exit_status=exit_status, phases=[phase_record()])
+            artifact(artifacts, 2, 1, report(B, executions=("passed",)))
+            checked = run(report(FLAKY, B), report(FLAKY), report(B), artifacts=artifacts, registry=[registration])
+            assert checked.returncode == expected, checked.stderr
+            if expected == 0:
+                assert "registered failures: 1" in checked.stdout
 
 
-@pytest.mark.parametrize("phases", [
-    None, [], [phase_record() | {"id": "different"}], [phase_record() | {"worker": 1}],
-    [phase_record() | {"retry": 1}], [phase_record(), phase_record()],
-])
-def test_matching_error_text_and_stack_require_exact_phase_evidence(collect, tmp_path, phases):
-    run, _, _ = collect
-    artifacts = tmp_path / "artifacts"
-    artifact(artifacts, 1, 1, failing_report(), exit_status="1", phases=phases)
-    artifact(artifacts, 2, 1, report(B, executions=("passed",)))
-    checked = run(report(FLAKY, B), report(FLAKY), report(B), artifacts=artifacts, registry=[REGISTRATION])
-    assert checked.returncode == 1
+@pytest.mark.invariant
+def test_matching_error_text_and_stack_require_exact_phase_evidence(tmp_path_factory, monkeypatch):
+    phase_cases = [
+        None, [], [phase_record() | {"id": "different"}], [phase_record() | {"worker": 1}],
+        [phase_record() | {"retry": 1}], [phase_record(), phase_record()],
+    ]
+    for phases in phase_cases:
+        tmp_path = tmp_path_factory.mktemp("e2e-shard")
+        with monkeypatch.context() as patch:
+            run, _, _ = _prepare_collection(tmp_path, patch)
+            artifacts = tmp_path / "artifacts"
+            artifact(artifacts, 1, 1, failing_report(), exit_status="1", phases=phases)
+            artifact(artifacts, 2, 1, report(B, executions=("passed",)))
+            checked = run(report(FLAKY, B), report(FLAKY), report(B), artifacts=artifacts, registry=[REGISTRATION])
+            assert checked.returncode == 1
 
 
+@pytest.mark.invariant
 def test_a_registry_title_cannot_match_two_active_journeys(collect, tmp_path):
     run, _, _ = collect
     duplicate_title = ("e2e/other.spec.ts", (), FLAKY[2], ("browser-a",))
@@ -235,6 +251,7 @@ def test_a_registry_title_cannot_match_two_active_journeys(collect, tmp_path):
     assert "expected one passing execution or registered failure" in checked.stderr
 
 
+@pytest.mark.invariant
 def test_runtime_proof_selects_latest_attempt_per_shard(collect, tmp_path):
     run, output, _ = collect
     artifacts = tmp_path / "artifacts"
@@ -247,9 +264,9 @@ def test_runtime_proof_selects_latest_attempt_per_shard(collect, tmp_path):
     assert output.is_file()
 
 
-@pytest.mark.parametrize(
-    ("last_report", "message"),
-    [
+@pytest.mark.invariant
+def test_runtime_proof_rejects_latest_invalid_shard(tmp_path_factory, monkeypatch):
+    cases = [
         (report(), "missing"),
         (report(A, B, executions=("passed",)), "duplicate"),
         (report(C, executions=("passed",)), "unexpected"),
@@ -260,21 +277,23 @@ def test_runtime_proof_selects_latest_attempt_per_shard(collect, tmp_path):
         ({"suites": [], "errors": [{}]}, "reported errors"),
         ("{broken JSON", "invalid Playwright report"),
         (None, "could not read the Playwright report"),
-    ],
-)
-def test_runtime_proof_rejects_latest_invalid_shard(collect, tmp_path, last_report, message):
-    run, output, _ = collect
-    artifacts = tmp_path / "artifacts"
-    artifact(artifacts, 1, 1, report(A, executions=("passed",)))
-    artifact(artifacts, 2, 1, report(B, executions=("passed",)))
-    artifact(artifacts, 2, 2, last_report)
-    output.write_text("previous manifest\n", encoding="utf-8")
-    result = run(report(A, B), report(A), report(B), artifacts=artifacts)
-    assert result.returncode != 0
-    assert message in result.stderr, result.stderr
-    assert output.read_text(encoding="utf-8") == "previous manifest\n"
+    ]
+    for last_report, message in cases:
+        tmp_path = tmp_path_factory.mktemp("e2e-shard")
+        with monkeypatch.context() as patch:
+            run, output, _ = _prepare_collection(tmp_path, patch)
+            artifacts = tmp_path / "artifacts"
+            artifact(artifacts, 1, 1, report(A, executions=("passed",)))
+            artifact(artifacts, 2, 1, report(B, executions=("passed",)))
+            artifact(artifacts, 2, 2, last_report)
+            output.write_text("previous manifest\n", encoding="utf-8")
+            result = run(report(A, B), report(A), report(B), artifacts=artifacts)
+            assert result.returncode != 0
+            assert message in result.stderr, result.stderr
+            assert output.read_text(encoding="utf-8") == "previous manifest\n"
 
 
+@pytest.mark.invariant
 def test_runtime_proof_rejects_incomplete_artifacts_and_misplaced_journeys(collect, tmp_path):
     run, _, _ = collect
     artifacts = tmp_path / "artifacts"
@@ -288,6 +307,7 @@ def test_runtime_proof_rejects_incomplete_artifacts_and_misplaced_journeys(colle
     assert "does not match the planned shard" in misplaced.stderr
 
 
+@pytest.mark.invariant
 def test_workflow_uses_the_same_shard_count_and_attempt_artifacts():
     jobs = yaml.safe_load((ROOT / ".github/workflows/e2e.yml").read_text(encoding="utf-8"))["jobs"]
     shards = jobs["e2e-shards"]
@@ -309,16 +329,22 @@ def test_workflow_uses_the_same_shard_count_and_attempt_artifacts():
     download = next(step for step in gate["steps"] if step.get("uses", "").startswith("actions/download-artifact@"))
     assert download["with"]["pattern"] == "e2e-journeys-*-attempt-*"
     assert download["with"]["merge-multiple"] is False
-    proof = gate["steps"][-1]
-    registry = next(step for step in gate["steps"] if step.get("name") == "Validate the known-flakes registry")
-    for step in gate["steps"][gate["steps"].index(registry) + 1:]:
+    steps = gate["steps"]
+    proof = next(step for step in steps if step.get("name") == PROOF_STEP_NAME)
+    registry = next(step for step in steps if step.get("name") == "Validate the known-flakes registry")
+    for step in steps[steps.index(registry) + 1:]:
         assert step["if"] == "needs.e2e-scope.outputs.run_suites == 'true'"
     assert "--shards 4" in proof["run"] and '--artifacts "$RUNNER_TEMP/e2e-journey-artifacts"' in proof["run"]
     assert "--registry .workflow-ci/.github/known-flakes.json" in proof["run"]
+    feature_check = next(step for step in steps if step.get("name") == "Validate the end-to-end feature map")
+    manifest = '"$RUNNER_TEMP/e2e-manifest.json"'
+    assert steps.index(proof) < steps.index(feature_check)
+    assert f"--output {manifest}" in proof["run"]
+    assert feature_check["working-directory"] == "candidate"
+    assert f"node ../.workflow-ci/scripts/ci/check_e2e_feature_map.mjs frontend {manifest}" in feature_check["run"]
 
 
-@pytest.fixture
-def producer_workflow(collect, tmp_path):
+def _prepare_producer_workflow(tmp_path):
     # Keep the actual workflow shell and checker, and supply deterministic inputs at the Playwright CLI boundary.
     root = tmp_path / "frontend"
     root.mkdir()
@@ -360,27 +386,40 @@ def producer_workflow(collect, tmp_path):
     return produce
 
 
-@pytest.mark.parametrize(("data", "exit_status", "expected"), [
-    (failing_report(), 1, 0),
-    (failing_report(body_step=None), 1, 1),
-    (failing_report(body_step="passed"), 1, 1),
-    (failing_report(outcome="timedOut", body_step="passed"), 1, 1),
-    (failing_report(SIGNATURE + " (different condition)"), 1, 1),
-    (failing_report() | {"errors": [{"message": "Worker launch failed"}]}, 1, 1),
-    (failing_report(), 130, 130),
-])
-def test_producer_job_stays_red_for_untolerated_failures(producer_workflow, data, exit_status, expected):
-    result, recorded = producer_workflow(data, exit_status)
-    assert recorded == str(exit_status)
-    assert result.returncode == expected, result.stderr
+@pytest.fixture
+def producer_workflow(collect, tmp_path):
+    return _prepare_producer_workflow(tmp_path)
 
 
+@pytest.mark.invariant
+def test_producer_job_stays_red_for_untolerated_failures(tmp_path_factory, monkeypatch):
+    cases = [
+        (failing_report(), 1, 0),
+        (failing_report(body_step=None), 1, 1),
+        (failing_report(body_step="passed"), 1, 1),
+        (failing_report(outcome="timedOut", body_step="passed"), 1, 1),
+        (failing_report(SIGNATURE + " (different condition)"), 1, 1),
+        (failing_report() | {"errors": [{"message": "Worker launch failed"}]}, 1, 1),
+        (failing_report(), 130, 130),
+    ]
+    for data, exit_status, expected in cases:
+        tmp_path = tmp_path_factory.mktemp("e2e-shard")
+        with monkeypatch.context() as patch:
+            _prepare_collection(tmp_path, patch)
+            produce = _prepare_producer_workflow(tmp_path)
+            result, recorded = produce(data, exit_status)
+            assert recorded == str(exit_status)
+            assert result.returncode == expected, result.stderr
+
+
+@pytest.mark.invariant
 def test_producer_rejects_same_error_without_body_phase_evidence(producer_workflow):
     result, recorded = producer_workflow(failing_report(), 1, phases=[])
     assert recorded == "1"
     assert result.returncode == 1 and "registered failure" in result.stderr
 
 
+@pytest.mark.invariant
 def test_phase_reporter_records_only_confirmed_body_failures(tmp_path):
     reporter = ROOT / "scripts/ci/playwright_journey_phase.cjs"
     output = tmp_path / "journey-phases.json"
@@ -412,6 +451,7 @@ reporter.onEnd()
     }
 
 
+@pytest.mark.invariant
 def test_a_registered_failure_cannot_cover_incomplete_shard_execution(producer_workflow, tmp_path):
     (tmp_path / "reports.json").write_text(json.dumps({
         "full": report(FLAKY, A, B), "1/2": report(FLAKY, A), "2/2": report(B),
@@ -421,6 +461,7 @@ def test_a_registered_failure_cannot_cover_incomplete_shard_execution(producer_w
     assert "missing from shards" in result.stderr
 
 
+@pytest.mark.invariant
 def test_failed_jobs_rerun_can_replace_an_untolerated_shard(collect, producer_workflow, tmp_path):
     run, _, _ = collect
     artifacts = tmp_path / "artifacts"
@@ -437,36 +478,39 @@ def test_failed_jobs_rerun_can_replace_an_untolerated_shard(collect, producer_wo
             assert f"e2e-journeys-1-attempt-{attempt}" in gate.stdout
 
 
-@pytest.mark.parametrize(("scope_result", "run_suites", "shard_result", "success"), [
-    ("success", "true", "success", True),
-    ("success", "true", "failure", False),
-    ("success", "true", "cancelled", False),
-    ("success", "true", "skipped", False),
-    ("success", "false", "skipped", True),
-    ("success", "false", "failure", False),
-    ("failure", "false", "skipped", False),
-    ("success", "", "skipped", False),
-])
-def test_required_workflow_gate_rejects_failed_shards(scope_result, run_suites, shard_result, success):
-    workflow = yaml.safe_load((ROOT / ".github/workflows/e2e.yml").read_text(encoding="utf-8"))
-    gate = workflow["jobs"]["e2e"]
-    assert gate["name"] == "e2e"
-    assert gate["needs"] == ["e2e-scope", "e2e-shards"]
-    assert gate["if"] == "always()"
-    step = gate["steps"][0]
-    assert step["env"] == {
-        "SCOPE_RESULT": "${{ needs.e2e-scope.result }}",
-        "RUN_SUITES": "${{ needs.e2e-scope.outputs.run_suites }}",
-        "SHARDS_RESULT": "${{ needs.e2e-shards.result }}",
-    }
-    result = subprocess.run(
-        ["bash", "-e", "-c", step["run"]],
-        env={**os.environ, "SCOPE_RESULT": scope_result, "RUN_SUITES": run_suites, "SHARDS_RESULT": shard_result},
-        capture_output=True, text=True, check=False,
-    )
-    assert (result.returncode == 0) is success, result.stderr
+@pytest.mark.invariant
+def test_required_workflow_gate_rejects_failed_shards():
+    cases = [
+        ("success", "true", "success", True),
+        ("success", "true", "failure", False),
+        ("success", "true", "cancelled", False),
+        ("success", "true", "skipped", False),
+        ("success", "false", "skipped", True),
+        ("success", "false", "failure", False),
+        ("failure", "false", "skipped", False),
+        ("success", "", "skipped", False),
+    ]
+    for scope_result, run_suites, shard_result, success in cases:
+        workflow = yaml.safe_load((ROOT / ".github/workflows/e2e.yml").read_text(encoding="utf-8"))
+        gate = workflow["jobs"]["e2e"]
+        assert gate["name"] == "e2e"
+        assert gate["needs"] == ["e2e-scope", "e2e-shards"]
+        assert gate["if"] == "always()"
+        step = gate["steps"][0]
+        assert step["env"] == {
+            "SCOPE_RESULT": "${{ needs.e2e-scope.result }}",
+            "RUN_SUITES": "${{ needs.e2e-scope.outputs.run_suites }}",
+            "SHARDS_RESULT": "${{ needs.e2e-shards.result }}",
+        }
+        result = subprocess.run(
+            ["bash", "-e", "-c", step["run"]],
+            env={**os.environ, "SCOPE_RESULT": scope_result, "RUN_SUITES": run_suites, "SHARDS_RESULT": shard_result},
+            capture_output=True, text=True, check=False,
+        )
+        assert (result.returncode == 0) is success, result.stderr
 
 
+@pytest.mark.invariant
 def test_workflow_gate_uses_its_checker_on_an_older_candidate_branch(collect, tmp_path, monkeypatch):
     _, _, calls = collect
     fixture = tmp_path / "fixture-repo"
@@ -546,8 +590,9 @@ def test_workflow_gate_uses_its_checker_on_an_older_candidate_branch(collect, tm
         artifact(runner_temp / "e2e-journey-artifacts", shard, 1, report(entry, executions=("passed",)))
     (tmp_path / "reports.json").write_text(json.dumps(expected), encoding="utf-8")
     monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    proof = next(step for step in gate["steps"] if step.get("name") == PROOF_STEP_NAME)
     result = subprocess.run(
-        ["bash", "-eu", "-c", gate["steps"][-1]["run"]], cwd=tmp_path,
+        ["bash", "-eu", "-c", proof["run"]], cwd=tmp_path,
         text=True, capture_output=True, check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -573,6 +618,7 @@ def test_workflow_gate_uses_its_checker_on_an_older_candidate_branch(collect, tm
     assert "an active journey" in edited_registry.stderr and "issue #123" in edited_registry.stderr
 
 
+@pytest.mark.invariant
 def test_required_gates_keep_their_names_and_source_contract():
     def job(workflow, key):
         return yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8"))["jobs"][key]

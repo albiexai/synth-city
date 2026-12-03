@@ -17,13 +17,13 @@ afterEach(() => {
   document.title = "";
 });
 
-describe("instance document title", () => {
-  it("stays Albiex Synth City when no name is configured", () => {
-    renderHook(() => useInstanceDocumentTitle(instance));
+describe("instance document title", () => { // invariant
+  it("stays Albiex Synth City when no name is configured, and before the status loads", () => {
+    const configuredOff = renderHook(() => useInstanceDocumentTitle(instance));
     expect(document.title).toBe("Albiex Synth City");
-  });
+    configuredOff.unmount();
+    document.title = "";
 
-  it("stays Albiex Synth City before the status loads", () => {
     renderHook(() => useInstanceDocumentTitle(null));
     expect(document.title).toBe("Albiex Synth City");
   });

@@ -32,7 +32,7 @@ function refusal(id: number, code: string, hoursAgo: number, overrides: Partial<
   };
 }
 
-describe("plain reasons for refused requests", () => {
+describe("plain reasons for refused requests", () => { // invariant
   it("has one short sentence for each code that the controller can record", () => {
     const source = ["../backend/app/services/github_approval_service.py", "../backend/app/api/v1/agent_teams.py",
       "../backend/app/services/github_terminal_revision_service.py"]
@@ -49,19 +49,16 @@ describe("plain reasons for refused requests", () => {
     }
   });
 
-  it("uses the issue wording for the codes of the observed refusals", () => {
+  it("uses the issue wording for the observed refusals, and falls back for an unknown, empty or missing code", () => {
     expect(plainReason("allowed_paths_invalid")).toBe("The plan's file paths are not valid.");
     expect(plainReason("continuation_failed_head_limit_exceeded")).toBe("Too many failed attempts for this plan.");
-  });
-
-  it("falls back for an unknown, empty or missing code", () => {
     expect(plainReason("e2e_unknown_reason_code")).toBe(UNKNOWN_REASON);
     expect(plainReason("")).toBe(UNKNOWN_REASON);
     expect(plainReason(null)).toBe(UNKNOWN_REASON);
   });
 });
 
-describe("groupRefusals", () => {
+describe("groupRefusals", () => { // invariant
   it("groups by member and item, then by reason, with counts and the last time", () => {
     const groups = groupRefusals([
       refusal(1, "allowed_paths_invalid", 30),
@@ -84,29 +81,23 @@ describe("groupRefusals", () => {
     expect(older.lastAt).toBe(new Date(NOW - 10 * 3600 * 1000).toISOString());
   });
 
-  it("marks a repeated refusal at the threshold and not below it", () => {
+  it("marks a repeated refusal at the threshold and not below it, and merges unknown codes into one fallback reason", () => {
     const events = (count: number) => Array.from({ length: count }, (_, index) => refusal(index + 1, "allowed_paths_invalid", index + 1));
     expect(groupRefusals(events(REFUSAL_REPEAT_THRESHOLD), WINDOW_START)[0].repeated).toBe(true);
     expect(groupRefusals(events(REFUSAL_REPEAT_THRESHOLD - 1), WINDOW_START)[0].repeated).toBe(false);
-  });
-
-  it("merges different unknown codes into one fallback reason and never keeps the raw code", () => {
     const [group] = groupRefusals([refusal(1, "new_code_a", 2), refusal(2, "new_code_b", 1)], WINDOW_START);
     expect(group.reasons).toHaveLength(1);
     expect(group.reasons[0]).toMatchObject({ sentence: UNKNOWN_REASON, count: 2 });
     expect(JSON.stringify(group)).not.toContain("new_code");
   });
 
-  it("skips events that are not refused requests or are outside the window", () => {
+  it("skips events that are not refused requests or are outside the window, and labels an item without a snapshot by its id", () => {
     const groups = groupRefusals([
       refusal(1, "allowed_paths_invalid", 8 * 24),
       refusal(2, "allowed_paths_invalid", 2, { action_outcome: "applied" }),
       refusal(3, "allowed_paths_invalid", 2, { event_kind: "work_lifecycle" }),
     ], WINDOW_START);
     expect(groups).toEqual([]);
-  });
-
-  it("labels an item without a snapshot by its id", () => {
     const [group] = groupRefusals([refusal(1, "allowed_paths_invalid", 1, { context_snapshot: null })], WINDOW_START);
     expect(group.itemLabel).toBe("item 7");
   });

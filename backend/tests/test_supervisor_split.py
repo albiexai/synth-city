@@ -70,6 +70,7 @@ def go(tmp_path, fake, *extra, plan=PLAN, env=None):
     return code, out.getvalue(), err.getvalue()
 
 
+@pytest.mark.invariant
 def test_the_default_is_a_dry_run_that_runs_only_read_commands_and_changes_nothing(tmp_path):
     fake = FakeGh()
     code, out, _ = go(tmp_path, fake)
@@ -79,6 +80,7 @@ def test_the_default_is_a_dry_run_that_runs_only_read_commands_and_changes_nothi
     assert {l["name"] for l in fake.view["labels"]} == {"synth-city-v44-ready", "v44-ui"}
 
 
+@pytest.mark.invariant
 def test_execute_files_each_part_once_removes_the_label_and_comments_the_list(tmp_path):
     fake = FakeGh()
     code, out, _ = go(tmp_path, fake, "--execute")
@@ -91,6 +93,7 @@ def test_execute_files_each_part_once_removes_the_label_and_comments_the_list(tm
     assert "created #1001" in out
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("fill", [0, 250])  # 250 unrelated issues: the parts sit on the last of three pages
 def test_a_second_run_files_nothing_new_and_writes_nothing(tmp_path, fill):
     fake = FakeGh(fill=fill)
@@ -101,6 +104,7 @@ def test_a_second_run_files_nothing_new_and_writes_nothing(tmp_path, fill):
     assert "already filed as #1001" in out
 
 
+@pytest.mark.invariant
 def test_a_failed_create_stops_the_run_and_a_rerun_files_only_the_missing_part(tmp_path):
     fake = FakeGh(fail_at=2)
     code, out, err = go(tmp_path, fake, "--execute")
@@ -111,6 +115,7 @@ def test_a_failed_create_stops_the_run_and_a_rerun_files_only_the_missing_part(t
     assert code == 0 and [c["number"] for c in fake.created] == [1001, 1002] and len(fake.view["comments"]) == 1
 
 
+@pytest.mark.invariant
 def test_an_incomplete_scan_refuses_execute_because_a_duplicate_cannot_be_ruled_out(tmp_path):
     fake = FakeGh(fill=3000)  # more issues than 30 pages of 100
     code, out, err = go(tmp_path, fake, "--execute")
@@ -126,31 +131,53 @@ def test_the_scan_is_the_rest_list_since_the_original_was_created_and_never_a_se
     assert not any("--search" in c for c in fake.calls)
 
 
-@pytest.mark.parametrize("change", [
-    {"repo": "no-slash"}, {"repo": "a/b/c"}, {"original": 0}, {"original": "9"}, {"parts": []},
-    {"parts": [PLAN["parts"][0]] * 11}, {"milestone": 5},
-    {"parts": [{**PLAN["parts"][0], "title": ""}]}, {"parts": [{**PLAN["parts"][0], "lane": "bad lane"}]},
-    {"parts": [{**PLAN["parts"][0], "priority": "21"}]}, {"parts": [{**PLAN["parts"][0], "priority": 0}]},
-    {"parts": [{k: v for k, v in PLAN["parts"][0].items() if k != "body"}]}, {"parts": ["x"]},
-    {"end_stopped": {"preset": None}}, {"end_stopped": {"item": None}}, {"end_stopped": {"revision": None}},
-    {"end_stopped": {"preset": 0}}, {"end_stopped": {"generation": "short"}}, {"end_stopped": "x"},
-    {"end_stopped": {"generation": 10**63}}, {"end_stopped": {"generation": 5}},
-    {"parts": [{**PLAN["parts"][0], "body": "x <!-- split-from:#900 part:2 -->"}]},
-    {"parts": [{**PLAN["parts"][0], "title": "split-comment:#900"}]},
-])
-def test_an_invalid_plan_is_refused_before_any_command_runs(tmp_path, change):
-    fake = FakeGh()
-    code, _, _ = go(tmp_path, fake, "--execute", plan={**PLAN, **change})
-    assert code == 2 and fake.calls == []
+@pytest.mark.invariant
+def test_an_invalid_plan_is_refused_before_any_command_runs(tmp_path_factory):
+    changes: list[dict[str, object]] = [
+        {"repo": "no-slash"},
+        {"repo": "a/b/c"},
+        {"original": 0},
+        {"original": "9"},
+        {"parts": []},
+        {"parts": [PLAN["parts"][0]] * 11},
+        {"milestone": 5},
+        {"parts": [{**PLAN["parts"][0], "title": ""}]},
+        {"parts": [{**PLAN["parts"][0], "lane": "bad lane"}]},
+        {"parts": [{**PLAN["parts"][0], "priority": "21"}]},
+        {"parts": [{**PLAN["parts"][0], "priority": 0}]},
+        {"parts": [{k: v for k, v in PLAN["parts"][0].items() if k != "body"}]},
+        {"parts": ["x"]},
+        {"end_stopped": {"preset": None}},
+        {"end_stopped": {"item": None}},
+        {"end_stopped": {"revision": None}},
+        {"end_stopped": {"preset": 0}},
+        {"end_stopped": {"generation": "short"}},
+        {"end_stopped": "x"},
+        {"end_stopped": {"generation": 10**63}},
+        {"end_stopped": {"generation": 5}},
+        {"parts": [{**PLAN["parts"][0], "body": "x <!-- split-from:#900 part:2 -->"}]},
+        {"parts": [{**PLAN["parts"][0], "title": "split-comment:#900"}]},
+    ]
+    for index, change in enumerate(changes, start=1):
+        tmp_path = tmp_path_factory.mktemp("invalid-plan")
+        fake = FakeGh()
+        code, _, _ = go(tmp_path, fake, "--execute", plan={**PLAN, **change})
+        assert code == 2 and fake.calls == [], index
 
 
-@pytest.mark.parametrize("plan", ["not json", "[]", "x" * 70000])
-def test_an_unreadable_plan_file_is_a_setup_error(tmp_path, plan):
-    fake = FakeGh()
-    assert go(tmp_path, fake, "--execute", plan=plan)[0] == 2 and fake.calls == []
-    assert split.run(["--plan", str(tmp_path / "absent.json")], env={}, stdout=io.StringIO(), stderr=io.StringIO(), runner=fake) == 2
+@pytest.mark.invariant
+def test_an_unreadable_plan_file_is_a_setup_error(tmp_path_factory):
+    cases = ("not json", "[]", "x" * 70000)
+    for index, plan in enumerate(cases, start=1):
+        tmp_path = tmp_path_factory.mktemp("unreadable-plan")
+        fake = FakeGh()
+        assert go(tmp_path, fake, "--execute", plan=plan)[0] == 2 and fake.calls == [], index
+        assert split.run(
+            ["--plan", str(tmp_path / "absent.json")], env={}, stdout=io.StringIO(), stderr=io.StringIO(), runner=fake,
+        ) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("fake_args,plan", [
     ({"state": "CLOSED"}, PLAN), ({"milestone": None}, {k: v for k, v in PLAN.items() if k != "milestone"}),
 ])
@@ -159,6 +186,7 @@ def test_a_closed_original_or_a_missing_milestone_is_refused_with_no_write(tmp_p
     assert go(tmp_path, fake, "--execute", plan=plan)[0] == 2 and fake.writes() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("damage", [{"labels": "none"}, {"state": None}, {"comments": {}}, {"number": "x"}, {"createdAt": None}])
 def test_a_gh_answer_without_the_fields_the_helper_reads_is_an_error_with_no_write(tmp_path, damage):
     fake = FakeGh()
@@ -173,6 +201,7 @@ def test_the_original_milestone_is_used_when_the_plan_has_none(tmp_path):
     assert {c["milestone"] for c in fake.created} == {"v4.5"}
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("field", ["title", "body"])
 def test_a_plan_with_a_known_token_is_refused_before_any_command_and_the_value_is_not_echoed(tmp_path, field):
     # V1: terminal redaction does not protect what is written to GitHub, so the plan itself must be free of the value.
@@ -182,6 +211,7 @@ def test_a_plan_with_a_known_token_is_refused_before_any_command_and_the_value_i
     assert code == 2 and fake.calls == [] and TOKEN not in out + err and "known token" in out + err
 
 
+@pytest.mark.invariant
 def test_no_token_value_is_written_or_printed_when_gh_fails_with_it_in_its_text(tmp_path):
     fake = FakeGh(fail_at=2)
     code, out, err = go(tmp_path, fake, "--execute", env={"GH_TOKEN": TOKEN, "GITHUB_TOKEN": TOKEN})
@@ -189,12 +219,14 @@ def test_no_token_value_is_written_or_printed_when_gh_fails_with_it_in_its_text(
     assert TOKEN not in json.dumps(fake.calls) and TOKEN not in json.dumps(fake.created)
 
 
+@pytest.mark.invariant
 def test_control_characters_in_a_title_never_reach_the_terminal(tmp_path):
     plan = {**PLAN, "parts": [{**PLAN["parts"][0], "title": "A\x1b[31mred\x07\r\nB"}, PLAN["parts"][1]]}
     _, out, err = go(tmp_path, FakeGh(), plan=plan)
     assert all(c == "\n" or c.isprintable() for c in out + err) and "red" in out
 
 
+@pytest.mark.invariant
 def test_the_end_stopped_command_has_the_ids_and_no_token_value(tmp_path):
     _, out, _ = go(tmp_path, FakeGh(), env={"SYNTH_CITY_OPERATOR_TOKEN": TOKEN})
     assert "/presets/9/work-items/349/end-stopped" in out and '"outcome":"superseded"' in out
@@ -203,6 +235,7 @@ def test_the_end_stopped_command_has_the_ids_and_no_token_value(tmp_path):
     assert "<PRESET_ID>" in bare and "<ITEM_ID>" in bare and "<EXPECTED_DISPATCH_GENERATION>" in bare and "<EXPECTED_SCOPE_REVISION>" in bare
 
 
+@pytest.mark.invariant
 def test_a_known_null_generation_stays_null_and_an_unknown_one_is_a_placeholder(tmp_path):
     null = {**PLAN, "end_stopped": {"preset": 9, "item": 349, "generation": None, "revision": 0}}
     unknown = {**PLAN, "end_stopped": {"preset": 9, "item": 349, "revision": 0}}
@@ -210,6 +243,7 @@ def test_a_known_null_generation_stays_null_and_an_unknown_one_is_a_placeholder(
     assert '"expected_dispatch_generation":"<EXPECTED_DISPATCH_GENERATION>"' in go(tmp_path, FakeGh(), plan=unknown)[1]
 
 
+@pytest.mark.invariant
 def test_the_helper_never_closes_or_ends_the_original(tmp_path):
     fake = FakeGh()
     go(tmp_path, fake, "--execute")
@@ -218,6 +252,7 @@ def test_the_helper_never_closes_or_ends_the_original(tmp_path):
     assert not any("close" in c for c in fake.calls)
 
 
+@pytest.mark.invariant
 def test_the_last_step_makes_a_control_character_in_a_gh_milestone_printable(tmp_path):
     # A milestone title that gh gives is printed as it is, so only the printable step reaches it.
     fake = FakeGh(milestone="v4\x1b[31m\x07.4")
@@ -225,6 +260,7 @@ def test_the_last_step_makes_a_control_character_in_a_gh_milestone_printable(tmp
     assert "would create" in out and all(c == "\n" or c.isprintable() for c in out + err)
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("page,answer", [
     (1, {"x": 1}), (1, [{"number": 5, "title": "no body key"}]), (1, [{"number": "5", "body": ""}]), (1, [{"number": 5, "body": 7}]), (1, ["x"]), (2, "x"), (2, [{"number": 0}]),
 ])
@@ -239,6 +275,7 @@ def marked(n, part, number, **row):
     return {"number": number, "title": "x", "body": f"<!-- split-from:#{n} part:{part} -->", **row}
 
 
+@pytest.mark.invariant
 def test_a_pull_request_or_the_original_issue_never_counts_as_a_filed_part(tmp_path):
     fake = FakeGh()
     fake.extra = [marked(900, 1, 3000, pull_request={}), marked(900, 2, 900)]
@@ -247,6 +284,7 @@ def test_a_pull_request_or_the_original_issue_never_counts_as_a_filed_part(tmp_p
     assert "#3000" not in fake.view["comments"][0]["body"]
 
 
+@pytest.mark.invariant
 def test_two_issues_with_one_marker_are_a_conflict_refused_before_any_write(tmp_path):
     fake = FakeGh()
     fake.extra = [marked(900, 1, 3001), marked(900, 1, 3002)]
@@ -254,6 +292,7 @@ def test_two_issues_with_one_marker_are_a_conflict_refused_before_any_write(tmp_
     assert code == 2 and fake.writes() == [] and "conflict" in out + err and "#3001" in out + err
 
 
+@pytest.mark.invariant
 def test_the_known_token_check_reads_the_text_that_goes_to_github_not_the_json_encoding(tmp_path):
     secret = 'gh"s\u00e9cret-5d2f'  # JSON writes the quote and the accent differently, so a search of the encoded text misses it
     plan = {**PLAN, "parts": [{**PLAN["parts"][0], "body": f"Body {secret} end"}, PLAN["parts"][1]]}
@@ -262,6 +301,7 @@ def test_the_known_token_check_reads_the_text_that_goes_to_github_not_the_json_e
     assert code == 2 and fake.calls == [] and secret not in out + err and "known token" in out + err
 
 
+@pytest.mark.invariant
 def test_a_known_token_in_the_milestone_that_gh_gives_is_refused_before_any_write(tmp_path):
     fake = FakeGh(milestone=f"v4.{TOKEN}")
     code, out, err = go(tmp_path, fake, "--execute", plan={k: v for k, v in PLAN.items() if k != "milestone"}, env={"GH_TOKEN": TOKEN})

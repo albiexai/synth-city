@@ -1,5 +1,7 @@
 import importlib
 
+import pytest
+
 
 def _service():
     module = importlib.import_module("app.services.instance_identity")
@@ -24,6 +26,7 @@ def test_instance_identity_uses_env_overrides(monkeypatch):
     assert identity.short_hostname == "studio-mac"
 
 
+@pytest.mark.invariant
 def test_instance_identity_defaults_are_stable_and_non_sensitive(monkeypatch):
     service = _service()
     monkeypatch.setattr(service.socket, "gethostname", lambda: "linux-box.local")
@@ -43,6 +46,7 @@ def test_instance_identity_defaults_are_stable_and_non_sensitive(monkeypatch):
     assert identity.id == service.get_instance_identity().id
 
 
+@pytest.mark.invariant
 def test_instance_identity_sanitizes_display_values(monkeypatch):
     service = _service()
     monkeypatch.setattr(service.socket, "gethostname", lambda: "host\nname.local")
@@ -68,6 +72,7 @@ def test_instance_identity_invalid_accent_falls_back(monkeypatch):
     assert identity.accent == service._accent_from_hostname("garage-mini")
 
 
+@pytest.mark.invariant
 def test_status_response_can_serialize_instance(monkeypatch):
     service = _service()
     monkeypatch.setattr(service.socket, "gethostname", lambda: "studio-mac.local")

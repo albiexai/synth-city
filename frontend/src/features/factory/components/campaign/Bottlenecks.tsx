@@ -2,10 +2,14 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import type { CampaignSnapshot, HealthBottleneckStage, HealthBottleneckWindow } from "@/types/factory";
-import { actorEvidence, actorText, type ActorLabels } from "../../actorNames";
+import { actorEvidence, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
 import type { AskRole } from "./AskDialog";
+import { ASK_ROLE, bottleneckStageLabel, reviewEvidence, stageName } from "./campaignFormat";
+import { Coverage, UnrankedBottleneck } from "./CampaignMeasures";
+import { Section } from "./SectionShell";
+import { reasonsText, Unknown } from "./campaignReasons";
 import type { Verifier } from "../../useVerifiers";
 
 // #1493 (#1253 piece 4): the top bottlenecks of the live campaign page (design sections 5 and 8). The ranking and its
@@ -15,23 +19,9 @@ import type { Verifier } from "../../useVerifiers";
 const SHOWN = 3;
 const ASK_BUTTON = "h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere py-2 text-left";
 type BottleneckAsk = (role: AskRole, evidence: string, verifier?: Verifier) => void;
-const REASONS: Record<string, string> = {
-  snapshot_without_bottlenecks: "the snapshot has no ranking",
-  actor_unavailable: "the actor is not known",
-};
-const reasonsText = (reasons: string[]) =>
-  reasons.length ? reasons.map((reason) => REASONS[reason] ?? reason.replaceAll("_", " ")).join(", ") : "not recorded";
 
-const stageName = (stage: HealthBottleneckStage) => stage.stage.replaceAll("_", " ");
-// Two waits of one actor (a decision and an effort wait, say) are different stages: the label names both.
-const stageLabel = (stage: HealthBottleneckStage, labels?: ActorLabels) => {
-  const actor = actorText(stage.actor, labels);
-  if (stage.group === "waiting") return `Waiting for ${actor} (${stageName(stage)})`;
-  const name = stageName(stage);
-  return `${name.charAt(0).toUpperCase()}${name.slice(1)}: ${actor}`;
-};
 export function BottleneckStageLabel({ stage, labels }: { stage: HealthBottleneckStage; labels?: ActorLabels }) {
-  return <>{stageLabel(stage, labels)}</>;
+  return <>{bottleneckStageLabel(stage, labels)}</>;
 }
 
 const groupLabel = (stage: HealthBottleneckStage) => (stage.group === "waiting" ? "Waiting on someone" : "Process");
@@ -66,6 +56,20 @@ function remember(campaignId: number, key: string) {
   }
 }
 
+/** A part of the queue that rounds to 0% or 100% says so, so that it never reads as none or all of the queue. */
+const queueShare = (share: number) => {
+  const rounded = Math.round(share * 100);
+  return share > 0 && rounded === 0 ? "less than 1%" : share < 1 && rounded === 100 ? "more than 99%" : percent(share);
+};
+/** #1906: what the free-builder wait (#1853) cannot show: the queue is measured per team scope, and time whose limit or
+ * occupancy is unknown is never counted below the limit. */
+function queueNotes(stage: HealthBottleneckStage): string[] {
+  if (stage.stage !== "dispatch_builder_free") return [];
+  const unknown = stage.queue_unknown_share;
+  return ["Queue measured per team scope, not per repository",
+    ...(unknown != null ? [`Partial: ${queueShare(unknown)} of the queue had an unknown limit or occupancy`] : [])];
+}
+
 /** The plain text of one card: exactly the figures that the card shows, and the rule that counted them. */
 function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBottleneckWindow, minShare: number, minItems: number,
   labels?: ActorLabels) {
@@ -80,21 +84,24 @@ function evidence(rank: number, stage: HealthBottleneckStage, window: HealthBott
     ...(stage.small_sample ? ["Small sample: yes"] : []),
     `Counted at ${percent(minShare)} or more and ${minItems} or more items`,
     `Coverage: ${stage.coverage}`,
+    ...queueNotes(stage),
   ].join("\n");
 }
 
-function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, supervisor = false, verifiers, pinned, labels }: {
-  rank: number; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
+function Card({ rank, stage, window, minShare, minItems, teamId, campaignId, repository, isNew, onAsk, supervisor = false, verifiers, pinned, labels, reviewText }: {
+  rank: number; campaignId: number; repository: string | null; stage: HealthBottleneckStage; window: HealthBottleneckWindow; minShare: number; minItems: number;
   teamId: number | null; isNew: boolean; onAsk?: BottleneckAsk; supervisor?: boolean; verifiers: Verifier[]; pinned: boolean;
   labels?: ActorLabels;
+  reviewText?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);
   // The text is made from the card as it is now, so a refresh cannot leave stale evidence in the box.
   const body = evidence(rank, stage, window, minShare, minItems, labels);
+  const clipboardBody = reviewText ? `${body}\n\n${reviewText}` : body;
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(body);
+      await navigator.clipboard.writeText(clipboardBody);
       setCopied(true);
       setManual(false);
     } catch {
@@ -105,8 +112,9 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
   const settings = stage.group === "waiting"
     ? { to: teamId === null ? "/teams" : `/teams/${teamId}`, label: "Open the team's settings" }
     : { to: "/repositories", label: "Open repository settings" };
+  const [scopeNote, ...shareNotes] = queueNotes(stage); // the scope note fits the short group line, the share sits by coverage
   return (
-    <article className="min-w-0 space-y-2 rounded-lg border bg-card p-3">
+    <article className="min-w-0 space-y-2 border-t pt-3 first:border-t-0 first:pt-0">
       <div className="flex min-w-0 items-start gap-2">
         <span aria-hidden="true" className="rounded-full border px-2 text-sm font-semibold">{rank}</span>
         <div className="min-w-0 space-y-1">
@@ -116,6 +124,7 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
           </h4>
           <p className="text-xs text-muted-foreground">
             {groupLabel(stage)}
+            {scopeNote && ` · ${scopeNote}`}
             {isNew && <> · <span className="rounded border px-1.5">New since your last visit</span></>}
           </p>
           <p className="text-sm wrap-anywhere">
@@ -124,17 +133,23 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
           <p className="text-xs text-muted-foreground">
             median {formatDuration(stage.median_seconds)} per item
             {stage.small_sample && " · small sample"}
-            {` · coverage ${stage.coverage}`}
+            {" · coverage "}<Coverage coverage={stage.coverage} />
+            {shareNotes.map((note) => ` · ${note}`).join("")}
           </p>
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" className="min-h-11" onClick={() => void copy()}>Copy evidence</Button>
         {copied && <span role="status" className="text-xs text-muted-foreground">Copied</span>}
+        {!pinned && stage.stage === "required_check" && (
+          <Link className={`${anchor} text-sm`} to={`/insights/retrospectives/${campaignId}/ci?check=${encodeURIComponent(stage.actor)}${repository ? `&repository=${encodeURIComponent(repository)}` : ""}`}>
+            Open this check in CI
+          </Link>
+        )}
         {!pinned && <Link className={`${anchor} text-sm`} to={settings.to}>{settings.label}</Link>}
         {onAsk && (["leader", "supervisor"] as const).filter((role) => role === "leader" || supervisor).map((role) => (
           <Button key={role} variant="outline" size="sm" className={ASK_BUTTON} onClick={() => onAsk(role, body)}>
-            Ask the {role === "leader" ? "Leader" : "Supervisor"} about this
+            Ask the {ASK_ROLE[role]} about this
           </Button>
         ))}
         {onAsk && verifiers.map((verifier) => (
@@ -145,18 +160,19 @@ function Card({ rank, stage, window, minShare, minItems, teamId, isNew, onAsk, s
         ))}
       </div>
       {manual && (
-        <textarea readOnly aria-label="Evidence to copy" value={body} rows={9} onFocus={(event) => event.currentTarget.select()}
+        <textarea readOnly aria-label="Evidence to copy" value={clipboardBody} rows={9} onFocus={(event) => event.currentTarget.select()}
           className="w-full rounded border bg-background p-2 font-mono text-xs" />
       )}
     </article>
   );
 }
 
-export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, verifiers = [], pinned = false }: {
-  snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; onAsk?: BottleneckAsk;
-  supervisor?: boolean; verifiers?: Verifier[]; pinned?: boolean;
+export function Bottlenecks({ snapshot, campaignId, teamId, repository = null, onAsk, supervisor, verifiers = [], pinned = false }: {
+  snapshot: CampaignSnapshot; campaignId: number; teamId: number | null; repository?: string | null; // the repository view that a CI link keeps
+  onAsk?: BottleneckAsk; supervisor?: boolean; verifiers?: Verifier[]; pinned?: boolean;
 }) {
   const section = snapshot.bottlenecks ?? null;
+  const reviewText = snapshot.reviews ? reviewEvidence(snapshot.reviews) : undefined;
   const labels = snapshot.actor_labels;
   const window = section?.whole_campaign ?? null;
   // The stage that the Director saw last time, read once for this view. A change shows only on a complete read.
@@ -171,15 +187,14 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
 
   const largest = window?.largest_observed ?? null;
   return (
-    <section aria-labelledby="campaign-bottlenecks" className="space-y-3 rounded-lg border bg-card p-4">
-      <h3 id="campaign-bottlenecks" className="text-lg font-semibold">Top bottlenecks</h3>
+    <Section id="campaign-bottlenecks" title="Top bottlenecks">
       {section === null || window === null ? (
-        <p className="text-sm text-muted-foreground"><em>unknown</em> · {reasonsText(["snapshot_without_bottlenecks"])}</p>
+        <p className="text-sm"><Unknown reasons={["snapshot_without_bottlenecks"]} /></p>
       ) : (
         <>
           <p className="text-xs text-muted-foreground">
             {window.label}
-            {window.coverage !== "full" && ` · ${window.coverage}`}
+            {window.coverage !== "full" && <> · <Coverage coverage={window.coverage} /></>}
             {window.unknown_reasons.length > 0 && ` · ${reasonsText(window.unknown_reasons)}`}
           </p>
           <p className="text-xs text-muted-foreground">
@@ -191,32 +206,24 @@ export function Bottlenecks({ snapshot, campaignId, teamId, onAsk, supervisor, v
               <div className="space-y-2">
                 {window.stages.slice(0, SHOWN).map((stage, index) => (
                   <Card key={stage.key} rank={index + 1} stage={stage} window={window} minShare={section.minimum_share}
-                    minItems={section.minimum_items} teamId={teamId} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
-                    supervisor={supervisor} verifiers={verifiers} pinned={pinned} labels={labels} />
+                    minItems={section.minimum_items} teamId={teamId} campaignId={campaignId} repository={repository} isNew={index === 0 && changed} onAsk={pinned ? undefined : onAsk}
+                    supervisor={supervisor} verifiers={verifiers} pinned={pinned} labels={labels} reviewText={reviewText} />
                 ))}
               </div>
               {window.stages.length > SHOWN && (
                 <p className="text-xs text-muted-foreground wrap-anywhere">
                   Also above the thresholds:{" "}
-                  {window.stages.slice(SHOWN).map((stage) => `${stageLabel(stage, labels)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share, true)} · ${items(stage.items)})`).join(" · ")}
+                  {window.stages.slice(SHOWN).map((stage) => `${bottleneckStageLabel(stage, labels)} (${formatDuration(stage.credited_seconds)} · ${shareText(stage.share, section.minimum_share, true)} · ${items(stage.items)})`).join(" · ")}
                 </p>
               )}
             </>
           ) : (
-            <div className="space-y-1 wrap-anywhere">
-              {/* An unknown ranking is not a negative result: it never says that no stage qualified. */}
-              <strong className="block text-base">{window.state === "unknown" ? "Ranking unknown" : "None above the thresholds"}</strong>
-              {largest && (
-                <span className="block text-xs text-muted-foreground">
-                  {window.state === "unknown" ? "Largest observed so far" : "Largest so far"}: {stageLabel(largest, labels)} ·{" "}
-                  {formatDuration(largest.credited_seconds)} · {shareText(largest.share, section.minimum_share, false)} of waiting and process time · {items(largest.items)}
-                  {largest.small_sample && " · small sample"}
-                </span>
-              )}
-            </div>
+            <UnrankedBottleneck state={window.state} largest={largest} labels={labels} spaced>
+              {largest && ` · ${formatDuration(largest.credited_seconds)} · ${shareText(largest.share, section.minimum_share, false)} of waiting and process time · ${items(largest.items)}${largest.small_sample ? " · small sample" : ""}`}
+            </UnrankedBottleneck>
           )}
         </>
       )}
-    </section>
+    </Section>
   );
 }

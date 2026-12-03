@@ -15,6 +15,7 @@ from tests.agent_teams.test_agent_team_campaign import Backlog, fixed_campaign, 
 from tests.agent_teams.test_agent_team_summary import db  # noqa: F401  (the summary's database fixture)
 
 
+@pytest.mark.invariant
 def test_done_is_merged_or_completed():
     assert DONE_STATUSES == ("merged", "completed")
     assert is_done("merged") and is_done("completed")

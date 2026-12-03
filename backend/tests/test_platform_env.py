@@ -14,12 +14,14 @@ def test_unknown_platform_returns_empty_env():
     assert build_platform_env("vertex") == {}
 
 
+@pytest.mark.invariant
 def test_bedrock_minimal_sets_use_bedrock_flag():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 
     assert build_platform_env(PLATFORM_BEDROCK) == {"CLAUDE_CODE_USE_BEDROCK": "1"}
 
 
+@pytest.mark.invariant
 def test_bedrock_with_all_fields():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 
@@ -37,6 +39,7 @@ def test_bedrock_with_all_fields():
     }
 
 
+@pytest.mark.invariant
 def test_bedrock_skips_blank_and_whitespace_values():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 
@@ -44,6 +47,7 @@ def test_bedrock_skips_blank_and_whitespace_values():
     assert env == {"CLAUDE_CODE_USE_BEDROCK": "1"}
 
 
+@pytest.mark.invariant
 def test_bedrock_strips_surrounding_whitespace():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 
@@ -51,6 +55,7 @@ def test_bedrock_strips_surrounding_whitespace():
     assert env["AWS_REGION"] == "us-west-2"
 
 
+@pytest.mark.invariant
 def test_bedrock_rejects_newline_in_value():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 
@@ -58,6 +63,7 @@ def test_bedrock_rejects_newline_in_value():
         build_platform_env(PLATFORM_BEDROCK, region="us-east-1\nFOO=bar")
 
 
+@pytest.mark.invariant
 def test_bedrock_rejects_null_byte_in_value():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 
@@ -65,6 +71,7 @@ def test_bedrock_rejects_null_byte_in_value():
         build_platform_env(PLATFORM_BEDROCK, model="bad\x00value")
 
 
+@pytest.mark.invariant
 def test_codex_bedrock_only_sets_shared_aws_env():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 
@@ -82,12 +89,14 @@ def test_codex_bedrock_only_sets_shared_aws_env():
     }
 
 
+@pytest.mark.invariant
 def test_codex_bedrock_without_region_or_profile_has_no_env():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 
     assert build_platform_env(PLATFORM_BEDROCK, provider_id="codex-cli") == {}
 
 
+@pytest.mark.invariant
 def test_opencode_bedrock_only_sets_shared_aws_env():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 
@@ -107,6 +116,7 @@ def test_opencode_bedrock_only_sets_shared_aws_env():
     assert "ANTHROPIC_MODEL" not in env
 
 
+@pytest.mark.invariant
 def test_copilot_bedrock_does_not_receive_claude_code_env():
     from app.services.providers.platform_env import build_platform_env, PLATFORM_BEDROCK
 

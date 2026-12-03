@@ -4,7 +4,7 @@ import json
 import logging
 import re
 
-from sqlalchemy import event, select, text
+from sqlalchemy import Column, DateTime, Integer, Table, event, select, text
 from sqlalchemy.exc import OperationalError
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
@@ -19,6 +19,13 @@ logger = logging.getLogger(__name__)
 class Base(DeclarativeBase):
     """Base class for all database models."""
     pass
+
+
+SLOT_CHANGE_COVERAGE = Table(
+    "slot_change_coverage", Base.metadata,
+    Column("id", Integer, primary_key=True),
+    Column("started_at", DateTime, nullable=False),
+)
 
 
 # Settle the default file set before any engine can open or create a database.
@@ -796,6 +803,34 @@ async def _sqlite_migrate_snapshot_versions(conn) -> None:
         " (campaign_id, fingerprint, calculation_version) WHERE purpose = 'ask'"))
 
 
+async def _sqlite_migrate_hot_lookup_indexes(conn) -> None:
+    """#1717: index the existing Mail, check-history and lifetime-key lookups."""
+    indexes = {
+        "mail_agent_sessions": (
+            ("ix_mail_agent_sessions_capability_token_hash", {"capability_token_hash"}, "capability_token_hash"),
+        ),
+        "mail_messages": (
+            ("ix_mail_messages_work_item_payload", {"payload"}, """json_extract(payload, '$."work_item_id"')"""),
+            ("ix_mail_messages_audience", {"audience_type", "audience_id"}, "audience_type, audience_id"),
+            ("ix_mail_messages_campaign_payload", {"payload"},
+             """json_extract(payload, '$."kind"'), json_extract(payload, '$."campaign_id"')"""),
+        ),
+        "github_check_run_history": (
+            ("ix_github_check_run_history_scope_head", {"scope_id", "repository", "head_sha"},
+             "scope_id, repository, head_sha"),
+        ),
+        "factory_context_keys": (
+            ("ix_factory_context_keys_kind_numeric", {"key_kind", "numeric_id"}, "key_kind, numeric_id"),
+        ),
+    }
+    for table, lookups in indexes.items():
+        columns = await _sqlite_columns(conn, table)
+        for name, required, expressions in lookups:
+            if required <= columns:
+                await conn.exec_driver_sql(
+                    f"CREATE INDEX IF NOT EXISTS {_sqlite_ident(name)} ON {_sqlite_ident(table)} ({expressions})")
+
+
 async def _run_sqlite_compat_migrations(conn) -> None:
     reconcile_historical_approvals = (
         await _sqlite_approval_reconciliation_pending(conn)
@@ -997,8 +1032,25 @@ async def _run_sqlite_compat_migrations(conn) -> None:
     scope_columns = {row[1] for row in result.fetchall()}
     if scope_columns and "review_hold_label" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN review_hold_label VARCHAR"))
+    if scope_columns and "review_causes" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN review_causes JSON"))
+    for review_table in ("github_head_reviews", "github_revision_reviews"):
+        review_columns = await _sqlite_columns(conn, review_table)
+        if review_columns:
+            for name, kind in (
+                ("cause", "VARCHAR(120)"), ("cause_options", "JSON"),
+                ("corrected_head_sha", "VARCHAR(40)"), ("regression_test", "VARCHAR(400)"),
+            ):
+                if name not in review_columns:
+                    await conn.execute(text(f"ALTER TABLE {review_table} ADD COLUMN {name} {kind}"))
     if scope_columns and "delivery_policy" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy JSON DEFAULT '{}' NOT NULL"))
+    if scope_columns and "test_suites" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN test_suites JSON DEFAULT '[]'"))
+    if scope_columns and "design_review" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN design_review JSON"))
+    if scope_columns and "size_exclusion_globs" not in scope_columns:
+        await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN size_exclusion_globs JSON DEFAULT '[]'"))
     if scope_columns and "delivery_policy_revision" not in scope_columns:
         await conn.execute(text("ALTER TABLE team_github_scopes ADD COLUMN delivery_policy_revision INTEGER DEFAULT 1 NOT NULL"))
     if scope_columns and "max_concurrent_dispatched" not in scope_columns:
@@ -1112,6 +1164,14 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN dispatch_priority INTEGER"))
     if work_item_columns and "issue_difficulty" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN issue_difficulty VARCHAR"))
+    if work_item_columns and "attention_disposition" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN attention_disposition JSON"))
+    if work_item_columns and "design_reference" not in work_item_columns:
+        await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN design_reference JSON"))
+    if work_item_columns and "design_reference_observed" not in work_item_columns:
+        await conn.execute(text(
+            "ALTER TABLE github_work_items ADD COLUMN design_reference_observed BOOLEAN DEFAULT 0"
+        ))
     if work_item_columns and "issue_difficulty_provenance" not in work_item_columns:
         await conn.execute(text("ALTER TABLE github_work_items ADD COLUMN issue_difficulty_provenance JSON"))
     if work_item_columns and "status_note" not in work_item_columns:
@@ -1424,6 +1484,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await install_forward_coverage(conn)
     await _sqlite_migrate_wait_repositories(conn)
     await _sqlite_migrate_snapshot_versions(conn)
+    check_columns = await _sqlite_columns(conn, "github_check_run_history")
+    if check_columns and "workflow_run_id" not in check_columns:
+        await conn.execute(text("ALTER TABLE github_check_run_history ADD COLUMN workflow_run_id BIGINT"))
+    await _sqlite_migrate_hot_lookup_indexes(conn)
     await conn.commit()
 
 
@@ -1432,6 +1496,7 @@ async def init_db() -> None:
     # Register the derived observation table for CLI and HTTP startup alike.
     from app.models import database, github_work_progress  # noqa: F401
     from app.services.campaign_upgrade_service import install as install_campaign_upgrade
+    from app.services.factory_audit_service import install_slot_change_coverage
     from app.services.github_check_history_service import install_check_history_coverage
     from app.services.github_merge_attempt_service import install_merge_attempt_coverage
     from app.services.github_rate_limit_history import install_rate_limit_history_coverage
@@ -1440,12 +1505,19 @@ async def init_db() -> None:
     with reference_startup(settings.database_url, test_instance=settings.test_instance) as phase:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            if conn.dialect.name == "postgresql":
+                await conn.execute(text(
+                    "ALTER TABLE github_work_items ADD COLUMN IF NOT EXISTS attention_disposition JSON"))
+                await conn.execute(text(
+                    "ALTER TABLE github_check_run_history ADD COLUMN IF NOT EXISTS workflow_run_id BIGINT"))
             await install_check_history_coverage(conn)
             await install_merge_attempt_coverage(conn)
             await install_rate_limit_history_coverage(conn)
         if settings.database_url.startswith("sqlite"):
             async with engine.connect() as conn:
                 await _run_sqlite_compat_migrations(conn)
+        async with engine.begin() as conn:
+            await install_slot_change_coverage(conn)
         complete_reference_upgrade(phase.database, phase.records, home=phase.home, ops=phase.ops)
         if settings.database_url.startswith("sqlite"):
             from app.services.github_terminal_revision_service import supersede_stale_revisions_at_upgrade

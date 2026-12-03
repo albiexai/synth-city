@@ -6,11 +6,12 @@ import hmac
 import logging
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
+from hashlib import sha256
 
 import httpx
-from sqlalchemy import JSON, and_, exists, func, inspect, or_, select, update
+from sqlalchemy import JSON, Select, and_, exists, func, inspect, or_, select, update
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -64,7 +65,7 @@ from app.services.team_communication_policy import HUMAN_REVIEW_SUMMARY_GUIDANCE
 from app.services.session_recovery import recover_session
 
 from app.services.factory_delivery_policy import (
-    claim_policy_context, effective_policy, policy_context, policy_context_conditions,
+    check_runs_for_policy, claim_policy_context, effective_policy, policy_context, policy_context_conditions,
     required_check_blockers, scope_policy,
 )
 
@@ -1831,39 +1832,58 @@ class GithubVerificationService:
         discard a stale CI warning. ``statuses`` limits which revisions this caller
         may settle. A failed read is isolated to the item.
         """
-        item_id = item.id
+        item_state = inspect(item)
+        (item_id,) = item_state.identity  # ORM identity remains available after rollback.
+        settlement_started = False
+
+        def mark_settlement_started() -> None:
+            nonlocal settlement_started
+            settlement_started = True
+
         try:
-            if item.dispatch_status not in ("dispatched", "verifying") or item.active_scope_revision <= 0:
+            if item_state.expired_attributes:
+                await db.refresh(item)
+            if inspect(scope).expired_attributes:
+                await db.refresh(scope)
+            _, nonce, revision_number, status, phase = self._state_snapshot(item)
+            pr_number, base_ref = item.pr_number, item.dispatch_base_ref
+            if status not in ("dispatched", "verifying") or revision_number <= 0 or pr_number is None:
                 return
+            owner, repo = scope.repo_owner, scope.repo_name
             # The current revision by number, in one of the caller's states (#1080: a completed one too).
             revision = await db.scalar(select(GithubAttemptScopeRevision).where(
-                GithubAttemptScopeRevision.work_item_id == item.id,
-                GithubAttemptScopeRevision.dispatch_nonce == item.dispatch_nonce,
-                GithubAttemptScopeRevision.revision == item.active_scope_revision,
+                GithubAttemptScopeRevision.work_item_id == item_id,
+                GithubAttemptScopeRevision.dispatch_nonce == nonce,
+                GithubAttemptScopeRevision.revision == revision_number,
             ).execution_options(populate_existing=True))
             if (revision is None or revision.status not in statuses or revision.phase != "implementation"
-                    or item.attempt_phase != revision.phase):
+                    or phase != revision.phase):
                 return
-            pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
+            pull = await client.get_pull(owner, repo, int(pr_number))
             if self._classify_pull(pull) != "merged" or pull.get("merged") is not True:
                 head = self._head_sha(pull)
                 if required_ci_attention.stale_for_head(item, head):
                     await self._verify_settled_pull(scope, item, client, pull)
+                    settlement_started = True
                     await self._clear_stale_ci_signal(db, scope, item, head)
                 return
             expected_base = await self.normalize_base_ref(
-                scope, client, token=None, base_ref=item.dispatch_base_ref)
+                scope, client, token=None, base_ref=base_ref)
             self._verify_pull_identity(pull, scope, item, expected_base=expected_base)
-            await self._settle_merged_submitted(db, scope, item, client, revision, pull, source=source)
-        except TerminalRevisionContextChanged:
-            await db.rollback()
-            await db.refresh(scope)
+            await self._settle_merged_submitted(
+                db, scope, item, client, revision, pull, source=source, before_write=mark_settlement_started)
+        except TerminalRevisionContextChanged as caught_error:
+            await recover_session(db, caught_error, discard=True)
             logger.info("Terminal attempt changed; no merge transition recorded")
         except Exception as caught_error:
-            await recover_session(db, caught_error, discard=True)
+            # A failed observation can leave unrelated poll writes in a usable transaction.
+            await recover_session(db, caught_error, discard=settlement_started)
             logger.warning("Merged-PR check failed for work item %s; the item stays as it is", item_id,
                            exc_info=True)
-            await db.refresh(scope)
+            for row in (scope, item):
+                state = inspect(row)
+                if state.persistent and state.expired_attributes:
+                    await db.refresh(row)
 
     async def _settled_revision(
         self, db: AsyncSession, item: GithubWorkItem,
@@ -2313,6 +2333,7 @@ class GithubVerificationService:
         pull: dict,
         *,
         source: str,
+        before_write: Callable[[], None] | None = None,
     ) -> None:
         """A PR merged while a revision is active, submitted or positively settled: settle only at a head someone
         submitted or accepted.
@@ -2350,6 +2371,8 @@ class GithubVerificationService:
             return
         # The terminal writer first: it claims the loaded item identity, and nothing else can commit until this
         # transaction ends. Then the context the decision was made on must be unchanged.
+        if before_write is not None:
+            before_write()
         await lock_terminal_transition(db, item)
         await db.refresh(item)
         await db.refresh(scope)
@@ -2593,6 +2616,7 @@ class GithubVerificationService:
         checks = await observe_tracked_checks(db, scope, item, client, head_sha, policy)
         signal = "check_runs"
         evidence_rows = self._diagnostic_check_evidence(checks)
+        checks = check_runs_for_policy(policy, checks, head_sha)
         if checks:
             pending = [
                 check
@@ -2649,7 +2673,7 @@ class GithubVerificationService:
             revision.evidence = envelope
 
         if state == "pending":
-            inconclusive_rows = [row for row in evidence_rows
+            inconclusive_rows = [row for row in checks
                 if row.get("conclusion") in _INCONCLUSIVE_CONCLUSIONS]
             item.status_note = ("Diagnostic checks inconclusive: " + ", ".join(
                 f"{row.get('name', 'unnamed')} ({row['conclusion']})" for row in inconclusive_rows)
@@ -3000,6 +3024,22 @@ class GithubVerificationService:
             return  # The observation fence changed or its database snapshot was contended.
         required_ci_attention.note_readable(item)
         blockers = required_check_blockers(policy, checks, head_sha)
+        gated_checks = check_runs_for_policy(policy, checks, head_sha)
+        advisory_note = ""
+        if policy.required_checks and head_sha:
+            advisory_note = self._non_required_failure_note(checks, gated_checks, head_sha)
+        if advisory_note:
+            await github_dispatch_service.notify_owner(
+                db, item, subject="Non-blocking GitHub check failures",
+                body_markdown=f"PR #{item.pr_number} on head {head_sha}. {advisory_note}",
+                payload={"kind": "github_dispatch_advisory_checks", "work_item_id": item.id,
+                         "pr_number": item.pr_number, "head_sha": head_sha},
+                delivery_key=(f"advisory-checks:{item.id}:{item.dispatch_nonce}:{head_sha}:"
+                              f"{sha256(advisory_note.encode()).hexdigest()}"),
+            )
+            if not await claim_policy_context(db, item, policy_guard):
+                return
+        advisory = f" {advisory_note}" if advisory_note else ""
         if not checks and not policy.required_checks:
             if await self._process_combined_status(
                 db,
@@ -3022,12 +3062,12 @@ class GithubVerificationService:
 
         pending = [
             check
-            for check in checks
+            for check in gated_checks
             if check.get("status") != "completed" or check.get("conclusion") is None
         ]
         failed = [
             check
-            for check in checks
+            for check in gated_checks
             if check not in pending
             and check.get("conclusion") not in _SUCCESS_CONCLUSIONS | _INCONCLUSIVE_CONCLUSIONS
         ]
@@ -3037,7 +3077,7 @@ class GithubVerificationService:
                 scope,
                 item,
                 head_sha,
-                self._failed_check_note(failed),
+                self._failed_check_note(failed) + advisory,
                 owner_notice_sent=owner_notice_sent,
                 subject="GitHub checks failed",
                 body_markdown=(
@@ -3053,29 +3093,29 @@ class GithubVerificationService:
                 revision=revision,
             )
             return
-        inconclusive = [check for check in checks
+        inconclusive = [check for check in gated_checks
                         if check.get("conclusion") in _INCONCLUSIVE_CONCLUSIONS]
         if inconclusive:
             names = ", ".join(f"{check.get('name') or check.get('id')} ({check['conclusion']})"
                               for check in inconclusive)
             item.status_note = (
                 f"GitHub checks inconclusive: {names}. Required CI remains blocked; "
-                "no product failed head was charged."
+                "no product failed head was charged." + advisory
             )
             item.updated_at = datetime.utcnow()
             await db.commit()
             return
         if pending:
-            item.status_note = "GitHub checks are still running."
+            item.status_note = "GitHub checks are still running." + advisory
             item.updated_at = datetime.utcnow()
             await db.commit()
             return
         if blockers:
-            item.status_note = "Required GitHub checks blocked: " + "; ".join(blockers)
+            item.status_note = "Required GitHub checks blocked: " + "; ".join(blockers) + advisory
             item.updated_at = datetime.utcnow()
             await db.commit()
             return
-        if checks and all(check.get("conclusion") in _SUCCESS_CONCLUSIONS for check in checks):
+        if gated_checks and all(check.get("conclusion") in _SUCCESS_CONCLUSIONS for check in gated_checks):
             await self._promote_verified_item(
                 db,
                 scope,
@@ -3085,7 +3125,19 @@ class GithubVerificationService:
                 head_sha,
                 revision=revision,
                 policy_guard=policy_guard,
+                advisory=advisory,
             )
+
+    @staticmethod
+    def _non_required_failure_note(checks: list[dict], gated_checks: list[dict],
+                                   head_sha: str | None) -> str:
+        gated_ids = {id(check) for check in gated_checks}
+        names = sorted({str(check.get("name") or check.get("id") or "unnamed check")
+                        for check in checks
+                        if id(check) not in gated_ids and check.get("head_sha") == head_sha
+                        and check.get("status") == "completed" and check.get("conclusion") is not None
+                        and check["conclusion"] not in _SUCCESS_CONCLUSIONS | _INCONCLUSIVE_CONCLUSIONS})
+        return f"Non-required GitHub checks failed ({', '.join(names)}). They are non-blocking." if names else ""
 
     async def _process_review_item(
         self,
@@ -3382,22 +3434,10 @@ class GithubVerificationService:
         if hold_note is not None:
             await self._record_readiness_hold(db, item, hold_note)
             return
-        acceptance_note = await self._acceptance_note(db, scope, item, fresh_pull, acceptance_identity)
-        if acceptance_note is not None:
-            await self._record_readiness_hold(db, item, acceptance_note)
-            return
-        approval_reason = await self._approval_gate_reason(db, scope, item, acceptance_identity)
-        if approval_reason is not None:
-            if initial_paths is not None and not await db.scalar(initial_fence):
-                return
-            await self._fallback_to_human_merge(
-                db, item, "Auto-merge blocked: distinct current-round leader approval is "
-                f"required ({approval_reason}).")
-            return
-        withdrawn = await self._settled_context_note(
-            db, scope, item, current_head, settled_began, superseded_ok=superseded_ok)
-        if withdrawn is not None:
-            await self._record_readiness_hold(db, item, withdrawn)
+        approval_fence = initial_fence if initial_paths is not None else None
+        if await self._ordinary_final_checks_stop(
+                db, scope, item, fresh_pull, acceptance_identity, current_head, settled_began,
+                superseded_ok=superseded_ok, initial_fence=approval_fence):
             return
         # #1310: the attempt is durable before each path's final checks, which stay the last before the call.
         attempt_id = await merge_attempts.begin(
@@ -3407,7 +3447,7 @@ class GithubVerificationService:
         if fence is None:
             if await self._ordinary_final_checks_stop(
                     db, scope, item, fresh_pull, acceptance_identity, current_head, settled_began,
-                    superseded_ok=superseded_ok, attempt_id=attempt_id):
+                    superseded_ok=superseded_ok, attempt_id=attempt_id, initial_fence=approval_fence):
                 return
         if initial_fence is not None:
             try:
@@ -3488,26 +3528,33 @@ class GithubVerificationService:
 
     async def _ordinary_final_checks_stop(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, pull: dict, acceptance_identity,
-        head: str, settled_began, *, superseded_ok: bool, attempt_id: int,
+        head: str, settled_began, *, superseded_ok: bool, attempt_id: int | None = None,
+        initial_fence: Select[tuple[bool]] | None = None,
     ) -> bool:
-        """#1310: the ordinary path's final authority checks, run again once the attempt is durable (V1 review
-        6074761059). Each keeps its handling; a stop refuses the attempt. Whether the merge must stop."""
+        """Check final authority and refuse an existing attempt if the merge must stop."""
         note = await self._acceptance_note(db, scope, item, pull, acceptance_identity)
         if note is not None:
             await self._record_readiness_hold(db, item, note)
-            await self._refuse_attempt(db, attempt_id, "acceptance_changed")
+            if attempt_id is not None:
+                await self._refuse_attempt(db, attempt_id, "acceptance_changed")
             return True
         reason = await self._approval_gate_reason(db, scope, item, acceptance_identity)
         if reason is not None:
+            if initial_fence is not None and not await db.scalar(initial_fence):
+                if attempt_id is not None:
+                    await self._refuse_attempt(db, attempt_id, "authority_changed")
+                return True
             await self._fallback_to_human_merge(
                 db, item, "Auto-merge blocked: distinct current-round leader approval is "
                 f"required ({reason}).")
-            await self._refuse_attempt(db, attempt_id, "approval_changed")
+            if attempt_id is not None:
+                await self._refuse_attempt(db, attempt_id, "approval_changed")
             return True
         withdrawn = await self._settled_context_note(db, scope, item, head, settled_began, superseded_ok=superseded_ok)
         if withdrawn is not None:
             await self._record_readiness_hold(db, item, withdrawn)
-            await self._refuse_attempt(db, attempt_id, "settlement_changed")
+            if attempt_id is not None:
+                await self._refuse_attempt(db, attempt_id, "settlement_changed")
             return True
         return False
 
@@ -3855,7 +3902,7 @@ class GithubVerificationService:
             scope.repo_owner, scope.repo_name, head_sha,
         )
         required_ci_attention.note_readable(item)
-        pending = self._pending_merge_checks(checks, status, head_sha)
+        pending = self._pending_merge_checks(check_runs_for_policy(policy, checks, head_sha), status, head_sha)
         if not pending:
             # A later pending period on this head starts its own wait (#1037).
             item.merge_wait_head_sha = None
@@ -3911,9 +3958,9 @@ class GithubVerificationService:
     ) -> str | None:
         """The note for a human-merge fallback whose cause has cleared, or ``None`` while it stays with a human (#1037).
 
-        Only two causes clear by themselves: the daily cap, once usage is below it, and a check stall, once every check
-        and status on the same verified head has finished green. Every other fallback needs a person. A cleared item
-        goes back through every gate of the automatic merge path.
+        Only two causes clear by themselves: the daily cap, once usage is below it, and a check stall, once the
+        policy's checks and commit statuses on the same verified head have finished green. Every other fallback
+        needs a person. A cleared item goes back through every gate of the automatic merge path.
         """
         note = item.status_note or ""
         if note.startswith(_CAP_FALLBACK_PREFIX):
@@ -3925,10 +3972,11 @@ class GithubVerificationService:
             head = self._head_sha(pull)
             if not head or head != item.merge_wait_head_sha:
                 return None
-            checks = await observe_tracked_checks(db, scope, item, client, head, effective_policy(item, scope))
+            policy = effective_policy(item, scope)
+            checks = await observe_tracked_checks(db, scope, item, client, head, policy)
             status = await client.get_combined_status_for_ref(scope.repo_owner, scope.repo_name, head)
             required_ci_attention.note_readable(item)
-            if self._pending_merge_checks(checks, status, head):
+            if self._pending_merge_checks(check_runs_for_policy(policy, checks, head), status, head):
                 return None
             # A finished red status is neither pending nor a check run; any status present must have succeeded.
             if (status.get("total_count") or status.get("statuses")) and status.get("state") != "success":
@@ -4090,6 +4138,7 @@ class GithubVerificationService:
         *,
         revision: GithubAttemptScopeRevision | None = None,
         policy_guard: tuple | None = None,
+        advisory: str = "",
     ) -> None:
         policy_guard = policy_guard if policy_guard is not None else policy_context(item)
         if not await claim_policy_context(db, item, policy_guard):
@@ -4097,7 +4146,7 @@ class GithubVerificationService:
         readiness_note = self._draft_readiness_note(item, pull)
         if readiness_note is not None:
             item.last_verified_sha = head_sha
-            await self._record_readiness_hold(db, item, readiness_note)
+            await self._record_readiness_hold(db, item, readiness_note + advisory)
             return
         pull = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
         if not await claim_policy_context(db, item, policy_guard):
@@ -4117,7 +4166,7 @@ class GithubVerificationService:
         readiness_note = self._draft_readiness_note(item, pull)
         if readiness_note is not None:
             item.last_verified_sha = head_sha
-            await self._record_readiness_hold(db, item, readiness_note)
+            await self._record_readiness_hold(db, item, readiness_note + advisory)
             return
         if revision is not None:
             if not await self._submitted_head_is_current(
@@ -4134,7 +4183,7 @@ class GithubVerificationService:
                 source="github_verification_service._promote_verified_item")
         item.last_verified_sha = head_sha
         item.dispatch_status = "ready_for_review"
-        item.status_note = f"PR #{item.pr_number} is ready for review."
+        item.status_note = f"PR #{item.pr_number} is ready for review." + advisory
         item.updated_at = datetime.utcnow()
         if scope.merge_policy == "human":
             await self._notify_code_pr_ready_for_review(db, item)
@@ -4623,6 +4672,7 @@ class GithubVerificationService:
         policy = effective_policy(item, scope) if item is not None else scope_policy(scope)
         if not checks or required_check_blockers(policy, checks, head_sha):
             return False
+        checks = check_runs_for_policy(policy, checks, head_sha)
         if any(
             check.get("status") != "completed" or check.get("conclusion") is None
             for check in checks

@@ -31,6 +31,52 @@ Select **Set up a repository** (`/repositories/new`) for a guided configuration.
 
 An uncertain create or launch result is reconciled from fresh reads; the page does not repeat the request. Overlap detection is advisory; it is not an atomic ownership guarantee across scopes. Host credential and label procedures remain in [Autonomous GitHub dispatch](/autonomy).
 
+## Test suites
+
+In a repository's scope settings, open **Labels and routing**, then edit **Test suites**. In guided setup, **Check access and labels** can find suggestions from recent GitHub Actions jobs and the repository's language. Select **Add suggested** to put one in the draft. You can edit or remove it before saving. Setup also accepts a manually entered suite.
+
+- Give each suite a unique name and enter its workflow and job names as GitHub reports them.
+- Use an optional report file glob, such as `**/junit*.xml`, and an artifact name glob to identify the relevant archive when a run uploads several.
+- For a source count, enter repository-relative source globs and choose a detector. Options include pytest, unittest, Jest, Vitest, Mocha, Playwright, Google Test, Catch2, Check, Go, Rust, JUnit and xUnit.
+- For a custom detector, use a line-start pattern such as `^\s*TEST_F\(`. The limit is 160 characters. Use literals, character classes and at most one `*`, `+` or `?`. An ending `$` is optional.
+
+Remove every entry and save to clear a scope's suite configuration. API updates preserve the current list when `test_suites` is omitted. Send `[]` to clear it. An empty list means no suites are configured.
+
+### Publish evidence from a test job
+
+For report evidence, have the selected GitHub Actions job publish JUnit XML in an uploaded artifact. CTest supports `--output-junit report/junit.xml`, and Google Test supports `--gtest_output=xml:report/junit.xml`. Configure a report glob such as `**/junit*.xml` to match the files inside the archive. If several jobs or matrix shards run concurrently, give each job's artifact a distinct name and configure a selector that identifies only that job's artifact. Include the run attempt in the artifact name to make reruns easier to identify. Use disjoint report files within the archive.
+
+GitHub publishes artifacts at workflow-run level. The reader matches the repository, immutable head, workflow, exact job and attempt, and requires one eligible artifact created during that job's interval. With overlapping jobs, an explicit artifact name selector is required. Multiple matches give unknown report evidence. A job name can identify a single matrix shard. Job duration uses that job's start and completion times.
+
+The reader accepts ZIP archives up to 8 MiB, with up to 256 entries and 16 MiB of expanded data. Each selected JUnit file is limited to 2 MiB. It reads supported entries in memory and rejects unsafe paths, symlinks, encrypted entries and XML declarations for DTDs or entities.
+
+For a job that uses check output, publish one line in the selected job's GitHub check-run summary. The name must match the configured suite.
+
+```text
+test-suite: name=Native tests tests=24 failed=1 skipped=2
+```
+
+All counts are nonnegative whole numbers. Failure and skipped counts together fit within the reported test count. A valid line or report that says zero is recorded as zero. When report evidence is unavailable, the reader tries the matching check line, then the configured source detector at the exact commit. The resulting evidence carries its source and any unavailable higher-priority evidence. Job time contributes to test timing only with a positive report or check count.
+
+The static detector counts matching source lines as test definitions. The built-in patterns look for these declaration forms:
+
+| Detector | Declaration form |
+| --- | --- |
+| pytest and unittest | Python `def test_...` or `async def test_...` |
+| Jest, Vitest or Mocha | `test(...)` and `it(...)`, including supported modifiers |
+| Playwright | `test(...)` and supported test modifiers |
+| Google Test | `TEST(...)`, `TEST_F(...)` and `TEST_P(...)` |
+| Catch2 and Check | `TEST_CASE(...)` and `START_TEST(...)` |
+| Go and Rust | `func Test...` and `#[test]` |
+| JUnit and xUnit | `@Test`, `[Fact]` and `[Test]` |
+| Custom regex | The configured line-start pattern |
+
+Use source globs that select the actual definitions. The static reader accepts up to 1,024 matching regular files, 512 KiB per file, and 48 MiB of source per observation. An incomplete read or a glob that selects no regular file gives unknown evidence. A complete read of matching files can establish zero definitions.
+
+The campaign retrospective shows how each suite grew, its CI time and the tests added per pull request. See [Test growth](/guide/factory-audit-and-metrics#test-growth).
+
+Read more about [GitHub Actions artifacts](https://docs.github.com/en/rest/actions/artifacts), [CTest JUnit output](https://cmake.org/cmake/help/latest/manual/ctest.1.html#cmdoption-ctest-output-junit), and [Google Test XML output](https://google.github.io/googletest/advanced.html#generating-an-xml-report).
+
 ## Review hold label and effort ceiling
 
 Open a repository in [Teams](/features/agent-teams) and select **Edit** in **Review hold and effort limit**. The dialog edits two settings:

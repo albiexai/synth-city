@@ -62,7 +62,7 @@ function serve(value: MilestoneStatesResponse | number) {
 const show = (props: { teamId?: number; scopeId?: number } = {}) =>
   render(<MemoryRouter><MilestoneStates {...props} /></MemoryRouter>)
 
-describe('the list', () => {
+describe('the list', () => { // invariant
   it('shows a deferred issue with its milestone and a link to the issue', async () => {
     serve(body({ deferred: [deferred()] }))
     show()
@@ -117,13 +117,6 @@ describe('the list', () => {
     expect(within(section).getAllByRole('listitem')).toHaveLength(2)
   })
 
-  it('shows both states together', async () => {
-    serve(body({ deferred: [deferred()], waiting: [waiting()] }))
-    show()
-    const section = await screen.findByRole('region', { name: 'Milestone moves' })
-    expect(within(section).getAllByRole('listitem')).toHaveLength(2)
-  })
-
   it('says when the milestone of a deferral was not recorded', async () => {
     serve(body({ deferred: [deferred({ target_milestone: null })] }))
     show()
@@ -160,7 +153,7 @@ describe('the list', () => {
   })
 })
 
-describe('the request', () => {
+describe('the request', () => { // invariant
   it('sends the team and the repository it was given', async () => {
     const { optionRequests: requests } = serve(body())
     show({ teamId: 3, scopeId: 9 })
@@ -178,7 +171,7 @@ describe('the request', () => {
   })
 })
 
-describe('the pages', () => {
+describe('the pages', () => { // invariant
   const listing = {
     counts: { total: 0, active: 0, attention: 0, finished: 0, queued: 0, review: 0, unknown: 0 }, items: [], total: 0,
     has_more: false, next_cursor: null, generated_at: stamp, filters: {}, schema_version: 1,
@@ -196,8 +189,10 @@ describe('the pages', () => {
         <Routes><Route path="/work" element={<WorkPage />} /></Routes>
       </MemoryRouter>,
     )
-    await screen.findByRole('region', { name: 'Milestone moves' })
+    const section = await screen.findByRole('region', { name: 'Milestone moves' })
     expect(requests.find((r) => r.path === 'factory/milestone-states')?.query.get('team_id')).toBe('1')
+    // Both states show together: one deferred and one waiting issue, with no truncation flag.
+    expect(within(section).getAllByRole('listitem')).toHaveLength(2)
   })
 
   it('the Work page links each stamped repository and leaves an unstamped row unlinked', async () => {

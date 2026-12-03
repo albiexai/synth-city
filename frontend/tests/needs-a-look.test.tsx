@@ -43,8 +43,8 @@ function renderPanel(props: Partial<React.ComponentProps<typeof NeedsALookPanel>
   return { onShowEvents };
 }
 
-describe("NeedsALookPanel", () => {
-  it("shows each group with the member, the item, counts and plain reasons", () => {
+describe("NeedsALookPanel", () => { // invariant
+  it("shows each group with the member, the item, counts and plain reasons, and says that a refusal repeated three times often means a factory defect", () => {
     renderPanel();
     const panel = screen.getByRole("region", { name: /Needs a look/ });
     expect(within(panel).getByText(/4 requests from R3 website implementer were refused on claude-deck-website #2/)).toBeInTheDocument();
@@ -53,10 +53,7 @@ describe("NeedsALookPanel", () => {
     expect(within(panel).getByText(/1× Too many failed attempts for this plan\./)).toBeInTheDocument();
     expect(within(panel).getByText(/1× The reason is not known to this page\./)).toBeInTheDocument();
     expect(panel.textContent).not.toMatch(/allowed_paths_invalid|never_seen_code|continuation_[a-z_]+/);
-  });
-
-  it("says that a refusal repeated three times often means a factory defect", () => {
-    renderPanel();
+    // A refusal repeated three times often means a factory defect.
     const warnings = screen.getAllByText(/often means a factory defect, not an agent mistake/);
     expect(warnings).toHaveLength(1);
   });
@@ -94,7 +91,7 @@ describe("NeedsALookPanel", () => {
   });
 });
 
-describe("Audit page with the Needs a look panel", () => {
+describe("Audit page with the Needs a look panel", () => { // invariant
   beforeEach(() => setOperatorToken("synthetic-director-key"));
   afterEach(() => {
     globalThis.fetch = realFetch;

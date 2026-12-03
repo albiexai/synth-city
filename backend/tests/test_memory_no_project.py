@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from app.config import settings
 from app.utils import path_utils
@@ -30,14 +31,21 @@ def backend_cwd(tmp_path, monkeypatch):
     return directory
 
 
-@pytest.fixture
-def project(tmp_path):
-    """A project the user chose, with its own memory and one rule."""
-    directory = tmp_path / "chosen-project"
+async def register(client, directory: Path) -> None:
+    """Memory reads only a registered project (#1738), so a chosen project is one the user added."""
+    response = await client.post(API + "/projects", json={"name": directory.name, "path": str(directory)})
+    assert response.status_code == 200, response.text
+
+
+@pytest_asyncio.fixture
+async def project(homes, client):  # noqa: F811
+    """A project the user chose and registered, with its own memory and one rule."""
+    directory = homes.controller / "chosen-project"
     (directory / ".claude" / "rules").mkdir(parents=True)
     (directory / "CLAUDE.md").write_text("# chosen project memory\n", encoding="utf-8")
     (directory / "CLAUDE.local.md").write_text("# chosen project local memory\n", encoding="utf-8")
     (directory / ".claude" / "rules" / "project-rule.md").write_text("# project rule\n", encoding="utf-8")
+    await register(client, directory)
     return directory
 
 
@@ -48,6 +56,7 @@ def paths_under(files, directory: Path) -> list[str]:
 # ---- no project chosen: nothing is read from the backend's directory ----------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_with_no_project_the_hierarchy_has_only_the_managed_and_user_entries(homes, client, backend_cwd):  # noqa: F811
     response = await client.get(API + "/memory/hierarchy")
@@ -58,6 +67,7 @@ async def test_with_no_project_the_hierarchy_has_only_the_managed_and_user_entri
     assert paths_under(files, backend_cwd) == []           # no 'Project CLAUDE.md' at the backend's own path
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_with_no_project_the_rules_list_is_empty_and_names_no_backend_folder(homes, client, backend_cwd):  # noqa: F811
     body = (await client.get(API + "/memory/rules")).json()
@@ -66,6 +76,7 @@ async def test_with_no_project_the_rules_list_is_empty_and_names_no_backend_fold
     assert body["rules_dir"] == ""                         # not '<backend cwd>/.claude/rules'
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_with_no_project_a_rule_is_refused_and_nothing_is_written_to_the_backend_directory(
         homes, client, backend_cwd):  # noqa: F811
@@ -82,6 +93,7 @@ async def test_with_no_project_a_rule_is_refused_and_nothing_is_written_to_the_b
 # ---- a chosen project behaves as before ---------------------------------------------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_chosen_project_has_its_own_entries_and_never_the_backend_directorys(homes, client, backend_cwd, project):  # noqa: F811
     files = (await client.get(API + "/memory/hierarchy", params={"project_path": str(project)})).json()["files"]
@@ -94,6 +106,7 @@ async def test_a_chosen_project_has_its_own_entries_and_never_the_backend_direct
     assert by_scope["rules"]["name"] == "project-rule"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_chosen_projects_rules_are_listed_and_a_new_one_goes_to_that_project(homes, client, backend_cwd, project):  # noqa: F811
     params = {"project_path": str(project)}
@@ -108,9 +121,11 @@ async def test_a_chosen_projects_rules_are_listed_and_a_new_one_goes_to_that_pro
     assert not (backend_cwd / ".claude" / "rules" / "second.md").exists()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_chosen_project_that_does_not_exist_yet_still_gets_its_preferred_location(homes, client, backend_cwd, tmp_path):  # noqa: F811
-    missing = tmp_path / "not-created-yet"
+    missing = homes.controller / "not-created-yet"
+    await register(client, missing)
     files = (await client.get(API + "/memory/hierarchy", params={"project_path": str(missing)})).json()["files"]
 
     project_entry = next(f for f in files if f["scope"] == "project")
@@ -120,6 +135,7 @@ async def test_a_chosen_project_that_does_not_exist_yet_still_gets_its_preferred
 # ---- the user entry names the scoped user's home ---------------------------------------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_user_entry_is_the_agent_users_by_default_and_the_controllers_with_the_header(
         homes, client, backend_cwd, monkeypatch):  # noqa: F811
@@ -136,6 +152,7 @@ async def test_the_user_entry_is_the_agent_users_by_default_and_the_controllers_
     assert await user_path({}) == str(homes.agent / ".claude" / "CLAUDE.md")       # nothing leaked between requests
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_single_user_install_names_the_controllers_home(homes, client, backend_cwd, monkeypatch):  # noqa: F811
     monkeypatch.setattr(settings, "harness_agent_user", None)
@@ -148,6 +165,7 @@ async def test_a_single_user_install_names_the_controllers_home(homes, client, b
 # ---- Configuration was already right, and stays so ---------------------------------------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_configuration_with_no_project_shows_no_backend_path_and_names_the_scoped_users_file(
         homes, client, backend_cwd, monkeypatch):  # noqa: F811

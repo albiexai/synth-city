@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OverviewPage } from '../src/features/factory/pages/OverviewPage'
 import { resetFactoryReads } from '../src/features/factory/reads'
@@ -64,7 +64,7 @@ async function open(path = '/') {
   await settle()
 }
 
-describe('Needs you', () => {
+describe('Needs you', () => { // invariant
   it('lists each Director action that a summary reports, with a link to its item', async () => {
     serve({
       presets: [preset(1, 'Release crew', true)],
@@ -166,7 +166,7 @@ describe('Needs you', () => {
   })
 })
 
-describe('status sentence', () => {
+describe('status sentence', () => { // invariant
   it('says idle and paused once when every repository is off and nothing is open', async () => {
     serve({
       presets: [preset(2, 'Quiet team', false)],
@@ -192,7 +192,7 @@ describe('status sentence', () => {
     expect(screen.getByText(/2 items are still open/)).toBeInTheDocument()
   })
 
-  it('says running with the team and repository counts', async () => {
+  it('says running with the team and repository counts, and keeps the automation detail behind a closed disclosure', async () => {
     serve({
       presets: [preset(1, 'A', true), preset(2, 'B', true)],
       summaries: { 1: summary(), 2: summary({ preset_id: 2 }) },
@@ -200,9 +200,10 @@ describe('status sentence', () => {
     })
     await open()
     expect(screen.getByText('Factory running.').closest('p')).toHaveTextContent('Factory running. 2 teams · 2 of 3 repositories on.')
-  })
+    cleanup()
+    resetFactoryReads()
 
-  it('keeps the automation detail behind a closed disclosure', async () => {
+    // The automation detail stays behind a closed disclosure.
     serve({
       presets: [preset(1, 'A', true)],
       summaries: { 1: summary() },
@@ -215,7 +216,161 @@ describe('status sentence', () => {
   })
 })
 
-describe('status tiles', () => {
+describe('the status line warnings (#1795)', () => { // invariant
+  const runtime = overview.normal.response.automation.runtime
+  const one = { presets: [preset(1, 'A', true)], summaries: { 1: summary() } }
+
+  it('counts only the blocked repositories that are on, so the count is never above those that are on', async () => {
+    const cases: [Record<string, unknown>, RegExp | null, RegExp][] = [
+      [{ configured_scopes: 4, enabled_scopes: 2, paused_scopes: 2, intake_blocked_scopes: 3 }, /Intake is blocked for 1 of 2 enabled repository scopes\./, /Factory running/],
+      [{ configured_scopes: 1, enabled_scopes: 1, paused_scopes: 0, intake_blocked_scopes: 1 }, /Intake is blocked for 1 of 1 enabled repository scope\./, /Factory running/],
+      [{ configured_scopes: 3, enabled_scopes: 0, paused_scopes: 3, intake_blocked_scopes: 3 }, null, /Factory (idle and )?paused/],
+      [{ configured_scopes: 3, enabled_scopes: 2, paused_scopes: 1, intake_blocked_scopes: 1 }, null, /Factory running/],
+    ]
+    for (const [automation, warning, other] of cases) {
+      cleanup()
+      resetFactoryReads()
+      serve({ ...one, overview: overviewWith(automation) })
+      await open()
+      if (warning) {
+        const line = screen.getByText(warning).closest('div')!
+        expect(line).toHaveClass('border-amber-500/60')
+        expect(screen.queryByText(other)).not.toBeInTheDocument()
+      } else {
+        expect(screen.queryByText(/Intake is blocked for/)).not.toBeInTheDocument()
+        expect(screen.getByText(other)).toBeInTheDocument()
+      }
+    }
+  })
+
+  it('opens the Automation details from the amber line and moves focus to their summary', async () => {
+    serve({ ...one, overview: overviewWith({ configured_scopes: 2, enabled_scopes: 2, runtime: { ...runtime, scheduler_state: 'stopped' } }) })
+    await open()
+    const line = screen.getByText('The scheduler is stopped.').closest('div')!
+    expect(line).toHaveClass('border-amber-500/60')
+    const button = within(line).getByRole('button', { name: 'Automation details' })
+    const details = screen.getByText('Automation details', { selector: 'summary' }).closest('details')!
+    expect(button).toHaveAttribute('aria-controls', 'automation-details')
+    expect(button).toHaveAttribute('aria-expanded', 'false')
+    expect(details).not.toHaveAttribute('open')
+    // The content above the summary changes size after the press (the team sections load): the summary is kept in view,
+    // until the person scrolls.
+    const resized: (() => void)[] = []
+    class Observer {
+      constructor(private callback: () => void) { resized.push(this.callback) }
+      observe() {}
+      disconnect() { resized.splice(resized.indexOf(this.callback), 1) }
+    }
+    const scrolled = vi.fn()
+    vi.stubGlobal('ResizeObserver', Observer)
+    Element.prototype.scrollIntoView = scrolled
+    try {
+      fireEvent.click(button)
+      await waitFor(() => expect(details).toHaveAttribute('open'))
+      expect(button).toHaveAttribute('aria-expanded', 'true')
+      expect(screen.getByText('Automation details', { selector: 'summary' })).toHaveFocus()
+      const first = scrolled.mock.calls.length
+      resized.forEach((callback) => callback())
+      expect(scrolled.mock.calls.length).toBeGreaterThan(first)
+      fireEvent.wheel(window)
+      const kept = scrolled.mock.calls.length
+      resized.forEach((callback) => callback())
+      expect(scrolled.mock.calls.length).toBe(kept)
+    } finally {
+      vi.unstubAllGlobals()
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+    }
+  })
+
+  // A ResizeObserver stand-in: `resized` holds the callbacks of the observers that are still connected.
+  const keepInViewHarness = () => {
+    const resized: (() => void)[] = []
+    class Observer {
+      constructor(private callback: () => void) { resized.push(this.callback) }
+      observe() {}
+      disconnect() { const at = resized.indexOf(this.callback); if (at >= 0) resized.splice(at, 1) }
+    }
+    const scrolled = vi.fn()
+    vi.stubGlobal('ResizeObserver', Observer)
+    Element.prototype.scrollIntoView = scrolled
+    return {
+      resized, scrolled,
+      resize: () => [...resized].forEach((callback) => callback()),
+      restore: () => { vi.unstubAllGlobals(); vi.useRealTimers(); delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView },
+    }
+  }
+  const stoppedOverview = () => overviewWith({ configured_scopes: 2, enabled_scopes: 2, runtime: { ...runtime, scheduler_state: 'stopped' } })
+
+  it('keeps the summary in view for a team response that arrives after five seconds, and stops a moment after the last read', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let release!: () => void
+    const held = new Promise<Response>((resolve) => { release = () => resolve(jsonResponse(summary())) })
+    fixtureFetch((path) => {
+      if (path === 'factory/overview') return jsonResponse(stoppedOverview())
+      if (path === 'agent-teams/presets') return jsonResponse({ presets: one.presets })
+      if (/^agent-teams\/presets\/\d+\/summary$/.test(path)) return held
+      return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
+    })
+    await open()
+    const harness = keepInViewHarness()
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Automation details' }))
+      expect(screen.getByText('Automation details', { selector: 'summary' })).toHaveFocus()
+      await vi.advanceTimersByTimeAsync(6000) // longer than the old five second window, and the team summary is still pending
+      const before = harness.scrolled.mock.calls.length
+      harness.resize()
+      expect(harness.scrolled.mock.calls.length, 'a size change after six seconds still keeps the summary in view').toBeGreaterThan(before)
+      release()
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      harness.resize() // the reads have answered, the settle moment has not passed yet
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(harness.resized, 'the observer stops a moment after the last read').toHaveLength(0)
+    } finally {
+      harness.restore()
+    }
+  })
+
+  it('stops keeping the summary in view when the person scrolls, moves focus away, or closes the details', async () => {
+    for (const action of ['wheel', 'focus', 'close'] as const) {
+      cleanup()
+      resetFactoryReads()
+      serve({ ...one, overview: stoppedOverview() })
+      await open()
+      const harness = keepInViewHarness()
+      try {
+        const button = screen.getByRole('button', { name: 'Automation details' })
+        const details = screen.getByText('Automation details', { selector: 'summary' }).closest('details')!
+        fireEvent.click(button)
+        expect(harness.resized, `${action}: it keeps the summary in view after the press`).toHaveLength(1)
+        if (action === 'wheel') fireEvent.wheel(window)
+        if (action === 'focus') act(() => button.focus())
+        if (action === 'close') { details.removeAttribute('open'); fireEvent(details, new Event('toggle')) }
+        const kept = harness.scrolled.mock.calls.length
+        harness.resize()
+        expect(harness.resized, `${action}: the observer is disconnected`).toHaveLength(0)
+        expect(harness.scrolled.mock.calls.length, `${action}: a later size change does not scroll`).toBe(kept)
+      } finally {
+        harness.restore()
+      }
+    }
+  })
+
+  it('keeps recovery-only and stopped before blocked intake, and offers no button when nothing is wrong', async () => {
+    serve({ ...one, overview: overviewWith({ configured_scopes: 3, enabled_scopes: 2, paused_scopes: 0, intake_blocked_scopes: 2,
+      runtime: { ...runtime, mode: 'recovery_only' } }) })
+    await open()
+    expect(screen.getByText('Recovery-only mode.').closest('p')).toHaveTextContent('Recovery-only mode. Synth City blocks normal intake.')
+    expect(screen.queryByText(/Intake is blocked for/)).not.toBeInTheDocument()
+    cleanup()
+    resetFactoryReads()
+    serve({ ...one, overview: overviewWith({}) })
+    await open()
+    expect(screen.queryByRole('button', { name: 'Automation details' })).not.toBeInTheDocument()
+    expect(screen.getByText('Automation details').closest('details')).not.toHaveAttribute('open')
+  })
+})
+
+describe('status tiles', () => { // invariant
   it('mutes zero values and hides Unknown at zero', async () => {
     serve({
       presets: [], summaries: {},
@@ -229,6 +384,22 @@ describe('status tiles', () => {
     expect(within(finished).getByText('13')).not.toHaveClass('text-muted-foreground')
   })
 
+  // #1799: the grid follows the tile count, so no tile is alone in a row. Below md an odd last tile spans both columns.
+  it.each([
+    ['five tiles', 0, 'xl:grid-cols-5', true],
+    ['six tiles, with Unknown', 2, 'xl:grid-cols-6', false],
+  ])('leaves no single tile in a row with %s', async (_name, unknown, xl, spans) => {
+    serve({ presets: [], summaries: {}, overview: overviewWith({}, counts({ unknown })) })
+    await open()
+    const tiles = screen.getAllByRole('link', { name: /^(Needs attention|In progress|Needs review|Queued|Finished|Unknown)/ })
+    expect(tiles).toHaveLength(unknown ? 6 : 5)
+    expect(tiles[0].parentElement).toHaveClass('grid-cols-2', 'md:grid-cols-3', xl)
+    const last = tiles[tiles.length - 1]
+    if (spans) expect(last).toHaveClass('col-span-2', 'md:col-span-1')
+    else expect(last).not.toHaveClass('col-span-2')
+    for (const tile of tiles.slice(0, -1)) expect(tile).not.toHaveClass('col-span-2')
+  })
+
   it('shows Unknown when it is above zero', async () => {
     serve({ presets: [], summaries: {}, overview: overviewWith({}, counts({ unknown: 2 })) })
     await open()
@@ -236,8 +407,8 @@ describe('status tiles', () => {
   })
 })
 
-describe('empty sections', () => {
-  it('shows no filter message and no pagination text when no filter is set', async () => {
+describe('empty sections', () => { // invariant
+  it('shows no filter message and no pagination text when no filter is set, and states the last update time once', async () => {
     serve({ presets: [preset(1, 'A', true)], summaries: { 1: summary() }, overview: overviewWith({}) })
     await open()
     expect(screen.queryByText(/No work matches these filters/)).not.toBeInTheDocument()
@@ -245,291 +416,16 @@ describe('empty sections', () => {
     expect(screen.queryByText(/0 loaded \/ 0 matching/)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Refresh from start' })).not.toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: /Active work/ })).not.toBeInTheDocument()
-  })
-
-  it('states the last update time once', async () => {
-    serve({ presets: [preset(1, 'A', true)], summaries: { 1: summary() }, overview: overviewWith({}) })
-    await open()
+    // The last update time is stated once.
     expect(screen.getAllByText(/^Updated/)).toHaveLength(1)
     expect(screen.queryByText(/^Observed:/)).not.toBeInTheDocument()
   })
 })
 
-describe('Progress', () => {
-  const campaign: TeamCampaignSummary = {
-    backlog_state: 'available',
-    done_count: 6,
-    latest_done: [{ title: 'Release notes', merged_at: '2026-10-12T11:35:00Z' }, { title: 'Website pages', merged_at: null }],
-    under_way_count: 2,
-    under_way: [
-      { title: 'Release files', owner_short_name: 'R2', state_phrase: 'building it' },
-      { title: 'Public docs', owner_short_name: null, state_phrase: 'waiting for you' },
-    ],
-    queued_count: 1,
-    queued: [{ title: 'Announce the release' }],
-    not_started_count: 3,
-    not_started_groups: [{ area: 'Audit', count: 2 }, { area: 'Other', count: 1 }],
-    decisions_ahead: [
-      { text: 'Approve publication.', state: 'now' },
-      { text: 'Approve promotion to the main branch', state: 'later' },
-      { text: 'Review the design', state: 'done' },
-    ],
-  }
-  const run = (over: Partial<TeamCampaignSummary> = {}, on = true) =>
-    serve({
-      presets: [preset(1, 'major-release-v3', on)],
-      summaries: { 1: summary({ campaign: { ...campaign, ...over } }) },
-      overview: overviewWith({}),
-    })
-
-  it('shows the header, an accessible bar, three columns and the decisions ahead', async () => {
-    run()
-    await open()
-    const card = screen.getByRole('article', { name: /Progress: Release Deck v3.0.1/ })
-    expect(within(card).getByText('of 12 done', { exact: false })).toBeInTheDocument()
-    expect(within(card).getByText('major-release-v3', { exact: false })).toHaveTextContent('parent issue #490')
-    expect(within(card).getByRole('img')).toHaveAttribute('aria-label', '6 done, 2 under way, 4 still to do, backlog known')
-    for (const name of ['Done', 'Under way', 'Still to do']) expect(within(card).getByRole('heading', { name: new RegExp(`^${name}`) })).toBeInTheDocument()
-    expect(within(card).getByText('R2 is building it')).toBeInTheDocument()
-    expect(within(card).getByText('Waiting for you')).toBeInTheDocument()
-    expect(within(card).getByText('3 not started')).toBeInTheDocument()
-    expect(within(card).getByText('Audit 2')).toBeInTheDocument()
-    expect(within(card).getByRole('link', { name: 'and 4 more ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
-    expect(within(card).getByText('Approve publication · now')).toBeInTheDocument()
-    expect(within(card).getByText('Approve promotion to the main branch · later')).toBeInTheDocument()
-    expect(within(card).queryByText(/Review the design/)).not.toBeInTheDocument()
-    expect(within(card).getByRole('link', { name: 'Parent issue #490 ›' })).toHaveAttribute('href', 'https://github.com/o/r/issues/490')
-  })
-
-  it('counts escalated and failed items as needing attention, never under way (#1129)', async () => {
-    run({ attention_count: 2 })
-    await open()
-    const card = screen.getByRole('article', { name: /Progress: Release Deck v3.0.1/ })
-    // Every item has one bucket: the two needing attention join the campaign total.
-    expect(within(card).getByText('of 14 done', { exact: false })).toBeInTheDocument()
-    expect(within(card).getByRole('img')).toHaveAttribute(
-      'aria-label', '6 done, 2 under way, 2 need attention, 4 still to do, backlog known')
-    expect(within(card).getByRole('heading', { name: /^Needs attention/ })).toHaveTextContent('2')
-    expect(within(card).getByRole('link', { name: 'View the 2 items that need attention ›' }))
-      .toHaveAttribute('href', '/work?team_id=1&category=attention')
-  })
-
-  it('reads a response without attention_count as none needing attention', async () => {
-    run({ attention_count: undefined })
-    await open()
-    const card = screen.getByRole('article', { name: /Progress: Release Deck v3.0.1/ })
-    expect(within(card).getByText('of 12 done', { exact: false })).toBeInTheDocument()
-    expect(within(card).queryByRole('heading', { name: /^Needs attention/ })).not.toBeInTheDocument()
-  })
-
-  it('says the team is paused when its autonomy is off', async () => {
-    run({ under_way_count: 0, under_way: [] }, false)
-    await open()
-    expect(screen.getByText('Paused. Nothing is under way.')).toBeInTheDocument()
-    expect(screen.getByText('3 not started · the team is paused')).toBeInTheDocument()
-  })
-
-  const unavailable = { backlog_state: 'backlog unavailable', not_started_count: null, not_started_groups: [] } as const
-
-  it('shows the last successful observation time beside the available backlog counts once stale', async () => {
-    run({ backlog_observed_at: stamp, backlog_stale: true })
-    await open()
-    const card = screen.getByRole('article', { name: /Progress:/ })
-    const note = within(card).getByText(/backlog as of/i)
-    expect(note.querySelector('time')).toHaveAttribute('dateTime', stamp)
-    expect(within(card).getByText('of 12 done', { exact: false })).toBeInTheDocument()
-  })
-
-  it('omits the as-of note for a fresh observation', async () => {
-    run({ backlog_observed_at: stamp, backlog_stale: false })
-    await open()
-    expect(screen.queryByText(/backlog as of/i)).not.toBeInTheDocument()
-  })
-
-  it('draws the bar over the known work when the backlog cannot be read, and says the backlog is unknown', async () => {
-    run({ ...unavailable, backlog_observed_at: stamp, backlog_stale: true })
-    await open()
-    const card = screen.getByRole('article', { name: /Progress:/ })
-    // 6 done, 2 under way and 1 queued are known; the total is not guessed.
-    expect(within(card).getByText('of 9 known items done', { exact: false })).toBeInTheDocument()
-    expect(within(card).getByText('backlog unknown')).toBeInTheDocument()
-    expect(within(card).queryByText(/backlog as of/i)).not.toBeInTheDocument()
-    const bar = within(card).getByRole('img')
-    expect(bar).toHaveAttribute('aria-label', '6 done, 2 under way, 1 still to do, backlog unknown')
-    // A dashed end marks the unknown remainder, so the bar never looks nearly complete.
-    expect(within(bar).getByTestId('unknown-remainder')).toBeInTheDocument()
-    expect(within(card).getByText(/The backlog cannot be read/)).toBeInTheDocument()
-    expect(within(card).queryByText(/not started/)).not.toBeInTheDocument()
-  })
-
-  it('keeps the known work at 80% of the bar and leaves the rest to the unknown remainder', async () => {
-    run({ ...unavailable, done_count: 4, under_way_count: 0, under_way: [], queued_count: 0, queued: [], campaign_status: 'active' })
-    await open()
-    const bar = screen.getByRole('img')
-    const done = bar.querySelector('span.bg-primary') as HTMLElement
-    expect(done.style.width).toBe('80%')
-    expect(bar).toHaveAttribute('aria-label', '4 done, 0 under way, 0 still to do, backlog unknown')
-  })
-
-  it('draws no unknown remainder when the backlog is known, and fills the whole bar', async () => {
-    run()
-    await open()
-    const bar = screen.getByRole('img')
-    expect(within(bar).queryByTestId('unknown-remainder')).not.toBeInTheDocument()
-    const widths = [...bar.querySelectorAll('span')].map((item) => Number.parseFloat((item as HTMLElement).style.width))
-    expect(widths.reduce((sum, value) => sum + value, 0)).toBeCloseTo(100)
-  })
-
-  it('draws no bar when nothing is known and the backlog cannot be read', async () => {
-    run({ ...unavailable, done_count: 0, latest_done: [], under_way_count: 0, under_way: [], queued_count: 0, queued: [], campaign_status: 'active' })
-    await open()
-    expect(screen.queryByRole('img')).not.toBeInTheDocument()
-    expect(screen.getByText(/The backlog cannot be read/)).toBeInTheDocument()
-    expect(screen.getByText('backlog unknown')).toBeInTheDocument()
-  })
-
-  // #1415: a card shows while the team's recorded campaign is active or finishing; finished ones are one line.
-  const team = (id: number, name: string, over: Partial<TeamCampaignSummary>, extra: Partial<AgentTeamSummary> = {}) => ({
-    preset: preset(id, name, id === 1),
-    summary: summary({ preset_id: id, description: name, campaign: { ...campaign, ...over }, ...extra }),
-  })
-  const serveTeams = (teams: ReturnType<typeof team>[]) => {
-    const options = {
-      presets: teams.map(t => t.preset),
-      summaries: Object.fromEntries(teams.map(t => [t.preset.id, t.summary])) as Record<number, AgentTeamSummary>,
-      overview: overviewWith({}),
-    }
-    serve(options)
-    return options
-  }
-  const finishedOnly = { under_way_count: 0, under_way: [], queued_count: 0, queued: [], not_started_count: 0,
-    not_started_groups: [], decisions_ahead: [], campaign_status: 'finished' as const, finished_campaign_count: 1 }
-
-  it('shows only the active campaign and one line for the finished ones', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active' }), team(2, 'synth-city-v4.3', finishedOnly),
-      team(3, 'synth-city-v4.2', finishedOnly), team(4, 'major-release-v3', finishedOnly)])
-    await open()
-    expect(screen.getAllByRole('article', { name: /^Progress:/ })).toHaveLength(1)
-    expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: /^Progress/ })).toHaveTextContent('1 campaign')
-    // Work filters one team at a time, so each contributing team gets its own link to its finished work.
-    const history = screen.getByTestId('finished-campaigns')
-    expect(history).toHaveTextContent(/^3 finished campaigns:/)
-    for (const [id, name] of [[2, 'synth-city-v4.3'], [3, 'synth-city-v4.2'], [4, 'major-release-v3']] as const) {
-      expect(within(history).getByRole('link', { name: `${name} ›` })).toHaveAttribute('href', `/work?team_id=${id}&category=finished`)
-    }
-  })
-
-  it('counts every recorded finish, and a new campaign never hides an earlier one', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active', finished_campaign_count: 1 }),
-      team(2, 'synth-city-v4.3', { ...finishedOnly, finished_campaign_count: 2 })])
-    await open()
-    expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    expect(screen.getByTestId('finished-campaigns')).toHaveTextContent(/^3 finished campaigns:/)
-    expect(screen.getByRole('link', { name: 'synth-city-v4.4 ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
-  })
-
-  it('keeps the page filters on the finished-work link', async () => {
-    // Teams with a Codex CLI slot, so the Assigned-harness filter keeps them (#1142).
-    const codex = (entry: ReturnType<typeof team>) => ({ ...entry, preset: { ...entry.preset, slots: [
-      { id: entry.preset.id * 10, display_name: 'B1', provider: 'codex-cli' } as unknown as AgentTeamPreset['slots'][number]] } })
-    serveTeams([codex(team(1, 'synth-city-v4.4', { campaign_status: 'active' })), codex(team(2, 'synth-city-v4.3', finishedOnly))])
-    await open('/?provider=codex-cli')
-    expect(screen.getByRole('link', { name: '1 finished campaign ›' }))
-      .toHaveAttribute('href', '/work?team_id=2&provider=codex-cli&category=finished')
-  })
-
-  it('hides a team without a campaign record whose only decision is already done', async () => {
-    serveTeams([team(2, 'old-team', { ...finishedOnly, campaign_status: null, finished_campaign_count: 0,
-      decisions_ahead: [{ text: 'Review the design', state: 'done' }] })])
-    await open()
-    expect(screen.queryByRole('article', { name: /Progress: old-team/ })).not.toBeInTheDocument()
-  })
-
-  it("links one finished campaign to its team's finished work", async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active' }), team(2, 'synth-city-v4.3', finishedOnly)])
-    await open()
-    expect(screen.getByRole('link', { name: '1 finished campaign ›' }))
-      .toHaveAttribute('href', '/work?team_id=2&category=finished')
-  })
-
-  it('shows a started campaign even before it has work, and reads the status, never the counts', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { ...finishedOnly, done_count: 0, latest_done: [], campaign_status: 'finishing' }),
-      team(2, 'synth-city-v4.3', { campaign_status: 'finished' })])
-    await open()
-    expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    expect(screen.queryByRole('article', { name: /Progress: synth-city-v4.3/ })).not.toBeInTheDocument()
-  })
-
-  it('shows a team without a campaign record while it has work under way, but not for done work alone', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: null }),
-      team(2, 'old-team', { ...finishedOnly, campaign_status: null, finished_campaign_count: 0 })])
-    await open()
-    expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    expect(screen.queryByRole('article', { name: /Progress: old-team/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: /finished campaign/ })).not.toBeInTheDocument()
-  })
-
-  it("keeps a finished team's attention item under Needs you without bringing its card back", async () => {
-    serveTeams([team(2, 'synth-city-v4.3', finishedOnly, { human_actions: [
-      { scope_id: 1, issue_number: 47, work_item_id: 9, kind: 'review_pr', state: 'requested', source: 'leader',
-        assessment_current: true, pull_request_number: 50 }] })])
-    await open()
-    expect(screen.getByRole('heading', { name: /^Needs you/ })).toBeInTheDocument()
-    expect(screen.queryByRole('article', { name: /^Progress:/ })).not.toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '1 finished campaign ›' })).toBeInTheDocument()
-  })
-
-  it('removes a card on the next refresh after its campaign finishes, and shows it again when one starts', async () => {
-    vi.useFakeTimers()
-    try {
-      const options = serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active' })])
-      await open()
-      expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-      options.summaries[1] = team(1, 'synth-city-v4.4', finishedOnly).summary
-      await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
-      await settle()
-      expect(screen.queryByRole('article', { name: /Progress: synth-city-v4.4/ })).not.toBeInTheDocument()
-      expect(screen.getByRole('link', { name: '1 finished campaign ›' })).toBeInTheDocument()
-      options.summaries[1] = team(1, 'synth-city-v4.4', { ...finishedOnly, campaign_status: 'active' }).summary
-      await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
-      await settle()
-      expect(screen.getByRole('article', { name: /Progress: synth-city-v4.4/ })).toBeInTheDocument()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('hides a team without a campaign record that has only backlog or planned decisions (the Supervisor, 2026-11-27)', async () => {
-    serveTeams([team(1, 'synth-city-v4.4', { campaign_status: 'active' }),
-      team(2, 'old-team', { ...finishedOnly, campaign_status: null, not_started_count: 4,
-        not_started_groups: [{ area: 'Other', count: 4 }], decisions_ahead: [{ text: 'Approve publication.', state: 'later' }],
-        dispatch_order: [] })])
-    await open()
-    expect(screen.queryByRole('article', { name: /Progress: old-team/ })).not.toBeInTheDocument()
-  })
-
-  it.each([
-    ['under way', { under_way_count: 1 }], ['queued', { queued_count: 1 }], ['needing attention', { attention_count: 1 }],
-    ['in the observed dispatch order', { dispatch_order: [{ title: 'Next', scope_id: 1, repository: 'o/r', issue_number: 7,
-      priority: null, dispatch_position: 1 }] }],
-  ])('shows a team without a campaign record while work is %s', async (_, over) => {
-    serveTeams([team(2, 'old-team', { ...finishedOnly, campaign_status: null, ...over })])
-    await open()
-    expect(screen.getByRole('article', { name: /Progress: old-team/ })).toBeInTheDocument()
-  })
-
-  it('omits a campaign with nothing to show', async () => {
-    serve({ presets: [preset(1, 'A', true)], summaries: { 1: summary() }, overview: overviewWith({}) })
-    await open()
-    expect(screen.queryByRole('heading', { name: /^Progress/ })).not.toBeInTheDocument()
-  })
-})
-
-// #1141, #1142: the Repository (scope_id) and Assigned-harness (provider) filters narrow Needs you, Progress and the
+// #1141, #1142: the Repository (scope_id) and Assigned-harness (provider) filters narrow Needs you and the
 // Teams cards. With a filter they all read the same separately keyed summary of each MATCHING team (one request for
 // each team); without one the page makes the unfiltered reads it always made.
-describe('Overview filters', () => {
+describe('Overview filters', () => { // invariant
   const action = (scope: number, issue: number, work: number) => ({
     scope_id: scope, issue_number: issue, work_item_id: work, kind: 'review_pr' as const, state: 'requested' as const,
     source: 'leader' as const, assessment_current: true,
@@ -572,9 +468,11 @@ describe('Overview filters', () => {
   const summaryReads = (requests: { path: string; query: URLSearchParams }[]) =>
     requests.filter((request) => /^agent-teams\/presets\/\d+\/summary$/.test(request.path))
   const needsYouList = () => screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
-  const progress = () => screen.queryAllByRole('article', { name: /^Progress:/ })
-  const teamCards = () => screen.queryAllByRole('region', { name: /^Team summary:/ })
-  const note = () => screen.queryByText(/Filtered by repository or harness/)
+  // The team rows (#1647 part 2) are the Overview's teams: one list item for each team that the filters keep.
+  const teamCards = () => {
+    const heading = screen.queryByRole('heading', { name: 'Teams at a glance' })
+    return heading ? within(heading.closest('section')!).queryAllByRole('listitem') : []
+  }
   const mine = (id: number, rows = [action(8, 47, 9)], done = 1) =>
     summary({ preset_id: id, human_actions: rows, campaign: campaign(done) })
 
@@ -586,12 +484,10 @@ describe('Overview filters', () => {
     expect([...new Set(reads.map((request) => request.path))].sort()).toEqual([
       'agent-teams/presets/1/summary', 'agent-teams/presets/2/summary'])
     expect(within(needsYouList()).getAllByRole('listitem')).toHaveLength(2)
-    expect(progress()).toHaveLength(2)
     expect(teamCards()).toHaveLength(2)
-    expect(note()).not.toBeInTheDocument()
   })
 
-  it('a Repository filter reads only the owning team, with one filtered request, and narrows all three sections', async () => {
+  it('a Repository filter reads only the owning team, with one filtered request, and narrows Needs you and the team rows', async () => {
     const { requests } = serveFilters((id, query) => {
       expect(query.toString()).toBe('scope_id=8')
       return jsonResponse(mine(id))
@@ -605,12 +501,9 @@ describe('Overview filters', () => {
     expect(list.getAllByRole('listitem')).toHaveLength(1)
     expect(list.getByRole('link', { name: /Open #47/ })).toHaveAttribute('href', '/work/9')
     expect(list.queryByRole('link', { name: /Open #937/ })).not.toBeInTheDocument()
-    expect(progress()).toHaveLength(1)
-    expect(progress()[0].querySelector('strong')).toHaveTextContent('1')
     expect(teamCards()).toHaveLength(1)
-    expect(within(teamCards()[0]).getByRole('link', { name: 'Release crew' })).toBeInTheDocument()
+    expect(within(teamCards()[0]).getByRole('link', { name: 'Release crew' })).toHaveAttribute('href', '/teams/1')
     expect(screen.queryByRole('link', { name: 'Second crew' })).not.toBeInTheDocument()
-    expect(note()).toBeInTheDocument()
   })
 
   it('an Assigned-harness filter keeps the teams with a slot of that harness and sends the provider', async () => {
@@ -621,16 +514,14 @@ describe('Overview filters', () => {
     await open('/?provider=claude-code')
     expect(summaryReads(requests).map((request) => request.path)).toEqual(['agent-teams/presets/1/summary'])
     expect(within(needsYouList()).getByRole('link', { name: /Open #937/ })).toBeInTheDocument()
-    expect(progress()[0].querySelector('strong')).toHaveTextContent('2')
     expect(teamCards()).toHaveLength(1)
     expect(screen.queryByRole('link', { name: 'Second crew' })).not.toBeInTheDocument()
   })
 
-  it('a harness that no team has shows no team, no progress and no request, not a stale unfiltered card', async () => {
+  it('a harness that no team has shows no team and no request, not a stale unfiltered row', async () => {
     const { requests } = serveFilters(() => jsonResponse(summary()))
     await open('/?provider=antigravity-cli')
     expect(summaryReads(requests)).toEqual([])
-    expect(progress()).toHaveLength(0)
     expect(teamCards()).toHaveLength(0)
     expect(screen.getByText('No teams to show.')).toBeInTheDocument()
     expect(screen.getByText('Nothing needs you right now.')).toBeInTheDocument()
@@ -737,105 +628,120 @@ describe('Overview filters', () => {
 
 
 
-it('shows the paused intake reason and operator beside the running team on Overview', async () => {
-  serve({
-    presets: [{ ...preset(1, 'Release crew', true), dispatch_paused: true,
-      dispatch_pause_reason: 'Drain for checkpoint', dispatch_paused_by: 'operator' }],
-    summaries: { 1: summary() },
-    overview: overviewWith({}),
-  })
-  await open()
-  const card = screen.getByRole('region', { name: 'Team summary: Release crew' })
-  expect(within(card).getByText('Dispatch paused')).toBeInTheDocument()
-  expect(within(card).getByText(/Drain for checkpoint.*Set by Operator/)).toBeInTheDocument()
-  expect(within(card).getByText('Running')).toBeInTheDocument()
-})
-
-// #1256: the campaign health block reads each live campaign's health after the overview loaded.
-describe('Campaign health on the Progress card', () => {
-  const live = { ...emptyCampaign, campaign_status: 'active' as const, done_count: 3 }
-  const health = {
-    schema_version: 1, campaign_id: 41, source: 'live', as_of: stamp,
-    item_time: { items: 5, timed: 5, coverage: 'full', unknown_reasons: [], bands: [
-      { band: '0-100', items: 5, timed: 5, median_seconds: 2280, p85_seconds: 4260, small_sample: false, coverage: 'full',
-        unknown_reasons: [] }] },
-    item_time_reason: null,
-    cost: { value_usd: null, coverage: 'unavailable', members_total: null, members_known: null, unknown_members: [],
-      prices_as_of: null, reasons: ['cost_not_recorded'] },
-    bottleneck: { window: 'last_four_hours', label: 'Last 4 hours', started_at: stamp, as_of: stamp, coverage: 'full',
-      unknown_reasons: [], items: 6, credited_seconds: 3600, state: 'ranked', stages: [{
-        key: 'k', group: 'waiting', stage: 'decision', actor: 'the Leader', credited_seconds: 3600, share: 0.5, items: 6,
-        median_seconds: 600, small_sample: false, coverage: 'full' }], largest_observed: null },
-    bottleneck_reason: null,
-  }
-  const serveHealth = (campaignRows: unknown[], healthResponse: () => Response) =>
-    fixtureFetch((path, query) => {
+// #1647 part 2: one compact row for each team. The rows say what the reads establish and never show unknown as zero.
+describe('team rows', () => { // invariant
+  it('words each team by what is known: a readable backlog, an unreadable one, no campaign, a failed read, a stale read, and attention only above 0', async () => {
+    const known = { ...emptyCampaign, done_count: 6, under_way_count: 2, queued_count: 1, not_started_count: 3 }
+    const unreadable: TeamCampaignSummary = { ...known, backlog_state: 'backlog unavailable', not_started_count: null }
+    const attention = [{ code: 'human_review' as const }, { code: 'team_idle' as const }]
+    const summaries: Record<number, AgentTeamSummary | null> = {
+      1: summary({ campaign: known, attention }),
+      2: summary({ campaign: unreadable, coverage_complete: false }),
+      3: summary({ campaign: undefined }),
+      4: null,
+    }
+    let refreshFails = false
+    fixtureFetch((path) => {
       if (path === 'factory/overview') return jsonResponse(overviewWith({}))
-      if (path === 'agent-teams/presets') return jsonResponse({ presets: [preset(1, 'v4.4', true)] })
-      if (/^agent-teams\/presets\/1\/summary$/.test(path)) return jsonResponse(summary({ campaign: live }))
-      if (path === 'factory/campaigns') {
-        // One read for each displayed team, so a team beyond the first global page is still found.
-        expect(query.get('status')).toBe('live')
-        expect(query.get('team_id')).toBe('1')
-        return jsonResponse({ campaigns: campaignRows })
+      if (path === 'agent-teams/presets') {
+        return jsonResponse({ presets: [1, 2, 3, 4].map((id) => preset(id, `team-${id}`, id !== 3)) })
       }
-      if (path === 'factory/campaigns/41/health') return healthResponse()
-      if (path === 'factory/work-items') return jsonResponse({ ...work.empty.response })
+      const match = /^agent-teams\/presets\/(\d+)\/summary$/.exec(path)
+      if (match) {
+        if (refreshFails && match[1] === '1') return jsonResponse({ detail: 'down' }, 503)
+        const found = summaries[Number(match[1])]
+        return found ? jsonResponse(found) : jsonResponse({ detail: 'gone' }, 500)
+      }
       return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
     })
-
-  it('reads the live campaign of the team and shows its health block with the working link', async () => {
-    const { requests } = serveHealth([{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }],
-      () => jsonResponse(health))
     await open()
-    const block = within(screen.getByRole('group', { name: 'Campaign health' }))
-    expect(block.getByText('38 min')).toBeInTheDocument()
-    expect(block.getByText('Waiting for the Leader')).toBeInTheDocument()
-    expect(block.getByRole('link', { name: /Live retrospective/ })).toHaveAttribute('href', '/insights/retrospectives/41')
-    expect(requests.filter(r => r.path === 'factory/campaigns/41/health')).toHaveLength(1)
-    // The card keeps its counts.
-    expect(screen.getByRole('article', { name: /Progress: / })).toHaveTextContent('Your decisions ahead')
-  })
-
-  it('asks for each displayed team on its own, so a team past the first global page keeps its block (V1 review 489)', async () => {
-    const { requests } = serveHealth([{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }],
-      () => jsonResponse(health))
-    await open()
-    const lists = requests.filter(r => r.path === 'factory/campaigns')
-    expect(lists).toHaveLength(1)
-    expect(lists[0].query.get('team_id')).toBe('1')
-    expect(screen.getByRole('group', { name: 'Campaign health' })).toBeInTheDocument()
-  })
-
-  it('reads the live campaign and the health again when Refresh is pressed after a failed health read (V1 review 489)', async () => {
-    let broken = true
-    const { requests } = serveHealth([{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }],
-      () => (broken ? jsonResponse({ detail: 'gone' }, 404) : jsonResponse(health)))
-    await open()
-    expect(within(screen.getByRole('group', { name: 'Campaign health' })).getByRole('note')).toHaveTextContent('could not be read')
-    const before = requests.filter(r => r.path === 'factory/campaigns/41/health').length
-    broken = false
+    const rows = within(screen.getByRole('heading', { name: 'Teams at a glance' }).closest('section')!).getAllByRole('listitem')
+    expect(rows).toHaveLength(4)
+    expect(rows[0]).toHaveTextContent('6 of 12 done · 2 under way')
+    expect(rows[0]).toHaveTextContent('2 need attention')
+    expect(rows[1]).toHaveTextContent('6 of 9 known items done · 2 under way')
+    expect(rows[1]).toHaveTextContent('backlog unknown')
+    expect(rows[1]).not.toHaveTextContent('need attention')
+    // A summary that did not read every item says so, as the team card did.
+    expect(rows[1]).toHaveTextContent('This summary may be incomplete: Synth City did not read every item.')
+    expect(rows[0]).not.toHaveTextContent('may be incomplete')
+    expect(rows[2]).toHaveTextContent('No active campaign')
+    expect(rows[2]).not.toHaveTextContent('need attention')
+    expect(rows[3]).toHaveTextContent('Could not be read')
+    expect(rows[3]).not.toHaveTextContent(/\d+ of \d+|need attention/)
+    expect(rows[0]).not.toHaveTextContent('out of date')
+    // A refresh that fails keeps the last good figures, and only that team's row says they may be old.
+    refreshFails = true
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
     await settle()
     await settle()
-    expect(requests.filter(r => r.path === 'factory/campaigns/41/health').length).toBeGreaterThan(before)
-    expect(within(screen.getByRole('group', { name: 'Campaign health' })).getByText('38 min')).toBeInTheDocument()
-  })
-
-  it('shows no health block for a team with no live campaign, and asks for no health read', async () => {
-    const { requests } = serveHealth([], () => jsonResponse(health))
-    await open()
-    expect(screen.queryByRole('group', { name: 'Campaign health' })).not.toBeInTheDocument()
-    expect(requests.some(r => r.path.endsWith('/health'))).toBe(false)
-    expect(screen.getByRole('article', { name: /Progress: / })).toBeInTheDocument()
-  })
-
-  it('says the health could not be read when its read fails, and keeps the rest of the card', async () => {
-    serveHealth([{ id: 41, team: { id: 1, name: 'v4.4' }, status: 'active' }],
-      () => jsonResponse({ detail: 'gone' }, 404))
-    await open()
-    const block = within(screen.getByRole('group', { name: 'Campaign health' }))
-    expect(block.getByRole('note')).toHaveTextContent('could not be read')
-    expect(screen.getByRole('article', { name: /Progress: / })).toHaveTextContent('Your decisions ahead')
+    expect(rows[0]).toHaveTextContent('6 of 12 done · 2 under way')
+    expect(rows[0]).toHaveTextContent('May be out of date')
+    expect(rows[1]).not.toHaveTextContent('out of date')
   })
 })
+
+// #1647 part 3b: the link to the finished campaigns stays on the Overview when the Progress section and the team cards go. Work
+// filters one team at a time, so each team with finished campaigns has its own link, and the page filters stay on it.
+describe('finished campaigns', () => {
+  const crew = (id: number, name: string, provider?: string): AgentTeamPreset => ({
+    ...preset(id, name, true),
+    slots: provider ? [{ id: id * 10, display_name: `${name} slot`, provider } as unknown as AgentTeamPreset['slots'][number]] : [],
+  })
+  const finished = (count: number) => summary({ campaign: { ...emptyCampaign, campaign_status: 'finished', finished_campaign_count: count } })
+  const paragraph = () => screen.getByTestId('finished-campaigns')
+
+  it("links one finished campaign to its own team's finished work", async () => {
+    serve({ presets: [crew(1, 'Release crew')], summaries: { 1: finished(1) }, overview: overviewWith({}) })
+    await open()
+    expect(within(paragraph()).getByRole('link', { name: '1 finished campaign ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
+  })
+
+  it('keeps the page filters on the link', async () => {
+    serve({ presets: [crew(1, 'Release crew', 'codex-cli')], summaries: { 1: finished(2) }, overview: overviewWith({}) })
+    await open('/?provider=codex-cli')
+    expect(within(paragraph()).getByRole('link', { name: '2 finished campaigns ›' }))
+      .toHaveAttribute('href', '/work?team_id=1&provider=codex-cli&category=finished')
+  })
+
+  it('gives each team with finished campaigns its own link, and none to a team without one', async () => {
+    serve({
+      presets: [crew(1, 'team-1'), crew(2, 'team-2'), crew(3, 'team-3')],
+      summaries: { 1: finished(2), 2: finished(0), 3: finished(1) }, overview: overviewWith({}),
+    })
+    await open()
+    const links = within(paragraph())
+    expect(paragraph()).toHaveTextContent('3 finished campaigns:')
+    expect(links.getByRole('link', { name: 'team-1 ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
+    expect(links.getByRole('link', { name: 'team-3 ›' })).toHaveAttribute('href', '/work?team_id=3&category=finished')
+    expect(links.queryByRole('link', { name: 'team-2 ›' })).not.toBeInTheDocument()
+  })
+})
+
+// #1647 part 3b: the team cards used to show a failed or stale roster read. The Overview still does: it does not stay on
+// "Checking", and it does not call a roster that could not be read an empty list.
+describe('the team roster read', () => {
+  it.each([
+    ['fails at the first read', false],
+    ['fails on a refresh of a roster that was empty', true],
+  ])('says so when it %s, and never says No teams to show', async (_name, loadedFirst) => {
+    let failing = !loadedFirst
+    fixtureFetch((path) => {
+      if (path === 'factory/overview') return jsonResponse(overviewWith({}))
+      if (path === 'agent-teams/presets') return failing ? jsonResponse({ detail: 'roster down' }, 503) : jsonResponse({ presets: [] })
+      return jsonResponse({ rows: [], items: [], repositories: [], total: 0, has_more: false, generated_at: stamp })
+    })
+    await open()
+    if (loadedFirst) {
+      expect(screen.getByText('No teams to show.')).toBeInTheDocument()
+      failing = true
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await settle()
+      await settle()
+    }
+    expect(screen.getByText(/roster down/)).toBeInTheDocument()
+    if (loadedFirst) expect(screen.getByText(/Data may be out of date/)).toBeInTheDocument()
+    expect(screen.queryByText('No teams to show.')).not.toBeInTheDocument()
+  })
+})
+

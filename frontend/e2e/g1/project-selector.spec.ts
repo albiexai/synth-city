@@ -45,6 +45,21 @@ test.describe('Project selector on a Harness page', () => {
     const nav = page.getByRole('navigation', { name: 'Main navigation' })
     await expect(nav.getByRole('link', { name: 'Work' })).toBeVisible()
     await expect(nav.getByRole('link', { name: 'Local projects' })).toHaveCount(0)
+
+    // #1818: the Documentation link sits next to the version, opens the docs site in a new tab, and stays reachable at 390 px.
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: width > 600 ? 900 : 844 })
+      const footer = page.getByRole('contentinfo')
+      const docs = footer.getByRole('link', { name: 'Documentation (opens in a new tab)' })
+      await expect(docs).toBeInViewport({ ratio: 1 })
+      await expect(docs).toHaveAttribute('href', 'https://albiex.org/docs/')
+      await expect(docs).toHaveAttribute('target', '_blank')
+      await expect(docs).toHaveAttribute('rel', 'noopener noreferrer')
+      await expect(footer.getByText(/^Synth City v/)).toBeVisible()
+      await docs.focus()
+      await expect(docs).toBeFocused()
+      expect(await docs.evaluate(element => element.getBoundingClientRect().height), 'the target is at least 24 px high').toBeGreaterThanOrEqual(24)
+    }
   })
 
   test('@active an unknown project value shows no project and no error', async ({ page }) => {

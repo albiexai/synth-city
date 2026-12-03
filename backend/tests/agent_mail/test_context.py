@@ -28,7 +28,7 @@ async def _member(db, repo_id, name, role=None, charter=None):
 
 
 @pytest.mark.asyncio
-async def test_session_start_context_includes_identity_team_and_inbox(db, svc):
+async def test_inbox_contexts_name_the_member_and_report_pending_work(db, svc):
     me = await _member(
         db,
         "ra",
@@ -37,6 +37,8 @@ async def test_session_start_context_includes_identity_team_and_inbox(db, svc):
         charter="Owns the API",
     )
     other = await _member(db, "rb", "frontend-agent", role="frontend")
+    assert await svc.build_prompt_submit_context(db, me.id) is None
+
     await svc.send_message(
         db,
         MailMessageCreate(
@@ -55,29 +57,7 @@ async def test_session_start_context_includes_identity_team_and_inbox(db, svc):
     assert "frontend-agent" in ctx
     assert "1 pending request" in ctx
     assert "synth_city_check_inbox" in ctx
-
-
-@pytest.mark.asyncio
-async def test_prompt_submit_context_none_when_inbox_clear(db, svc):
-    me = await _member(db, "ra", "solo")
-    assert await svc.build_prompt_submit_context(db, me.id) is None
-
-
-@pytest.mark.asyncio
-async def test_prompt_submit_context_mentions_pending(db, svc):
-    me = await _member(db, "ra", "backend-agent")
-    other = await _member(db, "rb", "frontend-agent")
-    await svc.send_message(
-        db,
-        MailMessageCreate(
-            kind="context_request",
-            sender_member_id=other.id,
-            recipient_member_id=me.id,
-            subject="auth refresh",
-            body_markdown="?",
-        ),
-    )
-    ctx = await svc.build_prompt_submit_context(db, me.id)
-    assert ctx is not None
-    assert "1 pending request" in ctx
-    assert "synth_city_check_inbox" in ctx
+    prompt = await svc.build_prompt_submit_context(db, me.id)
+    assert prompt is not None
+    assert "1 pending request" in prompt
+    assert "synth_city_check_inbox" in prompt

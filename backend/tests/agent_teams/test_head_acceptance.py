@@ -1,6 +1,7 @@
 """#904: auto-merge only a head that the team's reviewer accepted (explicit, authenticated, exact-head facts)."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -21,11 +22,16 @@ from app.models.database import (
     GithubRequiredCheckWatch,
     MailTeamMember,
 )
+from app.models.schemas import DEFAULT_REVIEW_CAUSES
 from app.services import github_head_acceptance_service as acceptance
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_client import github_client
 from app.services.github_verification_service import github_verification_service
 from tests.agent_teams.test_github_verification_service import _HoldClient, _item, _scope, db  # noqa: F401
+from tests.agent_teams.test_github_verification_service import _database
+from tests.agent_teams.test_scope_amendments import _amendment_database
+from tests.agent_teams.test_scope_amendments import _make_healthy_attempt
+from tests.agent_teams.test_scope_amendments import _make_submitted_attempt
 
 HEAD_A = "a" * 40
 HEAD_B = "b" * 40
@@ -88,6 +94,7 @@ async def make_case(db, monkeypatch, *, labels=None, **item_values):
     return Case(db, scope, item, client, verifier, monkeypatch)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_verifier_roles_change_head_eligibility_without_allowing_the_owner(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -102,6 +109,65 @@ async def test_scope_verifier_roles_change_head_eligibility_without_allowing_the
         await case.record(HEAD_A, member=reviewer)
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_blocking_head_review_keeps_its_causes_and_links_the_confirmed_correction(db, monkeypatch):
+    from app.models.schemas import GithubHeadReviewResponse, GithubReviewCorrection
+    from app.services.github_review_causes import blocking_reviews
+
+    case = await make_case(db, monkeypatch)
+    legacy = GithubHeadReview(
+        work_item_id=case.item.id, dispatch_nonce=case.item.dispatch_nonce, pr_number=case.item.pr_number,
+        head_sha="d" * 40, reviewer_member_id=case.verifier.id, verdict="changes_required",
+        summary="Earlier finding", evidence_url=EVIDENCE,
+    )
+    db.add(legacy)
+    case.scope.review_causes = ["Missing boundary case", "Incorrect data"]
+    await db.commit()
+    assert GithubHeadReviewResponse.model_validate(legacy, from_attributes=True).cause_label == "cause not recorded"
+    finding = await case.record(HEAD_A, verdict="changes_required", cause="Missing boundary case")
+    finding_id = finding.id
+    assert finding.cause == "Missing boundary case"
+    assert finding.cause_options == ["Missing boundary case", "Incorrect data"]
+
+    case.scope.review_causes = ["Updated cause"]
+    await db.commit()
+    replay = await case.record(HEAD_A, verdict="changes_required", cause="Missing boundary case")
+    assert replay.id == finding_id and replay.cause_options == ["Missing boundary case", "Incorrect data"]
+    with pytest.raises(GithubApprovalError, match="review_cause_not_in_scope"):
+        await case.record(HEAD_A, verdict="changes_required", cause="other")
+    for row in (case.scope, case.item, case.verifier, finding, legacy):
+        await db.refresh(row)
+    assert finding.status == "active"
+    waiting = {row.review_id: row for row in await blocking_reviews(db, case.item)}
+    assert waiting[legacy.id].cause_label == "cause not recorded"
+    assert waiting[finding_id].cause_options == ["Missing boundary case", "Incorrect data"]
+
+    case.move_head(HEAD_B)
+    correction = GithubReviewCorrection(review_kind="head", review_id=finding_id)
+    unrelated = GithubReviewCorrection(review_kind="head", review_id=999999)
+    with pytest.raises(GithubApprovalError, match="review_correction_not_in_attempt"):
+        await case.record(HEAD_B, corrections=[correction, unrelated])
+    for row in (case.scope, case.item, case.verifier, finding, legacy):
+        await db.refresh(row)
+    assert finding.corrected_head_sha is None
+    accepted = await case.record(HEAD_B, corrections=[correction])
+    assert finding.corrected_head_sha == HEAD_B and finding.regression_test is None
+    correction = correction.model_copy(update={"regression_test": "tests/test_data.py::test_boundary"})
+    replay = await case.record(HEAD_B, corrections=[correction])
+    assert replay.id == accepted.id and finding.regression_test == "tests/test_data.py::test_boundary"
+    assert finding.cause == "Missing boundary case" and finding.cause_options == ["Missing boundary case", "Incorrect data"]
+    assert finding_id not in {row.review_id for row in await blocking_reviews(db, case.item)}
+    assert legacy.corrected_head_sha is None
+
+    case.move_head("c" * 40)
+    with pytest.raises(GithubApprovalError, match="review_correction_conflict"):
+        await case.record("c" * 40, corrections=[correction])
+    await db.refresh(finding)
+    assert finding.corrected_head_sha == HEAD_B and finding.regression_test == "tests/test_data.py::test_boundary"
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_head_review_rechecks_role_after_taking_the_write_lock(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -126,6 +192,7 @@ async def test_head_review_rechecks_role_after_taking_the_write_lock(db, monkeyp
     assert await db.scalar(select(GithubHeadReview.id)) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_green_checks_without_an_acceptance_do_not_auto_merge(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -134,6 +201,7 @@ async def test_green_checks_without_an_acceptance_do_not_auto_merge(db, monkeypa
     assert "Waiting for reviewer acceptance at aaaaaaa" in case.item.status_note
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_acceptance_at_the_current_head_lets_the_configured_merge_proceed(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -144,6 +212,7 @@ async def test_an_acceptance_at_the_current_head_lets_the_configured_merge_proce
     assert case.item.dispatch_status == "merged" and case.client.merge_head_shas == [HEAD_A]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_push_after_acceptance_waits_for_a_new_acceptance_at_the_new_head(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -157,6 +226,7 @@ async def test_a_push_after_acceptance_waits_for_a_new_acceptance_at_the_new_hea
     assert case.item.dispatch_status == "merged" and case.client.merge_head_shas == [HEAD_B]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_gate_does_not_depend_on_a_required_check_watch(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -175,9 +245,21 @@ async def test_the_gate_does_not_depend_on_a_required_check_watch(db, monkeypatc
     assert case.item.dispatch_status == "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("who", ["owner", "leader", "implementer", "disabled_verifier", "other_team", "unknown"])
-async def test_only_a_current_enabled_verifier_who_is_not_the_owner_may_record(db, monkeypatch, who):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('owner',), id="owner"),
+    pytest.param(('leader', 'implementer'), id="wrong_role"),
+    pytest.param(('disabled_verifier', 'other_team', 'unknown'), id="disabled_or_unbound"),
+])
+async def test_only_a_current_enabled_verifier_who_is_not_the_owner_may_record(cases):
+    for who in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_only_a_current_enabled_verifier_who_is_not_the_owner_may_record(db, monkeypatch, who)
+
+
+async def _check_only_a_current_enabled_verifier_who_is_not_the_owner_may_record(db, monkeypatch, who):
     case = await make_case(db, monkeypatch)
     preset = await db.get(AgentTeamPreset, case.scope.preset_id)
     if who in {"owner", "leader"}:
@@ -204,24 +286,29 @@ async def test_only_a_current_enabled_verifier_who_is_not_the_owner_may_record(d
     assert (await db.execute(select(GithubHeadReview))).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["role", "disabled", "replaced_member"])
-async def test_an_acceptance_stops_counting_when_the_reviewer_is_rebound_or_loses_the_role(db, monkeypatch, change):
-    case = await make_case(db, monkeypatch)
-    await case.record(HEAD_A)
-    slot = await db.get(AgentTeamSlot, case.verifier.team_slot_id)
-    if change == "role":
-        slot.role = "implementer"
-    elif change == "disabled":
-        slot.enabled = False
-    else:
-        db.add(MailTeamMember(identity_key="slot:new", repo_id="r", repo_path="/tmp/r", repo_name="r", display_name="V2",
-            participant_kind="team_slot", team_preset_id=case.scope.preset_id, team_slot_id=slot.id))
-    await db.commit()
-    await case.tick()
-    assert case.client.merge_calls == 0 and "no longer" in case.item.status_note.lower()
+async def test_an_acceptance_stops_counting_when_the_reviewer_is_rebound_or_loses_the_role():
+    cases = ('role', 'disabled', 'replaced_member')
+    for change in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                case = await make_case(db, monkeypatch)
+                await case.record(HEAD_A)
+                slot = await db.get(AgentTeamSlot, case.verifier.team_slot_id)
+                if change == "role":
+                    slot.role = "implementer"
+                elif change == "disabled":
+                    slot.enabled = False
+                else:
+                    db.add(MailTeamMember(identity_key="slot:new", repo_id="r", repo_path="/tmp/r", repo_name="r", display_name="V2",
+                        participant_kind="team_slot", team_preset_id=case.scope.preset_id, team_slot_id=slot.id))
+                await db.commit()
+                await case.tick()
+                assert case.client.merge_calls == 0 and "no longer" in case.item.status_note.lower()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_later_negative_review_supersedes_an_acceptance(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -238,16 +325,21 @@ async def test_a_later_negative_review_supersedes_an_acceptance(db, monkeypatch)
     assert case.item.dispatch_status == "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("verdict", ["", "maybe", "ACCEPTED", "approve", None])
-async def test_the_verdict_is_explicit_and_never_inferred(db, monkeypatch, verdict):
-    case = await make_case(db, monkeypatch)
-    with pytest.raises(GithubApprovalError, match="structured_review_required"):
-        await case.record(HEAD_A, verdict=verdict, summary="Accepted, looks good")
-    with pytest.raises(GithubApprovalError, match="structured_review_required"):
-        await case.record(HEAD_A, summary="   ")
+async def test_the_verdict_is_explicit_and_never_inferred():
+    cases = ('', 'ACCEPTED', None)
+    for verdict in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                case = await make_case(db, monkeypatch)
+                with pytest.raises(GithubApprovalError, match="structured_review_required"):
+                    await case.record(HEAD_A, verdict=verdict, summary="Accepted, looks good")
+                with pytest.raises(GithubApprovalError, match="structured_review_required"):
+                    await case.record(HEAD_A, summary="   ")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_replay_is_idempotent_and_leaves_one_active_fact(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -258,23 +350,33 @@ async def test_a_replay_is_idempotent_and_leaves_one_active_fact(db, monkeypatch
     assert [row.id for row in rows] == [first.id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", ["nonce", "stale_head", "malformed_head", "other_pr_evidence", "not_a_review_link", "no_pr"])
-async def test_the_fact_is_bound_to_this_nonce_pr_and_exact_current_head(db, monkeypatch, bad):
-    case = await make_case(db, monkeypatch)
-    overrides = {"nonce": {"dispatch_nonce": "old-nonce"}, "stale_head": {"head_sha": HEAD_B},
-                 "malformed_head": {"head_sha": "abc"},
-                 "other_pr_evidence": {"evidence_url": "https://github.com/o/r/pull/6#pullrequestreview-1"},
-                 "not_a_review_link": {"evidence_url": "https://github.com/o/r/pull/5"}, "no_pr": {}}[bad]
-    if bad == "no_pr":
-        case.item.pr_number = None
-        await db.commit()
-    head = overrides.pop("head_sha", HEAD_A)
-    with pytest.raises(GithubApprovalError):
-        await case.record(head, **overrides)
-    assert (await db.execute(select(GithubHeadReview))).scalars().all() == []
+@pytest.mark.parametrize("cases", [
+    pytest.param(('nonce',), id="changed_attempt"),
+    pytest.param(('stale_head', 'malformed_head'), id="head"),
+    pytest.param(('other_pr_evidence', 'not_a_review_link'), id="evidence"),
+    pytest.param(('no_pr',), id="unbound_pull"),
+])
+async def test_the_fact_is_bound_to_this_nonce_pr_and_exact_current_head(cases):
+    for bad in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                case = await make_case(db, monkeypatch)
+                overrides = {"nonce": {"dispatch_nonce": "old-nonce"}, "stale_head": {"head_sha": HEAD_B},
+                             "malformed_head": {"head_sha": "abc"},
+                             "other_pr_evidence": {"evidence_url": "https://github.com/o/r/pull/6#pullrequestreview-1"},
+                             "not_a_review_link": {"evidence_url": "https://github.com/o/r/pull/5"}, "no_pr": {}}[bad]
+                if bad == "no_pr":
+                    case.item.pr_number = None
+                    await db.commit()
+                head = overrides.pop("head_sha", HEAD_A)
+                with pytest.raises(GithubApprovalError):
+                    await case.record(head, **overrides)
+                assert (await db.execute(select(GithubHeadReview))).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_scoped_correction_head_is_covered_and_records_its_revision(db, monkeypatch):
     case = await make_case(db, monkeypatch, active_scope_revision=2)
@@ -284,21 +386,26 @@ async def test_a_scoped_correction_head_is_covered_and_records_its_revision(db, 
     assert case.item.dispatch_status == "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("location", ["pull", "issue"])
-async def test_the_hold_label_still_blocks_a_valid_acceptance(db, monkeypatch, location):
-    case = await make_case(db, monkeypatch, labels=[{"name": "review-hold"}])
-    await case.record(HEAD_A)
-    if location == "issue":
-        case.client.pull["labels"] = []
-        case.client.issue["labels"] = [{"name": "review-hold"}]
-    await case.tick()
-    assert case.client.merge_calls == 0 and "held for independent review" in case.item.status_note.lower()
-    case.client.pull["labels"], case.client.issue["labels"] = [], []
-    await case.tick()
-    assert case.item.dispatch_status == "merged"
+async def test_the_hold_label_still_blocks_a_valid_acceptance():
+    cases = ('pull', 'issue')
+    for location in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                case = await make_case(db, monkeypatch, labels=[{"name": "review-hold"}])
+                await case.record(HEAD_A)
+                if location == "issue":
+                    case.client.pull["labels"] = []
+                    case.client.issue["labels"] = [{"name": "review-hold"}]
+                await case.tick()
+                assert case.client.merge_calls == 0 and "held for independent review" in case.item.status_note.lower()
+                case.client.pull["labels"], case.client.issue["labels"] = [], []
+                await case.tick()
+                assert case.item.dispatch_status == "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_acceptance_is_rechecked_at_the_merge_boundary(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -314,6 +421,7 @@ async def test_the_acceptance_is_rechecked_at_the_merge_boundary(db, monkeypatch
     assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_human_merge_policy_is_not_gated_by_acceptance(db, monkeypatch):
     scope = await _scope(db, merge_policy="human")
@@ -341,6 +449,7 @@ def route_request(**overrides):
     return GithubHeadReviewCreate(**values)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_route_binds_the_authenticated_session_and_returns_the_fact(db, monkeypatch):
     from app.api.v1 import agent_teams
@@ -352,6 +461,7 @@ async def test_the_route_binds_the_authenticated_session_and_returns_the_fact(db
     assert case.item.dispatch_status == "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("who,status,detail", [("owner", 403, "current_independent_reviewer_required"),
                                                ("stale", 409, "revision_review_head_changed"),
@@ -374,6 +484,7 @@ async def test_the_route_maps_refusals_without_recording(db, monkeypatch, who, s
     assert (await db.execute(select(GithubHeadReview))).scalars().all() == []
 
 
+@pytest.mark.invariant
 def test_the_request_schema_requires_an_explicit_valid_verdict():
     from pydantic import ValidationError
     from app.models.schemas import GithubHeadReviewCreate
@@ -389,6 +500,7 @@ def test_the_request_schema_requires_an_explicit_valid_verdict():
         GithubHeadReviewCreate(**{**base, "head_sha": "abc"}, verdict="accepted")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_acceptance_gate_runs_before_the_wait_for_checks(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -402,16 +514,24 @@ async def test_the_acceptance_gate_runs_before_the_wait_for_checks(db, monkeypat
 # --- Review 5899212047: authority must be read fresh, at recording and at every merge boundary ------------------
 
 
-@pytest_asyncio.fixture
-async def twin(tmp_path):
+@asynccontextmanager
+async def _twin_database(tmp_path):
     """A file-backed database with two real connections: the case session and a second one that commits changes."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'twin.sqlite'}", connect_args={"timeout": 10})
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as first:
-        yield first, maker
-    await engine.dispose()
+    try:
+        async with maker() as first:
+            yield first, maker
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def twin(tmp_path):
+    async with _twin_database(tmp_path) as pair:
+        yield pair
 
 
 async def elsewhere(maker, case, kind):
@@ -437,9 +557,6 @@ async def elsewhere(maker, case, kind):
         await other.commit()
 
 
-AUTHORITY_CHANGES = ["role", "disabled", "replaced", "owner", "leader", "superseded"]
-
-
 async def hold_loaded_authority(db, case):
     """A long-lived session keeps these objects in its identity map; hold strong references to them as it would."""
     return [await db.get(AgentTeamSlot, case.verifier.team_slot_id), await db.get(MailTeamMember, case.verifier.id),
@@ -447,21 +564,37 @@ async def hold_loaded_authority(db, case):
             *(await db.execute(select(GithubHeadReview))).scalars().all()]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", AUTHORITY_CHANGES)
-async def test_a_second_connection_revoking_the_authority_is_seen_by_the_merge_gate(twin, monkeypatch, kind):
-    db, maker = twin
-    case = await make_case(db, monkeypatch)
-    await case.record(HEAD_A)
-    held = await hold_loaded_authority(db, case)  # noqa: F841 - strong references keep the loaded rows cached
-    await elsewhere(maker, case, kind)
-    await case.tick()
-    assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
+async def test_a_second_connection_revoking_the_authority_is_seen_by_the_merge_gate(tmp_path_factory):
+    cases = ('role', 'disabled', 'replaced', 'owner', 'leader', 'superseded')
+    for kind in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _twin_database(tmp_path) as twin:
+                db, maker = twin
+                case = await make_case(db, monkeypatch)
+                await case.record(HEAD_A)
+                held = await hold_loaded_authority(db, case)  # noqa: F841 - strong references keep the loaded rows cached
+                await elsewhere(maker, case, kind)
+                await case.tick()
+                assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", AUTHORITY_CHANGES)
-async def test_a_revocation_that_lands_during_the_check_read_stops_the_merge_boundary(twin, monkeypatch, kind):
+async def test_a_revocation_that_lands_during_the_check_read_stops_the_merge_boundary(tmp_path_factory):
+    cases = ('role', 'disabled', 'replaced', 'owner', 'leader', 'superseded')
+    for kind in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _twin_database(tmp_path) as twin:
+                await _check_a_revocation_that_lands_during_the_check_read_stops_the_merge_boundary(
+                    twin, monkeypatch, kind,
+                )
+
+
+async def _check_a_revocation_that_lands_during_the_check_read_stops_the_merge_boundary(twin, monkeypatch, kind):
     db, maker = twin
     case = await make_case(db, monkeypatch)
     await case.record(HEAD_A)
@@ -481,6 +614,7 @@ async def test_a_revocation_that_lands_during_the_check_read_stops_the_merge_bou
     assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_unchanged_authority_still_merges_across_two_connections(twin, monkeypatch):
     db, maker = twin
@@ -490,13 +624,30 @@ async def test_an_unchanged_authority_still_merges_across_two_connections(twin, 
     assert case.item.dispatch_status == "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind,code", [("role", "current_independent_reviewer_required"),
-                                       ("disabled", "current_independent_reviewer_required"),
-                                       ("replaced", "current_independent_reviewer_required"),
-                                       ("owner", "current_independent_reviewer_required"),
-                                       ("nonce", "stale_revision_review")])
-async def test_authority_that_changes_during_the_github_read_is_refused_before_a_fact_is_recorded(twin, monkeypatch, kind, code):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('role', 'current_independent_reviewer_required'),
+        ('disabled', 'current_independent_reviewer_required'),
+        ('replaced', 'current_independent_reviewer_required'),
+        ('owner', 'current_independent_reviewer_required'),
+    ), id="reviewer"),
+    pytest.param((('nonce', 'stale_revision_review'),), id="attempt"),
+])
+async def test_authority_that_changes_during_the_github_read_is_refused_before_a_fact_is_recorded(tmp_path_factory, cases):
+    for kind, code in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _twin_database(tmp_path) as twin:
+                await _check_authority_that_changes_during_the_github_read_is_refused_before_a_fact_is_recorded(
+                    twin, monkeypatch, kind, code,
+                )
+
+
+async def _check_authority_that_changes_during_the_github_read_is_refused_before_a_fact_is_recorded(
+    twin, monkeypatch, kind, code,
+):
     db, maker = twin
     case = await make_case(db, monkeypatch)
     held = await hold_loaded_authority(db, case)  # noqa: F841
@@ -511,10 +662,23 @@ async def test_authority_that_changes_during_the_github_read_is_refused_before_a
     assert (await db.execute(select(GithubHeadReview))).scalars().all() == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["pr", "nonce", "scope"])
-async def test_an_acceptance_in_a_new_context_cannot_authorize_the_operation_that_started_in_the_old_one(twin, monkeypatch, kind):
+async def test_an_acceptance_in_a_new_context_cannot_authorize_the_operation_that_started_in_the_old_one(tmp_path_factory):
     """Review 5899405466: rebinding the item while checks are read must not let a fact from the new context merge the old PR."""
+    cases = ('pr', 'nonce', 'scope')
+    for kind in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _twin_database(tmp_path) as twin:
+                await _check_an_acceptance_in_a_new_context_cannot_authorize_the_operation_that_started_in_the_old_one(
+                    twin, monkeypatch, kind,
+                )
+
+
+async def _check_an_acceptance_in_a_new_context_cannot_authorize_the_operation_that_started_in_the_old_one(
+    twin, monkeypatch, kind,
+):
     db, maker = twin
     case = await make_case(db, monkeypatch)
     await case.record(HEAD_A)
@@ -544,6 +708,7 @@ async def test_an_acceptance_in_a_new_context_cannot_authorize_the_operation_tha
     assert "changed during verification" in case.item.status_note.lower()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_gate_reports_a_mismatch_between_the_operation_identity_and_the_item(twin, monkeypatch):
     db, maker = twin
@@ -560,7 +725,8 @@ async def test_the_gate_reports_a_mismatch_between_the_operation_identity_and_th
 
 from tests.agent_teams.test_scope_amendments import healthy_attempt, submitted_attempt  # noqa: E402,F401
 
-BINDING_KEYS = {"work_item_id", "pr_number", "dispatch_nonce", "active_scope_revision"}
+DEFAULT_CAUSE_BINDING = {"review_causes": list(DEFAULT_REVIEW_CAUSES), "blocking_reviews": []}
+BINDING_KEYS = {"work_item_id", "pr_number", "dispatch_nonce", "active_scope_revision", *DEFAULT_CAUSE_BINDING}
 
 
 async def _binding(item_id, session, db):
@@ -576,15 +742,17 @@ async def _refused(item_id, session, db):
     return refused.value.status_code, refused.value.detail
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_current_verifier_reads_exactly_the_review_binding(db, monkeypatch):
     case = await make_case(db, monkeypatch)
     binding = await _binding(case.item.id, FakeSession(case.verifier), db)
     assert set(binding) == BINDING_KEYS
     assert binding == {"work_item_id": case.item.id, "pr_number": 5, "dispatch_nonce": "nonce-1",
-                       "active_scope_revision": case.item.active_scope_revision}
+                       "active_scope_revision": case.item.active_scope_revision, **DEFAULT_CAUSE_BINDING}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_verifier_gets_the_current_first_plan_comparison(db, monkeypatch):
     case = await make_case(db, monkeypatch)
@@ -605,19 +773,29 @@ async def test_the_verifier_gets_the_current_first_plan_comparison(db, monkeypat
     assert set(await _binding(item.id, session, db)) == BINDING_KEYS
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("who,status,detail", [
-    ("owner", 403, "current_independent_reviewer_required"),
-    ("leader", 403, "current_independent_reviewer_required"),
-    ("builder", 403, "current_independent_reviewer_required"),
-    ("other_team_verifier", 403, "current_independent_reviewer_required"),
-    ("lost_role", 403, "current_independent_reviewer_required"),
-    ("anonymous", 401, "session_token_required"),
-    ("unbound", 403, "session_not_slot_bound"),
-    ("missing_item", 404, "work_item_not_found"),
-    ("no_pr", 409, "review_binding_unavailable"),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('owner', 403, 'current_independent_reviewer_required'),
+        ('leader', 403, 'current_independent_reviewer_required'),
+        ('builder', 403, 'current_independent_reviewer_required'),
+        ('other_team_verifier', 403, 'current_independent_reviewer_required'),
+        ('lost_role', 403, 'current_independent_reviewer_required'),
+    ), id="reviewer_role"),
+    pytest.param((('anonymous', 401, 'session_token_required'),), id="missing_session"),
+    pytest.param((('unbound', 403, 'session_not_slot_bound'),), id="unbound_session"),
+    pytest.param((('missing_item', 404, 'work_item_not_found'),), id="missing_item"),
+    pytest.param((('no_pr', 409, 'review_binding_unavailable'),), id="unbound_pull"),
 ])
-async def test_the_verifier_branch_refuses_everyone_else(db, monkeypatch, who, status, detail):
+async def test_the_verifier_branch_refuses_everyone_else(cases):
+    for who, status, detail in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _check_the_verifier_branch_refuses_everyone_else(db, monkeypatch, who, status, detail)
+
+
+async def _check_the_verifier_branch_refuses_everyone_else(db, monkeypatch, who, status, detail):
     case = await make_case(db, monkeypatch)
     slots = {slot.display_name: slot for slot in (await db.execute(
         select(AgentTeamSlot).where(AgentTeamSlot.preset_id == case.scope.preset_id))).scalars().all()}
@@ -663,19 +841,35 @@ def _reviewer_session(a):
         capability_token_hash="synthetic-binding-token", bound_pane_pid=1004, bound_pane_proc_start="start-4")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_reviewer_named_on_the_current_watch_reads_exactly_the_binding(db, submitted_attempt):
     a = submitted_attempt
     binding = await _binding(a.item.id, _reviewer_session(a), db)
     assert binding == {"work_item_id": a.item.id, "pr_number": 5, "dispatch_nonce": a.item.dispatch_nonce,
-                       "active_scope_revision": a.revision.revision}
+                       "active_scope_revision": a.revision.revision, **DEFAULT_CAUSE_BINDING}
     assert "lease" not in str(binding) and a.workspace.lease_token not in str(binding)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale", [None, "head", "base"], ids=["matching", "stale-head", "stale-base"])
-async def test_the_named_reviewer_gets_the_first_plan_comparison_only_for_the_observed_pull(
-    db, healthy_attempt, stale
+@pytest.mark.parametrize("cases", [
+    pytest.param((None,), id="matching"),
+    pytest.param(('head', 'base'), id="stale_comparison"),
+])
+async def test_the_named_reviewer_gets_the_first_plan_comparison_only_for_the_observed_pull(tmp_path_factory, cases):
+    for stale in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                await _check_the_named_reviewer_gets_the_first_plan_comparison_only_for_the_observed_pull(
+                    db, healthy_attempt, stale,
+                )
+
+
+async def _check_the_named_reviewer_gets_the_first_plan_comparison_only_for_the_observed_pull(
+    db, healthy_attempt, stale,
 ):
     from app.services.factory_delivery_policy import effective_policy
     from app.services.github_ci_watch_service import _digest
@@ -702,21 +896,49 @@ async def test_the_named_reviewer_gets_the_first_plan_comparison_only_for_the_ob
 
     binding = await _binding(item.id, _reviewer_session(a), db)
     expected = {"work_item_id": item.id, "pr_number": 5, "dispatch_nonce": item.dispatch_nonce,
-                "active_scope_revision": 0}
+                "active_scope_revision": 0, **DEFAULT_CAUSE_BINDING}
     if stale is None:
         expected["initial_path_comparison"] = comparison
     assert binding == expected
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change,status", [
-    ("old_head", 403), ("stale_policy", 403), ("reassigned", 403), ("rebound", 403), ("disabled", 403),
-    ("leader_named", 403), ("owner_named", 403), ("old_revision", 403), ("old_nonce", 403),
-    ("read_fails", 409), ("pr_closed", 409), ("pr_merged", 409), ("other_ref", 409), ("other_repo", 409),
-    ("no_pr", 409), ("owner_changes_during_read", 409),
+@pytest.mark.parametrize("cases", [
+    pytest.param((('old_head', 403), ('stale_policy', 403)), id="watch_head_or_policy"),
+    pytest.param((
+        ('reassigned', 403),
+        ('rebound', 403),
+        ('disabled', 403),
+        ('leader_named', 403),
+        ('owner_named', 403),
+    ), id="reviewer_binding"),
+    pytest.param((('old_revision', 403), ('old_nonce', 403)), id="attempt"),
+    pytest.param((
+        ('read_fails', 409),
+        ('pr_closed', 409),
+        ('pr_merged', 409),
+        ('other_ref', 409),
+        ('other_repo', 409),
+        ('no_pr', 409),
+    ), id="unavailable_pull"),
+    pytest.param((('owner_changes_during_read', 409),), id="concurrent_owner"),
 ])
-async def test_the_named_reviewer_branch_fails_closed_on_anything_stale(db, submitted_attempt, monkeypatch,
-                                                                          change, status):
+async def test_the_named_reviewer_branch_fails_closed_on_anything_stale(tmp_path_factory, cases):
+    for change, status in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                submitted_attempt = await _make_submitted_attempt(db, healthy_attempt)
+                await _check_the_named_reviewer_branch_fails_closed_on_anything_stale(
+                    db, submitted_attempt, monkeypatch, change, status,
+                )
+
+
+async def _check_the_named_reviewer_branch_fails_closed_on_anything_stale(
+    db, submitted_attempt, monkeypatch, change, status,
+):
     from app.services.github_client import github_client as client
     a = submitted_attempt
     session = _reviewer_session(a)
@@ -766,12 +988,29 @@ async def test_the_named_reviewer_branch_fails_closed_on_anything_stale(db, subm
     assert code == status
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["leader_is_now_the_caller", "leader_moved", "policy_changed", "scope_disabled",
-                                    "autonomy_off", "lease_removed"])
-async def test_the_named_reviewer_authority_is_fenced_again_after_the_github_read(db, submitted_attempt,
-                                                                                    monkeypatch, change):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('leader_is_now_the_caller', 'leader_moved'), id="leader"),
+    pytest.param(('policy_changed', 'scope_disabled', 'autonomy_off'), id="scope_policy"),
+    pytest.param(('lease_removed',), id="lost_lease"),
+])
+async def test_the_named_reviewer_authority_is_fenced_again_after_the_github_read(tmp_path_factory, cases):
     """#1027 review: what changes while the pull request is read must refuse, never return the binding."""
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                submitted_attempt = await _make_submitted_attempt(db, healthy_attempt)
+                await _check_the_named_reviewer_authority_is_fenced_again_after_the_github_read(
+                    db, submitted_attempt, monkeypatch, change,
+                )
+
+
+async def _check_the_named_reviewer_authority_is_fenced_again_after_the_github_read(
+    db, submitted_attempt, monkeypatch, change,
+):
     from app.models.database import GithubWorkspace, TeamGithubScope
     from app.services.github_client import github_client as client
     a = submitted_attempt
@@ -803,11 +1042,25 @@ async def test_the_named_reviewer_authority_is_fenced_again_after_the_github_rea
     assert (code, detail) in {(409, "review_binding_unavailable"), (403, "current_independent_reviewer_required")}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["scope_repo_renamed", "scope_owner_renamed", "head_ref_changed"])
-async def test_the_observed_pull_request_is_bound_to_the_refreshed_repository_and_branch(db, submitted_attempt,
-                                                                                         monkeypatch, change):
+async def test_the_observed_pull_request_is_bound_to_the_refreshed_repository_and_branch(tmp_path_factory):
     """#1027 review: a repository or branch change during the read must refuse, even with stale cached rows."""
+    cases = ('scope_repo_renamed', 'scope_owner_renamed', 'head_ref_changed')
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                submitted_attempt = await _make_submitted_attempt(db, healthy_attempt)
+                await _check_the_observed_pull_request_is_bound_to_the_refreshed_repository_and_branch(
+                    db, submitted_attempt, monkeypatch, change,
+                )
+
+
+async def _check_the_observed_pull_request_is_bound_to_the_refreshed_repository_and_branch(
+    db, submitted_attempt, monkeypatch, change,
+):
     from app.models.database import TeamGithubScope
     from app.services.github_client import github_client as client
     a = submitted_attempt

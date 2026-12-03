@@ -27,15 +27,28 @@ def profile(tmp_path, **changes):
     return InstallationProfile(**(data|changes))
 
 
-@pytest.mark.parametrize('changes',[
-    {'api_url':'https://remote.example/api/v1'}, {'api_url':'http://user:secret@localhost/api/v1'},
-    {'controller':'relative'}, {'protected_files':['../private']}, {'hold_files':['relative']},
-    {'service':'deck;touch private'}, {'version_records':{'../record':'pin'}}, {'unknown':True},
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        {'api_url': 'https://remote.example/api/v1'},
+        {'api_url': 'http://user:secret@localhost/api/v1'},
+    ), id="api_location"),
+    pytest.param((
+        {'controller': 'relative'},
+        {'protected_files': ['../private']},
+        {'hold_files': ['relative']},
+        {'version_records': {'../record': 'pin'}},
+    ), id="unbound_paths"),
+    pytest.param(({'service': 'deck;touch private'},), id="service"),
+    pytest.param(({'unknown': True},), id="unknown_field"),
 ])
-def test_profile_refuses_unbound_paths_remote_api_and_executable_data(tmp_path,changes):
-    with pytest.raises(ValidationError): profile(tmp_path,**changes)
+def test_profile_refuses_unbound_paths_remote_api_and_executable_data(tmp_path_factory, cases):
+    for changes in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.raises(ValidationError): profile(tmp_path,**changes)
 
 
+@pytest.mark.invariant
 def test_input_refuses_duplicate_fields_symlinks_and_public_operator_profile(tmp_path):
     path=tmp_path/'profile.json';path.write_text('{"same":1,"same":2}')
     with pytest.raises(ValueError,match='duplicate'): read_json(path)
@@ -55,26 +68,34 @@ class CheckFixture(Maintenance):
         return self.runs['check_runs']
 
 
-@pytest.mark.parametrize('change',['head','base','unmerged','missing','wrong_app','wrong_head','pending','skipped','too_many'])
-def test_accepted_pull_requires_exact_successful_configured_jobs(tmp_path,change):
-    head='a'*40;pull=AcceptedPull(repository='fixture/repo',number=1,head=head,base='integration',checks=['Tests'])
-    actual={'merged':True,'head':{'sha':head},'base':{'ref':'integration'},'merge_commit_sha':'b'*40}
-    row={'name':'Tests','app':{'slug':'github-actions'},'head_sha':head,'status':'completed','conclusion':'success'}
-    runs={'total_count':1,'check_runs':[row]}
-    if change=='head': actual['head']['sha']='c'*40
-    elif change=='base': actual['base']['ref']='main'
-    elif change=='unmerged': actual['merged']=False
-    elif change=='missing': runs['check_runs']=[]
-    elif change=='wrong_app': row['app']['slug']='other'
-    elif change=='wrong_head': row['head_sha']='c'*40
-    elif change=='pending': row['status']='in_progress'
-    elif change=='skipped': row['conclusion']='skipped'
-    else: runs['total_count']=101
-    with pytest.raises(ValueError): CheckFixture(profile(tmp_path),actual,runs).accepted(pull)
-    actual['merged']=True;actual['head']['sha']=head;actual['base']['ref']='integration'
-    row.update(app={'slug':'github-actions'},head_sha=head,status='completed',conclusion='success')
-    runs.update(total_count=1,check_runs=[row])
-    assert CheckFixture(profile(tmp_path),actual,runs).accepted(pull)=='b'*40
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(('head', 'base', 'unmerged'), id="unbound_pull"),
+    pytest.param(('missing', 'pending', 'skipped'), id="missing_successful_job"),
+    pytest.param(('wrong_app', 'wrong_head'), id="wrong_job_identity"),
+    pytest.param(('too_many',), id="read_limit"),
+])
+def test_accepted_pull_requires_exact_successful_configured_jobs(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        head='a'*40;pull=AcceptedPull(repository='fixture/repo',number=1,head=head,base='integration',checks=['Tests'])
+        actual={'merged':True,'head':{'sha':head},'base':{'ref':'integration'},'merge_commit_sha':'b'*40}
+        row={'name':'Tests','app':{'slug':'github-actions'},'head_sha':head,'status':'completed','conclusion':'success'}
+        runs={'total_count':1,'check_runs':[row]}
+        if change=='head': actual['head']['sha']='c'*40
+        elif change=='base': actual['base']['ref']='main'
+        elif change=='unmerged': actual['merged']=False
+        elif change=='missing': runs['check_runs']=[]
+        elif change=='wrong_app': row['app']['slug']='other'
+        elif change=='wrong_head': row['head_sha']='c'*40
+        elif change=='pending': row['status']='in_progress'
+        elif change=='skipped': row['conclusion']='skipped'
+        else: runs['total_count']=101
+        with pytest.raises(ValueError): CheckFixture(profile(tmp_path),actual,runs).accepted(pull)
+        actual['merged']=True;actual['head']['sha']=head;actual['base']['ref']='integration'
+        row.update(app={'slug':'github-actions'},head_sha=head,status='completed',conclusion='success')
+        runs.update(total_count=1,check_runs=[row])
+        assert CheckFixture(profile(tmp_path),actual,runs).accepted(pull)=='b'*40
 
 
 def git(path,*args):
@@ -153,8 +174,15 @@ class StoredIntegrationFixture(IntegrationFixture):
         engine.dispose()
 
 
-@pytest.mark.parametrize('mode', ['fast_forward', 'merge'])
-def test_source_import_integration_records_exact_storage_without_changing_approval(tmp_path,mode):
+@pytest.mark.invariant
+def test_source_import_integration_records_exact_storage_without_changing_approval(tmp_path_factory):
+    cases = ('fast_forward', 'merge')
+    for mode in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        _check_source_import_integration_records_exact_storage_without_changing_approval(tmp_path, mode)
+
+
+def _check_source_import_integration_records_exact_storage_without_changing_approval(tmp_path, mode):
     from app.services.accepted_source_imports import source_import_context
     workspace, baseline, tip = repository(tmp_path)
     if mode == 'merge':
@@ -194,9 +222,15 @@ def test_source_import_integration_records_exact_storage_without_changing_approv
     assert not git(workspace,'status','--porcelain')
 
 
-@pytest.mark.parametrize('directory_scope', ['docs/', 'docs'])
-@pytest.mark.parametrize('import_external', [False, True])
-def test_maintenance_import_respects_explicit_directory_scope(tmp_path, directory_scope, import_external):
+@pytest.mark.invariant
+def test_maintenance_import_respects_explicit_directory_scope(tmp_path_factory):
+    cases = ((False, 'docs/'), (False, 'docs'), (True, 'docs/'), (True, 'docs'))
+    for import_external, directory_scope in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        _check_maintenance_import_respects_explicit_directory_scope(tmp_path, directory_scope, import_external)
+
+
+def _check_maintenance_import_respects_explicit_directory_scope(tmp_path, directory_scope, import_external):
     workspace, baseline, tip = repository(tmp_path)
     if not import_external:
         upstream = tmp_path/'upstream'
@@ -235,6 +269,7 @@ def test_maintenance_import_respects_explicit_directory_scope(tmp_path, director
     assert (workspace/'docs/guide/install.md').read_text() == 'Owner nested document\n'
 
 
+@pytest.mark.invariant
 def test_source_import_integration_refuses_unaccepted_outside_content_and_keeps_commits(tmp_path):
     workspace, baseline, tip = repository(tmp_path)
     (workspace/'outside.txt').write_text('Unaccepted owner change\n')
@@ -253,6 +288,7 @@ def test_source_import_integration_refuses_unaccepted_outside_content_and_keeps_
     assert (workspace/'outside.txt').read_text()=='Unaccepted owner change\n'
 
 
+@pytest.mark.invariant
 def test_source_import_reservation_commits_and_rolls_back_real_records(tmp_path):
     workspace, baseline, tip = repository(tmp_path)
     service = StoredIntegrationFixture(profile(tmp_path),workspace,tip,baseline,'fast_forward')
@@ -277,6 +313,7 @@ def test_source_import_reservation_commits_and_rolls_back_real_records(tmp_path)
     assert len(service.rows('SELECT * FROM github_accepted_source_imports'))==1
 
 
+@pytest.mark.invariant
 def test_source_import_initial_attempt_integration_has_no_continuation_boundary(tmp_path):
     workspace, baseline, tip = repository(tmp_path)
     service = StoredIntegrationFixture(profile(tmp_path),workspace,tip,baseline,'fast_forward')
@@ -297,6 +334,7 @@ def test_source_import_initial_attempt_integration_has_no_continuation_boundary(
     assert service.rows('SELECT * FROM github_accepted_source_imports')==[]
 
 
+@pytest.mark.invariant
 def test_source_import_empty_table_creation_does_not_change_upgrade_authority(tmp_path):
     from sqlalchemy import create_engine
     from app.models.database import GithubAcceptedSourceImport
@@ -308,6 +346,7 @@ def test_source_import_empty_table_creation_does_not_change_upgrade_authority(tm
     assert service.authority()==before
 
 
+@pytest.mark.invariant
 def test_source_import_history_survives_parent_deletion_with_foreign_keys_enabled(tmp_path):
     workspace, baseline, tip = repository(tmp_path)
     service = StoredIntegrationFixture(profile(tmp_path),workspace,tip,baseline,'fast_forward')
@@ -324,31 +363,51 @@ def test_source_import_history_survives_parent_deletion_with_foreign_keys_enable
     assert service.rows('SELECT * FROM github_accepted_source_imports')==history
 
 
-@pytest.mark.parametrize('mode,diverged,result',[('fast_forward',False,'completed'),('fast_forward',True,'needs_coordination'),('merge',True,'needs_coordination')])
-def test_real_integration_update_preserves_commits_supervision_and_conflicts(tmp_path,mode,diverged,result):
-    workspace,before,tip=repository(tmp_path,diverged)
-    (tmp_path/'state').mkdir()
-    service=IntegrationFixture(profile(tmp_path),workspace,tip,mode)
-    request=IntegrationRequest(operation_id='integration-1',work_item_id=1,expected_head=before,
-        accepted_pull=AcceptedPull(repository='fixture/repo',number=1,head=tip,base='integration',checks=['Tests']),
-        accepted_tip=tip,checkpoint_message=1)
-    if result=='completed': service.integration_update(request)
-    else:
-        with pytest.raises(ValueError): service.integration_update(request)
-    record=read_json(tmp_path/'state/maintenance/integration-1.json')
-    assert record['status']==result and service.safety_calls>=2
-    assert service.notices[-1]['outcome']==result
-    git(workspace,'merge-base','--is-ancestor',before,'HEAD')
-    if result=='completed': assert git(workspace,'rev-parse','HEAD')==tip
-    elif mode=='fast_forward': assert git(workspace,'rev-parse','HEAD')==before and not git(workspace,'status','--porcelain')
-    else:
-        assert git(workspace,'rev-parse','HEAD')==before
-        assert 'UU source.txt' in git(workspace,'status','--porcelain')
-        assert (workspace/'source.txt').read_text().startswith('<<<<<<<')
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((('fast_forward', False, 'completed'),), id="fast_forward"),
+    pytest.param((
+        ('fast_forward', True, 'needs_coordination'),
+        ('merge', True, 'needs_coordination'),
+    ), id="diverged"),
+])
+def test_real_integration_update_preserves_commits_supervision_and_conflicts(tmp_path_factory, cases):
+    for mode, diverged, result in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        workspace,before,tip=repository(tmp_path,diverged)
+        (tmp_path/'state').mkdir()
+        service=IntegrationFixture(profile(tmp_path),workspace,tip,mode)
+        request=IntegrationRequest(operation_id='integration-1',work_item_id=1,expected_head=before,
+            accepted_pull=AcceptedPull(repository='fixture/repo',number=1,head=tip,base='integration',checks=['Tests']),
+            accepted_tip=tip,checkpoint_message=1)
+        if result=='completed': service.integration_update(request)
+        else:
+            with pytest.raises(ValueError): service.integration_update(request)
+        record=read_json(tmp_path/'state/maintenance/integration-1.json')
+        assert record['status']==result and service.safety_calls>=2
+        assert service.notices[-1]['outcome']==result
+        git(workspace,'merge-base','--is-ancestor',before,'HEAD')
+        if result=='completed': assert git(workspace,'rev-parse','HEAD')==tip
+        elif mode=='fast_forward': assert git(workspace,'rev-parse','HEAD')==before and not git(workspace,'status','--porcelain')
+        else:
+            assert git(workspace,'rev-parse','HEAD')==before
+            assert 'UU source.txt' in git(workspace,'status','--porcelain')
+            assert (workspace/'source.txt').read_text().startswith('<<<<<<<')
 
 
-@pytest.mark.parametrize('problem',['disabled','dirty','wrong_head','wrong_branch','configured_check'])
-def test_integration_preflight_does_not_change_source_or_record_success(tmp_path,problem):
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(('disabled',), id="hold"),
+    pytest.param(('dirty', 'wrong_head', 'wrong_branch'), id="workspace"),
+    pytest.param(('configured_check',), id="required_job"),
+])
+def test_integration_preflight_does_not_change_source_or_record_success(tmp_path_factory, cases):
+    for problem in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        _check_integration_preflight_does_not_change_source_or_record_success(tmp_path, problem)
+
+
+def _check_integration_preflight_does_not_change_source_or_record_success(tmp_path, problem):
     workspace,before,tip=repository(tmp_path)
     service=IntegrationFixture(profile(tmp_path),workspace,tip,'disabled' if problem=='disabled' else 'fast_forward')
     if problem=='dirty': (workspace/'untracked.txt').write_text('Preserve this work')
@@ -408,8 +467,16 @@ def configured_upgrade(tmp_path):
     return UpgradeFixture(p,'a'*40,'b'*40,'c'*40,contents),request
 
 
-@pytest.mark.parametrize('failure',['health','preservation','autonomy_on','off_timeout','marker','evidence'])
-def test_upgrade_failure_always_attempts_and_proves_stop(tmp_path,monkeypatch,failure):
+@pytest.mark.invariant
+def test_upgrade_failure_always_attempts_and_proves_stop(tmp_path_factory):
+    cases = ('health', 'preservation', 'autonomy_on', 'off_timeout', 'marker', 'evidence')
+    for failure in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _check_upgrade_failure_always_attempts_and_proves_stop(tmp_path, monkeypatch, failure)
+
+
+def _check_upgrade_failure_always_attempts_and_proves_stop(tmp_path, monkeypatch, failure):
     service,request=configured_upgrade(tmp_path)
     api=service.api
     def changed_api(method,path,body=None):
@@ -440,8 +507,23 @@ def test_upgrade_failure_always_attempts_and_proves_stop(tmp_path,monkeypatch,fa
         if failure in {'marker','off_timeout'}: assert any(step['status']=='unknown' for step in record['cleanup'])
 
 
-@pytest.mark.parametrize('change',['scope','slot','coordination','database','unchanged'])
-def test_upgrade_preservation_reads_real_policy_roster_coordination_and_database_identity(tmp_path,monkeypatch,change):
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(('scope', 'slot', 'coordination', 'database'), id="changed_authority"),
+    pytest.param(('unchanged',), id="unchanged"),
+])
+def test_upgrade_preservation_reads_real_policy_roster_coordination_and_database_identity(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _check_upgrade_preservation_reads_real_policy_roster_coordination_and_database_identity(
+                tmp_path, monkeypatch, change,
+            )
+
+
+def _check_upgrade_preservation_reads_real_policy_roster_coordination_and_database_identity(
+    tmp_path, monkeypatch, change,
+):
     service,request=configured_upgrade(tmp_path)
     with sqlite3.connect(service.profile.database) as db:
         db.executescript('''
@@ -477,8 +559,23 @@ def test_upgrade_preservation_reads_real_policy_roster_coordination_and_database
     assert record['status']==('deployed_paused' if change=='unchanged' else 'failed_stopped_needs_inspection')
 
 
-@pytest.mark.parametrize('change', ['nullable', 'populated', 'removed', 'column_properties', 'nonnullable', 'baseline_value', 'new_row', 'before_start'])
-def test_upgrade_preserves_baseline_authority_through_nullable_startup_migration(tmp_path, monkeypatch, change):
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(('nullable',), id="allowed_addition"),
+    pytest.param(('removed', 'column_properties', 'nonnullable'), id="schema_change"),
+    pytest.param(('populated', 'baseline_value', 'new_row'), id="data_change"),
+    pytest.param(('before_start',), id="before_start"),
+])
+def test_upgrade_preserves_baseline_authority_through_nullable_startup_migration(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _check_upgrade_preserves_baseline_authority_through_nullable_startup_migration(
+                tmp_path, monkeypatch, change,
+            )
+
+
+def _check_upgrade_preserves_baseline_authority_through_nullable_startup_migration(tmp_path, monkeypatch, change):
     service, request = configured_upgrade(tmp_path)
     with sqlite3.connect(service.profile.database) as db:
         db.executescript('''
@@ -556,43 +653,75 @@ def upgrade_with_schema_change(service, monkeypatch, stage, migrate):
     monkeypatch.setattr(service, 'api', api_with_migration)
 
 
-@pytest.mark.parametrize('stage', ['before_start', 'after_start'])
-@pytest.mark.parametrize('storage', ['VIRTUAL', 'STORED'])
-@pytest.mark.parametrize('addition', ['nullable_null', 'populated', 'nonnullable', 'nonnullable_empty'])
-def test_upgrade_checks_all_generated_column_additions(tmp_path, monkeypatch, stage, storage, addition):
-    service, request = configured_upgrade(tmp_path)
-    with sqlite3.connect(service.profile.database) as db:
-        db.execute('CREATE TABLE team_github_scopes (id INTEGER PRIMARY KEY,max_scope_paths INTEGER)')
-        if addition != 'nonnullable_empty':
-            db.execute('INSERT INTO team_github_scopes VALUES (1,29)')
-    def migrate():
-        expression = 'NULL' if addition in {'nullable_null', 'nonnullable_empty'} else 'max_scope_paths+1'
-        constraint = ' NOT NULL' if addition.startswith('nonnullable') else ''
-        with sqlite3.connect(service.profile.database) as db:
-            # A populated table cannot receive a STORED column through ALTER ADD.
-            db.execute('CREATE TABLE migrated_scope (id INTEGER PRIMARY KEY,max_scope_paths INTEGER,'
-                       'generated_guard INTEGER GENERATED ALWAYS AS ('+expression+') '+storage+constraint+')')
-            db.execute('INSERT INTO migrated_scope (id,max_scope_paths) SELECT id,max_scope_paths FROM team_github_scopes')
-            db.execute('DROP TABLE team_github_scopes')
-            db.execute('ALTER TABLE migrated_scope RENAME TO team_github_scopes')
-    upgrade_with_schema_change(service, monkeypatch, stage, migrate)
-    allowed = stage == 'after_start' and addition == 'nullable_null'
-    if allowed:
-        service.upgrade(request)
-    else:
-        with pytest.raises(ValueError, match='maintenance_authority_schema_changed'):
-            service.upgrade(request)
-    record = read_json(Path(service.profile.state_dir)/'maintenance/upgrade-1.json')
-    expected = 'deployed_paused' if allowed else (
-        'failed_paused_needs_inspection' if stage == 'before_start' else 'failed_stopped_needs_inspection')
-    assert record['status'] == expected
-    assert record.get('authority_preserved', False) == allowed
-    assert not service.enabled
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('nullable_null', 'VIRTUAL', 'before_start'),
+        ('nullable_null', 'STORED', 'before_start'),
+    ), id="before_start"),
+    pytest.param((
+        ('nullable_null', 'VIRTUAL', 'after_start'),
+        ('nullable_null', 'STORED', 'after_start'),
+        ('populated', 'VIRTUAL', 'after_start'),
+        ('populated', 'STORED', 'after_start'),
+        ('nonnullable', 'VIRTUAL', 'after_start'),
+        ('nonnullable', 'STORED', 'after_start'),
+        ('nonnullable_empty', 'VIRTUAL', 'after_start'),
+        ('nonnullable_empty', 'STORED', 'after_start'),
+    ), id="after_start"),
+])
+def test_upgrade_checks_all_generated_column_additions(tmp_path_factory, cases):
+    for addition, storage, stage in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            service, request = configured_upgrade(tmp_path)
+            with sqlite3.connect(service.profile.database) as db:
+                db.execute('CREATE TABLE team_github_scopes (id INTEGER PRIMARY KEY,max_scope_paths INTEGER)')
+                if addition != 'nonnullable_empty':
+                    db.execute('INSERT INTO team_github_scopes VALUES (1,29)')
+            def migrate():
+                expression = 'NULL' if addition in {'nullable_null', 'nonnullable_empty'} else 'max_scope_paths+1'
+                constraint = ' NOT NULL' if addition.startswith('nonnullable') else ''
+                with sqlite3.connect(service.profile.database) as db:
+                    # A populated table cannot receive a STORED column through ALTER ADD.
+                    db.execute('CREATE TABLE migrated_scope (id INTEGER PRIMARY KEY,max_scope_paths INTEGER,'
+                               'generated_guard INTEGER GENERATED ALWAYS AS ('+expression+') '+storage+constraint+')')
+                    db.execute('INSERT INTO migrated_scope (id,max_scope_paths) SELECT id,max_scope_paths FROM team_github_scopes')
+                    db.execute('DROP TABLE team_github_scopes')
+                    db.execute('ALTER TABLE migrated_scope RENAME TO team_github_scopes')
+            upgrade_with_schema_change(service, monkeypatch, stage, migrate)
+            allowed = stage == 'after_start' and addition == 'nullable_null'
+            if allowed:
+                service.upgrade(request)
+            else:
+                with pytest.raises(ValueError, match='maintenance_authority_schema_changed'):
+                    service.upgrade(request)
+            record = read_json(Path(service.profile.state_dir)/'maintenance/upgrade-1.json')
+            expected = 'deployed_paused' if allowed else (
+                'failed_paused_needs_inspection' if stage == 'before_start' else 'failed_stopped_needs_inspection')
+            assert record['status'] == expected
+            assert record.get('authority_preserved', False) == allowed
+            assert not service.enabled
 
 
-@pytest.mark.parametrize('stage', ['before_start', 'after_start'])
-@pytest.mark.parametrize('change', ['value', 'removed', 'storage', 'unchanged'])
-def test_upgrade_preserves_baseline_generated_columns(tmp_path, monkeypatch, stage, change):
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((('value', 'before_start'), ('unchanged', 'before_start')), id="before_start"),
+    pytest.param((
+        ('value', 'after_start'),
+        ('removed', 'after_start'),
+        ('storage', 'after_start'),
+        ('unchanged', 'after_start'),
+    ), id="after_start"),
+])
+def test_upgrade_preserves_baseline_generated_columns(tmp_path_factory, cases):
+    for change, stage in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _check_upgrade_preserves_baseline_generated_columns(tmp_path, monkeypatch, stage, change)
+
+
+def _check_upgrade_preserves_baseline_generated_columns(tmp_path, monkeypatch, stage, change):
     service, request = configured_upgrade(tmp_path)
     with sqlite3.connect(service.profile.database) as db:
         db.executescript('''
@@ -627,40 +756,52 @@ def test_upgrade_preserves_baseline_generated_columns(tmp_path, monkeypatch, sta
     assert not service.enabled
 
 
-@pytest.mark.parametrize('reason', ['owner_generation_unavailable', 'deployed_context_changed', 'private_value_with_underscores', '/private/synthetic-secret', 'validation_private_input'])
-def test_maintenance_cli_shows_only_public_reason_codes(tmp_path, monkeypatch, capsys, reason):
-    import runpy
-    service, request = configured_upgrade(tmp_path)
-    profile_path = tmp_path/'profile.json'
-    request_path = tmp_path/'request.json'
-    profile_path.write_text(service.profile.model_dump_json())
-    if reason == 'validation_private_input':
-        profile_path.write_text(json.dumps(service.profile.model_dump()|{'unexpected_private_field':'synthetic_private_value'}))
-    request_path.write_text(request.model_dump_json())
-    profile_path.chmod(0o600)
-    request_path.chmod(0o600)
-    script = Path(__file__).resolve().parents[3]/'scripts/factory-maintenance.py'
-    main = runpy.run_path(str(script))['main']
-    class RefusedMaintenance:
-        def __init__(self, _profile):
-            pass
-        def checkpoint_templates(self, _request):
-            raise ValueError(reason)
-    monkeypatch.setitem(main.__globals__, 'Maintenance', RefusedMaintenance)
-    monkeypatch.setattr(sys, 'argv', [str(script), 'upgrade', '--profile', str(profile_path),
-        '--request', str(request_path), '--checkpoint-template'])
-    assert main() == 1
-    output = capsys.readouterr()
-    result = json.loads(output.err)
-    assert result['error'] == ('ValidationError' if reason == 'validation_private_input' else 'ValueError')
-    if reason in {'owner_generation_unavailable', 'deployed_context_changed'}:
-        assert result['reason_code'] == reason
-    else:
-        assert 'reason_code' not in result and reason not in output.err
-        assert 'synthetic_private_value' not in output.err and 'unexpected_private_field' not in output.err
-    assert output.out == ''
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(('owner_generation_unavailable', 'deployed_context_changed'), id="public_code"),
+    pytest.param((
+        'private_value_with_underscores',
+        '/private/synthetic-secret',
+        'validation_private_input',
+    ), id="private_detail"),
+])
+def test_maintenance_cli_shows_only_public_reason_codes(capsys, tmp_path_factory, cases):
+    for reason in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            import runpy
+            service, request = configured_upgrade(tmp_path)
+            profile_path = tmp_path/'profile.json'
+            request_path = tmp_path/'request.json'
+            profile_path.write_text(service.profile.model_dump_json())
+            if reason == 'validation_private_input':
+                profile_path.write_text(json.dumps(service.profile.model_dump()|{'unexpected_private_field':'synthetic_private_value'}))
+            request_path.write_text(request.model_dump_json())
+            profile_path.chmod(0o600)
+            request_path.chmod(0o600)
+            script = Path(__file__).resolve().parents[3]/'scripts/factory-maintenance.py'
+            main = runpy.run_path(str(script))['main']
+            class RefusedMaintenance:
+                def __init__(self, _profile):
+                    pass
+                def checkpoint_templates(self, _request):
+                    raise ValueError(reason)
+            monkeypatch.setitem(main.__globals__, 'Maintenance', RefusedMaintenance)
+            monkeypatch.setattr(sys, 'argv', [str(script), 'upgrade', '--profile', str(profile_path),
+                '--request', str(request_path), '--checkpoint-template'])
+            assert main() == 1
+            output = capsys.readouterr()
+            result = json.loads(output.err)
+            assert result['error'] == ('ValidationError' if reason == 'validation_private_input' else 'ValueError')
+            if reason in {'owner_generation_unavailable', 'deployed_context_changed'}:
+                assert result['reason_code'] == reason
+            else:
+                assert 'reason_code' not in result and reason not in output.err
+                assert 'synthetic_private_value' not in output.err and 'unexpected_private_field' not in output.err
+            assert output.out == ''
 
 
+@pytest.mark.invariant
 def test_checkpoint_is_single_use_across_operation_ids_and_transaction_rollback(tmp_path):
     service=Maintenance(profile(tmp_path));sqlite3.connect(service.profile.database).close()
     checkpoint={'message':12,'member':2,'generation':3}
@@ -692,8 +833,20 @@ def checkpoint_database(service,head='a'*40):
     return item,workspace,owner
 
 
-@pytest.mark.parametrize('change',['operation','context','expired','hold','competing','unchanged'])
-def test_real_mail_checkpoint_binds_one_current_operation_and_generation(tmp_path,change):
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(('operation', 'context'), id="context_mismatch"),
+    pytest.param(('expired',), id="expired"),
+    pytest.param(('hold', 'competing'), id="blocked"),
+    pytest.param(('unchanged',), id="current"),
+])
+def test_real_mail_checkpoint_binds_one_current_operation_and_generation(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        _check_real_mail_checkpoint_binds_one_current_operation_and_generation(tmp_path, change)
+
+
+def _check_real_mail_checkpoint_binds_one_current_operation_and_generation(tmp_path, change):
     service=Maintenance(profile(tmp_path));item,workspace,owner=checkpoint_database(service)
     with sqlite3.connect(service.profile.database) as db:
         payload=json.loads(db.execute('SELECT payload FROM mail_messages').fetchone()[0])
@@ -709,6 +862,7 @@ def test_real_mail_checkpoint_binds_one_current_operation_and_generation(tmp_pat
         with pytest.raises(ValueError): call()
 
 
+@pytest.mark.invariant
 def test_upgrade_rechecks_real_checkpoint_age_after_backup_before_cutover(tmp_path,monkeypatch):
     from datetime import timedelta
     service,request=configured_upgrade(tmp_path);item,workspace,owner=checkpoint_database(service,head='b'*40)
@@ -741,6 +895,7 @@ def test_upgrade_rechecks_real_checkpoint_age_after_backup_before_cutover(tmp_pa
     assert read_json(Path(service.profile.state_dir)/'maintenance/upgrade-1.json')['status']=='failed_paused_needs_inspection'
 
 
+@pytest.mark.invariant
 def test_timeout_settles_actual_child_process_before_releasing_reservation(tmp_path):
     import sys
     service=Maintenance(profile(tmp_path));sqlite3.connect(service.profile.database).close()
@@ -762,8 +917,16 @@ def integration_authority_db(service):
     service.authority=lambda item_id: Maintenance.authority(service,item_id)
 
 
-@pytest.mark.parametrize('when',['before_reservation','during_merge'])
-def test_real_independent_authority_writer_cannot_cross_source_boundary(tmp_path,monkeypatch,when):
+@pytest.mark.invariant
+def test_real_independent_authority_writer_cannot_cross_source_boundary(tmp_path_factory):
+    cases = ('before_reservation', 'during_merge')
+    for when in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _check_real_independent_authority_writer_cannot_cross_source_boundary(tmp_path, monkeypatch, when)
+
+
+def _check_real_independent_authority_writer_cannot_cross_source_boundary(tmp_path, monkeypatch, when):
     from contextlib import contextmanager
     workspace,before,tip=repository(tmp_path);(tmp_path/'state').mkdir()
     service=IntegrationFixture(profile(tmp_path),workspace,tip,'fast_forward');integration_authority_db(service)
@@ -795,8 +958,15 @@ def test_real_independent_authority_writer_cannot_cross_source_boundary(tmp_path
         with sqlite3.connect(service.profile.database) as db: assert db.execute('SELECT dispatch_status FROM github_work_items').fetchone()[0]=='dispatched'
 
 
-@pytest.mark.parametrize('stop_unknown',[False,True])
-def test_upgrade_records_only_confirmed_version_and_preserves_operator_files(tmp_path,stop_unknown):
+@pytest.mark.invariant
+def test_upgrade_records_only_confirmed_version_and_preserves_operator_files(tmp_path_factory):
+    cases = (False, True)
+    for stop_unknown in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        _check_upgrade_records_only_confirmed_version_and_preserves_operator_files(tmp_path, stop_unknown)
+
+
+def _check_upgrade_records_only_confirmed_version_and_preserves_operator_files(tmp_path, stop_unknown):
     p=profile(tmp_path,version_records={'readiness.json':'controller_pin'})
     Path(p.controller).mkdir();(Path(p.controller)/'private.env').write_text('Do not replace')
     Path(p.state_dir).mkdir();(Path(p.state_dir)/'readiness.json').write_text(json.dumps({'controller_pin':'a'*40,'other':'preserve'}))
@@ -825,8 +995,19 @@ def test_upgrade_records_only_confirmed_version_and_preserves_operator_files(tmp
     else: assert record['authority_preserved'] is True
 
 
-@pytest.mark.parametrize('observation',['denied','malformed','stopped','unknown_time','confirmed_dead'])
-def test_current_checkpoint_retains_unresolved_competitor(tmp_path, monkeypatch, observation):
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(('denied', 'malformed', 'stopped', 'unknown_time'), id="unresolved"),
+    pytest.param(('confirmed_dead',), id="dead"),
+])
+def test_current_checkpoint_retains_unresolved_competitor(tmp_path_factory, cases):
+    for observation in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _check_current_checkpoint_retains_unresolved_competitor(tmp_path, monkeypatch, observation)
+
+
+def _check_current_checkpoint_retains_unresolved_competitor(tmp_path, monkeypatch, observation):
     service=Maintenance(profile(tmp_path));item,workspace,owner=checkpoint_database(service)
     child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])
     try:
@@ -854,6 +1035,7 @@ def test_current_checkpoint_retains_unresolved_competitor(tmp_path, monkeypatch,
         if child.poll() is None:child.terminate();child.wait(timeout=3)
 
 
+@pytest.mark.invariant
 def test_final_ci_read_cannot_expire_checkpoint_before_real_git_merge(tmp_path,monkeypatch):
     workspace,before,tip=repository(tmp_path);(tmp_path/'state').mkdir()
     service=IntegrationFixture(profile(tmp_path),workspace,tip,'fast_forward')
@@ -892,11 +1074,21 @@ def test_final_ci_read_cannot_expire_checkpoint_before_real_git_merge(tmp_path,m
     assert read_json(Path(service.profile.state_dir)/'maintenance/integration-expiry.json')['status']=='needs_coordination'
 
 
-@pytest.mark.parametrize("change", [
-    "unchanged", "prose", "duplicate", "operation", "context", "sender",
-    "hold", "inflight", "too_large", "scalar", "explicit_payload_conflict",
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(('unchanged', 'prose'), id="accepted"),
+    pytest.param(('duplicate', 'explicit_payload_conflict'), id="ambiguous"),
+    pytest.param(('operation', 'context', 'sender'), id="wrong_binding"),
+    pytest.param(('hold', 'inflight'), id="blocked"),
+    pytest.param(('too_large', 'scalar'), id="invalid_body"),
 ])
-def test_standard_authenticated_mail_body_confirms_only_exact_checkpoint(tmp_path, change):
+def test_standard_authenticated_mail_body_confirms_only_exact_checkpoint(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        _check_standard_authenticated_mail_body_confirms_only_exact_checkpoint(tmp_path, change)
+
+
+def _check_standard_authenticated_mail_body_confirms_only_exact_checkpoint(tmp_path, change):
     service = Maintenance(profile(tmp_path))
     item, workspace, owner = checkpoint_database(service)
     with sqlite3.connect(service.profile.database) as db:

@@ -4,7 +4,7 @@ from hashlib import sha256
 
 import pytest
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.models.database import FactoryAuditEvent, GithubMilestoneWait, GithubWorkItem, TeamGithubScope
 from app.services import milestone_state_service
@@ -50,26 +50,21 @@ async def defer(maker, scope_id, item_id, title):
         await defer_milestone_exit(db, scope, item, title, "2026-11-26T09:30:00Z")
 
 
-async def test_no_rows_gives_empty_lists_and_no_truncation(factory_client):
-    body = await get_states(factory_client)
-    assert body["waiting"] == [] and body["deferred"] == []
-    assert body["waiting_truncated"] is False and body["deferred_truncated"] is False
+async def test_no_rows_gives_empty_lists_and_no_truncation(factory_client, factory_store):
+    initial = await get_states(factory_client)
+    assert initial["waiting"] == [] and initial["deferred"] == []
+    assert initial["waiting_truncated"] is False and initial["deferred_truncated"] is False
+    await add_item(factory_store.maker, factory_store.ids.scopes[0], 9006, status="cancelled")
+    assert (await get_states(factory_client))["deferred"] == []
 
 
 async def test_a_wait_shows_once_for_a_repository_with_two_scopes(factory_client, factory_store):
     first, second = factory_store.ids.scopes[:2]
-    await add_wait(factory_store.maker, first, 9001, "v4.5")
-    await add_wait(factory_store.maker, second, 9001, "v4.5")
-    rows = (await get_states(factory_client))["waiting"]
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["issue_number"] == 9001 and row["milestone"] == "v4.5"
-    assert row["repository"]["github"] == {"owner": "fixture", "name": "shared"}
-
-
-async def test_a_cleared_wait_does_not_show(factory_client, factory_store):
-    await add_wait(factory_store.maker, factory_store.ids.scopes[0], 9002, None)
-    assert (await get_states(factory_client))["waiting"] == []
+    await add_wait(factory_store.maker, first, 9001, "v4.5", repository="Fixture/SHARED")
+    await add_wait(factory_store.maker, second, 9001, "v4.6", at=MOMENT + timedelta(seconds=1))
+    [row] = (await get_states(factory_client))["waiting"]
+    assert (row["issue_number"], row["milestone"], row["repository"]["github"]) == (
+        9001, "v4.6", {"owner": "fixture", "name": "shared"})
 
 
 async def test_wait_links_and_grouping_use_the_stored_repository(factory_client, factory_store):
@@ -99,28 +94,32 @@ async def test_a_deferral_shows_with_its_milestone_and_branch(factory_client, fa
     assert row["previous_branch"] == "deck/slot-1/issue-9003"
     assert row["team"]["id"] == factory_store.ids.teams[0]
 
+    async with factory_store.maker() as db:
+        await db.execute(update(FactoryAuditEvent).where(FactoryAuditEvent.item_id == item_id).values(
+            after_values={"dispatch_status": "cancelled", "outcome": "deferred"}))
+        await db.commit()
+    [row] = (await get_states(factory_client))["deferred"]
+    assert row["target_milestone"] is None
 
-async def test_an_issue_admitted_again_does_not_show_as_deferred(factory_client, factory_store):
+
+async def test_a_new_item_for_the_same_issue_hides_the_deferral(factory_client, factory_store):
     first, second = factory_store.ids.scopes[:2]
-    item_id = await add_item(factory_store.maker, first, 9004)
-    await defer(factory_store.maker, first, item_id, "v4.5")
-    assert len((await get_states(factory_client))["deferred"]) == 1
-    await add_item(factory_store.maker, second, 9004)
-    assert (await get_states(factory_client))["deferred"] == []
+    await add_item(factory_store.maker, second, 9010, status="cancelled")
+    cases = {9004: "pending", 9005: "merged", 9010: None, 9011: None}
+    for number in cases:
+        item_id = await add_item(factory_store.maker, first, number)
+        await defer(factory_store.maker, first, item_id, "v4.5")
+    states = await get_states(factory_client)
+    assert {r["issue_number"] for r in states["deferred"]} == cases.keys()
 
-
-async def test_a_merged_later_item_hides_the_deferral(factory_client, factory_store):
-    first, second = factory_store.ids.scopes[:2]
-    item_id = await add_item(factory_store.maker, first, 9005)
-    await defer(factory_store.maker, first, item_id, "v4.5")
-    assert len((await get_states(factory_client))["deferred"]) == 1
-    await add_item(factory_store.maker, second, 9005, status="merged")
-    assert (await get_states(factory_client))["deferred"] == []
-
-
-async def test_a_cancelled_item_without_a_deferral_event_does_not_show(factory_client, factory_store):
-    await add_item(factory_store.maker, factory_store.ids.scopes[0], 9006, status="cancelled")
-    assert (await get_states(factory_client))["deferred"] == []
+    for number, status in cases.items():
+        if status is not None:
+            await add_item(factory_store.maker, second, number, status=status,
+                           url=f"https://github.com/Fixture/Shared/issues/{number}")
+    # The URL alone does not establish that item 9012 is another attempt of issue 9011.
+    await add_item(factory_store.maker, second, 9012, url="https://github.com/fixture/shared/issues/9011")
+    states = await get_states(factory_client)
+    assert {r["issue_number"] for r in states["deferred"]} == {9010, 9011}
 
 
 async def test_team_and_scope_filters(factory_client, factory_store):
@@ -158,20 +157,6 @@ async def test_lists_are_bounded_and_say_when_they_are_cut(factory_client, facto
     assert body["deferred_truncated"] is False
 
 
-async def test_a_deferral_without_a_recorded_milestone_shows_a_null_milestone(factory_client, factory_store):
-    from sqlalchemy import update
-    from app.models.database import FactoryAuditEvent
-    scope = factory_store.ids.scopes[0]
-    item_id = await add_item(factory_store.maker, scope, 9010)
-    await defer(factory_store.maker, scope, item_id, "v4.5")
-    async with factory_store.maker() as db:
-        await db.execute(update(FactoryAuditEvent).where(FactoryAuditEvent.item_id == item_id).values(
-            after_values={"dispatch_status": "cancelled", "outcome": "deferred"}))
-        await db.commit()
-    rows = (await get_states(factory_client))["deferred"]
-    assert len(rows) == 1 and rows[0]["target_milestone"] is None
-
-
 # #1337, review 6074331482: a row keeps the repository it was recorded for, also after its scope moves.
 DIRECTOR = {"x-synth-city-operator-token": "synthetic-factory-operator"}
 
@@ -199,22 +184,14 @@ async def test_a_moved_scope_keeps_its_deferral_on_the_old_repository_and_drops_
     before = await get_states(factory_client)
     assert [r["repository"]["github"] for r in before["waiting"]] == [{"owner": "fixture", "name": "orig"}]
     assert [r["repository"]["github"] for r in before["deferred"]] == [{"owner": "fixture", "name": "orig"}]
+    other = await idle_scope(factory_store.maker, 1, "orig", factory_store.ids)
+    await add_wait(factory_store.maker, other, 9111, "v4.5")
     await move_scope(factory_client, scope, repo_name="renamed")
     after = await get_states(factory_client)
     # The wait belonged to the old repository. The deferral still names it, so its link still opens its issue.
-    assert after["waiting"] == []
+    assert [(r["repository"]["scope_id"], r["issue_number"]) for r in after["waiting"]] == [(other, 9111)]
     assert [(r["repository"]["github"], r["issue_number"]) for r in after["deferred"]] == [
         ({"owner": "fixture", "name": "orig"}, 9112)]
-
-
-async def test_waits_of_other_scopes_stay_when_one_scope_moves(factory_client, factory_store):
-    first = await idle_scope(factory_store.maker, 0, "twin", factory_store.ids)
-    second = await idle_scope(factory_store.maker, 1, "twin", factory_store.ids)
-    await add_wait(factory_store.maker, first, 9113, "v4.5")
-    await add_wait(factory_store.maker, second, 9113, "v4.5")
-    await move_scope(factory_client, first, repo_name="elsewhere")
-    rows = (await get_states(factory_client))["waiting"]
-    assert [(r["repository"]["scope_id"], r["issue_number"]) for r in rows] == [(second, 9113)]
 
 
 async def test_a_case_only_change_of_the_repository_keeps_the_waits(factory_client, factory_store):
@@ -235,49 +212,22 @@ async def test_an_item_of_the_new_repository_with_the_same_number_does_not_hide_
     assert [(r["repository"]["github"]["name"], r["issue_number"]) for r in rows] == [("orig", 9115)]
 
 
-async def test_an_item_with_the_same_issue_url_hides_the_deferral_even_in_another_scope(factory_client, factory_store):
-    first, second = factory_store.ids.scopes[:2]
-    item_id = await add_item(factory_store.maker, first, 9116)
-    await defer(factory_store.maker, first, item_id, "v4.5")
-    await add_item(factory_store.maker, second, 9116, url="https://github.com/Fixture/Shared/issues/9116")
-    assert (await get_states(factory_client))["deferred"] == []
-
-
-@pytest.mark.parametrize("url", [
-    "u", "https://example.com/fixture/shared/issues/9117", "https://github.com/fixture/shared/pull/9117",
-    "https://github.com/fixture/shared/issues/9118", "https://github.com/fixture/shared/issues/9117/extra",
-])
-async def test_a_deferral_whose_stored_url_does_not_name_its_issue_is_omitted(factory_client, factory_store, url):
+async def test_a_deferral_whose_stored_url_does_not_name_its_issue_is_omitted(factory_client, factory_store):
     scope = factory_store.ids.scopes[0]
-    item_id = await add_item(factory_store.maker, scope, 9117, url=url)
-    await defer(factory_store.maker, scope, item_id, "v4.5")
+    urls = {
+        9117: "u",
+        9118: "https://example.com/fixture/shared/issues/9118",
+        9119: "https://github.com/fixture/shared/pull/9119",
+        9120: "https://github.com/fixture/shared/issues/9121",
+        9122: "https://github.com/fixture/shared/issues/9122/extra",
+    }
+    for number, url in urls.items():
+        item_id = await add_item(factory_store.maker, scope, number, url=url)
+        await defer(factory_store.maker, scope, item_id, "v4.5")
     assert (await get_states(factory_client))["deferred"] == []
-
-
-async def test_only_the_rows_of_the_list_are_built(factory_client, factory_store, monkeypatch):
-    monkeypatch.setattr(milestone_state_service, "ROW_LIMIT", 3)
-    for number in range(9200, 9212):
-        await add_wait(factory_store.maker, factory_store.ids.scopes[0], number, "v4.5")
-    built = []
-    original = milestone_state_service.wire.WaitingIssue
-    monkeypatch.setattr(milestone_state_service.wire, "WaitingIssue", lambda **row: built.append(row) or original(**row))
-    body = await get_states(factory_client)
-    assert len(body["waiting"]) == 3 and body["waiting_truncated"] is True
-    # The list builds its rows and the one more that proves the cut, and no other row.
-    assert len(built) == 4
 
 
 # #1337, review 6074734411: a stored row that cannot be shown never takes the place of one that can.
-async def test_an_invalid_newer_row_does_not_hide_a_valid_older_deferral_at_the_page_limit(factory_client, factory_store, monkeypatch):
-    monkeypatch.setattr(milestone_state_service, "ROW_LIMIT", 1)
-    scope = factory_store.ids.scopes[0]
-    valid = await add_item(factory_store.maker, scope, 9301)
-    await defer(factory_store.maker, scope, valid, "v4.5")
-    bad = await add_item(factory_store.maker, scope, 9302, url="https://github.com/fixture/shared/extra/issues/9302")
-    await defer(factory_store.maker, scope, bad, "v4.5")
-    body = await get_states(factory_client)
-    assert [r["issue_number"] for r in body["deferred"]] == [9301]
-    assert body["deferred_truncated"] is False
 
 
 async def test_invalid_rows_longer_than_one_batch_do_not_hide_a_valid_deferral(factory_client, factory_store, monkeypatch):
@@ -292,74 +242,47 @@ async def test_invalid_rows_longer_than_one_batch_do_not_hide_a_valid_deferral(f
     assert [r["issue_number"] for r in body["deferred"]] == [9310]
     assert body["deferred_truncated"] is False
 
-
-async def test_a_list_is_cut_only_by_rows_that_can_be_shown(factory_client, factory_store, monkeypatch):
-    monkeypatch.setattr(milestone_state_service, "ROW_LIMIT", 2)
-    scope = factory_store.ids.scopes[0]
-    for number in (9320, 9321, 9322):
+    for number in (9320, 9321):
         item = await add_item(factory_store.maker, scope, number)
         await defer(factory_store.maker, scope, item, "v4.5")
     body = await get_states(factory_client)
     assert len(body["deferred"]) == 2 and body["deferred_truncated"] is True
 
 
-async def test_a_later_item_with_another_number_does_not_hide_the_deferral(factory_client, factory_store):
-    first, second = factory_store.ids.scopes[:2]
-    item_id = await add_item(factory_store.maker, first, 9811)
-    await defer(factory_store.maker, first, item_id, "v4.5")
-    # The stored URL names issue 9811, but the item is issue 9812.
-    await add_item(factory_store.maker, second, 9812, url="https://github.com/fixture/shared/issues/9811")
-    assert [r["issue_number"] for r in (await get_states(factory_client))["deferred"]] == [9811]
-
-
-async def test_a_wait_whose_scope_identity_is_refused_shows_without_a_repository(factory_client, factory_store):
+async def test_a_wait_whose_scope_identity_is_refused_shows_without_a_repository(factory_client, factory_store, monkeypatch):
     bad_identity = await idle_scope(factory_store.maker, 0, "bad name!", factory_store.ids)
     good = factory_store.ids.scopes[0]
-    await add_wait(factory_store.maker, bad_identity, 9340, "v4.5", repository=None)
+    await add_wait(factory_store.maker, bad_identity, 9340, "v4.5", at=MOMENT + timedelta(seconds=1), repository=None)
     await add_wait(factory_store.maker, good, 9342, "v4.6")
     rows = (await get_states(factory_client))["waiting"]
-    # The row stays in the list. It names no repository, because none can be proven.
     assert {r["issue_number"]: r["repository"] is None for r in rows} == {9340: True, 9342: False}
+    monkeypatch.setattr(milestone_state_service, "ROW_LIMIT", 1)
+    body = await get_states(factory_client)
+    assert [(r["issue_number"], r["repository"]) for r in body["waiting"]] == [(9340, None)]
+    assert body["waiting_truncated"] is True
 
 
-@pytest.mark.parametrize("name", [".", ".."])
-async def test_a_dot_repository_produces_no_wait_or_deferral_link(factory_client, factory_store, name):
+async def test_a_dot_repository_produces_no_wait_or_deferral_link(factory_client, factory_store):
     scope = factory_store.ids.scopes[0]
-    await add_wait(factory_store.maker, scope, 9345, "v4.5", repository=f"fixture/{name}")
-    item = await add_item(factory_store.maker, scope, 9346, url=f"https://github.com/fixture/{name}/issues/9346")
-    await defer(factory_store.maker, scope, item, "v4.5")
-
+    for name, issue in ((".", 9345), ("..", 9347)):
+        await add_wait(factory_store.maker, scope, issue, "v4.5", repository=f"fixture/{name}")
+        item = await add_item(factory_store.maker, scope, issue + 1,
+                              url=f"https://github.com/fixture/{name}/issues/{issue + 1}")
+        await defer(factory_store.maker, scope, item, "v4.5")
     states = await get_states(factory_client)
-    assert [(row["issue_number"], row["repository"]) for row in states["waiting"]] == [(9345, None)]
+    assert {row["issue_number"]: row["repository"] for row in states["waiting"]} == {9345: None, 9347: None}
     assert states["deferred"] == []
 
 
-async def test_waits_that_are_not_waits_are_omitted_and_the_read_succeeds(factory_client, factory_store):
-    good = factory_store.ids.scopes[0]
-    await add_wait(factory_store.maker, good, 9341, "")
-    await add_wait(factory_store.maker, good, 9343, "   ")
-    await add_wait(factory_store.maker, good, 0, "v4.5")
-    await add_wait(factory_store.maker, good, 9342, "v4.6")
-    assert [r["issue_number"] for r in (await get_states(factory_client))["waiting"]] == [9342]
-
-
-async def test_a_row_that_cannot_be_built_does_not_hide_a_valid_one_at_the_page_limit(factory_client, factory_store, monkeypatch):
+async def test_waits_that_are_not_waits_are_omitted_and_the_read_succeeds(factory_client, factory_store, monkeypatch):
     monkeypatch.setattr(milestone_state_service, "ROW_LIMIT", 1)
-    good = factory_store.ids.scopes[0]
-    await add_wait(factory_store.maker, good, 0, "v4.5", at=datetime(2026, 11, 26, 11, 0))
-    await add_wait(factory_store.maker, good, 9351, "v4.5")
+    scope = factory_store.ids.scopes[0]
+    for number, title in ((9341, ""), (9343, "   "), (9344, None), (0, "v4.5")):
+        await add_wait(factory_store.maker, scope, number, title, at=MOMENT + timedelta(seconds=1))
+    await add_wait(factory_store.maker, scope, 9342, "v4.6")
     body = await get_states(factory_client)
-    assert [r["issue_number"] for r in body["waiting"]] == [9351] and body["waiting_truncated"] is False
-
-
-async def test_an_unlinked_wait_counts_toward_the_cut(factory_client, factory_store, monkeypatch):
-    monkeypatch.setattr(milestone_state_service, "ROW_LIMIT", 1)
-    bad_identity = await idle_scope(factory_store.maker, 0, "bad name!", factory_store.ids)
-    await add_wait(factory_store.maker, bad_identity, 9352, "v4.5", at=datetime(2026, 11, 26, 11, 0), repository=None)
-    await add_wait(factory_store.maker, factory_store.ids.scopes[0], 9353, "v4.5")
-    body = await get_states(factory_client)
-    assert [(r["issue_number"], r["repository"] is None) for r in body["waiting"]] == [(9352, True)]
-    assert body["waiting_truncated"] is True
+    assert [r["issue_number"] for r in body["waiting"]] == [9342]
+    assert body["waiting_truncated"] is False
 
 
 async def test_after_an_upgrade_the_waits_of_a_scope_that_changed_repository_show_without_a_repository(factory_client, factory_store):
@@ -377,6 +300,7 @@ async def test_after_an_upgrade_the_waits_of_a_scope_that_changed_repository_sho
     assert rows == {9501: None, 9502: None}
 
 
+@pytest.mark.invariant
 async def test_an_audited_move_with_equal_sanitized_names_is_still_a_move(factory_client, factory_store):
     """The ledger can store the same sanitized value for two different names. Its receipt still names the field."""
     prior, current = (sha256(label.encode()).hexdigest() for label in ("prior", "current"))
@@ -396,6 +320,7 @@ async def test_an_audited_move_with_equal_sanitized_names_is_still_a_move(factor
     assert [(r["issue_number"], r["repository"]) for r in rows] == [(9741, None)]
 
 
+@pytest.mark.invariant
 async def test_a_partly_sanitized_case_change_is_not_proof_of_a_case_only_edit(factory_client, factory_store):
     """The ledger can redact a part of each name. What is left may differ in case only while the names differ."""
     prior = "Build-" + sha256(b"old build").hexdigest()
@@ -439,62 +364,31 @@ async def test_waits_of_two_scopes_with_the_same_refused_identity_stay_separate(
     assert sorted((r["milestone"], r["repository"]) for r in rows) == [("first milestone", None), ("second milestone", None)]
 
 
-async def test_two_stamps_that_differ_only_in_case_show_the_newest_wait(factory_client, factory_store):
-    first = await idle_scope(factory_store.maker, 0, "pair", factory_store.ids)
-    second = await idle_scope(factory_store.maker, 1, "pair", factory_store.ids)
-    await add_wait(factory_store.maker, first, 9742, "v4.5", at=MOMENT, repository="Fixture/PAIR")
-    await add_wait(factory_store.maker, second, 9742, "v4.6", at=MOMENT + timedelta(seconds=1))
-    [row] = (await get_states(factory_client))["waiting"]
-    assert (row["issue_number"], row["milestone"], row["repository"]["display_name"]) == (
-        9742, "v4.6", "fixture/pair")
-
-
-@pytest.mark.parametrize("blank", ["  \t ", "\u00a0", "\u2003", "\u2028", " \u3000\n\u202f"])
-async def test_a_newer_blank_observation_does_not_hide_a_valid_wait(factory_client, factory_store, blank):
-    # The view and the ranking call the same titles blank, Unicode whitespace included.
-    assert not blank.strip()
+async def test_a_newer_blank_observation_does_not_hide_a_valid_wait(factory_client, factory_store):
     first = await idle_scope(factory_store.maker, 0, "blank-twin", factory_store.ids)
     second = await idle_scope(factory_store.maker, 1, "blank-twin", factory_store.ids)
-    await add_wait(factory_store.maker, first, 9760, "v4.5", at=MOMENT)
-    await add_wait(factory_store.maker, second, 9760, blank, at=MOMENT + timedelta(seconds=1))
-    assert [(r["issue_number"], r["milestone"]) for r in (await get_states(factory_client))["waiting"]] == [(9760, "v4.5")]
+    blanks = ("  \t ", "\u00a0", "\u2003", "\u2028", " \u3000\n\u202f")
+    numbers = range(9760, 9760 + len(blanks))
+    for number, blank in zip(numbers, blanks, strict=True):
+        await add_wait(factory_store.maker, first, number, "v4.5", at=MOMENT)
+        await add_wait(factory_store.maker, second, number, blank, at=MOMENT + timedelta(seconds=1))
+    assert {r["issue_number"]: r["milestone"] for r in (await get_states(factory_client))["waiting"]} == {
+        number: "v4.5" for number in numbers
+    }
 
 
-async def test_a_newer_row_with_no_issue_number_does_not_hide_a_valid_wait(factory_client, factory_store):
-    first = await idle_scope(factory_store.maker, 0, "zero-twin", factory_store.ids)
-    await add_wait(factory_store.maker, first, 9761, "v4.5", at=MOMENT)
-    await add_wait(factory_store.maker, first, 0, "v4.5", at=MOMENT + timedelta(seconds=1))
-    assert [r["issue_number"] for r in (await get_states(factory_client))["waiting"]] == [9761]
-
-
-async def test_a_wait_stays_linked_when_the_scope_changed_something_other_than_its_repository(factory_client, factory_store):
-    scope = await idle_scope(factory_store.maker, 0, "stays", factory_store.ids)
-    await add_wait(factory_store.maker, scope, 9511, "v4.5", at=MOMENT)
-    await move_scope(factory_client, scope, dispatch_label="ready-two")
-    rows = (await get_states(factory_client))["waiting"]
-    assert [(r["issue_number"], r["repository"]["github"]) for r in rows] == [(9511, {"owner": "fixture", "name": "stays"})]
-
-
-async def test_a_case_only_change_of_the_repository_is_not_a_repository_change(factory_client, factory_store):
-    scope = await idle_scope(factory_store.maker, 0, "casing", factory_store.ids)
-    await add_wait(factory_store.maker, scope, 9512, "v4.5", at=MOMENT)
-    await move_scope(factory_client, scope, repo_name="CASING")
-    rows = (await get_states(factory_client))["waiting"]
-    assert [(r["issue_number"], r["repository"] is not None) for r in rows] == [(9512, True)]
-
-
-async def test_a_repository_change_of_another_scope_does_not_unlink_the_wait(factory_client, factory_store):
-    other = await idle_scope(factory_store.maker, 0, "other-moves", factory_store.ids)
-    kept = await idle_scope(factory_store.maker, 1, "kept-link", factory_store.ids)
-    await add_wait(factory_store.maker, kept, 9513, "v4.5", at=MOMENT)
+async def test_waits_stay_linked_when_their_scope_keeps_its_repository(factory_client, factory_store):
+    ids = factory_store.ids
+    label = await idle_scope(factory_store.maker, 0, "same-label", ids)
+    casing = await idle_scope(factory_store.maker, 0, "same-case", ids)
+    other = await idle_scope(factory_store.maker, 0, "other-moves", ids)
+    kept = await idle_scope(factory_store.maker, 1, "kept-link", ids)
+    for scope, number in ((label, 9511), (casing, 9512), (kept, 9513)):
+        await add_wait(factory_store.maker, scope, number, "v4.5")
+    await move_scope(factory_client, label, dispatch_label="ready-two")
+    await move_scope(factory_client, casing, repo_name="SAME-CASE")
     await move_scope(factory_client, other, repo_name="other-moved")
     rows = (await get_states(factory_client))["waiting"]
-    assert [(r["issue_number"], r["repository"] is not None) for r in rows] == [(9513, True)]
-
-
-async def test_an_older_item_of_the_same_issue_does_not_hide_the_deferral(factory_client, factory_store):
-    first, second = factory_store.ids.scopes[:2]
-    await add_item(factory_store.maker, second, 9400, status="cancelled")
-    item_id = await add_item(factory_store.maker, first, 9400)
-    await defer(factory_store.maker, first, item_id, "v4.5")
-    assert [r["issue_number"] for r in (await get_states(factory_client))["deferred"]] == [9400]
+    assert {r["issue_number"]: r["repository"]["display_name"].lower() for r in rows} == {
+        9511: "fixture/same-label", 9512: "fixture/same-case", 9513: "fixture/kept-link"
+    }

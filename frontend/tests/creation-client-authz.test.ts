@@ -21,7 +21,7 @@ const families: Array<[string, (token: string) => Promise<unknown>]> = [
   ['duplicate', (token) => duplicateAgentTeamPreset(7, { name: 'Client duplicate' }, token)],
 ]
 
-describe('creation-family client authorization', () => {
+describe('creation-family client authorization', () => { // invariant
   afterEach(() => {
     vi.unstubAllGlobals()
   })
@@ -53,7 +53,7 @@ describe('creation-family client authorization', () => {
 // These cases prove its client contract; route-level anonymous and agent
 // refusals are covered in test_operator_auth.py separately from the
 // four-family creation matrix.
-describe('configuration observation client authorization', () => {
+describe('configuration observation client authorization', () => { // invariant
   afterEach(() => {
     vi.unstubAllGlobals()
   })

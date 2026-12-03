@@ -15,6 +15,9 @@ from .provider_upgrade_harness import BACKEND, OLD, NEW, entries, run_startup
 from .reference_startup_harness import run_fixture_code
 from .v31_fixture import V31_SOURCE_SHA, SemanticSnapshot, build_v31_install, copy_database_set
 
+pytestmark = pytest.mark.invariant
+
+
 ROOT = BACKEND.parent
 
 

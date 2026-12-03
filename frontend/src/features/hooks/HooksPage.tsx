@@ -33,6 +33,7 @@ import {
 
 export function HooksPage() {
   const { activeProject } = useProjectContext();
+  const projectPath = activeProject?.path;
   const [hooks, setHooks] = useState<Hook[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -47,7 +48,7 @@ export function HooksPage() {
     setLoading(true);
     setError(null);
     try {
-      const endpoint = buildEndpoint("hooks", { project_path: activeProject?.path });
+      const endpoint = buildEndpoint("hooks", { project_path: projectPath });
       const response = await apiClient<HookListResponse>(endpoint);
       setHooks(response.hooks);
     } catch (err) {
@@ -56,7 +57,7 @@ export function HooksPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeProject?.path]);
+  }, [projectPath]);
 
   useEffect(() => {
     fetchHooks();

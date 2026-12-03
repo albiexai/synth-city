@@ -49,6 +49,7 @@ async def _poison_with_a_failed_flush(db):
     return caught.value
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failed_transaction_is_recovered_and_the_session_works_again(maker):
     from app.services.session_recovery import recover_session
@@ -62,6 +63,7 @@ async def test_a_failed_transaction_is_recovered_and_the_session_works_again(mak
         assert (await db.scalar(select(AgentTeamPreset.name).where(AgentTeamPreset.name == "after recovery")))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_lock_error_is_recovered(maker):
     from app.services.session_recovery import recover_session
@@ -74,6 +76,7 @@ async def test_a_lock_error_is_recovered(maker):
         await db.commit()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_caught_non_database_error_after_writes_keeps_the_staged_writes(maker):
     from app.services.session_recovery import recover_session
@@ -89,6 +92,7 @@ async def test_a_caught_non_database_error_after_writes_keeps_the_staged_writes(
             AgentTeamPreset.name == "staged before the notification")) is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_inactive_transaction_is_rolled_back_even_for_a_non_database_error(maker):
     from app.services.session_recovery import recover_session
@@ -101,6 +105,7 @@ async def test_an_inactive_transaction_is_rolled_back_even_for_a_non_database_er
         await db.commit()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failed_rollback_propagates_so_the_session_is_not_reused(maker, monkeypatch):
     from app.services.session_recovery import recover_session
@@ -173,6 +178,7 @@ async def test_a_poll_failure_finding_names_the_failing_stage(monkeypatch):
     assert recorded == [("owner", "repo", "OperationalError", "monitor_dispatched")]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_object_loaded_before_the_failure_is_usable_after_recovery(maker):
     # V1 on #1155: a rollback expires every loaded object, so the caller's next attribute read lazy-loaded
@@ -220,6 +226,7 @@ async def test_a_recovery_only_failure_names_its_stage(monkeypatch):
     assert scheduler_module._poll_stage.get() == "recovery_only_continuation"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_discarding_handler_drops_staged_writes_and_keeps_held_objects_usable(maker):
     # The handlers that always discarded the stage's writes now do it inside recover_session, so the objects

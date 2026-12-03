@@ -1,28 +1,90 @@
-import type { Page, Response } from '@playwright/test'
+import { test as bare, type Page, type Response } from '@playwright/test'
 import { expect, test } from '../support/guard'
 import { summaryRoute, type FlickerPhase } from '../support/route-fetch'
 
 // #698: a routine background refresh must not change a Factory screen. The
-// shared read store polls every 5 seconds. With data already shown, nothing
+// shared read store polls every 15, 30 or 60 seconds (#1648). With data already shown, nothing
 // may appear and then disappear, nothing may shift, and nothing may be
 // announced to a screen reader.
+// #1648: a window holds two complete polls of every read that the screen polls in the background, and the journey
+// counts the successful responses of each: it fails when a read answers fewer than twice, because a window that saw
+// no background poll proves nothing. Every screen runs the page's own timers with a page clock, so the window needs
+// no two-minute wait. The Overview shows server data that expires (team observations carry a validity time that the
+// server sets in real time), so a wall clock that jumps ahead makes the page show its expiry notices, which the next
+// poll clears. That is the clock's doing, not a flicker. On the Overview only the timers run ahead (#1787): after each
+// step its wall clock returns to real time, which the server's validity times use.
 // The seed has no user input here, so every layout shift counts. The limit is
 // 0.001 in total. Only the text of relative times may change between polls.
 // Text that changes and then changes back is a flicker too, for example labels
 // that briefly read "Previous phase" while a refresh is in flight.
 
+// Each read of a screen that polls in the background, counted by itself (one regular expression for the request
+// path and query). A window must see at least two successful answers of the SAME request for each of them.
+const READS = {
+  // 30 seconds
+  overview: /^\/api\/v1\/factory\/overview(\?|$)/,
+  workList: /^\/api\/v1\/factory\/work-items(\?|$)/,
+  workDetail: /^\/api\/v1\/factory\/work-items\/1(\?|$)/,
+  // The results table of the Repositories page: every query except the selector's.
+  repositoryTable: /^\/api\/v1\/factory\/repositories(\?(?!limit=100$).*)?$/,
+  repositoryDetail: /^\/api\/v1\/factory\/repositories\/1(\?|$)/,
+  // 15 seconds
+  summary: /^\/api\/v1\/agent-teams\/presets\/\d+\/summary/,
+  progress: /\/progress$/,
+  // 60 seconds: the repository selector and the teams roster
+  selector: /^\/api\/v1\/factory\/repositories\?limit=100$/,
+  roster: /^\/api\/v1\/agent-teams\/presets$/,
+} as const
+type ReadName = keyof typeof READS
+
+// `polled` names the reads of a screen that poll in the background. `wall` is 'real' where the page shows data that
+// expires in real time (see above): the page clock then runs only the timers ahead. With 'page' it moves both.
+type Wall = 'page' | 'real'
 const SCREENS = [
-  { name: 'Overview', route: '/', heading: 'Overview' },
-  { name: 'Work', route: '/work', heading: 'Work' },
+  { name: 'Overview', route: '/', heading: 'Overview', wall: 'real', polled: ['overview', 'summary', 'selector', 'roster'] },
+  { name: 'Work', route: '/work', heading: 'Work', wall: 'page', polled: ['workList', 'selector', 'roster'] },
   // Item 1 is #101: a dispatched item, so the page shows the progress panel.
-  { name: 'Work item', route: '/work/1', heading: /#101/ },
-  { name: 'Repositories', route: '/repositories', heading: 'Repositories' },
-  { name: 'Repository', route: '/repositories/1', heading: /example-org\/sample-app/ },
-] as const
+  { name: 'Work item', route: '/work/1', heading: /#101/, wall: 'page', polled: ['workDetail', 'progress'] },
+  { name: 'Repositories', route: '/repositories', heading: 'Repositories', wall: 'page', polled: ['repositoryTable', 'selector'] },
+  { name: 'Repository', route: '/repositories/1', heading: /example-org\/sample-app/, wall: 'page', polled: ['repositoryDetail'] },
+] as const satisfies readonly { name: string; route: string; heading: string | RegExp; wall: Wall; polled: readonly ReadName[] }[]
+
+/**
+ * The most answers that one request of a read got in a window. Counting per request, not over all of them, means
+ * that one answer from each of two teams is not two answers of a summary.
+ */
+function pollAnswers(counts: ReadonlyMap<string, number>, pattern: RegExp): number {
+  let most = 0
+  for (const [key, count] of counts) if (pattern.test(key)) most = Math.max(most, count)
+  return most
+}
+
+/** The polled reads that answered fewer than twice. */
+function missingPolls(counts: ReadonlyMap<string, number>, polled: readonly ReadName[]): { read: ReadName; answers: number }[] {
+  return polled.map(read => ({ read, answers: pollAnswers(counts, READS[read]) })).filter(({ answers }) => answers < 2)
+}
 
 const SHIFT_LIMIT = 0.001
-// Two full poll cycles of 5 seconds, and a margin for the request time.
-const WATCH_MS = 11_500
+// Two full polls of the slowest read on these screens (60 seconds: the repositories and the teams list), and a margin.
+const WATCH_VIRTUAL_MS = 2 * 60_000 + 2_000
+// The clock moves in small steps with a real pause after each: a poll sets its next timer only when its answer
+// arrives, so one long jump would fire a single poll.
+const STEP_MS = 5_000
+const STEP_PAUSE_MS = 200
+
+/**
+ * One watch window: run the page's timers for two full polls of page time and let the answers arrive and render.
+ * With a real wall clock, Date.now() returns to real time after each step (setSystemTime leaves the timers alone),
+ * before the answers of that step arrive.
+ */
+async function advanceWindow(page: Page, screen: { wall: Wall }): Promise<void> {
+  for (let elapsed = 0; elapsed < WATCH_VIRTUAL_MS; elapsed += STEP_MS) {
+    await page.clock.runFor(STEP_MS)
+    if (screen.wall === 'real') await page.clock.setSystemTime(Date.now())
+    await page.waitForTimeout(STEP_PAUSE_MS)
+  }
+  await page.waitForLoadState('networkidle')
+}
 
 type Watched = { shift: number; transient: string[]; announced: string[] }
 
@@ -135,24 +197,27 @@ type BodyBaseline = Map<string, string>
  */
 function trackBodies(page: Page, baseline: BodyBaseline) {
   const bodies = new Map([...baseline].map(([key, body]) => [key, new Set([body])]))
+  // Successful GET answers in this window, by path and query: the background polls that it saw.
+  const counts = new Map<string, number>()
   const onResponse = async (response: Response) => {
     const request = response.request()
     if (request.method() !== 'GET' || !response.url().includes('/api/v1/') || response.status() !== 200) return
     const body = await response.text().catch(() => null)
     if (body === null) return
     const key = new URL(response.url()).pathname + new URL(response.url()).search
+    counts.set(key, (counts.get(key) ?? 0) + 1)
     const masked = body.replace(TIME, 'T')
     baseline.set(key, masked)
     bodies.set(key, (bodies.get(key) ?? new Set()).add(masked))
   }
   page.on('response', onResponse)
-  return { bodies, stop: () => page.off('response', onResponse) }
+  return { bodies, counts, stop: () => page.off('response', onResponse) }
 }
 
 /** One unmeasured poll cycle, as a comparable snapshot of its masked bodies. */
-async function pollCycleSnapshot(page: Page, baseline: BodyBaseline): Promise<string> {
+async function pollCycleSnapshot(page: Page, screen: { wall: Wall }, baseline: BodyBaseline): Promise<string> {
   const { bodies, stop } = trackBodies(page, baseline)
-  await page.waitForTimeout(WATCH_MS)
+  await advanceWindow(page, screen)
   stop()
   return [...bodies]
     .map(([key, set]) => `${key}\n${[...set].sort().join('\n')}`)
@@ -172,11 +237,11 @@ async function pollCycleSnapshot(page: Page, baseline: BodyBaseline): Promise<st
 // stabilization and every measured window, so a body that only completes on
 // the first measured poll still counts as changed data and that window is
 // re-watched instead of blaming its shift on the poll.
-async function stabilize(page: Page, baseline: BodyBaseline): Promise<void> {
+async function stabilize(page: Page, screen: { wall: Wall }, baseline: BodyBaseline): Promise<void> {
   await page.evaluate(() => document.fonts.ready.then(() => undefined))
   let previous: string | null = null
   for (let cycle = 0; cycle < ATTEMPTS; cycle++) {
-    const current = await pollCycleSnapshot(page, baseline)
+    const current = await pollCycleSnapshot(page, screen, baseline)
     if (current === previous) break
     previous = current
   }
@@ -185,24 +250,27 @@ async function stabilize(page: Page, baseline: BodyBaseline): Promise<void> {
 }
 
 async function watchWindow(page: Page, screen: (typeof SCREENS)[number], baseline: BodyBaseline) {
-  const { bodies, stop } = trackBodies(page, baseline)
+  const { bodies, counts, stop } = trackBodies(page, baseline)
   await watch(page)
   if (screen.name === 'Work item') await watchProgressButton(page)
   // The Work item page reads its progress every 15 seconds. Wait for one.
   const progress = screen.name === 'Work item'
     ? page.waitForResponse(response => /\/progress$/.test(response.url()), { timeout: 20_000 })
     : Promise.resolve(null)
-  await page.waitForTimeout(WATCH_MS)
+  await advanceWindow(page, screen)
   // Read after the page has rendered the progress answer, not the moment it arrives.
   if (await progress) await page.waitForTimeout(1_000)
   const result = await read(page)
   const buttons = screen.name === 'Work item' ? await readProgressButton(page) : null
   stop()
   const changed = [...bodies].filter(([, set]) => set.size > 1).map(([key]) => key)
-  return { result, buttons, changed }
+  // The polled reads of this screen that did not answer twice in this window (none, when the window proves its point).
+  const missing = missingPolls(counts, screen.polled)
+  return { result, buttons, changed, missing, counts }
 }
 
 async function expectNoFlicker(page: Page, screen: (typeof SCREENS)[number], beforeMeasured?: () => void) {
+  await page.clock.install()
   await page.goto(screen.route)
   await expect(page.getByRole('heading', { name: screen.heading, exact: typeof screen.heading === 'string' }).first()).toBeVisible()
   // Settled: no loading text, and the first reads are done.
@@ -212,13 +280,15 @@ async function expectNoFlicker(page: Page, screen: (typeof SCREENS)[number], bef
   // Stable: the same masked data has rendered through two whole poll cycles.
   // The baseline starts empty for this page and is carried into every window.
   const baseline: BodyBaseline = new Map()
-  await stabilize(page, baseline)
+  await stabilize(page, screen, baseline)
   beforeMeasured?.()
 
   let watched = await watchWindow(page, screen, baseline)
   for (let attempt = 1; attempt < ATTEMPTS && watched.changed.length; attempt++) watched = await watchWindow(page, screen, baseline)
-  const { result, buttons, changed } = watched
+  const { result, buttons, changed, missing } = watched
 
+  // The window saw at least two completed background polls of every polled read of this screen.
+  expect.soft(missing, `polled reads of ${screen.route} that answered fewer than twice in the measured window`).toEqual([])
   expect.soft(changed, `the polled data kept changing in ${ATTEMPTS} windows on ${screen.route}`).toEqual([])
   expect.soft(result.transient, `elements that appeared and then disappeared on ${screen.route}`).toEqual([])
   expect.soft(result.announced, `text added to a live region on ${screen.route}`).toEqual([])
@@ -248,4 +318,47 @@ test('@active Overview re-watches when a summary completes on the first measured
   const phase: FlickerPhase = { measured: false }
   await page.route('**/api/v1/agent-teams/presets/*/summary', summaryRoute(phase))
   await expectNoFlicker(page, SCREENS[0], () => { phase.measured = true })
+})
+
+// The counter must be able to fail. These cases need no browser: they feed it answer counts, keyed by request.
+bare('@active the poll counter reports a read that answered only once, and does not pool the requests of a read', () => {
+  const key = (path: string, count: number): [string, number] => [path, count]
+  // Two answers of the results table and none of the selector: the table must not stand in for the selector.
+  const tableOnly = new Map([key('/api/v1/factory/repositories?category=open', 2)])
+  expect(missingPolls(tableOnly, ['repositoryTable', 'selector']).map(({ read }) => read)).toEqual(['selector'])
+  // One answer of the selector only: still missing.
+  const oneSelector = new Map([key('/api/v1/factory/repositories?limit=100', 1), key('/api/v1/factory/repositories?category=open', 3)])
+  expect(missingPolls(oneSelector, ['repositoryTable', 'selector'])).toEqual([{ read: 'selector', answers: 1 }])
+  // One summary answer from each of two teams is not two answers of a summary.
+  const twoTeams = new Map([key('/api/v1/agent-teams/presets/1/summary', 1), key('/api/v1/agent-teams/presets/4/summary', 1)])
+  expect(missingPolls(twoTeams, ['summary'])).toEqual([{ read: 'summary', answers: 1 }])
+  // Two answers of one summary, and two of each of the others, pass.
+  const complete = new Map([
+    key('/api/v1/agent-teams/presets/1/summary', 2), key('/api/v1/agent-teams/presets/4/summary', 1),
+    key('/api/v1/factory/repositories?limit=100', 2), key('/api/v1/agent-teams/presets', 2), key('/api/v1/factory/overview', 2),
+  ])
+  expect(missingPolls(complete, ['overview', 'summary', 'selector', 'roster'])).toEqual([])
+})
+
+// The same control in a browser: the Work screen with its repository selector answering once, then failing. The
+// window must report the selector as missing and nothing else.
+test('@active a window that is denied the selector\'s second answer reports it as missing', async ({ page, guard }) => {
+  test.setTimeout(240_000)
+  const screen = SCREENS[1]
+  let selectorRequests = 0
+  // The guard matches the whole URL, the counter only its path and query.
+  guard.expectStatus('GET', /\/api\/v1\/factory\/repositories\?limit=100$/, 503)
+  await page.route('**/api/v1/factory/repositories?limit=100', route => {
+    selectorRequests += 1
+    // The first request is the page's own read. The second is the first background poll: answered. Later ones fail.
+    return selectorRequests <= 2 ? route.continue() : route.fulfill({ status: 503, json: { detail: 'Unavailable' } })
+  })
+  await page.clock.install()
+  await page.goto(screen.route)
+  await expect(page.getByRole('heading', { name: screen.heading, exact: true }).first()).toBeVisible()
+  await expect(page.locator('main').getByText(/^Loading/)).toHaveCount(0)
+  await page.waitForLoadState('networkidle')
+  const { missing } = await watchWindow(page, screen, new Map())
+  expect(missing.map(({ read }) => read), 'only the selector is missing').toEqual(['selector'])
+  expect(missing[0].answers).toBe(1)
 })

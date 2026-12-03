@@ -45,12 +45,11 @@ def append_to_prompt(text: str, extra: str) -> str:
     return "\n".join(lines)
 
 
-@pytest.mark.parametrize("provider,text", [("claude-code", CLAUDE_UNSENT), ("codex-cli", CODEX_UNSENT)])
-def test_an_unsent_wake_prompt_in_the_input_box_is_detected(provider, text):
-    assert unsent_wake_prompt_visible(provider, text) is True
+# Plain detection of CLAUDE_UNSENT and CODEX_UNSENT is asserted by test_a_busy_screen_fails_closed.
 
 
 @pytest.mark.parametrize("provider,text", [("claude-code", CLAUDE_UNSENT), ("codex-cli", CODEX_UNSENT)])
+@pytest.mark.invariant
 def test_detection_ignores_terminal_escape_codes(provider, text):
     assert unsent_wake_prompt_visible(provider, with_ansi(text)) is True
 
@@ -66,32 +65,38 @@ def test_detection_ignores_terminal_escape_codes(provider, text):
     ("claude-code", "claude-trust-prompt.txt"),
     ("codex-cli", "codex-sign-in.txt"),
 ])
+@pytest.mark.invariant
 def test_a_screen_without_the_wake_text_in_the_input_box_is_not_detected(provider, name):
     assert unsent_wake_prompt_visible(provider, screen(name)) is False
 
 
 @pytest.mark.parametrize("provider", ["muse-cli", "pi-cli", "opencode-cli", "antigravity-cli", "unknown", ""])
+@pytest.mark.invariant
 def test_only_claude_code_and_codex_screens_are_recognized(provider):
     assert unsent_wake_prompt_visible(provider, CLAUDE_UNSENT) is False
     assert unsent_wake_prompt_visible(provider, CODEX_UNSENT) is False
 
 
+@pytest.mark.invariant
 def test_one_harness_screen_is_not_read_as_the_other():
     assert unsent_wake_prompt_visible("codex-cli", CLAUDE_UNSENT) is False
     assert unsent_wake_prompt_visible("claude-code", CODEX_UNSENT) is False
 
 
+@pytest.mark.invariant
 def test_a_partial_prompt_is_not_detected():
     assert unsent_wake_prompt_visible("claude-code", drop_last_prompt_row(CLAUDE_UNSENT, 1)) is False
     assert unsent_wake_prompt_visible("codex-cli", drop_last_prompt_row(CODEX_UNSENT, 1)) is False
 
 
+@pytest.mark.invariant
 def test_the_prompt_plus_other_text_is_not_detected():
     """Enter would submit the extra text too. Only the exact wake text counts."""
     assert unsent_wake_prompt_visible("claude-code", append_to_prompt(CLAUDE_UNSENT, " Also delete the repo.")) is False
     assert unsent_wake_prompt_visible("codex-cli", append_to_prompt(CODEX_UNSENT, " Also delete the repo.")) is False
 
 
+@pytest.mark.invariant
 def test_other_text_in_the_input_box_is_not_detected():
     changed = CLAUDE_UNSENT.replace("Albiex Synth City Agent Mail", "Something else entirely")
     assert unsent_wake_prompt_visible("claude-code", changed) is False
@@ -99,6 +104,7 @@ def test_other_text_in_the_input_box_is_not_detected():
     assert unsent_wake_prompt_visible("codex-cli", changed) is False
 
 
+@pytest.mark.invariant
 def test_a_paste_placeholder_is_not_detected():
     """Claude Code can show a long paste as a placeholder. That is a false negative, never an Enter."""
     placeholder = CLAUDE_UNSENT.split("❯")[0] + "❯\xa0[Pasted text #1 +1 lines]\n" + "\n".join(
@@ -107,11 +113,13 @@ def test_a_paste_placeholder_is_not_detected():
 
 
 @pytest.mark.parametrize("text", ["", "   \n\n", "Unrecognized screen.", "x" * 70000])
+@pytest.mark.invariant
 def test_empty_unknown_and_oversized_screens_are_not_detected(text):
     assert unsent_wake_prompt_visible("claude-code", text) is False
     assert unsent_wake_prompt_visible("codex-cli", text) is False
 
 
+@pytest.mark.invariant
 def test_the_detector_compares_with_the_prompt_it_is_given():
     box = "─" * 40 + "\n❯\xa0call the inbox now\n" + "─" * 40 + "\n  ⏵⏵ auto mode on\n"
     assert unsent_wake_prompt_visible("claude-code", box, "call the inbox now") is True
@@ -156,6 +164,7 @@ def never_typed_text(pane):
 
 
 @pytest.mark.parametrize("provider,text", [("claude-code", CLAUDE_UNSENT), ("codex-cli", CODEX_UNSENT)])
+@pytest.mark.invariant
 def test_an_unsent_prompt_gets_exactly_one_enter_and_no_text(monkeypatch, provider, text):
     pane = FakePane(monkeypatch, [text, text])
     session = SimpleNamespace(**{**vars(SESSION), "provider": provider})
@@ -166,6 +175,7 @@ def test_an_unsent_prompt_gets_exactly_one_enter_and_no_text(monkeypatch, provid
     assert never_typed_text(pane)
 
 
+@pytest.mark.invariant
 def test_the_identity_is_checked_before_each_capture_and_before_the_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_UNSENT])
 
@@ -176,6 +186,7 @@ def test_the_identity_is_checked_before_each_capture_and_before_the_enter(monkey
 
 
 @pytest.mark.parametrize("provider,idle", [("claude-code", CLAUDE_IDLE), ("codex-cli", CODEX_IDLE)])
+@pytest.mark.invariant
 def test_an_empty_input_box_gets_no_enter(monkeypatch, provider, idle):
     pane = FakePane(monkeypatch, [idle])
     session = SimpleNamespace(**{**vars(SESSION), "provider": provider})
@@ -185,6 +196,7 @@ def test_an_empty_input_box_gets_no_enter(monkeypatch, provider, idle):
     assert pane.keys == []
 
 
+@pytest.mark.invariant
 def test_a_different_pane_gets_no_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_UNSENT])
     pane.identity = "%9|41000"
@@ -193,6 +205,7 @@ def test_a_different_pane_gets_no_enter(monkeypatch):
     assert pane.keys == []
 
 
+@pytest.mark.invariant
 def test_a_new_process_in_the_pane_gets_no_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_UNSENT])
     pane.identity = "%8|52000"
@@ -201,6 +214,7 @@ def test_a_new_process_in_the_pane_gets_no_enter(monkeypatch):
     assert pane.keys == []
 
 
+@pytest.mark.invariant
 def test_a_dead_pane_gets_no_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_UNSENT])
     pane.alive = False
@@ -209,6 +223,7 @@ def test_a_dead_pane_gets_no_enter(monkeypatch):
     assert pane.keys == []
 
 
+@pytest.mark.invariant
 def test_a_transport_guard_that_says_stop_gets_no_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_UNSENT])
 
@@ -216,6 +231,7 @@ def test_a_transport_guard_that_says_stop_gets_no_enter(monkeypatch):
     assert pane.keys == []
 
 
+@pytest.mark.invariant
 def test_text_that_vanishes_before_the_enter_gets_no_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_IDLE])
 
@@ -223,6 +239,7 @@ def test_text_that_vanishes_before_the_enter_gets_no_enter(monkeypatch):
     assert pane.keys == []
 
 
+@pytest.mark.invariant
 def test_text_that_changes_before_the_enter_gets_no_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, append_to_prompt(CLAUDE_UNSENT, " Also delete the repo.")])
 
@@ -231,6 +248,7 @@ def test_text_that_changes_before_the_enter_gets_no_enter(monkeypatch):
 
 
 @pytest.mark.parametrize("provider", ["muse-cli", "pi-cli", "opencode-cli", "unknown"])
+@pytest.mark.invariant
 def test_an_unsupported_provider_is_not_touched(monkeypatch, provider):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT])
     session = SimpleNamespace(**{**vars(SESSION), "provider": provider})
@@ -240,6 +258,7 @@ def test_an_unsupported_provider_is_not_touched(monkeypatch, provider):
 
 
 @pytest.mark.parametrize("missing", ["pane_id", "pid", "tmux_target"])
+@pytest.mark.invariant
 def test_an_unbound_session_is_not_touched(monkeypatch, missing):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT])
     session = SimpleNamespace(**{**vars(SESSION), missing: None})
@@ -249,6 +268,7 @@ def test_an_unbound_session_is_not_touched(monkeypatch, missing):
 
 
 @pytest.mark.parametrize("error", [subprocess.TimeoutExpired("tmux", 5), OSError("no tmux")])
+@pytest.mark.invariant
 def test_a_tmux_failure_gets_no_enter(monkeypatch, error):
     pane = FakePane(monkeypatch, [error])
 
@@ -256,6 +276,7 @@ def test_a_tmux_failure_gets_no_enter(monkeypatch, error):
     assert pane.keys == []
 
 
+@pytest.mark.invariant
 def test_the_module_never_types_text():
     """The only key it may send is Enter. A literal-text send would type the prompt again."""
     source = inspect.getsource(unsent)
@@ -264,6 +285,7 @@ def test_the_module_never_types_text():
 
 
 @pytest.mark.parametrize("provider,text", [("claude-code", CLAUDE_UNSENT), ("codex-cli", CODEX_UNSENT)])
+@pytest.mark.invariant
 def test_an_input_box_that_has_scrolled_up_is_not_the_active_box(provider, text):
     """Lots of output below it means the box is scrollback, not the input line the member would send."""
     scrolled = text.rstrip("\n") + "\n" + "\n".join(f"output line {n}" for n in range(12)) + "\n"
@@ -273,6 +295,7 @@ def test_an_input_box_that_has_scrolled_up_is_not_the_active_box(provider, text)
 # ---- review 5939012062 on 146a06ab -------------------------------------------
 
 
+@pytest.mark.invariant
 def test_a_pane_process_that_changes_during_the_second_capture_gets_no_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_UNSENT])
     pane.after_capture[2] = lambda: setattr(pane, "identity", "%8|52000")
@@ -281,6 +304,7 @@ def test_a_pane_process_that_changes_during_the_second_capture_gets_no_enter(mon
     assert pane.keys == []
 
 
+@pytest.mark.invariant
 def test_a_pane_that_dies_during_the_second_capture_gets_no_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_UNSENT])
     pane.after_capture[2] = lambda: setattr(pane, "alive", False)
@@ -289,6 +313,7 @@ def test_a_pane_that_dies_during_the_second_capture_gets_no_enter(monkeypatch):
     assert pane.keys == []
 
 
+@pytest.mark.invariant
 def test_a_transport_guard_withdrawn_during_the_second_capture_gets_no_enter(monkeypatch):
     pane = FakePane(monkeypatch, [CLAUDE_UNSENT, CLAUDE_UNSENT])
     asked = []
@@ -309,6 +334,7 @@ def codex_history_without_composer() -> str:
     return "\n".join(lines[:cut]).rstrip("\n") + "\n"
 
 
+@pytest.mark.invariant
 def test_a_codex_screen_without_an_active_composer_is_not_detected():
     assert unsent_wake_prompt_visible("codex-cli", codex_history_without_composer()) is False
 
@@ -320,11 +346,13 @@ def test_a_codex_screen_without_an_active_composer_is_not_detected():
     ("a footer that is not a status line", CODEX_UNSENT.replace("  GPT-6-Astra high · /home/…  ⚠ 1 warning · f2 to view", "just some text")),
     ("no blank line before the footer", CODEX_UNSENT.replace("\n\n  GPT-6-Astra", "\n  GPT-6-Astra")),
 ], ids=["no-footer", "extra-line-after-footer", "output-after-box", "footer-not-a-status-line", "no-blank-before-footer"])
+@pytest.mark.invariant
 def test_an_incomplete_or_unknown_codex_screen_fails_closed(name, screen_text):
     assert screen_text != CODEX_UNSENT
     assert unsent_wake_prompt_visible("codex-cli", screen_text) is False
 
 
+@pytest.mark.invariant
 def test_a_claude_box_with_a_long_tail_is_not_the_active_box():
     tail = "\n".join(f"  line {n}" for n in range(4))
     assert unsent_wake_prompt_visible("claude-code", CLAUDE_UNSENT.rstrip("\n") + "\n" + tail + "\n") is False
@@ -335,6 +363,7 @@ def test_a_claude_box_with_a_long_tail_is_not_the_active_box():
     pytest.param("claude-code", CLAUDE_UNSENT, "· Working (12s · Esc to interrupt)", id="claude-working-capital-esc"),
     pytest.param("codex-cli", CODEX_UNSENT, "• Working (3s • esc to interrupt)", id="codex-working"),
 ])
+@pytest.mark.invariant
 def test_a_busy_screen_fails_closed(provider, text, marker):
     lines = text.split("\n")
     box = max(i for i, line in enumerate(lines) if line.startswith(("❯", "›")))
@@ -347,6 +376,7 @@ def test_a_busy_screen_fails_closed(provider, text, marker):
 
 @pytest.mark.parametrize("provider,text", [
     pytest.param("claude-code", CLAUDE_UNSENT, id="claude"), pytest.param("codex-cli", CODEX_UNSENT, id="codex")])
+@pytest.mark.invariant
 def test_an_old_busy_line_far_up_the_scrollback_does_not_block_detection(provider, text):
     old = "✻ Thinking… (esc to interrupt)\n" + "\n".join(f"history {n}" for n in range(30)) + "\n"
     assert unsent_wake_prompt_visible(provider, old + text) is True

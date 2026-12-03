@@ -17,7 +17,7 @@ afterEach(() => {
   window.history.replaceState(null, '', '/')
 })
 
-it('rotates an actor, copies its token, and clears the reveal before revoke and restore', async () => {
+it('rotates an actor, copies its token, and clears the reveal before revoke and restore', async () => { // invariant
   window.history.replaceState(null, '', '/agent-mail/external-actors')
   setOperatorToken('test-director-key')
   const revoked = { ...actor, revoked_at: '2026-11-28T10:00:00' }

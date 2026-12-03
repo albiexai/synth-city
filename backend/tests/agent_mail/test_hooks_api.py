@@ -32,6 +32,7 @@ async def _authenticated_headers(client, cwd):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_session_start_uses_authenticated_member_and_injects(client, db, tmp_path):
     cwd = tmp_path / "myrepo"
     cwd.mkdir()
@@ -51,6 +52,7 @@ async def test_session_start_uses_authenticated_member_and_injects(client, db, t
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_codex_hook_registers_with_codex_session_key(client, db, tmp_path):
     cwd = tmp_path / "myrepo"
     cwd.mkdir()
@@ -72,6 +74,7 @@ async def test_codex_hook_registers_with_codex_session_key(client, db, tmp_path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_copilot_hook_registers_with_copilot_session_key(client, db, tmp_path):
     cwd = tmp_path / "myrepo"
     cwd.mkdir()
@@ -112,6 +115,7 @@ def _opencode_gate(monkeypatch, state):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_opencode_hook_registers_with_opencode_session_key(client, db, tmp_path, monkeypatch):
     cwd = tmp_path / "myrepo"
     cwd.mkdir()
@@ -137,6 +141,7 @@ async def test_opencode_hook_registers_with_opencode_session_key(client, db, tmp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["unsupported", "unknown", "ok"])
 @pytest.mark.parametrize("route", ["session-start", "user-prompt-submit", "post-tool-use"])
+@pytest.mark.invariant
 async def test_opencode_hook_registration_is_refused_below_2(client, db, tmp_path, monkeypatch, state, route):
     from app.config import settings
 
@@ -162,6 +167,7 @@ async def test_opencode_hook_registration_is_refused_below_2(client, db, tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_hook_gate_applies_only_to_opencode(client, db, tmp_path, monkeypatch):
     from app.services import opencode_version
 
@@ -181,6 +187,7 @@ async def test_hook_gate_applies_only_to_opencode(client, db, tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_codex_hook_session_key_is_team_slot_qualified(client, db, tmp_path):
     cwd = tmp_path / "myrepo"
     cwd.mkdir()
@@ -239,6 +246,7 @@ async def test_codex_hook_session_key_is_team_slot_qualified(client, db, tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_session_start_without_session_id_fails_soft(client):
     resp = await client.post("/api/v1/agent-mail/hooks/session-start", json={"cwd": "/tmp"})
     assert resp.status_code == 200

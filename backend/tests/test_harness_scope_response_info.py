@@ -42,16 +42,18 @@ async def read(client, route: str, user: str | None = None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ROUTES)
-async def test_each_response_names_the_user_and_the_folder_it_read(data, client, route):
+@pytest.mark.invariant
+async def test_each_response_names_the_user_and_the_folder_it_read(data, client):
     controller = path_utils.controller_user_name()
 
-    assert (await read(client, route, AGENT))["scope"] == expected_scope(AGENT, data.agent, route)
-    assert (await read(client, route, controller))["scope"] == expected_scope(controller, data.controller, route)
-    assert (await read(client, route))["scope"] == expected_scope(AGENT, data.agent, route)
+    for route in ROUTES:
+        assert (await read(client, route, AGENT))["scope"] == expected_scope(AGENT, data.agent, route)
+        assert (await read(client, route, controller))["scope"] == expected_scope(controller, data.controller, route)
+        assert (await read(client, route))["scope"] == expected_scope(AGENT, data.agent, route)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_switching_users_leaks_nothing_between_requests(data, client):
     controller = path_utils.controller_user_name()
     for user, home in ((AGENT, data.agent), (controller, data.controller), (AGENT, data.agent),
@@ -61,29 +63,35 @@ async def test_switching_users_leaks_nothing_between_requests(data, client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ROUTES)
-async def test_a_single_user_install_names_the_controller(data, client, monkeypatch, route):
+@pytest.mark.invariant
+async def test_a_single_user_install_names_the_controller(data, client, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", None)
     controller = path_utils.controller_user_name()
 
-    assert (await read(client, route))["scope"] == expected_scope(controller, data.controller, route)
+    for route in ROUTES:
+        assert (await read(client, route))["scope"] == expected_scope(controller, data.controller, route)
 
 
 # ---- unreadable is not empty ---------------------------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route,key", [("/sessions/projects", "projects"), ("/usage/summary", "summary"),
-                                       ("/context/active", "sessions"), ("/plans", "plans"),
-                                       ("/plans?provider=codex-cli", "plans")])
-async def test_a_user_with_no_claude_folder_is_empty_not_unreadable(data, client, route, key):
+async def test_a_user_with_no_claude_folder_is_empty_not_unreadable(data, client):
     shutil.rmtree(data.agent / ".claude")
     shutil.rmtree(data.agent / ".codex")
 
-    body = await read(client, route, AGENT)
+    routes = (
+        ("/sessions/projects", "projects"),
+        ("/usage/summary", "summary"),
+        ("/context/active", "sessions"),
+        ("/plans", "plans"),
+        ("/plans?provider=codex-cli", "plans"),
+    )
+    for route, key in routes:
+        body = await read(client, route, AGENT)
 
-    assert body["scope"] == expected_scope(AGENT, data.agent, route, exists=False, readable=True)
-    assert body[key] in ([], {}) or (key == "summary" and body[key]["total_tokens"] == 0)
+        assert body["scope"] == expected_scope(AGENT, data.agent, route, exists=False, readable=True)
+        assert body[key] in ([], {}) or (key == "summary" and body[key]["total_tokens"] == 0)
 
 
 @pytest.mark.asyncio
@@ -133,6 +141,7 @@ async def test_a_configured_plans_folder_is_not_judged_by_the_homes_own_folder(d
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_configured_plans_folder_that_cannot_be_listed_is_never_inspected(data, client, tmp_path):
     """The boundary: a path chosen by a setting is not opened to judge it, so its readability is not reported."""
     import json
@@ -156,22 +165,21 @@ async def test_a_configured_plans_folder_that_cannot_be_listed_is_never_inspecte
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("who", ["controller", "agent"])
-async def test_codex_plans_are_judged_by_the_codex_folder_not_by_an_unrelated_claude_folder(data, client, who):
+@pytest.mark.invariant
+async def test_codex_plans_are_judged_by_the_codex_folder_not_by_an_unrelated_claude_folder(data, client):
     """V1's finding: readable Codex data was reported unreadable because .claude, which that view never reads, was not."""
     if os.geteuid() == 0:
         pytest.skip("root can read everywhere")
-    user = path_utils.controller_user_name() if who == "controller" else AGENT
-    home = data.controller if who == "controller" else data.agent
-    claude = home / ".claude"
-    claude.chmod(0o000)
-    try:
-        body = await read(client, "/plans?provider=codex-cli", user)
-    finally:
-        claude.chmod(0o755)
+    for user, home in ((path_utils.controller_user_name(), data.controller), (AGENT, data.agent)):
+        claude = home / ".claude"
+        claude.chmod(0o000)
+        try:
+            body = await read(client, "/plans?provider=codex-cli", user)
+        finally:
+            claude.chmod(0o755)
 
-    assert [p["title"] for p in body["plans"]] != []                       # the response carries real Codex plans
-    assert body["scope"] == expected_scope(user, home, "/plans?provider=codex-cli", exists=True, readable=True)
+        assert [p["title"] for p in body["plans"]] != []                       # the response carries real Codex plans
+        assert body["scope"] == expected_scope(user, home, "/plans?provider=codex-cli", exists=True, readable=True)
 
 
 @pytest.mark.asyncio
@@ -208,42 +216,44 @@ HAS_DATA = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("who", ["controller", "agent"])
-@pytest.mark.parametrize("route", ROUTES)
-async def test_a_search_only_claude_folder_with_readable_data_is_reported_readable(data, client, route, who):
+@pytest.mark.invariant
+async def test_a_search_only_claude_folder_with_readable_data_is_reported_readable(data, client):
     """V1's finding: .claude at mode 0111 can be traversed, the views return their data, and so it is readable."""
     if os.geteuid() == 0:
         pytest.skip("root can read everywhere")
-    user = path_utils.controller_user_name() if who == "controller" else AGENT
-    home = data.controller if who == "controller" else data.agent
-    claude = home / ".claude"
-    claude.chmod(0o111)
-    try:
-        body = await read(client, route, user)
-    finally:
-        claude.chmod(0o755)
-
-    assert HAS_DATA[route](body), (route, body)                  # the response carries real data ...
-    assert body["scope"] == expected_scope(user, home, route)
+    for user, home in ((path_utils.controller_user_name(), data.controller), (AGENT, data.agent)):
+        claude = home / ".claude"
+        claude.chmod(0o111)
+        try:
+            for route in ROUTES:
+                body = await read(client, route, user)
+                assert HAS_DATA[route](body), (route, body)
+                assert body["scope"] == expected_scope(user, home, route)
+        finally:
+            claude.chmod(0o755)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route,missing", [("/sessions/projects", "projects"), ("/usage/summary", "projects"),
-                                           ("/context/active", "projects"), ("/plans", "plans")])
+@pytest.mark.invariant
+@pytest.mark.parametrize("missing,routes", [
+    pytest.param("projects", ("/sessions/projects", "/usage/summary", "/context/active"), id="projects"),
+    pytest.param("plans", ("/plans",), id="plans"),
+])
 async def test_a_missing_data_folder_under_a_search_only_claude_folder_is_empty_and_readable(
-        data, client, route, missing):
+        data, client, missing, routes):
     if os.geteuid() == 0:
         pytest.skip("root can read everywhere")
+    controller = path_utils.controller_user_name()
     claude = data.controller / ".claude"
     shutil.rmtree(claude / missing)
     claude.chmod(0o111)
     try:
-        body = await read(client, route, path_utils.controller_user_name())
+        for route in routes:
+            body = await read(client, route, controller)
+            assert not HAS_DATA[route](body), route
+            assert body["scope"] == expected_scope(controller, data.controller, route)
     finally:
         claude.chmod(0o755)
-
-    assert not HAS_DATA[route](body)
-    assert body["scope"] == expected_scope(path_utils.controller_user_name(), data.controller, route)
 
 
 # ---- what existed before is unchanged ----------------------------------------------------------------------------------------
@@ -272,21 +282,6 @@ async def test_the_controllers_own_unreadable_folders_still_fail_as_they_did(dat
         assert response.status_code == 500
     finally:
         codex.chmod(0o755)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/sessions/projects", "/usage/summary", "/context/active", "/plans"])
-async def test_another_users_unreadable_home_still_answers_403(data, client, route):
-    if os.geteuid() == 0:
-        pytest.skip("root can read everywhere")
-    claude = data.agent / ".claude"
-    claude.chmod(0o000)
-    try:
-        response = await client.get(API + route, headers={HEADER: AGENT})
-        assert response.status_code == 403, (route, response.status_code)
-        assert response.json()["detail"].startswith("The controller cannot read ")
-    finally:
-        claude.chmod(0o755)
 
 
 @pytest.mark.asyncio

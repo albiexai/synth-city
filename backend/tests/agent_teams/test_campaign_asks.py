@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import func, select, text, update
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models.database import (
@@ -122,6 +122,7 @@ async def _record_changes(db, world):
 
 
 # Each role gets its own question
+@pytest.mark.invariant
 async def test_the_leader_ask_is_a_context_request_with_its_question_and_the_pinned_version(db, team):
     view = await _ask(db, team, director_question="Why did #1 wait?")
     request = await db.get(MailMessage, view.id)
@@ -142,6 +143,7 @@ async def test_each_role_has_its_own_question(db, team):
     assert "factory and the process" in (await db.get(MailMessage, supervisor.id)).body_markdown.lower()
 
 
+@pytest.mark.invariant
 async def test_a_supervisor_ask_is_a_notice_the_supervisor_can_read(db, team):
     from app.services.agent_team_supervisor_service import is_supervisor_message, supervisor_inbox
     view = await _ask(db, team, "supervisor")
@@ -150,6 +152,7 @@ async def test_a_supervisor_ask_is_a_notice_the_supervisor_can_read(db, team):
     assert view.id in [message.id for message in await supervisor_inbox(db, team.actor)]
 
 
+@pytest.mark.invariant
 async def test_a_role_the_team_lacks_is_refused(db, team):
     preset = await db.get(AgentTeamPreset, team.world.team)
     preset.supervisor_actor_id = None
@@ -163,6 +166,7 @@ async def test_a_role_the_team_lacks_is_refused(db, team):
 
 
 # The verifier warning
+@pytest.mark.invariant
 async def test_a_live_verifier_ask_needs_the_warning_acknowledged(db, team):
     with pytest.raises(asks.AskError) as error:
         await _ask(db, team, "verifier", team.v1)
@@ -173,6 +177,7 @@ async def test_a_live_verifier_ask_needs_the_warning_acknowledged(db, team):
     assert (await _ask(db, team, "verifier", team.v1, acknowledge_verifier_warning=True)).role == "verifier"
 
 
+@pytest.mark.invariant
 async def test_a_frozen_campaign_needs_no_verifier_warning_and_pins_its_final_version(db, team):
     frozen = await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
     assert frozen is not None
@@ -183,6 +188,7 @@ async def test_a_frozen_campaign_needs_no_verifier_warning_and_pins_its_final_ve
 
 
 # The reply is attached to the right request and version
+@pytest.mark.invariant
 async def test_a_reply_is_attached_to_its_request_with_the_same_version(db, team):
     first, second = await _ask(db, team), await _ask(db, team, "verifier", team.v1, acknowledge_verifier_warning=True)
     await _answer(db, first.id, team.leader, "Queue was the cause.")
@@ -194,6 +200,7 @@ async def test_a_reply_is_attached_to_its_request_with_the_same_version(db, team
     assert views[second.id].status == "open" and views[second.id].reply is None
 
 
+@pytest.mark.invariant
 async def test_a_reply_from_another_sender_or_thread_does_not_attach(db, team):
     view = await _ask(db, team, "verifier", team.v1, acknowledge_verifier_warning=True)
     with pytest.raises(Exception):  # the Mail service refuses an answer from a member who was not asked
@@ -203,6 +210,7 @@ async def test_a_reply_from_another_sender_or_thread_does_not_attach(db, team):
     assert (await _list(db, team))[0].status == "open"
 
 
+@pytest.mark.invariant
 async def test_a_note_in_the_thread_is_not_an_answer(db, team):
     view = await _ask(db, team)
     await mail.send_message(db, MailMessageCreate(kind="message", thread_root_id=view.id,
@@ -213,6 +221,7 @@ async def test_a_note_in_the_thread_is_not_an_answer(db, team):
     assert error.value.code == "campaign_ask_open"
 
 
+@pytest.mark.invariant
 async def test_a_supervisor_reply_attaches_and_closes_the_ask(db, team):
     view = await _ask(db, team, "supervisor")
     await _supervisor_reply(db, view.id, team.actor)
@@ -223,6 +232,7 @@ async def test_a_supervisor_reply_attaches_and_closes_the_ask(db, team):
     assert (await _ask(db, team, "supervisor")).id != view.id  # the next ask is allowed
 
 
+@pytest.mark.invariant
 async def test_another_actors_reply_in_the_supervisor_thread_does_not_attach(db, team):
     view = await _ask(db, team, "supervisor")
     other = MailExternalActor(actor_key="other", display_name="Other", kind="external_tool", token_hash="y")
@@ -237,6 +247,7 @@ async def test_another_actors_reply_in_the_supervisor_thread_does_not_attach(db,
 
 
 # One open request per agent per campaign
+@pytest.mark.invariant
 async def test_one_open_request_per_agent_and_campaign(db, team):
     view = await _ask(db, team)
     with pytest.raises(asks.AskError) as error:
@@ -249,6 +260,7 @@ async def test_one_open_request_per_agent_and_campaign(db, team):
     assert (await db.get(MailMessage, again.id)).delivery_key.endswith(":2")
 
 
+@pytest.mark.invariant
 async def test_two_concurrent_callers_for_one_agent_get_one_request_and_one_conflict(db, team):
     maker = async_sessionmaker(db.bind, expire_on_commit=False)
 
@@ -268,6 +280,7 @@ async def test_two_concurrent_callers_for_one_agent_get_one_request_and_one_conf
         MailMessage.kind == "context_request"))) == 1
 
 
+@pytest.mark.invariant
 async def test_a_reply_racing_a_second_ask_cannot_open_two(db, team):
     view = await _ask(db, team)
     await _answer(db, view.id, team.leader)
@@ -288,6 +301,7 @@ async def test_a_reply_racing_a_second_ask_cannot_open_two(db, team):
     assert len(open_now) == 1
 
 
+@pytest.mark.invariant
 async def test_a_failed_send_leaves_no_snapshot_row(db, team, monkeypatch):
     async def broken(*args, **kwargs):
         raise RuntimeError("mail down")
@@ -300,6 +314,7 @@ async def test_a_failed_send_leaves_no_snapshot_row(db, team, monkeypatch):
 
 
 # The version: reuse, final-only reads, freeze and recompute unchanged
+@pytest.mark.invariant
 async def test_two_asks_at_unchanged_records_share_one_version_and_a_change_makes_a_new_one(db, team):
     one = await _ask(db, team)
     two = await _ask(db, team, "supervisor")
@@ -312,6 +327,7 @@ async def test_two_asks_at_unchanged_records_share_one_version_and_a_change_make
     assert sorted(row.version for row in rows) == [-2, -1] and all(row.purpose == "ask" for row in rows)
 
 
+@pytest.mark.invariant
 async def test_ask_rows_do_not_change_latest_freeze_or_recompute(db, team):
     await _ask(db, team)
     assert await snapshots.latest(db, team.campaign.id) is None  # an ask is not a frozen version
@@ -328,6 +344,7 @@ async def test_ask_rows_do_not_change_latest_freeze_or_recompute(db, team):
     assert (await snapshots.latest(db, team.campaign.id)).version == 2
 
 
+@pytest.mark.invariant
 async def test_concurrent_freezes_with_ask_rows_present_store_one_final_version(db, team):
     await _ask(db, team)
     maker = async_sessionmaker(db.bind, expire_on_commit=False)
@@ -342,6 +359,7 @@ async def test_concurrent_freezes_with_ask_rows_present_store_one_final_version(
         CampaignSnapshot.purpose == "final"))) == 1
 
 
+@pytest.mark.invariant
 async def test_the_campaign_list_reads_only_final_versions(db, team):
     from app.services.factory_campaign_list_service import campaign_list
     await _ask(db, team)
@@ -350,6 +368,7 @@ async def test_the_campaign_list_reads_only_final_versions(db, team):
 
 
 # Stale: the current version id differs
+@pytest.mark.invariant
 async def test_an_ask_is_current_until_the_records_change_then_stale_by_version_id(db, team):
     view = await _ask(db, team)
     listed = (await _list(db, team))[0]
@@ -361,6 +380,7 @@ async def test_an_ask_is_current_until_the_records_change_then_stale_by_version_
     assert listed.metrics_unchanged is None  # no current version to compare with
 
 
+@pytest.mark.invariant
 async def test_a_new_frozen_version_is_stale_and_metrics_unchanged_is_detail_only(db, team):
     await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
     await _ask(db, team)
@@ -373,6 +393,7 @@ async def test_a_new_frozen_version_is_stale_and_metrics_unchanged_is_detail_onl
     assert (changed.stale, changed.metrics_unchanged) == (True, False)
 
 
+@pytest.mark.invariant
 async def test_missing_evidence_is_unknown_never_current(db, team):
     view = await _ask(db, team)
     await db.execute(text("UPDATE campaign_snapshots SET fingerprint = NULL"))
@@ -383,6 +404,7 @@ async def test_missing_evidence_is_unknown_never_current(db, team):
 
 
 # V1 review 128: the version on the stored reply, the live measurements, the link, the numbers, the digest
+@pytest.mark.invariant
 async def test_the_stored_reply_carries_the_root_version_and_the_sender_cannot_name_another(db, team):
     view = await _ask(db, team)
     await mail.send_message(db, MailMessageCreate(kind="answer", thread_root_id=view.id, sender_member_id=team.leader.id,
@@ -392,6 +414,7 @@ async def test_the_stored_reply_carries_the_root_version_and_the_sender_cannot_n
     assert (await _list(db, team))[0].reply.snapshot_version_id == view.referenced_version_id
 
 
+@pytest.mark.invariant
 async def test_a_reply_that_stores_no_version_does_not_attach(db, team):
     view = await _ask(db, team)
     db.add(MailMessage(kind="answer", thread_root_id=view.id, sender_type="member", sender_member_id=team.leader.id,
@@ -401,6 +424,7 @@ async def test_a_reply_that_stores_no_version_does_not_attach(db, team):
     assert (listed.status, listed.reply) == ("open", None)
 
 
+@pytest.mark.invariant
 async def test_a_reply_that_stores_another_version_does_not_attach(db, team):
     view = await _ask(db, team)
     db.add(MailMessage(kind="answer", thread_root_id=view.id, sender_type="member", sender_member_id=team.leader.id,
@@ -410,6 +434,7 @@ async def test_a_reply_that_stores_another_version_does_not_attach(db, team):
     assert (await _list(db, team))[0].status == "open"
 
 
+@pytest.mark.invariant
 async def test_a_second_labelled_issue_makes_a_new_version_and_the_old_ask_stale(db, team):
     first = await _ask(db, team)
     grown = _client()
@@ -430,6 +455,7 @@ async def _audit_event(db, preset_id, key):
     await db.commit()
 
 
+@pytest.mark.invariant
 async def test_an_audit_event_of_another_team_leaves_the_ask_current_and_its_own_team_event_does_not(db, team):
     await _ask(db, team)
     await _audit_event(db, team.world.other, await audit.current_context_key(db, "team", team.world.other))
@@ -441,6 +467,7 @@ async def test_an_audit_event_of_another_team_leaves_the_ask_current_and_its_own
     assert (await _list(db, team))[0].stale is True  # this team's own event does
 
 
+@pytest.mark.invariant
 async def test_a_membership_that_cannot_be_read_is_unknown_and_never_reused_as_current(db, team):
     view = await _ask(db, team)
     broken = _client(broken={"a2"})
@@ -458,6 +485,7 @@ async def test_a_membership_that_cannot_be_read_is_unknown_and_never_reused_as_c
     assert views[other.id].stale is True and views[other.id].state == "known"  # read again: stale, not current
 
 
+@pytest.mark.invariant
 async def test_the_link_names_the_version_and_the_request_carries_it(db, team):
     one = await _ask(db, team)
     await _record_changes(db, team.world)
@@ -477,6 +505,7 @@ def _went(**changes):
     return {**went, **changes}
 
 
+@pytest.mark.invariant
 async def test_a_verifier_request_lists_the_recorded_review_and_rework_first_with_counts_and_coverage(db, team):
     payload = {"metrics": [{"name": "issues_in_scope", "value": 3, "counting_unit": "issue", "coverage": "full",
                             "sample_count": 3}], "time_went": _went()}
@@ -495,6 +524,7 @@ async def test_a_verifier_request_lists_the_recorded_review_and_rework_first_wit
     assert body.index("- Review time:") < body.index("- issues_in_scope:") and "- Rework:" in body
 
 
+@pytest.mark.invariant
 async def test_every_request_carries_item_time_the_time_split_and_hand_merges(db, team):
     """#1565 audit A1, A2: the key numbers an agent answers from, with their counts and coverage; a verifier's rework
     counts the changes-required verdicts, most of this factory's rework (a new head inside one attempt)."""
@@ -520,6 +550,7 @@ async def test_every_request_carries_item_time_the_time_split_and_hand_merges(db
     assert "Item time: not recorded in this version" in older and "Hand merges: not recorded" in older
 
 
+@pytest.mark.invariant
 async def test_a_snapshot_counts_the_changes_required_verdicts_of_its_attempts(db, team):
     """#1565 audit A2: the snapshot carries the verdict count the verifier's rework line reads."""
     from app.services.retro_attempt_collector import CollectedAttempt
@@ -535,6 +566,7 @@ async def test_a_snapshot_counts_the_changes_required_verdicts_of_its_attempts(d
     assert went.changes_required == 3
 
 
+@pytest.mark.invariant
 async def test_metrics_unchanged_compares_the_repository_counts_too(db, team):
     await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
     await _ask(db, team)
@@ -548,6 +580,7 @@ async def test_metrics_unchanged_compares_the_repository_counts_too(db, team):
     assert (await _list(db, team, moved))[0].metrics_unchanged is False
 
 
+@pytest.mark.invariant
 async def test_a_finished_campaign_with_no_final_version_is_unknown_with_a_reason(db, team):
     view = await _ask(db, team)
     team.campaign.status = "finished"
@@ -591,6 +624,7 @@ class Flapping(FakeGithub):
         return [i for i in plan if label in {x["name"] for x in i["labels"]}]
 
 
+@pytest.mark.invariant
 async def test_a_labelled_issue_that_closes_makes_a_new_version(db, team):
     first = await _ask(db, team)
     closed = _client()
@@ -605,6 +639,7 @@ async def test_a_labelled_issue_that_closes_makes_a_new_version(db, team):
             ).referenced_version_id == second.referenced_version_id  # and unchanged records reuse it
 
 
+@pytest.mark.invariant
 async def test_a_recorded_rate_limit_window_makes_a_new_version(db, team):
     await _recording(db)
     first = await _ask(db, team)
@@ -616,6 +651,7 @@ async def test_a_recorded_rate_limit_window_makes_a_new_version(db, team):
     assert _measure(await db.get(CampaignSnapshot, second.referenced_version_id), "rate_limited_seconds")["value"] == 3600
 
 
+@pytest.mark.invariant
 async def test_the_payload_and_its_identity_come_from_one_membership_observation(db, team):
     small = [_issue("a1", 1)]
     big = [_issue("a1", 1), _issue("a1", 5), _issue("a1", 6)]
@@ -628,6 +664,7 @@ async def test_the_payload_and_its_identity_come_from_one_membership_observation
     assert _measure(await db.get(CampaignSnapshot, again.referenced_version_id), "issues_in_scope")["value"] == 2
 
 
+@pytest.mark.invariant
 async def test_an_incomplete_observation_is_never_stored_as_complete(db, team):
     github = Flapping(["broken", [_issue("a1", 1)]], labelled={"a2": [_issue("a2", 3, state="closed")]})
     first = await _ask(db, team, client=github)
@@ -640,6 +677,7 @@ async def test_an_incomplete_observation_is_never_stored_as_complete(db, team):
 
 @pytest.mark.parametrize("change,moves", [("closed", True), ("rate_window", True), ("new_issue", True),
                                           ("other_team_event", False)])
+@pytest.mark.invariant
 async def test_an_ask_makes_a_new_version_exactly_when_a_fresh_snapshot_differs(db, team, change, moves):
     await _recording(db)
     github = _client()
@@ -684,6 +722,7 @@ def _digest(payload):
 
 
 @pytest.mark.parametrize("recorder", [False, True])
+@pytest.mark.invariant
 async def test_a_freeze_with_no_new_record_leaves_the_measurements_unchanged_but_the_ask_stale(db, team, recorder):
     if recorder:
         await _recording(db)
@@ -695,6 +734,7 @@ async def test_a_freeze_with_no_new_record_leaves_the_measurements_unchanged_but
     assert (listed.stale, listed.version_changed, listed.metrics_unchanged) == (True, True, True)
 
 
+@pytest.mark.invariant
 def test_the_end_of_a_generated_coverage_window_is_not_compared():
     first, second = T0 + timedelta(days=10), T0 + timedelta(days=10, seconds=1)
     unmarked = lambda cut: f"{T0.isoformat()}/{cut.isoformat()}: no forward-coverage marker is installed"  # noqa: E731
@@ -705,6 +745,7 @@ def test_the_end_of_a_generated_coverage_window_is_not_compared():
     assert _digest(_payload(first, marker=late, reason=after)) == _digest(_payload(second, marker=late, reason=after))
 
 
+@pytest.mark.invariant
 def test_the_start_of_the_rolling_four_hour_window_is_not_compared_and_the_campaign_start_is():
     first, second = T0 + timedelta(days=10), T0 + timedelta(days=10, seconds=1)
     assert _digest(_payload(first)) == _digest(_payload(second))  # as_of minus four hours moves with the cutoff
@@ -716,6 +757,7 @@ def test_the_start_of_the_rolling_four_hour_window_is_not_compared_and_the_campa
     assert _digest(other) != _digest(moved)  # a recorded start is compared
 
 
+@pytest.mark.invariant
 def test_a_recorded_time_that_equals_the_cutoff_is_still_compared_when_it_moves():
     """A recorded time that equals the cutoff in both versions, and moves with the cutoff, is a real change."""
     cut, next_cut = T0 + timedelta(days=10), T0 + timedelta(days=10, seconds=1)
@@ -738,6 +780,7 @@ def test_a_recorded_time_that_equals_the_cutoff_is_still_compared_when_it_moves(
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1, 2])
+@pytest.mark.invariant
 def test_another_recorders_start_at_a_cutoff_does_not_change_how_the_rate_limit_text_reads(offset):
     """V1 review 131: two versions one second apart, the rate-limit recorder started after both, the check-run
     recorder started at the same moment in both. Only the rate-limit recorder decides how its text reads."""
@@ -753,6 +796,7 @@ def test_another_recorders_start_at_a_cutoff_does_not_change_how_the_rate_limit_
     assert _digest(one) != _digest(moved)
 
 
+@pytest.mark.invariant
 def test_a_rate_limit_start_at_a_cutoff_is_a_recorded_fact_and_the_same_start_in_both_versions_is_no_change():
     first, second = T0 + timedelta(days=10), T0 + timedelta(days=10, seconds=1)
     partial = lambda cut: f"{T0.isoformat()}/{first.isoformat()}: before instrumentation start"  # noqa: E731
@@ -764,6 +808,7 @@ def test_a_rate_limit_start_at_a_cutoff_is_a_recorded_fact_and_the_same_start_in
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1, 2])
+@pytest.mark.invariant
 async def test_two_versions_one_second_apart_stay_unchanged_whenever_the_check_run_recorder_started(db, team, offset):
     """V1 review 131 end to end: the rate-limit recorder started after both cutoffs, so its measure is unavailable in
     both. The check-run recorder started one second before, at, or after the cutoffs."""
@@ -795,6 +840,7 @@ async def test_build_snapshot_gives_the_builder_a_membership_only_when_it_was_gi
     assert [len(args) for args in calls] == [5, 6] and calls[1][5] is observed
 
 
+@pytest.mark.invariant
 async def test_a_recompute_whose_observation_is_later_than_the_cutoff_leaves_the_membership_unknown(db, team):
     await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=CUTOFF)
     await snapshots.recompute(db, team.campaign, _client(), actor=OPERATOR, as_of=CUTOFF,
@@ -805,6 +851,7 @@ async def test_a_recompute_whose_observation_is_later_than_the_cutoff_leaves_the
 
 
 # Wait counts and the lesson
+@pytest.mark.invariant
 async def test_asks_add_no_waits_on_a_decision(db, team):
     await _ask(db, team)
     await _ask(db, team, "supervisor")
@@ -812,6 +859,7 @@ async def test_asks_add_no_waits_on_a_decision(db, team):
         FactoryAuditEvent.event_kind == "mail_wait_started"))) == 0
 
 
+@pytest.mark.invariant
 async def test_a_lesson_is_recorded_once_on_an_answered_ask(db, team):
     view = await _ask(db, team)
     with pytest.raises(asks.AskError) as error:
@@ -826,6 +874,35 @@ async def test_a_lesson_is_recorded_once_on_an_answered_ask(db, team):
     assert (await _list(db, team))[0].lesson.text == "Batch the approvals."
 
 
+# #1659 (SIMP-05): recording a lesson builds only that ask's view, which is the one the ask list shows
+async def test_a_recorded_lesson_returns_the_listed_view_with_queries_that_do_not_grow_with_other_asks(db, team):
+    statements = []
+    engine = db.bind.sync_engine if hasattr(db.bind, "sync_engine") else db.bind
+    listen = lambda *args: statements.append(args[2])  # noqa: E731
+
+    async def counted(view, text):
+        statements.clear()
+        event.listen(engine, "before_cursor_execute", listen)
+        try:
+            lesson = await asks.record_lesson(db, team.campaign, view.id, text=text, actor=OPERATOR, client=_client())
+        finally:
+            event.remove(engine, "before_cursor_execute", listen)
+        return lesson, len(statements)
+
+    first = await _ask(db, team)
+    await _answer(db, first.id, team.leader)
+    lesson, alone = await counted(first, "Batch the approvals.")
+    assert lesson == next(view for view in await _list(db, team) if view.id == first.id)
+    second = await _ask(db, team, role="verifier", member=team.v1, acknowledge_verifier_warning=True)
+    await _ask(db, team, role="verifier", member=team.v2, acknowledge_verifier_warning=True)
+    await _ask(db, team, role="supervisor")
+    await _answer(db, second.id, team.v1)
+    lesson, crowded = await counted(second, "Review earlier.")
+    assert lesson == next(view for view in await _list(db, team) if view.id == second.id)
+    assert crowded == alone  # four asks in the campaign cost what one did
+
+
+@pytest.mark.invariant
 async def test_a_finished_campaign_without_a_frozen_version_refuses_asks(db, team):
     team.campaign.status = "finished"
     team.campaign.finished_at = T0 + timedelta(days=3)
@@ -845,6 +922,7 @@ async def _root(db, *, payload, key, recipient, sender_member_id=None, sender_ty
     return root
 
 
+@pytest.mark.invariant
 async def test_a_system_request_that_is_not_a_campaign_ask_still_refuses_an_answer(db, team):
     other_kind = await _root(db, payload={"kind": "something_else"}, key="campaign-ask:1:x:1", recipient=team.leader)
     no_prefix = await _root(db, payload={"kind": "campaign_ask"}, key="other:1", recipient=team.leader)
@@ -853,6 +931,7 @@ async def test_a_system_request_that_is_not_a_campaign_ask_still_refuses_an_answ
             await _answer(db, root.id, team.leader)
 
 
+@pytest.mark.invariant
 async def test_a_campaign_ask_with_a_member_sender_follows_the_old_rule_and_reaches_its_sender(db, team):
     root = await _root(db, payload={"kind": "campaign_ask"}, key="campaign-ask:1:x:1", recipient=team.leader,
                        sender_member_id=team.builder.id, sender_type="member")
@@ -861,6 +940,7 @@ async def test_a_campaign_ask_with_a_member_sender_follows_the_old_rule_and_reac
     assert [r.member_id for r in receipts] == [team.builder.id]
 
 
+@pytest.mark.invariant
 async def test_nobody_else_can_read_or_receive_a_reply_to_a_director_ask(db, team):
     view = await _ask(db, team)
     reply = await _answer(db, view.id, team.leader, "Private view.")
@@ -873,6 +953,7 @@ async def test_nobody_else_can_read_or_receive_a_reply_to_a_director_ask(db, tea
     await mail.require_member_thread(db, view.id, team.leader.id)  # the asked member still can
 
 
+@pytest.mark.invariant
 async def test_a_supervisor_reply_reaches_no_member(db, team):
     view = await _ask(db, team, "supervisor")
     reply = await _supervisor_reply(db, view.id, team.actor)
@@ -910,6 +991,7 @@ def _url(campaign, tail=""):
     return f"/api/v1/agent-teams/campaigns/{campaign.id}/asks{tail}"
 
 
+@pytest.mark.invariant
 async def test_ask_polls_share_membership_until_it_expires(client, db, team, monkeypatch):
     from app.api.v1 import campaign_asks as routes
 
@@ -942,6 +1024,7 @@ async def test_ask_polls_share_membership_until_it_expires(client, db, team, mon
     assert github.read == ["a1", "a2"] * 3
 
 
+@pytest.mark.invariant
 async def test_ask_polls_isolate_concurrent_campaigns(client, db, team, monkeypatch):
     from app.api.v1 import campaign_asks as routes
 
@@ -972,6 +1055,7 @@ async def test_ask_polls_isolate_concurrent_campaigns(client, db, team, monkeypa
     assert lookups == [("o", "a1", "v4.4"), ("o", "a2", "v4.4"), ("o", "b1", "v4.5")]
 
 
+@pytest.mark.invariant
 async def test_ask_polls_isolate_a_successor_with_the_same_selector_and_start(client, db, team, monkeypatch):
     from app.api.v1 import campaign_asks as routes
 
@@ -1021,6 +1105,7 @@ async def test_overlapping_ask_polls_share_one_membership_refresh(client, db, te
     assert routes.github_client.read == ["a1", "a2"]
 
 
+@pytest.mark.invariant
 async def test_the_routes_ask_list_and_record_a_lesson(client, db, team):
     from app.main import app
 
@@ -1069,6 +1154,7 @@ async def test_the_frontend_create_route_is_registered_and_takes_the_body_that_t
 
 
 @pytest.mark.parametrize("role", ["leader", "supervisor", "verifier"])
+@pytest.mark.invariant
 async def test_bottleneck_evidence_travels_with_the_pinned_ask_and_its_reply(client, db, team, role):
     fixture = Path(__file__).resolve().parents[3] / "frontend/tests/fixtures/factory/campaign-ask-create-route.json"
     route = json.loads(fixture.read_text(encoding="utf-8"))
@@ -1104,6 +1190,7 @@ async def test_bottleneck_evidence_travels_with_the_pinned_ask_and_its_reply(cli
 
 
 @pytest.mark.parametrize("ranking_changed", [False, True])
+@pytest.mark.invariant
 async def test_the_pin_records_the_whole_campaign_at_send_time(client, db, team, monkeypatch, ranking_changed):
     from app.api.v1 import campaign_asks as ask_routes, factory
 
@@ -1156,6 +1243,7 @@ async def test_the_frontend_lesson_route_is_registered_and_takes_the_body_that_t
     assert recorded.status_code == 200 and recorded.json()["lesson"]["text"] == route["body"]["text"]
 
 
+@pytest.mark.invariant
 async def test_the_frontend_verifier_ask_contract(client, team):
     """#1536: the page lists verifiers from three reads and sends the verifier body. The fixture is the frontend test's too."""
     from app.main import app
@@ -1187,6 +1275,7 @@ async def test_the_frontend_verifier_ask_contract(client, team):
     assert sent.status_code == 201 and sent.json()["role"] == "verifier" and sent.json()["agent_label"] == "V1"
 
 
+@pytest.mark.invariant
 async def test_the_verifier_warning_is_a_409_with_its_code_and_text(client, team):
     response = await client.post(_url(team.campaign), json={"role": "verifier", "member_id": team.v1.id})
     assert response.status_code == 409 and response.json()["detail"]["code"] == "campaign_ask_verifier_warning"
@@ -1196,6 +1285,7 @@ async def test_the_verifier_warning_is_a_409_with_its_code_and_text(client, team
     assert ok.status_code == 201
 
 
+@pytest.mark.invariant
 async def test_the_write_routes_need_the_operator_token_and_an_unknown_campaign_is_404(client, team):
     anonymous = httpx.AsyncClient(transport=client._transport, base_url="http://test")
     async with anonymous:
@@ -1204,6 +1294,7 @@ async def test_the_write_routes_need_the_operator_token_and_an_unknown_campaign_
 
 
 # Upgrade: a database from before the columns
+@pytest.mark.invariant
 async def test_an_old_database_gets_the_columns_and_its_versions_read_as_final(tmp_path):
     from sqlalchemy.ext.asyncio import create_async_engine
 

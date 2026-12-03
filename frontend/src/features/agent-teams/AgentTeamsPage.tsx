@@ -834,6 +834,9 @@ export function AgentTeamsPage() {
   const selectedPresetId = requestedTeamId ?? (hasTeamParam ? null : selectedPresetIdState)
   const presetRequestIdRef = useRef(0)
   const [loading, setLoading] = useState(true)
+  // #1833: a read that has not answered, or that failed, is not "no teams". ``loaded`` is true once a read has answered.
+  const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [presetDialog, setPresetDialog] = useState<PresetDialogState>(null)
   const [slotDialog, setSlotDialog] = useState<SlotDialogState>(null)
@@ -949,6 +952,8 @@ export function AgentTeamsPage() {
       const response = await fetchAgentTeamPresets()
       if (requestId !== presetRequestIdRef.current) return
       setPresets(response.presets)
+      setLoaded(true)
+      setLoadError(null)
       setSelectedPresetId((current) => {
         if (hasTeamParam) return requestedTeamId
         if (current && response.presets.some((preset) => preset.id === current)) return current
@@ -968,7 +973,9 @@ export function AgentTeamsPage() {
       }
 
     } catch (error) {
-      if (requestId === presetRequestIdRef.current) toast.error(error instanceof Error ? error.message : 'Failed to load teams')
+      // The page says so inline, with Retry, and keeps a roster that was shown before.
+      // A blank message still counts as a failure: the alert always has text.
+      if (requestId === presetRequestIdRef.current) setLoadError((error instanceof Error && error.message.trim()) || 'Failed to load teams')
     } finally {
       if (requestId === presetRequestIdRef.current) setLoading(false)
     }
@@ -1365,7 +1372,8 @@ export function AgentTeamsPage() {
             <BookOpen className="mr-2 h-4 w-4" />
             How it works
           </Button>
-          <Button variant="outline" onClick={async () => {
+          {/* Initial team selection retires pending Director key prompts. */}
+          <Button variant="outline" disabled={loading && !hasTeamParam && selectedPresetId === null} onClick={async () => {
             try {
               if (!getOperatorToken()) {
                 const mode = await fetchAgentMailAuthenticationStatus()
@@ -1397,8 +1405,18 @@ export function AgentTeamsPage() {
 
       <SharedOperatorUserWarning />
       <div className="space-y-4">
+        {loadError && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded border border-destructive p-3 text-sm">
+            <span className="min-w-0 wrap-anywhere">
+              {loaded ? 'Data may be out of date. The latest read of the teams failed. ' : 'The teams could not be read. '}
+              {loadError}
+            </span>
+            <Button variant="outline" size="sm" onClick={loadPresets} disabled={loading}>Retry</Button>
+          </div>
+        )}
         <nav aria-label="Saved teams" className="flex flex-wrap items-center gap-2">
-          {presets.length === 0 && <span className="text-sm text-muted-foreground">No teams saved.</span>}
+          {!loaded && !loadError && <span role="status" className="text-sm text-muted-foreground">Loading teams…</span>}
+          {loaded && presets.length === 0 && <span className="text-sm text-muted-foreground">No teams saved.</span>}
           {presets.map((preset) => (
             <button
               key={preset.id}
@@ -1421,7 +1439,9 @@ export function AgentTeamsPage() {
         <div className="min-w-0 rounded-lg border">
           {!selectedPreset ? (
             <div className="p-8 text-sm text-muted-foreground">
-              {teamId ? 'This team does not exist. Select a team from the list.' : 'Select or create a team.'}
+              {!loaded
+                ? (loadError ? 'The team is not shown because the teams could not be read.' : 'Loading the team…')
+                : teamId ? 'This team does not exist. Select a team from the list.' : 'Select or create a team.'}
             </div>
           ) : (
             <div className="space-y-6 p-5">

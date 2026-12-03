@@ -17,8 +17,10 @@ import { ExternalActorsPage } from './features/agent-mail/ExternalActorsPage'
 import { AgentTeamsPage } from './features/agent-teams/AgentTeamsPage'
 import { RepositorySetupPage } from './features/factory/RepositorySetupPage'
 import { AuditMetricsPage } from './features/factory/AuditMetricsPanel'
-import { AuditAlias, InsightsIndexRedirect, InsightsPage, RetrospectivesTab } from './features/factory/InsightsPage'
+import { AuditAlias, InsightsIndexRedirect, InsightsPage } from './features/factory/InsightsPage'
+import { RetrospectivesList } from './features/factory/RetrospectivesList'
 import { CampaignPage } from './features/factory/pages/CampaignPage'
+import { CampaignCIPage } from './features/factory/pages/CampaignCIPage'
 import { NotFoundPage } from './components/shared/NotFoundPage'
 
 function HarnessSummaryAlias() { const { providerId } = useParams(); const { search, hash } = useLocation(); return <Navigate replace to={`/harnesses/${encodeURIComponent(providerId ?? '')}${search}${hash}`} /> }
@@ -38,8 +40,9 @@ function App() {
                 <Route path="audit" element={<AuditAlias />} />
                 <Route path="insights" element={<InsightsPage />}>
                   <Route index element={<InsightsIndexRedirect />} />
-                  <Route path="retrospectives" element={<RetrospectivesTab />} />
+                  <Route path="retrospectives" element={<RetrospectivesList />} />
                   <Route path="retrospectives/:campaignId" element={<CampaignPage />} />
+                  <Route path="retrospectives/:campaignId/ci" element={<CampaignCIPage />} />
                   <Route path="audit" element={<AuditMetricsPage />} />
                 </Route>
                 <Route path="work/:workItemId" element={<WorkDetailPage />} />

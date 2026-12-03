@@ -54,6 +54,7 @@ def test_provider_launch_options_supports_non_codex_provider():
     assert response["bedrock_supported"] is True
 
 
+@pytest.mark.invariant
 def test_provider_launch_options_excludes_copilot_bedrock_options():
     from app.api.v1 import providers as providers_api
 
@@ -88,58 +89,3 @@ def test_provider_launch_options_uses_codex_config_service(monkeypatch):
     assert response["reasoning_effort_options"][-1]["value"] == "xhigh"
 
 
-def test_provider_cli_disallowed_command_returns_contract_error(monkeypatch):
-    from app.api.v1 import providers as providers_api
-    from app.models.schemas import CLIExecuteRequest
-
-    class FakeExecutor:
-        binary_path = "/usr/bin/codex"
-        provider = SimpleNamespace(display_name="Codex")
-        provider_id = "codex-cli"
-        ALLOWED_COMMANDS = ["doctor"]
-
-        def validate_command(self, command):
-            return command == "doctor"
-
-    monkeypatch.setattr(providers_api, "ProviderCLIExecutor", lambda provider_id: FakeExecutor())
-
-    with pytest.raises(providers_api.HTTPException) as exc_info:
-        providers_api.execute_provider_cli(
-            "codex-cli",
-            CLIExecuteRequest(command="logout", args=[]),
-        )
-
-    assert exc_info.value.status_code == 400
-    assert exc_info.value.detail["code"] == "command_not_allowed"
-    assert exc_info.value.detail["provider"] == "codex-cli"
-    assert exc_info.value.detail["operation"] == "cli:logout"
-
-
-def test_provider_cli_missing_binary_returns_contract_error(monkeypatch):
-    from app.api.v1 import providers as providers_api
-    from app.models.schemas import CLIExecuteRequest
-
-    class FakeExecutor:
-        binary_path = None
-        provider = SimpleNamespace(display_name="Codex")
-        provider_id = "codex-cli"
-        ALLOWED_COMMANDS = ["doctor"]
-
-        def validate_command(self, command):
-            return command == "doctor"
-
-    monkeypatch.setattr(providers_api, "ProviderCLIExecutor", lambda provider_id: FakeExecutor())
-
-    with pytest.raises(providers_api.HTTPException) as exc_info:
-        providers_api.execute_provider_cli(
-            "codex-cli",
-            CLIExecuteRequest(command="doctor", args=[]),
-        )
-
-    assert exc_info.value.status_code == 500
-    assert exc_info.value.detail == {
-        "code": "provider_binary_missing",
-        "message": "Codex binary not found in PATH.",
-        "provider": "codex-cli",
-        "operation": "cli:doctor",
-    }

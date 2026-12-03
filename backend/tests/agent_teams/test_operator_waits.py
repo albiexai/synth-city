@@ -6,14 +6,19 @@ a supplied external-actor identity, and nobody when no actor was supplied.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
+import httpx
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import event, select, text, update
 
 from app.config import settings
+from app.database import get_db
+from app.main import app
 from app.models.database import (
-    FactoryAuditEvent, GithubAttemptScopeRevision, GithubOwnerObservationPause, GithubWorkItem, MailAgentSession,
+    FactoryAuditEvent, FactoryContextKey, GithubAttemptScopeRevision, GithubOwnerObservationPause, GithubWorkItem,
+    MailAgentSession,
 )
 from app.services import decision_wait_service as waits
 from app.services import factory_audit_service as audit
@@ -24,11 +29,26 @@ from tests.agent_mail.test_api import (  # noqa: F401  (fixtures of the Mail API
     _continuation_approval_fixture, _continuation_request_body, _stub_continuation_github, client,
 )
 
+from tests.agent_teams.test_github_verification_service import _database
+
 pytestmark = pytest.mark.asyncio
 HOLD = (waits.HOLD_STARTED, waits.HOLD_ENDED)
 PAUSE = (waits.PAUSE_STARTED, waits.PAUSE_ENDED)
 OPERATOR = "hold-operator-token"
 SUPERVISOR = audit.derive_actor(actor_kind="external_actor", external_actor_id=6)
+
+
+@asynccontextmanager
+async def _checkpoint_case():
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _database() as db:
+            async def override():
+                yield db
+
+            monkeypatch.setitem(app.dependency_overrides, get_db, override)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                yield client, db, monkeypatch
 
 
 async def _events(db, kinds):
@@ -65,6 +85,7 @@ async def _release(client, item, approval_id, revision_number, stage):
               "stage": stage})
 
 
+@pytest.mark.invariant
 async def test_each_hold_waits_on_the_operator_until_the_operator_route_releases_it(client, db, monkeypatch):
     item, members, tokens, approval_id, number = await _held(client, db, monkeypatch)
     (start,) = await _events(db, HOLD)
@@ -91,8 +112,14 @@ async def test_each_hold_waits_on_the_operator_until_the_operator_route_releases
         assert end.fact_time >= first.fact_time
 
 
-@pytest.mark.parametrize("actor,kind", [(SUPERVISOR, "external_actor"), (None, "system")])
-async def test_a_release_records_only_the_actor_it_was_given(client, db, monkeypatch, actor, kind):
+@pytest.mark.invariant
+async def test_a_release_records_only_the_actor_it_was_given():
+    for actor, kind in ((SUPERVISOR, "external_actor"), (None, "system")):
+        async with _checkpoint_case() as (client, db, monkeypatch):
+            await _assert_a_release_records_only_the_actor_it_was_given(client, db, monkeypatch, actor, kind)
+
+
+async def _assert_a_release_records_only_the_actor_it_was_given(client, db, monkeypatch, actor, kind):
     item, _members, _tokens, approval_id, number = await _held(client, db, monkeypatch)
     await github_approval_service.release_recovery_checkpoint(
         db, item, revision_number=number, dispatch_nonce=item.dispatch_nonce, approval_request_id=approval_id,
@@ -102,6 +129,7 @@ async def test_a_release_records_only_the_actor_it_was_given(client, db, monkeyp
     assert end.actor_reference == ("external_actor:6" if actor else None)
 
 
+@pytest.mark.invariant
 async def test_an_unreleased_hold_stays_open_with_its_age(client, db, monkeypatch):
     _item, _members, _tokens, approval_id, _number = await _held(client, db, monkeypatch)
     (start,) = await _events(db, HOLD)
@@ -111,18 +139,53 @@ async def test_an_unreleased_hold_stays_open_with_its_age(client, db, monkeypatc
         approval_id, "open", 420, "checkpoint_hold")
 
 
+@pytest.mark.invariant
 async def test_a_hold_cleared_without_a_release_ends_unattributed(client, db, monkeypatch):
     item, *_ = await _held(client, db, monkeypatch)
+    scope_id = item.scope_id
+    (current_start,) = await _events(db, HOLD)
+    current_key = current_start.item_context_key
+    retired_key = f"item:{item.id}:retired"
+    previous_start = current_start.fact_time - timedelta(days=1)
+    # A retained start can still name the same numeric item and request IDs.
+    db.add(FactoryContextKey(
+        key_kind="item", numeric_id=item.id, context_key=retired_key,
+        created_at=previous_start, retired_at=current_start.fact_time,
+    ))
+    await audit.record_event(
+        db, event_kind=waits.HOLD_STARTED, source="test", occurred_at=previous_start,
+        fact_source=current_start.fact_source, fact_time=previous_start,
+        item_id=item.id, request_id=current_start.request_id, item_context_key=retired_key,
+        actor=audit.derive_actor(actor_kind="system"), after_values=current_start.after_values,
+        operation_id=current_start.operation_id, action_outcome="applied",
+    )
     await db.execute(update(GithubAttemptScopeRevision).where(GithubAttemptScopeRevision.work_item_id == item.id)
                      .values(status="cancelled", cancelled_at=datetime.utcnow()))
     await db.commit()
-    for _ in range(2):  # once
-        await waits.reconcile_operator_waits(db, scope_id=item.scope_id, now=datetime.utcnow())
-        await db.commit()
-    _start, end = await _events(db, HOLD)
+    assert await waits.reconcile_operator_waits(db, scope_id=scope_id, now=datetime.utcnow())
+    await db.commit()
+
+    statements = []
+
+    def observe_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    connection = (await db.connection()).sync_connection
+    event.listen(connection, "before_cursor_execute", observe_statement)
+    try:
+        assert not await waits.reconcile_operator_waits(db, scope_id=scope_id, now=datetime.utcnow())
+    finally:
+        event.remove(connection, "before_cursor_execute", observe_statement)
+    assert len(statements) == 1
+    assert statements[0].lstrip().startswith("SELECT")
+    await db.commit()
+    ends = await _events(db, (waits.HOLD_ENDED,))
+    assert [end.item_context_key for end in ends] == [current_key]
+    end = ends[0]
     assert (end.actor_kind, end.after_values["wait_outcome"]) == ("system", "hold_cleared")
 
 
+@pytest.mark.invariant
 async def test_a_hold_open_when_the_item_ends_closes_with_item_terminal(client, db, monkeypatch):
     item, _members, _tokens, _approval_id, _number = await _held(client, db, monkeypatch)
     await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item.id).values(dispatch_status="merged"))
@@ -133,6 +196,7 @@ async def test_a_hold_open_when_the_item_ends_closes_with_item_terminal(client, 
     assert (end.actor_kind, end.after_values["wait_outcome"]) == ("system", "item_terminal")
 
 
+@pytest.mark.invariant
 async def test_a_deleted_items_hold_is_unknown_not_open(client, db, monkeypatch):
     item, *_ = await _held(client, db, monkeypatch)
     await db.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": item.id})
@@ -141,6 +205,7 @@ async def test_a_deleted_items_hold_is_unknown_not_open(client, db, monkeypatch)
     assert (wait.state, wait.age_seconds, wait.reason) == ("unknown", None, "work item deleted")
 
 
+@pytest.mark.invariant
 async def test_a_hold_is_no_mail_wait_and_its_decision_wait_stays_its_own(client, db, monkeypatch):
     _item, _members, _tokens, approval_id, _number = await _held(client, db, monkeypatch)
     assert await _events(db, (waits.MAIL_STARTED,)) == []  # #1240: no Mail request is counted for the hold
@@ -156,6 +221,7 @@ async def _cancelled(db, item, at, reason="Operator cancelled the held continuat
     await db.commit()
 
 
+@pytest.mark.invariant
 async def test_a_late_reconcile_keeps_the_cancellation_time_and_reason(client, db, monkeypatch):
     """V1 review 6070971861: the first resolving transition and its own time, however late the monitor runs."""
     item, *_ = await _held(client, db, monkeypatch)
@@ -172,8 +238,14 @@ async def test_a_late_reconcile_keeps_the_cancellation_time_and_reason(client, d
     assert (end.after_values["wait_outcome"], end.fact_time) == ("hold_cleared", cancelled)
 
 
-@pytest.mark.parametrize("path", ["cancel", "supersede_stale_continuation"])
-async def test_a_service_cancellation_ends_the_hold_at_its_recorded_time(client, db, monkeypatch, path):
+@pytest.mark.invariant
+async def test_a_service_cancellation_ends_the_hold_at_its_recorded_time():
+    for path in ("cancel", "supersede_stale_continuation"):
+        async with _checkpoint_case() as (client, db, monkeypatch):
+            await _assert_a_service_cancellation_ends_the_hold_at_its_recorded_time(client, db, monkeypatch, path)
+
+
+async def _assert_a_service_cancellation_ends_the_hold_at_its_recorded_time(client, db, monkeypatch, path):
     """V1 review 6071348579: these paths record the request's superseded_at but no revision end time."""
     from app.models.database import GithubApprovalRequest
 
@@ -196,9 +268,14 @@ async def test_a_service_cancellation_ends_the_hold_at_its_recorded_time(client,
     assert (end.after_values["wait_outcome"], end.fact_time) == ("hold_cleared", request.superseded_at)
 
 
-@pytest.mark.parametrize("ended_by", ["merge", "end_stopped"])
-async def test_an_item_that_ends_first_gives_one_item_terminal_end_at_its_transition(client, db, monkeypatch,
-                                                                                   ended_by):
+@pytest.mark.invariant
+async def test_an_item_that_ends_first_gives_one_item_terminal_end_at_its_transition():
+    for ended_by in ("merge", "end_stopped"):
+        async with _checkpoint_case() as (client, db, monkeypatch):
+            await _assert_an_item_that_ends_first_gives_one_item_terminal_end_at_its_transition(client, db, monkeypatch, ended_by)
+
+
+async def _assert_an_item_that_ends_first_gives_one_item_terminal_end_at_its_transition(client, db, monkeypatch, ended_by):
     item, *_ = await _held(client, db, monkeypatch)
     (start,) = await _events(db, HOLD)
     ended = start.fact_time + timedelta(minutes=5)
@@ -222,6 +299,7 @@ async def test_an_item_that_ends_first_gives_one_item_terminal_end_at_its_transi
     assert (end.after_values["wait_outcome"], end.fact_time) == ("item_terminal", ended)
 
 
+@pytest.mark.invariant
 async def test_an_item_ending_while_still_held_uses_its_last_write_not_the_poll(client, db, monkeypatch):
     item, *_ = await _held(client, db, monkeypatch)
     (start,) = await _events(db, HOLD)
@@ -252,6 +330,7 @@ async def _paused(db, monkeypatch, tmp_path):
     return scope, item, record
 
 
+@pytest.mark.invariant
 async def test_a_pause_waits_on_the_operator_until_the_operator_route_resumes_it(db, monkeypatch, tmp_path):
     from tests.agent_teams.test_end_stopped_work_item import OPERATOR as HEADERS, _api
 
@@ -277,8 +356,16 @@ async def test_a_pause_waits_on_the_operator_until_the_operator_route_resumes_it
     assert end.fact_time == record.resumed_at
 
 
-@pytest.mark.parametrize("actor,kind", [(SUPERVISOR, "external_actor"), (None, "system")])
-async def test_a_resume_records_only_the_actor_it_was_given(db, monkeypatch, tmp_path, actor, kind):
+@pytest.mark.invariant
+async def test_a_resume_records_only_the_actor_it_was_given(tmp_path_factory):
+    for actor, kind in ((SUPERVISOR, "external_actor"), (None, "system")):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                tmp_path = tmp_path_factory.mktemp("pause-wait")
+                await _assert_a_resume_records_only_the_actor_it_was_given(db, monkeypatch, tmp_path, actor, kind)
+
+
+async def _assert_a_resume_records_only_the_actor_it_was_given(db, monkeypatch, tmp_path, actor, kind):
     from app.services import owner_observation_pause as pause
 
     scope, item, record = await _paused(db, monkeypatch, tmp_path)
@@ -290,6 +377,7 @@ async def test_a_resume_records_only_the_actor_it_was_given(db, monkeypatch, tmp
     assert end.actor_kind == kind and end.actor_reference == ("external_actor:6" if actor else None)
 
 
+@pytest.mark.invariant
 async def test_a_pause_open_when_the_item_ends_closes_with_item_terminal(db, monkeypatch, tmp_path):
     scope, item, _record = await _paused(db, monkeypatch, tmp_path)
     (wait,) = [w for w in await waits.unended_decision_waits(db, now=datetime.utcnow()) if w.wait_kind == "pause"]
@@ -308,11 +396,13 @@ async def test_a_pause_open_when_the_item_ends_closes_with_item_terminal(db, mon
     assert end.fact_time == written  # the item's last write bounds the end, not the late poll
 
 
+@pytest.mark.invariant
 async def test_the_pause_notice_is_no_mail_wait(db, monkeypatch, tmp_path):
     await _paused(db, monkeypatch, tmp_path)
     assert await _events(db, (waits.MAIL_STARTED,)) == []
 
 
+@pytest.mark.invariant
 async def test_the_monitor_reconciles_every_scope_item_not_only_limited_ones(db, monkeypatch, tmp_path):
     """The effort tick covers limited items only; the operator waits are reconciled for every item."""
     from app.services.github_dispatch_service import github_dispatch_service
@@ -331,6 +421,7 @@ async def test_the_monitor_reconciles_every_scope_item_not_only_limited_ones(db,
     assert called == [scope.id]
 
 
+@pytest.mark.invariant
 async def test_a_failed_reconcile_never_breaks_the_monitor(db, monkeypatch, tmp_path):
     from app.services.github_dispatch_service import github_dispatch_service
 

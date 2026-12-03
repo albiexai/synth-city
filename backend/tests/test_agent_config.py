@@ -1,6 +1,7 @@
 """Run the restricted helper against disposable accounts, workspaces and process records."""
 from __future__ import annotations
 
+from itertools import product
 import io
 import json
 import os
@@ -23,6 +24,10 @@ SCRIPT = ROOT / "scripts" / "product-factory" / "agent-config"
 
 @pytest.fixture
 def helper(tmp_path, monkeypatch, capsys):
+    return _build_helper(tmp_path, monkeypatch, capsys)
+
+
+def _build_helper(tmp_path, monkeypatch, capsys):
     main = runpy.run_path(str(SCRIPT))["main"]
     work_root = tmp_path / "work"
     workspace = work_root / "member"
@@ -49,80 +54,88 @@ def helper(tmp_path, monkeypatch, capsys):
     return run, workspace, home, proc
 
 
-@pytest.mark.parametrize("provider", ["codex-cli", "claude-code"])
-@pytest.mark.parametrize("existing_backup", [False, True])
-def test_only_folder_trust_changes_and_one_private_backup_is_kept(helper, provider, existing_backup):
-    run, workspace, home, _ = helper
-    if provider == "codex-cli":
-        config = home / ".codex" / "config.toml"
-        config.parent.mkdir()
-        original = '# keep this comment\nmodel = "fixture"\n[projects."/unrelated"]\ntrust_level = "untrusted"\n'
-        config.write_text(original, encoding="utf-8")
-    else:
-        config = home / ".claude.json"
-        original = json.dumps({"fixture": True, "projects": {"/unrelated": {"allowedTools": ["Read"]}}})
-        config.write_text(original, encoding="utf-8")
-    config.chmod(0o640)
-    backup = config.with_name(config.name + ".synth-city.bak")
-    if existing_backup:
-        backup.write_text("previous backup", encoding="utf-8")
-        backup.chmod(0o644)
+@pytest.mark.invariant
+def test_only_folder_trust_changes_and_one_private_backup_is_kept(capsys, tmp_path_factory, monkeypatch):
+    for existing_backup, provider in product((False, True), ("codex-cli", "claude-code")):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with monkeypatch.context() as patch:
+            run, workspace, home, _ = _build_helper(tmp_path, patch, capsys)
+            if provider == "codex-cli":
+                config = home / ".codex" / "config.toml"
+                config.parent.mkdir()
+                original = '# keep this comment\nmodel = "fixture"\n[projects."/unrelated"]\ntrust_level = "untrusted"\n'
+                config.write_text(original, encoding="utf-8")
+            else:
+                config = home / ".claude.json"
+                original = json.dumps({"fixture": True, "projects": {"/unrelated": {"allowedTools": ["Read"]}}})
+                config.write_text(original, encoding="utf-8")
+            config.chmod(0o640)
+            backup = config.with_name(config.name + ".synth-city.bak")
+            if existing_backup:
+                backup.write_text("previous backup", encoding="utf-8")
+                backup.chmod(0o644)
 
-    assert run(provider) == (0, {"ok": True, "changed": True})
-    data = config.read_text(encoding="utf-8")
-    if provider == "codex-cli":
-        assert "# keep this comment" in data
-        result = tomlkit.parse(data)
-        assert result["model"] == "fixture"
-        assert result["projects"]["/unrelated"]["trust_level"] == "untrusted"
-        assert result["projects"][str(workspace)]["trust_level"] == "trusted"
-    else:
-        assert json.loads(data) == {
-            "fixture": True,
-            "projects": {"/unrelated": {"allowedTools": ["Read"]}, str(workspace): {"hasTrustDialogAccepted": True}},
-        }
-    assert config.stat().st_mode & 0o777 == 0o640
-    assert backup.read_text(encoding="utf-8") == original
-    assert backup.stat().st_mode & 0o777 == 0o600
-    assert run(provider) == (0, {"ok": True, "changed": False})
-    assert backup.read_text(encoding="utf-8") == original
-
-
-@pytest.mark.parametrize("case", ["operation", "provider", "folder", "extra", "duplicate", "trailing", "oversized"])
-def test_rejects_requests_outside_the_typed_allowlist(helper, case):
-    run, workspace, home, _ = helper
-    valid = {"operation": "folder_trust", "provider": "codex-cli", "folder": str(workspace)}
-    encoded = json.dumps(valid).encode()
-    helper_module = runpy.run_path(str(SCRIPT))
-    payload = {
-        "operation": json.dumps({**valid, "operation": "other"}).encode(),
-        "provider": json.dumps({**valid, "provider": "antigravity-cli"}).encode(),
-        "folder": json.dumps({**valid, "folder": False}).encode(),
-        "extra": json.dumps({**valid, "extra": "unexpected"}).encode(),
-        "duplicate": b'{"operation": "folder_trust", ' + encoded[1:],
-        "trailing": encoded + b" {}",
-        "oversized": encoded.ljust(helper_module["MAX_REQUEST_BYTES"] + 1, b" "),
-    }[case]
-
-    # Assert the parser rejects the request before any writer-side checks can
-    # mask a missing allowlist guard.
-    with pytest.raises(ValueError):
-        helper_module["read_request"](io.BytesIO(payload))
-    assert run(payload=payload) == (1, {"ok": False, "error": "agent_config_refused"})
-    assert list(home.iterdir()) == []
+            assert run(provider) == (0, {"ok": True, "changed": True})
+            data = config.read_text(encoding="utf-8")
+            if provider == "codex-cli":
+                assert "# keep this comment" in data
+                result = tomlkit.parse(data)
+                assert result["model"] == "fixture"
+                assert result["projects"]["/unrelated"]["trust_level"] == "untrusted"
+                assert result["projects"][str(workspace)]["trust_level"] == "trusted"
+            else:
+                assert json.loads(data) == {
+                    "fixture": True,
+                    "projects": {"/unrelated": {"allowedTools": ["Read"]}, str(workspace): {"hasTrustDialogAccepted": True}},
+                }
+            assert config.stat().st_mode & 0o777 == 0o640
+            assert backup.read_text(encoding="utf-8") == original
+            assert backup.stat().st_mode & 0o777 == 0o600
+            assert run(provider) == (0, {"ok": True, "changed": False})
+            assert backup.read_text(encoding="utf-8") == original
 
 
-@pytest.mark.parametrize(("field", "value"), [("device", False), ("inode", 0), ("extra", "unexpected")])
-def test_dispatch_git_trust_parser_rejects_invalid_fields(field, value):
-    read_request = runpy.run_path(str(SCRIPT))["read_request"]
-    payload = {"operation": "dispatch_git_trust", "folder": "/fixture/dispatch-1", "repo": "/fixture/repo",
-               "device": 0, "inode": 2}
-    payload[field] = value
+@pytest.mark.invariant
+def test_rejects_requests_outside_the_typed_allowlist(capsys, tmp_path_factory, monkeypatch):
+    for case in ("operation", "provider", "folder", "extra", "duplicate", "trailing", "oversized"):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with monkeypatch.context() as patch:
+            run, workspace, home, _ = _build_helper(tmp_path, patch, capsys)
+            valid = {"operation": "folder_trust", "provider": "codex-cli", "folder": str(workspace)}
+            encoded = json.dumps(valid).encode()
+            helper_module = runpy.run_path(str(SCRIPT))
+            payload = {
+                "operation": json.dumps({**valid, "operation": "other"}).encode(),
+                "provider": json.dumps({**valid, "provider": "antigravity-cli"}).encode(),
+                "folder": json.dumps({**valid, "folder": False}).encode(),
+                "extra": json.dumps({**valid, "extra": "unexpected"}).encode(),
+                "duplicate": b'{"operation": "folder_trust", ' + encoded[1:],
+                "trailing": encoded + b" {}",
+                "oversized": encoded.ljust(helper_module["MAX_REQUEST_BYTES"] + 1, b" "),
+            }[case]
 
-    with pytest.raises(ValueError):
-        read_request(io.BytesIO(json.dumps(payload).encode()))
+            # Assert the parser rejects the request before any writer-side checks can
+            # mask a missing allowlist guard.
+            with pytest.raises(ValueError):
+                helper_module["read_request"](io.BytesIO(payload))
+            assert run(payload=payload) == (1, {"ok": False, "error": "agent_config_refused"})
+            assert list(home.iterdir()) == []
 
 
+@pytest.mark.invariant
+def test_dispatch_git_trust_parser_rejects_invalid_fields():
+    cases = [("device", False), ("inode", 0), ("extra", "unexpected")]
+    for field, value in cases:
+        read_request = runpy.run_path(str(SCRIPT))["read_request"]
+        payload = {"operation": "dispatch_git_trust", "folder": "/fixture/dispatch-1", "repo": "/fixture/repo",
+                   "device": 0, "inode": 2}
+        payload[field] = value
+
+        with pytest.raises(ValueError):
+            read_request(io.BytesIO(json.dumps(payload).encode()))
+
+
+@pytest.mark.invariant
 def test_refuses_a_home_owned_by_another_user(helper, monkeypatch):
     run, _, home, _ = helper
     binding = home.stat()
@@ -139,6 +152,7 @@ def test_refuses_a_home_owned_by_another_user(helper, monkeypatch):
     assert list(home.iterdir()) == []
 
 
+@pytest.mark.invariant
 def test_rejects_arguments_and_untrusted_paths(helper):
     run, workspace, home, _ = helper
     outside = home.parent / "outside"
@@ -154,6 +168,7 @@ def test_rejects_arguments_and_untrusted_paths(helper):
     assert list(home.iterdir()) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("case", ["valid", "changed-inode", "non-dispatch", "different-repo", "changed-after-probe"])
 def test_dispatch_git_trust_accepts_only_the_owned_exact_worktree(helper, monkeypatch, case):
     run, workspace, home, _ = helper
@@ -210,6 +225,7 @@ def test_dispatch_git_trust_accepts_only_the_owned_exact_worktree(helper, monkey
     assert "existing value" in config.read_text(encoding="utf-8")
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("parent_name", ["other-parent", "literal*", "literal\r", "literal\n"])
 def test_dispatch_git_trust_checks_sibling_and_literal_path_before_probing(helper, monkeypatch, parent_name):
     run, workspace, home, _ = helper
@@ -232,6 +248,7 @@ def test_dispatch_git_trust_checks_sibling_and_literal_path_before_probing(helpe
     assert list(home.iterdir()) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("link_target", ["config_dir", "config_file", "backup"])
 def test_rejects_symbolic_links_in_configuration_paths(helper, link_target):
     run, _, home, _ = helper
@@ -254,6 +271,7 @@ def test_rejects_symbolic_links_in_configuration_paths(helper, link_target):
     assert target.read_text(encoding="utf-8") == 'model = "unchanged"\n'
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize(("name", "argv"), [
     ("claude", b"/usr/bin/claude\x00--session-id\x00fixture\x00"),
     ("node", b"node\x00/test/node_modules/@anthropic-ai/claude-code/cli.js\x00"),
@@ -270,6 +288,7 @@ def test_a_live_claude_session_defers_only_claude_trust(helper, name, argv):
     assert run("codex-cli") == (0, {"ok": True, "changed": True})
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("outside", [False, True])
 def test_claude_trust_applies_to_validated_primary_checkout(helper, outside, monkeypatch):
     run, workspace, home, _ = helper
@@ -302,6 +321,7 @@ def test_claude_trust_applies_to_validated_primary_checkout(helper, outside, mon
         }
 
 
+@pytest.mark.invariant
 def test_claude_refuses_a_symbolic_link_for_the_primary_checkout(helper, monkeypatch):
     run, workspace, home, _ = helper
     link = workspace.parent / "linked-primary"
@@ -312,6 +332,7 @@ def test_claude_refuses_a_symbolic_link_for_the_primary_checkout(helper, monkeyp
     assert list(home.iterdir()) == []
 
 
+@pytest.mark.invariant
 def test_claude_appearing_before_config_replacement_leaves_no_file(helper, monkeypatch):
     run, _, home, proc = helper
     original_fsync = os.fsync
@@ -328,6 +349,7 @@ def test_claude_appearing_before_config_replacement_leaves_no_file(helper, monke
     assert list(home.iterdir()) == []
 
 
+@pytest.mark.invariant
 def test_unreadable_claude_process_state_defers_the_write(helper):
     run, _, home, proc = helper
     process = proc / "812"
@@ -352,12 +374,14 @@ def print_sudoers(installation, policy=None):
     return result.stdout
 
 
+@pytest.mark.invariant
 def test_operator_command_prints_only_the_exact_default_sudoers_line(tmp_path):
     assert print_sudoers(tmp_path / "installation") == (
         'deckproductctl ALL=(deckproduct) NOPASSWD: /opt/albiex-synth-city-product/libexec/agent-config ""\n'
     )
 
 
+@pytest.mark.invariant
 def test_overrides_share_the_sudo_target_and_bound_helper_work_root(helper, tmp_path, monkeypatch):
     run, original, _, _ = helper
     work_root = tmp_path / "alternate-work"
@@ -385,88 +409,103 @@ def test_overrides_share_the_sudo_target_and_bound_helper_work_root(helper, tmp_
     assert run(folder=original, settings=policy) == (1, {"ok": False, "error": "agent_config_refused"})
 
 
-@pytest.mark.parametrize(("field", "value"), [
-    ("agent_config_agent_user", "root"), ("agent_config_controller_user", "ALL"),
-    ("agent_config_agent_user", "#0"), ("agent_config_helper_path", "/opt/helpers/*"),
-    ("agent_config_helper_path", "/opt/helper\nALL ALL=NOPASSWD: ALL"),
-    pytest.param("agent_config_helper_path", "/opt/helper with space", id="helper-space"),
-    ("agent_config_work_root", "relative/work"),
-    pytest.param("agent_config_work_root", "/fixture/work*", id="work-root-wildcard"),
-    pytest.param("agent_config_work_root", "/fixture/work\0", id="work-root-nul"),
-    pytest.param("agent_config_work_root", "/fixture/work\r", id="work-root-cr"),
-    pytest.param("agent_config_work_root", "/fixture/work\n", id="work-root-lf"),
-    pytest.param("agent_config_work_root", "/fixture/work/", id="noncanonical-work-root"),
-    pytest.param("agent_config_work_root", "/fixture/work/../other", id="parent-traversal"),
-])
-def test_agent_config_settings_reject_unsafe_sudoers_fields_and_work_roots(field, value, monkeypatch):
-    monkeypatch.setattr(agent_config_settings, "_read_policy", lambda: json.dumps({field: value}).encode())
-    with pytest.raises(ValueError):
-        agent_config_settings.load_agent_config_settings()
+@pytest.mark.invariant
+def test_agent_config_settings_reject_unsafe_sudoers_fields_and_work_roots(monkeypatch):
+    cases = [
+        ("agent_config_agent_user", "root"), ("agent_config_controller_user", "ALL"),
+        ("agent_config_agent_user", "#0"), ("agent_config_helper_path", "/opt/helpers/*"),
+        ("agent_config_helper_path", "/opt/helper\nALL ALL=NOPASSWD: ALL"),
+        ("agent_config_helper_path", "/opt/helper with space"),
+        ("agent_config_work_root", "relative/work"),
+        ("agent_config_work_root", "/fixture/work*"),
+        ("agent_config_work_root", "/fixture/work\0"),
+        ("agent_config_work_root", "/fixture/work\r"),
+        ("agent_config_work_root", "/fixture/work\n"),
+        ("agent_config_work_root", "/fixture/work/"),
+        ("agent_config_work_root", "/fixture/work/../other"),
+    ]
+    for field, value in cases:
+        with monkeypatch.context() as patch:
+            patch.setattr(agent_config_settings, "_read_policy", lambda: json.dumps({field: value}).encode())
+            with pytest.raises(ValueError):
+                agent_config_settings.load_agent_config_settings()
 
 
-@pytest.mark.parametrize(("work_root", "valid"), [
-    pytest.param("/", False, id="literal-root"),
-    pytest.param("//", False, id="alternate-root"),
-    pytest.param("///", False, id="repeated-separators"),
-    pytest.param("/./", False, id="dot-root"),
-    pytest.param("//fixture/work", False, id="alternate-anchor"),
-    pytest.param("/fixture/alternate-work", True, id="named-work-root"),
-])
-def test_agent_config_work_root_requires_a_canonical_absolute_directory(monkeypatch, work_root, valid):
-    monkeypatch.setattr(agent_config_settings, "_read_policy",
-                        lambda: json.dumps({"agent_config_work_root": work_root}).encode())
-    if valid:
-        assert agent_config_settings.load_agent_config_settings().agent_config_work_root == work_root
-    else:
-        with pytest.raises(ValueError, match="Invalid agent-config path"):
-            agent_config_settings.load_agent_config_settings()
+@pytest.mark.invariant
+def test_agent_config_work_root_requires_a_canonical_absolute_directory(monkeypatch):
+    cases = [
+        ("/", False),
+        ("//", False),
+        ("///", False),
+        ("/./", False),
+        ("//fixture/work", False),
+        ("/fixture/alternate-work", True),
+    ]
+    for work_root, valid in cases:
+        with monkeypatch.context() as patch:
+            patch.setattr(agent_config_settings, "_read_policy",
+                                lambda: json.dumps({"agent_config_work_root": work_root}).encode())
+            if valid:
+                assert agent_config_settings.load_agent_config_settings().agent_config_work_root == work_root
+            else:
+                with pytest.raises(ValueError, match="Invalid agent-config path"):
+                    agent_config_settings.load_agent_config_settings()
 
 
-@pytest.mark.parametrize("values", [
-    pytest.param({"unexpected": "fixture"}, id="unknown-key"),
-    pytest.param({"agent_config_work_root": 21}, id="non-text-value"),
-])
-def test_agent_config_policy_rejects_invalid_schema_before_building_settings(monkeypatch, values):
-    monkeypatch.setattr(agent_config_settings, "_read_policy", lambda: json.dumps(values).encode())
-    with pytest.raises(ValueError, match="Invalid agent-config policy"):
-        agent_config_settings.load_agent_config_settings()
+@pytest.mark.invariant
+def test_agent_config_policy_rejects_invalid_schema_before_building_settings(monkeypatch):
+    values_cases = [
+        {"unexpected": "fixture"},
+        {"agent_config_work_root": 21},
+    ]
+    for values in values_cases:
+        with monkeypatch.context() as patch:
+            patch.setattr(agent_config_settings, "_read_policy", lambda: json.dumps(values).encode())
+            with pytest.raises(ValueError, match="Invalid agent-config policy"):
+                agent_config_settings.load_agent_config_settings()
 
 
+@pytest.mark.invariant
 def test_agent_config_policy_rejects_an_agent_alias_for_uid_zero(monkeypatch):
     monkeypatch.setattr(agent_config_settings.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=0))
     with pytest.raises(ValueError, match="Invalid agent-config account"):
         agent_config_settings.AgentConfigSettings(agent_config_agent_user="fixture-agent")
 
 
-@pytest.mark.parametrize("fault", ["owner", "policy_write", "parent_write", "symlink", "nonregular", "oversize"])
-def test_policy_requires_a_root_controlled_bounded_regular_file(tmp_path, monkeypatch, fault):
-    path = tmp_path / "policy.json"
-    padding = " " * agent_config_settings._MAX_POLICY_BYTES if fault == "oversize" else ""
-    path.write_text("{}" + padding, encoding="utf-8")
-    observed_path = path
-    if fault == "symlink":
-        observed_path = tmp_path / "policy-link.json"
-        observed_path.symlink_to(path)
-    monkeypatch.setattr(agent_config_settings, "POLICY_PATH", observed_path)
-    parent = tmp_path.stat()
-    fstat = os.fstat
+@pytest.mark.invariant
+def test_policy_requires_a_root_controlled_bounded_regular_file(monkeypatch, tmp_path_factory):
+    fault_cases = ["owner", "policy_write", "parent_write", "symlink", "nonregular", "oversize"]
+    for fault in fault_cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with monkeypatch.context() as patch:
+            path = tmp_path / "policy.json"
+            padding = " " * agent_config_settings._MAX_POLICY_BYTES if fault == "oversize" else ""
+            path.write_text("{}" + padding, encoding="utf-8")
+            observed_path = path
+            if fault == "symlink":
+                observed_path = tmp_path / "policy-link.json"
+                observed_path.symlink_to(path)
+            patch.setattr(agent_config_settings, "POLICY_PATH", observed_path)
+            parent = tmp_path.stat()
+            fstat = os.fstat
 
-    def observed_stat(fd):
-        info = fstat(fd)
-        mode = info.st_mode & ~0o022
-        if stat.S_ISREG(info.st_mode):
-            if fault == "nonregular":
-                mode = stat.S_IFIFO | stat.S_IMODE(mode)
-            return SimpleNamespace(st_uid=int(fault == "owner"), st_mode=mode | (0o020 if fault == "policy_write" else 0))
-        if fault == "parent_write" and (info.st_dev, info.st_ino) == (parent.st_dev, parent.st_ino):
-            mode |= 0o020
-        return SimpleNamespace(st_uid=0, st_mode=mode)
+            def observed_stat(fd):
+                info = fstat(fd)
+                mode = info.st_mode & ~0o022
+                if stat.S_ISREG(info.st_mode):
+                    if fault == "nonregular":
+                        mode = stat.S_IFIFO | stat.S_IMODE(mode)
+                    return SimpleNamespace(st_uid=int(fault == "owner"), st_mode=mode | (0o020 if fault == "policy_write" else 0))
+                if fault == "parent_write" and (info.st_dev, info.st_ino) == (parent.st_dev, parent.st_ino):
+                    mode |= 0o020
+                return SimpleNamespace(st_uid=0, st_mode=mode)
 
-    monkeypatch.setattr(os, "fstat", observed_stat)
-    with pytest.raises((ValueError, OSError)):
-        agent_config_settings.load_agent_config_settings()
+            patch.setattr(os, "fstat", observed_stat)
+            with pytest.raises((ValueError, OSError)):
+                agent_config_settings.load_agent_config_settings()
 
 
+@pytest.mark.invariant
 def test_helper_uses_the_alternate_installations_isolated_python(tmp_path, monkeypatch):
     program = runpy.run_path(str(SCRIPT))
     helper = tmp_path / "alternate" / "libexec" / "agent-config"
@@ -477,6 +516,7 @@ def test_helper_uses_the_alternate_installations_isolated_python(tmp_path, monke
     assert calls == [(python, [python, "-I", str(helper)])]
 
 
+@pytest.mark.invariant
 def test_helper_home_uses_the_configured_unprivileged_account(tmp_path, monkeypatch):
     program = runpy.run_path(str(SCRIPT))
     calls = []
@@ -495,6 +535,7 @@ def test_helper_home_uses_the_configured_unprivileged_account(tmp_path, monkeypa
         program["agent_home"]("alternate-agent")
 
 
+@pytest.mark.invariant
 def test_installed_helper_refuses_a_policy_for_another_executable(tmp_path, monkeypatch, capsys):
     main = runpy.run_path(str(SCRIPT))["main"]
     policy = agent_config_settings.AgentConfigSettings(agent_config_helper_path=str(tmp_path / "agent-config"))
@@ -511,6 +552,7 @@ def test_installed_helper_refuses_a_policy_for_another_executable(tmp_path, monk
     assert output.err == ""
 
 
+@pytest.mark.invariant
 def test_installed_main_uses_isolated_python_before_reading_the_request(monkeypatch, capsys):
     main = runpy.run_path(str(SCRIPT))["main"]
     helper = SCRIPT.resolve()

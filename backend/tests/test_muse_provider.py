@@ -12,6 +12,7 @@ def build(**kwargs):
     return get_provider("muse-cli").build_spawn_command(SpawnCommandOptions(directory="/w", **kwargs))
 
 
+@pytest.mark.invariant
 def test_registry_and_contract():
     provider = get_provider("muse-cli")
     assert (provider.display_name, provider.binary_name) == ("Muse Code", "muse")
@@ -22,39 +23,45 @@ def test_registry_and_contract():
     assert flags["spawn"] and flags["resume"] and flags["mcp"] and flags["hooks"]
 
 
+@pytest.mark.invariant
 def test_plain_launch():
     assert build(model="muse-wonder-1.0", reasoning_effort="high", skip_permissions=True, prompt="Hello") == [
         "muse", "--trust-workspace", "--model", "muse-wonder-1.0", "--reasoning-effort", "high", "--yolo", "Hello"]
 
 
+@pytest.mark.invariant
 def test_resume_launch():
     assert build(mode="resume", session_id=SID, model="muse-wonder-1.0") == [
         "muse", "--trust-workspace", "--model", "muse-wonder-1.0", "resume", SID]
 
 
-@pytest.mark.parametrize("kwargs,code", [
-    ({"mode": "resume", "session_id": "last"}, "muse_session_invalid"),
-    ({"mode": "resume"}, "muse_session_invalid"),
-    ({"session_id": SID}, "muse_session_invalid"),
-    ({"mode": "worktree"}, "unsupported_launch_mode"),
-    ({"reasoning_effort": "extreme"}, "invalid_reasoning_effort"),
-    ({"model": "bad\nmodel"}, "invalid_model"),
-    ({"platform": "bedrock"}, "muse_platform_unsupported"),
-    ({"bedrock_model": "x"}, "muse_option_unsupported"),
-    ({"no_ask_user": True}, "muse_option_unsupported"),
-    ({"prompt": "-rf"}, "muse_literal_prompt_required"),
-])
-def test_refusals(kwargs, code):
-    with pytest.raises(ProviderLaunchError) as error:
-        build(**kwargs)
-    assert error.value.block_code == code
+@pytest.mark.invariant
+def test_refusals():
+    cases: list[tuple[dict[str, str | bool], str]] = [
+        ({"mode": "resume", "session_id": "last"}, "muse_session_invalid"),
+        ({"mode": "resume"}, "muse_session_invalid"),
+        ({"session_id": SID}, "muse_session_invalid"),
+        ({"mode": "worktree"}, "unsupported_launch_mode"),
+        ({"reasoning_effort": "extreme"}, "invalid_reasoning_effort"),
+        ({"model": "bad\nmodel"}, "invalid_model"),
+        ({"platform": "bedrock"}, "muse_platform_unsupported"),
+        ({"bedrock_model": "x"}, "muse_option_unsupported"),
+        ({"no_ask_user": True}, "muse_option_unsupported"),
+        ({"prompt": "-rf"}, "muse_literal_prompt_required"),
+    ]
+    for kwargs, code in cases:
+        with pytest.raises(ProviderLaunchError) as error:
+            build(**kwargs)
+        assert error.value.block_code == code
 
 
-@pytest.mark.parametrize("command,match", [
-    ("muse --trust-workspace", True),
-    ("/home/u/.local/bin/muse-bin-1.4.8-R6256.1 --trust-workspace", True),
-    ("musescore", False),
-    ("python3 muse.py", False),
-])
-def test_process_match(command, match):
-    assert get_provider("muse-cli").is_process_match(command, "1") is match
+@pytest.mark.invariant
+def test_process_match():
+    cases = [
+        ("muse --trust-workspace", True),
+        ("/home/u/.local/bin/muse-bin-1.4.8-R6256.1 --trust-workspace", True),
+        ("musescore", False),
+        ("python3 muse.py", False),
+    ]
+    for command, match in cases:
+        assert get_provider("muse-cli").is_process_match(command, "1") is match

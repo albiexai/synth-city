@@ -9,41 +9,44 @@ import { AgentViews } from "../components/campaign/AgentViews";
 import { AskDialog, FROZEN_ASK, type AskRole } from "../components/campaign/AskDialog";
 import { LessonDialog } from "../components/campaign/LessonDialog";
 import { Bottlenecks } from "../components/campaign/Bottlenecks";
-import { CampaignCI } from "../components/campaign/CampaignCI";
+import { CampaignCI, CampaignCIDetail } from "../components/campaign/CampaignCI";
 import { CampaignFlow } from "../components/campaign/CampaignFlow";
 import { CampaignFriction } from "../components/campaign/CampaignFriction";
 import { CampaignLessons } from "../components/campaign/CampaignLessons";
+import { CampaignDesignReviews } from "../components/campaign/CampaignDesignReviews";
 import { CampaignFinish, FinishPrompt } from "../components/campaign/CampaignFinish";
 import { FinishingStatus, FreezeNow } from "../components/campaign/CampaignFinishing";
+import { CampaignAdjustStart } from "../components/campaign/CampaignAdjustStart";
 import { CampaignRecompute } from "../components/campaign/CampaignRecompute";
 import { CampaignRepositories } from "../components/campaign/CampaignRepositories";
+import { CampaignReviews } from "../components/campaign/CampaignReviews";
 import { CampaignSize } from "../components/campaign/CampaignSize";
+import { CampaignTabs, CoverageLine, tabFromValue, type CampaignTab } from "../components/campaign/CampaignTabs";
 import { CampaignTiles } from "../components/campaign/CampaignTiles";
 import { RepositoryNote, RepositoryPicker } from "../components/campaign/RepositoryPicker";
 import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
+import { CAMPAIGN_STATUS, joinWithAnd } from "../components/campaign/campaignFormat";
+import { reasonText } from "../components/campaign/campaignReasons";
 import { useObservation, type ReadState } from "../reads";
-import { useOperatorKeyStored } from "../useOperatorKeyStored";
+import { useOperatorKeyStored } from "@/features/agent-teams/operatorAuth";
 import { readVerifiers, useVerifiers, type Verifier } from "../useVerifiers";
 
 // Campaign snapshots use the same sections for live and frozen campaigns.
 
-const STATUS = { active: "Live", finishing: "Finishing", finished: "Finished" } as const;
 const BAD = "This campaign does not exist.";
-// Why a campaign has no snapshot. An unknown code reads as its own words, never as a blank.
-const NO_SNAPSHOT: Record<string, string> = {
-  no_snapshot: "no snapshot recorded",
-  snapshot_invalid: "the stored snapshot cannot be read",
-};
+// #1571 part 3: while the page asks to finish, the Finish control is in that prompt, not in the header.
+const promptsFinish = (data: CampaignPageResponse) =>
+  data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository";
 
 function Header({ data, onRefresh, picker, finish }: { data: CampaignPageResponse; onRefresh: () => void; picker?: ReactNode; finish: boolean }) {
   const { campaign, snapshot } = data;
   const frozenSnapshot = data.source === "frozen" && data.scope?.kind !== "repository" ? snapshot : null;
   // #1502: Finish addresses the whole campaign, so it follows the view on screen: never while a repository is chosen,
   // resolving or failing, even though the header then describes the campaign-wide read.
-  const finishable = finish && campaign.status === "active" && data.scope?.kind !== "repository";
+  const finishable = finish && campaign.status === "active" && data.scope?.kind !== "repository" && !promptsFinish(data);
   const freezable = finish && campaign.status === "finishing" && data.scope?.kind !== "repository";  // #1541
   return (
     <header className="space-y-2">
@@ -54,7 +57,7 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
         <div className="min-w-0 space-y-1">
           <h3 className="flex flex-wrap items-center gap-2 text-xl font-semibold wrap-anywhere">
             {campaign.selector}
-            <span className="rounded border px-2 text-xs font-medium">{STATUS[campaign.status]}</span>
+            <span className="rounded border px-2 text-xs font-medium">{CAMPAIGN_STATUS[campaign.status]}</span>
           </h3>
           <p className="text-sm text-muted-foreground">
             {campaign.team ? `Team ${campaign.team.name} · ` : ""}started {formatServerTime(campaign.started_at, { dateStyle: "medium" })}
@@ -79,6 +82,9 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
           {frozenSnapshot && campaign.status === "finished" && (
             <CampaignRecompute key={campaign.id} campaignId={campaign.id} />
           )}
+          {campaign.status === "active" && campaign.team && (
+            <CampaignAdjustStart key={`adjust-${campaign.id}`} teamId={campaign.team.id} startedAt={campaign.started_at} onChanged={onRefresh} />
+          )}
           {finishable && <CampaignFinish key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} />}
           {freezable && <FreezeNow key={campaign.id} campaignId={campaign.id} onRefresh={onRefresh} views={data.finishing?.views ?? null} />}
         </div>
@@ -94,24 +100,19 @@ const MEASURES: Record<string, string> = {
   pull_request_facts: "pull request facts",
   decision_waits: "waits on decisions",
 };
-const WHY: Record<string, string> = {
-  before_recording: "ran before recording began",
-  recording_not_installed: "recording is not installed",
-};
-const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
 const measureName = (measure: string) => MEASURES[measure] ?? measure.replaceAll("_", " ");
 
 /** "Merge path is not recorded (recording is not installed)"; with different reasons, each one after its measure. */
 function notRecorded(missing: { name: string; why: string | null }[]) {
   const verb = missing.length === 1 ? "is" : "are";
   const whys = [...new Set(missing.map((entry) => entry.why))];
-  if (whys.length === 1) return `${and(missing.map((entry) => entry.name))} ${verb} not recorded${whys[0] ? ` (${whys[0]})` : ""}`;
-  return `${and(missing.map(({ name, why }) => (why ? `${name} (${why})` : name)))} ${verb} not recorded`;
+  if (whys.length === 1) return `${joinWithAnd(missing.map((entry) => entry.name))} ${verb} not recorded${whys[0] ? ` (${whys[0]})` : ""}`;
+  return `${joinWithAnd(missing.map(({ name, why }) => (why ? `${name} (${why})` : name)))} ${verb} not recorded`;
 }
 
 /** #1565 item 15: one plain sentence that says, for the measures not recorded for all of this campaign, when their
  * recording began (grouped by that time) or why they are not recorded, and what that does to the figures. */
-function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
+function recordingNote(snapshot: CampaignSnapshot): string | null {
   const gaps = snapshot.recorded_coverage.filter((entry) => !entry.covered);
   if (gaps.length === 0) return null;
   const began = new Map<string, string[]>();
@@ -124,35 +125,59 @@ function Recording({ snapshot }: { snapshot: CampaignSnapshot }) {
       const at = formatServerTime(entry.started_at, { dateStyle: "medium", timeStyle: "short" });
       began.set(at, [...(began.get(at) ?? []), measureName(entry.measure)]);
     } else {
-      const why = entry.reason ? WHY[entry.reason] ?? entry.reason.replaceAll("_", " ") : null;
+      const why = entry.reason ? reasonText(entry.reason) : null;
       missing.push({ name: measureName(entry.measure), why });
     }
   }
   const parts = [
-    began.size > 0 && `Recording began during this campaign: ${[...began].map(([at, names]) => `${and(names)} on ${at}`).join(", and ")}`,
+    began.size > 0 && `Recording began during this campaign: ${[...began].map(([at, names]) => `${joinWithAnd(names)} on ${at}`).join(", and ")}`,
     missing.length > 0 && notRecorded(missing),
   ].filter(Boolean).join("; ");
   const effect = began.size === 0 ? "show unknown" : missing.length === 0 ? "cover only the time since"
     : "cover only the time since or show unknown";
   const sentence = `${parts}, so the figures that use them ${effect}.`;
-  return <p role="note" className="rounded border p-3 text-sm wrap-anywhere">{sentence.charAt(0).toUpperCase()}{sentence.slice(1)}</p>;
+  return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}`;
 }
 
-function SnapshotSections({ snapshot, diagnosis, repositoryView = false, teamId }: {
-  snapshot: CampaignSnapshot; diagnosis: ReactNode; repositoryView?: boolean; teamId?: number;
+/** One tab's sections. The other tabs stay mounted and hidden, so a disclosure, a selection or an open dialog keeps its
+ * state when you change tab. ``all`` (a pinned snapshot) shows every panel. */
+const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab | "all"; children: ReactNode }) => (
+  <div className={show === "all" || show === name ? "flex min-w-0 flex-col gap-6" : "hidden"} data-tab={name}>{children}</div>
+);
+
+function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, version, ciPage, tab = "all", asks, atTop }: {
+  snapshot: CampaignSnapshot; diagnosis: ReactNode; lessons?: ReactNode; repositoryView?: boolean; teamId?: number;
+  version?: number | null; // the snapshot version: 1 is the freeze, a later one a Director's recomputation (#1889)
+  ciPage?: string; // where the per-check CI detail is (#1571 part 4); none for a pinned snapshot
+  tab?: CampaignTab | "all"; asks?: ReactNode;
+  atTop?: ReactNode; // the Finish prompt and the finishing status: the first section of Overview (#1571 section table)
 }) {
   return (
-    <>
-      <Recording snapshot={snapshot} />
-      <CampaignTiles snapshot={snapshot} teamWide={repositoryView} />
-      <CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} />
-      {diagnosis}
-      {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
-      <CampaignFlow snapshot={snapshot} teamId={teamId} />
-      <CampaignCI ci={snapshot.ci} />
-      <CampaignFriction friction={snapshot.friction} />
-      <CampaignSize size={snapshot.size} />
-    </>
+    // A flex column with a gap: a hidden panel leaves no space behind it.
+    <div className="flex min-w-0 flex-col gap-7">
+      <Panel name="overview" show={tab}>
+        {atTop}
+        <CoverageLine snapshot={snapshot} note={recordingNote(snapshot)} />
+        <CampaignTiles snapshot={snapshot} teamWide={repositoryView} hideTitle={tab !== "all"} />
+        <CampaignSize size={snapshot.size} atLimitSeconds={snapshot.flow?.queued?.split?.at_limit_seconds} />
+      </Panel>
+      <Panel name="analysis" show={tab}>
+        {diagnosis}
+        <CampaignReviews reviews={snapshot.reviews} />
+        <CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} />
+        <CampaignFlow snapshot={snapshot} teamId={teamId} />
+        {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
+      </Panel>
+      <Panel name="details" show={tab}>
+        {lessons}
+        {!repositoryView && <CampaignDesignReviews reviews={snapshot.design_reviews} notes={snapshot.design_review_notes} />}
+        <CampaignCI ci={snapshot.ci} detail={ciPage} />
+        {/* A pinned snapshot has no page of its own: its recorded detail follows the summary, from the pinned snapshot. */}
+        {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline team={teamId ?? null} version={version ?? null} reviews={snapshot.reviews ?? null} />}
+        <CampaignFriction friction={snapshot.friction} />
+        {asks}
+      </Panel>
+    </div>
   );
 }
 
@@ -170,6 +195,8 @@ type Around = {
 
 export function CampaignView({ state, onRefresh, around = {} }: { state: ReadState<CampaignPageResponse>; onRefresh: () => void; around?: Around }) {
   const data = state.data;
+  const [tabParams] = useSearchParams();
+  const tab = tabFromValue(tabParams.get("tab"));
   // The header describes the response that supplied the figures on screen, so its snapshot time is theirs. Only while no
   // such response exists does it use the campaign-wide read, and then without a snapshot time.
   const head = data ?? around.header;
@@ -196,12 +223,21 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
     );
   }
   if (!data) return <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>;
+  // The Finish prompt and the finishing status, under the same campaign, repository and Director guards as before.
+  const finishing = (
+    <>
+      {promptsFinish(data) && (
+        <FinishPrompt><CampaignFinish key={data.campaign.id} campaignId={data.campaign.id} onRefresh={onRefresh} /></FinishPrompt>
+      )}
+      {data.finishing && data.campaign.status === "finishing" && data.scope?.kind !== "repository" && <FinishingStatus finishing={data.finishing} />}
+    </>
+  );
   return (
-    <div className="space-y-4">
+    <div className="space-y-7">
       <Header data={head} onRefresh={onRefresh} picker={around.picker} finish />
       {around.repository && <RepositoryNote repository={around.repository} />}
-      {data.ready_to_finish && data.campaign.status === "active" && data.scope?.kind !== "repository" && <FinishPrompt />}
-      {data.finishing && data.campaign.status === "finishing" && data.scope?.kind !== "repository" && <FinishingStatus finishing={data.finishing} />}
+      {/* With tabs, the prompt and the status are the first section of Overview (#1571); without a snapshot they stay here. */}
+      {data.snapshot === null && finishing}
       {notes}
       {state.error && (
         <p role="status" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
@@ -209,21 +245,26 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
           <Button variant="outline" size="sm" onClick={onRefresh}>Retry</Button>
         </p>
       )}
-      {data.snapshot === null ? (
+      {data.source === "building" ? (
+        <p role="status" className="rounded border p-3 text-sm">Building the campaign snapshot…</p>
+      ) : data.snapshot === null ? (
         <p className="rounded border p-3 text-sm">
           {data.reason === "repository_view_not_stored"
             ? "The repository view is not stored for a finished campaign. Choose All repositories to read the campaign's frozen snapshot."
-            : <>No snapshot is available for this campaign: {NO_SNAPSHOT[data.reason ?? "no_snapshot"] ?? (data.reason ?? "no snapshot recorded").replaceAll("_", " ")}.</>}
+            : <>No snapshot is available for this campaign: {reasonText(data.reason ?? "no_snapshot")}.</>}
         </p>
       ) : (
         <>
-          <SnapshotSections snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id}
-            diagnosis={data.source === "frozen"
-              ? data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />
-              : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
-                  onAsk={around.ask?.open} supervisor={around.ask?.supervisor} verifiers={around.ask?.verifiers} />} />
-          {around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
+          <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"} />
+          <SnapshotSections tab={tab} atTop={finishing} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id} version={data.snapshot_version}
+            asks={around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
             verifiers={around.ask?.verifiers} />}
+            ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}
+            lessons={data.source === "frozen" && data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />}
+            diagnosis={data.source === "frozen" ? null
+              : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
+                  repository={data.scope?.kind === "repository" ? data.scope.repository : null}
+                  onAsk={around.ask?.open} supervisor={around.ask?.supervisor} verifiers={around.ask?.verifiers} />} />
         </>
       )}
     </div>
@@ -290,10 +331,9 @@ function PinnedCampaignPage({ campaignId, version }: { campaignId: string; versi
             }}>Retry</Button>}
           </div>
         ) : (
-          <SnapshotSections snapshot={current.snapshot} diagnosis={<>
-            <Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />
-            {current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />}
-          </>} />
+          <SnapshotSections snapshot={current.snapshot} version={current.snapshot_version}
+            diagnosis={<Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />}
+            lessons={current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />} />
         )}
     </section>
   );

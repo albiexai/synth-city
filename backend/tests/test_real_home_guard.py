@@ -13,12 +13,18 @@ import pytest
 from tests import home_guard
 from tests.home_guard import Guard
 
+pytestmark = pytest.mark.invariant
+
 PROBE = ".albiex-synth-city-probe"
 
 
 @pytest.fixture
 def world(tmp_path):
-    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    return _make_world(tmp_path)
+
+
+def _make_world(root):
+    home, cwd = root / "home", root / "cwd"
     home.mkdir()
     cwd.mkdir()
     (home / "seed.txt").write_text("seed")
@@ -69,17 +75,18 @@ def test_an_in_place_edit_and_a_removal_are_caught(world):
     assert {str(entry), str(root)} <= set(home_guard.changed(before, guard.snapshot()))
 
 
-@pytest.mark.parametrize("root_name", [".albiex-synth-city", ".claude-registry"])
-def test_a_write_under_a_watched_root_is_caught_at_any_depth(world, root_name):
-    home, _ = world
-    deep = home / root_name / "backups"
-    deep.mkdir(parents=True)
-    guard = guard_for(world)
-    before = guard.snapshot()
+def test_a_write_under_a_watched_root_is_caught_at_any_depth(tmp_path_factory):
+    for root_name in (".albiex-synth-city", ".claude-registry"):
+        world = _make_world(tmp_path_factory.mktemp("watched-root"))
+        home, _ = world
+        deep = home / root_name / "backups"
+        deep.mkdir(parents=True)
+        guard = guard_for(world)
+        before = guard.snapshot()
 
-    (deep / "snapshot.db").write_bytes(b"data")
+        (deep / "snapshot.db").write_bytes(b"data")
 
-    assert str(deep / "snapshot.db") in home_guard.changed(before, guard.snapshot())
+        assert str(deep / "snapshot.db") in home_guard.changed(before, guard.snapshot()), root_name
 
 
 def test_a_root_that_appears_from_nothing_is_caught(world):
@@ -415,24 +422,25 @@ def test_a_home_entry_is_opened_from_the_home_descriptor_even_if_the_home_path_i
     assert not any("decoy-only" in key for key in result)
 
 
-@pytest.mark.parametrize("line,expected", [
-    ("DATABASE_URL=sqlite+aiosqlite:///x.db # note", "sqlite+aiosqlite:///x.db"),
-    ("DATABASE_URL=sqlite+aiosqlite:///x.db\t# note", "sqlite+aiosqlite:///x.db"),
-    ('DATABASE_URL="quoted # kept" # trailing', "quoted # kept"),
-    ("DATABASE_URL='single # kept' # trailing", "single # kept"),
-    ("DATABASE_URL=  padded  ", "padded"),
-    ("DATABASE_URL=no#space#comment", "no#space#comment"),
-    ('DATABASE_URL="has \\" escaped quote" # c', 'has " escaped quote'),
-    ("DATABASE_URL='has \\' escaped quote'", "has ' escaped quote"),
-    ('DATABASE_URL="back\\\\slash"', "back\\slash"),
-    ("export DATABASE_URL=exported", "exported"),
-    ("database_url = spaced", "spaced"),
-])
-def test_a_dotenv_value_is_read_the_way_the_app_reads_it(world, line, expected):
-    _, cwd = world
-    (cwd / ".env").write_text(line + "\n")
+def test_a_dotenv_value_is_read_the_way_the_app_reads_it(tmp_path_factory):
+    cases = [
+        ("DATABASE_URL=sqlite+aiosqlite:///x.db # note", "sqlite+aiosqlite:///x.db"),
+        ("DATABASE_URL=sqlite+aiosqlite:///x.db\t# note", "sqlite+aiosqlite:///x.db"),
+        ('DATABASE_URL="quoted # kept" # trailing', "quoted # kept"),
+        ("DATABASE_URL='single # kept' # trailing", "single # kept"),
+        ("DATABASE_URL=  padded  ", "padded"),
+        ("DATABASE_URL=no#space#comment", "no#space#comment"),
+        ('DATABASE_URL="has \\" escaped quote" # c', 'has " escaped quote'),
+        ("DATABASE_URL='has \\' escaped quote'", "has ' escaped quote"),
+        ('DATABASE_URL="back\\\\slash"', "back\\slash"),
+        ("export DATABASE_URL=exported", "exported"),
+        ("database_url = spaced", "spaced"),
+    ]
+    for index, (line, expected) in enumerate(cases, start=1):
+        cwd = tmp_path_factory.mktemp("dotenv")
+        (cwd / ".env").write_text(line + "\n")
 
-    assert home_guard.configured_values({}, str(cwd)) == {"DATABASE_URL": expected}
+        assert home_guard.configured_values({}, str(cwd)) == {"DATABASE_URL": expected}, index
 
 
 def test_a_dotenv_escaped_quote_in_the_database_path_still_watches_the_real_file(world, tmp_path):
@@ -536,16 +544,19 @@ def test_a_named_file_in_an_unreadable_folder_is_reported_and_a_missing_one_is_n
 # ---- the database file outside the home, and its sidecars --------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
-@pytest.mark.parametrize("name", ["synth_city.db", "claude_registry.db"])
-def test_the_default_database_files_in_the_working_directory_are_caught(world, name, suffix):
-    _, cwd = world
-    guard = guard_for(world)
-    before = guard.snapshot()
+def test_the_default_database_files_in_the_working_directory_are_caught(tmp_path_factory):
+    for name in ("synth_city.db", "claude_registry.db"):
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            world = _make_world(tmp_path_factory.mktemp("default-database"))
+            _, cwd = world
+            guard = guard_for(world)
+            before = guard.snapshot()
 
-    (cwd / (name + suffix)).write_text("db")
+            (cwd / (name + suffix)).write_text("db")
 
-    assert [key for key in home_guard.changed(before, guard.snapshot())] == [f"working directory/{name}{suffix}"]
+            assert [key for key in home_guard.changed(before, guard.snapshot())] == [
+                f"working directory/{name}{suffix}",
+            ]
 
 
 def test_a_configured_database_file_is_watched_and_named_by_role_not_by_value(world, tmp_path):
@@ -562,10 +573,12 @@ def test_a_configured_database_file_is_watched_and_named_by_role_not_by_value(wo
     assert not any(str(elsewhere) in key for key in changed)
 
 
-@pytest.mark.parametrize("url", ["sqlite+aiosqlite:///:memory:", "postgresql://user:secret@db.example/x", "not a url"])
-def test_an_in_memory_remote_or_malformed_database_url_adds_no_watch(world, url):
-    default = guard_for(world).files
-    assert guard_for(world, {"DATABASE_URL": url}).files == default
+def test_an_in_memory_remote_or_malformed_database_url_adds_no_watch(tmp_path_factory):
+    cases = ("sqlite+aiosqlite:///:memory:", "postgresql://user:secret@db.example/x", "not a url")
+    for index, url in enumerate(cases, start=1):
+        world = _make_world(tmp_path_factory.mktemp("database-url"))
+        default = guard_for(world).files
+        assert guard_for(world, {"DATABASE_URL": url}).files == default, index
 
 
 def test_a_relative_database_url_is_taken_against_the_working_directory(world):
@@ -582,18 +595,24 @@ def test_a_relative_database_url_is_taken_against_the_working_directory(world):
 # ---- configured attachment directories ---------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("key,label", [("BRIDGE_ATTACHMENT_DIR", "configured attachment dir"),
-                                       ("bridge_attachment_agent_root", "configured attachment agent root")])
-def test_a_configured_directory_outside_the_home_is_watched_by_role(world, tmp_path, key, label):
-    target = tmp_path / "srv" / "files"
-    target.mkdir(parents=True)
-    guard = guard_for(world, {key: str(target)})
-    before = guard.snapshot()
+def test_a_configured_directory_outside_the_home_is_watched_by_role(tmp_path_factory):
+    cases = (
+        ("BRIDGE_ATTACHMENT_DIR", "configured attachment dir"),
+        ("bridge_attachment_agent_root", "configured attachment agent root"),
+    )
+    for key, label in cases:
+        tmp_path = tmp_path_factory.mktemp("attachment-directory")
+        world = _make_world(tmp_path)
+        target = tmp_path / "srv" / "files"
+        target.mkdir(parents=True)
+        guard = guard_for(world, {key: str(target)})
+        before = guard.snapshot()
 
-    (target / "upload.bin").write_bytes(b"x")
+        (target / "upload.bin").write_bytes(b"x")
 
-    changed = home_guard.changed(before, guard.snapshot())
-    assert changed == sorted([label, f"{label}/upload.bin"])        # the folder's own time moves with its entries
+        changed = home_guard.changed(before, guard.snapshot())
+        # The folder's own time moves with its entries.
+        assert changed == sorted([label, f"{label}/upload.bin"]), key
 
 
 def test_a_tilde_value_is_taken_against_the_original_home_and_a_relative_one_against_the_working_directory(world):

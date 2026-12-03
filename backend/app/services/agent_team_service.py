@@ -854,13 +854,44 @@ class AgentTeamService:
         if identity_changed:
             await self._move_sessions_to_repo_members(db, MailAgentSession.team_slot_id == slot.id)
 
+        from app.services import factory_audit_service as audit
+
+        previous_config = {"provider": slot.provider, "slot_model": self._configured_model(slot.launch_options or {})}
         for key, value in updates.items():
             setattr(slot, key, value)
+        await audit.record_slot_change(
+            db, slot, before=previous_config,
+            after={"provider": candidate_provider, "slot_model": self._configured_model(candidate_options)},
+            source="agent_team_service.update_slot", actor=audit.derive_actor(actor_kind="operator"),
+        )
+        provision_trust = trust_binding_changed and uses_agent_config(slot.provider)
         if trust_binding_changed:
-            await self._provision_slot_workspace_trust(slot)
-        slot.updated_at = datetime.utcnow()
-        preset.updated_at = datetime.utcnow()
+            slot.workspace_trust_status = "pending" if provision_trust else None
+            slot.workspace_trust_target = None
+        binding_path = slot.repo_path
+        slot.updated_at = preset.updated_at = datetime.utcnow()
         await db.commit()
+
+        if provision_trust:
+            # Provision the committed binding without holding the SQLite writer.
+            binding = AgentTeamSlot(provider=candidate_provider, repo_path=binding_path)
+            await self._provision_slot_workspace_trust(binding)
+            await db.execute(
+                update(AgentTeamSlot)
+                .where(
+                    AgentTeamSlot.id == slot_id,
+                    AgentTeamSlot.provider == candidate_provider,
+                    AgentTeamSlot.repo_path == binding_path,
+                    AgentTeamSlot.workspace_trust_status == "pending",
+                )
+                .values(
+                    workspace_trust_status=binding.workspace_trust_status,
+                    workspace_trust_target=binding.workspace_trust_target,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            db.expire(slot)
         await db.refresh(preset)
         return await self._preset_response(db, preset)
 
@@ -929,6 +960,17 @@ class AgentTeamService:
         slot, preset = await self._lock_slot_and_preset(db, slot_id)
         if preset.leader_slot_id == slot.id:
             raise ValueError("leader_slot_replacement_required")
+        from app.services import factory_audit_service as audit
+
+        member_id = await db.scalar(select(MailTeamMember.id).where(
+            MailTeamMember.team_preset_id == preset.id, MailTeamMember.team_slot_id == slot.id,
+            MailTeamMember.participant_kind == "team_slot",
+        ).order_by(MailTeamMember.updated_at.desc(), MailTeamMember.id.desc()).limit(1))
+        if member_id is not None:
+            await audit.record_slot_change(
+                db, slot, before={"slot_member_id": member_id}, after={"slot_member_id": None},
+                source="agent_team_service.delete_slot", actor=audit.derive_actor(actor_kind="operator"),
+            )
         await self._move_sessions_to_repo_members(db, MailAgentSession.team_slot_id == slot.id)
         await db.delete(slot)
         preset.updated_at = datetime.utcnow()
@@ -1367,15 +1409,18 @@ class AgentTeamService:
             )
         )
 
-    def _plan_slot(self, slot: AgentTeamSlot, *args: Any, **kwargs: Any) -> AgentTeamLaunchPlanItem:
-        item = self._plan_slot_item(slot, *args, **kwargs)
-        options = slot.launch_options or {}
+    def _configured_model(self, options: dict[str, Any]) -> str | None:
         bedrock_model = (
             self._clean_optional(options.get("bedrock_model"))
             if self._clean_optional(options.get("platform")) == PLATFORM_BEDROCK
             else None
         )
-        item.model = bedrock_model or self._clean_optional(options.get("model"))
+        return bedrock_model or self._clean_optional(options.get("model"))
+
+    def _plan_slot(self, slot: AgentTeamSlot, *args: Any, **kwargs: Any) -> AgentTeamLaunchPlanItem:
+        item = self._plan_slot_item(slot, *args, **kwargs)
+        options = slot.launch_options or {}
+        item.model = self._configured_model(options)
         item.reasoning_effort = self._clean_optional(options.get("reasoning_effort"))
         return item
 

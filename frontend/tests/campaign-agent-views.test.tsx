@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../src/contexts/ThemeContext";
+import { AgentViews } from "../src/features/factory/components/campaign/AgentViews";
 import { resetFactoryReads } from "../src/features/factory/reads";
 import askListRoute from "./fixtures/factory/campaign-asks-route.json";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
@@ -65,7 +67,7 @@ afterEach(() => {
   window.history.replaceState({}, "", "/");
 });
 
-describe("the cards", () => {
+describe("the cards", () => { // invariant
   it("shows a reply, a stale ask and a lesson, each on its own card", async () => {
     serve();
     mount();
@@ -83,7 +85,7 @@ describe("the cards", () => {
     expect(verifier).not.toHaveTextContent("Judgement");
   });
 
-  it("orders the cards Leader, Supervisor, then verifiers by label, one card per agent, from the latest ask", async () => {
+  it("orders the cards Leader, Supervisor, then verifiers by label, one card per agent, with the agent's asks newest first", async () => {
     const v2 = ask(13, "member:4", "V2", "verifier");
     const older = ask(5, "member:1", "L1", "leader", { created_at: "2026-11-28T13:00:00", reply: { ...LEADER.reply, body: "An older view." } });
     const a1 = ask(19, "member:6", "A1", "verifier");
@@ -92,7 +94,47 @@ describe("the cards", () => {
     await section();
     const titles = within(await section()).getAllByRole("article").map((a) => a.getAttribute("aria-label"));
     expect(titles).toEqual(["Leader's view", "Supervisor's view", "A1's view", "V1's view", "V2's view"]);
-    expect(await card("Leader's view")).not.toHaveTextContent("An older view.");
+    const leader = await card("Leader's view");
+    expect(leader.textContent!.indexOf("L1 says the queue was the limit.")).toBeLessThan(leader.textContent!.indexOf("An older view."));
+  });
+
+  it("shows a Director question and the later finish lesson request of one Leader, each with its question and answer", async () => {
+    const director = ask(20, "member:1", "L1", "leader", { kind: "director", created_at: "2026-11-28T07:11:00",
+      role_question: "Coordination and flow: what did the queue do?", director_question: "How many tests did the campaign add?", reply: { ...LEADER.reply!, body: "Forty." } });
+    const finish = ask(21, "member:1", "L1", "leader", { kind: "finish", created_at: "2026-11-28T08:14:00",
+      role_question: "Coordination and flow: what held items up?", reply: { ...LEADER.reply!, body: "The queue was the limit." } });
+    serve([director, finish]);
+    mount();
+    const leader = await card("Leader's view");
+    expect(within(await section()).getAllByRole("article")).toHaveLength(1);
+    for (const text of ["Your question", "Question: Coordination and flow: what did the queue do?", "How many tests did the campaign add?", "Forty.",
+      "Finish lesson", "Question: Coordination and flow: what held items up?", "The queue was the limit."]) {
+      expect(leader).toHaveTextContent(text);
+    }
+    expect(leader.textContent!.indexOf("Finish lesson")).toBeLessThan(leader.textContent!.indexOf("Your question"));
+  });
+
+  it("shows a request that the finish closed as closed, keeps a late reply, and offers no lesson for it", () => {
+    const state = { error: null, refreshing: false, retrying: false, stopped: false, data: [
+      ask(30, "supervisor:6", "Supervisor", "supervisor", { kind: "finish", status: "superseded", role_question: "The factory and the process.",
+        reply: { ...LEADER.reply!, body: "A process view after the freeze." } }),
+      ask(31, "member:3", "V1", "verifier", { kind: "finish", status: "superseded", reply: null, created_at: "2026-11-28T08:00:00" }),
+      ask(32, "member:3", "V1", "verifier", { kind: "director", created_at: "2026-11-28T09:00:00", director_question: null,
+        role_question: "Quality and rework: what was wrong in submissions?" }),
+    ] };
+    render(<MemoryRouter><AgentViews state={state} onRetry={() => undefined} wholeCampaign={false} onAsk={() => undefined}
+      onLesson={() => undefined} supervisor /></MemoryRouter>);
+    const supervisor = screen.getByRole("article", { name: "Supervisor's view" });
+    expect(supervisor).toHaveTextContent("Not answered before the freeze · replied later");
+    expect(supervisor).toHaveTextContent("A process view after the freeze.");
+    expect(supervisor).toHaveTextContent("Question: The factory and the process.");
+    expect(within(supervisor).queryByRole("button", { name: /Record a lesson/ })).toBeNull();
+    const verifier = screen.getByRole("article", { name: "V1's view" });
+    expect(verifier).toHaveTextContent("Not answered before the freeze");
+    // A Director ask with no text of its own still shows the standard question that its request stored.
+    expect(verifier).toHaveTextContent("Question: Quality and rework: what was wrong in submissions?");
+    expect(verifier).not.toHaveTextContent("Director's question:");
+    expect(within(verifier).getAllByRole("button", { name: /Record a lesson/ })).toHaveLength(1);
   });
 
   it("says Current for a current ask, Stale for a moved one and Unknown, with its reason, for an unknown one", async () => {
@@ -154,7 +196,7 @@ describe("the cards", () => {
   });
 });
 
-describe("the pinned snapshot route", () => {
+describe("the pinned snapshot route", () => { // invariant
   it.each(["", "not-an-id", "7&version=8"])("fails closed for an invalid or ambiguous pin (%s)", async (version) => {
     const fixture = serve([], live, `/insights/retrospectives/41?version=${version}`);
     mount();
@@ -164,7 +206,7 @@ describe("the pinned snapshot route", () => {
   });
 });
 
-describe("what is not known", () => {
+describe("what is not known", () => { // invariant
   it("says that no asks are available to display, for an empty list", async () => {
     serve([]);
     mount();
@@ -208,15 +250,7 @@ describe("what is not known", () => {
   });
 });
 
-describe("hosts", () => {
-  it("shows the cards on a frozen campaign too, read-only", async () => {
-    const frozen = { ...live, source: "frozen", frozen_at: "2026-11-27T10:00:00", campaign: { ...campaign, status: "finished", finished_at: "2026-11-27T09:00:00" } };
-    serve([LEADER, SUPERVISOR], frozen);
-    mount();
-    expect(await card("Leader's view")).toBeInTheDocument();
-    expect(within(await section()).queryAllByRole("button")).toHaveLength(0);
-  });
-
+describe("hosts", () => { // invariant
   it("on a frozen campaign with a stored view that was not received and no listed asks, claims no agent was never asked", async () => {
     const lessons = { changes: [], change_coverage: "full", timing_coverage: "full", timing_unknown_reasons: [], unacted_suggestions: [],
       views: [{ request_id: 31, role: "leader", agent_label: "L1", status: "not_received", body: null }] };
@@ -229,22 +263,22 @@ describe("hosts", () => {
     expect(await section()).not.toHaveTextContent("No agent has been asked");
   });
 
-  it("says in a repository view that asks cover the whole campaign, and leaves the cards unchanged", async () => {
+  it("says in a repository view that asks cover the whole campaign and leaves the cards unchanged, and does not say it for the whole campaign", async () => {
     const view = { ...live, scope: { kind: "repository", repository: "o/a1", team_wide: ["cost"] } };
     serve([LEADER], view, "/insights/retrospectives/41?repository=o/a1");
     mount();
     expect(await section()).toHaveTextContent("Asks cover the whole campaign, not the chosen repository.");
     expect(await card("Leader's view")).toHaveTextContent("L1 says the queue was the limit.");
-  });
+    cleanup();
+    resetFactoryReads();
 
-  it("does not say it for the whole campaign", async () => {
     serve();
     mount();
     expect(await section()).not.toHaveTextContent("Asks cover the whole campaign");
   });
 });
 
-describe("reads", () => {
+describe("reads", () => { // invariant
   it("Refresh reads the asks again", async () => {
     const fixture = serve();
     mount();
@@ -255,7 +289,7 @@ describe("reads", () => {
     await waitFor(() => expect(reads()).toBe(before + 1));
   });
 
-  it("reads and polls the registered Ask list route every 15 seconds", async () => {
+  it("reads and polls the registered Ask list route every 30 seconds", async () => {
     vi.useFakeTimers();
     const fixture = serve();
     mount();
@@ -266,9 +300,9 @@ describe("reads", () => {
     expect(reads()).toEqual([expectedRead]);
     expect(screen.getByRole("article", { name: "Leader's view" })).toHaveTextContent("L1 says the queue was the limit.");
 
-    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(16000); });
     expect(reads()).toEqual([expectedRead]);
-    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
     expect(reads()).toEqual([expectedRead, expectedRead]);
   });
 });

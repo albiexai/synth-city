@@ -23,7 +23,7 @@ function progress(changes = {}) {
 }
 beforeEach(() => { vi.mocked(apiClient).mockReset() })
 
-describe('Work publication matching by the public dispatch generation', () => {
+describe('Work publication matching by the public dispatch generation', () => { // invariant
   it('matches a progress response that carries no nonce when the generation is the same', async () => {
     vi.mocked(apiClient).mockResolvedValue(progress())
     render(<WorkPublicationPanel item={item} />)

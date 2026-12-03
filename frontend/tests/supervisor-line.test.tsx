@@ -46,59 +46,76 @@ async function card(data: AgentTeamSummary, slotNames?: Record<number, string>) 
 }
 const supervisorRow = (region: HTMLElement) => within(region).getByText('Supervisor').parentElement!
 
-describe('supervisor line on the team card', () => {
-  it('None: no supervisor registered, and not an error', async () => {
-    const row = supervisorRow(await card(summary({ supervisor_observation: observation({ status: 'none', actor_id: null, checked_at: null, next_check_at: null }) })))
-    expect(row).toHaveTextContent('None')
-    expect(row).toHaveTextContent('not required')
-    expect(row.textContent).not.toMatch(/error|late|absent|overdue/i)
-  })
-
-  it('Healthy: states when it checked and when the next check is due', async () => {
-    const row = supervisorRow(await card(summary()))
-    expect(row).toHaveTextContent('Healthy')
-    expect(row).toHaveTextContent('checked 2 min ago · next in 8 min')
-  })
-
-  it('Late: says the check is overdue and that work can still run, and raises attention', async () => {
-    const region = await card(summary({
-      supervisor_observation: observation({ status: 'late', next_check_at: minutesFromNow(-5), attention: 'Supervisor check-in overdue' }),
-    }))
-    const row = supervisorRow(region)
-    expect(row).toHaveTextContent('Late')
-    expect(row).toHaveTextContent('check-in overdue by 5 min · work can still run')
-    expect(within(region).getByText('Supervisor check-in overdue')).toBeInTheDocument()
-    expect(within(region).queryByText('None open.')).not.toBeInTheDocument()
-  })
-
-  it('Absent: states the last check, or that there was none', async () => {
-    const region = await card(summary({
-      supervisor_observation: observation({ status: 'absent', checked_at: minutesFromNow(-300), next_check_at: minutesFromNow(-290), attention: 'Supervisor check-in overdue' }),
-    }))
-    expect(supervisorRow(region)).toHaveTextContent('Absent')
-    expect(supervisorRow(region)).toHaveTextContent('no check-in since 5 h ago')
+describe('supervisor line on the team card', () => { // invariant
+  it('shows each supervisor state with its words (None, Healthy, Late, Absent) keeps the old text when an older server sends no observation, and always shows a word with the colour', async () => {
+    {
+      const row = supervisorRow(await card(summary({ supervisor_observation: observation({ status: 'none', actor_id: null, checked_at: null, next_check_at: null }) })))
+      expect(row).toHaveTextContent('None')
+      expect(row).toHaveTextContent('not required')
+      expect(row.textContent).not.toMatch(/error|late|absent|overdue/i)
+    }
     cleanup()
     resetFactoryReads()
-    const none = await card(summary({
-      supervisor_observation: observation({ status: 'absent', checked_at: null, next_check_at: null, attention: 'Supervisor check-in overdue' }),
-    }))
-    expect(supervisorRow(none)).toHaveTextContent('no check-in yet')
-  })
 
-  it('keeps the old text when an older server sends no observation', async () => {
-    const region = await card(summary({ supervisor_observation: undefined }))
-    expect(supervisorRow(region)).toHaveTextContent('None, not required.')
-  })
-
-  it('always shows a word with the colour', () => {
-    for (const status of ['none', 'healthy', 'late', 'absent'] as const) {
-      const { chip } = supervisorWords(observation({ status }), NOW)
-      expect(chip).toBe({ none: 'None', healthy: 'Healthy', late: 'Late', absent: 'Absent' }[status])
+    {
+      const row = supervisorRow(await card(summary()))
+      expect(row).toHaveTextContent('Healthy')
+      expect(row).toHaveTextContent('checked 2 min ago · next in 8 min')
     }
+    cleanup()
+    resetFactoryReads()
+
+    {
+      const region = await card(summary({
+        supervisor_observation: observation({ status: 'late', next_check_at: minutesFromNow(-5), attention: 'Supervisor check-in overdue' }),
+      }))
+      const row = supervisorRow(region)
+      expect(row).toHaveTextContent('Late')
+      expect(row).toHaveTextContent('check-in overdue by 5 min · work can still run')
+      expect(within(region).getByText('Supervisor check-in overdue')).toBeInTheDocument()
+      expect(within(region).queryByText('None open.')).not.toBeInTheDocument()
+    }
+    cleanup()
+    resetFactoryReads()
+
+    {
+      const region = await card(summary({
+        supervisor_observation: observation({ status: 'absent', checked_at: minutesFromNow(-300), next_check_at: minutesFromNow(-290), attention: 'Supervisor check-in overdue' }),
+      }))
+      expect(supervisorRow(region)).toHaveTextContent('Absent')
+      expect(supervisorRow(region)).toHaveTextContent('no check-in since 5 h ago')
+      cleanup()
+      resetFactoryReads()
+      const none = await card(summary({
+        supervisor_observation: observation({ status: 'absent', checked_at: null, next_check_at: null, attention: 'Supervisor check-in overdue' }),
+      }))
+      expect(supervisorRow(none)).toHaveTextContent('no check-in yet')
+    }
+    cleanup()
+    resetFactoryReads()
+
+    {
+      const region = await card(summary({ supervisor_observation: undefined }))
+      expect(supervisorRow(region)).toHaveTextContent('None, not required.')
+    }
+
+    {
+      for (const status of ['none', 'healthy', 'late', 'absent'] as const) {
+        const { chip } = supervisorWords(observation({ status }), NOW)
+        expect(chip).toBe({ none: 'None', healthy: 'Healthy', late: 'Late', absent: 'Absent' }[status])
+      }
+    }
+  })
+
+  it('shows only the fixed screen words, never other text', () => {
+    expect(waitingScreen('question')).toBe('a question')
+    expect(waitingScreen('trust')).toBe('a trust prompt')
+    expect(waitingScreen('sign_in')).toBe('a sign-in screen')
+    expect(waitingScreen('Password: hunter2')).toBe('an input screen')
   })
 })
 
-describe('waiting for input', () => {
+describe('waiting for input', () => { // invariant
   it('names the member and the screen on the team card', async () => {
     const region = await card(
       summary({ waiting_input: [
@@ -139,20 +156,17 @@ describe('waiting for input', () => {
     expect(within(region).getByText('R4 docs implementer is blocked by a provider refusal')).toBeInTheDocument()
   })
 
-  it.each([null, undefined, []])('shows nothing when the field is %j', async (value) => {
-    const region = await card(summary({ waiting_input: value }))
-    expect(within(region).queryByText('Waiting for input')).not.toBeInTheDocument()
-  })
-
-  it('shows only the fixed screen words, never other text', () => {
-    expect(waitingScreen('question')).toBe('a question')
-    expect(waitingScreen('trust')).toBe('a trust prompt')
-    expect(waitingScreen('sign_in')).toBe('a sign-in screen')
-    expect(waitingScreen('Password: hunter2')).toBe('an input screen')
+  it('shows nothing when the field is null, undefined or empty', async () => {
+    for (const value of [null, undefined, []]) {
+      cleanup()
+      resetFactoryReads()
+      const region = await card(summary({ waiting_input: value }))
+      expect(within(region).queryByText('Waiting for input')).not.toBeInTheDocument()
+    }
   })
 })
 
-describe('Overview Needs you', () => {
+describe('Overview Needs you', () => { // invariant
   const preset: AgentTeamPreset = {
     id: 1, name: 'Release crew', created_at: '', updated_at: '', autonomy_enabled: true,
     slots: [{ id: 5, display_name: 'R2 release implementer' } as AgentTeamPreset['slots'][number]],
@@ -169,25 +183,31 @@ describe('Overview Needs you', () => {
     await settle()
   }
 
-  it('lists a waiting member with the exact screen, linked to Live sessions', async () => {
-    await run(summary({ waiting_input: [{ slot_id: 5, reason: 'trust', label: 'Waiting for input' }] }))
-    const list = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
-    expect(within(list).getByText('Waiting for input')).toBeInTheDocument()
-    expect(within(list).getByText(/R2 release implementer is waiting at a trust prompt/)).toBeInTheDocument()
-    expect(within(list).getByRole('link', { name: /Open live sessions/ })).toHaveAttribute('href', '/agent-bridge')
-  })
+  it('lists a waiting member with the exact screen, lists an overdue supervisor and links to the team, and shows no row for a healthy supervisor or when nobody waits', async () => {
+    {
+      await run(summary({ waiting_input: [{ slot_id: 5, reason: 'trust', label: 'Waiting for input' }] }))
+      const list = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
+      expect(within(list).getByText('Waiting for input')).toBeInTheDocument()
+      expect(within(list).getByText(/R2 release implementer is waiting at a trust prompt/)).toBeInTheDocument()
+      expect(within(list).getByRole('link', { name: /Open live sessions/ })).toHaveAttribute('href', '/agent-bridge')
+    }
+    cleanup()
+    resetFactoryReads()
 
-  it('lists an overdue supervisor and links to the team', async () => {
-    await run(summary({ supervisor_observation: observation({ status: 'absent', attention: 'Supervisor check-in overdue' }) }))
-    const list = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
-    expect(within(list).getByText('Supervisor check-in overdue')).toBeInTheDocument()
-    expect(within(list).getByRole('link', { name: /Open the team/ })).toHaveAttribute('href', '/teams/1')
-  })
+    {
+      await run(summary({ supervisor_observation: observation({ status: 'absent', attention: 'Supervisor check-in overdue' }) }))
+      const list = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
+      expect(within(list).getByText('Supervisor check-in overdue')).toBeInTheDocument()
+      expect(within(list).getByRole('link', { name: /Open the team/ })).toHaveAttribute('href', '/teams/1')
+    }
+    cleanup()
+    resetFactoryReads()
 
-  it('shows no row for a healthy supervisor or when nobody waits', async () => {
-    await run(summary({ waiting_input: [] }))
-    expect(screen.queryByRole('heading', { name: /Needs you/ })).not.toBeInTheDocument()
-    expect(screen.getByText('Nothing needs you right now.')).toBeInTheDocument()
+    {
+      await run(summary({ waiting_input: [] }))
+      expect(screen.queryByRole('heading', { name: /Needs you/ })).not.toBeInTheDocument()
+      expect(screen.getByText('Nothing needs you right now.')).toBeInTheDocument()
+    }
   })
 })
 
@@ -204,26 +224,30 @@ const unanswered = (over: Record<string, unknown> = {}) => ({
   complete: true, reason: null, omitted_count: 0, ...over,
 })
 
-describe('unanswered requests on the supervisor line', () => {
-  it('says how many are unanswered and how long the oldest has waited', async () => {
+describe('unanswered requests on the supervisor line', () => { // invariant
+  it('says how many are unanswered and how long the oldest has waited, uses the singular for one request, and names the reason when the view is incomplete', async () => {
     const row = supervisorRow(await card(summary({ supervisor_observation: observation({ unanswered_requests: unanswered() } as never) })))
     expect(row).toHaveTextContent('Healthy')
     expect(row).toHaveTextContent('2 unanswered requests, oldest 35 min')
     expect(row.textContent).not.toMatch(/incomplete/i)
+
+    {
+      const view = unanswered({ items: [unanswered().items[0]] })
+      expect(unansweredWords(view as never)).toBe('1 unanswered request, oldest 35 min')
+    }
+    {
+      expect(unansweredWords(unanswered({ complete: false, reason: 'native_unknown' }) as never))
+        .toBe("2 unanswered requests, oldest 35 min · view incomplete: a member's activity is unknown or not readable")
+      expect(unansweredWords(unanswered({ items: [], complete: false, reason: 'candidate_limit' }) as never))
+        .toBe('Unanswered-request view incomplete: more candidates than the view reads')
+      expect(unansweredWords(unanswered({ complete: false, reason: 'entry_limit', omitted_count: 4 }) as never))
+        .toContain('4 more not listed')
+    }
   })
 
-  it('uses the singular for one request', () => {
-    const view = unanswered({ items: [unanswered().items[0]] })
-    expect(unansweredWords(view as never)).toBe('1 unanswered request, oldest 35 min')
-  })
-
-  it('names the reason when the view is incomplete, with or without entries', () => {
-    expect(unansweredWords(unanswered({ complete: false, reason: 'native_unknown' }) as never))
-      .toBe("2 unanswered requests, oldest 35 min · view incomplete: a member's activity is unknown or not readable")
-    expect(unansweredWords(unanswered({ items: [], complete: false, reason: 'candidate_limit' }) as never))
-      .toBe('Unanswered-request view incomplete: more candidates than the view reads')
-    expect(unansweredWords(unanswered({ complete: false, reason: 'entry_limit', omitted_count: 4 }) as never))
-      .toContain('4 more not listed')
+  it('falls back to a fixed sentence for an unknown reason, never the raw reason', () => {
+    expect(unansweredWords(unanswered({ items: [], complete: false, reason: 'something_new' }) as never))
+      .toBe('Unanswered-request view incomplete: the view could not be proven')
   })
 
   it('shows nothing when nothing is unanswered and the view is complete, or when the field is absent', async () => {
@@ -232,10 +256,5 @@ describe('unanswered requests on the supervisor line', () => {
     expect(unansweredWords(null)).toBeNull()
     const row = supervisorRow(await card(summary({ supervisor_observation: observation({}) })))
     expect(row.textContent).not.toMatch(/unanswered/i)
-  })
-
-  it('falls back to a fixed sentence for a reason it does not know', () => {
-    expect(unansweredWords(unanswered({ items: [], complete: false, reason: 'something_new' }) as never))
-      .toBe('Unanswered-request view incomplete: the view could not be proven')
   })
 })

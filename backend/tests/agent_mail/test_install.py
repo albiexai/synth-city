@@ -25,108 +25,96 @@ async def client(db):
     app.dependency_overrides.clear()
 
 
-def test_hook_command_forwards_stdin_and_fails_soft(monkeypatch):
-    monkeypatch.setattr(install.settings, "port", 8123)
-    command = install.hook_command("session-start")
-    assert "http://127.0.0.1:8123/api/v1/agent-mail/hooks/session-start" in command
-    assert "-f" in command
-    assert "--connect-timeout 0.25" in command
-    assert "-m 1" in command
-    assert "--data-binary @-" in command
-    assert "|| true" in command
-
-
-def test_installed_codex_hooks_accept_python_alias(monkeypatch, tmp_path):
-    hooks_path = tmp_path / "hooks.json"
-    hooks_path.write_text(
-        json.dumps(
-            {
-                "hooks": {
-                    "SessionStart": [
-                        {
-                            "matcher": "startup|resume|clear|compact",
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": (
-                                        "/tmp/venv/bin/python /repo/backend/mcp_shim/"
-                                        "agent_mail_hook.py --synth-city-url http://127.0.0.1:8000 "
-                                        "--provider codex-cli --event session-start"
-                                    ),
-                                }
-                            ],
-                        }
-                    ],
-                    "UserPromptSubmit": [
-                        {
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": (
-                                        "/tmp/venv/bin/python /repo/backend/mcp_shim/"
-                                        "agent_mail_hook.py --synth-city-url http://127.0.0.1:8000 "
-                                        "--provider codex-cli --event user-prompt-submit"
-                                    ),
-                                }
-                            ]
-                        }
-                    ],
+def test_installed_codex_and_copilot_hooks_are_recognized(monkeypatch, tmp_path):
+    # Scenario: Codex hooks accept the python alias (was test_installed_codex_hooks_accept_python_alias)
+    with monkeypatch.context() as mp:
+        codex_dir = tmp_path / "codex"
+        codex_dir.mkdir()
+        hooks_path = codex_dir / "hooks.json"
+        hooks_path.write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "SessionStart": [
+                            {
+                                "matcher": "startup|resume|clear|compact",
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": (
+                                            "/tmp/venv/bin/python /repo/backend/mcp_shim/"
+                                            "agent_mail_hook.py --synth-city-url http://127.0.0.1:8000 "
+                                            "--provider codex-cli --event session-start"
+                                        ),
+                                    }
+                                ],
+                            }
+                        ],
+                        "UserPromptSubmit": [
+                            {
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": (
+                                            "/tmp/venv/bin/python /repo/backend/mcp_shim/"
+                                            "agent_mail_hook.py --synth-city-url http://127.0.0.1:8000 "
+                                            "--provider codex-cli --event user-prompt-submit"
+                                        ),
+                                    }
+                                ]
+                            }
+                        ],
+                    }
                 }
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(install, "codex_hooks_path", lambda: hooks_path)
+            ),
+            encoding="utf-8",
+        )
+        mp.setattr(install, "codex_hooks_path", lambda: hooks_path)
 
-    assert install.installed_codex_hooks() == ["SessionStart", "UserPromptSubmit"]
+        assert install.installed_codex_hooks() == ["SessionStart", "UserPromptSubmit"]
 
+    # Scenario: Copilot hooks use the official hook file shape
+    # (was test_installed_copilot_hooks_use_official_hook_file_shape)
+    with monkeypatch.context() as mp:
+        copilot_dir = tmp_path / "copilot"
+        copilot_dir.mkdir()
+        hooks_path = copilot_dir / "albiex-synth-city-mail.json"
+        hooks_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "hooks": {
+                        "sessionStart": [
+                            {
+                                "type": "command",
+                                "command": (
+                                    "/tmp/venv/bin/python /repo/backend/mcp_shim/"
+                                    "agent_mail_hook.py --synth-city-url http://127.0.0.1:8000 "
+                                    "--provider copilot-cli --event session-start"
+                                ),
+                                "timeoutSec": 2,
+                            }
+                        ],
+                        "notification": [
+                            {
+                                "type": "command",
+                                "command": (
+                                    "/tmp/venv/bin/python /repo/backend/mcp_shim/"
+                                    "agent_mail_hook.py --synth-city-url http://127.0.0.1:8000 "
+                                    "--provider copilot-cli --event user-prompt-submit"
+                                ),
+                                "matcher": "agent_idle",
+                                "timeoutSec": 2,
+                            }
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        mp.setattr(install, "copilot_hooks_path", lambda: hooks_path)
 
-def test_installed_copilot_hooks_use_official_hook_file_shape(monkeypatch, tmp_path):
-    hooks_path = tmp_path / "albiex-synth-city-mail.json"
-    hooks_path.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "hooks": {
-                    "sessionStart": [
-                        {
-                            "type": "command",
-                            "command": (
-                                "/tmp/venv/bin/python /repo/backend/mcp_shim/"
-                                "agent_mail_hook.py --synth-city-url http://127.0.0.1:8000 "
-                                "--provider copilot-cli --event session-start"
-                            ),
-                            "timeoutSec": 2,
-                        }
-                    ],
-                    "notification": [
-                        {
-                            "type": "command",
-                            "command": (
-                                "/tmp/venv/bin/python /repo/backend/mcp_shim/"
-                                "agent_mail_hook.py --synth-city-url http://127.0.0.1:8000 "
-                                "--provider copilot-cli --event user-prompt-submit"
-                            ),
-                            "matcher": "agent_idle",
-                            "timeoutSec": 2,
-                        }
-                    ],
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(install, "copilot_hooks_path", lambda: hooks_path)
-
-    assert install.installed_copilot_hooks() == ["notification", "sessionStart"]
-
-
-def test_installed_opencode_plugin_events_use_managed_plugin(monkeypatch, tmp_path):
-    plugin_path = tmp_path / "albiex-synth-city-agent-mail.js"
-    plugin_path.write_text(install._opencode_plugin_content(), encoding="utf-8")
-    monkeypatch.setattr(install, "opencode_plugin_path", lambda: plugin_path)
-
-    assert install.installed_opencode_plugin_events() == sorted(install.OPENCODE_MAIL_PLUGIN_EVENTS)
+        assert install.installed_copilot_hooks() == ["notification", "sessionStart"]
 
 
 def test_opencode_mcp_status_respects_jsonc_precedence(monkeypatch, tmp_path):
@@ -153,57 +141,59 @@ def test_opencode_mcp_status_respects_jsonc_precedence(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_get_status_reports_missing_hooks(monkeypatch):
-    monkeypatch.setattr(install.hook_service, "list_hooks", lambda: [])
-    monkeypatch.setattr(install.mcp_service, "get_server", AsyncMock(return_value=None))
-    monkeypatch.setattr(install, "codex_cli_available", lambda: False)
-    monkeypatch.setattr(install, "codex_mcp_installed", lambda: False)
-    monkeypatch.setattr(install, "installed_codex_hooks", lambda: [])
-    monkeypatch.setattr(install, "copilot_cli_available", lambda: False)
-    monkeypatch.setattr(install, "copilot_mcp_installed", lambda: False)
-    monkeypatch.setattr(install, "installed_copilot_hooks", lambda: [])
-    monkeypatch.setattr(install, "opencode_cli_available", lambda: False)
-    monkeypatch.setattr(install, "opencode_mcp_installed", lambda: False)
-    monkeypatch.setattr(install, "installed_opencode_plugin_events", lambda: [])
-    monkeypatch.setattr(install.shutil, "which", lambda name: "/usr/bin/curl" if name == "curl" else None)
+async def test_get_status_reports_missing_and_stale_hooks(monkeypatch):
+    # Scenario: no hooks installed are all reported missing (was test_get_status_reports_missing_hooks)
+    with monkeypatch.context() as mp:
+        mp.setattr(install.hook_service, "list_hooks", lambda: [])
+        mp.setattr(install.mcp_service, "get_server", AsyncMock(return_value=None))
+        mp.setattr(install, "codex_cli_available", lambda: False)
+        mp.setattr(install, "codex_mcp_installed", lambda: False)
+        mp.setattr(install, "installed_codex_hooks", lambda: [])
+        mp.setattr(install, "copilot_cli_available", lambda: False)
+        mp.setattr(install, "copilot_mcp_installed", lambda: False)
+        mp.setattr(install, "installed_copilot_hooks", lambda: [])
+        mp.setattr(install, "opencode_cli_available", lambda: False)
+        mp.setattr(install, "opencode_mcp_installed", lambda: False)
+        mp.setattr(install, "installed_opencode_plugin_events", lambda: [])
+        mp.setattr(install.shutil, "which", lambda name: "/usr/bin/curl" if name == "curl" else None)
 
-    status = await install.get_install_status()
+        status = await install.get_install_status()
 
-    assert set(status.claude_code_hooks_missing) == set(install.MAIL_HOOK_EVENTS)
-    assert status.claude_code_mcp_installed is False
-    assert status.curl_available is True
-    assert set(status.copilot_hooks_missing) == set(install.COPILOT_MAIL_HOOK_EVENTS)
-    assert set(status.opencode_plugin_events_missing) == set(install.OPENCODE_MAIL_PLUGIN_EVENTS)
+        assert set(status.claude_code_hooks_missing) == set(install.MAIL_HOOK_EVENTS)
+        assert status.claude_code_mcp_installed is False
+        assert status.curl_available is True
+        assert set(status.copilot_hooks_missing) == set(install.COPILOT_MAIL_HOOK_EVENTS)
+        assert set(status.opencode_plugin_events_missing) == set(install.OPENCODE_MAIL_PLUGIN_EVENTS)
+
+    # Scenario: stale hook commands count as missing (was test_status_treats_stale_hook_commands_as_missing)
+    with monkeypatch.context() as mp:
+        stale_hook = SimpleNamespace(
+            event="SessionStart",
+            matcher=None,
+            type="command",
+            command="curl -s -m 3 -X POST http://127.0.0.1:8123/api/v1/agent-mail/hooks/session-start",
+        )
+        mp.setattr(install.hook_service, "list_hooks", lambda: [stale_hook])
+        mp.setattr(install.mcp_service, "get_server", AsyncMock(return_value=None))
+        mp.setattr(install, "codex_cli_available", lambda: False)
+        mp.setattr(install, "codex_mcp_installed", lambda: False)
+        mp.setattr(install, "installed_codex_hooks", lambda: [])
+        mp.setattr(install, "copilot_cli_available", lambda: False)
+        mp.setattr(install, "copilot_mcp_installed", lambda: False)
+        mp.setattr(install, "installed_copilot_hooks", lambda: [])
+        mp.setattr(install, "opencode_cli_available", lambda: False)
+        mp.setattr(install, "opencode_mcp_installed", lambda: False)
+        mp.setattr(install, "installed_opencode_plugin_events", lambda: [])
+        mp.setattr(install.shutil, "which", lambda name: "/usr/bin/curl" if name == "curl" else None)
+
+        status = await install.get_install_status()
+
+        assert "SessionStart" in status.claude_code_hooks_missing
+        assert "SessionStart" not in status.claude_code_hooks
 
 
 @pytest.mark.asyncio
-async def test_status_treats_stale_hook_commands_as_missing(monkeypatch):
-    stale_hook = SimpleNamespace(
-        event="SessionStart",
-        matcher=None,
-        type="command",
-        command="curl -s -m 3 -X POST http://127.0.0.1:8123/api/v1/agent-mail/hooks/session-start",
-    )
-    monkeypatch.setattr(install.hook_service, "list_hooks", lambda: [stale_hook])
-    monkeypatch.setattr(install.mcp_service, "get_server", AsyncMock(return_value=None))
-    monkeypatch.setattr(install, "codex_cli_available", lambda: False)
-    monkeypatch.setattr(install, "codex_mcp_installed", lambda: False)
-    monkeypatch.setattr(install, "installed_codex_hooks", lambda: [])
-    monkeypatch.setattr(install, "copilot_cli_available", lambda: False)
-    monkeypatch.setattr(install, "copilot_mcp_installed", lambda: False)
-    monkeypatch.setattr(install, "installed_copilot_hooks", lambda: [])
-    monkeypatch.setattr(install, "opencode_cli_available", lambda: False)
-    monkeypatch.setattr(install, "opencode_mcp_installed", lambda: False)
-    monkeypatch.setattr(install, "installed_opencode_plugin_events", lambda: [])
-    monkeypatch.setattr(install.shutil, "which", lambda name: "/usr/bin/curl" if name == "curl" else None)
-
-    status = await install.get_install_status()
-
-    assert "SessionStart" in status.claude_code_hooks_missing
-    assert "SessionStart" not in status.claude_code_hooks
-
-
-@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_claude_code_apply_adds_user_scope_hooks_and_mcp(monkeypatch, db):
     added_hooks = []
     added_servers = []
@@ -240,6 +230,18 @@ async def test_claude_code_apply_adds_user_scope_hooks_and_mcp(monkeypatch, db):
 
 @pytest.mark.asyncio
 async def test_claude_code_apply_replaces_stale_agent_mail_hooks(monkeypatch, db):
+    # Scenario: the hook command forwards stdin and fails soft (was test_hook_command_forwards_stdin_and_fails_soft)
+    with monkeypatch.context() as mp:
+        mp.setattr(install.settings, "port", 8123)
+        command = install.hook_command("session-start")
+        assert "http://127.0.0.1:8123/api/v1/agent-mail/hooks/session-start" in command
+        assert "-f" in command
+        assert "--connect-timeout 0.25" in command
+        assert "-m 1" in command
+        assert "--data-binary @-" in command
+        assert "|| true" in command
+
+    # Scenario: apply replaces stale agent mail hooks (was test_claude_code_apply_replaces_stale_agent_mail_hooks)
     stale_hook = SimpleNamespace(
         id="old-hook",
         scope="user",
@@ -270,61 +272,66 @@ async def test_claude_code_apply_replaces_stale_agent_mail_hooks(monkeypatch, db
 
 
 @pytest.mark.asyncio
-async def test_codex_apply_uses_provider_executor(monkeypatch, db, tmp_path):
-    calls = []
-    hooks_path = tmp_path / "hooks.json"
+async def test_codex_apply_uses_provider_executor_and_writes_hooks_json(monkeypatch, db, tmp_path):
+    # Scenario: apply adds the MCP server via the provider executor (was test_codex_apply_uses_provider_executor)
+    with monkeypatch.context() as mp:
+        calls = []
+        executor_dir = tmp_path / "executor"
+        executor_dir.mkdir()
+        hooks_path = executor_dir / "hooks.json"
 
-    class FakeExecutor:
-        binary_path = "/usr/bin/codex"
+        class FakeExecutor:
+            binary_path = "/usr/bin/codex"
 
-        def execute(self, command, args, timeout=30):
-            calls.append((command, args, timeout))
-            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+            def execute(self, command, args, timeout=30):
+                calls.append((command, args, timeout))
+                return SimpleNamespace(stdout="", stderr="", exit_code=0)
 
-    monkeypatch.setattr(install, "_codex_executor", lambda: FakeExecutor())
-    monkeypatch.setattr(install, "_backup_before_mutation", AsyncMock())
-    monkeypatch.setattr(install, "codex_hooks_path", lambda: hooks_path)
-    monkeypatch.setattr(install, "codex_mcp_installed", lambda: False)
-    monkeypatch.setattr(install, "get_install_status", AsyncMock(return_value=SimpleNamespace()))
+        mp.setattr(install, "_codex_executor", lambda: FakeExecutor())
+        mp.setattr(install, "_backup_before_mutation", AsyncMock())
+        mp.setattr(install, "codex_hooks_path", lambda: hooks_path)
+        mp.setattr(install, "codex_mcp_installed", lambda: False)
+        mp.setattr(install, "get_install_status", AsyncMock(return_value=SimpleNamespace()))
 
-    await install.apply_codex_install(db)
+        await install.apply_codex_install(db)
 
-    assert calls[0][0] == "mcp"
-    assert calls[0][1][:5] == [
-        "add",
-        "--env",
-        f"SYNTH_CITY_URL={install.synth_city_base_url()}",
-        "--env",
-        "SYNTH_CITY_PROVIDER=codex-cli",
-    ]
-    assert install.MCP_SERVER_NAME in calls[0][1]
+        assert calls[0][0] == "mcp"
+        assert calls[0][1][:5] == [
+            "add",
+            "--env",
+            f"SYNTH_CITY_URL={install.synth_city_base_url()}",
+            "--env",
+            "SYNTH_CITY_PROVIDER=codex-cli",
+        ]
+        assert install.MCP_SERVER_NAME in calls[0][1]
 
+    # Scenario: apply writes hooks.json per event (was test_codex_apply_writes_hooks_json)
+    with monkeypatch.context() as mp:
+        hooks_dir = tmp_path / "hooks"
+        hooks_dir.mkdir()
+        hooks_path = hooks_dir / "hooks.json"
 
-@pytest.mark.asyncio
-async def test_codex_apply_writes_hooks_json(monkeypatch, db, tmp_path):
-    hooks_path = tmp_path / "hooks.json"
+        class FakeExecutor:
+            binary_path = "/usr/bin/codex"
 
-    class FakeExecutor:
-        binary_path = "/usr/bin/codex"
+            def execute(self, command, args, timeout=30):
+                return SimpleNamespace(stdout="", stderr="", exit_code=0)
 
-        def execute(self, command, args, timeout=30):
-            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+        mp.setattr(install, "_codex_executor", lambda: FakeExecutor())
+        mp.setattr(install, "_backup_before_mutation", AsyncMock())
+        mp.setattr(install, "codex_hooks_path", lambda: hooks_path)
+        mp.setattr(install, "codex_mcp_installed", lambda: True)
+        mp.setattr(install, "get_install_status", AsyncMock(return_value=SimpleNamespace()))
 
-    monkeypatch.setattr(install, "_codex_executor", lambda: FakeExecutor())
-    monkeypatch.setattr(install, "_backup_before_mutation", AsyncMock())
-    monkeypatch.setattr(install, "codex_hooks_path", lambda: hooks_path)
-    monkeypatch.setattr(install, "codex_mcp_installed", lambda: True)
-    monkeypatch.setattr(install, "get_install_status", AsyncMock(return_value=SimpleNamespace()))
+        await install.apply_codex_install(db)
 
-    await install.apply_codex_install(db)
-
-    doc = json.loads(hooks_path.read_text(encoding="utf-8"))
-    assert set(doc["hooks"]) == set(install.CODEX_MAIL_HOOK_EVENTS)
-    for event in install.CODEX_MAIL_HOOK_EVENTS:
-        groups = doc["hooks"][event]
-        assert len(groups) == 1
-        assert "agent_mail_hook.py" in groups[0]["hooks"][0]["command"]
-    assert doc["hooks"]["SessionStart"][0]["matcher"] == "startup|resume|clear|compact"
+        doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+        assert set(doc["hooks"]) == set(install.CODEX_MAIL_HOOK_EVENTS)
+        for event in install.CODEX_MAIL_HOOK_EVENTS:
+            groups = doc["hooks"][event]
+            assert len(groups) == 1
+            assert "agent_mail_hook.py" in groups[0]["hooks"][0]["command"]
+        assert doc["hooks"]["SessionStart"][0]["matcher"] == "startup|resume|clear|compact"
 
 
 @pytest.mark.asyncio
@@ -365,30 +372,7 @@ async def test_copilot_apply_uses_provider_executor_and_writes_hooks_json(monkey
 
 
 @pytest.mark.asyncio
-async def test_opencode_apply_writes_mcp_config_and_plugin(monkeypatch, db, tmp_path):
-    config_path = tmp_path / "opencode.json"
-    plugin_path = tmp_path / "plugins" / "albiex-synth-city-agent-mail.js"
-    monkeypatch.setattr(install, "opencode_cli_available", lambda: True)
-    monkeypatch.setattr(install, "_backup_before_mutation", AsyncMock())
-    monkeypatch.setattr(install, "opencode_config_path", lambda: config_path)
-    monkeypatch.setattr(install, "opencode_config_paths", lambda: [config_path])
-    monkeypatch.setattr(install, "opencode_plugin_path", lambda: plugin_path)
-    monkeypatch.setattr(install, "opencode_question_deny_ledger_path", lambda: tmp_path / "ledger.json")
-    monkeypatch.setattr(install, "get_install_status", AsyncMock(return_value=SimpleNamespace()))
-
-    await install.apply_opencode_install(db)
-
-    doc = json.loads(config_path.read_text(encoding="utf-8"))
-    entry = doc["mcp"]["servers"][install.MCP_SERVER_NAME]
-    assert entry["type"] == "local"
-    assert entry["command"] == [install.sys.executable, install.shim_path()]
-    assert entry["environment"]["SYNTH_CITY_PROVIDER"] == "opencode-cli"
-    plugin = plugin_path.read_text(encoding="utf-8")
-    assert "Albiex Synth City Agent Mail OpenCode plugin" in plugin
-    assert 'ctx.session.hook("context"' in plugin and "experimental.chat.system.transform" not in plugin
-
-
-@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_opencode_uninstall_removes_managed_mcp_and_plugin(monkeypatch, db, tmp_path):
     config_path = tmp_path / "opencode.json"
     plugin_path = tmp_path / "plugins" / "albiex-synth-city-agent-mail.js"
@@ -421,6 +405,7 @@ async def test_opencode_uninstall_removes_managed_mcp_and_plugin(monkeypatch, db
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_codex_uninstall_prunes_only_agent_mail_hooks(monkeypatch, db, tmp_path):
     hooks_path = tmp_path / "hooks.json"
     hooks_path.write_text(
@@ -493,6 +478,7 @@ async def test_codex_uninstall_prunes_only_agent_mail_hooks(monkeypatch, db, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_install_endpoints_require_confirmation(client, monkeypatch):
     status = AgentMailInstallStatus(
         claude_code_hooks=[],
@@ -522,6 +508,7 @@ async def test_install_endpoints_require_confirmation(client, monkeypatch):
 
 
 @pytest.mark.parametrize("marker", [None, "", "0", "bad", "23"])
+@pytest.mark.invariant
 def test_question_hook_blocks_only_team_sessions(tmp_path, marker):
     import os
     import subprocess
@@ -551,6 +538,7 @@ def test_question_hook_blocks_only_team_sessions(tmp_path, marker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_question_hook_install_status_and_remove_preserve_user_hooks(monkeypatch, db, tmp_path):
     from app.services import hook_service
 
@@ -591,6 +579,7 @@ async def test_question_hook_install_status_and_remove_preserve_user_hooks(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_install_upgrades_an_old_question_hook_to_the_edit_guard(monkeypatch, db, tmp_path):
     import shlex
     import sys
@@ -620,6 +609,7 @@ async def test_install_upgrades_an_old_question_hook_to_the_edit_guard(monkeypat
     assert (await install.get_install_status()).claude_code_prompt_block_installed is True
 
 
+@pytest.mark.invariant
 def test_question_hook_command_carries_the_synth_city_url(monkeypatch):
     monkeypatch.setattr(install, "synth_city_base_url", lambda: "http://127.0.0.1:8123")
     command = install.hook_command("team-question")
@@ -629,6 +619,7 @@ def test_question_hook_command_carries_the_synth_city_url(monkeypatch):
     assert not install._managed_question_command(command.replace("--synth-city-url", "--other"))
 
 
+@pytest.mark.invariant
 def test_question_hook_marker_does_not_own_unrelated_commands(monkeypatch):
     user_hook = SimpleNamespace(type="command", command="echo /custom/team_question_hook.py")
     monkeypatch.setattr(install.hook_service, "list_hooks", lambda: [user_hook])
@@ -688,6 +679,7 @@ def _flat_v1_entry():
     }
 
 
+@pytest.mark.invariant
 def test_v2_plugin_contract_is_recognized_and_v1_needs_update(oc):
     oc.plugin.parent.mkdir(parents=True)
     oc.plugin.write_text(install._opencode_plugin_content(), encoding="utf-8")
@@ -702,6 +694,7 @@ def test_v2_plugin_contract_is_recognized_and_v1_needs_update(oc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_fresh_install_writes_v2_server_deny_rule_ledger_and_plugin(oc, db):
     _write(oc.json, {"theme": "dark", "mcp": {"servers": {"other": {"type": "remote", "url": "https://x.test"}}}})
     await install.apply_opencode_install(db)
@@ -721,6 +714,7 @@ async def test_fresh_install_writes_v2_server_deny_rule_ledger_and_plugin(oc, db
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_update_over_v1_migrates_the_owned_flat_entry_and_replaces_the_plugin(oc, db):
     _write(oc.json, {"mcp": {install.MCP_SERVER_NAME: _flat_v1_entry(), "keep": {"type": "local", "command": ["x"]}}})
     oc.plugin.parent.mkdir(parents=True)
@@ -738,6 +732,7 @@ async def test_update_over_v1_migrates_the_owned_flat_entry_and_replaces_the_plu
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("where", ["flat", "servers"])
+@pytest.mark.invariant
 async def test_a_foreign_entry_under_our_name_is_refused_not_overwritten(oc, db, where):
     foreign = {"type": "local", "command": ["/usr/bin/someone-else"], "enabled": True}
     doc = {"mcp": {install.MCP_SERVER_NAME: foreign}} if where == "flat" else {"mcp": {"servers": {install.MCP_SERVER_NAME: foreign}}}
@@ -751,6 +746,7 @@ async def test_a_foreign_entry_under_our_name_is_refused_not_overwritten(oc, db,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_repeated_install_keeps_one_rule_and_the_original_provenance(oc, db):
     _write(oc.json, {"permissions": [{"action": "shell", "resource": "*", "effect": "ask"}]})
     await install.apply_opencode_install(db)
@@ -764,6 +760,7 @@ async def test_repeated_install_keeps_one_rule_and_the_original_provenance(oc, d
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_pre_existing_identical_rule_is_never_claimed_or_removed(oc, db):
     _write(oc.json, {"permissions": [dict(_DENY)]})
     await install.apply_opencode_install(db)
@@ -778,6 +775,7 @@ async def test_a_pre_existing_identical_rule_is_never_claimed_or_removed(oc, db)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_uninstall_removes_only_what_it_proves_it_inserted(oc, db):
     _write(oc.json, {"theme": "dark", "mcp": {"servers": {"other": {"type": "remote", "url": "https://x.test"}}}})
     await install.apply_opencode_install(db)
@@ -793,6 +791,7 @@ async def test_uninstall_removes_only_what_it_proves_it_inserted(oc, db):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ledger_state", ["missing", "corrupt", "other_path", "rule_changed"])
+@pytest.mark.invariant
 async def test_uninstall_keeps_the_rule_when_ownership_is_unproven(oc, db, ledger_state):
     await install.apply_opencode_install(db)
     assert oc.doc()["permissions"] == [_DENY]
@@ -812,6 +811,7 @@ async def test_uninstall_keeps_the_rule_when_ownership_is_unproven(oc, db, ledge
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_uninstall_keeps_duplicate_identical_rules(oc, db):
     await install.apply_opencode_install(db)
     doc = oc.doc()
@@ -831,6 +831,7 @@ async def test_uninstall_keeps_duplicate_identical_rules(oc, db):
     ("json", json.dumps({"mcp": {"servers": []}})),
     ("json", json.dumps({"permissions": {"question": "deny"}})),
 ])
+@pytest.mark.invariant
 async def test_malformed_config_is_refused_before_backup_or_any_write(oc, db, action, which, content):
     path = oc.json if which == "json" else oc.jsonc
     path.write_text(content, encoding="utf-8")
@@ -852,6 +853,7 @@ async def test_malformed_config_is_refused_before_backup_or_any_write(oc, db, ac
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_jsonc_takes_precedence_and_is_the_written_file(oc, db):
     oc.jsonc.write_text('// mine\n{"theme": "light",}\n', encoding="utf-8")
     await install.apply_opencode_install(db)
@@ -862,6 +864,7 @@ async def test_jsonc_takes_precedence_and_is_the_written_file(oc, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_status_reports_v2_events_update_need_and_question_deny(oc, monkeypatch):
     monkeypatch.undo()
     # Re-apply only the path fixtures; get_install_status itself is under test.
@@ -885,6 +888,7 @@ async def test_status_reports_v2_events_update_need_and_question_deny(oc, monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_on", ["plugin", "config", "ledger"])
+@pytest.mark.invariant
 async def test_an_interrupted_install_never_claims_an_unproven_insertion(oc, db, monkeypatch, fail_on):
     _write(oc.json, {"theme": "dark"})
     real = getattr(install, "_atomic_write_text", None)
@@ -961,6 +965,7 @@ def _run_plugin(tmp_path, steps, env=None):
     return json.loads(result.stdout)
 
 
+@pytest.mark.invariant
 def test_plugin_reports_one_wait_per_member_with_one_generation(tmp_path):
     out = _run_plugin(tmp_path, [
         {"event": _form("form.created", "A", 1_000)},
@@ -975,6 +980,7 @@ def test_plugin_reports_one_wait_per_member_with_one_generation(tmp_path):
     assert all(w["kind"] == "question" and w["provider"] == "opencode-cli" for w in waits)
 
 
+@pytest.mark.invariant
 def test_plugin_sends_no_clear_after_an_unknown_close_or_overflow(tmp_path):
     out = _run_plugin(tmp_path, [
         {"event": _form("form.created", "A", 2_000)},
@@ -988,6 +994,7 @@ def test_plugin_sends_no_clear_after_an_unknown_close_or_overflow(tmp_path):
     assert [c["body"]["state"] for c in out["calls"] if c["route"] == "input-wait"] == ["open"]
 
 
+@pytest.mark.invariant
 def test_plugin_denies_questions_only_for_team_slots_and_maps_tool_input(tmp_path):
     team = _run_plugin(tmp_path, [{"evaluate": {"action": "question", "resources": ["*"], "effect": "allow"}},
                                   {"evaluate": {"action": "shell", "resources": ["*"], "effect": "allow"}},
@@ -1011,6 +1018,7 @@ def _wait_states(out):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_overflowed_wait_survives_a_later_complete_interval(tmp_path, maker, team):
     generation = _gen()
     steps = [{"event": _form("form.created", f"Q{i}", generation + i)} for i in range(65)]
@@ -1026,6 +1034,7 @@ async def test_an_overflowed_wait_survives_a_later_complete_interval(tmp_path, m
     assert (await _binding(maker, team)).waiting_input_reason == "question", "Q64 is still open"
 
 
+@pytest.mark.invariant
 def test_an_unknown_close_keeps_the_plugin_uncertain_for_later_intervals(tmp_path):
     out = _run_plugin(tmp_path, [
         {"event": _form("form.created", "A", 5_000)},
@@ -1040,6 +1049,7 @@ def test_an_unknown_close_keeps_the_plugin_uncertain_for_later_intervals(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_remove_after_duplicates_never_reuses_the_stale_ownership_record(oc, db):
     await install.apply_opencode_install(db)
     doc = oc.doc(); doc["permissions"].append(dict(_DENY)); _write(oc.json, doc)
@@ -1053,6 +1063,7 @@ async def test_remove_after_duplicates_never_reuses_the_stale_ownership_record(o
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["missing", "non_identical"])
+@pytest.mark.invariant
 async def test_remove_revokes_ownership_when_the_rule_is_missing_or_changed(oc, db, change):
     await install.apply_opencode_install(db)
     doc = oc.doc()
@@ -1066,6 +1077,7 @@ async def test_remove_revokes_ownership_when_the_rule_is_missing_or_changed(oc, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_failed_ownership_revocation_leaves_the_config_unchanged(oc, db, monkeypatch):
     await install.apply_opencode_install(db)
     before = oc.json.read_text(encoding="utf-8")
@@ -1086,6 +1098,7 @@ async def test_a_failed_ownership_revocation_leaves_the_config_unchanged(oc, db,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_failed_config_write_after_revocation_keeps_the_rule_unowned(oc, db, monkeypatch):
     await install.apply_opencode_install(db)
     real = install._atomic_write_text

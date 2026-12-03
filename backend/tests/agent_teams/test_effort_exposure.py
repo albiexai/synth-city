@@ -26,23 +26,25 @@ async def _ceiling(fx, minutes):
 # --- the ceiling clamp ---------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("limit,ceiling,cap", [
-    (60, 120, 15),    # the 25 percent rule binds: the ceiling leaves room
-    (100, 120, 20),   # the ceiling binds: 120 - 100 is below both the 30 minutes and the 25 percent
-    (100, 110, 10),
-    (120, 120, 0),    # a limit at the ceiling leaves nothing
-    (60, 60, 0),
-    (130, 120, 0),    # a limit above a lowered ceiling never goes negative
-    (200, 400, 30),   # the 30 minute cap binds
-])
-def test_the_clamped_cap_is_the_least_of_the_rule_and_the_room_under_the_ceiling(limit, ceiling, cap):
-    assert service.extension_cap_for(limit, ceiling) == cap
+def test_the_clamped_cap_is_the_least_of_the_rule_and_the_room_under_the_ceiling():
+    cases = (
+        (60, 120, 15),
+        (100, 120, 20),
+        (100, 110, 10),
+        (120, 120, 0),
+        (60, 60, 0),
+        (130, 120, 0),
+        (200, 400, 30),
+    )
+    for limit, ceiling, cap in cases:
+        assert service.extension_cap_for(limit, ceiling) == cap
 
 
 def test_the_plain_cap_still_ignores_the_ceiling():
     assert service.extension_cap(100) == 25
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_extension_that_would_pass_the_ceiling_is_refused_naming_the_ceiling(fx):
     await _limited(fx, limit=100)
@@ -64,6 +66,7 @@ async def test_an_extension_up_to_the_room_under_the_ceiling_is_granted(fx):
     assert result["extension_minutes"] == 10 and result["effective_limit_minutes"] == 110
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_limit_at_the_ceiling_cannot_be_extended(fx):
     await _limited(fx, limit=120)
@@ -117,11 +120,15 @@ def test_the_view_shows_an_extension_and_the_room_still_left():
     assert view["extension_cap_minutes"] == 15 and set(view) == VIEW_KEYS
 
 
-@pytest.mark.parametrize("extension,room", [(50, 10), (60, 0)])
-def test_the_view_clamps_the_next_step_to_the_room_left_under_the_ceiling(extension, room):
-    view = service.effort_view(_row(estimate=60, limit=60, extension=extension),
-                               SimpleNamespace(max_item_effort_minutes=120))
-    assert view["extension_cap_minutes"] == room
+def test_the_view_clamps_the_next_step_to_the_room_left_under_the_ceiling():
+    cases = (
+        (50, 10),
+        (60, 0),
+    )
+    for extension, room in cases:
+        view = service.effort_view(_row(estimate=60, limit=60, extension=extension),
+                                   SimpleNamespace(max_item_effort_minutes=120))
+        assert view["extension_cap_minutes"] == room
 
 
 def test_the_view_applies_the_ceiling_clamp_to_the_room_it_shows():
@@ -231,6 +238,7 @@ async def test_the_preflight_output_without_a_recorded_limit_shows_none(fx):
     assert result["effort"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_preflight_stays_read_only(fx):
     await _limited(fx, limit=60)
@@ -250,6 +258,7 @@ async def test_the_preflight_stays_read_only(fx):
 # --- V1 review 5925693104: the extension must read the ceiling as it is now, not as the session saw it -------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_ceiling_lowered_by_another_connection_after_the_scope_was_loaded_is_honoured(fx):
     """The session already holds the scope row (ceiling 120); a second connection lowers it to 110 and commits."""
@@ -268,6 +277,7 @@ async def test_a_ceiling_lowered_by_another_connection_after_the_scope_was_loade
         assert item.effort_extension_minutes == 0 and item.effort_extension_decided_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_ceiling_raised_by_another_connection_after_the_scope_was_loaded_is_honoured(fx):
     await _limited(fx, limit=100)

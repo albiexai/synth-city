@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -371,7 +372,7 @@ func (m *model) move(direction int, now time.Time) {
 	m.selected = sample{m.page.Items[i], m.reads[board].lastGood}
 }
 
-var categoryCycle = [...]string{"all", "attention", "review", "active", "queued", "finished", "unknown", "open"}
+var categoryCycle = slices.Concat([]string{"all"}, factory.BoardCategories(), []string{"open"})
 
 func (m *model) changePage(cursor string, selection sample) tea.Cmd {
 	m.reads[board].reset()

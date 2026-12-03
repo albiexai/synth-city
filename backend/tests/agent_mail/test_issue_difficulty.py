@@ -1,4 +1,5 @@
 """Authenticated difficulty writes through the normal Factory entry points."""
+import asyncio
 import json
 from datetime import datetime
 from types import SimpleNamespace
@@ -8,6 +9,9 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.database import Base
 
 from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubWorkItem, MailAgentSession, MailExternalActor, TeamGithubScope
 from app.services import github_issue_difficulty_service as difficulty_service
@@ -85,6 +89,7 @@ async def write(client, path, headers, difficulty):
     return await client.put(path, headers=headers, json={"difficulty": difficulty})
 
 
+@pytest.mark.invariant
 async def test_leader_write_is_audited_and_visible(client, db, difficulty_world):
     w = difficulty_world
     denied = await write(client, w.mail_path, w.owner_headers, "high")
@@ -107,6 +112,7 @@ async def test_leader_write_is_audited_and_visible(client, db, difficulty_world)
 
 
 @pytest.mark.parametrize("source", ["director", "supervisor"])
+@pytest.mark.invariant
 async def test_privileged_override_wins_even_at_a_lower_tier(client, db, difficulty_world, source):
     w = difficulty_world
     assert (await write(client, w.mail_path, w.leader_headers, "high")).status_code == 200
@@ -131,6 +137,7 @@ async def test_privileged_override_wins_even_at_a_lower_tier(client, db, difficu
     assert w.writes == before
 
 
+@pytest.mark.invariant
 async def test_supervisor_revocation_during_label_read_prevents_the_write(client, db, difficulty_world, monkeypatch):
     w = difficulty_world
     token, actor = await _actor_token(client, "difficulty-revoked", "Supervisor")
@@ -141,9 +148,11 @@ async def test_supervisor_revocation_during_label_read_prevents_the_write(client
 
     async def revoke_after_read(*args, **kwargs):
         labels = await read_labels(*args, **kwargs)
-        await db.execute(update(MailExternalActor).where(MailExternalActor.id == actor["id"]).values(
-            revoked_at=datetime.utcnow(), revoked_by="shared-operator-credential",
-        ))
+        async with async_sessionmaker(db.bind)() as writer:
+            await writer.execute(update(MailExternalActor).where(MailExternalActor.id == actor["id"]).values(
+                revoked_at=datetime.utcnow(), revoked_by="shared-operator-credential",
+            ))
+            await writer.commit()
         return labels
 
     monkeypatch.setattr(difficulty_service, "_read_labels", revoke_after_read)
@@ -153,6 +162,7 @@ async def test_supervisor_revocation_during_label_read_prevents_the_write(client
     assert w.writes == []
 
 
+@pytest.mark.invariant
 async def test_external_label_is_protected_without_claiming_an_author(client, db, difficulty_world):
     w = difficulty_world
     w.labels.add("difficulty:high")
@@ -181,6 +191,7 @@ async def test_partial_github_write_clears_applied_provenance(client, db, diffic
         FactoryAuditEvent.event_kind == "issue_difficulty_changed").order_by(FactoryAuditEvent.id))).all()
     assert outcomes == ["applied", "uncertain"]
 
+@pytest.mark.invariant
 async def test_same_issue_concurrent_external_label_is_preserved(client, db, difficulty_world):
     w = difficulty_world
     w.remote.concurrent_label = "difficulty:high"
@@ -193,6 +204,7 @@ async def test_same_issue_concurrent_external_label_is_preserved(client, db, dif
     assert refused.status_code == 409 and refused.json()["detail"] == "difficulty_override_protected"
 
 
+@pytest.mark.invariant
 async def test_uses_installation_token_for_the_scoped_repository(client, db, difficulty_world, monkeypatch):
     w = difficulty_world
     w.scope.github_auth_mode = "app"
@@ -205,6 +217,7 @@ async def test_uses_installation_token_for_the_scoped_repository(client, db, dif
     mint.assert_awaited_once_with(101, "o", "approval", purpose="issue_difficulty")
     assert w.remote.authorization == ["Bearer test-installation-token"] * 3
 
+@pytest.mark.invariant
 async def test_rejects_stale_leader_and_wrong_issue_before_github_access(client, db, difficulty_world, monkeypatch):
     w = difficulty_world
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: False)
@@ -218,6 +231,7 @@ async def test_rejects_stale_leader_and_wrong_issue_before_github_access(client,
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_rotation_between_session_authentication_and_repository_lock_is_refused(
     client, difficulty_world, monkeypatch,
 ):
@@ -238,6 +252,7 @@ async def test_rotation_between_session_authentication_and_repository_lock_is_re
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_leader_route_checks_session_after_authentication(client, difficulty_world, monkeypatch):
     w = difficulty_world
     # The dependency accepts the token and pane. The route then sees that the pane has ended.
@@ -249,6 +264,7 @@ async def test_leader_route_checks_session_after_authentication(client, difficul
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_hold_refuses_before_reading_github(client, difficulty_world, monkeypatch):
     w = difficulty_world
     monkeypatch.setattr(difficulty_service, "hold_code", lambda: "operator_hold")
@@ -258,6 +274,7 @@ async def test_hold_refuses_before_reading_github(client, difficulty_world, monk
 
 
 @pytest.mark.parametrize(("resource", "flag"), [("team", "autonomy_enabled"), ("scope", "enabled")])
+@pytest.mark.invariant
 async def test_disabled_difficulty_scope_refuses_before_github(client, db, difficulty_world, resource, flag):
     w = difficulty_world
     setattr(getattr(w, resource), flag, False)
@@ -267,6 +284,7 @@ async def test_disabled_difficulty_scope_refuses_before_github(client, db, diffi
     assert w.remote.authorization == []
 
 
+@pytest.mark.invariant
 async def test_dispatch_pause_refuses_before_github(client, db, difficulty_world):
     w = difficulty_world
     w.team.dispatch_paused = True
@@ -282,6 +300,7 @@ async def test_dispatch_pause_refuses_before_github(client, db, difficulty_world
     ("pr_number", 17),
     ("milestone_replaced_at", datetime(2026, 11, 27)),
 ])
+@pytest.mark.invariant
 async def test_past_triage_states_refuse_before_github(client, db, difficulty_world, field, value):
     w = difficulty_world
     setattr(w.item, field, value)
@@ -291,32 +310,58 @@ async def test_past_triage_states_refuse_before_github(client, db, difficulty_wo
     assert w.remote.authorization == []
 
 
-@pytest.mark.parametrize(("change_after_read", "error"), [
+@pytest.mark.parametrize(("authority_change", "before_write_error"), [
     ("session_ended", "leader_unavailable"),
     ("hold_placed", "operator_hold"),
 ])
-async def test_difficulty_rechecks_authority_and_hold_after_github_read(
-    client, difficulty_world, monkeypatch, change_after_read, error,
+@pytest.mark.parametrize("phase", ["read", "write"])
+@pytest.mark.invariant
+async def test_difficulty_handles_authority_change_during_github_io(
+    client, db, difficulty_world, monkeypatch, authority_change, before_write_error, phase,
 ):
     w = difficulty_world
-    read_finished = False
+    leader_id = w.leader.id
+    authority_changed = False
 
-    def finish_read():
-        nonlocal read_finished
-        read_finished = True
+    def change_authority():
+        nonlocal authority_changed
+        authority_changed = True
 
-    w.remote.on_read = finish_read
-    if change_after_read == "session_ended":
-        monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: not read_finished)
+    if phase == "read":
+        w.remote.on_read = change_authority
     else:
-        monkeypatch.setattr(difficulty_service, "hold_code", lambda: "operator_hold" if read_finished else None)
+        update_labels = github_client.update_issue_difficulty_labels
+
+        async def change_authority_after_write(*args, **kwargs):
+            await update_labels(*args, **kwargs)
+            change_authority()
+
+        monkeypatch.setattr(github_client, "update_issue_difficulty_labels", change_authority_after_write)
+
+    if authority_change == "session_ended":
+        monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: not authority_changed)
+    else:
+        monkeypatch.setattr(difficulty_service, "hold_code", lambda: "operator_hold" if authority_changed else None)
 
     result = await write(client, w.mail_path, w.leader_headers, "medium")
-    assert result.status_code == 409 and result.json()["detail"] == error
-    assert read_finished and w.writes == []
-    assert w.labels == {"bug", "ready"}
+    assert authority_changed
+    if phase == "read":
+        assert result.status_code == 409 and result.json()["detail"] == before_write_error
+        assert w.writes == [] and w.labels == {"bug", "ready"}
+    else:
+        assert result.status_code == 502 and result.json()["detail"] == "difficulty_write_uncertain"
+        assert w.writes == [("add", ["difficulty:medium"])]
+        assert w.labels == {"bug", "ready", "difficulty:medium"}
+        await db.refresh(w.item)
+        assert w.item.issue_difficulty == "medium"
+        assert w.item.issue_difficulty_provenance is None
+        event = (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "issue_difficulty_changed",
+        ))).one()
+        assert event.action_outcome == "uncertain" and event.actor_member_id == leader_id
 
 
+@pytest.mark.invariant
 async def test_changed_target_after_repository_lock_is_refused(client, difficulty_world, monkeypatch):
     w = difficulty_world
     work_item_id = w.item.id
@@ -355,3 +400,60 @@ async def test_override_keeps_existing_requested_label(client, difficulty_world)
     assert result.status_code == 200 and result.json()["difficulty"] == "low"
     assert w.writes == [("remove", "difficulty:high")]
     assert w.labels == {"bug", "ready", "difficulty:low"}
+
+
+@pytest.mark.parametrize("remote_phase", ["read", "write", "readback"])
+async def test_difficulty_github_io_allows_another_sqlite_writer(tmp_path, monkeypatch, remote_phase):
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'difficulty.db'}", connect_args={"timeout": 0.2},
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+    labels = set()
+
+    async def pause_at(phase):
+        if phase == remote_phase:
+            paused.set()
+            await resume.wait()
+
+    async def get_issue(*args, **kwargs):
+        await pause_at("readback" if labels else "read")
+        return {"state": "open", "labels": [{"name": label} for label in labels]}
+
+    async def set_labels(*args, requested, **kwargs):
+        await pause_at("write")
+        labels.add(requested)
+
+    monkeypatch.setattr(github_client, "get_issue", get_issue)
+    monkeypatch.setattr(github_client, "update_issue_difficulty_labels", set_labels)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sessions() as db:
+            item, _, _ = await _dispatch_approval_fixture(db)
+            scope = await db.get(TeamGithubScope, item.scope_id)
+            team = await db.get(AgentTeamPreset, scope.preset_id)
+            team.autonomy_enabled = True
+            item.issue_url = "https://github.com/o/approval/issues/91"
+            await db.commit()
+
+            request = asyncio.create_task(
+                difficulty_service.set_issue_difficulty(db, item.id, "medium", source="director")
+            )
+            try:
+                await asyncio.wait_for(paused.wait(), timeout=2)
+                async with sessions() as writer:
+                    await writer.execute(
+                        update(AgentTeamPreset).where(AgentTeamPreset.id == team.id).values(name="Concurrent writer")
+                    )
+                    await writer.commit()
+            finally:
+                resume.set()
+                result = await request
+
+            assert result.difficulty == "medium"
+            await db.refresh(team)
+            assert team.name == "Concurrent writer"
+    finally:
+        await engine.dispose()

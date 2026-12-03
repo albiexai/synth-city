@@ -57,6 +57,7 @@ async def _slot(db, team, workspace, provider, label, session_id=None, *, bind=T
     return slot
 
 
+@pytest.mark.invariant
 async def test_real_readers_feed_the_mixed_team_snapshot(db, world, tmp_path, monkeypatch, native_proc):
     home = tmp_path / "agents"
     monkeypatch.setattr(settings, "harness_agent_user", "fixture-agents")
@@ -127,6 +128,7 @@ async def test_real_readers_feed_the_mixed_team_snapshot(db, world, tmp_path, mo
     assert finished.unknown_members == snapshot.cost.unknown_members
 
 
+@pytest.mark.invariant
 async def test_priced_current_session_for_every_member_still_has_partial_coverage(
     db, world, tmp_path, monkeypatch, native_proc,
 ):
@@ -148,6 +150,7 @@ async def test_priced_current_session_for_every_member_still_has_partial_coverag
     assert "current_session_only" in cost.reasons
 
 
+@pytest.mark.invariant
 async def test_cost_does_not_fall_back_to_the_controllers_home_or_a_retired_roster(db, world, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", None)
     await _slot(db, world.team, tmp_path / "a", "claude-code", "Claude", SA)
@@ -170,6 +173,7 @@ async def test_cost_does_not_fall_back_to_the_controllers_home_or_a_retired_rost
 ] + [
     ("price_unknown:/private/model path", "model_not_recorded"),
 ])
+@pytest.mark.invariant
 async def test_preserves_reader_reasons_without_an_invented_amount(
     db, world, tmp_path, monkeypatch, native_proc, reason, public_reason,
 ):
@@ -193,6 +197,7 @@ async def test_preserves_reader_reasons_without_an_invented_amount(
 
 
 @pytest.mark.parametrize("priced", [True, False])
+@pytest.mark.invariant
 async def test_the_cost_says_it_covers_the_current_session_and_dates_only_applied_prices(
     db, world, tmp_path, monkeypatch, native_proc, priced,
 ):
@@ -213,6 +218,7 @@ async def test_the_cost_says_it_covers_the_current_session_and_dates_only_applie
     assert cost.prices_as_of == (PricingService.PRICES_AS_OF.isoformat() if priced else None)
 
 
+@pytest.mark.invariant
 async def test_nothing_read_is_not_said_to_cover_the_current_session(db, world, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", None)
     await _slot(db, world.team, tmp_path / "a", "claude-code", "Claude", SA)
@@ -221,6 +227,7 @@ async def test_nothing_read_is_not_said_to_cover_the_current_session(db, world, 
     assert (cost.current_session_only, cost.prices_as_of) == (False, None)
 
 
+@pytest.mark.invariant
 async def test_empty_unbound_and_competing_slots_are_unknown(db, world, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "harness_agent_user", "fixture")
     monkeypatch.setattr("pwd.getpwnam", lambda _: SimpleNamespace(pw_dir=str(tmp_path), pw_uid=os.getuid()))
@@ -251,6 +258,7 @@ async def test_empty_unbound_and_competing_slots_are_unknown(db, world, tmp_path
     ("different_session", "session_mismatch"), ("plain_without_rollout", "session_mismatch"),
     ("plain_with_rollout", None),
 ])
+@pytest.mark.invariant
 async def test_codex_session_requires_recorded_process_identity(db, world, tmp_path, monkeypatch, native_proc,
                                                                case, expected):
     slot = await _slot(db, world.team, tmp_path / "work", "codex-cli", "Codex", SB)
@@ -271,6 +279,7 @@ async def test_codex_session_requires_recorded_process_identity(db, world, tmp_p
 
 
 @pytest.mark.parametrize("case", ["wrong_provider", "two_bindings"])
+@pytest.mark.invariant
 async def test_roster_requires_one_binding_for_its_own_provider(db, world, tmp_path, monkeypatch, case):
     slot = await _slot(db, world.team, tmp_path / "work", "codex-cli", "Codex", SB)
     bindings = [costs.activity.ActivityBinding(slot.id, "fixture", str(tmp_path / "work"))]
@@ -284,6 +293,7 @@ async def test_roster_requires_one_binding_for_its_own_provider(db, world, tmp_p
 
 
 @pytest.mark.parametrize("overlap", ["parent", "subfolder"])
+@pytest.mark.invariant
 async def test_unattributed_rejects_workspaces_overlapping_another_team(tmp_path, overlap):
     workspace = tmp_path / "team" / "work"
     foreign = workspace.parent if overlap == "parent" else workspace / "other"
@@ -294,6 +304,7 @@ async def test_unattributed_rejects_workspaces_overlapping_another_team(tmp_path
 
 
 @pytest.mark.parametrize("unpriced", [False, True])
+@pytest.mark.invariant
 async def test_unattributed_keeps_unknown_reasons_with_and_without_readable_usage(tmp_path, unpriced):
     reason = f"price_unknown:{MODEL}" if unpriced else "native_log_unreadable"
     models = [ModelUsage(MODEL, messages=1, cost_usd=None)] if unpriced else []

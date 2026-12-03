@@ -15,14 +15,17 @@ from app.models.database import (
     Campaign, CampaignFinishRun, CampaignSnapshot, FactoryContextKey, MailAgentSession, MailTeamMember,
 )
 from app.services import campaign_ask_service as asks
+from app.services import campaign_design_review_service as design_reviews
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.agent_activity_service import observe_team
 from app.services.agent_mail_service import agent_mail_service
+from app.services.operations_health_service import operations_health_service
 
 STAGED = "finishing"
 DEFAULT_DURATION_SECONDS = 7200
+POLL_INTERVAL_SECONDS = 5
 logger = logging.getLogger(__name__)
 
 
@@ -94,8 +97,15 @@ async def preview(db: AsyncSession, campaign_id: int, client) -> dict:
     campaign = await _campaign(db, campaign_id)
     if campaign.status != "active":
         return await _recorded_state(db, campaign_id, campaign.status)
-    _, open_issues = await _observe(db, campaign, client)
-    return _state(campaign_id, "active", [asdict(issue) for issue in open_issues])
+    membership, open_issues = await _observe(db, campaign, client)
+    state = _state(campaign_id, "active", [asdict(issue) for issue in open_issues])
+    design = await design_reviews.finish_design_state(db, campaign, membership)
+    blockers = await design_reviews.finish_design_blockers(design, membership, client)
+    if blockers:
+        state["design_blockers"] = blockers
+    if design.notes:
+        state["design_review_notes"] = design.notes
+    return state
 
 
 async def _record_transition(db, campaign_id, team, now, actor, status):
@@ -156,10 +166,15 @@ async def start(db: AsyncSession, campaign_id: int, client, *, actor: dict,
     expected = {(repo.lower(), number) for repo, number in expected_open_issues}
     if expected != {(issue.repo.lower(), issue.issue_number) for issue in open_issues}:
         raise campaigns.CampaignError("campaign_finish_preview_changed")
+    design = await design_reviews.finish_design_state(db, campaign, membership)
+    if await design_reviews.finish_design_blockers(design, membership, client):
+        raise campaigns.CampaignError("campaign_finish_design_blocked")
     observed = _now()
     snapshot = await snapshots.build_snapshot(db, campaign, client, as_of=observed, cached=False,
                                               membership=membership)
     snapshot.early_open_issues = open_issues
+    snapshot.design_reviews = design.snapshot_evidence() or None
+    snapshot.design_review_notes = design.notes or None
     started_at, lifetime = campaign.started_at, campaign.team_context_key
     payload = snapshot.model_dump(mode="json")
     # End the observation transaction before taking a write lock. The compare-and-set
@@ -176,6 +191,9 @@ async def start(db: AsyncSession, campaign_id: int, client, *, actor: dict,
             if current.status == "active":
                 raise campaigns.CampaignError("campaign_finish_preview_changed")
             return await _recorded_state(db, campaign_id, current.status)
+        # The write reservation serializes the final local check with verdict and acceptance writes.
+        if await design_reviews.finish_design_state(db, campaign, membership) != design:
+            raise campaigns.CampaignError("campaign_finish_preview_changed")
         staged = CampaignSnapshot(campaign_id=campaign_id, version=0, purpose=STAGED,
                                   payload=payload, calculation_version=snapshot.calculation_version,
                                   created_at=observed, created_by="operator")
@@ -315,15 +333,18 @@ async def _publish(db, campaign_id, *, actor, now, due_at=None):
         return snapshot
 
 
-async def poll_once(sessions=AsyncSessionLocal):
+async def poll_once(sessions=AsyncSessionLocal) -> int:
     async with sessions() as db:
         ids = list(await db.scalars(select(Campaign.id).where(Campaign.status == "finishing", _current_lifetime())))
+    failed = 0
     for campaign_id in ids:
         try:
             async with sessions() as db:
                 await advance(db, campaign_id)
         except Exception as error:
+            failed += 1
             logger.warning("Campaign finish poll failed for campaign %s (%s)", campaign_id, type(error).__name__)
+    return failed
 
 
 @asynccontextmanager
@@ -331,10 +352,14 @@ async def poller():
     async def run():
         while True:
             try:
-                await poll_once()
-            except SQLAlchemyError:
-                logger.warning("Campaign finish poll unavailable")
-            await asyncio.sleep(5)
+                failed = await poll_once()
+            except Exception as error:  # noqa: BLE001  (the next tick must still run)
+                failure = f"Campaign finish poll unavailable ({type(error).__name__})."
+                logger.warning("%s", failure)
+            else:
+                failure = f"Campaign finish poll failed to advance {failed} campaign(s)." if failed else None
+            await operations_health_service.record_campaign_finish_poll(failure)
+            await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
     task = asyncio.create_task(run())
     try:

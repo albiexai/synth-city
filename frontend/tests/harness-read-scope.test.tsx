@@ -103,7 +103,7 @@ afterEach(() => {
   window.history.replaceState({}, '', '/')
 })
 
-describe.each(pages)('$name source', (page) => {
+describe.each(pages)('$name source', (page) => { // invariant
   it('names the user and folder returned by the API', async () => {
     const scope = scopeFor(page)
     mockReads(page, () => scope)
@@ -141,7 +141,7 @@ describe.each(pages)('$name source', (page) => {
   })
 })
 
-it('names the actual Codex home and keeps a configured Claude Plans path undisclosed', async () => {
+it('names the actual Codex home and keeps a configured Claude Plans path undisclosed', async () => { // invariant
   harness.provider = 'codex-cli'
   const page = pages[3]
   const scope = scopeFor(page)
@@ -158,10 +158,10 @@ it('names the actual Codex home and keeps a configured Claude Plans path undiscl
   expect(screen.queryByText(scope.claude_dir, { exact: false })).not.toBeInTheDocument()
 })
 
-it.each([
+it.each([ // invariant
   { page: pages[1], message: 'Could not read usage data.' },
   { page: pages[3], message: 'Could not read plans.' },
-])('replaces a denial with the latest $page.name read result', async ({ page, message }) => {
+])('replaces a denial with the latest $page.name read result', async ({ page, message }) => { // invariant
   let status: number | null = 403
   const denial = 'The controller cannot read this data folder.'
   const serverDetail = 'Unexpected read failure at /fixture/private'
@@ -188,7 +188,7 @@ it.each([
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
 
-it('keeps the confirmed Plans source and list when statistics fail', async () => {
+it('keeps the confirmed Plans source and list when statistics fail', async () => { // invariant
   const page = pages[3]
   mockReads(page, () => scopeFor(page), { reply: endpoint => {
     if (endpoint === 'plans/stats') {
@@ -203,7 +203,7 @@ it('keeps the confirmed Plans source and list when statistics fail', async () =>
   expect(screen.getByText(page.empty)).toBeInTheDocument()
 })
 
-it('verifies the current Usage source before applying a cache for the same project', async () => {
+it('verifies the current Usage source before applying a cache for the same project', async () => { // invariant
   const page = pages[1]
   let scope = scopeFor(page)
   let cost = 0.7
@@ -223,7 +223,7 @@ it('verifies the current Usage source before applying a cache for the same proje
   await waitFor(() => expect(fetcher.mock.calls.some(([url]) => url.includes('/usage/daily'))).toBe(true))
 })
 
-it('drops the old Usage breakdown while another source loads and when its read fails', async () => {
+it('drops the old Usage breakdown while another source loads and when its read fails', async () => { // invariant
   const page = pages[1]
   let scope = scopeFor(page)
   let finishBreakdown!: (response: Response) => void
@@ -282,7 +282,7 @@ const contextAnalysis: ContextAnalysis = {
   total_turns: 1,
 }
 
-it.each(['displayed', 'pending'] as const)('clears %s Context analysis when the source changes', async state => {
+it.each(['displayed', 'pending'] as const)('clears %s Context analysis when the source changes', async state => { // invariant
   const page = pages[2]
   let scope = scopeFor(page)
   let finishAnalysis!: (response: Response) => void
@@ -325,12 +325,12 @@ it.each(['displayed', 'pending'] as const)('clears %s Context analysis when the 
   expect(fetcher.mock.calls.filter(([url]) => url.includes('/context/old-project/original-session'))).toHaveLength(1)
 })
 
-it.each([
+it.each([ // invariant
   { page: pages[0], endpoint: 'sessions/projects', status: 500, expected: 'Could not read session projects.' },
   { page: pages[0], endpoint: 'sessions', status: 500, expected: 'Could not read sessions.' },
   { page: pages[0], endpoint: 'sessions', status: 403, expected: 'The controller cannot read this data folder.' },
   { page: pages[2], endpoint: 'context/active', status: 500, expected: 'Could not read active sessions.' },
-])('shows a read failure for $endpoint with status $status', async ({ page, endpoint, status, expected }) => {
+])('shows a read failure for $endpoint with status $status', async ({ page, endpoint, status, expected }) => { // invariant
   const detail = 'The controller cannot read /fixture/private/.claude.'
   mockReads(page, () => scopeFor(page), { reply: path => (
     path === endpoint ? Response.json({ detail }, { status }) : undefined
@@ -342,7 +342,7 @@ it.each([
   expect(screen.queryByText(page.empty)).not.toBeInTheDocument()
 })
 
-it.each([pages[0], pages[1]])('preserves the scoped user when filtering $name by project', async (page) => {
+it.each([pages[0], pages[1]])('preserves the scoped user when filtering $name by project', async (page) => { // invariant
   const scrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
   try {

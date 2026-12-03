@@ -30,6 +30,7 @@ async def test_launch_request_accepts_repo_path_override():
     assert req.repo_path_override == "/tmp/other-repo"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_override_directory_used_in_spawn(db, tmp_path):
     override_dir = tmp_path / "override-repo"

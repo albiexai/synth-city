@@ -13,6 +13,13 @@ export function statusSentence(data: OverviewResponse, teams: number | null) {
     return { tone: "warn", text: "Recovery-only mode. Synth City blocks normal intake." };
   if (automation.enabled_scopes > 0 && automation.runtime.scheduler_state === "stopped")
     return { tone: "warn", text: "The scheduler is stopped. Synth City blocks normal intake." };
+  // A paused scope or team is always intake blocked (#1104), and intake_blocked_scopes counts it. So the blocked scopes
+  // that are switched on are the blocked ones minus the paused ones, and never more than the scopes that are on.
+  const blockedOn = Math.max(0, automation.intake_blocked_scopes - automation.paused_scopes);
+  if (automation.enabled_scopes > 0 && blockedOn > 0) {
+    const on = automation.enabled_scopes;
+    return { tone: "warn", text: `Intake is blocked for ${blockedOn} of ${on} enabled repository ${on === 1 ? "scope" : "scopes"}.` };
+  }
   if (automation.enabled_scopes === 0) {
     const all = automation.configured_scopes === 1 ? "The" : "All";
     return {

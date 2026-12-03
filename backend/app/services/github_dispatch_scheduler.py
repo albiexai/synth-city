@@ -1,11 +1,13 @@
 """Hosted scheduler for autonomous GitHub dispatch."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextvars import ContextVar
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from app.config import settings
 from app.database import AsyncSessionLocal
@@ -28,6 +30,7 @@ from app.services.github_recovery_gate import (
     configured_recovery_only_attempt,
 )
 from app.services.github_verification_service import github_verification_service
+from app.services.github_work_item_disposition_service import pending_dispatch_allowed
 from app.services.github_watcher_service import github_watcher_service
 from app.services.operations_health_service import operations_health_service
 from app.services.wake_followup_service import wake_followup_service
@@ -157,11 +160,13 @@ class GithubDispatchScheduler:
         if self.recovery_only_attempt is not None:
             await self._run_recovery_only(db, scopes, client=client)
             return
+        teams_to_observe: set[int] = set()
         # Rollback in an isolated stage expires every ORM object in the session.
         for scope_id in [scope.id for scope in scopes]:
             if not await self._scope_remains_autonomous(db, scope_id):
                 continue
             scope, _slots = await self._reload_scope_context(db, scope_id)
+            preset_id = scope.preset_id
             _poll_stage.set("poll_scope")
             await self.watcher.poll_scope(db, scope, client)
             await db.commit()
@@ -226,11 +231,22 @@ class GithubDispatchScheduler:
             # Backlog assessment is advisory and cannot wedge verification/recovery.
             if await self._scope_remains_autonomous(db, scope_id):
                 coordination_scope_id = scope_id
+                teams_to_observe.add(preset_id)
                 try:
                     await github_coordination_service.reconcile(db, coordination_scope_id, client)
                 except Exception as error:
                     await db.rollback()
                     logger.warning("backlog_coordination_failed scope=%s error_type=%s",
+                                   coordination_scope_id, type(error).__name__)
+                try:
+                    from app.services.campaign_design_review_service import (
+                        reconcile_scope,
+                    )
+
+                    await reconcile_scope(db, coordination_scope_id, client)
+                except Exception as error:  # noqa: BLE001  (design evidence must leave dispatch running)
+                    await db.rollback()
+                    logger.warning("campaign_design_review_failed scope=%s error_type=%s",
                                    coordination_scope_id, type(error).__name__)
                 try:
                     from app.services.github_owner_followup_service import github_owner_followup_service
@@ -242,6 +258,26 @@ class GithubDispatchScheduler:
         # #1059: a delivered wake with no activity is repeated once. It never fails the poll.
         _poll_stage.set("wake_followup")
         await wake_followup_service.tick(db)
+        for preset_id in sorted(teams_to_observe):
+            await self._record_team_observation(db, preset_id)
+
+    async def _record_team_observation(self, db: AsyncSession, preset_id: int) -> None:
+        from app.services.agent_team_supervisor_service import observe_supervisor
+        from app.services.github_team_idle_service import github_team_idle_service
+
+        bind = db.bind
+        engine = bind.engine if isinstance(bind, AsyncConnection) else bind
+        sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+        try:
+            async with sessions() as observation_db:
+                async with asyncio.timeout(10):
+                    enabled = await observation_db.scalar(select(AgentTeamPreset.autonomy_enabled)
+                        .where(AgentTeamPreset.id == preset_id))
+                    if enabled:
+                        await observe_supervisor(observation_db, preset_id)
+                        await github_team_idle_service.projection(observation_db, preset_id, record_input_waits=True)
+        except (TimeoutError, OSError, ValueError, SQLAlchemyError) as error:
+            logger.warning("team_observation_record_failed preset=%s error_type=%s", preset_id, type(error).__name__)
 
     async def _run_recovery_only(
         self,
@@ -400,6 +436,7 @@ class GithubDispatchScheduler:
                 select(GithubWorkItem.issue_number).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == "pending",
+                    pending_dispatch_allowed(),
                 )
             )
         ).scalars().all()

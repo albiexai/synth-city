@@ -30,32 +30,37 @@ def configured(**changes):
     return SimpleNamespace(**values)
 
 
-@pytest.mark.parametrize("provider", get_providers(), ids=lambda p: p.id)
-@pytest.mark.parametrize("installed", [True, False, None])
-def test_binary_and_shared_mail_agreement(provider, installed):
-    status = configured()
-    readiness = configuration_readiness(provider.id, provider.display_name, installed, status)
-    reason = agent_mail_ready_reason(provider.id, status)
-    assert (readiness.state == "ready") == (installed is True and reason is None)
-    # Antigravity CLI keeps unproven gates after its Agent Mail install (#736), so a complete snapshot still blocks it.
-    assert readiness.state == ("blocked" if installed is False or reason else "ready" if installed else "unknown")
+@pytest.mark.invariant
+def test_binary_and_shared_mail_agreement():
+    installed_cases = [True, False, None]
+    for installed in installed_cases:
+        for provider in get_providers():
+            status = configured()
+            readiness = configuration_readiness(provider.id, provider.display_name, installed, status)
+            reason = agent_mail_ready_reason(provider.id, status)
+            assert (readiness.state == "ready") == (installed is True and reason is None)
+            # Antigravity CLI keeps unproven gates after its Agent Mail install (#736), so a complete snapshot still blocks it.
+            assert readiness.state == ("blocked" if installed is False or reason else "ready" if installed else "unknown")
 
 
-@pytest.mark.parametrize("provider,key", [
-    ("claude-code", "claude_code_mcp_installed"), ("codex-cli", "codex_mcp_installed"),
-    ("copilot-cli", "copilot_mcp_installed"), ("opencode-cli", "opencode_mcp_installed"),
-    ("pi-cli", "pi_mail_ready"),
-])
-def test_missing_positive_mail_evidence_blocks_launch_without_verified_absence(provider, key):
-    status = configured(**{key: False})
-    reason = agent_mail_ready_reason(provider, status)
-    assert reason
-    readiness = configuration_readiness(provider, provider, True, status)
-    assert readiness.state == "blocked"
-    assert readiness.checks[1].state == "unknown"
-    assert "failed probe" in readiness.checks[1].reason
+@pytest.mark.invariant
+def test_missing_positive_mail_evidence_blocks_launch_without_verified_absence():
+    cases = [
+        ("claude-code", "claude_code_mcp_installed"), ("codex-cli", "codex_mcp_installed"),
+        ("copilot-cli", "copilot_mcp_installed"), ("opencode-cli", "opencode_mcp_installed"),
+        ("pi-cli", "pi_mail_ready"),
+    ]
+    for provider, key in cases:
+        status = configured(**{key: False})
+        reason = agent_mail_ready_reason(provider, status)
+        assert reason
+        readiness = configuration_readiness(provider, provider, True, status)
+        assert readiness.state == "blocked"
+        assert readiness.checks[1].state == "unknown"
+        assert "failed probe" in readiness.checks[1].reason
 
 
+@pytest.mark.invariant
 def test_pi_private_wrapper_and_unknown_default_preserved():
     from app.services.agent_team_service import AgentTeamService
 
@@ -66,13 +71,14 @@ def test_pi_private_wrapper_and_unknown_default_preserved():
     assert "synthetic-private" not in configuration_readiness("pi-cli", "Pi", True, status).model_dump_json()
 
 
-@pytest.mark.parametrize("provider", get_providers(), ids=lambda p: p.id)
-def test_failed_snapshot_is_unknown_not_credentials_or_ready(provider):
-    report = ops.catalog(provider, ops.Snapshot({provider.id: True}, None, NOW, NOW, 0, True))
-    assert report.readiness.configuration.state == "unknown"
-    assert report.readiness.credentials.state == "unknown"
-    assert report.readiness.probe_state == "failed"
-    assert report.readiness.session.state == "unknown"
+@pytest.mark.invariant
+def test_failed_snapshot_is_unknown_not_credentials_or_ready():
+    for provider in get_providers():
+        report = ops.catalog(provider, ops.Snapshot({provider.id: True}, None, NOW, NOW, 0, True))
+        assert report.readiness.configuration.state == "unknown"
+        assert report.readiness.credentials.state == "unknown"
+        assert report.readiness.probe_state == "failed"
+        assert report.readiness.session.state == "unknown"
 
 
 @pytest.mark.asyncio
@@ -115,6 +121,7 @@ async def test_expired_snapshot_starts_one_refresh(monkeypatch):
     assert executor.calls == 1
 
 
+@pytest.mark.invariant
 def test_shared_reason_preserves_all_original_decisions():
     # Reviewed source is immutable; execute only the old pure decision tree.
     import subprocess
@@ -144,13 +151,20 @@ def test_shared_reason_preserves_all_original_decisions():
             assert agent_mail_ready_reason(provider, status) == expected
 
 
-@pytest.mark.parametrize("key,value", [("codex_mcp_installed", "true"), ("codex_cli_available", 1), ("codex_hooks_missing", None)])
-def test_malformed_legacy_snapshot_remains_unknown(key, value):
-    result = configuration_readiness("codex-cli", "Codex", True, configured(**{key: value}))
-    assert result.state == "unknown"
-    assert result.checks[1].code == "mail_check_unavailable"
+@pytest.mark.invariant
+def test_malformed_legacy_snapshot_remains_unknown():
+    cases = [
+        ("codex_mcp_installed", "true"),
+        ("codex_cli_available", 1),
+        ("codex_hooks_missing", None),
+    ]
+    for key, value in cases:
+        result = configuration_readiness("codex-cli", "Codex", True, configured(**{key: value}))
+        assert result.state == "unknown"
+        assert result.checks[1].code == "mail_check_unavailable"
 
 
+@pytest.mark.invariant
 def test_snapshot_exception_has_no_private_projection(monkeypatch):
     def broken(*_, **kwargs):
         raise RuntimeError("synthetic-private-error")
@@ -162,14 +176,18 @@ def test_snapshot_exception_has_no_private_projection(monkeypatch):
         assert "synthetic-private" not in ops.catalog(provider, result).model_dump_json()
 
 
-@pytest.mark.parametrize("payload", [b"not-json", b"{}", b"[]", b"x" * 8193])
-def test_malformed_observer_payload_is_unknown(monkeypatch, payload):
-    monkeypatch.setattr(ops.shutil, "which", lambda _: None)
-    monkeypatch.setattr(ops, "_observe_install_status", lambda: payload)
-    result = ops._collect_snapshot()
-    assert result.failed and result.install_status is None
+@pytest.mark.invariant
+def test_malformed_observer_payload_is_unknown(monkeypatch):
+    payload_cases = [b"not-json", b"{}", b"[]", b"x" * 8193]
+    for payload in payload_cases:
+        with monkeypatch.context() as patch:
+            patch.setattr(ops.shutil, "which", lambda _: None)
+            patch.setattr(ops, "_observe_install_status", lambda: payload)
+            result = ops._collect_snapshot()
+            assert result.failed and result.install_status is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("child_pipe", ["inherited", "closed"])
 @pytest.mark.parametrize("failure", ["deadline", "nonzero_exit"])
@@ -250,26 +268,37 @@ async def test_observer_allowlist_never_returns_missing_hook_or_pi_diagnostic(mo
     assert "synthetic-private" not in str(payload)
 
 
-@pytest.mark.parametrize("provider,mail_key", [("claude-code","claude_code_mcp_installed"),("codex-cli","codex_mcp_installed"),("copilot-cli","copilot_mcp_installed"),("opencode-cli","opencode_mcp_installed"),("pi-cli","pi_mail_ready")])
-@pytest.mark.parametrize("installed,mail", [(True,True),(True,False),(False,True),(False,False)])
-def test_real_launch_plan_configuration_agrees_for_same_snapshot(monkeypatch, provider, mail_key, installed, mail):
-    from app.services import agent_team_service as teams
-    service = teams.AgentTeamService()
-    fake = SimpleNamespace(display_name=provider, get_status=lambda: {"installed":installed})
-    monkeypatch.setattr(teams, "get_provider", lambda _: fake)
-    monkeypatch.setattr(service, "_slot_launch_warnings", lambda *_: [])
-    monkeypatch.setattr(service, "_validate_spawn_options", lambda *_: None)
-    slot = SimpleNamespace(id=2, display_name="Synthetic slot", provider=provider, enabled=True, repo_id="fixture",repo_path="/synthetic",repo_name="fixture",launch_options={})
-    status = configured(**{mail_key:mail})
-    launch = service._plan_slot(slot, None, status)
-    readiness = configuration_readiness(provider, provider, installed, status)
-    assert (launch.status == "ready") == (readiness.state == "ready")
-    if not installed:
-        assert launch.block_code == "provider_unavailable"
-    elif not mail:
-        assert launch.block_code == "agent_mail_not_configured"
+@pytest.mark.invariant
+def test_real_launch_plan_configuration_agrees_for_same_snapshot(monkeypatch):
+    installed_cases = [(True,True),(True,False),(False,True),(False,False)]
+    provider_cases = [
+        ("claude-code","claude_code_mcp_installed"),
+        ("codex-cli","codex_mcp_installed"),
+        ("copilot-cli","copilot_mcp_installed"),
+        ("opencode-cli","opencode_mcp_installed"),
+        ("pi-cli","pi_mail_ready"),
+    ]
+    for installed, mail in installed_cases:
+        for provider, mail_key in provider_cases:
+            with monkeypatch.context() as patch:
+                from app.services import agent_team_service as teams
+                service = teams.AgentTeamService()
+                fake = SimpleNamespace(display_name=provider, get_status=lambda: {"installed":installed})
+                patch.setattr(teams, "get_provider", lambda _: fake)
+                patch.setattr(service, "_slot_launch_warnings", lambda *_: [])
+                patch.setattr(service, "_validate_spawn_options", lambda *_: None)
+                slot = SimpleNamespace(id=2, display_name="Synthetic slot", provider=provider, enabled=True, repo_id="fixture",repo_path="/synthetic",repo_name="fixture",launch_options={})
+                status = configured(**{mail_key:mail})
+                launch = service._plan_slot(slot, None, status)
+                readiness = configuration_readiness(provider, provider, installed, status)
+                assert (launch.status == "ready") == (readiness.state == "ready")
+                if not installed:
+                    assert launch.block_code == "provider_unavailable"
+                elif not mail:
+                    assert launch.block_code == "agent_mail_not_configured"
 
 
+@pytest.mark.invariant
 def test_opencode_v1_or_unknown_blocks_configuration_with_the_required_reason():
     from app.services.opencode_version import BLOCK_CODE, REASON_REQUIRED
 
@@ -283,18 +312,21 @@ def test_opencode_v1_or_unknown_blocks_configuration_with_the_required_reason():
     assert REASON_REQUIRED not in readiness.checks[1].reason
 
 
+@pytest.mark.invariant
 def test_opencode_2_adds_no_check_so_the_ready_catalog_is_unchanged():
     readiness = configuration_readiness("opencode-cli", "OpenCode CLI", True, configured())
     assert readiness.state == "ready"
     assert [check.code for check in readiness.checks] == ["binary_installed", "agent_mail_configured"]
 
 
+@pytest.mark.invariant
 def test_opencode_version_evidence_of_the_wrong_type_is_unobserved():
     readiness = configuration_readiness("opencode-cli", "OpenCode CLI", True, configured(opencode_version_ready=None))
     assert readiness.checks[1].code == "mail_check_unavailable"
     assert readiness.state == "unknown"
 
 
+@pytest.mark.invariant
 def test_launch_plan_refuses_opencode_v1_with_its_own_block_code(monkeypatch):
     from app.services import agent_team_service as teams
     from app.services.opencode_version import BLOCK_CODE, REASON_REQUIRED
@@ -316,21 +348,24 @@ UNPROVEN_MAIL = "Agent Mail for Antigravity CLI is installed, but its Mail tool 
 ONBOARDING = "Complete Antigravity CLI onboarding (terms and data-use choices) once as this user before launching agents"
 
 
-@pytest.mark.parametrize("changes,reason", [
-    ({"antigravity_cli_available": False}, "Antigravity CLI is not available on this machine"),
-    ({"antigravity_mcp_installed": False}, "Antigravity CLI Agent Mail MCP is not installed"),
-    ({"antigravity_hooks_missing": ["PreToolUse"]}, "Antigravity CLI Agent Mail hooks are missing"),
-    # Installed is still not ready: a Mail tool call through agy is not proven (#736).
-    ({}, UNPROVEN_MAIL),
-])
-def test_antigravity_readiness_reasons(changes, reason):
-    status = configured(**changes)
-    assert agent_mail_ready_reason("antigravity-cli", status) == reason
-    readiness = configuration_readiness("antigravity-cli", "Antigravity CLI", True, status)
-    assert readiness.state == "blocked"
-    assert [check.code for check in readiness.checks] == ["binary_installed", "agent_mail_not_configured"]
+@pytest.mark.invariant
+def test_antigravity_readiness_reasons():
+    cases: list[tuple[dict[str, object], str]] = [
+        ({"antigravity_cli_available": False}, "Antigravity CLI is not available on this machine"),
+        ({"antigravity_mcp_installed": False}, "Antigravity CLI Agent Mail MCP is not installed"),
+        ({"antigravity_hooks_missing": ["PreToolUse"]}, "Antigravity CLI Agent Mail hooks are missing"),
+        # Installed is still not ready: a Mail tool call through agy is not proven (#736).
+        ({}, UNPROVEN_MAIL),
+    ]
+    for changes, reason in cases:
+        status = configured(**changes)
+        assert agent_mail_ready_reason("antigravity-cli", status) == reason
+        readiness = configuration_readiness("antigravity-cli", "Antigravity CLI", True, status)
+        assert readiness.state == "blocked"
+        assert [check.code for check in readiness.checks] == ["binary_installed", "agent_mail_not_configured"]
 
 
+@pytest.mark.invariant
 def test_antigravity_legacy_snapshot_is_not_proven():
     # A snapshot from before these fields existed proves neither the binary nor the install.
     legacy = SimpleNamespace(**{k: v for k, v in vars(configured()).items() if k != "antigravity_cli_available"})
@@ -352,6 +387,7 @@ def agy_home(tmp_path, monkeypatch):
     return cache
 
 
+@pytest.mark.invariant
 def test_antigravity_mail_gate_stays_first_and_unchanged(agy_home):
     # #994 (lifting the Mail gate) is in v4.3: Antigravity stays blocked with the Mail reason, even
     # after onboarding is complete.
@@ -361,6 +397,7 @@ def test_antigravity_mail_gate_stays_first_and_unchanged(agy_home):
     assert configuration_readiness("antigravity-cli", "Antigravity CLI", True, configured()).state == "blocked"
 
 
+@pytest.mark.invariant
 def test_antigravity_onboarding_gate_follows_the_recorded_signal(agy_home, monkeypatch):
     monkeypatch.setattr(provider_readiness_service, "ANTIGRAVITY_UNPROVEN_GATES", ())
     assert provider_readiness_service.ANTIGRAVITY_ONBOARDING_REASON == ONBOARDING
@@ -374,6 +411,7 @@ def test_antigravity_onboarding_gate_follows_the_recorded_signal(agy_home, monke
         "Antigravity CLI is not available on this machine")
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("content", [
     '{"onboardingComplete": false}', '{"onboardingComplete": "true"}', '{"onboardingComplete": 1}', "{}",
     '{"consumerOnboardingComplete": true}', "[true]", "not json", "",
@@ -384,6 +422,7 @@ def test_antigravity_onboarding_signal_fails_closed(agy_home, content):
     assert antigravity_onboarding_complete() is False
 
 
+@pytest.mark.invariant
 def test_antigravity_onboarding_signal_refuses_a_symlink_or_an_oversized_file(agy_home, tmp_path):
     from app.services.providers.antigravity_cli import antigravity_onboarding_complete
     elsewhere = tmp_path / "elsewhere.json"
@@ -395,6 +434,7 @@ def test_antigravity_onboarding_signal_refuses_a_symlink_or_an_oversized_file(ag
     assert antigravity_onboarding_complete() is False
 
 
+@pytest.mark.invariant
 def test_antigravity_onboarding_check_never_opens_sign_in_files_or_writes(agy_home, monkeypatch):
     import builtins
     import os
@@ -415,6 +455,7 @@ def test_antigravity_onboarding_check_never_opens_sign_in_files_or_writes(agy_ho
 NESTED = "[" * 30000 + "]" * 30000
 
 
+@pytest.mark.invariant
 def test_antigravity_onboarding_signal_survives_a_recursion_bomb(agy_home):
     from app.services.providers.antigravity_cli import antigravity_onboarding_complete
     (agy_home / "onboarding.json").write_text(NESTED)
@@ -422,6 +463,7 @@ def test_antigravity_onboarding_signal_survives_a_recursion_bomb(agy_home):
     assert antigravity_onboarding_complete() is False
 
 
+@pytest.mark.invariant
 def test_antigravity_readiness_stays_blocked_for_a_recursion_bomb(agy_home, monkeypatch):
     monkeypatch.setattr(provider_readiness_service, "ANTIGRAVITY_UNPROVEN_GATES", ())
     (agy_home / "onboarding.json").write_text(NESTED)

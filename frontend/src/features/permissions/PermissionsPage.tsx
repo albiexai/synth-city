@@ -39,6 +39,7 @@ import {
 
 export function PermissionsPage() {
   const { activeProject } = useProjectContext();
+  const projectPath = activeProject?.path;
   const [rules, setRules] = useState<PermissionRule[]>([]);
   const [settings, setSettings] = useState<PermissionSettings>({});
   const [loading, setLoading] = useState(true);
@@ -53,7 +54,7 @@ export function PermissionsPage() {
     setLoading(true);
     setError(null);
     try {
-      const endpoint = buildEndpoint("permissions", { project_path: activeProject?.path });
+      const endpoint = buildEndpoint("permissions", { project_path: projectPath });
       const response = await apiClient<PermissionListResponse>(endpoint);
       setRules(response.rules);
       setSettings(response.settings || {});
@@ -63,7 +64,7 @@ export function PermissionsPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeProject?.path]);
+  }, [projectPath]);
 
   useEffect(() => {
     fetchPermissions();

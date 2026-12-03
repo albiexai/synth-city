@@ -7,6 +7,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ChevronLeft, ChevronRight, ArrowLeft, HelpCircle } from 'lucide-react'
 import { useSessionsApi } from '@/hooks/useSessionsApi'
 import { useContextApi } from '@/hooks/useContextApi'
+import { ApiHttpError } from '@/lib/api'
 import { ConversationList } from './ConversationList'
 import { ContextGauge } from '@/features/context/ContextGauge'
 import { ContextTimelineChart } from '@/features/context/ContextTimelineChart'
@@ -47,7 +48,9 @@ export function SessionViewPage() {
       setCurrentPage(data.current_page)
       setTotalPages(data.total_pages)
     } catch (err) {
-      console.error('Failed to load session:', err)
+      if (!(err instanceof ApiHttpError && err.status === 404)) {
+        console.error('Failed to load session:', err)
+      }
       setError(err instanceof Error ? err.message : 'Failed to load session')
     } finally {
       setLoading(false)

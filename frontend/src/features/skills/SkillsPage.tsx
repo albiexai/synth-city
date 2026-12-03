@@ -38,6 +38,7 @@ type SkillsTab = "installed" | "discover";
 
 export function SkillsPage() {
   const { activeProject } = useProjectContext();
+  const projectPath = activeProject?.path;
   const [activeTab, setActiveTab] = useState<SkillsTab>("installed");
   const [skills, setSkills] = useState<Skill[]>([]);
   const [loading, setLoading] = useState(true);
@@ -53,7 +54,7 @@ export function SkillsPage() {
     setLoading(true);
     setError(null);
     try {
-      const params = { project_path: activeProject?.path };
+      const params = { project_path: projectPath };
       const response = await apiClient<SkillListResponse>(
         buildEndpoint("agents/skills", params)
       );
@@ -64,7 +65,7 @@ export function SkillsPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeProject?.path]);
+  }, [projectPath]);
 
   useEffect(() => {
     fetchSkills();

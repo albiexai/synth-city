@@ -22,21 +22,18 @@ describe('TerminalView Detach', () => {
     attach.mockClear()
   })
 
-  it('closes the local socket and reports the pane for grid removal', () => {
+  it('closes the local socket, reports the pane for grid removal, and still detaches without a handler', () => {
     const onDetach = vi.fn()
-    render(<TerminalView target="deck:0.0" onDetach={onDetach} />)
+    const { unmount } = render(<TerminalView target="deck:0.0" onDetach={onDetach} />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Detach' }))
 
     expect(detach).toHaveBeenCalledTimes(1)
     expect(onDetach).toHaveBeenCalledTimes(1)
-  })
+    unmount()
 
-  it('still detaches when no grid removal handler is provided', () => {
     render(<TerminalView target="deck:0.0" />)
-
     fireEvent.click(screen.getByRole('button', { name: 'Detach' }))
-
-    expect(detach).toHaveBeenCalledTimes(1)
+    expect(detach).toHaveBeenCalledTimes(2)
   })
 })

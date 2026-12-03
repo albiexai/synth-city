@@ -4,7 +4,7 @@ import hmac
 from datetime import datetime, timezone
 from typing import AsyncIterator, Optional
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,6 +65,13 @@ def require_current_mail_session(session: MailAgentSession) -> None:
         raise HTTPException(status_code=401, detail="session_token_stale")
 
 
+async def _session_for_capability(db: AsyncSession, token: str) -> MailAgentSession | None:
+    hashed = agent_mail_service.hash_capability_token(token)
+    candidates = await db.scalars(select(MailAgentSession).where(
+        MailAgentSession.capability_token_hash == hashed).order_by(MailAgentSession.id))
+    return next((session for session in candidates if hmac.compare_digest(session.capability_token_hash, hashed)), None)
+
+
 async def mail_session(
     x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
@@ -75,14 +82,10 @@ async def mail_session(
             raise HTTPException(status_code=401, detail="session_token_required")
         return None
 
-    hashed = agent_mail_service.hash_capability_token(x_synth_city_session_token)
-    result = await db.execute(
-        select(MailAgentSession).where(MailAgentSession.capability_token_hash.is_not(None))
-    )
-    for session in result.scalars().all():
-        if hmac.compare_digest(session.capability_token_hash, hashed):
-            require_current_mail_session(session)
-            return session
+    session = await _session_for_capability(db, x_synth_city_session_token)
+    if session is not None:
+        require_current_mail_session(session)
+        return session
     raise HTTPException(status_code=401, detail="session_token_invalid")
 
 
@@ -101,13 +104,9 @@ async def close_mail_session(
 ) -> MailAgentSession:
     if not x_synth_city_session_token:
         raise HTTPException(status_code=401, detail="session_token_required")
-    hashed = agent_mail_service.hash_capability_token(x_synth_city_session_token)
-    sessions = (await db.execute(
-        select(MailAgentSession).where(MailAgentSession.capability_token_hash.is_not(None))
-    )).scalars().all()
-    for session in sessions:
-        if hmac.compare_digest(session.capability_token_hash, hashed):
-            return session
+    session = await _session_for_capability(db, x_synth_city_session_token)
+    if session is not None:
+        return session
     raise HTTPException(status_code=401, detail="session_token_invalid")
 
 
@@ -169,6 +168,29 @@ async def require_operator(
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
+async def factory_read_visibility(
+    x_synth_city_operator_token: str | None = Header(default=None),
+    x_synth_city_session_token: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> tuple:
+    """Partition shared reads by verified visibility without changing public read access."""
+    if x_synth_city_operator_token:
+        try:
+            await require_operator(x_synth_city_operator_token)
+        except HTTPException:
+            pass
+        else:
+            return ("operator",)
+    if x_synth_city_session_token:
+        try:
+            session = await mail_session(x_synth_city_session_token, db)
+        except HTTPException:
+            pass
+        else:
+            return ("member", session.id, session.member_id, session.team_preset_id, session.team_slot_id)
+    return ("public",)
+
+
 def _attribution_session_is_current(session: MailAgentSession) -> bool:
     """Is this session fresh enough to be named in an audit event? (#945)
 
@@ -201,11 +223,7 @@ async def operator_write_context(
     session = None
     invalid = False
     if x_synth_city_session_token:
-        hashed = agent_mail_service.hash_capability_token(x_synth_city_session_token)
-        rows = await db.execute(
-            select(MailAgentSession).where(MailAgentSession.capability_token_hash.is_not(None)))
-        match = next((row for row in rows.scalars().all()
-                      if hmac.compare_digest(row.capability_token_hash, hashed)), None)
+        match = await _session_for_capability(db, x_synth_city_session_token)
         if match is not None and _attribution_session_is_current(match):
             session = match
         else:
@@ -308,6 +326,47 @@ async def require_operator_for_writes(
     if request.method in _READ_METHODS or not settings.operator_token:
         return
     await require_operator(x_synth_city_operator_token)
+
+
+async def require_operator_for_file_access(
+    x_synth_city_operator_token: str | None = Header(default=None),
+) -> None:
+    """Guard the routes that return or change the content of a file the caller names (config viewer, memory editor).
+
+    Codebase audit 2026-11-30, WS-3 CRIT-1: unlike other settings reads, these return file content, and the API process
+    can read every file on the machine. When a Director key is configured, every method needs it, reads included. An
+    install without a key keeps working as before, like require_operator_for_writes. The path allowlist
+    (app.utils.safe_paths) applies in both cases.
+    """
+    if not settings.operator_token:
+        return
+    await require_operator(x_synth_city_operator_token)
+
+
+async def registered_project_paths(db: AsyncSession) -> list[str]:
+    """The project folders registered in Synth City: the only project roots the file routes accept."""
+    from app.models.database import Project
+    return [path for path in (await db.scalars(select(Project.path))).all() if path]
+
+
+async def registered_project(
+    project_path: Optional[str] = Query(None, description="A registered project path"),
+    db: AsyncSession = Depends(get_db),
+) -> Optional[str]:
+    """The registered project that ``project_path`` names (compared by real path), or None when none is given.
+
+    Codebase audit 2026-11-30 (WS-3 CRIT-1, V1 review of #1738): the memory and command routes read CLAUDE.md, rules and
+    command files under the project folder the caller names, so an arbitrary folder exposed its Markdown. Only a project
+    registered in Synth City is accepted; anything else answers 403.
+    """
+    if not project_path:
+        return None
+    from app.utils.safe_paths import real_path
+    wanted = real_path(project_path)
+    for registered in await registered_project_paths(db):
+        if real_path(registered) == wanted:
+            return registered
+    raise HTTPException(status_code=403, detail="project_not_registered")
 
 
 async def require_mail_session_or_operator(

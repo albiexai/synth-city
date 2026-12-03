@@ -1,16 +1,22 @@
 """Operator configuration, safe observation, and current-Leader assessments."""
 import asyncio
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 import httpx
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.deps import require_mail_session, require_mail_session_or_operator, require_operator
+from app.api.v1.deps import (
+    factory_read_visibility, operator_audit_actor, operator_write_context,
+    require_mail_session, require_mail_session_or_operator, require_operator,
+)
 from app.database import get_db
 from app.models.coordination import CoordinationAssessment, CoordinationPolicy, OperatorActionContextPreparation, OwnerFollowupRequest
 from app.models.database import MailAgentSession
+from app.models.schemas import WorkItemDispositionRequest, WorkItemDispositionResult
+from app.services.factory_audit_service import derive_actor
 from app.services.github_coordination_service import CoordinationError, github_coordination_service as service
 from app.services.github_operator_attention_service import github_operator_attention_service
+from app.services.shared_read_cache import shared_read_cache
 
 router = APIRouter()
 
@@ -34,21 +40,55 @@ async def owner_followup(
         raise HTTPException(status_code=409, detail="followup_observation_unknown") from None
 
 
+@router.put("/github-scopes/{scope_id}/work-items/{work_item_id}/disposition",
+            response_model=WorkItemDispositionResult)
+async def work_item_disposition(
+    scope_id: int, work_item_id: int, request: WorkItemDispositionRequest,
+    principal: MailAgentSession | None = Depends(require_mail_session_or_operator),
+    write_context: dict = Depends(operator_write_context),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.github_work_item_disposition_service import record_disposition
+
+    try:
+        if principal is not None:
+            leader = await service.require_leader(db, scope_id, principal)
+            actor = derive_actor(actor_kind="member", member_id=leader.member_id,
+                                 session_id=leader.id, via="mail_tool")
+        else:
+            actor = operator_audit_actor(write_context)
+        return await record_disposition(db, scope_id=scope_id, work_item_id=work_item_id, request=request, actor=actor)
+    except CoordinationError as error:
+        await db.rollback()
+        raise conflict(error) from error
+
+
 def conflict(error: CoordinationError):
     return HTTPException(status_code=error.status, detail=error.code)
 
 
 @router.get("/presets/{preset_id}/human-actions")
-async def human_actions(preset_id: int, response: Response, include_templates: bool = False,
-                        db: AsyncSession = Depends(get_db)):
+async def human_actions(preset_id: int, request: Request, response: Response, include_templates: bool = False,
+                        db: AsyncSession = Depends(get_db), visibility: tuple = Depends(factory_read_visibility)):
     response.headers["Cache-Control"] = "no-store"
-    try:
-        return await asyncio.wait_for(github_operator_attention_service.summary(
-            db, preset_id, include_templates=include_templates), timeout=9)
-    except CoordinationError as error:
-        raise conflict(error) from error
-    except TimeoutError:
-        raise HTTPException(status_code=409, detail="human_action_observations_unavailable") from None
+
+    async def load():
+        try:
+            return await asyncio.wait_for(github_operator_attention_service.summary(
+                db, preset_id, include_templates=include_templates), timeout=9)
+        except CoordinationError as error:
+            raise conflict(error) from error
+        except TimeoutError:
+            raise HTTPException(status_code=409, detail="human_action_observations_unavailable") from None
+
+    if include_templates:
+        # Decision gates need a new observation, even if an equivalent read is already running.
+        return await load()
+    return await shared_read_cache.response(
+        database=db.get_bind(), visibility=visibility, query=("human-actions", preset_id), load=load,
+        condition=",".join(request.headers.getlist("if-none-match")), cache_control="no-store",
+        remote_address=request.client.host if request.client else "",
+    )
 
 
 @router.post("/github-scopes/{scope_id}/operator-action-contexts/prepare")

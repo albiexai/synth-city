@@ -7,6 +7,7 @@ duplicate and a missing finding.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime
 from unittest.mock import AsyncMock
 
@@ -40,6 +41,12 @@ LOCKED = OperationalError("UPDATE", {}, Exception("database is locked"))
 
 @pytest_asyncio.fixture
 async def maker(tmp_path, monkeypatch):
+    async with _poll_database(tmp_path, monkeypatch) as factory:
+        yield factory
+
+
+@asynccontextmanager
+async def _poll_database(tmp_path, monkeypatch):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'poll.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -50,8 +57,10 @@ async def maker(tmp_path, monkeypatch):
     # Backlog assessment and owner follow-up are other stages, not under test here.
     monkeypatch.setattr(github_coordination_service, "reconcile", AsyncMock())
     monkeypatch.setattr(github_owner_followup_service, "poll", AsyncMock())
-    yield made
-    await engine.dispose()
+    try:
+        yield made
+    finally:
+        await engine.dispose()
 
 
 async def _add_scope(maker, *, repo="r", dispatch_label="claude-deck-ready"):
@@ -177,13 +186,26 @@ def _stage_names(stages, scope_id):
     return [stage for stage, scope in stages.calls if scope == scope_id]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failing", ["monitor_dispatched", "verification"])
-async def test_a_rollback_after_admission_keeps_the_admissions_and_the_next_tick_runs_the_rest(
-        maker, monkeypatch, failing):
+async def test_a_rollback_after_admission_keeps_the_admissions_and_the_next_tick_runs_the_rest(tmp_path_factory):
+    gateway_error = httpx.HTTPStatusError(
+        "bad gateway", request=httpx.Request("GET", "http://x"), response=httpx.Response(502))
+    for stage, failure in (
+        ("monitor_dispatched", LOCKED),
+        ("verification", LOCKED),
+        ("monitor_dispatched", gateway_error),
+    ):
+        path = tmp_path_factory.mktemp("admission-rollback")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _poll_database(path, monkeypatch) as maker:
+                await _assert_post_admission_rollback(maker, monkeypatch, stage, failure)
+
+
+async def _assert_post_admission_rollback(maker, monkeypatch, failing, failure):
     scope_id = await _add_scope(maker)
     scheduler, stages = _build(_Client(1, 2), monkeypatch)
-    stages.fail[failing] = LOCKED
+    stages.fail[failing] = failure
     await _tick(scheduler)
     admitted = await _items(maker)
     assert [(scope, number, status) for scope, number, _id, status in admitted] == [
@@ -199,21 +221,7 @@ async def test_a_rollback_after_admission_keeps_the_admissions_and_the_next_tick
     assert _stage_names(stages, scope_id) == list(STAGES)  # the failing stage and every later one ran
     assert [status for status, _count, _detail in await _findings(maker)] == ["resolved"]
 
-
-@pytest.mark.asyncio
-async def test_a_non_database_failure_after_admission_is_kept_the_same_way(maker, monkeypatch):
-    await _add_scope(maker)
-    scheduler, stages = _build(_Client(1, 2), monkeypatch)
-    stages.fail["monitor_dispatched"] = httpx.HTTPStatusError(
-        "bad gateway", request=httpx.Request("GET", "http://x"), response=httpx.Response(502))
-    await _tick(scheduler)
-    admitted = await _items(maker)
-    assert [number for _scope, number, _id, _status in admitted] == [1, 2]
-    assert len(await _findings(maker)) == 1
-    await _tick(scheduler)
-    assert await _items(maker) == admitted
-
-
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_rollback_inside_the_watcher_after_the_admission_commit_keeps_admissions_and_the_poll_time(
         maker, monkeypatch):
@@ -242,6 +250,7 @@ async def test_a_rollback_inside_the_watcher_after_the_admission_commit_keeps_ad
     assert _stage_names(stages, scope_id) == list(STAGES)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failed_issue_list_before_admission_admits_nothing_and_the_next_tick_admits_everything(
         maker, monkeypatch):
@@ -261,6 +270,7 @@ async def test_a_failed_issue_list_before_admission_admits_nothing_and_the_next_
     assert await _polled(maker, scope_id) is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_upsert_that_fails_after_the_first_issue_discards_the_whole_batch_and_the_next_tick_admits_both(
         maker, monkeypatch):
@@ -269,10 +279,10 @@ async def test_an_upsert_that_fails_after_the_first_issue_discards_the_whole_bat
     original = github_watcher_service._upsert_item
     broken = {"once": True}
 
-    async def upsert(db, scope, issue, *, read_started_at=None):
+    async def upsert(db, scope, issue, *, read_started_at=None, deferrals=None):
         if issue["number"] == 2 and broken.pop("once", False):
             raise LOCKED
-        return await original(db, scope, issue, read_started_at=read_started_at)
+        return await original(db, scope, issue, read_started_at=read_started_at, deferrals=deferrals)
 
     monkeypatch.setattr(github_watcher_service, "_upsert_item", upsert)
     await _tick(scheduler)
@@ -282,6 +292,7 @@ async def test_an_upsert_that_fails_after_the_first_issue_discards_the_whole_bat
     assert [number for _scope, number, _id, _status in await _items(maker)] == [1, 2]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_newly_labelled_issue_is_admitted_next_to_the_kept_ones(maker, monkeypatch):
     await _add_scope(maker)
@@ -297,6 +308,7 @@ async def test_a_newly_labelled_issue_is_admitted_next_to_the_kept_ones(maker, m
     assert [number for _scope, number, _id, _status in after] == [1, 2, 3]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failure_in_one_scope_keeps_its_admissions_and_the_next_tick_reaches_the_other_scope(
         maker, monkeypatch):
@@ -341,7 +353,7 @@ async def test_control_a_non_idempotent_admission_fails_the_next_tick_and_the_as
     await _tick(scheduler)
     kept = await _items(maker)
 
-    async def always_insert(db, scope, issue, *, read_started_at=None):
+    async def always_insert(db, scope, issue, *, read_started_at=None, deferrals=None):
         db.add(GithubWorkItem(scope_id=scope.id, issue_number=issue["number"], issue_title=issue["title"],
                               issue_url=issue["html_url"], github_updated_at=datetime.utcnow(),
                               dispatch_status="pending"))

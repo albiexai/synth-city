@@ -12,12 +12,11 @@ import math
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import exists, select, update
+from sqlalchemy import exists, or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
-from app.models.database import AgentTeamSlot, GithubWorkItem, GithubWorkspace, TeamGithubScope
+from app.models.database import AgentTeamSlot, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope
 from app.models.schemas import (
     DEFAULT_EFFORT_EXTENSION_CAP_MINUTES, DEFAULT_EFFORT_EXTENSION_CAP_PERCENT, DEFAULT_PLAN_ESTIMATE_MINUTES,
 )
@@ -157,11 +156,13 @@ class GithubEffortLimitService:
     # -- ledger -----------------------------------------------------------------------------------------------------
 
     async def tick_scope(self, db: AsyncSession, scope, *, now: datetime | None = None) -> None:
-        """Advance the ledger of every limited item of a scope. One failing item never stops the others."""
+        """Advance the scope's limited items while they can count time or have terminal cleanup left."""
         items = (await db.execute(
             select(GithubWorkItem.id, GithubWorkItem.dispatch_status, AgentTeamSlot.provider)
             .outerjoin(AgentTeamSlot, AgentTeamSlot.id == GithubWorkItem.owner_slot_id)
-            .where(GithubWorkItem.scope_id == scope.id, GithubWorkItem.effort_limit_minutes.is_not(None))
+            .where(GithubWorkItem.scope_id == scope.id, GithubWorkItem.effort_limit_minutes.is_not(None),
+                   or_(GithubWorkItem.dispatch_status.not_in(TERMINAL_ITEMS),
+                       GithubWorkItem.effort_last_tick_at.is_not(None), decision_waits.pending_effort_waits()))
         )).all()
         observations = None
         if any(row.provider == "codex-cli" and row.dispatch_status not in TERMINAL_ITEMS for row in items):
@@ -219,13 +220,22 @@ class GithubEffortLimitService:
         now = now or datetime.utcnow()
         item = (await db.execute(select(GithubWorkItem).where(GithubWorkItem.id == item_id)
                                  .execution_options(populate_existing=True))).scalar_one_or_none()
-        if item is not None:
+        if item is None:
+            return "skipped"
+        terminal = item.dispatch_status in TERMINAL_ITEMS
+        if terminal and item.effort_last_tick_at is None and not await db.scalar(
+            select(decision_waits.pending_effort_waits()).select_from(GithubWorkItem).where(GithubWorkItem.id == item_id)
+        ):
+            if item.effort_limit_minutes is None:
+                return "skipped"
+            return "reset" if seen_last_tick is _UNSET or seen_last_tick is None else "lost"
+        async with _keep_loaded(db):
             ended = await self._end_ceiling_waits(db, item, now=now)
-            if item.dispatch_status in TERMINAL_ITEMS:
+            if terminal:
                 await self._record_effort_waits(db, item.id, now=now)
-            if ended or item.dispatch_status in TERMINAL_ITEMS:
+            if ended or terminal:
                 await db.commit()
-        if item is None or item.effort_limit_minutes is None:
+        if item.effort_limit_minutes is None:
             return "skipped"
         from app.services.owner_observation_pause import blocking_observation_wait
 
@@ -263,10 +273,11 @@ class GithubEffortLimitService:
                         else:
                             result = "counted"
                             gap = max(0, min(int((now - last).total_seconds()), MAX_TICK_SECONDS))
-                        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item.id).values(
-                            effort_elapsed_seconds=GithubWorkItem.effort_elapsed_seconds + gap,
-                            effort_last_tick_at=now if working else None,
-                        ).execution_options(synchronize_session=False))
+                        if not terminal or last is not None:
+                            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item.id).values(
+                                effort_elapsed_seconds=GithubWorkItem.effort_elapsed_seconds + gap,
+                                effort_last_tick_at=now if working else None,
+                            ).execution_options(synchronize_session=False))
                 await db.commit()
         except OperationalError:
             return "lost"  # another writer won the race: this tick counts nothing
@@ -315,8 +326,6 @@ class GithubEffortLimitService:
         Leader at the extension that raised the notice's own total, otherwise unattributed when found, which can be
         later than the real end. The item's end ends every open one.
         """
-        from app.models.database import MailMessage
-
         row = (await db.execute(select(
             GithubWorkItem.dispatch_nonce, GithubWorkItem.dispatch_status, GithubWorkItem.effort_extension_minutes,
             GithubWorkItem.effort_extension_decided_at, GithubWorkItem.created_at,
@@ -366,7 +375,8 @@ class GithubEffortLimitService:
             if status in TERMINAL_ITEMS:
                 outcome, evidence = "item_terminal", {"dispatch_status": status}
             else:
-                noticed = await self._notice_attempt(db, notice_id, item.id)
+                key = await db.scalar(select(MailMessage.delivery_key).where(MailMessage.id == notice_id))
+                noticed = self._notice_attempt(key, item.id)
                 # A missing or reused Mail row is no evidence: the wait stays open.
                 if noticed is None or noticed == nonce:
                     continue
@@ -386,11 +396,8 @@ class GithubEffortLimitService:
         return wrote
 
     @staticmethod
-    async def _notice_attempt(db: AsyncSession, notice_id, item_id: int) -> str | None:
+    def _notice_attempt(key: str | None, item_id: int) -> str | None:
         """The attempt nonce a ceiling notice's delivery key names, or ``None`` for a missing or reused Mail row."""
-        from app.models.database import MailMessage
-
-        key = await db.scalar(select(MailMessage.delivery_key).where(MailMessage.id == notice_id))
         parts = (key or "").split(":")
         if len(parts) != 4 or parts[:2] != ["github-effort-ceiling", str(item_id)] or parts[3] != "operator":
             return None
@@ -404,7 +411,7 @@ class GithubEffortLimitService:
         change and enough after it. An item that already ended, or a notice of a replaced attempt, is left for the
         tick, which records that end instead (V1 review 6069720545). Called in the scope change's own transaction.
         """
-        from app.models.database import FactoryAuditEvent, MailMessage
+        from app.models.database import FactoryAuditEvent
 
         items = (await db.execute(select(
             GithubWorkItem.id, GithubWorkItem.effort_limit_minutes, GithubWorkItem.effort_extension_minutes,
@@ -419,9 +426,9 @@ class GithubEffortLimitService:
             for start in await decision_waits.open_ceiling_waits(db, item_id):
                 notice_id = (start.after_values or {}).get("wait_message_id")
                 # Only a readable notice of the item's current attempt; a retry reset leaves no current nonce.
-                noticed = await self._notice_attempt(db, notice_id, item_id)
-                notice = await db.get(MailMessage, notice_id) if noticed is not None and noticed == nonce else None
-                if notice is None:
+                notice = (await db.execute(select(MailMessage.delivery_key, MailMessage.payload)
+                                           .where(MailMessage.id == notice_id))).one_or_none()
+                if notice is None or nonce is None or self._notice_attempt(notice.delivery_key, item_id) != nonce:
                     continue
                 requested = (notice.payload or {}).get("requested_minutes")
                 if (not isinstance(requested, int) or before is None or before >= requested
@@ -509,7 +516,7 @@ class GithubEffortLimitService:
         if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes < 1:
             await db.rollback()
             raise EffortLimitError("extension_exceeds_cap", status_code=400)
-        # Read everything needed before any rollback: a rollback expires the loaded row.
+        # Keep the values used in refusal messages available after rollback expires the loaded row.
         limit, used, scope_id = item.effort_limit_minutes, item.effort_extension_minutes, item.scope_id
         status = item.dispatch_status
         # Read as it is now: the session may hold an older copy of the scope row (V1 review 5925693104).
@@ -526,18 +533,16 @@ class GithubEffortLimitService:
                 f"One extension is at most {step_cap} minutes for a limit of {limit} minutes."))
         room = self.ceiling_room(limit, used, ceiling)
         if room is not None and minutes > room:
-            preset_id = getattr(scope, "preset_id", None)
-            await db.rollback()
-            if status in _EXTENDABLE_STATUSES and preset_id is not None:
-                # Beyond the ceiling the Supervisor decides (#1102): tell them once for this attempt.
-                try:
-                    await self._add_ceiling_notice(
-                        db, preset_id=preset_id, scope_id=scope_id, work_item_id=work_item_id,
-                        dispatch_nonce=dispatch_nonce, requested=minutes, leader_member_id=leader_member_id)
+            try:
+                # The refusal and the Supervisor's notice use the same writer and validated state.
+                if status in _EXTENDABLE_STATUSES and await self._add_ceiling_notice(
+                        db, item=item, scope=scope, requested=minutes, room=room, leader_member_id=leader_member_id):
                     await db.commit()
-                except Exception:  # the unique delivery key also refuses a concurrent second notice
+                else:
                     await db.rollback()
-                    logger.exception("Could not record the effort ceiling notice for work item %s", work_item_id)
+            except Exception:
+                await db.rollback()
+                logger.exception("Could not record the effort ceiling notice for work item %s", work_item_id)
             raise EffortLimitError("extension_exceeds_ceiling", status_code=400, message=(
                 f"{room} minutes of room are left: the limit of {limit} minutes plus the extensions of {used} minutes "
                 f"may not pass the scope ceiling of {ceiling} minutes (max_item_effort_minutes)."))
@@ -585,55 +590,43 @@ class GithubEffortLimitService:
         await db.refresh(item)
         return self._result(item)
 
-    async def _add_ceiling_notice(self, db: AsyncSession, *, preset_id: int, scope_id: int, work_item_id: int,
-                                  dispatch_nonce: str, requested: int, leader_member_id: int) -> None:
+    async def _add_ceiling_notice(self, db: AsyncSession, *, item: GithubWorkItem, scope: TeamGithubScope,
+                                  requested: int, room: int, leader_member_id: int) -> bool:
         """Add (never commit) the Supervisor's notice for a request beyond the ceiling: one per item and attempt.
 
-        #1300: its wait on the Supervisor starts with it, so the two commit together. The refusal released the
-        writer, so a scope change may have landed since (V1 review 6069720545): take the writer again, read the item
-        and the ceiling anew, and write nothing when the asked step fits or the attempt changed.
+        The caller holds the writer that validated the refusal. The notice and its wait commit together (#1300).
 
         Built like the auto-merge notice (#939): a system row to the team with no member receipts, which only the
         bound Supervisor's inbox shows through its exact payload shape. No team Supervisor means no row.
         """
-        from app.models.database import AgentTeamPreset, MailMessage
+        from app.models.database import AgentTeamPreset
 
-        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == work_item_id)
-                         .values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
-        row = (await db.execute(select(
-            GithubWorkItem.dispatch_nonce, GithubWorkItem.dispatch_status, GithubWorkItem.effort_limit_minutes,
-            GithubWorkItem.effort_extension_minutes, GithubWorkItem.issue_number, GithubWorkItem.launch_id,
-        ).where(GithubWorkItem.id == work_item_id))).one_or_none()
-        ceiling = await db.scalar(select(TeamGithubScope.max_item_effort_minutes).where(TeamGithubScope.id == scope_id))
-        if row is None or row[0] != dispatch_nonce or row[1] not in _EXTENDABLE_STATUSES or row[2] is None:
-            return
-        _nonce, _status, limit, used, issue_number, launch_id = row
-        room = self.ceiling_room(limit, used, ceiling)
-        if room is None or requested <= room:
-            return
+        preset_id, ceiling = scope.preset_id, scope.max_item_effort_minutes
+        limit, used = item.effort_limit_minutes, item.effort_extension_minutes
         supervisor = await db.scalar(select(AgentTeamPreset.supervisor_actor_id).where(AgentTeamPreset.id == preset_id))
         if supervisor is None:
-            return
-        key = f"github-effort-ceiling:{work_item_id}:{dispatch_nonce}:operator"
+            return False
+        key = f"github-effort-ceiling:{item.id}:{item.dispatch_nonce}:operator"
         if await db.scalar(select(MailMessage.id).where(MailMessage.delivery_key == key)) is not None:
-            return
+            return False
         notice = MailMessage(
             kind="message", sender_type="system", audience_type="team_preset", audience_id=str(preset_id),
             subject="Effort ceiling reached",
             body_markdown=(
-                f"Issue #{issue_number}: the Leader asked to extend the effort limit by {requested} minutes, beyond "
+                f"Issue #{item.issue_number}: the Leader asked to extend the effort limit by {requested} minutes, beyond "
                 f"the scope ceiling of {ceiling} minutes (limit {limit}, extensions so far {used}, {room} minutes of "
                 "room left). The Leader extends within the ceiling; beyond it, the Supervisor decides: raise the "
                 "scope's max_item_effort_minutes, split the issue, or stop the work. This notice grants no extension."),
-            payload={"notice": "effort_ceiling_reached", "work_item_id": work_item_id, "issue_number": issue_number,
+            payload={"notice": "effort_ceiling_reached", "work_item_id": item.id, "issue_number": item.issue_number,
                      "limit_minutes": limit, "extension_minutes": used, "ceiling_minutes": ceiling,
                      "requested_minutes": requested, "supervisor_actor_id": supervisor},
             delivery_key=key,
         )
         db.add(notice)
         await decision_waits.record_ceiling_wait_started(
-            db, notice, item_id=work_item_id, leader_member_id=leader_member_id, launch_id=launch_id,
+            db, notice, item_id=item.id, leader_member_id=leader_member_id, launch_id=item.launch_id,
             source="github_effort_limit_service.extend")
+        return True
 
     @staticmethod
     def _total_changed(recorded: int) -> EffortLimitError:

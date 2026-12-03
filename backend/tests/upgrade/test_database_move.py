@@ -1,4 +1,5 @@
 """C4: T-D2/D4 and DB-only binding contracts, before any database open."""
+from itertools import product
 import errno
 import hashlib
 import importlib
@@ -13,6 +14,9 @@ from sqlalchemy.engine import make_url
 
 from .v31_fixture import SemanticSnapshot, copy_database_set
 from .database_move_faults import DurableFilesystem, Interrupted
+
+
+pytestmark = pytest.mark.invariant
 
 
 SUFFIXES = ('-wal', '-shm', '-journal', '')
@@ -99,9 +103,18 @@ def test_t_d2_cross_device_uses_journalled_digests_and_preserves_metadata(tmp_pa
     assert not list(tmp_path.glob('*.tmp'))
 
 
-@pytest.mark.parametrize('main,sidecar', [(False, '-wal'), (True, '-wal'), (False, '-shm'),
-    (True, '-shm'), (False, '-journal'), (True, '-journal'), (True, '')])
-def test_t_d4_unexplained_target_content_stops_without_deletion(tmp_path, main, sidecar):
+def test_t_d4_unexplained_target_content_stops_without_deletion(tmp_path_factory):
+    for main, sidecar in [(False, '-wal'), (True, '-wal'), (False, '-shm'),
+    (True, '-shm'), (False, '-journal'), (True, '-journal'), (True, '')]:
+        tmp_path = tmp_path_factory.mktemp('t_d4_unexplained_target_conten')
+        try:
+            _check_t_d4_unexplained_target_content_stops_without_deletion(tmp_path, main, sidecar)
+        except Exception as error:
+            error.add_note(f"Scenario {main=}, {sidecar=}")
+            raise
+
+
+def _check_t_d4_unexplained_target_content_stops_without_deletion(tmp_path, main, sidecar):
     seed_bytes(tmp_path)
     if main:
         (tmp_path / 'synth_city.db').touch()
@@ -133,8 +146,17 @@ def test_t_d4_zero_target_is_removed_only_after_durable_intent(tmp_path):
     assert (tmp_path / 'synth_city.db').read_bytes() == b'historical-content'
 
 
-@pytest.mark.parametrize('payload', ['not JSON', '{"version":999}', '{"version":1,"id":"wrong"}'])
-def test_t_d4_invalid_journal_never_authorizes_a_move(tmp_path, payload):
+def test_t_d4_invalid_journal_never_authorizes_a_move(tmp_path_factory):
+    for payload in ('not JSON', '{"version":999}', '{"version":1,"id":"wrong"}'):
+        tmp_path = tmp_path_factory.mktemp('t_d4_invalid_journal_never_aut')
+        try:
+            _check_t_d4_invalid_journal_never_authorizes_a_move(tmp_path, payload)
+        except Exception as error:
+            error.add_note(f"Scenario {payload=}")
+            raise
+
+
+def _check_t_d4_invalid_journal_never_authorizes_a_move(tmp_path, payload):
     seed_bytes(tmp_path)
     path = tmp_path / '.albiex-synth-city-db-upgrade.00000000-0000-0000-0000-000000000000.json'
     path.write_text(payload)
@@ -156,9 +178,18 @@ def test_t_d4_absent_sets_create_no_database_and_already_upgraded_is_noop(tmp_pa
     assert not list(tmp_path.glob(JOURNALS))
 
 
-@pytest.mark.parametrize('custom', ['sqlite+aiosqlite:///:memory:', 'postgresql+asyncpg://host/name',
-    'sqlite+aiosqlite:///elsewhere/claude_registry.db'])
-def test_custom_database_and_test_instance_do_not_move_or_create_metadata(tmp_path, custom):
+def test_custom_database_and_test_instance_do_not_move_or_create_metadata(tmp_path_factory):
+    for custom in ['sqlite+aiosqlite:///:memory:', 'postgresql+asyncpg://host/name',
+    'sqlite+aiosqlite:///elsewhere/claude_registry.db']:
+        tmp_path = tmp_path_factory.mktemp('custom_database_and_test_insta')
+        try:
+            _check_custom_database_and_test_instance_do_not_move_or_create_metadata(tmp_path, custom)
+        except Exception as error:
+            error.add_note(f"Scenario {custom=}")
+            raise
+
+
+def _check_custom_database_and_test_instance_do_not_move_or_create_metadata(tmp_path, custom):
     seed_bytes(tmp_path)
     before = database_files(tmp_path)
     assert start(tmp_path, url=custom, explicit=True) == custom
@@ -206,11 +237,22 @@ def test_missing_bound_database_never_recreates_old_location(tmp_path):
     assert binding.read_bytes() == before
 
 
-@pytest.mark.parametrize('custom', ['sqlite+aiosqlite:///:memory:',
-    'sqlite+aiosqlite:///file:temporary?mode=memory&uri=true',
-    'postgresql+asyncpg://synthetic.invalid/database'])
-@pytest.mark.parametrize('existing', [False, True])
-def test_non_file_urls_are_full_noops_even_with_existing_binding(tmp_path, custom, existing):
+def test_non_file_urls_are_full_noops_even_with_existing_binding(tmp_path_factory):
+    for existing, custom in product(
+        (False, True),
+        ['sqlite+aiosqlite:///:memory:',
+        'sqlite+aiosqlite:///file:temporary?mode=memory&uri=true',
+        'postgresql+asyncpg://synthetic.invalid/database'],
+    ):
+        tmp_path = tmp_path_factory.mktemp('non_file_urls_are_full_noops_e')
+        try:
+            _check_non_file_urls_are_full_noops_even_with_existing_binding(tmp_path, custom, existing)
+        except Exception as error:
+            error.add_note(f"Scenario {custom=}, {existing=}")
+            raise
+
+
+def _check_non_file_urls_are_full_noops_even_with_existing_binding(tmp_path, custom, existing):
     seed_bytes(tmp_path)
     home = tmp_path / 'home'
     if existing:
@@ -242,8 +284,17 @@ PRE_OPEN_CUTS = ['journal_durable', 'landed:-wal', 'landed:-shm', 'landed:-journ
     'source_removed:-journal', 'source_removed:', 'journal_unlinked', 'journal_retired']
 
 
-@pytest.mark.parametrize('cut', PRE_OPEN_CUTS)
-def test_t_d5_power_cut_drops_unsynced_namespace_then_restarts_exactly_once(tmp_path, cut):
+def test_t_d5_power_cut_drops_unsynced_namespace_then_restarts_exactly_once(tmp_path_factory):
+    for cut in PRE_OPEN_CUTS:
+        tmp_path = tmp_path_factory.mktemp('t_d5_power_cut_drops_unsynced_')
+        try:
+            _check_t_d5_power_cut_drops_unsynced_namespace_then_restarts_exactly_once(tmp_path, cut)
+        except Exception as error:
+            error.add_note(f"Scenario {cut=}")
+            raise
+
+
+def _check_t_d5_power_cut_drops_unsynced_namespace_then_restarts_exactly_once(tmp_path, cut):
     root = tmp_path / 'case'
     seed_bytes(root)
     expected = database_files(root)
@@ -282,8 +333,17 @@ def test_t_d5_returned_success_is_durable_before_first_connection(tmp_path, cros
     assert not list(root.glob(JOURNALS))
 
 
-@pytest.mark.parametrize('operation', ['sync_file', 'sync_dir', 'copy', 'link', 'unlink'])
-def test_t_d5_failed_file_operations_preserve_every_byte_and_restart(tmp_path, operation):
+def test_t_d5_failed_file_operations_preserve_every_byte_and_restart(tmp_path_factory):
+    for operation in ('sync_file', 'sync_dir', 'copy', 'link', 'unlink'):
+        tmp_path = tmp_path_factory.mktemp('t_d5_failed_file_operations_pr')
+        try:
+            _check_t_d5_failed_file_operations_preserve_every_byte_and_restart(tmp_path, operation)
+        except Exception as error:
+            error.add_note(f"Scenario {operation=}")
+            raise
+
+
+def _check_t_d5_failed_file_operations_preserve_every_byte_and_restart(tmp_path, operation):
     seed_bytes(tmp_path)
     expected = database_files(tmp_path)
     module = migration()
@@ -321,8 +381,17 @@ COPY_CUTS = ['copy_written:-wal', 'copy_synced:-wal', 'copy_verified:-wal',
              'landed:', 'target_set_durable', 'source_removed:-wal', 'binding_durable']
 
 
-@pytest.mark.parametrize('cut', COPY_CUTS)
-def test_t_d5_cross_device_power_cut_resumes_both_populated_set_from_journal(tmp_path, cut):
+def test_t_d5_cross_device_power_cut_resumes_both_populated_set_from_journal(tmp_path_factory):
+    for cut in COPY_CUTS:
+        tmp_path = tmp_path_factory.mktemp('t_d5_cross_device_power_cut_re')
+        try:
+            _check_t_d5_cross_device_power_cut_resumes_both_populated_set_from_journal(tmp_path, cut)
+        except Exception as error:
+            error.add_note(f"Scenario {cut=}")
+            raise
+
+
+def _check_t_d5_cross_device_power_cut_resumes_both_populated_set_from_journal(tmp_path, cut):
     root = tmp_path / 'case'
     seed_bytes(root)
     original = database_files(root)
@@ -351,9 +420,18 @@ def test_t_d5_cross_device_power_cut_resumes_both_populated_set_from_journal(tmp
     assert not list(root.glob(JOURNALS))
 
 
-@pytest.mark.parametrize('corruption', ['digest', 'paths', 'identity', 'metadata', 'duplicate',
-    'order', 'copy_identity', 'empty_metadata', 'version_type'])
-def test_t_d4_mismatched_or_multiple_journals_preserve_all_evidence(tmp_path, corruption):
+def test_t_d4_mismatched_or_multiple_journals_preserve_all_evidence(tmp_path_factory):
+    for corruption in ['digest', 'paths', 'identity', 'metadata', 'duplicate',
+    'order', 'copy_identity', 'empty_metadata', 'version_type']:
+        tmp_path = tmp_path_factory.mktemp('t_d4_mismatched_or_multiple_jo')
+        try:
+            _check_t_d4_mismatched_or_multiple_journals_preserve_all_evidence(tmp_path, corruption)
+        except Exception as error:
+            error.add_note(f"Scenario {corruption=}")
+            raise
+
+
+def _check_t_d4_mismatched_or_multiple_journals_preserve_all_evidence(tmp_path, corruption):
     seed_bytes(tmp_path)
     module = migration()
 
@@ -394,8 +472,17 @@ def test_t_d4_mismatched_or_multiple_journals_preserve_all_evidence(tmp_path, co
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
 
 
-@pytest.mark.parametrize('name', ['claude_registry.db-wal', 'synth_city.db-wal'])
-def test_t_d4_orphan_sidecars_stop_and_preserve_bytes(tmp_path, name):
+def test_t_d4_orphan_sidecars_stop_and_preserve_bytes(tmp_path_factory):
+    for name in ('claude_registry.db-wal', 'synth_city.db-wal'):
+        tmp_path = tmp_path_factory.mktemp('t_d4_orphan_sidecars_stop_and_')
+        try:
+            _check_t_d4_orphan_sidecars_stop_and_preserve_bytes(tmp_path, name)
+        except Exception as error:
+            error.add_note(f"Scenario {name=}")
+            raise
+
+
+def _check_t_d4_orphan_sidecars_stop_and_preserve_bytes(tmp_path, name):
     (tmp_path / name).write_bytes(b'orphan-WAL-state')
     before = database_files(tmp_path)
     with pytest.raises(RuntimeError) as error:
@@ -404,8 +491,17 @@ def test_t_d4_orphan_sidecars_stop_and_preserve_bytes(tmp_path, name):
     assert database_files(tmp_path) == before
 
 
-@pytest.mark.parametrize('suffix', ['', '-wal', '-shm', '-journal'])
-def test_t_d4_symlink_targets_never_followed_or_replaced(tmp_path, suffix):
+def test_t_d4_symlink_targets_never_followed_or_replaced(tmp_path_factory):
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        tmp_path = tmp_path_factory.mktemp('t_d4_symlink_targets_never_fol')
+        try:
+            _check_t_d4_symlink_targets_never_followed_or_replaced(tmp_path, suffix)
+        except Exception as error:
+            error.add_note(f"Scenario {suffix=}")
+            raise
+
+
+def _check_t_d4_symlink_targets_never_followed_or_replaced(tmp_path, suffix):
     seed_bytes(tmp_path)
     elsewhere = tmp_path / 'unrelated'
     elsewhere.write_bytes(b'unrelated bytes')
@@ -453,8 +549,17 @@ def test_t_d5_no_replace_operation_preserves_a_target_that_appears_during_landin
         assert (tmp_path / name).read_bytes() == data
 
 
-@pytest.mark.parametrize('failure', ['digest', 'short_write', 'mode'])
-def test_t_d5_rejected_copy_keeps_all_sources_then_recovers_automatically(tmp_path, failure):
+def test_t_d5_rejected_copy_keeps_all_sources_then_recovers_automatically(tmp_path_factory):
+    for failure in ('digest', 'short_write', 'mode'):
+        tmp_path = tmp_path_factory.mktemp('t_d5_rejected_copy_keeps_all_s')
+        try:
+            _check_t_d5_rejected_copy_keeps_all_sources_then_recovers_automatically(tmp_path, failure)
+        except Exception as error:
+            error.add_note(f"Scenario {failure=}")
+            raise
+
+
+def _check_t_d5_rejected_copy_keeps_all_sources_then_recovers_automatically(tmp_path, failure):
     seed_bytes(tmp_path)
     original = database_files(tmp_path)
     module = migration()
@@ -508,8 +613,17 @@ def test_t_d5_copy_file_sync_failure_discards_unverified_copy_and_keeps_sources(
     assert database_files(tmp_path) == {k.replace('claude_registry.db', 'synth_city.db'): v for k, v in original.items()}
 
 
-@pytest.mark.parametrize('boundary', ['landed:-wal', 'target_set_durable', 'source_removed:-wal'])
-def test_t_d5_directory_sync_failure_after_landing_or_unlink_still_resumes(tmp_path, boundary):
+def test_t_d5_directory_sync_failure_after_landing_or_unlink_still_resumes(tmp_path_factory):
+    for boundary in ('landed:-wal', 'target_set_durable', 'source_removed:-wal'):
+        tmp_path = tmp_path_factory.mktemp('t_d5_directory_sync_failure_af')
+        try:
+            _check_t_d5_directory_sync_failure_after_landing_or_unlink_still_resumes(tmp_path, boundary)
+        except Exception as error:
+            error.add_note(f"Scenario {boundary=}")
+            raise
+
+
+def _check_t_d5_directory_sync_failure_after_landing_or_unlink_still_resumes(tmp_path, boundary):
     seed_bytes(tmp_path)
     original = database_files(tmp_path)
     module = migration()
@@ -536,9 +650,17 @@ def test_t_d5_directory_sync_failure_after_landing_or_unlink_still_resumes(tmp_p
     assert database_files(tmp_path) == {k.replace('claude_registry.db', 'synth_city.db'): v for k, v in original.items()}
 
 
-@pytest.mark.parametrize('missing', SUFFIXES)
-@pytest.mark.parametrize('existing_binding', [False, True])
-def test_adoption_recovery_refuses_each_missing_recorded_target_before_open(tmp_path, missing, existing_binding):
+def test_adoption_recovery_refuses_each_missing_recorded_target_before_open(tmp_path_factory):
+    for existing_binding, missing in product((False, True), SUFFIXES):
+        tmp_path = tmp_path_factory.mktemp('adoption_recovery_refuses_each')
+        try:
+            _check_adoption_recovery_refuses_each_missing_recorded_target_before_open(tmp_path, missing, existing_binding)
+        except Exception as error:
+            error.add_note(f"Scenario {existing_binding=}, {missing=}")
+            raise
+
+
+def _check_adoption_recovery_refuses_each_missing_recorded_target_before_open(tmp_path, missing, existing_binding):
     seed_bytes(tmp_path, name='synth_city.db')
     module = migration()
 
@@ -600,8 +722,18 @@ def test_valid_adoption_journal_recovers_and_preserves_shared_binding_state(tmp_
     assert not list(tmp_path.glob(JOURNALS))
 
 
-@pytest.mark.parametrize('name', ['case#fragment', 'case?fragment', 'case%23fragment', 'plain-control'])
-def test_generated_sqlite_uri_opens_preserved_database_with_special_path_characters(tmp_path, monkeypatch, name):
+def test_generated_sqlite_uri_opens_preserved_database_with_special_path_characters(tmp_path_factory):
+    for name in ('case#fragment', 'case?fragment', 'case%23fragment', 'plain-control'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('generated_sqlite_uri_opens_pre')
+            try:
+                _check_generated_sqlite_uri_opens_preserved_database_with_special_path_characters(tmp_path, monkeypatch, name)
+            except Exception as error:
+                error.add_note(f"Scenario {name=}")
+                raise
+
+
+def _check_generated_sqlite_uri_opens_preserved_database_with_special_path_characters(tmp_path, monkeypatch, name):
     from sqlalchemy import create_engine
 
     root = tmp_path / name
@@ -629,8 +761,18 @@ def test_generated_sqlite_uri_opens_preserved_database_with_special_path_charact
     assert start(root, url=configured, explicit=True, home=tmp_path / 'home') == result
 
 
-@pytest.mark.parametrize('query', ['', '?uri=false'])
-def test_uri_disabled_file_prefix_is_a_literal_custom_filename(tmp_path, monkeypatch, query):
+def test_uri_disabled_file_prefix_is_a_literal_custom_filename(tmp_path_factory):
+    for query in ('', '?uri=false'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('uri_disabled_file_prefix_is_a_')
+            try:
+                _check_uri_disabled_file_prefix_is_a_literal_custom_filename(tmp_path, monkeypatch, query)
+            except Exception as error:
+                error.add_note(f"Scenario {query=}")
+                raise
+
+
+def _check_uri_disabled_file_prefix_is_a_literal_custom_filename(tmp_path, monkeypatch, query):
     from sqlalchemy import create_engine
 
     monkeypatch.chdir(tmp_path)
@@ -661,8 +803,17 @@ def test_mode_memory_without_uri_is_a_real_disk_database(tmp_path, monkeypatch):
     assert make_url(result).query['mode'] == 'memory'
 
 
-@pytest.mark.parametrize('version', [True, 1.0, 1])
-def test_binding_version_requires_integer_one_and_preserves_invalid_evidence(tmp_path, version):
+def test_binding_version_requires_integer_one_and_preserves_invalid_evidence(tmp_path_factory):
+    for version in (True, 1.0, 1):
+        tmp_path = tmp_path_factory.mktemp('binding_version_requires_integ')
+        try:
+            _check_binding_version_requires_integer_one_and_preserves_invalid_evidence(tmp_path, version)
+        except Exception as error:
+            error.add_note(f"Scenario {version=}")
+            raise
+
+
+def _check_binding_version_requires_integer_one_and_preserves_invalid_evidence(tmp_path, version):
     configured = 'sqlite+aiosqlite:///./claude_registry.db'
     seed_bytes(tmp_path)
     module = migration()
@@ -693,8 +844,18 @@ def test_binding_version_requires_integer_one_and_preserves_invalid_evidence(tmp
             for path in tmp_path.rglob('*') if path.is_file()} == before
 
 
-@pytest.mark.parametrize('kind', ['file', 'directory'])
-def test_production_sync_boundary_calls_fsync_on_the_right_descriptor(tmp_path, monkeypatch, kind):
+def test_production_sync_boundary_calls_fsync_on_the_right_descriptor(tmp_path_factory):
+    for kind in ('file', 'directory'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('production_sync_boundary_calls')
+            try:
+                _check_production_sync_boundary_calls_fsync_on_the_right_descriptor(tmp_path, monkeypatch, kind)
+            except Exception as error:
+                error.add_note(f"Scenario {kind=}")
+                raise
+
+
+def _check_production_sync_boundary_calls_fsync_on_the_right_descriptor(tmp_path, monkeypatch, kind):
     import os
 
     module = migration()
@@ -715,8 +876,18 @@ def test_production_sync_boundary_calls_fsync_on_the_right_descriptor(tmp_path, 
     assert called == [(expected.st_dev, expected.st_ino, kind == 'directory')]
 
 
-@pytest.mark.parametrize('kind', ['file', 'directory'])
-def test_production_sync_failure_propagates_and_closes_descriptor(tmp_path, monkeypatch, kind):
+def test_production_sync_failure_propagates_and_closes_descriptor(tmp_path_factory):
+    for kind in ('file', 'directory'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('production_sync_failure_propag')
+            try:
+                _check_production_sync_failure_propagates_and_closes_descriptor(tmp_path, monkeypatch, kind)
+            except Exception as error:
+                error.add_note(f"Scenario {kind=}")
+                raise
+
+
+def _check_production_sync_failure_propagates_and_closes_descriptor(tmp_path, monkeypatch, kind):
     import os
 
     module = migration()
@@ -740,8 +911,18 @@ def test_production_sync_failure_propagates_and_closes_descriptor(tmp_path, monk
     assert path.read_bytes() == b'preserved'
 
 
-@pytest.mark.parametrize('authority', ['', 'localhost'])
-def test_absolute_file_uri_resolves_the_same_default_database(tmp_path, monkeypatch, authority):
+def test_absolute_file_uri_resolves_the_same_default_database(tmp_path_factory):
+    for authority in ('', 'localhost'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('absolute_file_uri_resolves_the')
+            try:
+                _check_absolute_file_uri_resolves_the_same_default_database(tmp_path, monkeypatch, authority)
+            except Exception as error:
+                error.add_note(f"Scenario {authority=}")
+                raise
+
+
+def _check_absolute_file_uri_resolves_the_same_default_database(tmp_path, monkeypatch, authority):
     from sqlalchemy import create_engine
 
     monkeypatch.chdir(tmp_path)
@@ -764,8 +945,18 @@ def test_absolute_file_uri_resolves_the_same_default_database(tmp_path, monkeypa
         engine.dispose()
 
 
-@pytest.mark.parametrize('mode', ['ro', 'memory'])
-def test_uri_enabled_without_file_scheme_keeps_the_dialects_literal_filename(tmp_path, monkeypatch, mode):
+def test_uri_enabled_without_file_scheme_keeps_the_dialects_literal_filename(tmp_path_factory):
+    for mode in ('ro', 'memory'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('uri_enabled_without_file_schem')
+            try:
+                _check_uri_enabled_without_file_scheme_keeps_the_dialects_literal_filename(tmp_path, monkeypatch, mode)
+            except Exception as error:
+                error.add_note(f"Scenario {mode=}")
+                raise
+
+
+def _check_uri_enabled_without_file_scheme_keeps_the_dialects_literal_filename(tmp_path, monkeypatch, mode):
     from sqlalchemy import create_engine
 
     monkeypatch.chdir(tmp_path)
@@ -785,8 +976,18 @@ def test_uri_enabled_without_file_scheme_keeps_the_dialects_literal_filename(tmp
     assert 'database' not in json.loads((tmp_path / 'home' / BINDING).read_text())['resources']
 
 
-@pytest.mark.parametrize('query', ['', '?mode=memory', '?uri=false'])
-def test_plain_sqlite_url_in_question_mark_cwd_still_opens_the_moved_file(tmp_path, monkeypatch, query):
+def test_plain_sqlite_url_in_question_mark_cwd_still_opens_the_moved_file(tmp_path_factory):
+    for query in ('', '?mode=memory', '?uri=false'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('plain_sqlite_url_in_question_m')
+            try:
+                _check_plain_sqlite_url_in_question_mark_cwd_still_opens_the_moved_file(tmp_path, monkeypatch, query)
+            except Exception as error:
+                error.add_note(f"Scenario {query=}")
+                raise
+
+
+def _check_plain_sqlite_url_in_question_mark_cwd_still_opens_the_moved_file(tmp_path, monkeypatch, query):
     from sqlalchemy import create_engine
 
     root = tmp_path / 'case?fragment'
@@ -808,9 +1009,18 @@ def test_plain_sqlite_url_in_question_mark_cwd_still_opens_the_moved_file(tmp_pa
         engine.dispose()
 
 
-@pytest.mark.parametrize('bound', [False, True])
-@pytest.mark.parametrize('mode', ['memory', 'ro'])
-def test_uri_fragment_ignored_native_options_stay_ignored_after_move(tmp_path, monkeypatch, bound, mode):
+def test_uri_fragment_ignored_native_options_stay_ignored_after_move(tmp_path_factory):
+    for mode, bound in product(('memory', 'ro'), (False, True)):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('uri_fragment_ignored_native_op')
+            try:
+                _check_uri_fragment_ignored_native_options_stay_ignored_after_move(tmp_path, monkeypatch, bound, mode)
+            except Exception as error:
+                error.add_note(f"Scenario {bound=}, {mode=}")
+                raise
+
+
+def _check_uri_fragment_ignored_native_options_stay_ignored_after_move(tmp_path, monkeypatch, bound, mode):
     from sqlalchemy import create_engine
 
     monkeypatch.chdir(tmp_path)
@@ -842,8 +1052,18 @@ def test_uri_fragment_ignored_native_options_stay_ignored_after_move(tmp_path, m
     assert start(tmp_path, url=configured, explicit=True) == result
 
 
-@pytest.mark.parametrize('existing_metadata', [False, True])
-def test_uri_fragment_terminated_memory_mode_is_a_complete_noop(tmp_path, monkeypatch, existing_metadata):
+def test_uri_fragment_terminated_memory_mode_is_a_complete_noop(tmp_path_factory):
+    for existing_metadata in (False, True):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('uri_fragment_terminated_memory')
+            try:
+                _check_uri_fragment_terminated_memory_mode_is_a_complete_noop(tmp_path, monkeypatch, existing_metadata)
+            except Exception as error:
+                error.add_note(f"Scenario {existing_metadata=}")
+                raise
+
+
+def _check_uri_fragment_terminated_memory_mode_is_a_complete_noop(tmp_path, monkeypatch, existing_metadata):
     from sqlalchemy import create_engine
 
     monkeypatch.chdir(tmp_path)
@@ -866,16 +1086,26 @@ def test_uri_fragment_terminated_memory_mode_is_a_complete_noop(tmp_path, monkey
     assert not (tmp_path / migration().LOCK_NAME).exists()
 
 
-@pytest.mark.parametrize(('spelling', 'filename'), [
-    ('\tclaude_registry.db', '\tclaude_registry.db'),
-    ('\nclaude_registry.db', '\nclaude_registry.db'),
-    ('\rclaude_registry.db', '\rclaude_registry.db'),
-    ('%09claude_registry.db', '\tclaude_registry.db'),
-    ('%0Aclaude_registry.db', '\nclaude_registry.db'),
-    ('%0Dclaude_registry.db', '\rclaude_registry.db'),
-    ('custom-claude_registry.db', 'custom-claude_registry.db'),
-], ids=['literal-TAB', 'literal-LF', 'literal-CR', 'escaped-TAB', 'escaped-LF', 'escaped-CR', 'ordinary'])
-def test_literal_uri_control_characters_preserve_custom_filename_and_unrelated_default(tmp_path, monkeypatch, spelling, filename):
+def test_literal_uri_control_characters_preserve_custom_filename_and_unrelated_default(tmp_path_factory):
+    for scenario, (spelling, filename) in (
+        ('literal-TAB', ('\tclaude_registry.db', '\tclaude_registry.db')),
+        ('literal-LF', ('\nclaude_registry.db', '\nclaude_registry.db')),
+        ('literal-CR', ('\rclaude_registry.db', '\rclaude_registry.db')),
+        ('escaped-TAB', ('%09claude_registry.db', '\tclaude_registry.db')),
+        ('escaped-LF', ('%0Aclaude_registry.db', '\nclaude_registry.db')),
+        ('escaped-CR', ('%0Dclaude_registry.db', '\rclaude_registry.db')),
+        ('ordinary', ('custom-claude_registry.db', 'custom-claude_registry.db')),
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('literal_uri_control_characters')
+            try:
+                _check_literal_uri_control_characters_preserve_custom_filename_and_unrelated_default(tmp_path, monkeypatch, spelling, filename)
+            except Exception as error:
+                error.add_note(f"Scenario {scenario}")
+                raise
+
+
+def _check_literal_uri_control_characters_preserve_custom_filename_and_unrelated_default(tmp_path, monkeypatch, spelling, filename):
     from sqlalchemy import create_engine
 
     monkeypatch.chdir(tmp_path)

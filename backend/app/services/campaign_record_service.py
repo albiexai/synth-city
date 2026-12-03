@@ -13,12 +13,14 @@ from datetime import UTC, datetime
 
 import httpx
 from sqlalchemy import and_, func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.models.database import (
     AgentTeamPreset,
     Campaign,
     FactoryAuditEvent,
     FactoryContextKey,
+    GithubWorkItem,
     TeamGithubScope,
 )
 from app.services import factory_audit_service as audit
@@ -92,17 +94,110 @@ async def current(db, preset_id: int) -> Campaign | None:
 async def start(db, preset_id: int, selector: str, *, started_at: datetime, actor: dict) -> Campaign:
     """Start the team's campaign. A second active or finishing one is refused (the database refuses it too)."""
     parse_selector(selector)
-    # Before any key, campaign or event (V1 review 6072435444): a later team with this id must not inherit it.
-    if await db.get(AgentTeamPreset, preset_id) is None:
-        raise CampaignError("campaign_team_not_found")
-    if await current(db, preset_id) is not None:
-        raise CampaignError("campaign_already_active")
-    key = await audit.current_context_key(db, "team", preset_id) or await audit.context_key_for(db, "team", preset_id)
-    campaign = await insert(db, preset_id, key, selector, started_at=started_at, actor=actor,
-                            source="campaign_record_service.start")
+    try:
+        async with db.begin_nested():
+            # Lock the existing preset before reading its lifetime and open campaign. A concurrent start or team
+            # deletion must settle before we decide, including on SQLite where SELECT FOR UPDATE is unavailable.
+            team = await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == preset_id)
+                                    .values(updated_at=AgentTeamPreset.updated_at))
+            if team.rowcount != 1:
+                raise CampaignError("campaign_team_not_found")
+            if await current(db, preset_id) is not None:
+                raise CampaignError("campaign_already_active")
+            key = await audit.context_key_for(db, "team", preset_id)
+            campaign = await insert(db, preset_id, key, selector, started_at=started_at, actor=actor,
+                                    source="campaign_record_service.start")
+    except IntegrityError:
+        # The upgrade path also writes this table. The unique index protects against that concurrent writer.
+        if await current(db, preset_id) is not None:
+            raise CampaignError("campaign_already_active") from None
+        raise
     await db.commit()
     await db.refresh(campaign)
     return campaign
+
+
+async def start_selectors(db, team: AgentTeamPreset, client) -> list[str]:
+    """Suggest the backlog milestone or the labels on the team's watched parent issue."""
+    if team.backlog_milestone and team.backlog_milestone.strip():
+        return [f"milestone:{team.backlog_milestone}"]
+    from app.services.agent_team_campaign_service import _parent
+
+    parent = _parent(team.parent_issue_url)
+    if parent is None:
+        return []
+    owner, repo, number = parent
+    watched = await db.scalar(select(TeamGithubScope.id).where(
+        TeamGithubScope.preset_id == team.id, func.lower(TeamGithubScope.repo_owner) == owner.lower(),
+        func.lower(TeamGithubScope.repo_name) == repo.lower()).limit(1))
+    if watched is None:
+        return []
+    try:
+        issue = await client.get_issue(owner, repo, number)
+    except (GithubClientResponseError, httpx.HTTPError):
+        return []
+    labels = issue.get("labels") if issue else None
+    if not isinstance(labels, list):
+        return []
+    names = {label["name"] for label in labels if isinstance(label, dict)
+             and isinstance(label.get("name"), str) and label["name"].strip()}
+    return [f"label:{name}" for name in sorted(names)]
+
+
+async def _milestone_issues(client, owner: str, repo: str, title: str) -> tuple[list[dict], str | None]:
+    matches = [milestone for milestone in await client.list_milestones(owner, repo) if milestone.get("title") == title]
+    if len(matches) != 1:
+        return [], "milestone_ambiguous" if matches else "milestone_not_found"
+    return await client.list_milestone_issues(owner, repo, matches[0]["number"]), None
+
+
+async def first_dispatch(db, team: AgentTeamPreset, client) -> tuple[datetime, str] | None:
+    """Offer the first confirmed dispatch on the team's backlog milestone."""
+    milestone = team.backlog_milestone
+    if not milestone or not milestone.strip():
+        return None
+    team_key = await audit.current_context_key(db, "team", team.id)
+    last_finish = await db.scalar(select(func.max(Campaign.finished_at)).where(
+        Campaign.team_context_key == team_key, Campaign.status == "finished",
+    ))
+    # A retry changes the row's timestamp. The first applied dispatch from this
+    # item's lifetime is durable, including when it precedes the last finish.
+    first_audit = select(func.min(FactoryAuditEvent.occurred_at)).where(
+        FactoryAuditEvent.item_context_key == FactoryContextKey.context_key,
+        FactoryAuditEvent.team_context_key == team_key,
+        FactoryAuditEvent.event_kind == "work_lifecycle",
+        FactoryAuditEvent.action_outcome == "applied",
+        FactoryAuditEvent.after_values["dispatch_status"].as_string() == "dispatched",
+    ).scalar_subquery()
+    dispatches = select(
+        TeamGithubScope.repo_owner, TeamGithubScope.repo_name, GithubWorkItem.issue_number,
+        func.coalesce(first_audit, GithubWorkItem.dispatched_at).label("started_at"),
+        first_audit.is_not(None).label("from_audit"),
+    ).select_from(GithubWorkItem).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id).outerjoin(
+        FactoryContextKey, and_(FactoryContextKey.key_kind == "item",
+                                FactoryContextKey.numeric_id == GithubWorkItem.id,
+                                FactoryContextKey.retired_at.is_(None)),
+    ).where(TeamGithubScope.preset_id == team.id, GithubWorkItem.milestone_replaced_at.is_(None)).subquery()
+    candidates = select(dispatches).where(dispatches.c.started_at <= datetime.now(UTC).replace(tzinfo=None))
+    if last_finish is not None:
+        candidates = candidates.where(dispatches.c.started_at > last_finish)
+    candidates = candidates.order_by(dispatches.c.started_at, dispatches.c.repo_owner, dispatches.c.repo_name,
+                                     dispatches.c.issue_number)
+
+    members_by_repo: dict[tuple[str, str], set[int]] = {}
+    for owner, repo, number, started_at, from_audit in await db.execute(candidates):
+        repository = (owner, repo)
+        if repository not in members_by_repo:
+            try:
+                issues, reason = await _milestone_issues(client, owner, repo, milestone)
+            except (GithubClientResponseError, httpx.HTTPError):
+                return None
+            if reason == "milestone_ambiguous":
+                return None
+            members_by_repo[repository] = {issue["number"] for issue in issues}
+        if number in members_by_repo[repository]:
+            return started_at, "dispatch_audit" if from_audit else "work_item"
+    return None
 
 
 async def insert(db, preset_id: int, key: str, selector: str, *, started_at: datetime, actor: dict,
@@ -115,7 +210,8 @@ async def insert(db, preset_id: int, key: str, selector: str, *, started_at: dat
     await audit.record_event(
         db, event_kind="campaign_started", source=source, occurred_at=datetime.now(UTC),
         actor=actor, team_preset_id=preset_id, team_context_key=key, after_values={"status": "active"},
-        action_outcome="applied", sanitized_reason=f"campaign started: {selector}",
+        action_outcome="applied",
+        sanitized_reason=f"campaign started at {campaign.started_at.isoformat()}Z for {selector}",
         operation_id=f"campaign_started:{campaign.id}", correlation_id=f"campaign:{campaign.id}")
     return campaign
 
@@ -188,13 +284,10 @@ async def members(db, campaign: Campaign, client) -> CampaignMembership:
             if kind == "label":
                 issues = await client.list_label_issues(scope.repo_owner, scope.repo_name, value)
             else:
-                matches = [m for m in await client.list_milestones(scope.repo_owner, scope.repo_name)
-                           if m.get("title") == value]
-                if len(matches) != 1:
-                    reason = "milestone_not_found" if not matches else "milestone_ambiguous"
+                issues, reason = await _milestone_issues(client, scope.repo_owner, scope.repo_name, value)
+                if reason is not None:
                     membership.repositories.append(RepositoryCoverage(repo, False, reason))
                     continue
-                issues = await client.list_milestone_issues(scope.repo_owner, scope.repo_name, matches[0]["number"])
         except (GithubClientResponseError, httpx.HTTPError):
             membership.repositories.append(RepositoryCoverage(repo, False, "github_unreadable"))
             continue

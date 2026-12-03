@@ -37,9 +37,9 @@ const ALL_VALUES: CharterTemplateValues = {
 const repoRoot = resolve(__dirname, "../..");
 const read = (path: string) => readFileSync(resolve(repoRoot, path), "utf8");
 
-describe("charter templates: the rules and their reasons", () => {
+describe("charter templates: the rules and their reasons", () => { // invariant
   for (const role of CHARTER_ROLES) {
-    describe(role, () => {
+    describe(role, () => { // invariant
       for (const rule of RULES) {
         it(`${rule} is one rule line followed by a one-line reason`, () => {
           const pattern = new RegExp(`^- \\*\\*${rule}:\\*\\* .+\\n  Why: .+$`, "m");
@@ -127,7 +127,7 @@ describe("charter templates: the rules and their reasons", () => {
   });
 });
 
-describe("charter templates: placeholders", () => {
+describe("charter templates: placeholders", () => { // invariant
   it("use only the six documented placeholders, and together use all six", () => {
     const used = new Set<string>();
     for (const role of CHARTER_ROLES) {
@@ -169,7 +169,7 @@ describe("charter templates: placeholders", () => {
   });
 });
 
-describe("charter template values", () => {
+describe("charter template values", () => { // invariant
   it("plan_size_limit is the documented 60, clamped to a lower scope maximum", () => {
     expect(planSizeLimit(undefined)).toBe(60);
     expect(planSizeLimit(null)).toBe(60);
@@ -243,7 +243,7 @@ describe("charter template values", () => {
   });
 });
 
-describe("appendTemplate", () => {
+describe("appendTemplate", () => { // invariant
   it("keeps the existing text first and never replaces it", () => {
     const joined = appendTemplate("My own charter.", "TEMPLATE");
     expect(joined.startsWith("My own charter.")).toBe(true);
@@ -278,12 +278,11 @@ describe("appendTemplate", () => {
 describe("charter templates: documentation", () => {
   const docs = read("docs/features/charter-templates.md");
 
-  it("explains every rule and its reason", () => {
+  it("explains every rule and its reason, and names each placeholder and where its value comes from", () => { // invariant
     for (const rule of RULES) expect(docs).toContain(rule);
     expect(docs.match(/\bWhy\b/g)?.length ?? 0).toBeGreaterThanOrEqual(RULES.length);
-  });
 
-  it("names each placeholder and where its value comes from", () => {
+    // Each placeholder is named with where its value comes from.
     for (const name of CHARTER_PLACEHOLDERS) expect(docs).toContain(`{{${name}}}`);
     expect(docs).toMatch(/60 minutes/);
     expect(docs).toMatch(/max_item_effort_minutes/);
@@ -295,7 +294,7 @@ describe("charter templates: documentation", () => {
     expect(docs).toMatch(/team practice/i);
   });
 
-  it("renders the double braces verbatim: every placeholder is inside a v-pre container", () => {
+  it("renders the double braces verbatim: every placeholder is inside a v-pre container", () => { // invariant
     // VitePress evaluates {{ }} as Vue, even inside inline code. Text outside v-pre would render as an empty cell.
     const open = docs.indexOf("::: v-pre");
     expect(open).toBeGreaterThanOrEqual(0);
@@ -304,7 +303,7 @@ describe("charter templates: documentation", () => {
     expect(docs.slice(0, open)).not.toContain("{{");
   });
 
-  it("documents the security-label exception and the routing of each kind of question", () => {
+  it("documents the security-label exception and the routing of each kind of question", () => { // invariant
     expect(docs).toMatch(/`security` label[^\n]*full review/i);
     expect(docs).toMatch(/assignments and plans to the Leader/);
     expect(docs).toMatch(/incidents and gate problems to the Supervisor/);

@@ -1,5 +1,5 @@
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
@@ -13,9 +13,12 @@ import {
 import { setOperatorToken, clearOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { groupPickItems, isTemporaryPath, sessionsToSlots } from '../src/features/agent-teams/teamSources'
 import type { MailMemberResponse } from '../src/types/agentMail'
-import type { AgentTeamPreset } from '../src/types/agentTeams'
+import type { AgentTeamPreset, AgentTeamPresetListResponse } from '../src/types/agentTeams'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import { fixtureFetch, jsonResponse } from './helpers/factory'
+
+// Format any thrown value, including a string or null, so a collect-all handler cannot throw itself.
+const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error)).split('\n')[0]
 
 // #543: a create dialog adds only the members that the person saw and selected.
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => {
@@ -90,7 +93,7 @@ const dialog = async () => within(await screen.findByRole('dialog'))
 const checkbox = (view: ReturnType<typeof within>, name: RegExp) =>
   view.getByText(name).closest('label')!.querySelector('button[role="checkbox"]') as HTMLElement
 
-describe('From Bridge', () => {
+describe('From Bridge', () => { // invariant
   const sessions = [
     session('free-b', '/work/b'),
     session('free-a', '/work/a'),
@@ -173,7 +176,7 @@ describe('From Bridge', () => {
   })
 })
 
-describe('From Mail', () => {
+describe('From Mail', () => { // invariant
   const members = [
     member(1, 'free-online', '/work/free'),
     member(2, 'in-team', '/work/team', { team_preset_id: 5, team_preset_name: 'major-release-v3', participant_kind: 'team_slot' }),
@@ -181,6 +184,29 @@ describe('From Mail', () => {
     member(4, 'scratch', '/tmp/b2-head-check/backend'),
   ]
   beforeEach(() => vi.mocked(fetchAgentMailTeam).mockResolvedValue({ members }))
+
+  it('waits for the initial team before asking for the Director key', async () => {
+    const user = userEvent.setup()
+    clearOperatorToken()
+    fixtureFetch(path => path === 'agent-mail/authentication-status'
+      ? jsonResponse({ director_key_configured: true })
+      : jsonResponse({ detail: 'x' }, 404))
+    let resolvePresets!: (response: AgentTeamPresetListResponse) => void
+    const pendingPresets = new Promise<AgentTeamPresetListResponse>(resolve => { resolvePresets = resolve })
+    vi.mocked(fetchAgentTeamPresets).mockReturnValueOnce(pendingPresets)
+
+    open()
+    const fromMail = screen.getByRole('button', { name: 'From Mail' })
+    expect(fromMail).toBeDisabled()
+
+    await act(async () => { resolvePresets({ presets: [created] }) })
+    expect(fromMail).toBeEnabled()
+    await user.click(fromMail)
+    const keyDialog = within(await screen.findByRole('dialog', { name: 'Director key' }))
+    await user.type(keyDialog.getByLabelText(/^Director key/), 'test-key')
+    await user.click(keyDialog.getByRole('button', { name: 'Use key' }))
+    expect(await screen.findByRole('dialog', { name: 'Create From Agent Mail' })).toBeVisible()
+  })
 
   it('hides offline and temporary members and preselects only members that are not in a team', async () => {
     const user = userEvent.setup()
@@ -231,7 +257,7 @@ describe('From Mail', () => {
   })
 })
 
-describe('pure helpers', () => {
+describe('pure helpers', () => { // invariant
   it('maps sessions to slots the way the backend does: name, provider, folder, sorted by folder', () => {
     const slots = sessionsToSlots([
       session('b', '/z/b'),
@@ -254,9 +280,16 @@ describe('pure helpers', () => {
     expect(groups.map((group) => group.title)).toEqual(['Not in a team', 'Already in Alpha', 'Already in Zed'])
   })
 
-  it.each([['/tmp/x', true], ['/var/tmp/x/y', true], ['/tmp', true], ['/home/u/tmp/x', false], ['/work/tmpfs', false]])(
-    'knows temporary folder %s is %s', (path, expected) => {
-      expect(isTemporaryPath(path)).toBe(expected)
-    },
-  )
+  it('knows which folders are temporary: /tmp/x, /var/tmp/x/y and /tmp are, /home/u/tmp/x and /work/tmpfs are not', () => {
+    // Every path runs and every wrong answer is named, so one wrong path cannot hide the next.
+    const failures: string[] = []
+    for (const [path, expected] of [['/tmp/x', true], ['/var/tmp/x/y', true], ['/tmp', true], ['/home/u/tmp/x', false], ['/work/tmpfs', false]] as const) {
+      try {
+        if (isTemporaryPath(path) !== expected) failures.push(`${path}: expected ${expected}`)
+      } catch (error) {
+        failures.push(`${path}: threw ${describeError(error)}`)
+      }
+    }
+    expect(failures).toEqual([])
+  })
 })

@@ -1,9 +1,11 @@
 import { Fragment, useId } from "react";
 import { Link } from "react-router-dom";
 import type { HealthCoverage, SnapshotTimeWent, TimeWentStage } from "@/types/factory";
-import { actorText, isMemberActor, type ActorLabels } from "../../actorNames";
+import { actorText, type ActorLabels } from "../../actorNames";
 import { formatDuration } from "../../auditSummary";
 import { anchor } from "../styles";
+import { formatPercent } from "./campaignFormat";
+import { Section } from "./SectionShell";
 
 const GROUPS = [
   { key: "waiting", label: "Waiting on someone", color: "bg-amber-500 dark:bg-amber-400" },
@@ -30,8 +32,7 @@ function sentence(value: string) {
 }
 
 function actorLabel(actor: string, labels?: ActorLabels) {
-  if (isMemberActor(actor)) return actorText(actor, labels);
-  return ACTORS[actor] ?? (/^[a-z_]+$/.test(actor) ? sentence(actor) : actorText(actor));
+  return ACTORS[actor] ?? (/^[a-z_]+$/.test(actor) ? sentence(actor) : actorText(actor, labels));
 }
 
 function stageLabel(row: TimeWentStage, labels?: ActorLabels) {
@@ -51,10 +52,17 @@ function timeLabel(seconds: number | null, coverage: HealthCoverage) {
   return duration(seconds);
 }
 
+// #1563: the totals are sums over the timed items, so each one also shows its average per item, which a reader can't
+// take for calendar time. An unknown total has no average, and a partial one stays a lower bound.
+function perItem(seconds: number | null, coverage: HealthCoverage, items: number) {
+  if (seconds === null || coverage === "unavailable" || items <= 0 || (coverage === "partial" && seconds === 0)) return null;
+  const average = `${duration(seconds / items)} per item`;
+  return coverage === "partial" ? `${average} (partial)` : average;
+}
+
 function share(seconds: number | null, total: number | null) {
   if (seconds === null || total === null || total <= 0) return "—";
-  const percent = 100 * seconds / total;
-  return percent > 0 && percent < 0.1 ? "<0.1%" : `${Number(percent.toFixed(1))}%`;
+  return formatPercent(100 * seconds / total);
 }
 
 function Swatch({ color }: { color: string }) {
@@ -69,10 +77,13 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
       ...row,
       seconds: seconds === null || row.coverage === "unavailable" ? null : row.share_seconds,
     }));
-    return { ...group, coverage, seconds, stages };
+    return { ...group, coverage, seconds, stages, average: perItem(seconds, coverage, time.items) };
   });
   const total = time.coverage === "unavailable" ? null : time.total_seconds;
   const remainder = { ...REMAINDER, seconds: total === null ? null : time.unaccounted_seconds, coverage: "full" as const };
+  // #1845: why the unaccounted time is unaccounted (#1564), largest first. Never a stage: no bar, share or average.
+  const reasons = total === null ? [] : Object.entries(time.unaccounted_by_reason ?? {})
+    .sort(([a, x], [b, y]) => y - x || a.localeCompare(b));
   const segments = [...groups, remainder];
   const plotted = segments.reduce((sum, segment) => sum + (segment.seconds ?? 0), 0);
   const exactTotal = time.coverage === "full" ? total : null;
@@ -84,12 +95,16 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
     <>
       {total !== null && <figure className="space-y-2">
         <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
-          {segments.map(({ label, color, seconds, coverage }) => (
-            <li key={label}><Swatch color={color} /><strong>{label}</strong> {timeLabel(seconds, coverage)}
-              {exactTotal !== null && exactTotal > 0 && coverage === "full" && seconds !== null
-                && <span className="text-muted-foreground"> · {share(seconds, exactTotal)}</span>}
-            </li>
-          ))}
+          {segments.map(({ label, color, seconds, coverage }) => {
+            const average = perItem(seconds, coverage, time.items);
+            return (
+              <li key={label}><Swatch color={color} /><strong>{label}</strong> {timeLabel(seconds, coverage)}
+                {exactTotal !== null && exactTotal > 0 && coverage === "full" && seconds !== null
+                  && <span className="text-muted-foreground"> · {share(seconds, exactTotal)}</span>}
+                {average && <span className="text-muted-foreground"> · {average}</span>}
+              </li>
+            );
+          })}
         </ul>
         {total > 0 && plotted > 0 && (
           <div role="img" aria-label="Recorded item time by group" className="flex h-3 overflow-hidden rounded bg-muted">
@@ -103,7 +118,7 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
         )}
       </figure>}
       <table className="w-full table-fixed text-sm [&_td]:align-top [&_th]:align-top">
-        <caption className="pb-2 text-left text-xs text-muted-foreground">Stage bars share one scale across groups.</caption>
+        <caption className="pb-2 text-left text-xs text-muted-foreground">Times are summed across items. Stage bars share one scale across groups.</caption>
         <thead>
           <tr className="border-b text-xs text-muted-foreground">
             <th scope="col" className="w-[34%] pb-2 pr-2 text-left sm:w-[23%]">Stage</th>
@@ -114,11 +129,13 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
             <th scope="col" className="w-[23%] pb-2 text-right wrap-anywhere sm:w-[10%]">Attempts</th>
           </tr>
         </thead>
-        {groups.map(({ key, label, color, seconds, coverage, stages }) => (
+        {groups.map(({ key, label, color, seconds, coverage, stages, average }) => (
           <tbody key={key}>
             <tr className="bg-muted/50">
               <th scope="rowgroup" colSpan={6} className="px-2 py-1.5 text-left">
-                <Swatch color={color} />{label}<span className="ml-2 font-normal text-muted-foreground">{timeLabel(seconds, coverage)}</span>
+                <Swatch color={color} />{label}<span className="ml-2 font-normal text-muted-foreground">
+                  {timeLabel(seconds, coverage)}{average && ` · ${average}`}
+                </span>
               </th>
             </tr>
             {stages.map((row) => (
@@ -151,6 +168,16 @@ function TimeBreakdown({ time, labels }: { time: SnapshotTimeWent; labels?: Acto
             <td className="hidden py-1.5 pr-2 text-right tabular-nums sm:table-cell">{share(remainder.seconds, exactTotal)}</td>
             <td className="py-1.5 text-right">—</td>
           </tr>
+          {reasons.map(([reason, seconds]) => (
+            <tr key={reason} className="text-xs text-muted-foreground">
+              <th scope="row" className="py-1 pl-4 pr-2 text-left font-normal wrap-anywhere">{sentence(reason)}</th>
+              <td className="hidden sm:table-cell" />
+              <td />
+              <td className="py-1 pr-2 text-right tabular-nums">{duration(seconds)}</td>
+              <td className="hidden sm:table-cell" />
+              <td />
+            </tr>
+          ))}
         </tfoot>
       </table>
     </>
@@ -162,14 +189,12 @@ export function CampaignTimeWent({ time, labels }: { time?: SnapshotTimeWent | n
   const total = time?.total_seconds;
   const known = total != null && time?.coverage !== "unavailable";
   return (
-    <section aria-labelledby={heading} className="min-w-0 space-y-3 rounded-lg border bg-card p-3 sm:p-4">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h3 id={heading} className="text-lg font-semibold">Where the time went</h3>
-        <Link className={`text-sm ${anchor}`} to="/insights/audit">Audit log</Link>
-      </div>
+    <Section id={heading} title="Where the time went" summary={<Link className={anchor} to="/insights/audit">Audit log</Link>}>
       {known && time ? (
         <p className="text-sm text-muted-foreground">
-          {time.items} {time.items === 1 ? "item" : "items"} · {time.attempts} {time.attempts === 1 ? "attempt" : "attempts"} · {duration(total)} of recorded item time
+          {duration(total)} of recorded item time, summed across {time.items} {time.items === 1 ? "item" : "items"}
+          {time.items > 0 && ` · ${duration(total / time.items)} per item on average`}
+          {" · "}{time.attempts} {time.attempts === 1 ? "attempt" : "attempts"}
         </p>
       ) : (
         <p className="text-sm text-muted-foreground">Unknown · {time ? "no item time was recorded" : "the snapshot has no item time breakdown"}.</p>
@@ -189,6 +214,6 @@ export function CampaignTimeWent({ time, labels }: { time?: SnapshotTimeWent | n
             : `Review asked for changes ${time.changes_required} ${time.changes_required === 1 ? "time" : "times"} in ${time.attempts} ${time.attempts === 1 ? "attempt" : "attempts"}.`}
         </p>
       )}
-    </section>
+    </Section>
   );
 }

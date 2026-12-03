@@ -1,8 +1,10 @@
 """Pydantic schemas for API models."""
 from datetime import datetime
 from typing import Annotated, Any, Dict, List, Literal, Optional, get_args
+from urllib.parse import urlsplit
 from pydantic import AfterValidator, BaseModel as PydanticBaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from app.models.api_model import ApiModel as BaseModel, naive_utc_confirmation
+from app.models.repository_test_suites import RepositoryTestSuite, RepositoryTestSuites
 from app.config import settings
 from mcp_shim.work_remaining_protocol import public_generation
 
@@ -2141,7 +2143,73 @@ class GithubScopeAmendmentCreate(GithubContinuationProposalCreate):
     withdrawn_paths: List[str] = Field(default_factory=list, max_length=64)
 
 
-class GithubRevisionReviewCreate(BaseModel):
+DEFAULT_REVIEW_CAUSES = (
+    "acceptance not met",
+    "missing or wrong test",
+    "wrong result or data",
+    "unsafe change (security, data loss)",
+    "regression from a later commit",
+    "plan or scope incomplete",
+    "claim the code does not support",
+    "other",
+)
+
+
+def _review_cause_name(value: str) -> str:
+    if any(ord(char) < 32 or ord(char) == 127 for char in value) or not value.strip():
+        raise ValueError("A review cause must be a nonempty single line.")
+    return value.strip()
+
+
+def _distinct_review_causes(values: list[str]) -> list[str]:
+    if len({value.casefold() for value in values}) != len(values):
+        raise ValueError("Review causes must be distinct.")
+    return values
+
+
+ReviewCauseName = Annotated[str, Field(min_length=1, max_length=120), AfterValidator(_review_cause_name)]
+ReviewCauseList = Annotated[list[ReviewCauseName], Field(min_length=1, max_length=32),
+                           AfterValidator(_distinct_review_causes)]
+
+
+class GithubReviewCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_kind: Literal["head", "revision"]
+    review_id: int = Field(gt=0)
+    regression_test: str | None = Field(default=None, max_length=400)
+
+    @field_validator("regression_test")
+    @classmethod
+    def _repository_relative(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        path, separator, test = value.strip().partition("::")
+        if (any(ord(char) < 32 or ord(char) == 127 for char in value) or "\\" in path or ":" in path
+                or any(part.lower() in {"", ".", "..", ".git"} for part in path.split("/"))
+                or separator and not test.strip()):
+            raise ValueError("Use a repository-relative regression test path.")
+        return value.strip()
+
+
+class GithubReviewCauseRequest(BaseModel):
+    cause: ReviewCauseName | None = None
+    corrections: list[GithubReviewCorrection] = Field(default_factory=list, max_length=32)
+
+
+class GithubReviewCauseResponse(BaseModel):
+    cause: str | None = None
+    cause_options: list[str] | None = None
+    corrected_head_sha: str | None = None
+    regression_test: str | None = None
+
+    @computed_field
+    @property
+    def cause_label(self) -> str:
+        return self.cause or "cause not recorded"
+
+
+class GithubRevisionReviewCreate(GithubReviewCauseRequest):
     dispatch_nonce: str = Field(min_length=1)
     revision: int = Field(ge=1)
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
@@ -2150,7 +2218,7 @@ class GithubRevisionReviewCreate(BaseModel):
     verdict: str = Field(default="changes_required", pattern=r"^(changes_required|accepted)$")
 
 
-class GithubHeadReviewCreate(BaseModel):
+class GithubHeadReviewCreate(GithubReviewCauseRequest):
     """An explicit reviewer verdict for the exact current head of a work item's PR; the verdict has no default."""
 
     dispatch_nonce: str = Field(min_length=1)
@@ -2172,6 +2240,12 @@ class InitialPathComparison(BaseModel):
     note: str | None
 
 
+class GithubBlockingReview(GithubReviewCauseResponse):
+    review_id: int
+    review_kind: Literal["head", "revision"]
+    head_sha: str
+
+
 class GithubReviewBindingResponse(BaseModel):
     """Current reviewer binding and optional first-plan comparison. Never a lease token."""
     work_item_id: int
@@ -2179,9 +2253,11 @@ class GithubReviewBindingResponse(BaseModel):
     dispatch_nonce: str
     active_scope_revision: int
     initial_path_comparison: InitialPathComparison | None = Field(default=None, exclude_if=lambda value: value is None)
+    review_causes: list[str] = Field(default_factory=lambda: list(DEFAULT_REVIEW_CAUSES))
+    blocking_reviews: list[GithubBlockingReview] = Field(default_factory=list)
 
 
-class GithubHeadReviewResponse(BaseModel):
+class GithubHeadReviewResponse(GithubReviewCauseResponse):
     id: int
     work_item_id: int
     pr_number: int
@@ -2205,7 +2281,7 @@ class GithubSubmittedRevisionEnd(GithubRevisionReviewWithdraw):
     reason: str = Field(min_length=1, max_length=12000)
 
 
-class GithubRevisionReviewResponse(BaseModel):
+class GithubRevisionReviewResponse(GithubReviewCauseResponse):
     id: int
     work_item_id: int
     revision_id: int
@@ -2756,6 +2832,7 @@ class SetupPreflightRequest(BaseModel):
     design_label: str = Field(min_length=1, max_length=100)
     dispatch_auth_mode: Literal["token", "github_app"]
     base_ref: str = Field(default="origin/HEAD", min_length=1, max_length=255)
+    include_suite_suggestions: bool = False
 
 
 class SetupPreflightCheck(BaseModel):
@@ -2769,6 +2846,7 @@ class SetupPreflightResponse(BaseModel):
     observed_at: datetime
     checked_at: datetime
     checks: Dict[str, SetupPreflightCheck]
+    test_suite_suggestions: list[RepositoryTestSuite] = Field(default_factory=list)
     # Allowlisted configuration key names mapped to boolean presence only.
     # Never include values, key-file paths, hashes, or raw environment output.
     configuration_presence: Dict[str, bool] = Field(default_factory=dict)
@@ -2882,7 +2960,11 @@ class CampaignAskView(BaseModel):
     role: Literal["leader", "supervisor", "verifier"]
     agent_key: str
     agent_label: str
-    status: Literal["open", "answered"]
+    # "superseded": the request was closed without a reply, by the finish or by the freeze. A reply that came later
+    # is still in `reply`, but the request stays closed.
+    status: Literal["open", "answered", "superseded"]
+    kind: Literal["director", "finish"] = "director"  # a finish request is one of the campaign's finish run
+    role_question: str | None = None  # the standard question that the request stored for the role; None for an older format
     director_question: str | None
     created_at: datetime
     referenced_version_id: int
@@ -2953,6 +3035,18 @@ _VerifierRole = Annotated[str, AfterValidator(_normalize_verifier_role), Field(m
 _VerifierRoles = Annotated[list[_VerifierRole], Field(max_length=32), AfterValidator(lambda roles: sorted(set(roles)))]
 
 
+def _validate_size_exclusion_globs(values: list[str]) -> list[str]:
+    globs = [value.strip() for value in values]
+    if any(not glob or len(glob) > 255 or "\\" in glob or ":" in glob or glob.startswith("!")
+           or any(ord(char) < 32 or ord(char) == 127 for char in glob)
+           or any(part in {"", ".", ".."} for part in glob.split("/")) for glob in globs):
+        raise ValueError("Use relative exclusion globs without path traversal.")
+    return list(dict.fromkeys(globs))
+
+
+_SizeExclusionGlobs = Annotated[list[str], Field(max_length=32), AfterValidator(_validate_size_exclusion_globs)]
+
+
 class TeamGithubScopeSafetyBounds(BaseModel):
     continuation_allowed_reasons: _ContinuationReasons | None = None
     verifier_roles: _VerifierRoles | None = None
@@ -2962,12 +3056,100 @@ class TeamGithubScopeSafetyBounds(BaseModel):
     max_companion_paths: _ScopeCompanionPaths = 32
 
 
+class CampaignDesignEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    kind: Literal["screenshot", "output"]
+    url: str = Field(min_length=1, max_length=2048)
+    viewport: int | None = Field(default=None, gt=0)
+
+    @field_validator("url")
+    @classmethod
+    def validate_evidence_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or any(char.isspace() for char in value)):
+            raise ValueError("Evidence must be a stable HTTPS link without credentials or query values")
+        return value
+
+    @model_validator(mode="after")
+    def validate_viewport(self):
+        if (self.kind == "screenshot") != (self.viewport is not None):
+            raise ValueError("Screenshot evidence has a viewport and output evidence has none")
+        return self
+
+
+class CampaignDesignDifference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    element: str = Field(min_length=1, max_length=160)
+    kind: Literal["differs", "missing"]
+    severity: Literal["minor", "major", "blocking"]
+    detail: str = Field(min_length=1, max_length=2000)
+
+
+class CampaignDesignVerdict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    verdict: Literal["matches", "differs", "missing"]
+    run_notes: str = Field(min_length=1, max_length=2000)
+    evidence: list[CampaignDesignEvidence] = Field(min_length=1)
+    findings: list[CampaignDesignDifference] = Field(default_factory=list, max_length=50)
+
+    @model_validator(mode="after")
+    def validate_findings(self):
+        if bool(self.findings) != (self.verdict != "matches"):
+            raise ValueError("Differences and missing elements require explicit findings")
+        if self.findings and self.verdict not in {finding.kind for finding in self.findings}:
+            raise ValueError("The verdict must agree with at least one finding")
+        return self
+
+
+class CampaignDesignAcceptance(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class CampaignDesignDeliveryAcceptanceRequest(CampaignDesignAcceptance):
+    feature_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class GithubDesignReviewSettings(BaseModel):
+    """Repository-owned reference rules and preview instructions."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    reference_heading: str = Field(default="Design", min_length=1, max_length=128)
+    reference_label: str | None = Field(default=None, max_length=50)
+    preview_command: str | None = Field(default=None, max_length=4096)
+    seed_command: str | None = Field(default=None, max_length=4096)
+    viewports: list[Annotated[int, Field(strict=True, gt=0)]] = Field(default_factory=lambda: [1440, 390])
+
+    @field_validator("reference_heading")
+    @classmethod
+    def single_line_heading(cls, value: str) -> str:
+        if len(value.splitlines()) != 1:
+            raise ValueError("Reference heading must be a single line")
+        return value
+
+    @field_validator("reference_label", "preview_command", "seed_command", mode="before")
+    @classmethod
+    def blank_optional_value(cls, value: Any) -> Any:
+        return (value.strip() or None) if isinstance(value, str) else value
+
+
 class TeamGithubScopeCreate(BaseModel):
     repo_owner: str
     repo_name: str
     repo_path: str
+    test_suites: RepositoryTestSuites = Field(default_factory=list)
+    review_causes: ReviewCauseList | None = None
+    size_exclusion_globs: _SizeExclusionGlobs = Field(default_factory=list)
     dispatch_label: str = "albiex-synth-city-ready"
     design_label: str = "albiex-synth-city-design"
+    design_review: GithubDesignReviewSettings = Field(default_factory=GithubDesignReviewSettings)
     merge_policy: Literal["human", "auto"] = "human"
     review_hold_label: Optional[str] = None
     max_approval_rounds: _PositiveScopeCount = 3
@@ -2996,8 +3178,12 @@ class TeamGithubScopeUpdate(BaseModel):
     repo_owner: Optional[str] = None
     repo_name: Optional[str] = None
     repo_path: Optional[str] = None
+    test_suites: RepositoryTestSuites = Field(default_factory=list)
+    review_causes: ReviewCauseList | None = None
+    size_exclusion_globs: _SizeExclusionGlobs = Field(default_factory=list)
     dispatch_label: Optional[str] = None
     design_label: Optional[str] = None
+    design_review: GithubDesignReviewSettings | None = None
     merge_policy: Optional[Literal["human", "auto"]] = None
     review_hold_label: Optional[str] = None
     max_approval_rounds: _PositiveScopeCount | None = None
@@ -3072,8 +3258,12 @@ class TeamGithubScopeResponse(TeamGithubScopeSafetyBounds):
     repo_owner: str
     repo_name: str
     repo_path: str
+    test_suites: RepositoryTestSuites = Field(default_factory=list)
+    review_causes: list[str] = Field(default_factory=lambda: list(DEFAULT_REVIEW_CAUSES))
+    size_exclusion_globs: _SizeExclusionGlobs = Field(default_factory=list)
     dispatch_label: str
     design_label: str
+    design_review: GithubDesignReviewSettings = Field(default_factory=GithubDesignReviewSettings)
     merge_policy: str
     review_hold_label: Optional[str] = None
     delivery_policy: FactoryDeliveryPolicy = Field(default_factory=FactoryDeliveryPolicy)
@@ -3265,6 +3455,50 @@ class IssueDifficultyProvenance(BaseModel):
     actor_reference: str | None
 
 
+_DispositionIssue = Annotated[int, Field(strict=True, gt=0, le=2**31 - 1)]
+
+
+class SplitWorkItemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["split"]
+    part_issue_numbers: list[_DispositionIssue] = Field(min_length=2, max_length=32)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class WaitWorkItemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["waiting"]
+    dependency_issue_number: _DispositionIssue
+    reason: str = Field(min_length=1, max_length=500)
+
+
+WorkItemDispositionRequest = Annotated[
+    SplitWorkItemRequest | WaitWorkItemRequest, Field(discriminator="kind")]
+
+
+class SplitWorkItemDisplay(BaseModel):
+    kind: Literal["split"] = "split"
+    part_issue_numbers: list[_DispositionIssue]
+    merged_count: int
+    total_count: int
+    ready_to_end: bool
+
+
+class WaitingWorkItemDisplay(BaseModel):
+    kind: Literal["waiting"] = "waiting"
+    dependency_issue_number: _DispositionIssue
+
+
+WorkItemDisplayState = Annotated[SplitWorkItemDisplay | WaitingWorkItemDisplay, Field(discriminator="kind")]
+
+
+class WorkItemDispositionResult(BaseModel):
+    display_state: WorkItemDisplayState
+    audit_event_id: int
+
+
 class GithubWorkItemResponse(BaseModel):
     id: int
     scope_id: int
@@ -3278,6 +3512,7 @@ class GithubWorkItemResponse(BaseModel):
     github_updated_at: datetime
     issue_type: str
     dispatch_status: str
+    display_state: WorkItemDisplayState | None = Field(default=None, exclude_if=lambda value: value is None)
     difficulty_provenance: IssueDifficultyProvenance | None = Field(default=None, exclude_if=lambda value: value is None)
     pending_reason: Optional[str] = None
     workspace_wait_reason: str | None = None

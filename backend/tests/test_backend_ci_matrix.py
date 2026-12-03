@@ -34,6 +34,7 @@ def _steps_text(job: dict) -> str:
     return "\n".join(str(step.get("run", "")) + str(step.get("with", "")) for step in job["steps"])
 
 
+@pytest.mark.invariant
 def test_the_shard_matrix_lists_every_shard_and_matches_the_count_the_commands_use():
     workflow = _workflow()
     count = int(workflow["env"]["BACKEND_SHARDS"])
@@ -46,6 +47,7 @@ def test_the_shard_matrix_lists_every_shard_and_matches_the_count_the_commands_u
     assert "--shards ${{ env.BACKEND_SHARDS }}" in _steps_text(_gate())
 
 
+@pytest.mark.invariant
 def test_only_the_gate_carries_the_required_name_and_the_shards_are_not_required():
     jobs = _jobs()
     names = [job.get("name") for job in jobs.values()]
@@ -54,6 +56,7 @@ def test_only_the_gate_carries_the_required_name_and_the_shards_are_not_required
     assert _gate() == jobs["backend-gate"]
 
 
+@pytest.mark.invariant
 def test_the_gate_depends_on_the_shards_runs_always_and_fails_first_on_a_bad_shard_result():
     gate = _gate()
     assert gate["needs"] in ("backend", ["backend"])
@@ -67,12 +70,14 @@ def _first_step_exit_code(result: str) -> int:
     return subprocess.run(["bash", "-e", "-c", run], env={**os.environ, "SHARDS_RESULT": result}).returncode
 
 
+@pytest.mark.invariant
 def test_the_gate_cannot_pass_on_a_failed_cancelled_or_skipped_shard():
     assert _first_step_exit_code("success") == 0
     for result in ("failure", "cancelled", "skipped", ""):
         assert _first_step_exit_code(result) != 0, result
 
 
+@pytest.mark.invariant
 def test_the_gate_proves_the_partition_and_keeps_the_fixtures_check():
     text = _steps_text(_gate())
     assert "scripts/ci/backend_shard_identities.py" in text
@@ -89,6 +94,7 @@ def test_the_gate_proves_the_partition_and_keeps_the_fixtures_check():
     assert names.index("Prove that the shards ran every test exactly once") < names.index("Check the active factory fixtures")
 
 
+@pytest.mark.invariant
 def test_each_shard_collects_then_runs_with_the_identity_plugin_and_keeps_its_artifact():
     shard = _jobs()["backend"]
     text = _steps_text(shard)
@@ -111,6 +117,7 @@ def _shard_run():
     return next(step for step in _jobs()["backend"]["steps"] if step.get("name") == "Run this shard of the backend suite")
 
 
+@pytest.mark.invariant
 def test_shard_records_the_real_exit_and_stops_on_pytest_harness_failure(tmp_path):
     step = _shard_run()
     assert not step.get("continue-on-error", False)
@@ -123,8 +130,7 @@ def test_shard_records_the_real_exit_and_stops_on_pytest_harness_failure(tmp_pat
         assert (tmp_path / "backend-shard-1-pytest-exit.txt").read_text(encoding="utf-8") == f"{code}\n"
 
 
-@pytest.fixture
-def local_shard_workflow(tmp_path):
+def _prepare_local_shard_workflow(tmp_path):
     backend = tmp_path / "backend"
     backend.mkdir()
     workflow = tmp_path / ".workflow-ci"
@@ -169,6 +175,11 @@ def local_shard_workflow(tmp_path):
     return backend, env
 
 
+@pytest.fixture
+def local_shard_workflow(tmp_path):
+    return _prepare_local_shard_workflow(tmp_path)
+
+
 def _run_local_shard(root, fixture, case, attempt):
     backend, env = fixture
     run = _shard_run()["run"].replace("${{ matrix.shard }}", "1")
@@ -193,14 +204,19 @@ def _run_local_gate(root, fixture):
     return subprocess.run(["bash", "-e", "-c", run], cwd=root, env=env, capture_output=True, text=True, timeout=60)
 
 
-@pytest.mark.parametrize(("case", "expected"), [("registered", 0), ("unmatched", 1), ("fixture", 1)])
-def test_producer_and_aggregate_agree_on_pytest_failures(tmp_path, local_shard_workflow, case, expected):
-    producer = _run_local_shard(tmp_path, local_shard_workflow, case, attempt=1)
-    assert producer.returncode == expected, producer.stdout + producer.stderr
-    gate = _run_local_gate(tmp_path, local_shard_workflow)
-    assert gate.returncode == expected, gate.stdout + gate.stderr
+@pytest.mark.invariant
+def test_producer_and_aggregate_agree_on_pytest_failures(tmp_path_factory):
+    cases = [("registered", 0), ("unmatched", 1), ("fixture", 1)]
+    for case, expected in cases:
+        tmp_path = tmp_path_factory.mktemp("shard-workflow")
+        workflow = _prepare_local_shard_workflow(tmp_path)
+        producer = _run_local_shard(tmp_path, workflow, case, attempt=1)
+        assert producer.returncode == expected, producer.stdout + producer.stderr
+        gate = _run_local_gate(tmp_path, workflow)
+        assert gate.returncode == expected, gate.stdout + gate.stderr
 
 
+@pytest.mark.invariant
 def test_a_failed_job_rerun_uses_the_newest_producer_result(tmp_path, local_shard_workflow):
     for attempt, (case, expected) in enumerate([("unmatched", 1), ("unmatched", 1), ("passing", 0)], start=1):
         producer = _run_local_shard(tmp_path, local_shard_workflow, case, attempt)
@@ -210,6 +226,7 @@ def test_a_failed_job_rerun_uses_the_newest_producer_result(tmp_path, local_shar
         assert f"shard 1: backend-test-timings-1-attempt-{attempt}" in gate.stdout
 
 
+@pytest.mark.invariant
 def test_no_job_adds_a_permission_and_the_real_sudo_job_is_unchanged():
     workflow = _workflow()
     assert workflow["permissions"] == {"contents": "read", "pull-requests": "read"}

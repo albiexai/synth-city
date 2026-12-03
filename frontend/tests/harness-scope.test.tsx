@@ -64,7 +64,7 @@ beforeEach(() => {
 })
 afterEach(() => cleanup())
 
-describe('global scope control', () => {
+describe('global scope control', () => { // invariant
   it('names the directory that the global scope reads, for the default agent user', async () => {
     serve(twoUsers)
     renderAt('/harnesses/claude-code/skills')
@@ -132,7 +132,7 @@ describe('global scope control', () => {
   })
 })
 
-describe('scope header', () => {
+describe('scope header', () => { // invariant
   it('sends the chosen user from a Harnesses page URL only', () => {
     window.history.replaceState({}, '', '/harnesses/claude-code/skills?scope_user=ctl')
     expect(scopeUserHeaders()).toEqual({ 'X-Harness-Scope-User': 'ctl' })
@@ -160,7 +160,7 @@ describe('scope header', () => {
   })
 })
 
-describe('page remount', () => {
+describe('page remount', () => { // invariant
   it('opens a page again, so it reads again, when the global user changes', async () => {
     serve(twoUsers)
     const mounts: string[] = []
@@ -181,7 +181,7 @@ describe('page remount', () => {
   })
 })
 
-describe('unscoped surfaces', () => {
+describe('unscoped surfaces', () => { // invariant
   it('keep only the project picker, with no agent user and no directory line', async () => {
     serve(twoUsers)
     render(
@@ -197,7 +197,7 @@ describe('unscoped surfaces', () => {
   })
 })
 
-describe('surface scope control', () => {
+describe('surface scope control', () => { // invariant
   it.each([
     ['claude-code', 'skills', true], ['claude-code', 'mcp', true], ['claude-code', 'summary', true],
     ['claude-code', 'backup', false], ['claude-code', 'plans', false], ['codex-cli', 'skills', false],
@@ -219,7 +219,7 @@ describe('surface scope control', () => {
   })
 })
 
-describe('tile counts', () => {
+describe('tile counts', () => { // invariant
   const PROJECT = '/work/p'
   function skillReads() {
     return vi.mocked(apiClient).mock.calls.filter(([endpoint]) => String(endpoint).startsWith('agents/skills')).map(([endpoint]) => String(endpoint))

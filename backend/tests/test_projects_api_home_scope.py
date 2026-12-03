@@ -38,6 +38,7 @@ async def client(tmp_path, monkeypatch):
     await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_discover_refuses_paths_outside_home(client):
     c, home, outside = client
@@ -56,6 +57,7 @@ async def test_discover_accepts_the_home_tree(client):
         assert str(home / "repo") in {p["path"] for p in response.json()["discovered"]}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_add_refuses_paths_outside_home(client):
     c, home, outside = client

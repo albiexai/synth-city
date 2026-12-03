@@ -222,6 +222,7 @@ def _assert_agent_refusal(label, response):
         assert response.json()["detail"] == "operator_token_required", label
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_arming_routes_refuse_anonymous_and_agent_but_accept_operator(
     client_and_db, tmp_path, operator_token_configured
@@ -241,6 +242,7 @@ async def test_operator_arming_routes_refuse_anonymous_and_agent_but_accept_oper
             assert operator.json()["merge_policy"] == "auto"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_workspace_reprobe_form_post_needs_operator(
     client_and_db, tmp_path, operator_token_configured
@@ -255,6 +257,7 @@ async def test_workspace_reprobe_form_post_needs_operator(
     assert response.json()["detail"] == "operator_token_required"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_retry_requires_current_bound_leader_or_operator(
     client_and_db, tmp_path, operator_token_configured, monkeypatch
@@ -370,6 +373,7 @@ async def test_retry_requires_current_bound_leader_or_operator(
     assert stale.status_code == 401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_team_launch_requires_director_and_agents_can_plan_without_overrides(
     client_and_db, operator_token_configured, monkeypatch
@@ -429,6 +433,7 @@ async def test_team_launch_requires_director_and_agents_can_plan_without_overrid
     assert unenforced.json()["detail"] == "authenticated_mcp_session_required"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_session_kill_requires_operator_before_termination(
     client_and_db, operator_token_configured, monkeypatch
@@ -454,6 +459,7 @@ async def test_session_kill_requires_operator_before_termination(
     assert killed == [("not-the-leader", False)]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_bridge_spawn_requires_authority_and_agent_cannot_supply_overrides(
     client_and_db, operator_token_configured, monkeypatch, tmp_path
@@ -502,6 +508,7 @@ async def test_bridge_spawn_requires_authority_and_agent_cannot_supply_overrides
     assert len(spawned) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_legacy_cc_bridge_cannot_spawn_or_kill_without_operator(
     client_and_db, operator_token_configured, monkeypatch, tmp_path
@@ -541,22 +548,23 @@ async def test_legacy_cc_bridge_cannot_spawn_or_kill_without_operator(
     assert len(killed) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("header", [None, "", "anything-at-all"])
 async def test_unconfigured_install_refuses_with_503_whatever_the_header(
-    client_and_db, tmp_path, operator_token_unconfigured, header
+    client_and_db, tmp_path, operator_token_unconfigured
 ):
     """An empty configured secret refuses even absent and empty headers."""
     client, maker = client_and_db
     scope_id, workspace_id, item_id = await _leased_scope_and_workspace(maker, tmp_path)
-    headers = {} if header is None else {"X-Synth-City-Operator-Token": header}
-
+    header_cases = ({}, {"X-Synth-City-Operator-Token": ""}, {"X-Synth-City-Operator-Token": "anything-at-all"})
     for label, method, url, body in _routes(scope_id, workspace_id, item_id):
-        response = await _call(client, method, url, body, headers)
-        assert response.status_code == 503, f"{label}: {response.status_code} {response.text}"
-        assert response.json()["detail"] == "operator_token_unconfigured", label
+        for headers in header_cases:
+            response = await _call(client, method, url, body, headers)
+            assert response.status_code == 503, label
+            assert response.json()["detail"] == "operator_token_unconfigured", label
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_no_header_is_required_and_a_wrong_one_is_invalid(
     client_and_db, tmp_path, operator_token_configured
@@ -575,30 +583,29 @@ async def test_no_header_is_required_and_a_wrong_one_is_invalid(
         assert wrong.json()["detail"] == "operator_token_invalid", label
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "token,why",
-    [
-        (OPERATOR_TOKEN[:-1], "a prefix of the real token"),
-        (OPERATOR_TOKEN + "X", "the real token plus a trailing byte"),
-        (OPERATOR_TOKEN.upper(), "the real token in the wrong case"),
-    ],
-)
 async def test_near_miss_tokens_are_invalid(
-    client_and_db, tmp_path, operator_token_configured, token, why
+    client_and_db, tmp_path, operator_token_configured
 ):
     """Reject the values a prefix, containment, or truncating check would accept."""
     client, maker = client_and_db
     scope_id, workspace_id, item_id = await _leased_scope_and_workspace(maker, tmp_path)
-
+    near_misses = (
+        (OPERATOR_TOKEN[:-1], "a prefix of the real token"),
+        (OPERATOR_TOKEN + "X", "the real token plus a trailing byte"),
+        (OPERATOR_TOKEN.upper(), "the real token in the wrong case"),
+    )
     for label, method, url, body in _routes(scope_id, workspace_id, item_id):
-        response = await _call(
-            client, method, url, body, {"X-Synth-City-Operator-Token": token}
-        )
-        assert response.status_code == 401, f"{label}: {why} was accepted"
-        assert response.json()["detail"] == "operator_token_invalid", label
+        for token, why in near_misses:
+            response = await _call(
+                client, method, url, body, {"X-Synth-City-Operator-Token": token}
+            )
+            assert response.status_code == 401, f"{label}: {why} was accepted"
+            assert response.json()["detail"] == "operator_token_invalid", label
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_non_ascii_header_is_refused_rather_than_crashing(
     client_and_db, tmp_path, operator_token_configured
@@ -614,6 +621,7 @@ async def test_a_non_ascii_header_is_refused_rather_than_crashing(
         assert response.json()["detail"] == "operator_token_invalid", label
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_agent_session_token_does_not_admit_an_operator_route(
     client_and_db, tmp_path, operator_token_configured
@@ -629,6 +637,7 @@ async def test_an_agent_session_token_does_not_admit_an_operator_route(
         _assert_agent_refusal(label, response)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_self_minted_external_actor_token_does_not_admit_an_operator_route(
     client_and_db, tmp_path, operator_token_configured
@@ -656,6 +665,7 @@ async def test_a_self_minted_external_actor_token_does_not_admit_an_operator_rou
         assert as_operator.json()["detail"] == "operator_token_invalid", label
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_configured_operator_token_is_accepted(
     client_and_db, tmp_path, operator_token_configured, monkeypatch
@@ -706,6 +716,7 @@ async def test_the_configured_operator_token_is_accepted(
     assert abandoned.json()["detail"]["block_code"] == "work_item_not_abandonable"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_credential_is_checked_before_the_scope_is_looked_up(
     client_and_db, tmp_path, operator_token_configured

@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 
+@pytest.mark.invariant
 def test_supervisor_checkin_fails_closed_without_actor_credential(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     monkeypatch.delenv("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN", raising=False)
@@ -14,6 +15,7 @@ def test_supervisor_checkin_fails_closed_without_actor_credential(monkeypatch):
         "ok": False, "error": {"code": "supervisor_actor_credential_missing"}}
 
 
+@pytest.mark.invariant
 def test_supervisor_checkin_sends_only_actor_authentication(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     monkeypatch.setenv("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN", "synthetic-private-actor-token")
@@ -31,6 +33,7 @@ def test_supervisor_checkin_sends_only_actor_authentication(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["http", "timeout"])
+@pytest.mark.invariant
 def test_supervisor_transport_never_returns_error_prose(monkeypatch, mode):
     import mcp_shim.agent_mail_server as shim
     secret = "synthetic-private-actor-token"
@@ -47,6 +50,7 @@ def test_supervisor_transport_never_returns_error_prose(monkeypatch, mode):
         assert result["outcome"] == "unknown"
 
 
+@pytest.mark.invariant
 def test_member_message_transport_can_use_the_current_supervisor_address(monkeypatch):
     import mcp_shim.agent_mail_server as shim
     sent = []

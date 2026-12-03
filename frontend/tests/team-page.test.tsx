@@ -99,7 +99,7 @@ function open(path = '/teams/1?tab=roster') {
   )
 }
 
-describe('shared OS user warning', () => {
+describe('shared OS user warning', () => { // invariant
   it.each(['shared', 'separate', 'unknown'] as const)('uses existing evidence on Teams and in the key prompt (%s)', async (mode) => {
     const installationSearch = mode === 'unknown' ? undefined : {
       controller_user: 'controller', agent_user: mode === 'shared' ? null : 'agent', path: '',
@@ -135,40 +135,43 @@ describe('shared OS user warning', () => {
   })
 })
 
-describe('header', () => {
-  it('shows the name, state, description, Leader, supervisor, repositories and work first', async () => {
-    open()
-    const header = await screen.findByRole('banner', { name: 'Team: major-release-v3' })
-    expect(within(header).getByRole('heading', { level: 2, name: 'major-release-v3' })).toBeInTheDocument()
-    expect(within(header).getByText('Paused')).toBeInTheDocument()
-    expect(within(header).getByText('Release Deck v3.0.0 and its website.')).toBeInTheDocument()
-    expect(within(header).getByText('R1 Leader')).toBeInTheDocument()
-    await within(header).findByText('Healthy')
-    expect(within(header).getByRole('link', { name: 'Manage ›' })).toHaveAttribute('href', '/repositories')
-    await waitFor(() => expect(within(header).getByText(/2 items, 0 active/)).toBeInTheDocument())
-    expect(within(header).getByRole('link', { name: 'View in Work ›' })).toHaveAttribute('href', '/work?team_id=1')
-    expect(within(header).getByRole('button', { name: 'Plan launch' })).toBeEnabled()
-    expect(within(header).getByRole('button', { name: 'Turn on autonomy' })).toBeInTheDocument()
-  })
-
-  it('has no counter tiles and the new subtitle', async () => {
-    open()
-    await screen.findByRole('banner', { name: /Team:/ })
-    expect(screen.getByText('Teams of agents that work on your repositories.')).toBeInTheDocument()
-    for (const word of ['Slots', 'Enabled']) expect(screen.queryByText(word, { exact: true })).not.toBeInTheDocument()
-  })
-
-  it('shows the Progress row of this team below the members and above the team status', async () => {
-    open()
-    const header = await screen.findByRole('banner', { name: /Team:/ })
-    const members = screen.getByRole('heading', { name: /^Members/ })
-    const progress = await screen.findByRole('heading', { name: /^Progress/ })
-    const status = screen.getByText('Team status')
-    const before = (a: Node, b: Node) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
-    expect(before(header, members)).toBe(true)
-    expect(before(members, progress)).toBe(true)
-    expect(before(progress, status)).toBe(true)
-    expect(screen.getByRole('img', { name: /2 done, 1 under way, 1 still to do, backlog known/ })).toBeInTheDocument()
+describe('header', () => { // invariant
+  it('shows the name, state, Leader, supervisor and work first, has no counter tiles, orders Progress below the members, and keeps the team status behind a closed disclosure', async () => {
+    {
+      open()
+      const header = await screen.findByRole('banner', { name: 'Team: major-release-v3' })
+      expect(within(header).getByRole('heading', { level: 2, name: 'major-release-v3' })).toBeInTheDocument()
+      expect(within(header).getByText('Paused')).toBeInTheDocument()
+      expect(within(header).getByText('Release Deck v3.0.0 and its website.')).toBeInTheDocument()
+      expect(within(header).getByText('R1 Leader')).toBeInTheDocument()
+      await within(header).findByText('Healthy')
+      expect(within(header).getByRole('link', { name: 'Manage ›' })).toHaveAttribute('href', '/repositories')
+      await waitFor(() => expect(within(header).getByText(/2 items, 0 active/)).toBeInTheDocument())
+      expect(within(header).getByRole('link', { name: 'View in Work ›' })).toHaveAttribute('href', '/work?team_id=1')
+      expect(within(header).getByRole('button', { name: 'Plan launch' })).toBeEnabled()
+      expect(within(header).getByRole('button', { name: 'Turn on autonomy' })).toBeInTheDocument()
+    }
+    {
+      await screen.findByRole('banner', { name: /Team:/ })
+      expect(screen.getByText('Teams of agents that work on your repositories.')).toBeInTheDocument()
+      for (const word of ['Slots', 'Enabled']) expect(screen.queryByText(word, { exact: true })).not.toBeInTheDocument()
+    }
+    {
+      const header = await screen.findByRole('banner', { name: /Team:/ })
+      const members = screen.getByRole('heading', { name: /^Members/ })
+      const progress = await screen.findByRole('heading', { name: /^Progress/ })
+      const status = screen.getByText('Team status')
+      const before = (a: Node, b: Node) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+      expect(before(header, members)).toBe(true)
+      expect(before(members, progress)).toBe(true)
+      expect(before(progress, status)).toBe(true)
+      expect(screen.getByRole('img', { name: /2 done, 1 under way, 1 still to do, backlog known/ })).toBeInTheDocument()
+    }
+    {
+      const status = (await screen.findByText('Team status')).closest('details')!
+      expect(status).not.toHaveAttribute('open')
+      expect(within(status).getByRole('region', { name: 'Team summary' }).closest('details')).toBe(status)
+    }
   })
 
   it('opens the Autonomy tab at the existing switch, and moves no switch into the header', async () => {
@@ -180,39 +183,35 @@ describe('header', () => {
     await waitFor(() => expect(toggle).toHaveFocus())
     expect(screen.getAllByRole('switch')).toHaveLength(1)
   })
-
-  it('keeps the team status behind a closed disclosure', async () => {
-    open()
-    const status = (await screen.findByText('Team status')).closest('details')!
-    expect(status).not.toHaveAttribute('open')
-    expect(within(status).getByRole('region', { name: 'Team summary' }).closest('details')).toBe(status)
-  })
 })
 
-describe('Edit team', () => {
-  it('shows no editable team field until Edit team is selected', async () => {
-    const user = userEvent.setup()
-    open()
-    await screen.findByRole('banner', { name: /Team:/ })
-    expect(screen.queryByLabelText('Name')).not.toBeInTheDocument()
-    expect(screen.queryByLabelText('Description')).not.toBeInTheDocument()
-    for (const name of ['Save', 'Duplicate']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Edit team' }))
-    const dialog = within(await screen.findByRole('region', { name: 'Edit team' }))
-    expect(dialog.getByLabelText('Name')).toHaveValue('major-release-v3')
-    expect(dialog.getByLabelText('Description')).toHaveValue('Release Deck v3.0.0 and its website.')
-    for (const name of ['Save', 'Duplicate', 'Delete']) expect(dialog.getByRole('button', { name })).toBeInTheDocument()
-  })
+describe('Edit team', () => { // invariant
+  it('shows no editable team field until Edit team is selected, and opens in the page, not in a dialog', async () => {
+    {
+      const user = userEvent.setup()
+      open()
+      await screen.findByRole('banner', { name: /Team:/ })
+      expect(screen.queryByLabelText('Name')).not.toBeInTheDocument()
+      expect(screen.queryByLabelText('Description')).not.toBeInTheDocument()
+      for (const name of ['Save', 'Duplicate']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: 'Edit team' }))
+      const dialog = within(await screen.findByRole('region', { name: 'Edit team' }))
+      expect(dialog.getByLabelText('Name')).toHaveValue('major-release-v3')
+      expect(dialog.getByLabelText('Description')).toHaveValue('Release Deck v3.0.0 and its website.')
+      for (const name of ['Save', 'Duplicate', 'Delete']) expect(dialog.getByRole('button', { name })).toBeInTheDocument()
+    }
+    cleanup()
 
-  it('opens in the page, not in a dialog, so the fields are part of the main area', async () => {
-    const user = userEvent.setup()
-    open()
-    await user.click(await screen.findByRole('button', { name: 'Edit team' }))
-    const panel = await screen.findByRole('region', { name: 'Edit team' })
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-    expect(within(panel).getByLabelText('Name')).toHaveFocus()
-    await user.keyboard('{Escape}')
-    expect(screen.queryByRole('region', { name: 'Edit team' })).not.toBeInTheDocument()
+    {
+      const user = userEvent.setup()
+      open()
+      await user.click(await screen.findByRole('button', { name: 'Edit team' }))
+      const panel = await screen.findByRole('region', { name: 'Edit team' })
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(within(panel).getByLabelText('Name')).toHaveFocus()
+      await user.keyboard('{Escape}')
+      expect(screen.queryByRole('region', { name: 'Edit team' })).not.toBeInTheDocument()
+    }
   })
 
   it('saves with the same request as before and closes', async () => {
@@ -257,31 +256,31 @@ describe('Edit team', () => {
   })
 })
 
-describe('members', () => {
-  it('lists every member as a compact row, with no charter or folder until a row is expanded', async () => {
-    open()
-    const rows = await screen.findAllByRole('listitem')
-    const members = rows.filter((row) => within(row).queryByRole('button', { name: /^Details for / }))
-    expect(members).toHaveLength(4)
-    expect(screen.getByRole('heading', { name: /^Members/ })).toHaveTextContent('4')
-    expect(screen.queryByText('Coordinate the release across repositories.')).not.toBeInTheDocument()
-    expect(screen.queryByText('/work/R1 Leader')).not.toBeInTheDocument()
-    const leader = members[0]
-    expect(leader).toHaveTextContent('R1 Leader')
-    expect(leader).toHaveTextContent('Leader')
-    expect(leader).toHaveTextContent('Claude Code · Sonnet 5.5')
-    expect(members[2]).toHaveTextContent('Disabled')
-  })
-
-  it('shows the charter, folder and technical fields when a row is expanded', async () => {
-    const user = userEvent.setup()
-    open()
-    await user.click(await screen.findByRole('button', { name: 'Details for R1 Leader' }))
-    expect(screen.getByText('Coordinate the release across repositories.')).toBeInTheDocument()
-    expect(screen.getByText('/work/R1 Leader')).toBeInTheDocument()
-    expect(screen.getByText('ASD-STE100')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Details for R1 Leader' }))
-    expect(screen.queryByText('Coordinate the release across repositories.')).not.toBeInTheDocument()
+describe('members', () => { // invariant
+  it('lists every member as a compact row with no charter or folder, and shows them when a row is expanded', async () => {
+    {
+      open()
+      const rows = await screen.findAllByRole('listitem')
+      const members = rows.filter((row) => within(row).queryByRole('button', { name: /^Details for / }))
+      expect(members).toHaveLength(4)
+      expect(screen.getByRole('heading', { name: /^Members/ })).toHaveTextContent('4')
+      expect(screen.queryByText('Coordinate the release across repositories.')).not.toBeInTheDocument()
+      expect(screen.queryByText('/work/R1 Leader')).not.toBeInTheDocument()
+      const leader = members[0]
+      expect(leader).toHaveTextContent('R1 Leader')
+      expect(leader).toHaveTextContent('Leader')
+      expect(leader).toHaveTextContent('Claude Code · Sonnet 5.5')
+      expect(members[2]).toHaveTextContent('Disabled')
+    }
+    {
+      const user = userEvent.setup()
+      await user.click(await screen.findByRole('button', { name: 'Details for R1 Leader' }))
+      expect(screen.getByText('Coordinate the release across repositories.')).toBeInTheDocument()
+      expect(screen.getByText('/work/R1 Leader')).toBeInTheDocument()
+      expect(screen.getByText('ASD-STE100')).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: 'Details for R1 Leader' }))
+      expect(screen.queryByText('Coordinate the release across repositories.')).not.toBeInTheDocument()
+    }
   })
 
   it('puts the actions in the row menu', async () => {
@@ -327,29 +326,32 @@ describe('members', () => {
     expect(screen.getByRole('menuitem', { name: 'Launch' })).toBeDisabled()
   })
 
-  it('opens the slot form from Edit and keeps Add member', async () => {
-    const user = userEvent.setup()
-    open()
-    await user.click(await screen.findByRole('button', { name: 'Add member' }))
-    expect(await screen.findByRole('dialog')).toBeInTheDocument()
-    expect(screen.getByRole('combobox', { name: 'Capability tier' })).toHaveTextContent('Default (high)')
-  })
+  it('opens the slot form from Add member and the role edit form with the saved capability tier', async () => {
+    {
+      const user = userEvent.setup()
+      open()
+      await user.click(await screen.findByRole('button', { name: 'Add member' }))
+      expect(await screen.findByRole('dialog')).toBeInTheDocument()
+      expect(screen.getByRole('combobox', { name: 'Capability tier' })).toHaveTextContent('Default (high)')
+    }
+    cleanup()
 
-  it('opens the role edit form with the saved capability tier', async () => {
-    const user = userEvent.setup()
-    vi.mocked(fetchAgentTeamPresets).mockResolvedValue({
-      presets: [{ ...team, slots: team.slots.map((member) => member.id === 12
-        ? { ...member, capability_tier: 'medium' } : member) }],
-    })
-    open()
-    await user.click(await screen.findByRole('button', { name: 'Actions for R2 implementer' }))
-    await user.click(screen.getByRole('menuitem', { name: 'Edit' }))
-    expect(await screen.findByRole('combobox', { name: 'Capability tier' })).toHaveTextContent('Medium')
+    {
+      const user = userEvent.setup()
+      vi.mocked(fetchAgentTeamPresets).mockResolvedValue({
+        presets: [{ ...team, slots: team.slots.map((member) => member.id === 12
+          ? { ...member, capability_tier: 'medium' } : member) }],
+      })
+      open()
+      await user.click(await screen.findByRole('button', { name: 'Actions for R2 implementer' }))
+      await user.click(screen.getByRole('menuitem', { name: 'Edit' }))
+      expect(await screen.findByRole('combobox', { name: 'Capability tier' })).toHaveTextContent('Medium')
+    }
   })
 })
 
 // #869: the slot row and the launch plan show the Claude model and effort.
-describe('Claude model and effort', () => {
+describe('Claude model and effort', () => { // invariant
   const ARN = 'arn:aws:bedrock:us-east-1:123456789012:inference-profile/profile-1'
   const claudeTeam = {
     ...team,
@@ -365,42 +367,101 @@ describe('Claude model and effort', () => {
     return screen.getAllByRole('listitem').filter((row) => within(row).queryByRole('button', { name: /^Details for / }))
   }
 
-  it('shows the model and the effort on the member row, and the Bedrock model when that is the one set', async () => {
-    vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [claudeTeam] })
-    open()
-    await screen.findAllByRole('listitem')
-    const rows = memberRows()
-    expect(rows[0]).toHaveTextContent('Claude Code · claude-opus-5-5 · high effort')
-    expect(rows[1]).toHaveTextContent('Claude Code')
-    expect(rows[1]).not.toHaveTextContent('effort')
-    expect(rows[1]).not.toHaveTextContent('Claude Code ·')
-    expect(rows[2]).toHaveTextContent('Claude Code · low effort')
-    expect(rows[3]).toHaveTextContent(`Claude Code · ${ARN}`)
+  it('shows the model and the effort on the member row and on each launch plan row', async () => {
+    {
+      vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [claudeTeam] })
+      open()
+      await screen.findAllByRole('listitem')
+      const rows = memberRows()
+      expect(rows[0]).toHaveTextContent('Claude Code · claude-opus-5-5 · high effort')
+      expect(rows[1]).toHaveTextContent('Claude Code')
+      expect(rows[1]).not.toHaveTextContent('effort')
+      expect(rows[1]).not.toHaveTextContent('Claude Code ·')
+      expect(rows[2]).toHaveTextContent('Claude Code · low effort')
+      expect(rows[3]).toHaveTextContent(`Claude Code · ${ARN}`)
+    }
+    cleanup()
+
+    {
+      const user = userEvent.setup()
+      const item = (slotId: number, name: string, extra: Record<string, unknown>) => ({
+        slot_id: slotId, slot_name: name, provider: 'claude-code', repo_id: 'repo', repo_path: `/work/${name}`, repo_name: 'repo',
+        action: 'spawn', status: 'ready', reasons: [], ...extra,
+      })
+      vi.mocked(planAgentTeamLaunch).mockResolvedValueOnce({
+        preset_id: 1, plan_hash: 'h', generated_at: stamp, can_launch: true, reuse_count: 0, adopt_count: 0, spawn_count: 3,
+        skipped_count: 0, blocked_count: 0, warnings: [],
+        items: [
+          item(11, 'Opus builder', { model: 'claude-opus-5-5', reasoning_effort: 'xhigh' }),
+          item(12, 'Default builder', {}),
+          item(14, 'Bedrock builder', { model: ARN, reasoning_effort: null }),
+        ],
+      } as never)
+      vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [claudeTeam] })
+      open()
+      await user.click(await screen.findByRole('button', { name: 'Actions for R2 implementer' }))
+      await user.click(screen.getByRole('menuitem', { name: 'Launch' }))
+
+      expect(await screen.findByText('Model: claude-opus-5-5 · xhigh effort')).toBeInTheDocument()
+      expect(screen.getByText(`Model: ${ARN}`)).toBeInTheDocument()
+      const defaultRow = screen.getByText('Default builder').closest('div.rounded-lg') as HTMLElement
+      expect(within(defaultRow).queryByText(/^Model:/)).not.toBeInTheDocument()
+    }
   })
+})
 
-  it('shows the model and the effort on each launch plan row, and nothing for a default member', async () => {
-    const user = userEvent.setup()
-    const item = (slotId: number, name: string, extra: Record<string, unknown>) => ({
-      slot_id: slotId, slot_name: name, provider: 'claude-code', repo_id: 'repo', repo_path: `/work/${name}`, repo_name: 'repo',
-      action: 'spawn', status: 'ready', reasons: [], ...extra,
-    })
-    vi.mocked(planAgentTeamLaunch).mockResolvedValueOnce({
-      preset_id: 1, plan_hash: 'h', generated_at: stamp, can_launch: true, reuse_count: 0, adopt_count: 0, spawn_count: 3,
-      skipped_count: 0, blocked_count: 0, warnings: [],
-      items: [
-        item(11, 'Opus builder', { model: 'claude-opus-5-5', reasoning_effort: 'xhigh' }),
-        item(12, 'Default builder', {}),
-        item(14, 'Bedrock builder', { model: ARN, reasoning_effort: null }),
-      ],
-    } as never)
-    vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [claudeTeam] })
-    open()
-    await user.click(await screen.findByRole('button', { name: 'Actions for R2 implementer' }))
-    await user.click(screen.getByRole('menuitem', { name: 'Launch' }))
-
-    expect(await screen.findByText('Model: claude-opus-5-5 · xhigh effort')).toBeInTheDocument()
-    expect(screen.getByText(`Model: ${ARN}`)).toBeInTheDocument()
-    const defaultRow = screen.getByText('Default builder').closest('div.rounded-lg') as HTMLElement
-    expect(within(defaultRow).queryByText(/^Model:/)).not.toBeInTheDocument()
+// #1833: the page never shows the empty roster as the result of a load or of a failure. A read that has not answered shows
+// "Loading…". A failed read shows its message with Retry, and keeps a roster that was shown before. Only a read that answered
+// with no teams says "No teams saved."
+describe('the saved teams while they load and when the read fails', () => { // invariant
+  const EMPTY_TEXT = /No teams saved\.|Select or create a team\.|This team does not exist/
+  type Scenario = [name: string, run: (user: ReturnType<typeof userEvent.setup>) => Promise<void>]
+  it.each<Scenario>([
+    ['while the first read has not answered', async () => {
+      vi.mocked(fetchAgentTeamPresets).mockReturnValue(new Promise(() => {}))
+      open('/teams/1')
+      expect(await screen.findByText('Loading teams…')).toBeInTheDocument()
+      expect(screen.getByText('Loading the team…')).toBeInTheDocument()
+      expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument()
+    }],
+    ['after a failed first read, with Retry that loads the roster', async (user) => {
+      vi.mocked(fetchAgentTeamPresets).mockRejectedValueOnce(new Error('Teams unavailable'))
+      open('/teams/1')
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('Teams unavailable')
+      expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument()
+      await user.click(within(alert).getByRole('button', { name: 'Retry' }))
+      expect(await screen.findByRole('heading', { name: 'major-release-v3' })).toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    }],
+    ['after a failure whose message is blank, the alert has a fallback text and Retry', async (user) => {
+      vi.mocked(fetchAgentTeamPresets).mockRejectedValueOnce(new Error(''))
+      open('/teams/1')
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('Failed to load teams')
+      expect(screen.queryByText('Loading the team…')).not.toBeInTheDocument()
+      await user.click(within(alert).getByRole('button', { name: 'Retry' }))
+      expect(await screen.findByRole('heading', { name: 'major-release-v3' })).toBeInTheDocument()
+    }],
+    ['after a failed refresh, the roster stays and the alert says it may be old', async (user) => {
+      open('/teams/1')
+      await screen.findByRole('heading', { name: 'major-release-v3' })
+      vi.mocked(fetchAgentTeamPresets).mockRejectedValueOnce(new Error('Teams unavailable'))
+      await user.click(screen.getByRole('button', { name: 'Refresh' }))
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('Teams unavailable')
+      expect(alert).toHaveTextContent('may be out of date')
+      expect(screen.getByRole('heading', { name: 'major-release-v3' })).toBeInTheDocument()
+    }],
+    ['after a read that answered with no teams', async () => {
+      vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [] })
+      open('/teams/1')
+      expect(await screen.findByText('No teams saved.')).toBeInTheDocument()
+      expect(screen.getByText(/This team does not exist/)).toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.queryByText(/^Loading/)).not.toBeInTheDocument()
+    }],
+  ])('%s', async (_name, run) => {
+    await run(userEvent.setup())
   })
 })

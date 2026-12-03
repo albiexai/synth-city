@@ -51,7 +51,7 @@ Private issues use your local GitHub credentials, not the controller's Director 
 
   --server URL   controller origin (default: http://127.0.0.1:8000)
   --server-name  machine name to show in watch (use for SSH-forwarded ports)
-  --category     all, open, queued, active, review, attention, finished, unknown
+  --category     all, open, attention, review, active, queued, waiting, split, finished, unknown
   --json         original versioned Factory response on stdout; errors on stderr
   --version      print the client version
   --help         show this help
@@ -155,9 +155,7 @@ func parse(args []string) (options, error) {
 		}
 		o.category = "attention"
 	}
-	switch o.category {
-	case "all", "open", "active", "queued", "review", "attention", "finished", "unknown":
-	default:
+	if !factory.ValidCategoryFilter(o.category) {
 		return o, fmt.Errorf("unknown category %q", o.category)
 	}
 	return o, nil

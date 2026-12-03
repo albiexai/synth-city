@@ -37,6 +37,7 @@ def test_provider_registry_smoke_exposes_provider_statuses():
     assert opencode_status["capabilities"]["plugins"] is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_agent_bridge_session_filter_smoke(monkeypatch):
     from app.api.v1.agent_bridge import router as agent_bridge_api
@@ -63,6 +64,7 @@ async def test_agent_bridge_session_filter_smoke(monkeypatch):
     assert codex_response["sessions"][0]["provider"] == "codex-cli"
 
 
+@pytest.mark.invariant
 def test_agent_bridge_spawn_smoke_passes_codex_options(monkeypatch, tmp_path):
     from app.api.v1.agent_bridge import router as agent_bridge_api
 
@@ -103,6 +105,7 @@ def test_agent_bridge_spawn_smoke_passes_codex_options(monkeypatch, tmp_path):
     assert captured["options"].no_alt_screen is True
 
 
+@pytest.mark.invariant
 def test_agent_bridge_spawn_unknown_provider_smoke(tmp_path):
     from app.api.v1.agent_bridge import router as agent_bridge_api
 
@@ -119,6 +122,7 @@ def test_agent_bridge_spawn_unknown_provider_smoke(tmp_path):
     assert "Unknown provider" in exc_info.value.detail
 
 
+@pytest.mark.invariant
 def test_provider_specific_inventory_smoke_rejects_wrong_provider():
     from app.api.v1 import providers as providers_api
 

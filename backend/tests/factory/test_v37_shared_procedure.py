@@ -41,6 +41,7 @@ async def _prepare(tmp_path: Path, *, name: str, divergent: bool, quiesce: bool)
     return source
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_shared_procedure_admits_representable_with_nine_step_log(tmp_path):
     """The representable case returns ADMIT through the shared procedure."""
@@ -65,6 +66,7 @@ async def test_shared_procedure_admits_representable_with_nine_step_log(tmp_path
     assert record["limits"]["separate_release_required"] is True
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_shared_procedure_refuses_divergent_assignments_before_any_mutation(tmp_path):
     """The divergent and unrepresentable case returns REFUSE unchanged."""
@@ -94,6 +96,7 @@ async def test_shared_procedure_refuses_divergent_assignments_before_any_mutatio
     assert "leader_slot_id" in columns, "the explicit-authority version is kept"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_shared_procedure_refuses_unverified_pause_without_backup(tmp_path):
     """S1: an unverified pause stops the procedure before any backup."""
@@ -108,6 +111,7 @@ async def test_shared_procedure_refuses_unverified_pause_without_backup(tmp_path
     assert record["step_log"][0]["state"] == "REFUSE"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_shared_procedure_refuses_residual_authority_before_backup(tmp_path):
     """S2/AC5: quiescence covers residual authority fields, not only leases."""
@@ -129,6 +133,7 @@ async def test_shared_procedure_refuses_residual_authority_before_backup(tmp_pat
     assert _digest_set(source) == digest_before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_shared_procedure_refuses_non_disposable_target_at_interface(tmp_path):
     """S9/AC6: any non-disposable target is refused at the procedure interface."""
@@ -151,6 +156,7 @@ async def test_shared_procedure_refuses_non_disposable_target_at_interface(tmp_p
     assert record["limits"]["real_restore_or_downgrade"] == "NOT_PERFORMED"
 
 
+@pytest.mark.invariant
 def test_shared_procedure_covers_wal_side_files_at_boundaries(tmp_path):
     """C-6: side files are digested at boundaries; a WAL change cannot hide
     behind a released lock and an unchanged main-file digest."""
@@ -182,6 +188,7 @@ def test_shared_procedure_covers_wal_side_files_at_boundaries(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.invariant
 def test_shared_procedure_refuses_writer_after_stop_claim(tmp_path):
     """C-6: a separate connection writing after the stop claim is refused at
     the final boundary. A released lock and a main-file digest do not
@@ -238,6 +245,7 @@ def test_shared_procedure_refuses_writer_after_stop_claim(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.invariant
 def test_shared_procedure_refuses_six_restored_copy_mutations(tmp_path):
     """C5/R4: injected restored-copy mutations of required authority
     references each refuse. Only the removed assignment column is
@@ -299,6 +307,7 @@ def test_shared_procedure_refuses_six_restored_copy_mutations(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.invariant
 def test_shared_procedure_backup_contains_committed_wal_state(tmp_path):
     """C6/R5: a committed WAL-mode change before the procedure run is folded
     into the protected state and present in the admitted backup."""

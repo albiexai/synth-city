@@ -1,4 +1,5 @@
 """Source-bound publication facts. These tests use disposable repos and DBs."""
+from contextlib import asynccontextmanager
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -111,6 +112,7 @@ async def test_filters_dirty_untracked_and_promisor_never_execute(repo, tmp_path
     assert (repo / "private.env").read_text() == "private-file-name"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_registered_linked_worktree_and_invalid_paths(repo, tmp_path):
     workspace = tmp_path / "owner"
@@ -129,15 +131,23 @@ async def test_registered_linked_worktree_and_invalid_paths(repo, tmp_path):
         await observer.read(context(tmp_path / "missing"))
 
 
-@pytest_asyncio.fixture
-async def db(monkeypatch):
+@asynccontextmanager
+async def _progress_database(monkeypatch):
     monkeypatch.setattr("app.services.github_work_progress_service.hold_code", lambda: None)
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", hide_parameters=True)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(monkeypatch):
+    async with _progress_database(monkeypatch) as session:
         yield session
-    await engine.dispose()
 
 
 async def seed(db):
@@ -180,6 +190,7 @@ class Client:
         return None if self.missing else {"ref": "refs/heads/task", "object": {"sha": self.sha, "type": "commit"}}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cache_reuse_release_and_private_fields(db):
     item, scope, preset, workspace = await seed(db)
@@ -262,24 +273,26 @@ async def test_route_is_safe_read_no_store_and_missing_item_404(db, monkeypatch)
         assert (await client.get("/agent-teams/github-work-items/999/progress")).status_code == 404
 
 
-@pytest.mark.parametrize("status, pending, hold, phase, actor", [
-    ("dispatched", None, None, "implementation", "owner"),
-    ("dispatched", 1, None, "plan_review", "leader"),
-    ("ready_for_review", None, None, "review", "operator"),
-    ("awaiting_human_review", None, None, "review", "operator"),
-    ("verifying", None, None, "ci", "controller"),
-    ("escalated", None, None, "intervention", "operator"),
-    ("dispatched", None, "hold", "paused", "operator"),
-    ("merged", None, "hold", "complete", "none"),
-])
-def test_phase_actors_do_not_grant_authority(status, pending, hold, phase, actor):
-    item = SimpleNamespace(dispatch_status=status, attempt_phase="implementation", status_note=None,
-                           handoff_state=None, ack_received_at=datetime.now(timezone.utc))
-    scope = SimpleNamespace(enabled=True, merge_policy="human")
-    preset = SimpleNamespace(autonomy_enabled=True)
-    assert _next_step(item, scope, preset, pending, hold)[:2] == (phase, actor)
+@pytest.mark.invariant
+def test_phase_actors_do_not_grant_authority():
+    for status, pending, hold, phase, actor in (
+        ('dispatched', None, None, 'implementation', 'owner'),
+        ('dispatched', 1, None, 'plan_review', 'leader'),
+        ('ready_for_review', None, None, 'review', 'operator'),
+        ('awaiting_human_review', None, None, 'review', 'operator'),
+        ('verifying', None, None, 'ci', 'controller'),
+        ('escalated', None, None, 'intervention', 'operator'),
+        ('dispatched', None, 'hold', 'paused', 'operator'),
+        ('merged', None, 'hold', 'complete', 'none'),
+    ):
+        item = SimpleNamespace(dispatch_status=status, attempt_phase="implementation", status_note=None,
+                               handoff_state=None, ack_received_at=datetime.now(timezone.utc))
+        scope = SimpleNamespace(enabled=True, merge_policy="human")
+        preset = SimpleNamespace(autonomy_enabled=True)
+        assert _next_step(item, scope, preset, pending, hold)[:2] == (phase, actor)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_child_is_bounded_and_has_no_inherited_secrets(repo, monkeypatch):
     import app.services.github_work_progress_observation as module
@@ -328,6 +341,7 @@ async def test_private_object_view_is_removed_after_limit(repo):
     assert len(paths) == 1 and not paths[0].exists()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_tag_pointer_is_not_peeled_for_commit_counts(repo):
     git(repo, "tag", "-a", "tag", "-m", "annotated")
@@ -336,6 +350,7 @@ async def test_tag_pointer_is_not_peeled_for_commit_counts(repo):
         await WorkspaceProgressObserver().compare(context(repo), tag, git(repo, "rev-parse", "HEAD"))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_lease_revocation_during_remote_read_grants_no_authority(db):
     item, scope, preset, workspace = await seed(db)
@@ -386,9 +401,16 @@ async def test_route_timeout_and_disposable_database_startup(db, monkeypatch):
     await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["error", "timeout"])
-async def test_final_context_refresh_after_failed_observation(db, failure):
+async def test_final_context_refresh_after_failed_observation():
+    for failure in ['error', 'timeout']:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_database(monkeypatch) as db:
+                await _assert_final_context_refresh_after_failed_observation(db, failure)
+
+
+async def _assert_final_context_refresh_after_failed_observation(db, failure):
     item, scope, preset, workspace = await seed(db)
     item_id = item.id
     class ChangingObserver(Observer):
@@ -405,6 +427,7 @@ async def test_final_context_refresh_after_failed_observation(db, failure):
     assert item.retry_count == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_after_cache_write_before_final_load_is_historical(db):
     item, scope, preset, workspace = await seed(db)
@@ -421,6 +444,7 @@ async def test_release_after_cache_write_before_final_load_is_historical(db):
     assert (result.phase, result.next_actor) == ("workspace_wait", "leader")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_same_session_lease_timestamp_refresh_cannot_substitute_guard(db):
     item, scope, preset, workspace = await seed(db)
@@ -437,6 +461,7 @@ async def test_same_session_lease_timestamp_refresh_cannot_substitute_guard(db):
     assert workspace.leased_at == changed_time and workspace.lease_token == "private-lease-value"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cache_hit_has_final_lease_validation(db):
     item, scope, preset, workspace = await seed(db)
@@ -470,6 +495,7 @@ async def test_creation_timestamp_is_captured_before_async_read(db):
     assert await db.get(GithubWorkProgressSnapshot, item.id) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_pending_approval_matches_current_dispatch_and_round(db):
     from app.models.database import GithubApprovalRequest
@@ -490,18 +516,18 @@ async def test_pending_approval_matches_current_dispatch_and_round(db):
     assert (value.phase, value.next_actor) == ("plan_review", "leader")
 
 
-@pytest.mark.parametrize("status, merge, attempt, note, ack, pending, expected", [
-    ("ready_for_review", "auto", "implementation", None, True, None, ("review", "controller")),
-    ("ready_for_review", "auto", "implementation", "Auto-merge blocked: test", True, None, ("review", "operator")),
-    ("ready_for_review", "human", "diagnostic", None, True, None, ("diagnostic_review", "leader")),
-    ("dispatched", "human", "implementation", None, False, None, ("planning", "owner")),
-    ("awaiting_human_review", "human", "implementation", None, True, 1, ("plan_review", "leader")),
-])
-def test_review_and_planning_variants_retain_existing_gates(status, merge, attempt, note, ack, pending, expected):
-    item = SimpleNamespace(dispatch_status=status, attempt_phase=attempt, status_note=note,
-                           handoff_state=None, ack_received_at=datetime.utcnow() if ack else None)
-    scope = SimpleNamespace(enabled=True, merge_policy=merge)
-    assert _next_step(item, scope, SimpleNamespace(autonomy_enabled=True), pending, None)[:2] == expected
+def test_review_and_planning_variants_retain_existing_gates():
+    for status, merge, attempt, note, ack, pending, expected in (
+        ('ready_for_review', 'auto', 'implementation', None, True, None, ('review', 'controller')),
+        ('ready_for_review', 'auto', 'implementation', 'Auto-merge blocked: test', True, None, ('review', 'operator')),
+        ('ready_for_review', 'human', 'diagnostic', None, True, None, ('diagnostic_review', 'leader')),
+        ('dispatched', 'human', 'implementation', None, False, None, ('planning', 'owner')),
+        ('awaiting_human_review', 'human', 'implementation', None, True, 1, ('plan_review', 'leader')),
+    ):
+        item = SimpleNamespace(dispatch_status=status, attempt_phase=attempt, status_note=note,
+                               handoff_state=None, ack_received_at=datetime.utcnow() if ack else None)
+        scope = SimpleNamespace(enabled=True, merge_policy=merge)
+        assert _next_step(item, scope, SimpleNamespace(autonomy_enabled=True), pending, None)[:2] == expected
 
 
 class ReportClient(Client):
@@ -519,6 +545,7 @@ class ReportClient(Client):
         return {"number": number, "html_url": f"https://github.com/{owner}/{repo}/issues/{number}", "body": self.body}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_remaining_report_current_cache_and_phase_change(db):
     item, scope, preset, workspace = await seed(db)
@@ -547,9 +574,24 @@ async def test_remaining_report_current_cache_and_phase_change(db):
     assert workspace.lease_token == "private-lease-value"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["missing", "invalid", "private", "wrong_issue", "unavailable", "old", "ahead"])
-async def test_remaining_reports_do_not_manufacture_current_estimates(db, failure):
+async def test_remaining_reports_do_not_manufacture_current_estimates():
+    for failure in (
+        'missing',
+        'invalid',
+        'private',
+        'wrong_issue',
+        'unavailable',
+        'old',
+        'ahead',
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_database(monkeypatch) as db:
+                await _assert_remaining_reports_do_not_manufacture_current_estimates(db, failure)
+
+
+async def _assert_remaining_reports_do_not_manufacture_current_estimates(db, failure):
     item, *_ = await seed(db)
     client = ReportClient(item)
     if failure == "missing": client.body = "Original issue facts."
@@ -573,6 +615,7 @@ async def test_remaining_reports_do_not_manufacture_current_estimates(db, failur
         assert value.remaining_work.estimate is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_remaining_report_scope_race_is_not_cached(db):
     item, *_ = await seed(db)
@@ -586,6 +629,7 @@ async def test_remaining_report_scope_race_is_not_cached(db):
     assert await db.get(GithubWorkProgressSnapshot, item.id) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_remaining_context_requires_current_scoped_leader_and_rechecks_after_reads(db, monkeypatch):
     from app.config import settings
@@ -645,6 +689,7 @@ async def _released(db, status="merged", last_verified=SHA):
     return item, scope, preset, workspace
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["merged", "completed", "closed"])
 async def test_a_terminal_released_item_still_has_a_remaining_work_context(db, status):
@@ -657,9 +702,21 @@ async def test_a_terminal_released_item_still_has_a_remaining_work_context(db, s
     assert (context.scope_revision, context.source_sha) == (item.active_scope_revision, SHA)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["no_verified_head", "bad_verified_head", "nonterminal", "workspace_still_leased"])
-async def test_the_terminal_context_is_withheld_without_recorded_facts(db, case):
+async def test_the_terminal_context_is_withheld_without_recorded_facts():
+    for case in (
+        'no_verified_head',
+        'bad_verified_head',
+        'nonterminal',
+        'workspace_still_leased',
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_database(monkeypatch) as db:
+                await _assert_the_terminal_context_is_withheld_without_recorded_facts(db, case)
+
+
+async def _assert_the_terminal_context_is_withheld_without_recorded_facts(db, case):
     status = "dispatched" if case == "nonterminal" else "merged"
     verified = None if case == "no_verified_head" else ("not-a-sha" if case == "bad_verified_head" else SHA)
     item, scope, preset, workspace = await _released(db, status, verified)
@@ -671,6 +728,7 @@ async def test_the_terminal_context_is_withheld_without_recorded_facts(db, case)
     assert result.remaining_work_context is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_terminal_context_publishes_no_authority_value(db):
     item, *_ = await _released(db)
@@ -680,6 +738,7 @@ async def test_the_terminal_context_publishes_no_authority_value(db):
     assert result.remaining_work_context is not None  # the context carries the nonce the existing report protocol binds
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_changed_identity_during_the_terminal_read_gives_no_context(db, monkeypatch):
     item, *_ = await _released(db)
@@ -699,6 +758,7 @@ async def test_a_changed_identity_during_the_terminal_read_gives_no_context(db, 
     assert result.remaining_work_context is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_leader_route_returns_the_terminal_context_after_release_and_keeps_its_fences(db, monkeypatch):
     from app.config import settings
@@ -755,9 +815,16 @@ def _report_from(context):
         "reported_by": "Team member 2", "remaining": "Review and merge.", "next_action": "V1 reviews the head."})
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["in_flight", "terminal"])
-async def test_no_report_value_carries_the_dispatch_nonce(db, state):
+async def test_no_report_value_carries_the_dispatch_nonce():
+    for state in ['in_flight', 'terminal']:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_database(monkeypatch) as db:
+                await _assert_no_report_value_carries_the_dispatch_nonce(db, state)
+
+
+async def _assert_no_report_value_carries_the_dispatch_nonce(db, state):
     if state == "terminal":
         item, *_ = await _released(db)
         service = GithubWorkProgressService(Observer(), Client())
@@ -773,6 +840,7 @@ async def test_no_report_value_carries_the_dispatch_nonce(db, state):
     assert "dispatch_nonce" not in context.model_dump()
 
 
+@pytest.mark.invariant
 def test_a_published_block_that_still_carries_a_nonce_is_never_trusted():
     from mcp_shim.work_remaining_protocol import parse_report
     good = RemainingReport(work_item_id=1, owner_slot_id=2, scope_revision=0, source_sha=SHA, phase="review",
@@ -783,9 +851,23 @@ def test_a_published_block_that_still_carries_a_nonce_is_never_trusted():
     assert "old-nonce" in old and parse_report(old) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("late", ["nonterminal", "replaced_head", "workspace_leased", "status_swap"])
-async def test_terminal_facts_that_change_during_the_final_check_view_give_no_context(db, monkeypatch, late):
+async def test_terminal_facts_that_change_during_the_final_check_view_give_no_context():
+    for late in (
+        'nonterminal',
+        'replaced_head',
+        'workspace_leased',
+        'status_swap',
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_database(monkeypatch) as db:
+                await _assert_terminal_facts_that_change_during_the_final_check_view_give_no_context(
+                    db, monkeypatch, late,
+                )
+
+
+async def _assert_terminal_facts_that_change_during_the_final_check_view_give_no_context(db, monkeypatch, late):
     item, scope, preset, workspace = await _released(db)
     item_id, workspace_id = item.id, workspace.id  # plain values: the service rolls the session back after the await
     from app.services import github_ci_watch_service as watch_module
@@ -814,9 +896,18 @@ async def test_terminal_facts_that_change_during_the_final_check_view_give_no_co
         assert context is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["in_flight", "terminal"])
-async def test_the_leader_route_response_never_carries_the_dispatch_nonce(db, monkeypatch, state):
+async def test_the_leader_route_response_never_carries_the_dispatch_nonce():
+    for state in ['in_flight', 'terminal']:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_database(monkeypatch) as db:
+                await _assert_the_leader_route_response_never_carries_the_dispatch_nonce(
+                    db, monkeypatch, state,
+                )
+
+
+async def _assert_the_leader_route_response_never_carries_the_dispatch_nonce(db, monkeypatch, state):
     if state == "terminal":
         item, scope, preset, workspace = await _released(db)
         service = GithubWorkProgressService(Observer(), Client())
@@ -831,9 +922,18 @@ async def test_the_leader_route_response_never_carries_the_dispatch_nonce(db, mo
     assert response.json()["remaining_work_context"] is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("late", ["nonterminal", "replaced_head", "workspace_leased"])
-async def test_the_route_refuses_a_terminal_context_whose_facts_changed_after_the_service_read(db, monkeypatch, late):
+async def test_the_route_refuses_a_terminal_context_whose_facts_changed_after_the_service_read():
+    for late in ['nonterminal', 'replaced_head', 'workspace_leased']:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_database(monkeypatch) as db:
+                await _assert_the_route_refuses_a_terminal_context_whose_facts_changed_after_the_service_read(
+                    db, monkeypatch, late,
+                )
+
+
+async def _assert_the_route_refuses_a_terminal_context_whose_facts_changed_after_the_service_read(db, monkeypatch, late):
     item, scope, preset, workspace = await _released(db)
     item_id, workspace_id = item.id, workspace.id
     real = GithubWorkProgressService(Observer(), Client())
@@ -857,6 +957,7 @@ async def test_the_route_refuses_a_terminal_context_whose_facts_changed_after_th
     assert response.status_code == 409 and response.json()["detail"] == "progress_context_unavailable"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_published_report_that_contains_the_live_dispatch_nonce_is_refused(db):
     item, *_ = await seed(db)
@@ -873,9 +974,18 @@ def _generation(item):
     return public_generation(item.id, item.dispatch_nonce)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["in_flight", "terminal"])
-async def test_the_context_carries_a_full_digest_generation_and_never_the_nonce(db, state):
+async def test_the_context_carries_a_full_digest_generation_and_never_the_nonce():
+    for state in ['in_flight', 'terminal']:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_database(monkeypatch) as db:
+                await _assert_the_context_carries_a_full_digest_generation_and_never_the_nonce(
+                    db, state,
+                )
+
+
+async def _assert_the_context_carries_a_full_digest_generation_and_never_the_nonce(db, state):
     if state == "terminal":
         item, *_ = await _released(db)
         client = Client()
@@ -932,6 +1042,7 @@ async def test_a_real_reset_and_prepare_attempt_makes_the_old_block_stale_for_th
     assert report_reason(old_report, second, datetime.now(timezone.utc)) == "context_changed"
 
 
+@pytest.mark.invariant
 def test_old_counter_only_and_nonce_blocks_stay_invalid():
     from mcp_shim.work_remaining_protocol import parse_report
     good = RemainingReport(work_item_id=1, owner_slot_id=2, scope_revision=0, source_sha=SHA, phase="review",
@@ -945,19 +1056,27 @@ def test_old_counter_only_and_nonce_blocks_stay_invalid():
     assert "old-nonce" in nonce and parse_report(nonce) is None
 
 
-@pytest_asyncio.fixture
-async def fdb(monkeypatch, tmp_path):
+@asynccontextmanager
+async def _progress_file_database(monkeypatch, tmp_path):
     """A file-backed database with a second connection, so a change at the route's final boundary is a real one."""
     monkeypatch.setattr("app.services.github_work_progress_service.hold_code", lambda: None)
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'progress.sqlite'}", hide_parameters=True,
                                  connect_args={"timeout": 5})
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
-        session.maker = maker
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        async with maker() as session:
+            session.maker = maker
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def fdb(monkeypatch, tmp_path):
+    async with _progress_file_database(monkeypatch, tmp_path) as session:
         yield session
-    await engine.dispose()
 
 
 async def _leader_http(db, monkeypatch, item, scope, preset, service):
@@ -1001,9 +1120,19 @@ _BOUNDARY_CHANGES = {
 }
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", sorted(_BOUNDARY_CHANGES))
-async def test_the_route_refuses_what_another_connection_changes_during_its_final_leader_check(fdb, monkeypatch, change):
+async def test_the_route_refuses_what_another_connection_changes_during_its_final_leader_check(tmp_path_factory):
+    for change in sorted(_BOUNDARY_CHANGES):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_file_database(monkeypatch, tmp_path) as fdb:
+                await _assert_the_route_refuses_what_another_connection_changes_during_its_final_leader_check(
+                    fdb, monkeypatch, change,
+                )
+
+
+async def _assert_the_route_refuses_what_another_connection_changes_during_its_final_leader_check(fdb, monkeypatch, change):
     from app.services.github_coordination_service import github_coordination_service as coordination
     item, scope, preset, workspace = await _released(fdb)
     item_id, workspace_id = item.id, workspace.id
@@ -1031,9 +1160,19 @@ async def test_the_route_refuses_what_another_connection_changes_during_its_fina
     assert response.json()["detail"] in {"progress_context_unavailable", "progress_context_changed"}
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["in_flight", "terminal"])
-async def test_the_route_response_carries_neither_the_nonce_nor_a_stale_status(fdb, monkeypatch, state):
+async def test_the_route_response_carries_neither_the_nonce_nor_a_stale_status(tmp_path_factory):
+    for state in ['in_flight', 'terminal']:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _progress_file_database(monkeypatch, tmp_path) as fdb:
+                await _assert_the_route_response_carries_neither_the_nonce_nor_a_stale_status(
+                    fdb, monkeypatch, state,
+                )
+
+
+async def _assert_the_route_response_carries_neither_the_nonce_nor_a_stale_status(fdb, monkeypatch, state):
     if state == "terminal":
         item, scope, preset, workspace = await _released(fdb)
         service = GithubWorkProgressService(Observer(), Client())

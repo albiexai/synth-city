@@ -10,9 +10,11 @@ from app.utils.path_utils import (
     ensure_directory_exists,
     get_project_commands_dir,
     get_claude_user_commands_dir,
+    get_claude_user_config_dir,
     get_claude_user_plugins_dir,
 )
 from app.utils.file_utils import read_json_file
+from app.utils.safe_paths import PathNotAllowed, allowed_path, real_path
 
 
 class CommandService:
@@ -105,7 +107,7 @@ class CommandService:
         user_commands_dir = get_claude_user_commands_dir()
         if user_commands_dir.exists():
             commands.extend(
-                CommandService._scan_commands_dir(user_commands_dir, "user")
+                CommandService._scan_commands_dir(user_commands_dir, "user", owner=get_claude_user_config_dir())
             )
 
         # Project commands
@@ -114,7 +116,7 @@ class CommandService:
             if project_commands_dir.exists():
                 commands.extend(
                     CommandService._scan_commands_dir(
-                        project_commands_dir, "project"
+                        project_commands_dir, "project", owner=Path(project_path)
                     )
                 )
 
@@ -162,14 +164,19 @@ class CommandService:
             plugin_dir = Path(install_path)
             commands_dir = plugin_dir / "commands"
 
+            if CommandService._checked_folder(get_claude_user_plugins_dir(), commands_dir) is None:
+                continue  # #1738 review: checked before it is enumerated
             if commands_dir.exists():
                 # Extract plugin name for scope
                 plugin_name = plugin_key.split("@")[0] if "@" in plugin_key else plugin_key
                 scope = f"plugin:{plugin_name}"
 
                 for md_file in commands_dir.glob("*.md"):
+                    checked = CommandService._command_file(get_claude_user_plugins_dir(), commands_dir, md_file)
+                    if checked is None:
+                        continue  # #1738 review: the same file policy as user and project commands
                     try:
-                        content = md_file.read_text(encoding="utf-8")
+                        content = checked.read_text(encoding="utf-8")
                         metadata, markdown_content = CommandService._parse_frontmatter(content)
 
                         command_name = md_file.stem  # filename without .md
@@ -197,7 +204,59 @@ class CommandService:
         return commands
 
     @staticmethod
-    def _scan_commands_dir(base_dir: Path, scope: str) -> List[SlashCommand]:
+    def _commands_owner(scope: str, project_path: Optional[str]) -> Optional[Path]:
+        """The trusted folder a scope's commands folder must lie in: ~/.claude, or the registered project."""
+        if scope == "user":
+            return get_claude_user_config_dir()
+        return Path(project_path) if project_path else None
+
+    @staticmethod
+    def _command_file(owner: Path, commands_dir: Path, candidate: Path) -> Optional[Path]:
+        """The real path of a command file, or None (#1738 review: one file policy for every list and detail read).
+
+        The commands folder must itself lie inside its trusted owner (~/.claude, the registered project, or the plugins
+        folder), and the file must be Markdown inside that folder and never a credential file. Callers read the
+        returned path, so the file opened is the file checked.
+        """
+        folder = CommandService._checked_folder(owner, commands_dir)
+        if folder is None:
+            return None
+        try:
+            return allowed_path(str(candidate), roots=[folder], suffixes=(".md",))
+        except PathNotAllowed:
+            return None
+
+    @staticmethod
+    def _command_entry(owner: Path, commands_dir: Path, candidate: Path) -> Optional[Tuple[Path, Path]]:
+        """(directory entry, checked real file) for a command file operation, or None (#1738 review).
+
+        The entry is the command's own name inside the checked real folder, so deleting a link removes the link and
+        never its target. Reads and writes use the checked real file.
+        """
+        checked = CommandService._command_file(owner, commands_dir, candidate)
+        if checked is None:
+            return None
+        folder = real_path(commands_dir)
+        # The entry is the name POSIX would remove: the candidate's last component in its real parent. A lexical
+        # normpath would collapse "lnk/.." before resolving lnk and name a different file (#1738 fifth review).
+        parent = real_path(Path(candidate).parent)
+        entry = parent / Path(candidate).name
+        if parent != folder and folder not in parent.parents:
+            return None
+        if entry.suffix.lower() != ".md":
+            return None
+        return (entry, checked) if real_path(entry) == checked else None
+
+    @staticmethod
+    def _checked_folder(owner: Path, commands_dir: Path) -> Optional[Path]:
+        """The real commands folder when it lies inside its owner; checked before the folder is enumerated."""
+        try:
+            return allowed_path(str(commands_dir), roots=[owner])
+        except PathNotAllowed:
+            return None
+
+    @staticmethod
+    def _scan_commands_dir(base_dir: Path, scope: str, *, owner: Path) -> List[SlashCommand]:
         """
         Scan a commands directory for .md files.
 
@@ -211,15 +270,21 @@ class CommandService:
         commands = []
 
         # Recursively find all .md files
-        for md_file in base_dir.rglob("*.md"):
+        folder = CommandService._checked_folder(owner, base_dir)
+        if folder is None:
+            return commands  # #1738 review: a commands folder outside its owner is not enumerated
+        for md_file in folder.rglob("*.md"):
+            checked = CommandService._command_file(owner, folder, md_file)
+            if checked is None:
+                continue  # a link out of the commands folder is not a command (#1738 review)
             try:
-                content = md_file.read_text(encoding="utf-8")
+                content = checked.read_text(encoding="utf-8")
                 metadata, markdown_content = CommandService._parse_frontmatter(
                     content
                 )
 
-                command_name = CommandService._path_to_name(md_file, base_dir)
-                relative_path = str(md_file.relative_to(base_dir))
+                command_name = CommandService._path_to_name(md_file, folder)
+                relative_path = str(md_file.relative_to(folder))
 
                 commands.append(
                     SlashCommand(
@@ -252,10 +317,12 @@ class CommandService:
             SlashCommand object or None if not found
         """
         if scope == "user":
-            base_dir = get_claude_user_commands_dir()
+            base_dir, owner = get_claude_user_commands_dir(), get_claude_user_config_dir()
             file_path = base_dir / path
         elif scope == "project":
-            base_dir = get_project_commands_dir(project_path)
+            if not project_path:
+                return None
+            base_dir, owner = get_project_commands_dir(project_path), Path(project_path)
             file_path = base_dir / path
         elif scope.startswith("plugin:"):
             # Handle plugin commands
@@ -264,11 +331,14 @@ class CommandService:
         else:
             return None
 
-        if not file_path.exists():
+        # Codebase audit 2026-11-30, WS-3 CRIT-1: a command is a Markdown file inside its commands folder. A path with
+        # .. or a symlink that leaves the folder is not a command.
+        checked = CommandService._command_file(owner, base_dir, file_path)
+        if checked is None or not checked.exists():
             return None
 
         try:
-            content = file_path.read_text(encoding="utf-8")
+            content = checked.read_text(encoding="utf-8")
             metadata, markdown_content = CommandService._parse_frontmatter(content)
 
             command_name = CommandService._path_to_name(file_path, base_dir)
@@ -325,12 +395,14 @@ class CommandService:
 
             plugin_dir = Path(install_path)
             file_path = plugin_dir / path
-
-            if not file_path.exists():
+            # Codebase audit 2026-11-30, WS-3 CRIT-1, and #1738 review: only Markdown in the plugin's commands folder,
+            # the same policy as the listing.
+            checked = CommandService._command_file(get_claude_user_plugins_dir(), plugin_dir / "commands", file_path)
+            if checked is None or not checked.exists():
                 return None
 
             try:
-                content = file_path.read_text(encoding="utf-8")
+                content = checked.read_text(encoding="utf-8")
                 metadata, markdown_content = CommandService._parse_frontmatter(content)
 
                 command_name = file_path.stem
@@ -372,7 +444,7 @@ class CommandService:
             ValueError: If command already exists or invalid scope
         """
         if command.scope == "user":
-            base_dir = get_user_commands_dir()
+            base_dir = get_claude_user_commands_dir()
         elif command.scope == "project":
             base_dir = get_project_commands_dir(project_path)
         else:
@@ -380,13 +452,19 @@ class CommandService:
 
         # Convert name to file path
         file_path = CommandService._name_to_path(command.name, base_dir)
+        # Codebase audit 2026-11-30, WS-3 CRIT-1, and #1738 review: a name with .. must not leave the commands folder.
+        owner = CommandService._commands_owner(command.scope, project_path)
+        bound = None if owner is None else CommandService._command_entry(owner, base_dir, file_path)
+        if bound is None:
+            raise ValueError(f"Invalid command name: {command.name}")
+        checked = bound[1]  # the file written is the file checked
 
         # Check if file already exists
-        if file_path.exists():
+        if file_path.exists() or file_path.is_symlink() or checked.exists():
             raise ValueError(f"Command already exists: {command.name}")
 
         # Ensure parent directory exists
-        ensure_directory_exists(file_path.parent)
+        ensure_directory_exists(checked.parent)
 
         # Build frontmatter
         metadata = {}
@@ -399,7 +477,7 @@ class CommandService:
         full_content = frontmatter + command.content
 
         # Write file
-        file_path.write_text(full_content, encoding="utf-8")
+        checked.write_text(full_content, encoding="utf-8")
 
         relative_path = str(file_path.relative_to(base_dir))
 
@@ -437,12 +515,15 @@ class CommandService:
             base_dir = get_project_commands_dir(project_path)
 
         file_path = base_dir / path
-        if not file_path.exists():
+        owner = CommandService._commands_owner(scope, project_path)  # #1738 review: the same file policy as reads
+        bound = None if owner is None else CommandService._command_entry(owner, base_dir, file_path)
+        if bound is None or not bound[1].exists():
             return None
+        checked = bound[1]  # read and written: the file checked
 
         try:
             # Read existing content
-            existing_content = file_path.read_text(encoding="utf-8")
+            existing_content = checked.read_text(encoding="utf-8")
             metadata, markdown_content = CommandService._parse_frontmatter(
                 existing_content
             )
@@ -462,7 +543,7 @@ class CommandService:
             full_content = frontmatter + markdown_content
 
             # Write file
-            file_path.write_text(full_content, encoding="utf-8")
+            checked.write_text(full_content, encoding="utf-8")
 
             command_name = CommandService._path_to_name(file_path, base_dir)
 
@@ -499,11 +580,13 @@ class CommandService:
             base_dir = get_project_commands_dir(project_path)
 
         file_path = base_dir / path
-        if not file_path.exists():
+        owner = CommandService._commands_owner(scope, project_path)  # #1738 review: the same file policy as reads
+        bound = None if owner is None else CommandService._command_entry(owner, base_dir, file_path)
+        if bound is None or not bound[1].exists():
             return False
 
         try:
-            file_path.unlink()
+            bound[0].unlink()  # the command's own entry: a link is removed, never its target
             return True
         except Exception as e:
             print(f"Error deleting command file {file_path}: {e}")

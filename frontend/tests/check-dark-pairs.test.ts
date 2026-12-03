@@ -6,50 +6,50 @@ type Finding = { line: number; className: string }
 const find = findUnpairedClasses as (source: string) => Finding[]
 
 describe('check-dark-pairs', () => {
-  it('fails on a light-only 300 or 400 text colour', () => {
+  it('fails on a light-only 300 or 400 text colour', () => { // invariant
     expect(find(`const a = 'rounded text-amber-400'`)).toEqual([{ line: 1, className: 'text-amber-400' }])
     expect(find('const b = `border text-blue-300 p-2`')).toEqual([{ line: 1, className: 'text-blue-300' }])
   })
 
-  it('passes when the same string has a dark partner', () => {
+  it('passes when the same string has a dark partner', () => { // invariant
     expect(find(`const a = 'text-blue-700 dark:text-blue-300'`)).toEqual([])
     expect(find(`const a = 'text-amber-400 dark:text-amber-400'`)).toEqual([])
   })
 
-  it('ignores darker shades and a dark-only utility', () => {
+  it('ignores darker shades and a dark-only utility', () => { // invariant
     expect(find(`const a = 'text-blue-700'`)).toEqual([])
     expect(find(`const a = 'dark:text-blue-300'`)).toEqual([])
   })
 
-  it('fails on a badge tone with no dark text partner (#611)', () => {
+  it('fails on a badge tone with no dark text partner (#611)', () => { // invariant
     expect(find(`const a = 'border-amber-300 text-amber-700'`)).toEqual([{ line: 1, className: 'text-amber-700' }])
     expect(find(`const a = cond ? 'border-blue-200 text-blue-600' : ''`)).toEqual([{ line: 1, className: 'text-blue-600' }])
   })
 
-  it('passes a badge tone with a dark text partner', () => {
+  it('passes a badge tone with a dark text partner', () => { // invariant
     expect(find(`const a = 'border-amber-300 text-amber-700 dark:text-amber-300'`)).toEqual([])
   })
 
-  it('does not flag plain dark text or a different colour pair', () => {
+  it('does not flag plain dark text or a different colour pair', () => { // invariant
     expect(find(`const a = 'text-amber-700'`)).toEqual([])
     expect(find(`const a = 'border-amber-300 text-blue-700'`)).toEqual([])
     expect(find(`const a = 'border-amber-500 text-amber-700'`)).toEqual([])
   })
 
-  it('allows an exception on a badge tone with a reason', () => {
+  it('allows an exception on a badge tone with a reason', () => { // invariant
     expect(find(`// contrast-exempt: bg-zinc-900 in both themes\nconst a = 'border-amber-300 text-amber-700'`)).toEqual([])
   })
 
-  it('allows an exception with a reason on the same line or the line above', () => {
+  it('allows an exception with a reason on the same line or the line above', () => { // invariant
     expect(find(`// contrast-exempt: bg-zinc-900 in both themes\nconst a = 'text-red-400'`)).toEqual([])
     expect(find(`const a = 'text-red-400' // contrast-exempt: bg-zinc-900 in both themes`)).toEqual([])
   })
 
-  it('rejects an exception comment without a reason', () => {
+  it('rejects an exception comment without a reason', () => { // invariant
     expect(find(`// contrast-exempt:\nconst a = 'text-red-400'`)).toHaveLength(1)
   })
 
-  it('finds no unpaired class in the application source', () => {
+  it('finds no unpaired class in the application source', () => { // invariant
     expect((checkDirectory('src') as Array<Finding & { file: string }>).map(f => `${f.file}:${f.line} ${f.className}`)).toEqual([])
   })
 })

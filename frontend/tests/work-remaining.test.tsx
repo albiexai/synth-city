@@ -22,7 +22,7 @@ function progress(state = 'current') {
 beforeEach(() => { vi.mocked(apiClient).mockReset(); vi.mocked(apiClient).mockResolvedValue(progress()) })
 afterEach(() => vi.useRealTimers())
 
-it('shows exactly three short lines and keeps source details in a closed disclosure', async () => {
+it('shows exactly three short lines and keeps source details in a closed disclosure', async () => { // invariant
   render(<WorkPublicationPanel item={item} />)
   const section = await screen.findByRole('region', { name: 'Work remaining' })
   const lines = within(section).getAllByRole('listitem')
@@ -35,7 +35,7 @@ it('shows exactly three short lines and keeps source details in a closed disclos
   expect(section.textContent).not.toMatch(/percent|%|finished by/i)
 })
 
-it('keeps historical claims in details and shows Unknown with the authoritative next action', async () => {
+it('keeps historical claims in details and shows Unknown with the authoritative next action', async () => { // invariant
   vi.mocked(apiClient).mockResolvedValue(progress('historical'))
   render(<WorkPublicationPanel item={item} />)
   const section = await screen.findByRole('region', { name: 'Work remaining' })
@@ -46,7 +46,7 @@ it('keeps historical claims in details and shows Unknown with the authoritative 
   expect(within(section).getByText('The previous report is out of date.')).toBeTruthy()
 })
 
-it('expires a report while refresh hangs and does not restore it after A to B to A', async () => {
+it('expires a report while refresh hangs and does not restore it after A to B to A', async () => { // invariant
   vi.useFakeTimers()
   vi.mocked(apiClient).mockResolvedValueOnce(progress()).mockImplementation(() => new Promise(() => {}))
   const view = render(<WorkPublicationPanel item={item} />)
@@ -62,7 +62,7 @@ it('expires a report while refresh hangs and does not restore it after A to B to
   expect(screen.queryByText(/B2 publishes/)).toBeNull()
 })
 
-it('shows missing reports without inventing a range and complete items without remaining work', async () => {
+it('shows missing reports without inventing a range and complete items without remaining work', async () => { // invariant
   const missing = progress('unavailable')
   Object.assign(missing.remaining_work, { remaining: null, estimate: null, next_action: null,
     reported_at: null, reported_by: null, source_sha: null, completed: null, assumptions: null })
