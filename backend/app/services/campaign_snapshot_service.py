@@ -1597,7 +1597,7 @@ async def _item_time(db, campaign: Campaign, members: list[tuple[str, int]], fac
         merges = [merge for merge in facts.merges.get(key, ()) if began <= merge[0] <= as_of]
         if not merges:
             # A PR merge GitHub gave no time is unknown; a non-merge delivery is outside this metric (V1 review 115).
-            if any(began <= at <= as_of for at in facts.untimed.get(key, ())):
+            if any(began <= at <= as_of for at, _ in facts.untimed_prs.get(key, ())):
                 rows["unknown"].append((None, ["merge_time_not_recorded"]))
                 if spans is not None:
                     spans.append((None, None, []))
@@ -2415,8 +2415,7 @@ class _Deliveries:
     delivered: dict[tuple[str, int], list[datetime]] = field(default_factory=dict)
     # #1246: each sourced merge with its PR artifact and the item lifetime that recorded it
     merges: dict[tuple[str, int], list[tuple[datetime, str | None, str | None]]] = field(default_factory=dict)
-    untimed: dict[tuple[str, int], list[datetime]] = field(default_factory=dict)  # PR merges GitHub gave no time
-    # #1454: each untimed merge's record time and PR artifact
+    # #1454: each untimed merge (one GitHub gave no time): its record time and PR artifact
     untimed_prs: dict[tuple[str, int], list[tuple[datetime, str | None]]] = field(default_factory=dict)
     fallback: set[tuple[tuple[str, int], datetime]] = field(default_factory=set)  # #1454: merges from auto_merged_at
     undelivered: dict[tuple[str, int], list[datetime]] = field(default_factory=dict)
@@ -2462,7 +2461,7 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None, *,
                or_(FactoryAuditEvent.team_context_key == key,
                    FactoryAuditEvent.team_context_key.is_(None) & or_(*references))))).all()
     facts = _Deliveries()
-    scope_repos = (await _scope_repositories(db))[1] if only is not None else {}
+    scope_repos = await _scope_repositories(db) if only is not None else {}
     sourced: set[tuple[str, str | None]] = set()  # each sourced merge's (PR artifact, item lifetime)
     pending: list[tuple[tuple[str, int], datetime, str | None, str | None]] = []  # untimed sourced merges
     for row in rows:
@@ -2526,7 +2525,6 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None, *,
         if dated:
             facts.merges.setdefault(member, []).append((dated, artifact, item_key))
         else:
-            facts.untimed.setdefault(member, []).append(at)
             facts.untimed_prs.setdefault(member, []).append((at, artifact))
     return facts
 
@@ -2541,15 +2539,15 @@ async def _rate_limited(db, coverage, started: datetime, as_of: datetime) -> Fac
                        reasons=[entry.reason or "before_recording", *missing], coverage=label)
     if as_of <= started:
         return _sample("rate_limited_seconds", "second", 0.0, 0, source="github_rate_limit_windows")
+    # #1565 (the Director's decision): a late recording measures the time since it began, a lower bound with its start
+    since = recorded_from if late else started
+    measured = await campaign_rate_limit_time(db, since.replace(tzinfo=UTC), as_of.replace(tzinfo=UTC))
     if late:
-        # #1565 (the Director's decision): the time since recording began, a lower bound with its start
-        measured = await campaign_rate_limit_time(db, recorded_from.replace(tzinfo=UTC), as_of.replace(tzinfo=UTC))
         return _sample("rate_limited_seconds", "second", measured.seconds, measured.sample_count,
                        source="github_rate_limit_windows",
                        reasons=[BEFORE_RECORDING] if measured.seconds is not None
                        else [BEFORE_RECORDING, "rate_limit_history_incomplete"],
                        coverage="partial" if measured.seconds is not None else "unavailable")
-    measured = await campaign_rate_limit_time(db, started.replace(tzinfo=UTC), as_of.replace(tzinfo=UTC))
     if measured.seconds is None:
         return _sample("rate_limited_seconds", "second", None, measured.sample_count,
                        source="github_rate_limit_windows", reasons=["rate_limit_history_incomplete"],
@@ -2588,16 +2586,15 @@ def _pull_identity(artifact: str | None) -> tuple[str, int] | None:
     return (repo, int(number)) if repo and number.isascii() and number.isdigit() else None
 
 
-async def _scope_repositories(db) -> tuple[dict[int, str], dict[str, str]]:
-    """Each watched scope's repository (lower case), by its id and by its audit context key (#1254)."""
-    by_id = {row.id: f"{row.repo_owner}/{row.repo_name}".lower() for row in
-             (await db.execute(select(TeamGithubScope.id, TeamGithubScope.repo_owner, TeamGithubScope.repo_name))).all()}
-    # Only a current key names its scope's repository. A retired key's numeric id may be reused by another repository,
-    # so its repository is not established and its evidence stays unknown (review 534).
-    by_key = {key: by_id[number] for key, number in (await db.execute(
-        select(FactoryContextKey.context_key, FactoryContextKey.numeric_id)
-        .where(FactoryContextKey.key_kind == "scope", FactoryContextKey.retired_at.is_(None)))).all() if number in by_id}
-    return by_id, by_key
+async def _scope_repositories(db) -> dict[str, str]:
+    """Each watched scope's repository (lower case), by its audit context key (#1254), in one read (#1946).
+
+    Only a current key names its scope's repository. A retired key's numeric id may be reused by another repository,
+    so its repository is not established and its evidence stays unknown (review 534)."""
+    return {row.context_key: f"{row.repo_owner}/{row.repo_name}".lower() for row in (await db.execute(
+        select(FactoryContextKey.context_key, TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
+        .join(TeamGithubScope, TeamGithubScope.id == FactoryContextKey.numeric_id)
+        .where(FactoryContextKey.key_kind == "scope", FactoryContextKey.retired_at.is_(None)))).all()}
 
 
 async def _campaign_checks(db, campaign: Campaign, members, facts: _Deliveries,
@@ -2917,7 +2914,7 @@ async def _friction_measures(db, campaign, members, facts, coverage, as_of, gaps
     began = _naive_utc(campaign.started_at)
     ledger = FactoryAuditEvent
     at = func.coalesce(ledger.fact_time, ledger.occurred_at)
-    scope_repos = (await _scope_repositories(db))[1] if only is not None else {}
+    scope_repos = await _scope_repositories(db) if only is not None else {}
     rows = (await db.execute(select(ledger.id, ledger.event_kind, ledger.context_snapshot, ledger.scope_context_key,
                                     ledger.after_values, ledger.action_outcome)
                              .where(ledger.team_context_key == campaign.team_context_key, ledger.occurred_at <= as_of,
