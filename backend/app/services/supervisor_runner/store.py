@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import JSON, and_, delete, func, literal, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from . import unit_name
 
 from app.models.database import (AgentTeamPreset as Team, FactoryContextKey as Key,
     MailExternalActor as Actor, ManagedSupervisorRun as Run, SupervisorReportGrant as Grant,
@@ -35,10 +36,6 @@ class Reservation:
 
 def digest(token: str) -> str:
     return sha256(token.encode()).hexdigest()
-
-
-def unit_name(run_id: str) -> str:
-    return f'synth-supervisor-{UUID(run_id).hex}.service'
 
 
 def team_match(actor_id, team_id, key, version):

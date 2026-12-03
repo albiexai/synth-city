@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models.database import ManagedSupervisorRun as Run, SupervisorRunEvent as Event
 from . import store
+from .monitor import ReconcileMonitor
 from .units import Identity, OwnershipUnknown, SystemUnits, UnitMonitor
 
 
@@ -24,7 +25,7 @@ def recorded(run: Run) -> Identity | None:
 
 
 class Broker:
-    def __init__(self, sessions: async_sessionmaker, units: UnitMonitor):
+    def __init__(self, sessions: async_sessionmaker, units: UnitMonitor | ReconcileMonitor):
         self.sessions, self.units = sessions, units
 
     async def launch(self, *, request_key: UUID, actor_id: int, bindings: dict[int, tuple[str, int]],
@@ -84,6 +85,8 @@ class Broker:
                     await store.transition(db, run, 'ownership_unknown')
 
     async def console(self, run_id: str):
+        if not isinstance(self.units, UnitMonitor):
+            raise PermissionError('reconciliation worker cannot attach')
         async with self.sessions() as db:
             run = await db.get(Run, run_id)
             if not run or run.state != 'running' or not (identity := recorded(run)):
@@ -91,6 +94,8 @@ class Broker:
         return await asyncio.to_thread(self.units.snapshot, run_id, identity, tail=True)
 
     async def stop(self, run_id: str) -> None:
+        if not isinstance(self.units, UnitMonitor):
+            raise PermissionError('reconciliation worker cannot stop')
         async with self.sessions() as db:
             run = await db.get(Run, run_id)
             if not run or run.state != 'running' or not (identity := recorded(run)):

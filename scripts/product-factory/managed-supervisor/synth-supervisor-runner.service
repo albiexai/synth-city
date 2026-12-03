@@ -1,9 +1,16 @@
 [Unit]
 Description=Reconcile managed Supervisor run identities and confirmed exits
 After=albiex-synth-city-product.service
+PartOf=albiex-synth-city-product.service
+Requisite=albiex-synth-city-product.service
+Requires=synth-supervisor-monitor.socket
+After=synth-supervisor-monitor.socket
 
 [Service]
 Type=exec
+User=deckproductctl
+Group=deckproductctl
+CapabilityBoundingSet=
 # Deliberately separate from the API and every per-run unit. No [Install] target or launch socket.
 EnvironmentFile=/etc/synth-supervisor-runner/database.conf
 ExecStart=/opt/synth-supervisor-runner/venv/bin/python -I -m app.services.supervisor_runner

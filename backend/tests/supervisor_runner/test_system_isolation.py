@@ -10,7 +10,7 @@ import time
 from uuid import uuid4
 
 import pytest
-from app.services.supervisor_runner.store import unit_name
+from app.services.supervisor_runner import unit_name
 from app.services.supervisor_runner.units import OwnershipUnknown, SystemUnits
 
 

@@ -12,7 +12,8 @@ from sqlalchemy import select
 
 from app.models.database import ManagedSupervisorRun as Run, SupervisorRunEvent as Event
 from app.services.supervisor_runner.broker import Broker
-from app.services.supervisor_runner.store import Conflict, unit_name
+from app.services.supervisor_runner import unit_name
+from app.services.supervisor_runner.store import Conflict
 from app.services.supervisor_runner.units import SystemUnits, UnitMonitor, OwnershipUnknown
 from tests.supervisor_runner.test_reservation import sessions  # noqa: F401 (fixture)
 
@@ -72,7 +73,6 @@ async def test_real_unit_survives_two_brokers_and_one_launch_wins(sessions):
                     return None
                 return snap if marker in snap.tail else None
             before = await until(lambda: observed(initial, b'before-restart'))
-            del initial
             # Fresh broker and manager client, no connection or process object carried over.
             restarted = Broker(sessions, UserUnits(root))
             assert await restarted.launch(**request) == run_id and not restarted.units.starts

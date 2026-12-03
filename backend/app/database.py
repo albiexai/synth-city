@@ -8,17 +8,12 @@ from sqlalchemy import Column, DateTime, Integer, Table, event, select, text
 from sqlalchemy.exc import OperationalError
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy.orm import DeclarativeBase
+from app.models.base import Base, configure_sqlite_connection
 
 from app.config import settings
 from app.upgrade_bootstrap import prepare_resource_locations
 
 logger = logging.getLogger(__name__)
-
-
-class Base(DeclarativeBase):
-    """Base class for all database models."""
-    pass
 
 
 SLOT_CHANGE_COVERAGE = Table(
@@ -44,22 +39,6 @@ engine = create_async_engine(
     future=True,
     hide_parameters=True,
 )
-
-
-# WAL permits readers and a writer to overlap. SQLite still has one writer;
-# stale read snapshots may need rollback before a write can succeed. A busy
-# timeout alone does not recover that condition. WAL persists in the DB header.
-SQLITE_BUSY_TIMEOUT_MS = 15000  # #1149: writes take milliseconds; ride out a burst, then answer 503
-
-
-def configure_sqlite_connection(dbapi_conn, busy_timeout_ms: int = SQLITE_BUSY_TIMEOUT_MS) -> None:
-    """The pragmas every SQLite connection of this app gets (also used by tests that need the real behavior)."""
-    cur = dbapi_conn.cursor()
-    cur.execute("PRAGMA journal_mode=WAL")
-    cur.execute("PRAGMA synchronous=NORMAL")
-    cur.execute("PRAGMA foreign_keys=ON")
-    cur.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-    cur.close()
 
 
 if settings.database_url.startswith("sqlite"):

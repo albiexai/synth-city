@@ -16,7 +16,7 @@ import tempfile
 from uuid import UUID
 
 from .console import PACKET_BYTES, peer, start_ticks
-from .store import unit_name
+from . import unit_name
 
 
 class OwnershipUnknown(Exception):
