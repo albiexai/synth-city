@@ -685,11 +685,8 @@ async def test_the_three_observations_read_the_key_in_the_same_statement_as_the_
 @pytest.mark.asyncio
 async def test_a_check_in_whose_team_is_deleted_before_the_response_gets_the_defined_refusal(db, supervisor_client, monkeypatch):
     """V1, #1356: the team can disappear after the check-in commits. The caller gets 409 and refreshes, not a 500."""
-    from fastapi import HTTPException
     from sqlalchemy import text
     import app.services.agent_team_supervisor_service as service
-    from app.api.v1.external_agent_mail import checkin_supervisor
-    from app.models.schemas import SupervisorCheckinRequest
     team, actor = await keyed_team(db)
     team_id, actor_id = team.id, actor.id
     await put_supervisor(supervisor_client, team_id, {"actor_id": actor_id})
@@ -705,9 +702,9 @@ async def test_a_check_in_whose_team_is_deleted_before_the_response_gets_the_def
         return await real(connection, preset_id)
 
     monkeypatch.setattr(service, "_team_and_key", deleting_before_the_final_read)
-    request = SupervisorCheckinRequest(preset_id=team_id, next_check_at=datetime.now(timezone.utc) + timedelta(hours=1))
-    with pytest.raises(HTTPException) as refusal:
-        await checkin_supervisor(request, "Bearer synthetic-actor-token", db)
+    refusal = await supervisor_client.post("/api/v1/external/agent-mail/supervisor-checkin",
+        headers={"Authorization": "Bearer synthetic-actor-token"},
+        json={"preset_id": team_id, "next_check_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()})
     assert len(calls) == 2
     assert committed["checked_at"] is not None, "the check-in was committed before the team was deleted"
-    assert refusal.value.status_code == 409 and refusal.value.detail == "supervisor_binding_changed"
+    assert refusal.status_code == 409 and refusal.json()["detail"] == "supervisor_binding_changed"

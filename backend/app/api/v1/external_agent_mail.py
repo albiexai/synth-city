@@ -179,21 +179,42 @@ async def get_external_actor_me(actor: MailExternalActor = Depends(external_acto
     return external_agent_mail_service.actor_response(actor)
 
 
+async def _checkin_credential(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> MailExternalActor | str:
+    """Authenticate untagged Mail reports before FastAPI validates the report fields."""
+    from app.services.supervisor_runner.store import digest
+
+    try:
+        payload = await request.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict) or payload.get("run_id") is None:
+        return await external_actor(authorization, db)
+
+    token = _bearer_token(authorization)
+    if not token:
+        logging.getLogger(__name__).warning("managed_report_denied: missing credential")
+        raise HTTPException(status_code=401, detail="report_credential_required")
+    return digest(token)
+
+
 @router.post("/supervisor-checkin", response_model=SupervisorReportObservation)
-async def checkin_supervisor(request: SupervisorCheckinRequest,
-    authorization: Optional[str] = Header(default=None), db: AsyncSession = Depends(get_db)):
+async def checkin_supervisor(
+    request: SupervisorCheckinRequest,
+    credential: MailExternalActor | str = Depends(_checkin_credential),
+    db: AsyncSession = Depends(get_db),
+):
     from app.services.agent_team_supervisor_service import supervisor_checkin
-    from app.services.supervisor_runner.store import digest, report_authority
+    from app.services.supervisor_runner.store import report_authority
 
     managed = None
-    if request.run_id is None:
-        actor = await external_actor(authorization, db)
+    if isinstance(credential, MailExternalActor):
+        actor = credential
     else:
-        token = _bearer_token(authorization)
-        if not token:
-            logging.getLogger(__name__).warning("managed_report_denied: missing credential")
-            raise HTTPException(status_code=401, detail="report_credential_required")
-        managed = (request.run_id, digest(token))
+        managed = (request.run_id, credential)
         actor_id = await db.scalar(report_authority(*managed, request.preset_id))
         if actor_id is None:
             logging.getLogger(__name__).warning("managed_report_denied: authority mismatch")
