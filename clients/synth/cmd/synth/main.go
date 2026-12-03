@@ -34,6 +34,8 @@ Work list returns one page; pass its next cursor with the same filters to contin
 Work show and watch work take a Factory work item ID, not a GitHub issue number.
 On the workboard, press / and enter a GitHub issue number to search across pages within your filters.
 Press s on the workboard to cycle updated, status (attention first), and priority (1 first, unreported last).
+Press S (Shift+s) to observe a team's Supervisor check-ins and last report. This read-only screen
+requires SYNTH_CITY_OPERATOR_TOKEN and an HTTPS or loopback controller. Esc returns to your selection.
 Press n on the workboard for Needs you. Enter opens the selected work item or agent list.
 Press p for active campaign progress by team, or r in that view to refresh.
 Press v to hide or show Observed Changes. Hidden changes are still recorded.

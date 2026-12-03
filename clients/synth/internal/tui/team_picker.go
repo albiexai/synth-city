@@ -11,12 +11,13 @@ import (
 	"synth.local/client/internal/observe"
 )
 
-// Row zero clears the filter, including when the roster endpoint is unavailable.
+// The filter picker includes “All teams”; Supervisor observation requires one team.
 type teamPicker struct {
-	teams  []factory.Team
-	row    int
-	cancel context.CancelFunc
-	err    error
+	teams         []factory.Team
+	forSupervisor bool
+	row           int
+	cancel        context.CancelFunc
+	err           error
 }
 
 type teamResult struct {
@@ -35,10 +36,17 @@ func teamLabel(t factory.Team) string {
 	return fmt.Sprintf("%s (#%d)", t.Name, t.ID)
 }
 
-func (m *model) pickTeam() tea.Cmd {
+func (p *teamPicker) firstTeam() int {
+	if p.forSupervisor {
+		return 0
+	}
+	return 1
+}
+
+func (m *model) pickTeam(forSupervisor bool) tea.Cmd {
 	m.closePicker()
 	ctx, cancel := context.WithCancel(m.ctx)
-	p := &teamPicker{cancel: cancel}
+	p := &teamPicker{cancel: cancel, forSupervisor: forSupervisor}
 	m.picker = p
 	client := m.client
 	return func() tea.Msg {
@@ -63,7 +71,7 @@ func (m *model) receiveTeams(msg teamResult) {
 	p.cancel, p.teams, p.err = nil, msg.teams, msg.err
 	for i, t := range p.teams {
 		if t.ID == m.query.Team {
-			p.row, m.teamName = i+1, t.Name
+			p.row, m.teamName = i+p.firstTeam(), t.Name
 			break
 		}
 	}
@@ -76,25 +84,28 @@ func (m *model) teamKey(key string) tea.Cmd {
 		m.closePicker()
 	case "r":
 		if p.cancel == nil {
-			return m.pickTeam()
+			return m.pickTeam(p.forSupervisor)
 		}
 	case "up", "k":
 		p.row = max(0, p.row-1)
 	case "down", "j":
-		p.row = min(len(p.teams), p.row+1)
+		p.row = min(max(0, len(p.teams)+p.firstTeam()-1), p.row+1)
 	case "home":
 		p.row = 0
 	case "end":
-		p.row = len(p.teams)
+		p.row = max(0, len(p.teams)+p.firstTeam()-1)
 	case "enter":
-		if p.cancel != nil {
+		if p.cancel != nil || (p.forSupervisor && len(p.teams) == 0) {
 			return nil
 		}
 		var team factory.Team
-		if p.row > 0 {
-			team = p.teams[p.row-1]
+		if index := p.row - p.firstTeam(); index >= 0 {
+			team = p.teams[index]
 		}
 		m.closePicker()
+		if p.forSupervisor {
+			return m.openSupervisor(team)
+		}
 		if m.query.Team != team.ID {
 			m.query.Team, m.teamName = team.ID, team.Name
 			m.pages, m.events, m.attention = nil, observe.Feed{}, sample{}
@@ -107,22 +118,29 @@ func (m *model) teamKey(key string) tea.Cmd {
 func renderPicker(s screen, p ink) string {
 	w, h := s.Width, s.Height
 	picker := s.picker
-	lines := []string{section(p, "Filter by team", w)}
+	title := "Filter by team"
+	if picker.forSupervisor {
+		title = "Supervisor · Choose a team"
+	}
+	lines := []string{section(p, title, w)}
 	if h == 1 {
 		return lines[0]
 	}
-	if picker.cancel != nil {
+	if picker.cancel != nil && h > 2 {
 		lines = append(lines, p.apply(quiet, clip("Reading teams…", w)))
-	} else {
+	} else if picker.cancel == nil {
 		if picker.err != nil && h >= 4 {
 			lines = append(lines, p.apply(danger, clip("Could not load teams: "+plain(picker.err.Error()), w)))
 		}
+		if picker.forSupervisor && picker.err == nil && len(picker.teams) == 0 && h > 2 {
+			lines = append(lines, p.apply(quiet, clip("No teams available.", w)))
+		}
 		room := max(0, h-len(lines)-1)
 		first := max(0, picker.row-room+1)
-		for i := first; i <= len(picker.teams) && len(lines) < h-1; i++ {
+		for i := first; i < len(picker.teams)+picker.firstTeam() && len(lines) < h-1; i++ {
 			var t factory.Team
-			if i > 0 {
-				t = picker.teams[i-1]
+			if index := i - picker.firstTeam(); index >= 0 {
+				t = picker.teams[index]
 			}
 			label := plain(teamLabel(t))
 			if i == picker.row {
@@ -136,6 +154,9 @@ func renderPicker(s screen, p ink) string {
 		lines = append(lines, "")
 	}
 	hints := []string{"Enter apply", "Esc cancel", "↑/↓ select", "Home all teams", "r reload"}
+	if picker.forSupervisor {
+		hints = []string{"Enter observe", "Esc cancel", "↑/↓ select", "r reload"}
+	}
 	if picker.cancel != nil {
 		hints = []string{"Esc cancel"}
 	}

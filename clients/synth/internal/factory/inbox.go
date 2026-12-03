@@ -7,10 +7,11 @@ import (
 	"strings"
 )
 
-// A row names only a recorded work or slot ID. An issue number by itself is not a navigation target.
+// Rows route by recorded work, slot or team Supervisor identity, never an issue number alone.
 type InboxRow struct {
 	TeamID, SlotID, WorkID, IssueNumber int64
 	Team, Title, Detail, Key            string
+	Supervisor                          bool // This is a team Supervisor observation, not a work item or slot.
 }
 type Inbox struct {
 	Rows     []InboxRow
@@ -95,7 +96,7 @@ func (c *Client) readInbox(ctx context.Context, team Team) teamInbox {
 	}
 	var out teamInbox
 	add := func(ref inboxRef, slot int64, kind, title, detail string) {
-		out.Rows = append(out.Rows, InboxRow{TeamID: team.ID, Team: team.Name, WorkID: ref.Work, IssueNumber: ref.Issue, SlotID: slot, Title: title, Detail: detail, Key: fmt.Sprintf("%d/%d/%d/%d/%d/%s", team.ID, ref.Scope, ref.Work, ref.Issue, slot, kind)})
+		out.Rows = append(out.Rows, InboxRow{TeamID: team.ID, Team: team.Name, WorkID: ref.Work, IssueNumber: ref.Issue, SlotID: slot, Supervisor: kind == "supervisor", Title: title, Detail: detail, Key: fmt.Sprintf("%d/%d/%d/%d/%d/%s", team.ID, ref.Scope, ref.Work, ref.Issue, slot, kind)})
 	}
 	covered := make(map[[2]int64]bool)
 	for _, a := range s.Actions {

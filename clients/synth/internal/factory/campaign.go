@@ -118,11 +118,11 @@ func (c *Client) readCampaignClock(ctx context.Context, row *CampaignProgress) {
 	}
 	rec := result.Campaigns[0]
 	if rec.Team.ID == row.Team.ID && rec.Status == row.Status {
-		row.StartedAt, row.AsOf = campaignUTC(rec.Start), campaignUTC(result.AsOf)
+		row.StartedAt, row.AsOf = controllerUTC(rec.Start), controllerUTC(result.AsOf)
 	}
 }
 
-func campaignUTC(s string) time.Time {
+func controllerUTC(s string) time.Time {
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil {
 		// The controller also emits ISO datetimes normalized to UTC without a suffix.

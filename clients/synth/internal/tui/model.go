@@ -19,6 +19,7 @@ type screen struct {
 	Width, Height                          int
 	Now                                    time.Time
 	inbox                                  *inboxPanel
+	supervisor                             *supervisorPanel
 	Items                                  []factory.Work
 	Counts                                 map[string]int
 	Total                                  int
@@ -50,6 +51,7 @@ type reader interface {
 	AgentPanes(context.Context, int64) ([]factory.AgentPane, error)
 	Inbox(context.Context, int64) (factory.Inbox, error)
 	PreviewPane(context.Context, factory.AgentPane) (string, error)
+	Supervisor(context.Context, int64) (factory.SupervisorObservation, error)
 }
 
 type resource int
@@ -122,6 +124,7 @@ type model struct {
 	search               *issueSearch
 	agents               *agentPicker
 	inbox                *inboxPanel
+	supervisor           *supervisorPanel
 	openTerminal         func(context.Context, factory.AgentPane, bool) (agentterm.Stream, error)
 	teamName             string
 	host                 string
@@ -390,11 +393,15 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		m.closeSearch()
 		m.closeAgents()
 		m.closeInbox()
+		m.closeSupervisor()
 		for i := range m.reads {
 			m.reads[i].stop()
 		}
 		m.stopWake()
 		return tea.Quit
+	}
+	if m.supervisor != nil {
+		return m.supervisorKey(key)
 	}
 	if m.agents != nil {
 		return m.agentKey(key)
@@ -429,6 +436,13 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		return nil
 	}
 	switch key {
+	case "S":
+		if m.inspect == nil {
+			if m.query.Team == 0 {
+				return m.pickTeam(true)
+			}
+			return m.openSupervisor(factory.Team{ID: m.query.Team, Name: m.teamName})
+		}
 	case "n":
 		if m.inspect == nil {
 			m.inbox = &inboxPanel{team: m.query.Team}
@@ -460,7 +474,7 @@ func (m *model) key(key string, now time.Time) tea.Cmd {
 		return m.readIssue(work)
 	case "t":
 		if m.inspect == nil {
-			return m.pickTeam()
+			return m.pickTeam(false)
 		}
 	case "up", "k":
 		m.move(-1, now)
@@ -570,7 +584,9 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 	}
 	earliest(m.agentExpiry(now))
 	earliest(m.agentRefreshDue())
-	if m.inbox != nil && m.inspect == nil && m.agents == nil {
+	if m.supervisor != nil {
+		earliest(m.supervisor.due)
+	} else if m.inbox != nil && m.inspect == nil && m.agents == nil {
 		earliest(m.inbox.due)
 	}
 	if m.campaigns != nil {
@@ -633,6 +649,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveIssue(msg)
 	case commentResult:
 		m.receiveComments(msg)
+	case supervisorResult:
+		m.receiveSupervisor(msg, now)
 	case inboxResult:
 		m.receiveInbox(msg, now)
 	case previewResult:
@@ -673,14 +691,18 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			campaigns = m.readCampaigns()
 		}
 		var inbox tea.Cmd
-		if p := m.inbox; p != nil && m.inspect == nil && m.agents == nil && !p.due.IsZero() && !now.Before(p.due) {
+		if p := m.inbox; p != nil && m.supervisor == nil && m.inspect == nil && m.agents == nil && !p.due.IsZero() && !now.Before(p.due) {
 			inbox = m.readInbox()
 		}
 		var agents tea.Cmd
 		if t := m.agentRefreshDue(); !t.IsZero() && !now.Before(t) {
 			agents = m.refreshAgents()
 		}
-		cmd = tea.Batch(a, b, campaigns, inbox, agents)
+		var supervisor tea.Cmd
+		if p := m.supervisor; p != nil && !p.due.IsZero() && !now.Before(p.due) {
+			supervisor = m.readSupervisor()
+		}
+		cmd = tea.Batch(a, b, campaigns, inbox, agents, supervisor)
 	}
 	return m, tea.Batch(cmd, m.schedule(now))
 }
@@ -727,6 +749,7 @@ func (m *model) screen(now time.Time) screen {
 		Inspect: m.inspect != nil, Follow: m.follow, Frozen: m.frozen, Loading: r.cancel != nil, Help: m.help,
 		Category: m.query.Category, Note: m.note, Events: m.events.Entries(), HasNext: m.page.NextCursor != "", HasPrev: len(m.pages) > 0}
 	s.Now = now
+	s.supervisor = m.supervisor
 	s.Sort = m.query.Sort
 	s.SortUnsupported = errors.Is(m.reads[board].err, factory.ErrSortUnsupported)
 	if m.inspect == nil {

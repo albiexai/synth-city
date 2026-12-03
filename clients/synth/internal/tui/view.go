@@ -179,6 +179,9 @@ func render(s screen) string {
 	}
 	_, noColor := os.LookupEnv("NO_COLOR")
 	p := ink(!noColor)
+	if s.supervisor != nil {
+		return renderSupervisor(s, p)
+	}
 	if s.agents != nil {
 		return renderAgents(s, p)
 	}
@@ -531,7 +534,7 @@ func keyStrip(s screen, p ink) string {
 	case s.Inspect:
 		hints = []string{"d hide", "i issue", "m agents", feedHint, "p campaigns", "Esc back", "j/k scroll", "o browser", "y copy URL", "a attention"}
 	default:
-		hints = []string{"Enter details", "n needs you", "i issue", "/ find", "m agents", feedHint}
+		hints = []string{"Enter details", "n needs you", "i issue", "/ find", "m agents", "S Supervisor", feedHint}
 		if s.CanRecall {
 			hints = append(hints, "d recall")
 		}
@@ -575,6 +578,7 @@ func helpRows(s screen, p ink) []string {
 	bind("y", "Copy GitHub issue URL to clipboard")
 	if !s.Follow {
 		bind("n", "Open Needs you for the current team filter")
+		bind("S", "Observe the team's Supervisor (read-only)")
 		bind("s", "Sort board: updated → status → priority")
 		bind("/", "Search workboard by GitHub issue number")
 		bind("↑/↓  j/k", "Select work · scroll in detail")

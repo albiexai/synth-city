@@ -83,6 +83,9 @@ func (m *model) inboxKey(k string) tea.Cmd {
 	case "enter":
 		if len(p.Rows) > 0 {
 			r := p.Rows[p.row]
+			if r.Supervisor {
+				return m.openSupervisor(factory.Team{ID: r.TeamID, Name: r.Team})
+			}
 			if r.SlotID > 0 {
 				return m.pickAgentFor(r.TeamID, r.SlotID)
 			}
@@ -146,7 +149,9 @@ func renderInbox(s screen, p ink) string {
 	if len(a.Rows) > 0 {
 		sel := a.Rows[a.row]
 		action := ""
-		if sel.SlotID > 0 {
+		if sel.Supervisor {
+			action = "Enter Supervisor"
+		} else if sel.SlotID > 0 {
 			action = "Enter agents"
 		} else if sel.WorkID > 0 {
 			action = "Enter work"
