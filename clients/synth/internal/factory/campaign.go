@@ -1,0 +1,217 @@
+package factory
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"synth.local/client/internal/githubissue"
+)
+
+// CampaignProgress is one team's visible campaign. ToDo is a lower bound when
+// BacklogKnown is false. When Err is set, the team's progress is unavailable.
+type CampaignProgress struct {
+	Team                            Team
+	Name, Status                    string
+	ParentIssue                     string // owner/repo#number, when configured
+	Done, UnderWay, ToDo, Attention int
+	BacklogKnown, BacklogStale      bool
+	StartedAt, AsOf                 time.Time // UTC; from the same live campaign list snapshot
+	Err                             error
+}
+
+// Campaigns reads one selected team or, for teamID zero, every team in roster
+// order. A failed summary remains a row; only roster or cancellation failures
+// prevent returning the other teams' observations.
+func (c *Client) Campaigns(ctx context.Context, teamID int64) ([]CampaignProgress, error) {
+	rows, err := readByTeam(ctx, c, teamID, c.readCampaign)
+	return slices.DeleteFunc(rows, func(r CampaignProgress) bool { return r.Status == "" && r.Err == nil }), err
+}
+
+// Keep team reads bounded and results in roster order, including per-team failures.
+func readByTeam[T any](ctx context.Context, c *Client, teamID int64, read func(context.Context, Team) T) ([]T, error) {
+	if teamID < 0 {
+		return nil, errors.New("team ID must be positive")
+	}
+	if teamID != 0 {
+		// The summary identifies the team by ID, but does not include its name.
+		row := read(ctx, Team{ID: teamID, Name: fmt.Sprintf("Team #%d", teamID)})
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return []T{row}, nil
+	}
+	teams, err := c.Teams(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]T, len(teams))
+	const maxParallel = 4
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(len(teams), maxParallel) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				rows[i] = read(ctx, teams[i])
+			}
+		}()
+	}
+submit:
+	for i := range teams {
+		select {
+		case <-ctx.Done():
+			break submit
+		case jobs <- i:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (c *Client) readCampaign(ctx context.Context, team Team) CampaignProgress {
+	raw, err := c.get(ctx, "/api/v1/agent-teams/presets/"+strconv.FormatInt(team.ID, 10)+"/summary", nil)
+	if err != nil {
+		return CampaignProgress{Team: team, Err: err}
+	}
+	row := decodeCampaign(raw, team)
+	if row.Status == "active" || row.Status == "finishing" {
+		c.readCampaignClock(ctx, &row)
+	}
+	return row
+}
+
+// Only recorded campaigns have a start. Failure to resolve timing must not
+// discard independently observed counts, or borrow a previous campaign's date.
+func (c *Client) readCampaignClock(ctx context.Context, row *CampaignProgress) {
+	raw, err := c.get(ctx, "/api/v1/factory/campaigns", url.Values{
+		"status": {"live"}, "team_id": {strconv.FormatInt(row.Team.ID, 10)}, "limit": {"1"},
+	})
+	if err != nil {
+		return
+	}
+	var result struct {
+		Version   int    `json:"schema_version"`
+		AsOf      string `json:"generated_at"`
+		Total     int
+		Campaigns []struct {
+			Team   Team
+			Status string
+			Start  string `json:"started_at"`
+		}
+	}
+	if json.Unmarshal(raw, &result) != nil || result.Version != 1 || result.Total != 1 || len(result.Campaigns) != 1 {
+		return
+	}
+	rec := result.Campaigns[0]
+	if rec.Team.ID == row.Team.ID && rec.Status == row.Status {
+		row.StartedAt, row.AsOf = campaignUTC(rec.Start), campaignUTC(result.AsOf)
+	}
+}
+
+func campaignUTC(s string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		// The controller also emits ISO datetimes normalized to UTC without a suffix.
+		t, _ = time.Parse("2006-01-02T15:04:05", s)
+	}
+	return t.UTC()
+}
+
+func campaignParentRef(raw string) string {
+	path, ok := strings.CutPrefix(raw, "https://github.com/")
+	if !ok {
+		return ""
+	}
+	parts := strings.SplitN(strings.TrimSuffix(path, "/"), "/", 4)
+	if len(parts) != 4 || parts[2] != "issues" {
+		return ""
+	}
+	number, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || !githubissue.ValidRef(parts[0], parts[1], number) {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s#%d", parts[0], parts[1], number)
+}
+
+func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
+	var summary struct {
+		PresetID       int64 `json:"preset_id"`
+		Description    string
+		ParentIssueURL string `json:"parent_issue_url"`
+		Campaign       *struct {
+			Status        *string    `json:"campaign_status"`
+			Done          *int       `json:"done_count"`
+			UnderWay      *int       `json:"under_way_count"`
+			Attention     *int       `json:"attention_count"`
+			Queued        *int       `json:"queued_count"`
+			NotStarted    *int       `json:"not_started_count"`
+			DispatchOrder []struct{} `json:"dispatch_order"`
+			BacklogState  string     `json:"backlog_state"`
+			BacklogStale  bool       `json:"backlog_stale"`
+		}
+	}
+	invalid := func(why string) CampaignProgress {
+		return CampaignProgress{Team: team, Err: fmt.Errorf("%w: %s", ErrSchema, why)}
+	}
+	if json.Unmarshal(raw, &summary) != nil || summary.PresetID != team.ID || summary.Campaign == nil {
+		return invalid("invalid team campaign summary")
+	}
+	c := summary.Campaign
+	status := "observed"
+	if c.Status != nil {
+		switch *c.Status {
+		case "finished":
+			return CampaignProgress{}
+		case "active", "finishing":
+			status = *c.Status
+		default:
+			return invalid("invalid campaign status")
+		}
+	}
+	for _, n := range [...]*int{c.Done, c.UnderWay, c.Attention, c.Queued} {
+		if n == nil || *n < 0 {
+			return invalid("invalid campaign count")
+		}
+	}
+	if c.NotStarted != nil && *c.NotStarted < 0 {
+		return invalid("invalid not-started count")
+	}
+	todo := *c.Queued
+	switch c.BacklogState {
+	case "available":
+		if c.NotStarted == nil || *c.NotStarted > math.MaxInt-todo {
+			return invalid("invalid available backlog count")
+		}
+		todo += *c.NotStarted
+	case "backlog unavailable": // Only the queue is known.
+	default:
+		return invalid("invalid backlog state")
+	}
+	if status == "observed" && *c.UnderWay == 0 && *c.Attention == 0 && *c.Queued == 0 && len(c.DispatchOrder) == 0 {
+		return CampaignProgress{}
+	}
+	name := strings.TrimSpace(Plain(summary.Description))
+	if name == "" {
+		name = team.Name
+	}
+	return CampaignProgress{
+		Team: team, Name: name, Status: status,
+		ParentIssue: campaignParentRef(summary.ParentIssueURL),
+		Done:        *c.Done, UnderWay: *c.UnderWay, Attention: *c.Attention, ToDo: todo,
+		BacklogKnown: c.BacklogState == "available", BacklogStale: c.BacklogStale,
+	}
+}

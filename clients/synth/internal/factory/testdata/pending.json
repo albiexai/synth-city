@@ -1,0 +1,135 @@
+{
+  "generated_at": "2026-09-30T12:00:00Z",
+  "schema_version": 1,
+  "work_item": {
+    "actions": [
+      {
+        "block_code": "not_escalated",
+        "name": "retry",
+        "reason": "Only escalated work can be retried.",
+        "required_actor": "leader",
+        "state": "blocked"
+      },
+      {
+        "block_code": "unknown",
+        "name": "resume_attempt",
+        "reason": "Open attempt recovery to check available actions.",
+        "required_actor": "operator",
+        "state": "unknown"
+      },
+      {
+        "block_code": "unknown",
+        "name": "escalate_attempt",
+        "reason": "Open attempt recovery to check available actions.",
+        "required_actor": "operator",
+        "state": "unknown"
+      },
+      {
+        "block_code": "unknown",
+        "name": "cancel_continuation_request",
+        "reason": "Open attempt recovery to check available actions.",
+        "required_actor": "owner",
+        "state": "unknown"
+      },
+      {
+        "block_code": "unknown",
+        "name": "cancel_active_revision",
+        "reason": "Open attempt recovery to check available actions.",
+        "required_actor": "operator",
+        "state": "unknown"
+      },
+      {
+        "block_code": "unknown",
+        "name": "release_recovery_checkpoint",
+        "reason": "Open attempt recovery to check available actions.",
+        "required_actor": "operator",
+        "state": "unknown"
+      }
+    ],
+    "approver": {
+      "member_id": 1,
+      "slot_id": 1,
+      "source": "explicit_assignment"
+    },
+    "approver_session": {
+      "agent_status": {
+        "activity_reason": "no_current_binding",
+        "activity_state": "unknown",
+        "checked_at": "2026-09-30T12:00:00Z",
+        "idle_since": null,
+        "session_state": "offline",
+        "valid_until": "2026-09-30T12:00:15Z",
+        "waiting_input": null,
+        "wake_reason": "wake_target_unbound",
+        "wake_state": "cannot_wake"
+      },
+      "bridge_target": null,
+      "observed_provider": null,
+      "state": "offline"
+    },
+    "category": "queued",
+    "item": {
+      "active_scope_revision": 0,
+      "active_scope_status": null,
+      "approval_round_count": 0,
+      "attempt_phase": "implementation",
+      "checks_unavailable_reason": null,
+      "checks_unavailable_since": null,
+      "created_at": "2026-09-30T12:00:00Z",
+      "diagnostic_retry_count": 0,
+      "dispatch_status": "pending",
+      "github_updated_at": "2026-09-30T12:00:00Z",
+      "id": 1,
+      "issue_number": 1,
+      "issue_title": "Fixture issue 1",
+      "issue_type": "code",
+      "last_verified_sha": null,
+      "pending_approval_kind": null,
+      "pending_approval_status": null,
+      "pr_number": null,
+      "required_ci_unreadable": null,
+      "retry_count": 0,
+      "scope_id": 1,
+      "updated_at": "2026-09-30T12:00:00Z"
+    },
+    "links": {
+      "bridge_target": null,
+      "launch_plan": {
+        "slot_id": 1,
+        "team_id": 1
+      },
+      "mail": null
+    },
+    "owner": null,
+    "policy": {
+      "continuation_enabled": true,
+      "max_approval_rounds": 3,
+      "max_verification_retries": 2,
+      "merge_policy": "human"
+    },
+    "repository": {
+      "display_name": "fixture/shared",
+      "github": {
+        "name": "shared",
+        "owner": "fixture"
+      },
+      "scope_id": 1
+    },
+    "session": {
+      "agent_status": null,
+      "bridge_target": null,
+      "observed_provider": null,
+      "state": "unknown"
+    },
+    "team": {
+      "id": 1,
+      "name": "Fixture team 1"
+    },
+    "waiting": {
+      "actor": "unknown",
+      "reason_code": "work_queued",
+      "summary": "Waiting for dispatch."
+    },
+    "workspace": null
+  }
+}
