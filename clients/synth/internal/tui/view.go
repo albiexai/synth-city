@@ -123,7 +123,7 @@ func compose(s screen, p ink) frame {
 	}
 	if !s.Help && !s.Follow && s.Counts != nil && h >= 7 {
 		parts := []string{p.apply(heading, strconv.Itoa(s.Total)+" total")}
-		for _, key := range []string{"attention", "active", "review", "queued", "finished", "unknown"} {
+		for _, key := range factory.BoardCategories() {
 			if n, ok := s.Counts[key]; ok {
 				part := strconv.Itoa(n) + " " + key
 				style := stateStyle(key)

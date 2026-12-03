@@ -189,7 +189,7 @@ func listParams(q Query) (url.Values, error) {
 		params.Set("team_id", strconv.FormatInt(q.Team, 10))
 	}
 	if q.Category != "" {
-		if q.Category != "open" && q.Category != "all" && !category(q.Category) {
+		if !ValidCategoryFilter(q.Category) {
 			return nil, errors.New("invalid work category")
 		}
 		params.Set("category", q.Category)

@@ -3,19 +3,18 @@ package factory
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"synth.local/client/internal/githubissue"
 )
 
-var categories = [...]string{"queued", "active", "review", "attention", "finished", "unknown"}
+var categories = [...]string{"attention", "review", "active", "queued", "waiting", "split", "finished", "unknown"}
 
-func category(s string) bool {
-	for _, c := range categories {
-		if s == c {
-			return true
-		}
-	}
-	return false
+// BoardCategories lists row categories in the controller's status sort order. Treat as read-only.
+func BoardCategories() []string { return categories[:] }
+
+func ValidCategoryFilter(s string) bool {
+	return s == "all" || s == "open" || slices.Contains(BoardCategories(), s)
 }
 
 // Decode the fields the client consumes; additive fields remain in Raw for
@@ -54,7 +53,7 @@ func (w Work) GitHubRef() string {
 }
 
 func (p projection) work() (Work, error) {
-	if p.Item.ID <= 0 || p.Item.Title == nil || p.Item.Status == nil || !category(p.Category) || p.Team.Name == nil || p.Repository.Name == nil || p.Session.State == nil {
+	if p.Item.ID <= 0 || p.Item.Title == nil || p.Item.Status == nil || !slices.Contains(BoardCategories(), p.Category) || p.Team.Name == nil || p.Repository.Name == nil || p.Session.State == nil {
 		return Work{}, fmt.Errorf("%w: invalid work projection", ErrSchema)
 	}
 	w := Work{ID: p.Item.ID, Title: Plain(*p.Item.Title), Category: p.Category, Team: Plain(*p.Team.Name), TeamID: p.Team.ID, Repository: Plain(*p.Repository.Name), Status: Plain(*p.Item.Status), Session: Plain(*p.Session.State)}
@@ -125,7 +124,8 @@ func decodePage(raw json.RawMessage, sort string) (Page, error) {
 		return Page{}, fmt.Errorf("%w: missing total count", ErrSchema)
 	}
 	for _, key := range categories {
-		if _, ok := page.Counts[key]; !ok {
+		// The v1 wire omits zero counts for the two disposition categories.
+		if _, ok := page.Counts[key]; !ok && key != "split" && key != "waiting" {
 			return Page{}, fmt.Errorf("%w: missing category count", ErrSchema)
 		}
 	}
