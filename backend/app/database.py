@@ -1002,6 +1002,7 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("supervisor_note", "VARCHAR"), ("supervisor_grace_seconds", "INTEGER"),
         ("supervisor_observed_status", "VARCHAR"),
         ("supervisor_binding_version", "INTEGER DEFAULT 0 NOT NULL"),
+        ("supervisor_last_run_id", "VARCHAR"),
     ):
         if preset_columns and column not in preset_columns:
             await conn.execute(text(f"ALTER TABLE agent_team_presets ADD COLUMN {column} {definition}"))

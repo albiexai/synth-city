@@ -14,6 +14,8 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 DECK_URL = os.environ.get("SYNTH_CITY_URL", "http://127.0.0.1:8000").rstrip("/")
+# Managed runs use the existing actor identity with a report-only grant. Never register a slot session.
+_MANAGED_RUN = os.environ.get("SYNTH_CITY_SUPERVISOR_RUN_ID")
 PROVIDER = os.environ.get("SYNTH_CITY_PROVIDER", "unknown")
 DECK_API = f"{DECK_URL}/api/v1"
 API = f"{DECK_API}/agent-mail"
@@ -31,6 +33,8 @@ class _UpgradeSafeFastMCP(FastMCP):
         # tools/call dispatch centrally, including tools without registration.
         if _UPGRADE_PROBE:
             return {"ok": False, "error": {"code": "upgrade_probe_read_only"}}
+        if _MANAGED_RUN and name != "synth_city_supervisor_checkin":
+            return {"ok": False, "error": {"code": "supervisor_reporting_only"}}
         return await super().call_tool(name, arguments)
 
 
@@ -194,13 +198,22 @@ def synth_city_supervisor_checkin(preset_id: int, next_check_at: str, note: Opti
     """Promise the next supervisor check with an ISO 8601 UTC time.
     Only the bound external actor can call this tool. The promise grants no authority.
     The controller derives health. The next check must be within 24 hours."""
-    credential = os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
+    payload = {"preset_id": preset_id, "next_check_at": next_check_at, "note": note}
+    if _MANAGED_RUN:
+        from pathlib import Path
+        try:
+            credential = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "report").read_text(encoding="ascii").strip()
+        except (KeyError, OSError, UnicodeError):
+            return {"ok": False, "error": {"code": "supervisor_actor_credential_missing"}}
+        payload["run_id"] = _MANAGED_RUN
+    else:
+        credential = os.environ.get("SYNTH_CITY_EXTERNAL_ACTOR_TOKEN")
     if not credential:
         return {"ok": False, "error": {"code": "supervisor_actor_credential_missing"}}
     try:
         response = httpx.request("POST", f"{DECK_API}/external/agent-mail/supervisor-checkin",
             headers={"Authorization": f"Bearer {credential}"}, timeout=DECK_HTTP_TIMEOUT,
-            json={"preset_id": preset_id, "next_check_at": next_check_at, "note": note})
+            json=payload)
         if not response.is_success:
             return {"ok": False, "error": {"code": "supervisor_checkin_refused",
                                             "status_code": response.status_code}}
@@ -1903,6 +1916,6 @@ if __name__ == "__main__":
     except ModuleNotFoundError:
         from environment_warning import warn_legacy_environment
     warn_legacy_environment()
-    if PROVIDER != "pi-cli" and not _UPGRADE_PROBE:
+    if PROVIDER != "pi-cli" and not _UPGRADE_PROBE and not _MANAGED_RUN:
         _start_heartbeat_thread()
     mcp.run()

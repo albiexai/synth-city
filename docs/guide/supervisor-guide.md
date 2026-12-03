@@ -4,6 +4,8 @@ This guide tells a Supervisor how to run a Synth City campaign. The Supervisor c
 
 The supported scripts are in `scripts/supervisor/` in the Synth City source checkout. They use existing product routes and the GitHub CLI. They add no product route.
 
+The [managed Supervisor runner](/guide/managed-supervisor-runner) is separate infrastructure. It is not enabled for live launches and provides no recovery authority.
+
 ## What a Supervisor decides
 
 | Decision | Who decides |

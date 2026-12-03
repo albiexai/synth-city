@@ -110,7 +110,7 @@ from app.models.schemas import (
     TeamWorkSettings,
     TeamWorkSettingsResponse,
     SupervisorBindingRequest,
-    SupervisorObservation,
+    SupervisorReportObservation,
 )
 from app.services.agent_mail_service import (
     MailAuthorityError,
@@ -364,7 +364,7 @@ from app.services.github_issue_difficulty_service import set_issue_difficulty
 router = APIRouter()
 
 
-@router.get("/presets/{preset_id}/supervisor", response_model=SupervisorObservation,
+@router.get("/presets/{preset_id}/supervisor", response_model=SupervisorReportObservation,
             dependencies=[Depends(require_operator)])
 async def read_supervisor(preset_id: int, db: AsyncSession = Depends(get_db)):
     from app.services.agent_team_supervisor_service import observe_supervisor
@@ -374,7 +374,7 @@ async def read_supervisor(preset_id: int, db: AsyncSession = Depends(get_db)):
     return observation
 
 
-@router.put("/presets/{preset_id}/supervisor", response_model=SupervisorObservation,
+@router.put("/presets/{preset_id}/supervisor", response_model=SupervisorReportObservation,
             dependencies=[Depends(require_director_action())])
 async def update_supervisor(preset_id: int, request: SupervisorBindingRequest,
                             db: AsyncSession = Depends(get_db),

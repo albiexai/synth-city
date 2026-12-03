@@ -2000,6 +2000,11 @@ class SupervisorObservation(BaseModel):
     unanswered_requests: UnansweredRequestView | None = None
 
 
+class SupervisorReportObservation(SupervisorObservation):
+    # Correlation of an authenticated managed report, not a credential.
+    run_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class SupervisorBindingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     actor_id: int | None = Field(..., gt=0)
@@ -2025,6 +2030,7 @@ class SupervisorCheckinRequest(BaseModel):
     preset_id: int = Field(gt=0)
     next_check_at: datetime
     note: str | None = None
+    run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
 
 
 class SupervisorMessageRequest(BaseModel):

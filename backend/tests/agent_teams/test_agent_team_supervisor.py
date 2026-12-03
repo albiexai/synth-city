@@ -705,10 +705,9 @@ async def test_a_check_in_whose_team_is_deleted_before_the_response_gets_the_def
         return await real(connection, preset_id)
 
     monkeypatch.setattr(service, "_team_and_key", deleting_before_the_final_read)
-    actor = await db.get(MailExternalActor, actor_id, populate_existing=True)
     request = SupervisorCheckinRequest(preset_id=team_id, next_check_at=datetime.now(timezone.utc) + timedelta(hours=1))
     with pytest.raises(HTTPException) as refusal:
-        await checkin_supervisor(request, actor, db)
+        await checkin_supervisor(request, "Bearer synthetic-actor-token", db)
     assert len(calls) == 2
     assert committed["checked_at"] is not None, "the check-in was committed before the team was deleted"
     assert refusal.value.status_code == 409 and refusal.value.detail == "supervisor_binding_changed"

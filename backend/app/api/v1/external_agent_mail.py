@@ -1,4 +1,5 @@
 """External local Agent Mail orchestration endpoints."""
+import logging
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
@@ -25,7 +26,7 @@ from app.models.schemas import (
     MailMessageResponse,
     TeamListResponse,
     SupervisorCheckinRequest,
-    SupervisorObservation,
+    SupervisorReportObservation,
 )
 from app.services.external_agent_mail_service import (
     ExternalAgentMailAuthError,
@@ -178,13 +179,33 @@ async def get_external_actor_me(actor: MailExternalActor = Depends(external_acto
     return external_agent_mail_service.actor_response(actor)
 
 
-@router.post("/supervisor-checkin", response_model=SupervisorObservation)
+@router.post("/supervisor-checkin", response_model=SupervisorReportObservation)
 async def checkin_supervisor(request: SupervisorCheckinRequest,
-    actor: MailExternalActor = Depends(external_actor), db: AsyncSession = Depends(get_db)):
+    authorization: Optional[str] = Header(default=None), db: AsyncSession = Depends(get_db)):
     from app.services.agent_team_supervisor_service import supervisor_checkin
+    from app.services.supervisor_runner.store import digest, report_authority
+
+    managed = None
+    if request.run_id is None:
+        actor = await external_actor(authorization, db)
+    else:
+        token = _bearer_token(authorization)
+        if not token:
+            logging.getLogger(__name__).warning("managed_report_denied: missing credential")
+            raise HTTPException(status_code=401, detail="report_credential_required")
+        managed = (request.run_id, digest(token))
+        actor_id = await db.scalar(report_authority(*managed, request.preset_id))
+        if actor_id is None:
+            logging.getLogger(__name__).warning("managed_report_denied: authority mismatch")
+            raise HTTPException(status_code=403, detail="managed_report_refused")
+        actor = await db.get(MailExternalActor, actor_id)
+        if actor is None:
+            raise HTTPException(status_code=403, detail="managed_report_refused")
     try:
-        return await supervisor_checkin(db, actor, request.preset_id, request.next_check_at, request.note)
+        return await supervisor_checkin(db, actor, request.preset_id, request.next_check_at, request.note, managed=managed)
     except PermissionError as exc:
+        if managed:
+            logging.getLogger(__name__).warning("managed_report_denied: binding changed before write")
         raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
     except ValueError as exc:
         code = str(exc)
