@@ -19,14 +19,14 @@ from tests.agent_teams.test_auto_merge_visibility import _escalated, _notices, _
 APP = pathlib.Path(__file__).resolve().parents[2] / "app"
 
 
-@pytest.mark.parametrize("originating,expected", [
-    ("", "plan_blocked"),  # a scope amendment starts from a healthy attempt
-    (None, "plan_blocked"),
-    ("owner_idle_timeout", "owner_idle_timeout"),
+@pytest.mark.parametrize("cases", [
+    pytest.param((('', 'plan_blocked'), (None, 'plan_blocked')), id="fallback"),
+    pytest.param((('owner_idle_timeout', 'owner_idle_timeout'),), id="existing_reason"),
 ])
-def test_a_restored_escalation_always_has_a_specific_reason(originating, expected):
-    reason = restored_escalation_reason(SimpleNamespace(originating_escalation_reason=originating))
-    assert reason == expected and reason in ESCALATION_REASONS
+def test_a_restored_escalation_always_has_a_specific_reason(cases):
+    for originating, expected in cases:
+        reason = restored_escalation_reason(SimpleNamespace(originating_escalation_reason=originating))
+        assert reason == expected and reason in ESCALATION_REASONS
 
 
 @pytest.mark.asyncio

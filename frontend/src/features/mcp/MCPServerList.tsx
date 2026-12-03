@@ -3,9 +3,10 @@ import { MCPServerCard } from "./MCPServerCard";
 
 interface MCPServerListProps {
   servers: MCPServer[];
+  projectPath?: string;
   loading: boolean;
   onEdit: (server: MCPServer) => void;
-  onDelete: (name: string, scope: string) => void;
+  onDelete: (server: MCPServer) => void;
   onTestComplete: () => void;
   onViewDetail: (server: MCPServer) => void;
   onToggle: (server: MCPServer, enabled: boolean) => void;
@@ -15,6 +16,7 @@ interface MCPServerListProps {
 
 export function MCPServerList({
   servers,
+  projectPath,
   loading,
   onEdit,
   onDelete,
@@ -51,6 +53,7 @@ export function MCPServerList({
           <MCPServerCard
             key={`${server.scope}-${server.name}`}
             server={server}
+            projectPath={projectPath}
             onEdit={onEdit}
             onDelete={onDelete}
             onTestComplete={onTestComplete}
@@ -79,6 +82,7 @@ export function MCPServerList({
               <MCPServerCard
                 key={`${server.scope}-${server.name}`}
                 server={server}
+                projectPath={projectPath}
                 onEdit={onEdit}
                 onDelete={onDelete}
                 onTestComplete={onTestComplete}
@@ -99,6 +103,7 @@ export function MCPServerList({
               <MCPServerCard
                 key={`${server.scope}-${server.name}`}
                 server={server}
+                projectPath={projectPath}
                 onEdit={onEdit}
                 onDelete={onDelete}
                 onTestComplete={onTestComplete}
@@ -122,6 +127,7 @@ export function MCPServerList({
               <MCPServerCard
                 key={`${server.scope}-${server.name}`}
                 server={server}
+                projectPath={projectPath}
                 onEdit={onEdit}
                 onDelete={onDelete}
                 onTestComplete={onTestComplete}

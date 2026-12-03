@@ -11,11 +11,17 @@ import { fixtureFetch, jsonResponse, renderRoute, settle } from './helpers/facto
 // #678 (frontend half of #528): unanswered release reminders on the Overview and the team card.
 vi.mock('../src/features/agent-teams/WorkPublicationPanel', () => ({ WorkPublicationPanel: () => null }))
 
-beforeEach(() => resetFactoryReads())
-afterEach(() => {
+function clearReminderScenario() {
   cleanup()
   vi.unstubAllGlobals()
-})
+}
+function resetReminderScenario() {
+  clearReminderScenario()
+  sessionStorage.clear()
+  resetFactoryReads()
+}
+beforeEach(resetFactoryReads)
+afterEach(clearReminderScenario)
 
 const stamp = '2026-10-12T12:00:00Z'
 const held = {
@@ -51,7 +57,8 @@ async function overviewWith(summaries: Record<number, AgentTeamSummary>, presets
 }
 
 describe('parseReminders', () => {
-  it('reads a good row and drops everything it cannot read', () => {
+  // invariant
+  it("keeps usable reminder rows and discards malformed values", () => {
     const rows = parseReminders([
       held, backlog,
       { ...held, kind: 'something_new' },
@@ -65,39 +72,63 @@ describe('parseReminders', () => {
     expect(rows).toHaveLength(2)
     expect(rows[0]).toMatchObject({ kind: 'workspace_release', issueNumber: 104, owner: 'B1 Backend', elapsedSeconds: 21600 })
     expect(rows[1]).toMatchObject({ kind: 'backlog_reconcile', issueNumbers: [7, 8] })
-  })
 
-  it.each([undefined, null, {}, 'x', 5, []])('gives no row for %j', (value) => {
-    expect(parseReminders(value)).toEqual([])
-  })
-
-  it('keeps a row with no owner and no age, and cleans bad numbers in the list', () => {
     const [row] = parseReminders([{ ...held, owner_name: null, elapsed_seconds: null }, { ...backlog, issue_numbers: [7, 'x', -2, 9.5] }])
     expect(row).toMatchObject({ owner: null, elapsedSeconds: null })
     expect(reminderSentence(row)).toBe('Release needed: The owner still holds the workspace of #104 after 4 reminders')
     expect(parseReminders([{ ...backlog, issue_numbers: [7, 'x', -2, 9.5] }])[0].issueNumbers).toEqual([7])
   })
 
-  it('writes plain sentences for both kinds', () => {
+  // invariant
+  it("returns no rows for an absent or invalid reminder list", () => {
+    for (const value of [undefined, null, {}, 'x', 5, []]) {
+      try {
+        expect(parseReminders(value)).toEqual([])
+      } catch (error) {
+        throw new Error(`Scenario ${JSON.stringify(value)}`, { cause: error })
+      }
+    }
+  })
+
+  // invariant
+  it("formats reminder kinds and ages for display", () => {
     const [a, b] = parseReminders([held, backlog])
     expect(reminderSentence(a)).toBe('Release needed: B1 Backend still holds the workspace of #104 after 4 reminders (6 h)')
     expect(reminderSentence(b)).toBe('L1 Leader has not assessed the backlog (#7, #8) after 3 of 3 requests (30 min)')
+
+    for (const [seconds, text] of [[null, null], [10, 'under 1 min'], [90, '1 min'], [3600, '1 h'], [172800, '2 d']] as const) {
+      try {
+        expect(reminderAge(seconds)).toBe(text)
+      } catch (error) {
+        throw new Error(`Scenario ${JSON.stringify([seconds, text])}`, { cause: error })
+      }
+    }
   })
 
-  it.each([[null, null], [10, 'under 1 min'], [90, '1 min'], [3600, '1 h'], [172800, '2 d']])('ages %j as %j', (seconds, text) => {
-    expect(reminderAge(seconds)).toBe(text)
-  })
+
 })
 
 describe('Overview Needs you', () => {
-  it('shows exactly one item for one held workspace, with the owner, the issue and the age, linked to the work', async () => {
+  // invariant
+  it("shows one linked reminder per team for both workspace and backlog signals", async () => {
     await overviewWith({ 1: summary({ reminder_attention: [held] as never }) })
-    const list = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
-    expect(within(list).getAllByRole('listitem')).toHaveLength(1)
-    expect(within(list).getByText('Release needed: B1 Backend still holds the workspace of #104 after 4 reminders (6 h)')).toBeInTheDocument()
-    expect(within(list).getByRole('link', { name: /Open #104/ })).toHaveAttribute('href', '/work/4')
+    const singleTeamList = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
+    expect(within(singleTeamList).getAllByRole('listitem')).toHaveLength(1)
+    expect(within(singleTeamList).getByText('Release needed: B1 Backend still holds the workspace of #104 after 4 reminders (6 h)')).toBeInTheDocument()
+    expect(within(singleTeamList).getByRole('link', { name: /Open #104/ })).toHaveAttribute('href', '/work/4')
+
+    resetReminderScenario()
+    await overviewWith(
+      { 1: summary({ reminder_attention: [backlog] as never }), 2: summary({ reminder_attention: [{ ...held, work_item_id: 9, issue_number: 120 }] as never }, 2) },
+      [preset(1, 'Release crew'), preset(2, 'Docs crew')],
+    )
+    const multiTeamList = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
+    expect(within(multiTeamList).getAllByRole('listitem')).toHaveLength(2)
+    expect(within(multiTeamList).getByRole('link', { name: /Open the team/ })).toHaveAttribute('href', '/teams/1')
+    expect(within(multiTeamList).getByText(/L1 Leader has not assessed the backlog \(#7, #8\)/)).toBeInTheDocument()
   })
 
+  // invariant
   it('shows nothing when the field is absent, empty or malformed', async () => {
     for (const value of [undefined, [], [{ kind: 'x' }], 'broken']) {
       cleanup()
@@ -108,21 +139,7 @@ describe('Overview Needs you', () => {
     }
   })
 
-  it('shows one row for each team that has the signal', async () => {
-    await overviewWith(
-      { 1: summary({ reminder_attention: [held] as never }), 2: summary({ reminder_attention: [{ ...held, work_item_id: 9, issue_number: 120 }] as never }, 2) },
-      [preset(1, 'Release crew'), preset(2, 'Docs crew')],
-    )
-    const list = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
-    expect(within(list).getAllByRole('listitem')).toHaveLength(2)
-  })
 
-  it('links the backlog signal to the team', async () => {
-    await overviewWith({ 1: summary({ reminder_attention: [backlog] as never }) })
-    const list = screen.getByRole('heading', { name: /Needs you/ }).closest('section')!
-    expect(within(list).getByRole('link', { name: /Open the team/ })).toHaveAttribute('href', '/teams/1')
-    expect(within(list).getByText(/L1 Leader has not assessed the backlog \(#7, #8\)/)).toBeInTheDocument()
-  })
 })
 
 describe('team card', () => {
@@ -133,26 +150,32 @@ describe('team card', () => {
     return screen.getByRole('region', { name: 'Team summary' })
   }
 
-  it('shows the signal in the Attention list, with a link to the item', async () => {
-    const region = await card(summary({ reminder_attention: [held] as never }))
+  // invariant
+  it("shows both reminder reasons in Attention and links to the held item", async () => {
+    const region = await card(summary({ reminder_attention: [held, backlog] as never }))
     const item = within(region).getByText('Release reminders unanswered').closest('li')!
     expect(item).toHaveTextContent('on #104')
     expect(item).toHaveTextContent('B1 Backend · 4 of 4 reminders · 6 h')
     expect(within(item).getByRole('link', { name: '#104' })).toHaveAttribute('href', '/work/4')
     expect(within(region).queryByText('None open.')).not.toBeInTheDocument()
-  })
-
-  it('shows the backlog signal in plain words', async () => {
-    const region = await card(summary({ reminder_attention: [backlog] as never }))
     expect(within(region).getByText('Backlog requests unanswered').closest('li')).toHaveTextContent('L1 Leader · 3 of 3 requests · 30 min')
   })
 
-  it.each([undefined, [], [{ kind: 'x' }]])('shows nothing about reminders when the field is %j', async (value) => {
-    const region = await card(summary({ reminder_attention: value as never }))
-    expect(within(region).queryByText(/reminders unanswered|requests unanswered/)).not.toBeInTheDocument()
-    expect(within(region).getByText('None open.')).toBeInTheDocument()
+  // invariant
+  it("shows no reminder rows when the team field is absent or invalid", async () => {
+    for (const value of [undefined, [], [{ kind: 'x' }]]) {
+      resetReminderScenario()
+      try {
+        const region = await card(summary({ reminder_attention: value as never }))
+        expect(within(region).queryByText(/reminders unanswered|requests unanswered/)).not.toBeInTheDocument()
+        expect(within(region).getByText('None open.')).toBeInTheDocument()
+      } catch (error) {
+        throw new Error(`Scenario ${JSON.stringify(value)}`, { cause: error })
+      }
+    }
   })
 
+  // invariant
   it('says the summary may be incomplete when the list is incomplete', async () => {
     const region = await card(summary({ reminder_attention: [held] as never, reminder_attention_complete: false }))
     expect(within(region).getByText(/may be incomplete/)).toBeInTheDocument()

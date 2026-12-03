@@ -38,22 +38,49 @@ function native(path = '/harnesses/codex-cli/config', route = '/harnesses/:provi
 }
 function probe(id: AgentProviderId) { function Probe() { const c = useProviderOperations(id); return <p>{c.state}</p> } return <Probe/> }
 function deferred<T>() { let resolve!: (value:T)=>void; const promise=new Promise<T>(r=>{resolve=r}); return {promise,resolve} }
-beforeEach(() => { resetProviderOperations(); updateNativeMetadata([]); localStorage.clear(); window.history.replaceState({}, '', '/') })
-afterEach(() => { cleanup(); resetProviderOperations(); vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllGlobals() })
+function clearProviderScenario() {
+ cleanup()
+ resetProviderOperations()
+ vi.restoreAllMocks()
+ vi.useRealTimers()
+ vi.unstubAllGlobals()
+}
+function prepareProviderScenario() {
+ resetProviderOperations()
+ updateNativeMetadata([])
+ localStorage.clear()
+ window.history.replaceState({}, '', '/')
+}
+function resetProviderScenario() {
+ clearProviderScenario()
+ sessionStorage.clear()
+ prepareProviderScenario()
+}
+beforeEach(prepareProviderScenario)
+afterEach(clearProviderScenario)
 
 describe('accepted provider operations', () => {
- it.each(ids)('validates %s and intersects each catalog with the frozen static adapters', id => {
-  const catalog=catalogs[id]
-  expect(isProviderOperations(catalog,id)).toBe(true)
-  expect(Object.keys(catalog.operations).sort()).toEqual([...providerOperationKeys].sort())
-  updateNativeMetadata(statuses); updateNativeCatalog(id,catalog)
-  for(const [surface,reported] of Object.entries(catalog.native_surfaces)) {
-   const adapter=nativeAdapter(id,surface)
-   const access=nativeAccess(id,surface)
-   if(!adapter) expect(access).toBeNull()
-   else { expect(reported.adapter_id).toBe(`${id}:${surface}:${adapter.component}`); expect(access).toBe(reported.access==='read_only'?'read_only':'write_capable') }
+ // invariant
+ it("validates each provider and intersects its catalog with the frozen static adapters", () => {
+  for (const id of ids) {
+   resetProviderScenario()
+   try {
+    const catalog=catalogs[id]
+    expect(isProviderOperations(catalog,id)).toBe(true)
+    expect(Object.keys(catalog.operations).sort()).toEqual([...providerOperationKeys].sort())
+    updateNativeMetadata(statuses); updateNativeCatalog(id,catalog)
+    for(const [surface,reported] of Object.entries(catalog.native_surfaces)) {
+     const adapter=nativeAdapter(id,surface)
+     const access=nativeAccess(id,surface)
+     if(!adapter) expect(access).toBeNull()
+     else { expect(reported.adapter_id).toBe(`${id}:${surface}:${adapter.component}`); expect(access).toBe(reported.access==='read_only'?'read_only':'write_capable') }
+    }
+   } catch (error) {
+    throw new Error(`Scenario ${JSON.stringify(id)}`, { cause: error })
+   }
   }
  })
+ // invariant
  it('shows seven compact harness cards without technical details', async () => {
   localStorage.setItem('albiex-synth-city:selected-provider','pi-cli')
   const {requests}=fixtureFetch(answer)
@@ -68,17 +95,26 @@ describe('accepted provider operations', () => {
   expect(requests.every(r=>r.method==='GET')).toBe(true)
   expect(localStorage.getItem('albiex-synth-city:selected-provider')).toBe('pi-cli')
  })
- it.each(ids.filter(id => id !== 'antigravity-cli'))('shows the sourced operation set, credentials and generic session unknowns of %s on its harness page under Technical details', async id => {
-  window.history.replaceState({},'',`/harnesses/${id}`)
-  fixtureFetch(answer)
-  renderRoute(<ProviderProvider><HarnessesPage/></ProviderProvider>,`/harnesses/${id}`,'/harnesses/:providerId'); await settle()
-  expect(screen.getByText('Technical details').closest('details')).not.toHaveAttribute('open')
-  expect(screen.getByText('Configured for launch')).toBeInTheDocument()
-  expect(screen.getByText(/Credentials not checked/)).toBeInTheDocument()
-  expect(screen.getByText(/No team slot selected/)).toBeInTheDocument()
-  expect(screen.getByText('Operations and conditions')).toBeInTheDocument()
-  expect(screen.getByRole('button',{name:'Refresh observations'})).toBeInTheDocument()
+ // invariant
+ it("shows sourced operations, credentials and generic session unknowns on ready harness pages", async () => {
+  for (const id of ids.filter(id => id !== 'antigravity-cli')) {
+   resetProviderScenario()
+   try {
+    window.history.replaceState({},'',`/harnesses/${id}`)
+    fixtureFetch(answer)
+    renderRoute(<ProviderProvider><HarnessesPage/></ProviderProvider>,`/harnesses/${id}`,'/harnesses/:providerId'); await settle()
+    expect(screen.getByText('Technical details').closest('details')).not.toHaveAttribute('open')
+    expect(screen.getByText('Configured for launch')).toBeInTheDocument()
+    expect(screen.getByText(/Credentials not checked/)).toBeInTheDocument()
+    expect(screen.getByText(/No team slot selected/)).toBeInTheDocument()
+    expect(screen.getByText('Operations and conditions')).toBeInTheDocument()
+    expect(screen.getByRole('button',{name:'Refresh observations'})).toBeInTheDocument()
+   } catch (error) {
+    throw new Error(`Scenario ${JSON.stringify(id)}`, { cause: error })
+   }
+  }
  })
+ // invariant
  it('shows Antigravity CLI as not configured for launch, with its unproven Mail reason, under Technical details', async () => {
   window.history.replaceState({},'','/harnesses/antigravity-cli')
   fixtureFetch(answer)
@@ -89,14 +125,23 @@ describe('accepted provider operations', () => {
   expect(screen.getByText(/Credentials not checked/)).toBeInTheDocument()
   expect(screen.getByText('Operations and conditions')).toBeInTheDocument()
  })
- it.each(['binary_missing','mail_not_positively_configured','pending','probe_failed'])('preserves %s configuration uncertainty without claiming credentials or session readiness', async name => {
-  fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(scenarios[name]):answer(path))
-  renderRoute(<ProviderProvider><HarnessesPage/></ProviderProvider>,'/harnesses/codex-cli','/harnesses/:providerId');await settle()
-  expect(screen.queryByText('Configured for launch')).toBeNull()
-  expect(screen.getByText(name==='binary_missing'||name==='mail_not_positively_configured'?'Configuration blocked':'Configuration unknown')).toBeInTheDocument()
-  expect(screen.getByText(/Credentials not checked/)).toBeInTheDocument()
-  expect(screen.getByText(/No team slot selected/)).toBeInTheDocument()
+ // invariant
+ it("preserves blocked and unknown configuration states without claiming readiness", async () => {
+  for (const name of ['binary_missing','mail_not_positively_configured','pending','probe_failed']) {
+   resetProviderScenario()
+   try {
+    fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(scenarios[name]):answer(path))
+    renderRoute(<ProviderProvider><HarnessesPage/></ProviderProvider>,'/harnesses/codex-cli','/harnesses/:providerId');await settle()
+    expect(screen.queryByText('Configured for launch')).toBeNull()
+    expect(screen.getByText(name==='binary_missing'||name==='mail_not_positively_configured'?'Configuration blocked':'Configuration unknown')).toBeInTheDocument()
+    expect(screen.getByText(/Credentials not checked/)).toBeInTheDocument()
+    expect(screen.getByText(/No team slot selected/)).toBeInTheDocument()
+   } catch (error) {
+    throw new Error(`Scenario ${JSON.stringify(name)}`, { cause: error })
+   }
+  }
  })
+ // invariant
  it('does not fetch the catalog in independent delivery consumers', async () => {
   const {requests}=fixtureFetch(answer)
   renderRoute(<ProviderProvider><p>Delivery fixture</p></ProviderProvider>);await settle()
@@ -105,6 +150,7 @@ describe('accepted provider operations', () => {
 })
 
 describe('required catalog native guards', () => {
+ // invariant
  it('waits for the catalog before mounting or fetching the editor, with canonical context independent of saved preference', async () => {
   localStorage.setItem('albiex-synth-city:selected-provider','pi-cli')
   const pending=deferred<Response>();const {requests}=fixtureFetch(path=>path.endsWith('/operations')?pending.promise:answer(path))
@@ -115,29 +161,54 @@ describe('required catalog native guards', () => {
   expect(requests.map(r=>r.path)).toContain('codex-config');expect(requests.map(r=>r.path)).not.toContain('config')
   expect(localStorage.getItem('albiex-synth-city:selected-provider')).toBe('pi-cli')
  })
- it.each(['http_error','missing','wrong_provider','wrong_schema','missing_operation','bound_generic_session'])('fails closed for %s before any native API fetch', async failure => {
-  const broken=structuredClone(catalogs['codex-cli'])
-  const value:unknown=failure==='missing'?{}:failure==='wrong_provider'?catalogs['claude-code']:failure==='wrong_schema'?{...broken,schema_version:2}:broken
-  if(failure==='missing_operation') delete (broken.operations as Partial<typeof broken.operations>).launch
-  if(failure==='bound_generic_session') broken.readiness.session={...broken.readiness.session,state:'bound',team_id:1,slot_id:2,member_id:3,session_id:4,observed_provider:'codex-cli'}
-  const {requests}=fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(value,failure==='http_error'?503:200):answer(path))
-  native();await settle()
-  expect(screen.getByText('Native page unavailable')).toBeInTheDocument();expect(screen.queryByText(/Mounted/)).toBeNull()
-  await expect(apiClient('codex-config')).rejects.toThrow(/unavailable/)
-  expect(requests.map(r=>r.path)).toEqual(['providers','providers/codex-cli/operations'])
+ // invariant
+ it("fails closed before any native API fetch when the catalog cannot authorize the route", async () => {
+  for (const failure of ['http_error','missing','wrong_provider','wrong_schema','missing_operation','bound_generic_session']) {
+   resetProviderScenario()
+   try {
+    const broken=structuredClone(catalogs['codex-cli'])
+    const value:unknown=failure==='missing'?{}:failure==='wrong_provider'?catalogs['claude-code']:failure==='wrong_schema'?{...broken,schema_version:2}:broken
+    if(failure==='missing_operation') delete (broken.operations as Partial<typeof broken.operations>).launch
+    if(failure==='bound_generic_session') broken.readiness.session={...broken.readiness.session,state:'bound',team_id:1,slot_id:2,member_id:3,session_id:4,observed_provider:'codex-cli'}
+    const {requests}=fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(value,failure==='http_error'?503:200):answer(path))
+    native();await settle()
+    expect(screen.getByText('Native page unavailable')).toBeInTheDocument();expect(screen.queryByText(/Mounted/)).toBeNull()
+    await expect(apiClient('codex-config')).rejects.toThrow(/unavailable/)
+    expect(requests.map(r=>r.path)).toEqual(['providers','providers/codex-cli/operations'])
+   } catch (error) {
+    throw new Error(`Scenario ${JSON.stringify(failure)}`, { cause: error })
+   }
+  }
  })
- it.each(['/harnesses/codex-cli/config','/config'])('blocks adapter mismatch at canonical/legacy %s', async path => {
-  localStorage.setItem('albiex-synth-city:selected-provider','codex-cli')
-  const {requests}=fixtureFetch(p=>p.endsWith('/operations')?jsonResponse(scenarios.adapter_mismatch):answer(p))
-  native(path,path==='/config'?'/config':'/harnesses/:providerId/:surface',path==='/config'?<NativeRoute surface="config"/>:<NativeRoute/>);await settle()
-  expect(screen.getByText('Native page unavailable')).toBeInTheDocument();expect(requests.every(r=>r.path==='providers'||r.path.endsWith('/operations'))).toBe(true)
+ // invariant
+ it("blocks adapter mismatch on canonical and legacy routes", async () => {
+  for (const path of ['/harnesses/codex-cli/config','/config']) {
+   resetProviderScenario()
+   try {
+    localStorage.setItem('albiex-synth-city:selected-provider','codex-cli')
+    const {requests}=fixtureFetch(p=>p.endsWith('/operations')?jsonResponse(scenarios.adapter_mismatch):answer(p))
+    native(path,path==='/config'?'/config':'/harnesses/:providerId/:surface',path==='/config'?<NativeRoute surface="config"/>:<NativeRoute/>);await settle()
+    expect(screen.getByText('Native page unavailable')).toBeInTheDocument();expect(requests.every(r=>r.path==='providers'||r.path.endsWith('/operations'))).toBe(true)
+   } catch (error) {
+    throw new Error(`Scenario ${JSON.stringify(path)}`, { cause: error })
+   }
+  }
  })
- it.each(['read_only_config','unknown_config'])('narrows %s and refuses an explicit write override', async name => {
-  fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(scenarios[name]):answer(path));native();await settle()
-  expect(screen.getByText(name==='read_only_config'?'Native settings are read-only':'Native page unavailable')).toBeInTheDocument()
-  expect(screen.queryByText(/Mounted/)).toBeNull()
-  expect(()=>assertNativeAction('codex-cli','config','codex-config','PATCH','write_capable')).toThrow()
+ // invariant
+ it("refuses explicit write overrides when configuration access is narrowed", async () => {
+  for (const name of ['read_only_config','unknown_config']) {
+   resetProviderScenario()
+   try {
+    fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(scenarios[name]):answer(path));native();await settle()
+    expect(screen.getByText(name==='read_only_config'?'Native settings are read-only':'Native page unavailable')).toBeInTheDocument()
+    expect(screen.queryByText(/Mounted/)).toBeNull()
+    expect(()=>assertNativeAction('codex-cli','config','codex-config','PATCH','write_capable')).toThrow()
+   } catch (error) {
+    throw new Error(`Scenario ${JSON.stringify(name)}`, { cause: error })
+   }
+  }
  })
+ // invariant
  it('keeps nested MCP/plugin restrictions even when the config catalog grants writes', async () => {
   const c=structuredClone(catalogs['codex-cli']);c.native_surfaces.mcp.access='read_only';c.native_surfaces.plugins.access='read_only'
   const {requests}=fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(c):answer(path));native();await settle()
@@ -146,13 +217,22 @@ describe('required catalog native guards', () => {
   await expect(apiClient('providers/codex-cli/plugins/example',{method:'DELETE'})).rejects.toThrow(/does not permit/)
   expect(requests).toHaveLength(before)
  })
- it.each([['/harnesses/codex-cli/plans/example','/harnesses/:providerId/plans/:filename','plan'],['/sessions/project/id','/sessions/:projectFolder/:sessionId','session']])('guards detail route %s before mount', async(path,route,detail)=>{
-  localStorage.setItem('albiex-synth-city:selected-provider','claude-code')
-  const {requests}=fixtureFetch(p=>p.endsWith('/operations')?jsonResponse({},503):answer(p))
-  native(path,route,<NativeRoute surface={detail==='plan'?'plans':'sessions'} detail={detail as 'plan'|'session'}/>);await settle()
-  expect(screen.getByText('Native page unavailable')).toBeInTheDocument();expect(screen.queryByText(/Mounted/)).toBeNull()
-  expect(requests.every(r=>r.path==='providers'||r.path.endsWith('/operations'))).toBe(true)
+ // invariant
+ it("guards plan and session detail routes before mount", async () => {
+  for (const [path, route, detail] of [['/harnesses/codex-cli/plans/example','/harnesses/:providerId/plans/:filename','plan'],['/sessions/project/id','/sessions/:projectFolder/:sessionId','session']]) {
+   resetProviderScenario()
+   try {
+    localStorage.setItem('albiex-synth-city:selected-provider','claude-code')
+    const {requests}=fixtureFetch(p=>p.endsWith('/operations')?jsonResponse({},503):answer(p))
+    native(path,route,<NativeRoute surface={detail==='plan'?'plans':'sessions'} detail={detail as 'plan'|'session'}/>);await settle()
+    expect(screen.getByText('Native page unavailable')).toBeInTheDocument();expect(screen.queryByText(/Mounted/)).toBeNull()
+    expect(requests.every(r=>r.path==='providers'||r.path.endsWith('/operations'))).toBe(true)
+   } catch (error) {
+    throw new Error(`Scenario ${JSON.stringify([path, route, detail])}`, { cause: error })
+   }
+  }
  })
+ // invariant
  it('guards unavailable summary data sources despite a valid summary adapter', async()=>{
   const c=structuredClone(catalogs['codex-cli']); c.native_surfaces.config={...c.native_surfaces.config,state:'unavailable',adapter_id:null,access:'none'}
   const {requests}=fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(c):answer(path))
@@ -161,6 +241,7 @@ describe('required catalog native guards', () => {
   expect(screen.getByRole('heading',{name:'Codex CLI'})).toBeInTheDocument()
   const before=requests.length;await expect(apiClient('codex-config')).rejects.toThrow(/unavailable/);await expect(apiClient('providers/codex-cli/features')).rejects.toThrow(/unavailable/);expect(requests).toHaveLength(before)
  })
+ // invariant
  it('gives a native page a breadcrumb, a sub-navigation of its harness and a tab title', async () => {
   fixtureFetch(answer); native('/harnesses/codex-cli/config'); await settle()
   const crumbs=screen.getByRole('navigation',{name:'Breadcrumb'})
@@ -173,6 +254,7 @@ describe('required catalog native guards', () => {
   expect(within(subnav).getByRole('link',{name:'Codex CLI'})).toHaveAttribute('href','/harnesses/codex-cli')
   expect(document.title).toBe('Configuration · Codex CLI · Albiex Synth City')
  })
+ // invariant
  it('shows View only on a read-only native page and restores the tab title on leaving',async()=>{
   const before=document.title
   fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(scenarios.read_only_config):answer(path))
@@ -182,6 +264,7 @@ describe('required catalog native guards', () => {
   view.unmount()
   expect(document.title).toBe(before)
  })
+ // invariant
  it('permits only the known exact operations GET bootstrap and no catalog POST/subpaths', async()=>{
   const {requests}=fixtureFetch(answer);window.history.replaceState({},'', '/harnesses/codex-cli/config')
   await apiClient('providers/codex-cli/operations')
@@ -192,6 +275,7 @@ describe('required catalog native guards', () => {
 })
 
 describe('shared catalog observation identity',()=>{
+ // invariant
  it('shares one in-flight read for two consumers',async()=>{
   const pending=deferred<Response>();const {requests}=fixtureFetch(()=>pending.promise)
   renderRoute(<>{probe('codex-cli')}{probe('codex-cli')}</>);await settle()
@@ -199,6 +283,7 @@ describe('shared catalog observation identity',()=>{
   await act(async()=>pending.resolve(jsonResponse(catalogs['codex-cli'])));await settle()
   expect(screen.getAllByText('ready')).toHaveLength(2)
  })
+ // invariant
  it('shares one background revalidation across consumers over a cache lifetime',async()=>{
   vi.useFakeTimers();const {requests}=fixtureFetch(()=>jsonResponse(catalogs['codex-cli']))
   renderRoute(<>{probe('codex-cli')}{probe('codex-cli')}</>);await act(async()=>{await vi.advanceTimersByTimeAsync(0)})
@@ -206,6 +291,7 @@ describe('shared catalog observation identity',()=>{
   await act(async()=>{await vi.advanceTimersByTimeAsync(60_000)})
   expect(requests).toHaveLength(2);expect(screen.getAllByText('ready')).toHaveLength(2)
  })
+ // invariant
  it('settles a stalled read at its deadline, retries and rejects the retired response despite ignored abort',async()=>{
   vi.useFakeTimers();const old=deferred<Response>();let calls=0;let signal:AbortSignal|undefined
   fixtureFetch((_path,_query,options)=>{if(++calls===1){signal=options?.signal as AbortSignal;return old.promise}return jsonResponse(scenarios.read_only_config)})
@@ -219,6 +305,7 @@ describe('shared catalog observation identity',()=>{
   await act(async()=>old.resolve(jsonResponse(catalogs['codex-cli'])));await settle()
   expect(nativeAccess('codex-cli','config')).toBe('read_only');expect(screen.getAllByText('ready')).toHaveLength(2)
  })
+ // invariant
  it('automatically retries retired stalled reads without overlapping a logical flight',async()=>{
   vi.useFakeTimers();let calls=0;const signals:AbortSignal[]=[]
   fixtureFetch((_path,_query,options)=>{calls++;signals.push(options?.signal as AbortSignal);return calls<3?new Promise<Response>(()=>undefined):jsonResponse(catalogs['codex-cli'])})
@@ -228,6 +315,7 @@ describe('shared catalog observation identity',()=>{
   await act(async()=>{await vi.advanceTimersByTimeAsync(10_000)});expect(signals[1].aborted).toBe(true);expect(screen.getAllByText('error')).toHaveLength(2)
   await act(async()=>{await vi.advanceTimersByTimeAsync(60_000)});expect(calls).toBe(3);expect(screen.getAllByText('ready')).toHaveLength(2)
  })
+ // invariant
  it('rejects an overdue response when suspension prevented the deadline timer from running',async()=>{
   vi.useFakeTimers();const pending=deferred<Response>();let calls=0;let signal:AbortSignal|undefined
   fixtureFetch((_path,_query,options)=>{if(++calls===1){signal=options?.signal as AbortSignal;return pending.promise}return jsonResponse(catalogs['codex-cli'])})
@@ -237,6 +325,7 @@ describe('shared catalog observation identity',()=>{
   expect(signal?.aborted).toBe(true);expect(screen.getByText('error')).toBeInTheDocument();expect(nativeAccess('codex-cli','config')).toBeNull()
   await act(async()=>refreshProviderOperations('codex-cli'));expect(calls).toBe(2);expect(screen.getByText('ready')).toBeInTheDocument()
  })
+ // invariant
  it('a refresh retires an overdue flight before starting recovery even if its timer was suspended',async()=>{
   vi.useFakeTimers();const old=deferred<Response>();let calls=0;let signal:AbortSignal|undefined
   fixtureFetch((_path,_query,options)=>{if(++calls===1){signal=options?.signal as AbortSignal;return old.promise}return jsonResponse(scenarios.adapter_mismatch)})
@@ -244,6 +333,7 @@ describe('shared catalog observation identity',()=>{
   await refreshProviderOperations('codex-cli');await first;expect(signal?.aborted).toBe(true);expect(calls).toBe(2)
   old.resolve(jsonResponse(catalogs['codex-cli']));await settle();expect(nativeAccess('codex-cli','config')).toBeNull()
  })
+ // invariant
  it('revokes retained dirty editor input at a stalled refresh deadline and never remounts from its late response',async()=>{
   vi.useFakeTimers();const pending=deferred<Response>();let calls=0;let signal:AbortSignal|undefined
   const {requests}=fixtureFetch((path,_query,options)=>{if(path.endsWith('/operations')&&++calls===2){signal=options?.signal as AbortSignal;return pending.promise}return answer(path)})
@@ -255,6 +345,7 @@ describe('shared catalog observation identity',()=>{
   await act(async()=>pending.resolve(jsonResponse(catalogs['codex-cli'])));await settle();expect(screen.queryByText(/Mounted/)).toBeNull()
   await act(async()=>refreshProviderOperations('codex-cli'));await settle();expect(screen.getByRole('textbox',{name:'Unsaved setting'})).toHaveValue('')
  })
+ // invariant
  it('does not let an invalidated late response reinstall permissions',async()=>{
   const old=deferred<Response>();let calls=0;fixtureFetch(()=>++calls===1?old.promise:jsonResponse(scenarios.adapter_mismatch))
   updateNativeMetadata(statuses)
@@ -262,6 +353,7 @@ describe('shared catalog observation identity',()=>{
   await refreshProviderOperations('codex-cli');old.resolve(jsonResponse(catalogs['codex-cli']));await first
   expect(nativeAccess('codex-cli','config')).toBeNull()
  })
+ // invariant
  it('revokes permissions and retains no permissive data after failed revalidation',async()=>{
   let fail=false;const {requests}=fixtureFetch(path=>path.endsWith('/operations')&&fail?jsonResponse({},503):answer(path))
   native();await settle();expect(screen.getByText('Mounted codex-cli editor')).toBeInTheDocument()
@@ -269,6 +361,7 @@ describe('shared catalog observation identity',()=>{
   expect(screen.queryByText(/Mounted/)).toBeNull()
   const before=requests.length;await expect(apiClient('codex-config',{method:'PATCH'})).rejects.toThrow(/unavailable/);expect(requests).toHaveLength(before)
  })
+ // invariant
  it('preserves unsaved editor state during healthy catalog revalidation',async()=>{
   const pending=deferred<Response>();let reads=0;const {requests}=fixtureFetch(path=>path.endsWith('/operations')&&++reads===2?pending.promise:answer(path))
   native();await settle();fireEvent.change(screen.getByRole('textbox',{name:'Unsaved setting'}),{target:{value:'Keep this edit'}})
@@ -278,6 +371,7 @@ describe('shared catalog observation identity',()=>{
   expect(screen.getByRole('textbox',{name:'Unsaved setting'})).toHaveValue('Keep this edit')
   expect(requests.filter(r=>r.path==='codex-config')).toHaveLength(1)
  })
+ // invariant
  it('revokes an expired retained catalog on visible-tab resume while its refresh is stalled',async()=>{
   const pending=deferred<Response>();let reads=0;const {requests}=fixtureFetch(path=>path.endsWith('/operations')&&++reads===2?pending.promise:answer(path))
   native();await settle();let flight!:Promise<void>;act(()=>{flight=refreshProviderOperations('codex-cli')})
@@ -289,6 +383,7 @@ describe('shared catalog observation identity',()=>{
   await act(async()=>{pending.resolve(jsonResponse({},503));await flight});await settle()
   expect(screen.getByText('Native page unavailable')).toBeInTheDocument()
  })
+ // invariant
  it('expires cached permissions before a newly mounted route can fetch',async()=>{
   fixtureFetch(answer);updateNativeMetadata(statuses);await refreshProviderOperations('codex-cli')
   const time=Date.now();vi.spyOn(Date,'now').mockReturnValue(time+60_001)
@@ -296,6 +391,7 @@ describe('shared catalog observation identity',()=>{
   const {requests}=fixtureFetch(path=>path.endsWith('/operations')?jsonResponse({},503):answer(path));native();await settle()
   expect(screen.queryByText(/Mounted/)).toBeNull();expect(requests.map(r=>r.path)).not.toContain('codex-config')
  })
+ // invariant
  it('retains the current provider identity after an older route response arrives',async()=>{
   const old=deferred<Response>();const {requests}=fixtureFetch(path=>path==='providers/codex-cli/operations'?old.promise:answer(path))
   function Switch(){const navigate=useNavigate();return <><button onClick={()=>{window.history.replaceState({},'', '/harnesses/claude-code/config');navigate('/harnesses/claude-code/config')}}>Switch route</button><NativeRoute/></>}
@@ -305,6 +401,7 @@ describe('shared catalog observation identity',()=>{
   await act(async()=>old.resolve(jsonResponse(catalogs['codex-cli'])));await settle()
   expect(screen.getByText('Mounted claude-code editor')).toBeInTheDocument();expect(requests.map(r=>r.path)).not.toContain('codex-config')
  })
+ // invariant
  it('narrows dashboard native destinations with the same catalog intersection',async()=>{
   fixtureFetch(path=>path.endsWith('/operations')?jsonResponse(scenarios.read_only_config):answer(path))
   renderRoute(<ProviderProvider><HarnessesPage/></ProviderProvider>,'/harnesses/codex-cli','/harnesses/:providerId');await settle()

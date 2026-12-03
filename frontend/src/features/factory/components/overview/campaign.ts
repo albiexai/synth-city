@@ -24,3 +24,15 @@ export function campaignBarLabel(c: TeamCampaignSummary) {
   const needs = attention > 0 ? `${attention} need attention, ` : "";
   return `${c.done_count} done, ${c.under_way_count} under way, ${needs}${todo} still to do, backlog ${known ? "known" : "unknown"}`;
 }
+
+/**
+ * A team's progress in words: "9 of 65 done · 4 under way". With a backlog that cannot be read, the total is only the work
+ * that Synth City has seen, and the words say so. Unknown is never shown as a count of zero.
+ */
+export function campaignProgress(c: TeamCampaignSummary) {
+  const known = c.done_count + c.under_way_count + (c.attention_count ?? 0) + c.queued_count;
+  const backlogUnknown = c.backlog_state !== "available";
+  const done = !backlogUnknown ? `${c.done_count} of ${known + (c.not_started_count ?? 0)} done`
+    : known > 0 ? `${c.done_count} of ${known} known ${known === 1 ? "item" : "items"} done` : `${c.done_count} done`;
+  return { text: `${done} · ${c.under_way_count} under way`, backlogUnknown };
+}

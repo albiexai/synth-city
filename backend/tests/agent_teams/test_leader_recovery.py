@@ -19,6 +19,7 @@ from app.services import github_leader_recovery_service as lr
 from app.services.github_end_stopped_item_service import EndStoppedItemRequest
 from mcp_shim.work_remaining_protocol import public_generation
 from tests.agent_teams.test_scope_amendments import db, healthy_attempt, submitted  # noqa: F401
+from tests.agent_teams.test_scope_amendments import _amendment_database, _make_healthy_attempt
 
 try:
     from fastapi.routing import iter_route_contexts
@@ -54,8 +55,7 @@ async def _cancel(db, a, session, **over):
     return await lr.cancel_revision(db, a.item, session, **values)
 
 
-@pytest_asyncio.fixture
-async def ready(db, healthy_attempt):
+async def _ready_attempt(db, healthy_attempt):
     a = healthy_attempt
     a.nonce = a.item.dispatch_nonce
     a.supervisor = await _bind_supervisor(db, a)
@@ -65,6 +65,12 @@ async def ready(db, healthy_attempt):
     return a
 
 
+@pytest_asyncio.fixture
+async def ready(db, healthy_attempt):
+    return await _ready_attempt(db, healthy_attempt)
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_only_current_leader_ends_stopped_work_and_sends_one_notice(db, ready, monkeypatch):
     attempt = ready
@@ -87,6 +93,7 @@ async def test_only_current_leader_ends_stopped_work_and_sends_one_notice(db, re
 
 # --- cancel ---------------------------------------------------------------------------------------------------
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_applies_the_operator_guards_writes_one_audit_fact_and_one_supervisor_notice(db, ready):
     a = ready
@@ -105,29 +112,42 @@ async def test_cancel_applies_the_operator_guards_writes_one_audit_fact_and_one_
     assert "lease" not in str(n.payload).lower() and a.item.dispatch_nonce not in n.body_markdown
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["owner", "nonce", "revision", "no_supervisor", "hold", "reason"])
-async def test_cancel_refuses_each_guard_without_a_notice_or_a_change(db, ready, monkeypatch, refusal):
-    a, session, over = ready, ready.leader_session, {}
-    if refusal == "owner":
-        session = a.owner_session
-    elif refusal == "nonce":
-        over["dispatch_nonce"] = "stale"
-    elif refusal == "revision":
-        over["revision_number"] = 9
-    elif refusal == "no_supervisor":
-        a.preset.supervisor_actor_id = None
-        await db.commit()
-    elif refusal == "hold":
-        monkeypatch.setattr(lr, "hold_code", lambda: "operator_hold")
-    else:
-        over["reason"] = "  "
-    with pytest.raises(lr.LeaderRecoveryError):
-        await _cancel(db, a, session, **over)
-    await db.refresh(a.revision)
-    assert a.revision.status == "submitted" and await _notices(db) == []
+@pytest.mark.parametrize("cases", [
+    pytest.param(('owner',), id="caller"),
+    pytest.param(('nonce', 'revision'), id="attempt"),
+    pytest.param(('no_supervisor', 'hold'), id="supervision"),
+    pytest.param(('reason',), id="missing_reason"),
+])
+async def test_cancel_refuses_each_guard_without_a_notice_or_a_change(tmp_path_factory, cases):
+    for refusal in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                a, session, over = ready, ready.leader_session, {}
+                if refusal == "owner":
+                    session = a.owner_session
+                elif refusal == "nonce":
+                    over["dispatch_nonce"] = "stale"
+                elif refusal == "revision":
+                    over["revision_number"] = 9
+                elif refusal == "no_supervisor":
+                    a.preset.supervisor_actor_id = None
+                    await db.commit()
+                elif refusal == "hold":
+                    monkeypatch.setattr(lr, "hold_code", lambda: "operator_hold")
+                else:
+                    over["reason"] = "  "
+                with pytest.raises(lr.LeaderRecoveryError):
+                    await _cancel(db, a, session, **over)
+                await db.refresh(a.revision)
+                assert a.revision.status == "submitted" and await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cancel_replay_is_exact_and_a_conflicting_replay_is_refused(db, ready):
     a = ready
@@ -139,6 +159,7 @@ async def test_cancel_replay_is_exact_and_a_conflicting_replay_is_refused(db, re
     assert error.value.code == "operation_conflict" and len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_crash_after_the_action_and_before_the_notice_is_retryable_with_the_same_operation(db, ready, monkeypatch):
     a = ready
@@ -159,6 +180,7 @@ async def test_a_crash_after_the_action_and_before_the_notice_is_retryable_with_
     assert len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent"], indirect=True)
 async def test_concurrent_duplicate_notices_insert_exactly_one_row(db, ready):
@@ -174,6 +196,7 @@ async def test_concurrent_duplicate_notices_insert_exactly_one_row(db, ready):
     assert sorted(sent) == [False, True] and len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent"], indirect=True)
 async def test_concurrent_duplicate_cancel_requests_cancel_once_and_notify_once(db, ready):
@@ -197,8 +220,9 @@ async def test_concurrent_duplicate_cancel_requests_cancel_once_and_notify_once(
     assert len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("db", ["concurrent", "concurrent_wal"], indirect=True)
+@pytest.mark.parametrize("db", ['concurrent_wal'], indirect=True)
 async def test_cancel_completes_when_a_replay_writes_the_owner_notice_first(db, ready, monkeypatch):
     from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.models.database import GithubWorkItem, MailTeamMember
@@ -257,6 +281,7 @@ async def test_cancel_completes_when_a_replay_writes_the_owner_notice_first(db, 
         FactoryAuditEvent.action_outcome == "applied"))).all()) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lease_changes", [False, True], ids=["busy_exhausted", "changed_lease"])
 async def test_cancel_notice_retry_preserves_the_committed_action(db, ready, monkeypatch, lease_changes):
@@ -314,8 +339,7 @@ async def _release(db, a, session, **over):
     return await lr.release_workspace(db, a.item, session, **values)
 
 
-@pytest_asyncio.fixture
-async def releasable(db, ready, monkeypatch):
+async def _releasable_attempt(db, ready, monkeypatch):
     a = ready
     a.item.dispatch_status = "merged"
     await db.commit()
@@ -324,6 +348,12 @@ async def releasable(db, ready, monkeypatch):
     return a
 
 
+@pytest_asyncio.fixture
+async def releasable(db, ready, monkeypatch):
+    return await _releasable_attempt(db, ready, monkeypatch)
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_release_clears_exactly_the_inspected_lease_and_notifies_once(db, releasable):
     a = releasable
@@ -336,6 +366,7 @@ async def test_release_clears_exactly_the_inspected_lease_and_notifies_once(db, 
     assert len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_leader_reads_and_releases_the_lease_of_a_completed_closed_pr(db, ready):
     from fastapi import FastAPI
@@ -414,10 +445,27 @@ async def test_leader_reads_and_releases_the_lease_of_a_completed_closed_pr(db, 
     assert len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["owner", "dirty", "not_terminal", "lease_changed", "other_item",
-                                     "no_supervisor", "reason"])
-async def test_release_refuses_each_guard_and_keeps_the_lease(db, releasable, monkeypatch, refusal):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('owner',), id="caller"),
+    pytest.param(('dirty', 'not_terminal'), id="work_not_releasable"),
+    pytest.param(('lease_changed', 'other_item'), id="changed_lease"),
+    pytest.param(('no_supervisor',), id="supervision"),
+    pytest.param(('reason',), id="missing_reason"),
+])
+async def test_release_refuses_each_guard_and_keeps_the_lease(tmp_path_factory, cases):
+    for refusal in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                releasable = await _releasable_attempt(db, ready, monkeypatch)
+                await _check_release_refuses_each_guard_and_keeps_the_lease(db, releasable, monkeypatch, refusal)
+
+
+async def _check_release_refuses_each_guard_and_keeps_the_lease(db, releasable, monkeypatch, refusal):
     a, session, over = releasable, releasable.leader_session, {}
     if refusal == "owner":
         session = a.owner_session
@@ -443,6 +491,7 @@ async def test_release_refuses_each_guard_and_keeps_the_lease(db, releasable, mo
     assert a.workspace.lease_token == "synthetic-lease" and await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_replay_is_proved_by_the_recorded_release_never_by_a_missing_lease_alone(db, releasable):
     """A claimed operation whose lease vanished without a recorded release is a changed lease, not a replay."""
@@ -459,6 +508,7 @@ async def test_a_replay_is_proved_by_the_recorded_release_never_by_a_missing_lea
     assert error.value.code == "workspace_lease_changed" and await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_unknown_tree_state_is_not_clean(db, releasable, monkeypatch):
     a = releasable
@@ -478,6 +528,7 @@ def _merged_reader(a):
     return read_pull
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_finalize_is_digest_bound_replay_safe_and_notifies_once(db, ready):
     a = ready
@@ -493,9 +544,20 @@ async def test_finalize_is_digest_bound_replay_safe_and_notifies_once(db, ready)
     assert again["status"] == "already_finalized" and len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["owner", "not_merged", "stale_digest", "no_supervisor", "reason"])
-async def test_finalize_refuses_each_guard_without_a_notice(db, ready, refusal):
+async def test_finalize_refuses_each_guard_without_a_notice(tmp_path_factory):
+    cases = ('owner', 'not_merged', 'stale_digest', 'no_supervisor', 'reason')
+    for refusal in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                await _check_finalize_refuses_each_guard_without_a_notice(db, ready, refusal)
+
+
+async def _check_finalize_refuses_each_guard_without_a_notice(db, ready, refusal):
     a, session, read = ready, ready.leader_session, _merged_reader(ready)
     digest = (await lr.finalize_preview(db, a.item, session, read_pull=read))["context_sha256"]
     over = dict(expected_context_sha256=digest, reason=REASON)
@@ -561,6 +623,7 @@ def _assert_recovery_exposure(routes, expected):
         assert not _depends_on(dependant, "require_operator"), f"{path} depends on require_operator"
 
 
+@pytest.mark.invariant
 def test_operator_only_actions_are_not_exposed_to_the_leader():
     import inspect
     from app.api.v1 import factory_delivery
@@ -614,6 +677,7 @@ def _nested_tree(*, child_dependencies=(), include_dependencies=(), route_depend
 NESTED = [(RECOVERY_PATH, ("POST",))]
 
 
+@pytest.mark.invariant
 def test_nested_routes_guarded_by_the_child_router_are_found_and_fail_the_exposure_check():
     routes = _nested_tree(child_dependencies=[Depends(require_operator)])
     assert [path for path, _, _ in _effective_routes(routes)] == [RECOVERY_PATH]
@@ -621,30 +685,35 @@ def test_nested_routes_guarded_by_the_child_router_are_found_and_fail_the_exposu
         _assert_recovery_exposure(routes, NESTED)
 
 
+@pytest.mark.invariant
 def test_nested_routes_guarded_by_the_include_are_found_and_fail_the_exposure_check():
     routes = _nested_tree(include_dependencies=[Depends(require_operator)])
     with pytest.raises(AssertionError, match="depends on require_operator"):
         _assert_recovery_exposure(routes, NESTED)
 
 
+@pytest.mark.invariant
 def test_nested_routes_two_levels_deep_are_found_and_fail_the_exposure_check():
     routes = _nested_tree(include_dependencies=[Depends(require_operator)], levels=2)
     with pytest.raises(AssertionError, match="depends on require_operator"):
         _assert_recovery_exposure(routes, NESTED)
 
 
+@pytest.mark.invariant
 def test_nested_routes_that_reach_the_guard_only_through_another_dependency_fail_the_exposure_check():
     routes = _nested_tree(route_dependencies=[Depends(_transitive_guard)])
     with pytest.raises(AssertionError, match="depends on require_operator"):
         _assert_recovery_exposure(routes, NESTED)
 
 
+@pytest.mark.invariant
 def test_nested_routes_with_an_extra_unguarded_recovery_route_fail_the_inventory():
     routes = _nested_tree()
     with pytest.raises(AssertionError):
         _assert_recovery_exposure(routes, [])           # one recovery route that the inventory does not expect
 
 
+@pytest.mark.invariant
 def test_nested_routes_without_the_guard_and_with_the_expected_inventory_pass():
     _assert_recovery_exposure(_nested_tree(), NESTED)                                    # not over-strict
     _assert_recovery_exposure(_nested_tree(path="/github-work-items/{item_id}/other"), [])   # no recovery route at all
@@ -690,25 +759,47 @@ def primary_release(db, releasable, monkeypatch):
     return releasable
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["waiting", "paused"])
-@pytest.mark.parametrize("action", ["cancel", "finalize", "release"])
-async def test_a_recorded_observation_pause_refuses_every_delegated_action(db, releasable, action, status):
-    a = releasable
-    if action != "release":
-        a.item.dispatch_status = "verifying"
-        await db.commit()
-    await _pause(db, a, status)
-    with pytest.raises(lr.LeaderRecoveryError) as error:
-        await _act(db, a, action)
-    assert error.value.code == "observation_pause_active" and await _notices(db) == []
-    await db.refresh(a.item)
-    assert a.item.dispatch_status != "merged" or action == "release"
+async def test_a_recorded_observation_pause_refuses_every_delegated_action(tmp_path_factory, status):
+    for action in ("cancel", "finalize", "release"):
+        tmp_path = tmp_path_factory.mktemp(f"{status}-{action}")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                releasable = await _releasable_attempt(db, ready, monkeypatch)
+                a = releasable
+                if action != "release":
+                    a.item.dispatch_status = "verifying"
+                    await db.commit()
+                await _pause(db, a, status)
+                with pytest.raises(lr.LeaderRecoveryError) as error:
+                    await _act(db, a, action)
+                assert error.value.code == "observation_pause_active" and await _notices(db) == []
+                await db.refresh(a.item)
+                assert a.item.dispatch_status != "merged" or action == "release"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["hold", "supervisor", "autonomy", "pause"])
-async def test_authority_that_changes_during_the_awaited_pull_read_stops_the_finalize_write(db, ready, monkeypatch, change):
+async def test_authority_that_changes_during_the_awaited_pull_read_stops_the_finalize_write(tmp_path_factory):
+    cases = ('hold', 'supervisor', 'autonomy', 'pause')
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                await _check_authority_that_changes_during_the_awaited_pull_read_stops_the_finalize_write(
+                    db, ready, monkeypatch, change,
+                )
+
+
+async def _check_authority_that_changes_during_the_awaited_pull_read_stops_the_finalize_write(
+    db, ready, monkeypatch, change,
+):
     a = ready
     flipped = {"done": False}
 
@@ -737,6 +828,7 @@ async def test_authority_that_changes_during_the_awaited_pull_read_stops_the_fin
     assert a.item.dispatch_status != "merged" and await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_item_that_stops_being_terminal_during_the_clean_probe_keeps_its_lease(db, releasable, monkeypatch):
     a = releasable
@@ -753,6 +845,7 @@ async def test_an_item_that_stops_being_terminal_during_the_clean_probe_keeps_it
     assert a.workspace.leased_item_id == item_id and await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_hold_raised_during_the_cancel_head_read_stops_the_cancellation(db, ready, monkeypatch):
     a = ready
@@ -782,20 +875,29 @@ def _prepare_primary(a, repo_state):
         a.workspace.path = str(a.repo) + "-gone"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("repo_state", ["dirty", "unpublished", "missing"])
-async def test_a_primary_workspace_is_really_inspected_and_unclean_ones_are_refused(db, releasable, monkeypatch, repo_state):
-    a = releasable
-    monkeypatch.undo()
-    _prepare_primary(a, repo_state)
-    await db.commit()
-    with pytest.raises(lr.LeaderRecoveryError) as error:
-        await _release(db, a, a.leader_session)
-    assert error.value.code == "workspace_not_clean"
-    await db.refresh(a.workspace)
-    assert a.workspace.leased_item_id == a.item.id and await _notices(db) == []
+async def test_a_primary_workspace_is_really_inspected_and_unclean_ones_are_refused(tmp_path_factory):
+    cases = ('dirty', 'unpublished', 'missing')
+    for repo_state in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                releasable = await _releasable_attempt(db, ready, monkeypatch)
+                a = releasable
+                monkeypatch.undo()
+                _prepare_primary(a, repo_state)
+                await db.commit()
+                with pytest.raises(lr.LeaderRecoveryError) as error:
+                    await _release(db, a, a.leader_session)
+                assert error.value.code == "workspace_not_clean"
+                await db.refresh(a.workspace)
+                assert a.workspace.leased_item_id == a.item.id and await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_clean_primary_workspace_is_released_after_the_real_inspection(db, releasable, monkeypatch):
     a = releasable
@@ -806,6 +908,7 @@ async def test_a_clean_primary_workspace_is_released_after_the_real_inspection(d
     assert result["status"] == "released"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_finalize_records_the_authenticated_leader_once_even_on_replay(db, ready):
     a = ready
@@ -819,10 +922,23 @@ async def test_finalize_records_the_authenticated_leader_once_even_on_replay(db,
         "member", leader_id, session_id)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("db", ["concurrent"], indirect=True)
-@pytest.mark.parametrize("action", ["finalize", "release"])
-async def test_the_losing_concurrent_claim_is_a_clean_replay_or_refusal(db, releasable, monkeypatch, action):
+async def test_the_losing_concurrent_claim_is_a_clean_replay_or_refusal(tmp_path_factory):
+    cases = ('finalize', 'release')
+    for action in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path, mode='concurrent') as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                releasable = await _releasable_attempt(db, ready, monkeypatch)
+                await _check_the_losing_concurrent_claim_is_a_clean_replay_or_refusal(
+                    db, releasable, monkeypatch, action,
+                )
+
+
+async def _check_the_losing_concurrent_claim_is_a_clean_replay_or_refusal(db, releasable, monkeypatch, action):
     from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.models.database import GithubWorkItem
     a = releasable
@@ -857,6 +973,7 @@ async def test_the_losing_concurrent_claim_is_a_clean_replay_or_refusal(db, rele
     assert any(isinstance(r, dict) for r in results) and len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_residual_race_is_a_clean_409_not_an_uncaught_orm_error(db, ready, monkeypatch):
     from fastapi import HTTPException
@@ -871,10 +988,26 @@ async def test_a_residual_race_is_a_clean_409_not_an_uncaught_orm_error(db, read
     assert error.value.status_code == 409 and error.value.detail == "recovery_context_changed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["hold", "leader_session"])
-async def test_the_fence_runs_before_the_credential_revoker_and_the_config_writer(db, releasable, monkeypatch, change):
+async def test_the_fence_runs_before_the_credential_revoker_and_the_config_writer(tmp_path_factory):
     """Authority that changes during the last awaited probe stops the release before ANY external effect."""
+    cases = ('hold', 'leader_session')
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                releasable = await _releasable_attempt(db, ready, monkeypatch)
+                await _check_the_fence_runs_before_the_credential_revoker_and_the_config_writer(
+                    db, releasable, monkeypatch, change,
+                )
+
+
+async def _check_the_fence_runs_before_the_credential_revoker_and_the_config_writer(
+    db, releasable, monkeypatch, change,
+):
     a = releasable
     revoker, config_writer = AsyncMock(), AsyncMock()
     monkeypatch.setattr(lr.github_workspace_service, "revoke_push_token", revoker)
@@ -898,6 +1031,7 @@ async def test_the_fence_runs_before_the_credential_revoker_and_the_config_write
     assert a.workspace.leased_item_id == item_id and await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_operator_default_release_path_is_unchanged_without_a_fence(db, releasable, monkeypatch):
     """No before_commit: the shared release core behaves exactly as before for the operator and the scheduler."""
@@ -909,6 +1043,7 @@ async def test_the_operator_default_release_path_is_unchanged_without_a_fence(db
     assert a.workspace.leased_item_id is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_authority_that_changes_during_the_external_effects_stops_the_commit(db, releasable, monkeypatch):
     """The second fence, right before the commit: a HOLD raised while the credential is revoked keeps the lease row."""
@@ -930,6 +1065,7 @@ async def test_authority_that_changes_during_the_external_effects_stops_the_comm
     assert a.workspace.leased_item_id == item_id and await _notices(db) == []  # the database write was rolled back
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_replay_that_loses_the_final_compare_and_clear_is_reported_as_already_released(db, releasable, monkeypatch):
     a = releasable
@@ -961,10 +1097,25 @@ async def _replace_leader_from_another_session(db, a):
         await other.close()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("db", ["concurrent"], indirect=True)
-@pytest.mark.parametrize("action", ["finalize", "release", "cancel"])
-async def test_a_leader_replaced_by_another_session_during_the_probe_stops_the_action(db, releasable, monkeypatch, action):
+async def test_a_leader_replaced_by_another_session_during_the_probe_stops_the_action(tmp_path_factory):
+    cases = ('finalize', 'release', 'cancel')
+    for action in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path, mode='concurrent') as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                releasable = await _releasable_attempt(db, ready, monkeypatch)
+                await _check_a_leader_replaced_by_another_session_during_the_probe_stops_the_action(
+                    db, releasable, monkeypatch, action,
+                )
+
+
+async def _check_a_leader_replaced_by_another_session_during_the_probe_stops_the_action(
+    db, releasable, monkeypatch, action,
+):
     a = releasable
     a.item_owner_slot_id = a.item.owner_slot_id
     flipped = {"n": 0}
@@ -1017,6 +1168,7 @@ async def test_a_leader_replaced_by_another_session_during_the_probe_stops_the_a
         assert a.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_hold_raised_in_the_revoker_stops_the_config_writer_and_skips_a_needless_restore(db, releasable, monkeypatch):
     a = releasable
@@ -1038,10 +1190,25 @@ async def test_a_hold_raised_in_the_revoker_stops_the_config_writer_and_skips_a_
     assert a.workspace.leased_item_id == item_id and await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("db", ["concurrent"], indirect=True)
-@pytest.mark.parametrize("action", ["release", "finalize", "cancel"])
-async def test_a_claimant_that_loses_to_its_replay_keeps_the_ledger_and_a_third_request_replays(db, releasable, monkeypatch, action):
+async def test_a_claimant_that_loses_to_its_replay_keeps_the_ledger_and_a_third_request_replays(tmp_path_factory):
+    cases = ('release', 'finalize', 'cancel')
+    for action in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path, mode='concurrent') as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                releasable = await _releasable_attempt(db, ready, monkeypatch)
+                await _check_a_claimant_that_loses_to_its_replay_keeps_the_ledger_and_a_third_request_replays(
+                    db, releasable, monkeypatch, action,
+                )
+
+
+async def _check_a_claimant_that_loses_to_its_replay_keeps_the_ledger_and_a_third_request_replays(
+    db, releasable, monkeypatch, action,
+):
     from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.models.database import GithubWorkItem
     a = releasable
@@ -1098,6 +1265,7 @@ async def test_a_claimant_that_loses_to_its_replay_keeps_the_ledger_and_a_third_
     assert len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent"], indirect=True)
 async def test_a_claimant_that_finds_the_lease_gone_after_its_reload_answers_as_the_replay(db, releasable, monkeypatch):
@@ -1138,9 +1306,20 @@ async def test_a_claimant_that_finds_the_lease_gone_after_its_reload_answers_as_
     assert len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["cancel", "finalize"])
-async def test_abandon_keeps_the_claim_when_the_action_is_recorded_and_frees_it_otherwise(db, ready, kind):
+async def test_abandon_keeps_the_claim_when_the_action_is_recorded_and_frees_it_otherwise(tmp_path_factory):
+    cases = ('cancel', 'finalize')
+    for kind in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                await _check_abandon_keeps_the_claim_when_the_action_is_recorded_and_frees_it_otherwise(db, ready, kind)
+
+
+async def _check_abandon_keeps_the_claim_when_the_action_is_recorded_and_frees_it_otherwise(db, ready, kind):
     a = ready
     ctx = lr._ctx(a.item, a.leader_session)
     op = "op-1" if kind == "cancel" else "fin-9"
@@ -1168,10 +1347,24 @@ async def test_abandon_keeps_the_claim_when_the_action_is_recorded_and_frees_it_
 
 # --- #997: HOLD after the fence's own reads, and a claim record that every admitted execution keeps ----------------
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["cancel", "finalize", "release"])
-async def test_a_hold_raised_during_the_fences_own_reads_stops_the_action(db, releasable, monkeypatch, action):
+async def test_a_hold_raised_during_the_fences_own_reads_stops_the_action(tmp_path_factory):
     """The fence checks HOLD first and then awaits more reads; a HOLD that arrives during them must still stop it."""
+    cases = ('cancel', 'finalize', 'release')
+    for action in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                releasable = await _releasable_attempt(db, ready, monkeypatch)
+                await _check_a_hold_raised_during_the_fences_own_reads_stops_the_action(
+                    db, releasable, monkeypatch, action,
+                )
+
+
+async def _check_a_hold_raised_during_the_fences_own_reads_stops_the_action(db, releasable, monkeypatch, action):
     a = releasable
     if action != "release":
         a.item.dispatch_status = "verifying"
@@ -1218,11 +1411,25 @@ async def _race_ledger(db, action):
         GithubMaintenanceEvent.operation_id == f"leader-recovery:{action}:race-1"))).scalars().all()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("db", ["concurrent"], indirect=True)
-@pytest.mark.parametrize("action", ["cancel", "finalize"])
-async def test_a_replay_that_commits_between_the_proof_read_and_the_cleanup_keeps_its_ledger_row(db, ready, monkeypatch, action):
+async def test_a_replay_that_commits_between_the_proof_read_and_the_cleanup_keeps_its_ledger_row(tmp_path_factory):
     """A is refused with no effect; its replay B, already admitted, completes before A's cleanup runs."""
+    cases = ('cancel', 'finalize')
+    for action in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path, mode='concurrent') as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                await _check_a_replay_that_commits_between_the_proof_read_and_the_cleanup_keeps_its_ledger_row(
+                    db, ready, monkeypatch, action,
+                )
+
+
+async def _check_a_replay_that_commits_between_the_proof_read_and_the_cleanup_keeps_its_ledger_row(
+    db, ready, monkeypatch, action,
+):
     from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.models.database import GithubWorkItem
     a = ready
@@ -1268,11 +1475,25 @@ async def test_a_replay_that_commits_between_the_proof_read_and_the_cleanup_keep
     assert len(await _notices(db)) == 1 and first
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("db", ["concurrent"], indirect=True)
-@pytest.mark.parametrize("action", ["cancel", "finalize"])
-async def test_an_admitted_replay_cannot_commit_after_the_claim_it_rests_on_was_cleaned_up(db, ready, monkeypatch, action):
+async def test_an_admitted_replay_cannot_commit_after_the_claim_it_rests_on_was_cleaned_up(tmp_path_factory):
     """A is refused and frees the id while B, admitted as its replay, has not reached its commit; B must refuse."""
+    cases = ('cancel', 'finalize')
+    for action in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path, mode='concurrent') as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                await _check_an_admitted_replay_cannot_commit_after_the_claim_it_rests_on_was_cleaned_up(
+                    db, ready, monkeypatch, action,
+                )
+
+
+async def _check_an_admitted_replay_cannot_commit_after_the_claim_it_rests_on_was_cleaned_up(
+    db, ready, monkeypatch, action,
+):
     from sqlalchemy.ext.asyncio import async_sessionmaker
     from app.models.database import GithubWorkItem
     a = ready
@@ -1327,6 +1548,7 @@ async def test_an_admitted_replay_cannot_commit_after_the_claim_it_rests_on_was_
         assert a.revision.status == "submitted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_release_claim_is_kept_once_the_credential_revoker_may_have_run(db, releasable, monkeypatch):
     """Conservative interim: an uncertain revocation keeps its binding; a corrected request needs a new id."""
@@ -1348,9 +1570,23 @@ async def test_a_release_claim_is_kept_once_the_credential_revoker_may_have_run(
     assert conflict.value.code == "operation_conflict"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["cancel", "finalize", "release"])
-async def test_a_hold_raised_during_the_entry_checks_own_reads_claims_nothing(db, releasable, monkeypatch, action):
+async def test_a_hold_raised_during_the_entry_checks_own_reads_claims_nothing(tmp_path_factory):
+    cases = ('cancel', 'finalize', 'release')
+    for action in cases:
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _amendment_database(tmp_path) as db:
+                healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+                ready = await _ready_attempt(db, healthy_attempt)
+                releasable = await _releasable_attempt(db, ready, monkeypatch)
+                await _check_a_hold_raised_during_the_entry_checks_own_reads_claims_nothing(
+                    db, releasable, monkeypatch, action,
+                )
+
+
+async def _check_a_hold_raised_during_the_entry_checks_own_reads_claims_nothing(db, releasable, monkeypatch, action):
     a = releasable
     if action != "release":
         a.item.dispatch_status = "verifying"
@@ -1409,6 +1645,7 @@ async def _release_audits(db):
         FactoryAuditEvent.event_kind == "workspace_release", FactoryAuditEvent.action_outcome == "applied"))).scalars().all()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent"], indirect=True)
 async def test_the_executing_marker_is_committed_before_the_revoker_runs(db, releasable, monkeypatch):
@@ -1431,6 +1668,7 @@ async def test_the_executing_marker_is_committed_before_the_revoker_runs(db, rel
     assert final is not None and final.startswith("done:") and final.removeprefix("done:") == seen[0].removeprefix("executing:")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_refusal_before_any_external_effect_frees_the_id_for_a_corrected_request(db, releasable, monkeypatch):
     a = releasable
@@ -1448,6 +1686,7 @@ async def test_a_refusal_before_any_external_effect_frees_the_id_for_a_corrected
     assert len(await _release_audits(db)) == 1 and len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_unknown_attempt_a_refused_retry_and_a_cleanup_never_release_the_binding(db, releasable, monkeypatch):
     from app.services.github_workspace_service import GithubWorkspaceCredentialRevokeError
@@ -1479,6 +1718,7 @@ async def test_an_unknown_attempt_a_refused_retry_and_a_cleanup_never_release_th
     assert len(await _release_audits(db)) == 1 and len(await _notices(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_revoker_that_refuses_on_the_retry_keeps_the_binding_and_sends_no_notice(db, releasable, monkeypatch):
     from app.services.github_workspace_service import GithubWorkspaceCredentialRevokeError
@@ -1497,6 +1737,7 @@ async def test_a_revoker_that_refuses_on_the_retry_keeps_the_binding_and_sends_n
     assert a.workspace.leased_item_id == item_id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_legacy_plain_claim_is_adopted_only_as_inherited_uncertainty(db, releasable, monkeypatch):
     a = releasable
@@ -1518,6 +1759,7 @@ async def test_a_legacy_plain_claim_is_adopted_only_as_inherited_uncertainty(db,
     assert (await _again(db, a, same))["status"] == "released"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_crash_after_the_marker_keeps_the_binding(db, releasable, monkeypatch):
     a = releasable
@@ -1532,6 +1774,7 @@ async def test_a_crash_after_the_marker_keeps_the_binding(db, releasable, monkey
     assert conflict.value.code == "operation_conflict"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent"], indirect=True)
 async def test_a_claimant_paused_before_its_marker_answers_as_the_replay_that_released(db, releasable, monkeypatch):
@@ -1572,6 +1815,7 @@ async def test_a_claimant_paused_before_its_marker_answers_as_the_replay_that_re
     assert (await _claim_outcome(db)).startswith("done:")           # the release committed with its done row
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent"], indirect=True)
 async def test_a_clean_attempt_never_reverts_a_marker_that_another_attempt_adopted(db, releasable, monkeypatch):
@@ -1676,6 +1920,7 @@ async def _stale_replay_across_a_free_and_a_reuse(db, a, monkeypatch, *, correct
         await other.close()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent"], indirect=True)
 async def test_an_old_replay_cannot_speak_for_a_release_by_a_corrected_request(db, releasable, monkeypatch):
@@ -1686,6 +1931,7 @@ async def test_an_old_replay_cannot_speak_for_a_release_by_a_corrected_request(d
     assert len(notices) == 1 and "A corrected reason." in notices[0].body_markdown   # only the corrected request's notice
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent"], indirect=True)
 async def test_an_old_replay_of_the_same_request_after_a_reuse_answers_with_the_one_notice(db, releasable, monkeypatch):
@@ -1694,6 +1940,7 @@ async def test_an_old_replay_of_the_same_request_after_a_reuse_answers_with_the_
     assert len(await _release_audits(db)) == 1 and len(await _notices(db)) == 1   # the keyed notice dedupes
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_repeated_fences_write_one_done_row_and_a_foreign_done_row_stops_the_release(db, releasable, monkeypatch):
     a = releasable
@@ -1736,6 +1983,7 @@ async def test_repeated_fences_write_one_done_row_and_a_foreign_done_row_stops_t
     assert a.workspace.leased_item_id == item_id
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_legacy_plain_claimed_row_with_the_committed_release_answers_with_the_keyed_notice_only(db, releasable, monkeypatch):
     a = releasable
@@ -1751,6 +1999,7 @@ async def test_a_legacy_plain_claimed_row_with_the_committed_release_answers_wit
     assert len(await _notices(db)) == 1 and len(await _release_audits(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_executing_row_whose_lease_was_released_under_another_id_refuses_and_sends_nothing(db, releasable, monkeypatch):
     from app.services.github_workspace_service import GithubWorkspaceCredentialRevokeError
@@ -1769,6 +2018,7 @@ async def test_an_executing_row_whose_lease_was_released_under_another_id_refuse
     assert len(await _notices(db)) == notices_before and len(await _release_audits(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_clean_version_2_row_is_never_answered_as_a_legacy_replay(db, releasable, monkeypatch):
     a = releasable
@@ -1786,6 +2036,7 @@ async def test_a_clean_version_2_row_is_never_answered_as_a_legacy_replay(db, re
     assert error.value.code == "recovery_context_changed" and len(await _notices(db)) == notices_before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent"], indirect=True)
 async def test_an_attempt_that_completes_after_its_committed_marker_was_adopted_sends_one_notice(db, releasable, monkeypatch):

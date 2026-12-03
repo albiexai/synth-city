@@ -16,7 +16,7 @@ function openApp(url: string) {
   window.history.replaceState({}, "", url);
   fixtureFetch((path) => path === "factory/campaigns"
     ? jsonResponse({ schema_version: 1, generated_at: "2026-11-27T00:00:00", campaigns: [], total: 0, counts: { live: 0, finished: 0 },
-      hidden_unknown_repositories: 0, finished_before_recording: 0, has_more: false, next_cursor: null })
+      hidden_unknown_repositories: 0, finished_before_recording: 0, recording_began_at: null, has_more: false, next_cursor: null })
     : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }));
   return render(<ThemeProvider><App /></ThemeProvider>);
 }
@@ -45,14 +45,14 @@ describe("the Insights entry in the main navigation", () => {
     expect(within(nav()).getAllByRole("link")).toHaveLength(8);
   });
 
-  it.each(["/insights/retrospectives", "/insights/audit"])("is the current page on %s", async (path) => {
+  it.each(["/insights/retrospectives", "/insights/audit"])("is the current page on %s", async (path) => { // invariant
     openApp(path);
     await settle();
     expect(within(nav()).getByRole("link", { name: "Insights" })).toHaveAttribute("aria-current", "page");
   });
 });
 
-describe("the Insights page and its tabs", () => {
+describe("the Insights page and its tabs", () => { // invariant
   it("opens the Retrospectives tab by default, and /insights keeps the query and the hash", async () => {
     openApp("/insights?team_id=2#top");
     await settle();
@@ -62,18 +62,14 @@ describe("the Insights page and its tabs", () => {
     expect(await screen.findByText("No campaigns yet. A team starts one for its backlog label or milestone.")).toBeInTheDocument();
   });
 
-  it("shows the existing Audit page under the Audit log tab", async () => {
+  it("shows the existing Audit page under the Audit log tab, with one Insights heading and a tab row of two links", async () => {
     openApp("/insights/audit");
     await settle();
     expect(within(tabs()).getByRole("link", { name: "Audit log" })).toHaveAttribute("aria-current", "page");
     expect(within(tabs()).getByRole("link", { name: "Retrospectives" })).not.toHaveAttribute("aria-current");
     expect(screen.getByText("Audit page stub")).toBeInTheDocument();
     expect(screen.queryByText(/No campaigns yet/)).not.toBeInTheDocument();
-  });
-
-  it("has one Insights heading and an accessible tab row with two links", async () => {
-    openApp("/insights/audit");
-    await settle();
+    // One Insights heading and an accessible tab row with two links.
     expect(screen.getAllByRole("heading", { name: "Insights" })).toHaveLength(1);
     expect(within(tabs()).getAllByRole("link").map((link) => link.textContent)).toEqual(["Retrospectives", "Audit log"]);
   });
@@ -90,15 +86,14 @@ describe("the Insights page and its tabs", () => {
   });
 });
 
-describe("old links keep working", () => {
-  it("/audit lands on /insights/audit", async () => {
+describe("old links keep working", () => { // invariant
+  it("/audit lands on /insights/audit, and keeps its query and its hash", async () => {
     openApp("/audit");
     await settle();
     expect(location()).toBe("/insights/audit");
     expect(screen.getByText("Audit page stub")).toBeInTheDocument();
-  });
+    cleanup();
 
-  it("/audit keeps its query and its hash", async () => {
     openApp("/audit?window=7d&team_id=2#events");
     await settle();
     expect(location()).toBe("/insights/audit?window=7d&team_id=2#events");

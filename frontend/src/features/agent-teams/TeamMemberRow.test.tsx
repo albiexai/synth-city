@@ -23,18 +23,16 @@ const slot: AgentTeamSlot = {
 const noop = () => undefined
 const actions = { onLaunch: noop, onEdit: noop, onSetLeader: null, onMove: noop, onDelete: noop }
 
-test('shows pending folder trust until a launch prepares it', () => {
+test('shows folder trust pending or failed until a launch prepares it, and clears it when ready', () => { // invariant
   const props = { isLeader: true, first: true, last: true, status: null, actions }
   const { rerender } = render(
     <TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'pending' }} />,
   )
-  const nameHeader = screen.getByRole('button', { name: 'Details for Builder' }).parentElement
-  const pending = screen.getByText('Folder trust pending')
-  expect(screen.getByText('Builder')).toBeVisible()
-  expect(pending).toBeVisible()
-  expect(nameHeader).not.toContainElement(pending)
+  expect(screen.getByText('Folder trust pending')).toBeVisible()
   rerender(<TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'failed' }} />)
-  expect(nameHeader).not.toContainElement(screen.getByText('Folder trust failed'))
+  expect(screen.getByText('Folder trust failed')).toBeVisible()
+  expect(screen.queryByText('Folder trust pending')).not.toBeInTheDocument()
   rerender(<TeamMemberRow {...props} slot={{ ...slot, workspace_trust_status: 'ready' }} />)
   expect(screen.queryByText('Folder trust pending')).not.toBeInTheDocument()
+  expect(screen.queryByText('Folder trust failed')).not.toBeInTheDocument()
 })

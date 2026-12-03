@@ -31,7 +31,7 @@ from app.api.v1.deps import (
 from app.config import settings
 from app.database import get_db
 from app.models.factory_schemas import AgentTeamSummaryResponse
-from app.services.agent_team_summary_service import agent_team_summary_service
+from app.services.agent_team_summary_service import TeamSummaryBusy, agent_team_summary_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.models.database import (
     AgentTeamSlot,
@@ -82,6 +82,7 @@ from app.models.schemas import (
     GithubContinuationAckRequest,
     GithubContinuationRequestResponse,
     GithubScopeRevisionResponse,
+    GithubDesignReviewSettings,
     GithubWorkItemAbandonRequest,
     GithubWorkItemContinuationResponse,
     GithubWorkItemListResponse,
@@ -497,6 +498,8 @@ def _scope_auth_configured(scope: TeamGithubScope) -> bool:
 def _scope_response(
     scope: TeamGithubScope, auto_merges_last_24h: int | None = None
 ) -> TeamGithubScopeResponse:
+    from app.services.github_review_causes import effective_review_causes
+
     return TeamGithubScopeResponse(
         id=scope.id,
         preset_id=scope.preset_id,
@@ -508,6 +511,10 @@ def _scope_response(
         merge_policy=scope.merge_policy,
         review_hold_label=scope.review_hold_label,
         delivery_policy=scope_policy(scope),
+        test_suites=scope.test_suites or [],
+        review_causes=effective_review_causes(scope),
+        design_review=GithubDesignReviewSettings.model_validate(scope.design_review or {}),
+        size_exclusion_globs=scope.size_exclusion_globs or [],
         delivery_policy_revision=scope.delivery_policy_revision,
         github_auth_mode=scope.github_auth_mode,
         github_auth_configured=_scope_auth_configured(scope),
@@ -732,8 +739,9 @@ async def _scope_identity_in_use(db: AsyncSession, scope_id: int) -> bool:
 _SCOPE_CONFIGURATION_FIELDS = (
     *TeamGithubScopeSafetyBounds.model_fields,
     "merge_check_wait_minutes", "effort_extension_cap_minutes", "effort_extension_cap_percent",
-    "preset_id", "repo_owner", "repo_name", "repo_path", "dispatch_label", "design_label",
-    "merge_policy", "review_hold_label", "max_approval_rounds", "max_concurrent_dispatched", "max_verification_retries",
+    "preset_id", "repo_owner", "repo_name", "repo_path", "dispatch_label", "design_label", "design_review",
+    "merge_policy", "review_hold_label", "test_suites", "review_causes", "size_exclusion_globs", "max_approval_rounds",
+    "max_concurrent_dispatched", "max_verification_retries",
     "max_auto_merges_per_day", "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "base_ref",
     "builds_out_of_tree", "build_dir_template",
     "build_command_hint", "max_build_parallelism", "github_auth_mode", "github_app_installation_id",
@@ -836,6 +844,14 @@ def _apply_scope_create(
         scope.design_label = _clean_label(request.design_label, "Design label")
     if request.merge_policy is not None:
         scope.merge_policy = request.merge_policy
+    if "test_suites" in request.model_fields_set:
+        scope.test_suites = [suite.model_dump(mode="json") for suite in request.test_suites]
+    if "review_causes" in request.model_fields_set:
+        scope.review_causes = request.review_causes
+    if "design_review" in request.model_fields_set:
+        scope.design_review = request.design_review.model_dump(mode="json") if request.design_review else None
+    if "size_exclusion_globs" in request.model_fields_set:
+        scope.size_exclusion_globs = request.size_exclusion_globs
     if "review_hold_label" in request.model_fields_set:
         scope.review_hold_label = (
             _clean_label(request.review_hold_label, "Review hold label")
@@ -2526,24 +2542,29 @@ async def get_team_summary(
     scope_id: int | None = Query(None, ge=1),
     provider: str | None = Query(None, min_length=1, max_length=64),
     work_item_id: int | None = Query(None, ge=1),
+    force: bool = False,
     db: AsyncSession = Depends(get_db),
 ):
     response.headers["Cache-Control"] = "no-store"
-    if work_item_id is not None:
-        if scope_id is not None or provider is not None:
-            raise HTTPException(status_code=422, detail="invalid_filter")
-        result = await agent_team_summary_service.for_work_item(db, preset_id, work_item_id)
-        if result is None:
-            raise HTTPException(status_code=404, detail="resource_not_found")
-        return result
-    # Optional Needs-you filters (#1141): the same checks as the factory filters. Without them the read is unchanged.
+    if work_item_id is not None and (scope_id is not None or provider is not None):
+        raise HTTPException(status_code=422, detail="invalid_filter")
+    # Optional Needs-you filters (#1141) use the same checks as the factory filters.
     if provider is not None and provider not in {p.id for p in get_providers()}:
         raise HTTPException(status_code=422, detail="invalid_filter")
     if scope_id is not None and await db.get(TeamGithubScope, scope_id) is None:
         raise HTTPException(status_code=404, detail="resource_not_found")
-    result = await agent_team_summary_service.needs_you(db, preset_id, scope_id=scope_id, provider=provider)
+    try:
+        if work_item_id is not None:
+            result = await agent_team_summary_service.for_work_item(db, preset_id, work_item_id, force=force)
+        else:
+            result = await agent_team_summary_service.needs_you(
+                db, preset_id, scope_id=scope_id, provider=provider, force=force)
+    except (TeamSummaryBusy, TimeoutError) as error:
+        detail = "observation_busy" if isinstance(error, TeamSummaryBusy) else "observation_timeout"
+        raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "10"}) from error
     if result is None:
-        raise HTTPException(status_code=404, detail="preset_not_found")
+        detail = "resource_not_found" if work_item_id is not None else "preset_not_found"
+        raise HTTPException(status_code=404, detail=detail)
     return result
 
 
@@ -2554,7 +2575,7 @@ async def get_team_activity(preset_id: int, response: Response, db: AsyncSession
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     response.headers["Cache-Control"] = "no-store"
-    return await observe_team(db, preset_id)
+    return await observe_team(db, preset_id, record_input_waits=False)
 
 
 async def _check_preset_mail_write(
@@ -3432,6 +3453,7 @@ async def list_github_work_items(
                 pending_revision=authority_by_item[item.id].pending_revision,
                 continuation_revision_count=authority_by_item[item.id].revision_count,
                 continuation_failed_head_count=authority_by_item[item.id].failed_head_count,
+                display_state=authority_by_item[item.id].display_state,
             ).model_copy(update={
                 "dispatch_nonce": None,
                 "dispatch_head_ref": (
@@ -4204,7 +4226,8 @@ async def record_github_revision_review(item_id: int, request: GithubRevisionRev
         fact = await record_revision_review(db, item, revision_number=request.revision,
             dispatch_nonce=request.dispatch_nonce, head_sha=request.head_sha,
             reviewer_member_id=session.member_id, verdict=request.verdict, summary=request.summary,
-            evidence_url=request.evidence_url, actor=_session_actor(session))
+            evidence_url=request.evidence_url, actor=_session_actor(session),
+            cause=request.cause, corrections=request.corrections)
         return _revision_review_response(fact)
     except GithubApprovalError as exc:
         await db.rollback()
@@ -4310,6 +4333,7 @@ async def get_github_review_binding(item_id: int, session: MailAgentSession | No
     nonce is private: it is returned to the reviewer only and must never be published.
     """
     from app.services.github_head_acceptance_service import current_reviewer
+    from app.services.github_review_causes import blocking_reviews, effective_review_causes
     if session is None:
         raise HTTPException(status_code=401, detail='session_token_required')
     require_session_slot(session)
@@ -4332,7 +4356,8 @@ async def get_github_review_binding(item_id: int, session: MailAgentSession | No
         comparison = None
     return GithubReviewBindingResponse(work_item_id=item.id, pr_number=fresh.pr_number,
         dispatch_nonce=fresh.dispatch_nonce, active_scope_revision=fresh.active_scope_revision,
-        initial_path_comparison=comparison)
+        initial_path_comparison=comparison, review_causes=effective_review_causes(scope),
+        blocking_reviews=await blocking_reviews(db, fresh))
 
 
 @router.post('/github-work-items/{item_id}/head-reviews', response_model=GithubHeadReviewResponse)
@@ -4349,7 +4374,8 @@ async def record_github_head_review(item_id: int, request: GithubHeadReviewCreat
     try:
         fact = await record_head_review(db, item, dispatch_nonce=request.dispatch_nonce, head_sha=request.head_sha,
             reviewer_member_id=session.member_id, verdict=request.verdict, summary=request.summary,
-            evidence_url=request.evidence_url, actor=_session_actor(session))
+            evidence_url=request.evidence_url, actor=_session_actor(session),
+            cause=request.cause, corrections=request.corrections)
         return GithubHeadReviewResponse(**{key: getattr(fact, key) for key in GithubHeadReviewResponse.model_fields})
     except GithubApprovalError as exc:
         await db.rollback()

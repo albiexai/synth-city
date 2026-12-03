@@ -5,6 +5,8 @@ import zipfile
 from datetime import datetime
 from types import SimpleNamespace
 
+import pytest
+
 
 class FakeDb:
     def add(self, backup):
@@ -18,6 +20,7 @@ class FakeDb:
         return None
 
 
+@pytest.mark.invariant
 def test_codex_backup_exports_config_rules_and_redacted_inventory(monkeypatch, tmp_path):
     from app.services import backup_service
     from app.services.backup_service import BackupService
@@ -102,6 +105,7 @@ def test_codex_backup_exports_config_rules_and_redacted_inventory(monkeypatch, t
         ]
 
 
+@pytest.mark.invariant
 def test_codex_backup_restore_is_export_only(tmp_path):
     from app.services.backup_service import BackupService, CODEX_RESTORE_REFUSAL_MESSAGE
 
@@ -127,6 +131,7 @@ def test_codex_backup_restore_is_export_only(tmp_path):
     assert result.message == CODEX_RESTORE_REFUSAL_MESSAGE
 
 
+@pytest.mark.invariant
 def test_codex_backup_restore_plan_reports_explicit_refusal(tmp_path):
     from app.services.backup_service import BackupService, CODEX_RESTORE_REFUSAL_MESSAGE
 
@@ -171,6 +176,7 @@ def test_codex_backup_restore_plan_reports_explicit_refusal(tmp_path):
     assert any("Automatic restore could overwrite active Codex state" in step for step in plan.manual_steps)
 
 
+@pytest.mark.invariant
 def test_codex_provider_status_exposes_backup_policy():
     from app.services.providers import get_provider
 

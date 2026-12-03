@@ -25,6 +25,7 @@ import {
 
 export function BackupPage() {
   const { activeProject } = useProjectContext();
+  const projectPath = activeProject?.path;
   const { selectedProviderId, selectedProvider } = useProviderContext();
   const [backups, setBackups] = useState<Backup[]>([]);
   const [loading, setLoading] = useState(true);
@@ -38,7 +39,7 @@ export function BackupPage() {
     setError(null);
     try {
       const endpoint = buildEndpoint("backup/list", {
-        project_path: activeProject?.path,
+        project_path: projectPath,
       });
       const response = await apiClient<BackupListResponse>(endpoint);
       
@@ -61,7 +62,7 @@ export function BackupPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeProject?.path]);
+  }, [projectPath]);
 
   useEffect(() => {
     fetchBackups();

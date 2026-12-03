@@ -1,5 +1,5 @@
 import { MemoryRouter } from 'react-router-dom'
-import { act, render as renderUi, screen, within } from '@testing-library/react'
+import { act, cleanup, render as renderUi, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RepositorySettings } from '../src/features/agent-teams/RepositorySettings'
@@ -67,7 +67,7 @@ beforeEach(() => {
 })
 afterEach(() => clearOperatorToken())
 
-describe('the delivery policy section and form', () => {
+describe('the delivery policy section and form', () => { // invariant
   it('summarizes the choices, and says so when the server sends no policy', () => {
     const { unmount } = render(view())
     const section = screen.getByRole('region', { name: 'Delivery policy' })
@@ -97,7 +97,7 @@ describe('the delivery policy section and form', () => {
   })
 })
 
-describe('rules shown before the save', () => {
+describe('rules shown before the save', () => { // invariant
   const bad: [string, string, string][] = [
     ['Owner idle time', '59', '60 to 86400'], ['Owner idle time', '86401', '60 to 86400'], ['Owner nudge grace', '29', '30 to 3600'], ['Owner nudge grace', '3601', '30 to 3600'],
     ['Owner observation wait', '29', '30 to 1800'], ['Owner observation wait', '1801', '30 to 1800'], ['Owner observation resume', '59', '60 to 3600'],
@@ -179,7 +179,7 @@ describe('rules shown before the save', () => {
   })
 })
 
-describe('saving', () => {
+describe('saving', () => { // invariant
   it('sends the whole policy with the revision and the trimmed reason, and keeps the required checks and untouched fields', async () => {
     const { user, refresh } = await openEditor()
     await user.selectOptions(field('Broad checks'), 'local')
@@ -228,7 +228,7 @@ describe('saving', () => {
   })
 })
 
-describe('a policy that changed on the server', () => {
+describe('a policy that changed on the server', () => { // invariant
   it('shows the stale draft, blocks the save and lets the user discard', async () => {
     const { user, rerender } = await openEditor()
     await user.click(field('Caller inventory required'))
@@ -288,7 +288,7 @@ describe('a policy that changed on the server', () => {
   })
 })
 
-describe('the history', () => {
+describe('the history', () => { // invariant
   it('shows each changed field from the one before, in its own words', async () => {
     vi.mocked(fetchDeliveryPolicyHistory).mockResolvedValue({ events: [
       event(13, 9, { owner_idle_seconds: null, regression_proof_required: true, caller_inventory_required: true }, { reason: 'Looser' }),
@@ -332,7 +332,7 @@ describe('the history', () => {
   })
 })
 
-describe('both delivery policy editors share what the repository is known to hold (V1 review 436)', () => {
+describe('both delivery policy editors share what the repository is known to hold (V1 review 436)', () => { // invariant
   it('uses a revision and policy that the delivery policy dialog saved, in the required checks dialog, before the read catches up', async () => {
     vi.mocked(updateTeamGithubDeliveryPolicy).mockResolvedValueOnce({ scope_id: 2, revision: 5, policy: policy({ caller_inventory_required: true }) })
     const { user } = await openEditor() // the read stays at revision 4
@@ -444,28 +444,28 @@ describe('both delivery policy editors share what the repository is known to hol
   })
 })
 
-describe('the one-line explanations match what the service does', () => {
-  it('says that the observation wait starts after a nudge and the pause has a resume deadline', async () => {
+describe('the one-line explanations match what the service does', () => { // invariant
+  it('explains the observation wait and the pause deadline, the accepted base update, the option labels, the broad checks and the owner contact choice', async () => {
     await openEditor()
     expect(screen.getByText(/After a nudge, how long to wait when native evidence is unknown, before the item pauses for the operator/)).toBeInTheDocument()
     expect(screen.getByText(/An unchanged pause can be resumed before this deadline\. At or after it, the resume is refused\./)).toBeInTheDocument()
-  })
+    cleanup()
 
-  it('says what the selected accepted base update does, and that GitHub Update branch stays possible when it is disabled', async () => {
+    // The selected accepted base update, and that GitHub Update branch stays possible when it is disabled.
     const { user } = await openEditor() // the policy holds merge
     expect(screen.getByText('The command merges the accepted base into the workspace.')).toBeInTheDocument()
     await user.selectOptions(field('Accepted base update'), 'disabled')
     expect(screen.getByText('The operator integration-update command is refused. Use GitHub Update branch by hand.')).toBeInTheDocument()
     await user.selectOptions(field('Accepted base update'), 'fast_forward')
     expect(screen.getByText('The command moves the workspace to the accepted base only when the history stays linear.')).toBeInTheDocument()
-  })
+    cleanup()
 
-  it('keeps the option labels short and explains the selected broad checks and owner contact choice', async () => {
-    const { user } = await openEditor()
+    // The option labels stay short, and the selected broad checks and owner contact choice are explained.
+    const { user: contactUser } = await openEditor()
     expect(within(field('Accepted base update')).getAllByRole('option').map((option) => option.textContent)).toEqual(['Disabled', 'Fast forward', 'Merge'])
     expect(screen.getByText('Builders run focused checks. The required hosted jobs give the final evidence.')).toBeInTheDocument()
     expect(screen.getByText('Fresh activity in the owner session can renew owner contact.')).toBeInTheDocument()
-    await user.selectOptions(field('Owner contact'), 'reports')
+    await contactUser.selectOptions(field('Owner contact'), 'reports')
     expect(screen.getByText('The owner sends progress reports before the idle time ends.')).toBeInTheDocument()
   })
 })

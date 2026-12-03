@@ -17,6 +17,7 @@ import { toast } from 'sonner';
 
 export function CommandsPage() {
   const { activeProject } = useProjectContext();
+  const projectPath = activeProject?.path;
   const [commands, setCommands] = useState<SlashCommand[]>([]);
   const [selectedCommand, setSelectedCommand] = useState<SlashCommand | null>(null);
   const [loading, setLoading] = useState(false);
@@ -31,7 +32,7 @@ export function CommandsPage() {
     setLoading(true);
     setError(null);
     try {
-      const endpoint = buildEndpoint("commands", { project_path: activeProject?.path });
+      const endpoint = buildEndpoint("commands", { project_path: projectPath });
       const data = await apiClient<{ commands: SlashCommand[] }>(endpoint);
       setCommands(data.commands || []);
     } catch (err: unknown) {
@@ -41,7 +42,7 @@ export function CommandsPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeProject?.path]);
+  }, [projectPath]);
 
   useEffect(() => {
     fetchCommands();

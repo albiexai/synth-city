@@ -62,6 +62,7 @@ async def test_idle_threshold_uses_only_the_observed_teams_override(db, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('wait',['human','external','hold','off','unknown'])
+@pytest.mark.invariant
 async def test_waits_and_incomplete_observation_suppress_idle(db,monkeypatch,wait):
     monkeypatch.setattr('app.services.github_team_idle_service.hold_code',lambda:'hold' if wait=='hold' else None)
     team,scope,item=await seed(db);svc=GithubTeamIdleService();now=datetime.utcnow()
@@ -74,6 +75,7 @@ async def test_waits_and_incomplete_observation_suppress_idle(db,monkeypatch,wai
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_real_mail_clears_idle_and_preserves_authenticated_last_actor(db,monkeypatch):
     from app.models.database import MailMessage,MailTeamMember
     monkeypatch.setattr('app.services.github_team_idle_service.hold_code',lambda:None)
@@ -99,6 +101,7 @@ async def test_real_mail_clears_idle_and_preserves_authenticated_last_actor(db,m
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_check_result_progress_clears_idle_but_observation_time_does_not(db,monkeypatch):
     from app.models.database import GithubRequiredCheckWatch
     from app.models.schemas import FactoryDeliveryPolicy
@@ -144,27 +147,41 @@ async def test_idle_is_visible_through_the_summary_http_response_and_clears(db,m
             return {'coverage_complete':True,'actions':[], 'observation_expires_at':datetime.now(timezone.utc)+timedelta(seconds=15)}
     monkeypatch.setattr('app.services.github_team_idle_service.hold_code',lambda:None)
     monkeypatch.setattr('app.services.agent_team_summary_service.hold_code',lambda:None)
-    monkeypatch.setattr(agent_teams,'agent_team_summary_service',AgentTeamSummaryService(progress=Progress(),attention=Attention()))
+    summary = AgentTeamSummaryService(progress=Progress(), attention=Attention())
+    cache_clock = 0.0
+    monkeypatch.setattr(summary, '_clock', lambda: cache_clock)
+    monkeypatch.setattr(agent_teams, 'agent_team_summary_service', summary)
     async def override():yield db
     app.dependency_overrides[get_db]=override
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://fixture') as client:
             url=f'/api/v1/agent-teams/presets/{team_id}/summary'
             first=await client.get(url);assert first.status_code==200
+            assert await db.get(GithubTeamProgress,team_id) is None
+            await GithubTeamIdleService().observe(db,team_id)
             saved=await db.get(GithubTeamProgress,team_id)
             assert saved is not None
             saved.last_progress_at=datetime.utcnow()-timedelta(minutes=31);await db.commit()
-            second=await client.get(url)
-            rows=[a for a in second.json()['attention'] if a['code']=='team_idle']
-            assert len(rows)==1 and rows[0]['work_item_id']==item_id and rows[0]['last_actor']=='Unknown'
-            assert second.headers['cache-control']=='no-store'
-            current=await db.get(GithubWorkItem,item_id);current.retry_count=1;await db.commit()
-            third=await client.get(url)
-            assert not [a for a in third.json()['attention'] if a['code']=='team_idle']
+            second = await client.get(url, params={'force': 'true'})
+            second_data = second.json()
+            rows = [a for a in second_data['attention'] if a['code'] == 'team_idle']
+            assert len(rows) == 1 and rows[0]['work_item_id'] == item_id and rows[0]['last_actor'] == 'Unknown'
+            assert second.headers['cache-control'] == 'no-store'
+            current = await db.get(GithubWorkItem, item_id)
+            current.retry_count = 1
+            await db.commit()
+
+            cached = (await client.get(url)).json()
+            assert cached['checked_at'] == second_data['checked_at']
+            assert cached['attention'] == second_data['attention']
+            cache_clock += 10
+            third = await client.get(url)
+            assert not [a for a in third.json()['attention'] if a['code'] == 'team_idle']
     finally:app.dependency_overrides.clear()
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unknown_interval_requires_a_new_trusted_baseline(db,monkeypatch):
     monkeypatch.setattr('app.services.github_team_idle_service.hold_code',lambda:None)
     team,scope,item=await seed(db);svc=GithubTeamIdleService();now=datetime.utcnow()
@@ -176,6 +193,7 @@ async def test_unknown_interval_requires_a_new_trusted_baseline(db,monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_supervisor_checkin_exposes_idle_without_clearing_it(db,monkeypatch):
     from datetime import timezone
     from app.models.database import GithubTeamProgress,MailExternalActor
@@ -200,6 +218,7 @@ async def test_supervisor_checkin_exposes_idle_without_clearing_it(db,monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_v1_last_actor_is_retained_per_item_after_other_item_mail(db,monkeypatch):
     from app.models.database import MailMessage, MailTeamMember
     monkeypatch.setattr('app.services.github_team_idle_service.hold_code',lambda:None)

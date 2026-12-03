@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
+from contextlib import asynccontextmanager
+
 import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
@@ -42,6 +44,12 @@ def _busy(code=5, name="SQLITE_BUSY"):
 
 @pytest_asyncio.fixture
 async def maker(tmp_path):
+    async with _lock_database(tmp_path) as factory:
+        yield factory
+
+
+@asynccontextmanager
+async def _lock_database(tmp_path):
     """A file-backed database with the app's own pragma function, so locks between connections are real."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/lock.db")
 
@@ -51,8 +59,10 @@ async def maker(tmp_path):
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    yield async_sessionmaker(engine, expire_on_commit=False)
-    await engine.dispose()
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
 
 
 @pytest_asyncio.fixture
@@ -63,6 +73,12 @@ async def db(maker):
 
 @pytest_asyncio.fixture
 async def client(db, monkeypatch):
+    async with _lock_client(db, monkeypatch) as http:
+        yield http
+
+
+@asynccontextmanager
+async def _lock_client(db, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "test-director-key")
 
     async def override():
@@ -115,6 +131,7 @@ async def _notice_events(db):
     return sorted(row.action_outcome for row in rows)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_busy_notice_is_retried_and_the_saved_request_stands(client, db, maker, monkeypatch):
     item, token = await _setup(db, monkeypatch)
@@ -130,6 +147,7 @@ async def test_a_busy_notice_is_retried_and_the_saved_request_stands(client, db,
     assert await _notice_events(db) == ["applied"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_notice_still_busy_after_every_attempt_is_a_503_with_the_request_saved(client, db, maker, monkeypatch):
     item, token = await _setup(db, monkeypatch)
@@ -146,6 +164,7 @@ async def test_a_notice_still_busy_after_every_attempt_is_a_503_with_the_request
     assert await _notice_events(db) == ["uncertain"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_same_request_after_a_busy_failure_returns_the_saved_request_without_duplicates(client, db, maker, monkeypatch):
     item, token = await _setup(db, monkeypatch)
@@ -164,6 +183,7 @@ async def test_the_same_request_after_a_busy_failure_returns_the_saved_request_w
     assert await _notice_events(db) == ["applied", "uncertain"]  # the earlier uncertain fact is kept
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failure_that_is_not_a_lock_is_not_retried_and_still_raises(client, db, monkeypatch):
     item, token = await _setup(db, monkeypatch)
@@ -181,6 +201,7 @@ async def test_a_failure_that_is_not_a_lock_is_not_retried_and_still_raises(clie
     assert await _count(db, GithubApprovalRequest) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_lock_error_before_the_request_commits_is_not_swallowed(client, db, monkeypatch):
     item, token = await _setup(db, monkeypatch)
@@ -198,6 +219,7 @@ async def test_a_lock_error_before_the_request_commits_is_not_swallowed(client, 
     assert await _count(db, GithubApprovalRequest) == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_busy_nudge_after_the_notice_is_saved_is_logged_and_not_retried(client, db, monkeypatch, caplog):
     item, token = await _setup(db, monkeypatch)
@@ -243,9 +265,22 @@ async def _assert_refused_without_a_notice(client, db, maker, monkeypatch, item,
     assert nudges == []  # and nobody was told about it
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["nonce", "expired", "cancelled", "decided"])
-async def test_a_context_change_during_the_retry_wait_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
+async def test_a_context_change_during_the_retry_wait_is_refused_before_any_notice(tmp_path_factory):
+    change_rows = ('nonce', 'expired', 'cancelled', 'decided')
+    for change in change_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(db, monkeypatch) as client:
+                    await _check_a_context_change_during_the_retry_wait_is_refused_before_any_notice(client, db, maker, monkeypatch, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_a_context_change_during_the_retry_wait_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
     item, token = await _setup(db, monkeypatch)
     item_id = item.id  # a plain int: the helper's rollback expires the ORM row
     monkeypatch.setattr(github_approval_service, "ensure_continuation_request_message", HoldTheWriter(maker, times=1))
@@ -263,9 +298,22 @@ async def test_a_context_change_during_the_retry_wait_is_refused_before_any_noti
     await _assert_refused_without_a_notice(client, db, maker, monkeypatch, item, token, nudges, status=409)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["nonce", "expired"])
-async def test_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
+async def test_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(tmp_path_factory):
+    change_rows = ('nonce', 'expired')
+    for change in change_rows:
+        try:
+            tmp_path = tmp_path_factory.mktemp("case")
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(db, monkeypatch) as client:
+                    await _check_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(client, db, maker, monkeypatch, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(client, db, maker, monkeypatch, change):
     item, token = await _setup(db, monkeypatch)
     item_id = item.id
     hold = HoldTheWriter(maker, times=1)
@@ -289,12 +337,17 @@ async def test_a_context_change_while_the_lock_is_held_is_refused_before_any_not
 
 # --- the helper --------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("code", [5, 6, 261, 517, 262])  # BUSY, LOCKED, BUSY_RECOVERY, BUSY_SNAPSHOT, LOCKED_SHAREDCACHE
-def test_every_busy_or_locked_code_is_recognized(code):
-    assert is_sqlite_busy(_busy(code))
+def test_sqlite_busy_classifies_only_busy_or_locked_errors():
+    busy_codes = (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+        sqlite3.SQLITE_BUSY_RECOVERY,
+        sqlite3.SQLITE_BUSY_SNAPSHOT,
+        sqlite3.SQLITE_LOCKED_SHAREDCACHE,
+    )
+    for code in busy_codes:
+        assert is_sqlite_busy(_busy(code)), code
 
-
-def test_other_errors_are_not_busy():
     other = sqlite3.OperationalError("no such table")
     other.sqlite_errorcode = 1
     assert not is_sqlite_busy(OperationalError("SELECT", {}, other))
@@ -377,17 +430,17 @@ def _not_busy_database_error():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [RuntimeError("not a lock"), _not_busy_database_error()])
-async def test_the_helper_does_not_retry_an_error_that_is_not_busy(error):
-    events, calls = [], []
+async def test_the_helper_does_not_retry_an_error_that_is_not_busy():
+    for error in (RuntimeError("not a lock"), _not_busy_database_error()):
+        events, calls = [], []
 
-    async def failing():
-        calls.append(1)
-        raise error
+        async def failing(error=error):
+            calls.append(1)
+            raise error
 
-    with pytest.raises(type(error)):
-        await retry_when_busy(_Session(events), failing, route="/r", delay=0)
-    assert calls == [1] and events == []
+        with pytest.raises(type(error)):
+            await retry_when_busy(_Session(events), failing, route="/r", delay=0)
+        assert calls == [1] and events == [], type(error).__name__
 
 
 # --- the pragma: a second writer waits instead of failing ----------------------------------------------------------
@@ -426,20 +479,20 @@ async def _two_writers(tmp_path, busy_ms):
 
 
 @pytest.mark.asyncio
-async def test_a_second_concurrent_writer_waits_for_the_first_and_succeeds(tmp_path):
-    assert await _two_writers(tmp_path, busy_ms=3000) == [1, 2]
+async def test_busy_timeout_controls_whether_the_second_writer_waits(tmp_path):
+    with_timeout = tmp_path / "with-timeout"
+    with_timeout.mkdir()
+    assert await _two_writers(with_timeout, busy_ms=3000) == [1, 2]
 
-
-@pytest.mark.asyncio
-async def test_without_the_wait_the_second_writer_fails_with_database_is_locked(tmp_path):
+    without_timeout = tmp_path / "without-timeout"
+    without_timeout.mkdir()
     with pytest.raises(OperationalError, match="database is locked"):
-        await _two_writers(tmp_path, busy_ms=0)
+        await _two_writers(without_timeout, busy_ms=0)
 
 
 # --- the log names the route; direct callers and FastAPI injection both work --------------------------------------
 
-@pytest.mark.asyncio
-async def test_get_db_names_the_route_when_fastapi_injects_the_request(caplog):
+async def _scenario_get_db_names_the_route_when_fastapi_injects_the_request(caplog):
     small = FastAPI()
 
     @small.post("/lock-me")
@@ -455,8 +508,7 @@ async def test_get_db_names_the_route_when_fastapi_injects_the_request(caplog):
     assert warning and "route=/lock-me" in warning[0] and "sqlite_code=5" in warning[0]
 
 
-@pytest.mark.asyncio
-async def test_get_db_still_works_when_called_directly_without_a_request(caplog):
+async def _scenario_get_db_still_works_when_called_directly_without_a_request(caplog):
     generator = get_db()
     session = await generator.__anext__()
     assert isinstance(session, AsyncSession)
@@ -465,3 +517,17 @@ async def test_get_db_still_works_when_called_directly_without_a_request(caplog)
             await generator.athrow(_busy())
     warning = [r.getMessage() for r in caplog.records if "database_operation_failed" in r.getMessage()]
     assert warning and "route=unknown" in warning[0]
+
+
+@pytest.mark.asyncio
+async def test_get_db_logs_the_route_label_after_a_busy_error(caplog):
+    for check_route_label in (
+        _scenario_get_db_names_the_route_when_fastapi_injects_the_request,
+        _scenario_get_db_still_works_when_called_directly_without_a_request,
+    ):
+        try:
+            caplog.clear()
+            await check_route_label(caplog)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Request scenario: {check_route_label.__name__}")
+            raise

@@ -67,6 +67,7 @@ async def observe_backlog(db, scope, summary, client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_campaign_counts_open_merged_issues_and_excludes_parent(db, monkeypatch):
     team, scope, items, summary = await fixed_campaign(db, monkeypatch)
     client = Backlog([issue(1, "Done but open"), issue(2, "Active"), issue(3, "Admitted"),
@@ -96,6 +97,7 @@ async def test_campaign_counts_open_merged_issues_and_excludes_parent(db, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unreadable_backlog_keeps_deck_counts_and_unknown_not_started(db, monkeypatch):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch)
     await observe_backlog(db, scope, summary, Backlog([], unavailable=True))
@@ -109,6 +111,7 @@ async def test_unreadable_backlog_keeps_deck_counts_and_unknown_not_started(db, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_campaign_returns_latest_three_merges(db, monkeypatch):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch, ("merged",) * 4)
     await observe_backlog(db, scope, summary, Backlog([issue(n, f"Work {n}") for n in range(1, 5)]))
@@ -119,6 +122,7 @@ async def test_campaign_returns_latest_three_merges(db, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("title,available", [("Campaign", True), ("No match", False)])
+@pytest.mark.invariant
 async def test_explicit_milestone_uses_exact_title(db, monkeypatch, title, available):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch)
     team.backlog_milestone = title
@@ -133,6 +137,7 @@ async def test_explicit_milestone_uses_exact_title(db, monkeypatch, title, avail
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_backlog_configuration_change_invalidates_retained_counts(db, monkeypatch):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch)
     clock = [0.0]
@@ -163,6 +168,7 @@ def controlled_campaign(summary):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_campaign_backlog_stays_available_between_late_polls(db, monkeypatch):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch)
     clock, start = controlled_campaign(summary)
@@ -187,6 +193,7 @@ async def test_campaign_backlog_stays_available_between_late_polls(db, monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["network", "incomplete"])
+@pytest.mark.invariant
 async def test_failed_refresh_keeps_success_until_the_hard_limit(db, monkeypatch, failure):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch)
     clock, start = controlled_campaign(summary)
@@ -214,6 +221,7 @@ async def test_failed_refresh_keeps_success_until_the_hard_limit(db, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pagination_refusal_logs_one_sanitized_reason_per_scope(db, monkeypatch, caplog):
     _, scope, _, summary = await fixed_campaign(db, monkeypatch)
     clock, _ = controlled_campaign(summary)
@@ -244,6 +252,7 @@ async def test_pagination_refusal_logs_one_sanitized_reason_per_scope(db, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_late_backlog_response_does_not_replace_newer_success(db, monkeypatch):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch)
     clock, start = controlled_campaign(summary)
@@ -270,6 +279,7 @@ async def test_late_backlog_response_does_not_replace_newer_success(db, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_other_branch_merge_is_done_and_disclosed_and_parent_is_never_counted(db, monkeypatch):
     # #1106: one definition of done in every view. A merge into another branch is done, and it stays visible.
     team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("merged", "merged", "pending"))
@@ -285,6 +295,7 @@ async def test_other_branch_merge_is_done_and_disclosed_and_parent_is_never_coun
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_merge_without_a_recorded_base_is_done_but_not_claimed_as_another_branch(db, monkeypatch):
     # dispatch_base_ref was added without a backfill, so historical merged rows can have none. Such a row is done,
     # and only a recorded base that differs is evidence of another branch (V1 review 5945503487).
@@ -299,6 +310,7 @@ async def test_a_merge_without_a_recorded_base_is_done_but_not_claimed_as_anothe
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_completed_item_counts_as_done(db, monkeypatch):
     # #1106 (U9): deck-website-plan's completed item was in no campaign bucket.
     team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("completed", "merged", "pending"))
@@ -310,6 +322,7 @@ async def test_a_completed_item_counts_as_done(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_under_way_phrases_and_planned_decisions_are_plain(db, monkeypatch):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch,
         ("dispatched", "verifying", "ready_for_review", "awaiting_human_review", "escalated"))
@@ -329,6 +342,7 @@ async def test_under_way_phrases_and_planned_decisions_are_plain(db, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_escalated_and_failed_items_need_attention_and_every_item_has_one_bucket(db, monkeypatch):
     # #1129 (U27): escalated was counted as under way and failed in no bucket at all.
     statuses = ("merged", "dispatched", "escalated", "failed", "pending")
@@ -341,6 +355,7 @@ async def test_escalated_and_failed_items_need_attention_and_every_item_has_one_
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_current_human_decisions_preserve_missing_action_details(db, monkeypatch):
     team, _, _ = await seed(db, ())
     class HumanActions(Attention):
@@ -361,6 +376,7 @@ async def test_current_human_decisions_preserve_missing_action_details(db, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_empty_milestone_field_uses_parent_milestone(db, monkeypatch):
     team, scope, _, summary = await fixed_campaign(db, monkeypatch)
     from app.models.schemas import AgentTeamPresetUpdate
@@ -374,6 +390,7 @@ async def test_empty_milestone_field_uses_parent_milestone(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_priority_queue_order_is_visible_without_milestone_backlog(db, monkeypatch):
     team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("pending",) * 3)
     for item, number, priority in zip(items, (790, 789, 788), (2, 1, None)):
@@ -394,6 +411,7 @@ async def test_priority_queue_order_is_visible_without_milestone_backlog(db, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_priority_order_includes_ready_work_outside_campaign_milestone(db, monkeypatch):
     team, scope, items, summary = await fixed_campaign(db, monkeypatch, ("pending", "pending"))
     items[0].dispatch_priority = 3
@@ -438,10 +456,12 @@ async def _record_campaigns(db, team_id, statuses, *, key=None):
 
 
 @pytest.mark.asyncio
+# No record, two finishes, and a finish then a new active campaign are asserted with the same setup by
+# test_the_summary_counts_every_recorded_finish, which also checks the finished count.
 @pytest.mark.parametrize(("statuses", "expected"), [
-    ((), None), (("active",), "active"), (("finishing",), "finishing"), (("finished",), "finished"),
-    (("finished", "active"), "active"), (("finished", "finished"), "finished"),
-], ids=["no_record", "active", "finishing", "finished", "open_wins_over_finished", "two_finished"])
+    (("active",), "active"), (("finishing",), "finishing"), (("finished",), "finished"),
+], ids=["active", "finishing", "finished"])
+@pytest.mark.invariant
 async def test_the_summary_reports_the_recorded_campaign_status(db, monkeypatch, statuses, expected):
     team, _scope, _items, summary = await fixed_campaign(db, monkeypatch)
     await _record_campaigns(db, team.id, statuses)
@@ -449,6 +469,7 @@ async def test_the_summary_reports_the_recorded_campaign_status(db, monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_another_team_lifetimes_campaign_is_not_this_teams_status(db, monkeypatch):
     from app.services import factory_audit_service as audit
 
@@ -459,6 +480,7 @@ async def test_another_team_lifetimes_campaign_is_not_this_teams_status(db, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_team_outside_the_filter_reports_no_campaign_status(db, monkeypatch):
     """A team the filter excludes has no campaign to show, so its open campaign mustn't bring its card back."""
     team, _scope, _items, summary = await fixed_campaign(db, monkeypatch)
@@ -471,6 +493,7 @@ async def test_a_team_outside_the_filter_reports_no_campaign_status(db, monkeypa
     ((), None, 0), (("finished", "finished"), "finished", 2), (("finished", "active"), "active", 1),
     (("finished", "finished", "finishing"), "finishing", 2),
 ], ids=["none", "two_finishes", "finish_then_new_active", "two_finishes_then_finishing"])
+@pytest.mark.invariant
 async def test_the_summary_counts_every_recorded_finish(db, monkeypatch, statuses, status, finished):
     """The history line counts finished campaigns, not teams: a new campaign never hides an earlier finish (V1)."""
     team, _scope, _items, summary = await fixed_campaign(db, monkeypatch)
@@ -480,6 +503,7 @@ async def test_the_summary_counts_every_recorded_finish(db, monkeypatch, statuse
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_finishes_of_another_lifetime_or_outside_the_filter_are_not_counted(db, monkeypatch):
     from app.services import factory_audit_service as audit
 

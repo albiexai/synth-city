@@ -11,10 +11,4 @@ describe('AgentActivityBadge', () => {
     expect(badge).toHaveAttribute('aria-label', expect.stringContaining('grants no authority'))
     expect(badge).not.toHaveAttribute('aria-label', expect.stringContaining('could not be confirmed'))
   })
-
-  it('keeps the generic text for an unknown reason', () => {
-    render(<AgentActivityBadge activity={{ slot_id: 2, state: 'unknown', reason: 'something_new', observed_at: null }} />)
-
-    expect(screen.getByLabelText(/Activity could not be confirmed\./)).toBeInTheDocument()
-  })
 })

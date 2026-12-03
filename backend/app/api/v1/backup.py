@@ -8,6 +8,7 @@ from pathlib import Path
 from app.models.api_model import utc_response_values
 
 from app.database import get_db
+from app.api.v1.deps import registered_project
 from app.models.schemas import (
     BackupCreate,
     BackupManifest,
@@ -19,8 +20,6 @@ from app.models.schemas import (
     RestoreOptions,
     RestorePlan,
     RestoreResult,
-    ExportRequest,
-    ExportResponse,
 )
 from app.services.backup_service import BackupService
 
@@ -224,7 +223,7 @@ async def get_backup_manifest(
 @router.get("/{backup_id}/plan", response_model=RestorePlan)
 async def get_restore_plan(
     backup_id: int,
-    project_path: Optional[str] = None,
+    project_path: Optional[str] = Depends(registered_project),  # #1739 review: a registered project only
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -308,7 +307,7 @@ async def download_backup(
 async def restore_backup(
     backup_id: int,
     options: Optional[RestoreOptions] = None,
-    project_path: Optional[str] = None,
+    project_path: Optional[str] = Depends(registered_project),  # #1739 review: a registered project only
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -395,35 +394,3 @@ async def delete_backup(
         raise HTTPException(status_code=404, detail="Backup not found")
     return None
 
-
-@router.post("/export", response_model=ExportResponse, status_code=201)
-async def export_config(
-    request: ExportRequest,
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Export specific configuration files.
-
-    Args:
-        request: Export request with paths and optional name
-
-    Returns:
-        Export file info
-    """
-    try:
-        service = BackupService(db)
-        archive_path, size_bytes = await service.export_config(
-            paths=request.paths,
-            name=request.name or "export"
-        )
-        return ExportResponse(
-            file_path=str(archive_path),
-            size_bytes=size_bytes
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to export config: {str(e)}"
-        )

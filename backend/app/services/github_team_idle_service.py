@@ -32,13 +32,13 @@ def _digest(value):
 
 
 class GithubTeamIdleService:
-    async def projection(self, db, preset_id, *, now=None):
+    async def projection(self, db, preset_id, *, now=None, record_input_waits=False):
         from app.services.agent_activity_service import counts_as_external_wait, observe_team, _team_inputs
         from app.services.github_operator_attention_service import github_operator_attention_service
         async def read():
             fence = {}
             native = await observe_team(db, preset_id, include_agent_status=False,
-                persist_identities=False, max_input_rows=256, input_fence=fence)
+                persist_identities=False, max_input_rows=256, input_fence=fence, record_input_waits=record_input_waits)
             human = await github_operator_attention_service.summary(db, preset_id)
             current = {entry[0]: entry for entry in await _team_inputs(db, preset_id, 256)}
             complete = (current == fence and human["coverage_complete"]
@@ -67,17 +67,28 @@ class GithubTeamIdleService:
             await db.rollback()
         return []
 
-    async def observe(self, db, preset_id, *, now=None, coverage_complete=True, external_wait=False):
+    async def observe(self, db, preset_id, *, now=None, coverage_complete=True, external_wait=False, record=True):
         now = _utc(now or datetime.utcnow())
+        if not coverage_complete:
+            return await self._unavailable(db, preset_id, now) if record else []
+
         team = await db.get(AgentTeamPreset, preset_id, populate_existing=True)
         if team is None:
             return []
+        if not record:
+            if hold_code() or not team.autonomy_enabled or external_wait:
+                return []
+            saved = await db.get(GithubTeamProgress, preset_id, populate_existing=True)
+            timeout = team.github_team_idle_timeout_seconds or settings.github_team_idle_timeout_seconds
+            if saved is None or saved.fingerprint == "unknown" or now - _utc(saved.last_progress_at) < timedelta(seconds=timeout):
+                return []
+
         rows = (await db.execute(select(GithubWorkItem, TeamGithubScope).join(TeamGithubScope,
             TeamGithubScope.id == GithubWorkItem.scope_id).where(TeamGithubScope.preset_id == preset_id,
             GithubWorkItem.dispatch_status.not_in(FINISHED_STATUSES)).order_by(GithubWorkItem.id).limit(65)
             .execution_options(populate_existing=True))).all()
-        if len(rows) > 64 or not coverage_complete:
-            return await self._unavailable(db, preset_id, now)
+        if len(rows) > 64:
+            return await self._unavailable(db, preset_id, now) if record else []
         item_ids = [item.id for item, _ in rows]
         team_mail = select(MailMessage).where(
             or_(MailMessage.sender_member_id.is_not(None), MailMessage.sender_actor_id.is_not(None)),
@@ -131,7 +142,7 @@ class GithubTeamIdleService:
             # At most one evidence row per unfinished item (at most 64 items).
             # New mail for another item must not erase this item's authenticated actor.
             item_mail = (await db.execute(team_mail.where(or_(
-                MailMessage.payload['work_item_id'].as_integer() == item.id,
+                MailMessage.indexed_payload_key("work_item_id").as_integer() == item.id,
                 (MailMessage.audience_type == 'work_item') & (MailMessage.audience_id == str(item.id))))
                 .order_by(MailMessage.created_at.desc(), MailMessage.id.desc()).limit(1))).scalar_one_or_none()
             if item_mail and (evidence_at is None or item_mail.created_at > evidence_at):
@@ -152,6 +163,8 @@ class GithubTeamIdleService:
             'audit': [a.id for a in audits], 'blocked': blocked})
         saved = await db.get(GithubTeamProgress, preset_id, populate_existing=True)
         try:
+            if not record and (saved is None or saved.fingerprint != fingerprint):
+                return []
             if saved is None:
                 db.add(GithubTeamProgress(preset_id=preset_id, fingerprint=fingerprint,
                     last_progress_at=now.replace(tzinfo=None), items=values))

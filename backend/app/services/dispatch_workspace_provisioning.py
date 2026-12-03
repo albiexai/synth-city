@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from itertools import count
 from pathlib import Path
 from typing import BinaryIO
@@ -57,12 +58,16 @@ def _verify_path(path: Path, expected: DirectoryIdentity) -> None:
             raise GithubWorkspaceError("A provisioning directory changed", "workspace_path_changed")
 
 
-def _rename_noreplace(source: str, source_fd: int, destination_name: str, destination_fd: int) -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    rename = libc.renameat2
+@cache
+def _renameat2():
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
     rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     rename.restype = ctypes.c_int
-    if rename(source_fd, os.fsencode(source), destination_fd, os.fsencode(destination_name), 1):
+    return rename
+
+
+def _rename_noreplace(source: str, source_fd: int, destination_name: str, destination_fd: int) -> None:
+    if _renameat2()(source_fd, os.fsencode(source), destination_fd, os.fsencode(destination_name), 1):
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
 
@@ -124,35 +129,31 @@ async def provision_owned_worktree(
             private_path = Path(f"/proc/{os.getpid()}/fd/{staging_fd}")
             container = Path(tempfile.mkdtemp(prefix=".synth-worktree-", dir=private_path))
             container_fd = os.open(container.name, _DIRECTORY_FLAGS, dir_fd=staging_fd)
-            try:
-                os.mkdir(destination.name, mode=0o770, dir_fd=container_fd)
-                owned_fd = os.open(destination.name, _DIRECTORY_FLAGS, dir_fd=container_fd)
-                try:
-                    os.fchown(owned_fd, -1, parent_stat.st_gid)
-                    os.fchmod(owned_fd, 0o2770)
-                    owned_identity = _identity(os.fstat(owned_fd))
-                    staged_path = Path(f"/proc/{os.getpid()}/fd/{container_fd}") / destination.name
-                    await service._provision_worktree(scope, str(staged_path), protected_source=protected_source)
-                    staged = staged_path.resolve(strict=True)
-                    _verify_path(staged, owned_identity)
-                    result = await service._probe_identity(str(staged_path))
-                    if result is None or result[1] != source[1] or Path(result[2]) != staged:
-                        raise GithubWorkspaceError("Staged worktree identity changed", "workspace_path_changed")
-                    _verify_path(repo, repo_identity)
-                    _verify_path(parent, _identity(parent_stat))
-                    with _owned_backlink(Path(result[0]), Path(result[1]), staged) as backlink:
-                        _rename_noreplace(destination.name, container_fd, destination.name, parent_fd)
-                        _verify_path(destination, owned_identity)
-                        backlink.seek(0)
-                        backlink.write(os.fsencode(destination / ".git") + b"\n")
-                        backlink.truncate()
-                    _verify_path(destination, owned_identity)
-                finally:
-                    os.close(owned_fd)
-                # Only the protected, now-empty staging parent is ever removed.
-                os.rmdir(container.name, dir_fd=staging_fd)
-            finally:
-                os.close(container_fd)
+            stack.callback(os.close, container_fd)
+            os.mkdir(destination.name, mode=0o770, dir_fd=container_fd)
+            owned_fd = os.open(destination.name, _DIRECTORY_FLAGS, dir_fd=container_fd)
+            stack.callback(os.close, owned_fd)
+            os.fchown(owned_fd, -1, parent_stat.st_gid)
+            os.fchmod(owned_fd, 0o2770)
+            owned_identity = _identity(os.fstat(owned_fd))
+            staged_path = Path(f"/proc/{os.getpid()}/fd/{container_fd}") / destination.name
+            await service._provision_worktree(scope, str(staged_path), protected_source=protected_source)
+            staged = staged_path.resolve(strict=True)
+            _verify_path(staged, owned_identity)
+            result = await service._probe_identity(str(staged_path))
+            if result is None or result[1] != source[1] or Path(result[2]) != staged:
+                raise GithubWorkspaceError("Staged worktree identity changed", "workspace_path_changed")
+            _verify_path(repo, repo_identity)
+            _verify_path(parent, _identity(parent_stat))
+            with _owned_backlink(Path(result[0]), Path(result[1]), staged) as backlink:
+                _rename_noreplace(destination.name, container_fd, destination.name, parent_fd)
+                _verify_path(destination, owned_identity)
+                backlink.seek(0)
+                backlink.write(os.fsencode(destination / ".git") + b"\n")
+                backlink.truncate()
+            _verify_path(destination, owned_identity)
+            # Only the protected, now-empty staging parent is ever removed.
+            os.rmdir(container.name, dir_fd=staging_fd)
             return owned_identity
     except FileExistsError as exc:
         raise GithubWorkspaceError("Dispatch workspace path is occupied", "workspace_path_occupied") from exc

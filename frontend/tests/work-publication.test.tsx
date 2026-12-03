@@ -33,7 +33,7 @@ function steppingClock(start = '2026-11-13T12:00:00.000Z') {
 beforeEach(() => { vi.mocked(apiClient).mockReset(); vi.mocked(apiClient).mockResolvedValue(progress()) })
 afterEach(() => vi.useRealTimers())
 
-describe('Work publication observations', () => {
+describe('Work publication observations', () => { // invariant
   it.each(['waiting', 'no_next_actor', 'finished'])('shows required-check state %s with head and bounded counts', async (state) => {
     vi.mocked(apiClient).mockResolvedValue(progress({ required_checks: requiredChecks({
       completed: state === 'waiting' ? 1 : 2, state, result: state === 'waiting' ? 'pending' : 'success',
@@ -201,7 +201,7 @@ describe('Work publication observations', () => {
 })
 
 
-it('does not restore prior current data across A to B to A', async () => {
+it('does not restore prior current data across A to B to A', async () => { // invariant
   vi.mocked(apiClient).mockResolvedValueOnce(progress()).mockImplementation(() => new Promise(() => {}))
   const view = render(<WorkPublicationPanel item={item} />)
   await screen.findByText('2 unpublished commits')
@@ -212,7 +212,7 @@ it('does not restore prior current data across A to B to A', async () => {
   expect(screen.queryByText(/Next actor:/)).toBeNull()
 })
 
-it('renders the current design human-review instruction', async () => {
+it('renders the current design human-review instruction', async () => { // invariant
   vi.mocked(apiClient).mockResolvedValue(progress({ phase: 'review', next_actor: 'operator', next_action: 'Read the human summary and review the design PR.' }))
   render(<WorkPublicationPanel item={{ ...item, dispatch_status: 'awaiting_human_review' }} />)
   expect(await screen.findByText('Read the human summary and review the design PR.', { selector: 'p' })).toBeTruthy()

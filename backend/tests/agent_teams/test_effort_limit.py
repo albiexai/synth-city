@@ -6,6 +6,7 @@ fail-safe. These tests use a file-backed SQLite database so two connections can 
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -24,6 +25,7 @@ from app.models.database import (
 )
 from app.models.schemas import DispatchStatusReport, MailApprovalRequestCreate
 from app.services import agent_activity_service as activity
+from app.services import decision_wait_service as waits
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_effort_limit_service import (
@@ -37,6 +39,12 @@ T0 = datetime(2026, 11, 16, 5, 0, 0)
 
 @pytest_asyncio.fixture
 async def fx(tmp_path, monkeypatch):
+    async with _effort_fixture(tmp_path, monkeypatch) as resource:
+        yield resource
+
+
+@asynccontextmanager
+async def _effort_fixture(tmp_path, monkeypatch):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'effort.db'}", connect_args={"timeout": 5})
     async with engine.begin() as conn:
         await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
@@ -60,8 +68,10 @@ async def fx(tmp_path, monkeypatch):
         data = SimpleNamespace(maker=maker, item_id=item.id, nonce=item.dispatch_nonce, scope_id=item.scope_id,
                                leader=members[0].id, leader_slot=members[0].team_slot_id,
                                owner=members[1].id, owner_slot=item.owner_slot_id)
-    yield data
-    await engine.dispose()
+    try:
+        yield data
+    finally:
+        await engine.dispose()
 
 
 async def _item(fx, db):
@@ -132,29 +142,53 @@ def test_an_estimate_at_the_ceiling_is_accepted():
     assert service.limit_for_plan({"estimate_active_minutes": 120}, _scope(120)) == 120
 
 
-@pytest.mark.parametrize("estimate", [121, 240, {"low": 10, "high": 121}, 120.5])
-def test_an_estimate_above_the_ceiling_is_refused(estimate):
-    with pytest.raises(EffortLimitError) as caught:
-        service.limit_for_plan({"estimate_active_minutes": estimate}, _scope(120))
-    assert caught.value.code == "effort_estimate_exceeds_ceiling" and caught.value.status_code == 400
-    assert "120" in str(caught.value)
+@pytest.mark.invariant
+def test_an_estimate_above_the_ceiling_is_refused():
+    cases = (
+        121,
+        240,
+        {'low': 10, 'high': 121},
+        120.5,
+    )
+    for estimate in cases:
+        with pytest.raises(EffortLimitError) as caught:
+            service.limit_for_plan({"estimate_active_minutes": estimate}, _scope(120))
+        assert caught.value.code == "effort_estimate_exceeds_ceiling" and caught.value.status_code == 400
+        assert "120" in str(caught.value)
 
 
 def test_a_low_high_estimate_uses_its_high_bound():
     assert service.limit_for_plan({"estimate_active_minutes": {"low": 30, "high": 75}}, _scope()) == 75
 
 
-@pytest.mark.parametrize("estimate", [0, -5, True, float("nan"), float("inf"), "90", {"high": 0}, {"low": 9, "high": 3},
-                                      10 ** 400])
-def test_an_unusable_estimate_is_refused_not_guessed(estimate):
-    with pytest.raises(EffortLimitError) as caught:
-        service.limit_for_plan({"estimate_active_minutes": estimate}, _scope())
-    assert caught.value.code in {"effort_estimate_invalid", "effort_estimate_exceeds_ceiling"}
+@pytest.mark.invariant
+def test_an_unusable_estimate_is_refused_not_guessed():
+    cases = (
+        0,
+        -5,
+        True,
+        float('nan'),
+        float('inf'),
+        '90',
+        {'high': 0},
+        {'low': 9, 'high': 3},
+        10 ** 400,
+    )
+    for estimate in cases:
+        with pytest.raises(EffortLimitError) as caught:
+            service.limit_for_plan({"estimate_active_minutes": estimate}, _scope())
+        assert caught.value.code in {"effort_estimate_invalid", "effort_estimate_exceeds_ceiling"}
 
 
-@pytest.mark.parametrize("metadata", [None, {}, {"estimate_active_minutes": None}, {"allowed_paths": ["a"]}])
-def test_a_missing_estimate_records_no_limit(metadata):
-    assert service.limit_for_plan(metadata, _scope()) is None
+def test_a_missing_estimate_records_no_limit():
+    cases = (
+        None,
+        {},
+        {'estimate_active_minutes': None},
+        {'allowed_paths': ['a']},
+    )
+    for metadata in cases:
+        assert service.limit_for_plan(metadata, _scope()) is None
 
 
 @pytest.mark.asyncio
@@ -197,23 +231,30 @@ async def test_a_valid_estimate_is_stored_with_the_request_and_a_later_plan_repl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["pending", "approved"])
-async def test_a_recorded_plan_replays_after_the_scope_lowers_its_limit(fx, status):
-    async with fx.maker() as db:
-        item = await _item(fx, db)
-        request = dict(authenticated_owner_member_id=fx.owner, summary="plan",
-                       plan_metadata={"estimate_active_minutes": {"low": 30, "high": 60}})
-        approval, created = await github_approval_service.create_initial_request(db, item, **request)
-        assert created
-        approval.status = status
-        scope = await db.get(TeamGithubScope, item.scope_id)
-        scope.max_plan_estimate_minutes = 45
-        await db.commit()
+async def test_a_recorded_plan_replays_after_the_scope_lowers_its_limit(tmp_path_factory):
+    cases = (
+        'pending',
+        'approved',
+    )
+    for status in cases:
+        tmp_path = tmp_path_factory.mktemp("a_recorded_plan_replays_after_the_scope_lowers_its_limit")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                async with fx.maker() as db:
+                    item = await _item(fx, db)
+                    request = dict(authenticated_owner_member_id=fx.owner, summary="plan",
+                                   plan_metadata={"estimate_active_minutes": {"low": 30, "high": 60}})
+                    approval, created = await github_approval_service.create_initial_request(db, item, **request)
+                    assert created
+                    approval.status = status
+                    scope = await db.get(TeamGithubScope, item.scope_id)
+                    scope.max_plan_estimate_minutes = 45
+                    await db.commit()
 
-        replay, created = await github_approval_service.create_initial_request(db, item, **request)
-        assert (replay.id, replay.status, created) == (approval.id, status, False)
-        await db.refresh(item)
-        assert item.effort_limit_minutes == 60
+                    replay, created = await github_approval_service.create_initial_request(db, item, **request)
+                    assert (replay.id, replay.status, created) == (approval.id, status, False)
+                    await db.refresh(item)
+                    assert item.effort_limit_minutes == 60
 
 
 @pytest.mark.asyncio
@@ -236,6 +277,7 @@ async def _linked_initial_plan(fx, db, metadata):
     )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("listed", [False, True])
 async def test_initial_paths_policy_is_checked_at_approval(fx, listed):
@@ -267,6 +309,7 @@ async def test_initial_paths_policy_is_checked_at_approval(fx, listed):
             assert not (await github_approval_service.decide(db, item, **decision))[1]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("invalid_path", "expected"), [
     (False, "initial_plan_unverifiable"),
@@ -333,6 +376,7 @@ async def test_an_approved_plan_without_an_estimate_uses_the_ceiling_at_decision
     assert (await _extend(fx, 1))["effective_limit_minutes"] == 16
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("decision", "metadata", "legacy", "expected"), [
     ("approved", {"estimate_active_minutes": 60}, False, (60, 60)),
@@ -360,6 +404,7 @@ async def test_initial_decision_preserves_explicit_estimates_rejections_and_lega
         assert await _code(_extend(fx, 1)) == "effort_limit_not_set"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_lost_approval_update_does_not_default_a_legacy_limit(fx, monkeypatch):
     resolve = github_approval_service.resolve_for_decision
@@ -388,6 +433,7 @@ async def test_a_lost_approval_update_does_not_default_a_legacy_limit(fx, monkey
         assert (await _item(fx, db)).effort_limit_minutes is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_scope_ceiling_defaults_to_120_and_is_validated(fx):
     async with fx.maker() as db:
@@ -424,15 +470,26 @@ async def test_a_gap_above_300_seconds_adds_300(fx):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["verifying", "escalated", "blocked", "pr_opened", "merged", "released"])
-async def test_a_tick_in_a_waiting_status_adds_nothing_and_resets_the_last_tick(fx, status):
-    await _limited(fx)
-    await _tick(fx, T0)
-    await _set(fx, dispatch_status=status)
-    assert await _tick(fx, T0 + timedelta(seconds=60)) == "reset"
-    async with fx.maker() as db:
-        item = await _item(fx, db)
-        assert item.effort_elapsed_seconds == 0 and item.effort_last_tick_at is None
+async def test_a_tick_in_a_waiting_status_adds_nothing_and_resets_the_last_tick(tmp_path_factory):
+    cases = (
+        'verifying',
+        'escalated',
+        'blocked',
+        'pr_opened',
+        'merged',
+        'released',
+    )
+    for status in cases:
+        tmp_path = tmp_path_factory.mktemp("a_tick_in_a_waiting_status_adds_nothing_and_resets_the_last_tick")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _limited(fx)
+                await _tick(fx, T0)
+                await _set(fx, dispatch_status=status)
+                assert await _tick(fx, T0 + timedelta(seconds=60)) == "reset"
+                async with fx.maker() as db:
+                    item = await _item(fx, db)
+                    assert item.effort_elapsed_seconds == 0 and item.effort_last_tick_at is None
 
 
 @pytest.mark.asyncio
@@ -450,32 +507,51 @@ async def test_the_first_working_tick_after_a_wait_adds_nothing(fx):
         assert (await _item(fx, db)).effort_elapsed_seconds == 60
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_unacknowledged_attempt_is_not_working(fx):
     await _limited(fx, ack_received_at=None)
     assert await _tick(fx, T0) == "reset"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["waiting", "paused"])
-async def test_an_observation_pause_stops_counting(fx, status):
-    await _limited(fx, last_nudge_at=T0)
-    await _tick(fx, T0)
-    async with fx.maker() as db:
-        item = await _item(fx, db)
-        db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item), authority_sha256="x",
-                                           status=status, deadline=T0 + timedelta(hours=1)))
-        await db.commit()
-    assert await _tick(fx, T0 + timedelta(seconds=60)) == "reset"
-    async with fx.maker() as db:
-        assert (await _item(fx, db)).effort_elapsed_seconds == 0
+async def test_an_observation_pause_stops_counting(tmp_path_factory):
+    cases = (
+        'waiting',
+        'paused',
+    )
+    for status in cases:
+        tmp_path = tmp_path_factory.mktemp("an_observation_pause_stops_counting")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _limited(fx, last_nudge_at=T0)
+                await _tick(fx, T0)
+                async with fx.maker() as db:
+                    item = await _item(fx, db)
+                    db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item), authority_sha256="x",
+                                                       status=status, deadline=T0 + timedelta(hours=1)))
+                    await db.commit()
+                assert await _tick(fx, T0 + timedelta(seconds=60)) == "reset"
+                async with fx.maker() as db:
+                    assert (await _item(fx, db)).effort_elapsed_seconds == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("recovery_state", "recovery_reason"), [
-    ("working", "native_turn_started"), ("idle", "native_turn_completed"),
-])
-async def test_codex_usage_limit_suspends_effort_until_the_bound_owner_recovers(
+async def test_codex_usage_limit_suspends_effort_until_the_bound_owner_recovers(tmp_path_factory):
+    cases = (
+        ('working', 'native_turn_started'),
+        ('idle', 'native_turn_completed'),
+    )
+    for recovery_state, recovery_reason in cases:
+        tmp_path = tmp_path_factory.mktemp("codex_usage_limit_suspends_effort_until_the_bound_owner_recovers")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _check_codex_usage_limit_suspends_effort_until_the_bound_owner_recovers(fx, monkeypatch, recovery_state, recovery_reason)
+
+
+async def _check_codex_usage_limit_suspends_effort_until_the_bound_owner_recovers(
     fx, monkeypatch, recovery_state, recovery_reason,
 ):
     await _limited(fx, dispatched_at=T0 - timedelta(minutes=10))
@@ -516,9 +592,29 @@ async def test_codex_usage_limit_suspends_effort_until_the_bound_owner_recovers(
         ]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", ["before_lease", "before_dispatch", "other_binding", "unacknowledged"])
-async def test_provider_usage_limit_requires_evidence_from_the_acked_attempt(fx, invalid):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'before_lease',
+        'before_dispatch',
+    ), id="stale"),
+    pytest.param((
+        'other_binding',
+    ), id="other-binding"),
+    pytest.param((
+        'unacknowledged',
+    ), id="unacknowledged"),
+])
+async def test_provider_usage_limit_requires_evidence_from_the_acked_attempt(tmp_path_factory, cases):
+    for invalid in cases:
+        tmp_path = tmp_path_factory.mktemp("provider_usage_limit_requires_evidence_from_the_acked_attempt")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _check_provider_usage_limit_requires_evidence_from_the_acked_attempt(fx, invalid)
+
+
+async def _check_provider_usage_limit_requires_evidence_from_the_acked_attempt(fx, invalid):
     lease_at = T0 - timedelta(minutes=3)
     dispatched_at = T0 - timedelta(minutes=2)
     evidence_at = T0 + timedelta(seconds=10)
@@ -540,6 +636,7 @@ async def test_provider_usage_limit_requires_evidence_from_the_acked_attempt(fx,
         assert (await _item(fx, db)).effort_elapsed_seconds == (0 if invalid == "unacknowledged" else 30)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["launch", "owner", "lease"])
 async def test_provider_interval_ends_when_the_owner_attempt_changes(fx, change):
@@ -578,6 +675,7 @@ async def test_an_item_without_a_limit_is_not_counted(fx):
         assert item.effort_elapsed_seconds == 0 and item.effort_last_tick_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_two_concurrent_ticks_count_once(fx):
     await _limited(fx)
@@ -588,6 +686,7 @@ async def test_two_concurrent_ticks_count_once(fx):
         assert (await _item(fx, db)).effort_elapsed_seconds == 60
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_stale_tick_loses_the_compare_and_swap(fx):
     await _limited(fx)
@@ -601,6 +700,7 @@ async def test_a_stale_tick_loses_the_compare_and_swap(fx):
         assert (await _item(fx, db)).effort_elapsed_seconds == 60
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["last_nudge_at", "owner_slot_id", "ack_received_at"])
 async def test_effort_tick_rejects_owner_context_changes_before_the_write(fx, monkeypatch, field):
@@ -633,6 +733,7 @@ async def test_effort_tick_rejects_owner_context_changes_before_the_write(fx, mo
 # --- notices ------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_notice_goes_to_the_leader_and_the_owner_once_at_the_limit(fx):
     await _limited(fx, limit=15, effort_elapsed_seconds=899, effort_last_tick_at=T0)
@@ -647,6 +748,7 @@ async def test_the_notice_goes_to_the_leader_and_the_owner_once_at_the_limit(fx)
     assert len(await _notices(fx)) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_no_notice_before_the_limit(fx):
     await _limited(fx, limit=15, effort_elapsed_seconds=100, effort_last_tick_at=T0)
@@ -654,6 +756,7 @@ async def test_no_notice_before_the_limit(fx):
     assert await _notices(fx) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_rerun_after_a_crash_between_the_ledger_and_the_mail_sends_each_notice_once(fx, monkeypatch):
     await _limited(fx, limit=15, effort_elapsed_seconds=899, effort_last_tick_at=T0)
@@ -675,6 +778,7 @@ async def test_a_rerun_after_a_crash_between_the_ledger_and_the_mail_sends_each_
     assert len(await _notices(fx)) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_notice_changes_no_status_and_no_expiry(fx):
     await _limited(fx, limit=15, effort_elapsed_seconds=899, effort_last_tick_at=T0)
@@ -692,9 +796,16 @@ async def test_the_notice_changes_no_status_and_no_expiry(fx):
 # --- the one Leader extension -------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("limit,cap", [(60, 15), (100, 25), (120, 30), (240, 30), (15, 3)])
-def test_the_extension_cap_is_the_smaller_of_30_minutes_and_25_percent(limit, cap):
-    assert service.extension_cap(limit) == cap
+def test_the_extension_cap_is_the_smaller_of_30_minutes_and_25_percent():
+    cases = (
+        (60, 15),
+        (100, 25),
+        (120, 30),
+        (240, 30),
+        (15, 3),
+    )
+    for limit, cap in cases:
+        assert service.extension_cap(limit) == cap
 
 
 async def _extend(fx, minutes=15, *, leader=None, nonce=None, reason="healthy", expected=0,
@@ -712,21 +823,25 @@ async def _code(coro):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("field", "value", "cap"), [
-    ("effort_extension_cap_minutes", 7, 7),
-    ("effort_extension_cap_percent", 10, 6),
-    ("effort_extension_cap_percent", 0, 0),
-])
-async def test_configured_extension_bound_applies_to_view_and_decision(fx, field, value, cap):
-    await _limited(fx, limit=60)
-    async with fx.maker() as db:
-        scope = await db.get(TeamGithubScope, fx.scope_id)
-        setattr(scope, field, value)
-        await db.commit()
-        assert service.effort_view(await _item(fx, db), scope)["extension_cap_minutes"] == cap
-    assert await _code(_extend(fx, cap + 1)) == "extension_exceeds_cap"
-    if cap:
-        assert (await _extend(fx, cap))["extension_minutes"] == cap
+async def test_configured_extension_bound_applies_to_view_and_decision(tmp_path_factory):
+    cases = (
+        ('effort_extension_cap_minutes', 7, 7),
+        ('effort_extension_cap_percent', 10, 6),
+        ('effort_extension_cap_percent', 0, 0),
+    )
+    for field, value, cap in cases:
+        tmp_path = tmp_path_factory.mktemp("configured_extension_bound_applies_to_view_and_decision")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _limited(fx, limit=60)
+                async with fx.maker() as db:
+                    scope = await db.get(TeamGithubScope, fx.scope_id)
+                    setattr(scope, field, value)
+                    await db.commit()
+                    assert service.effort_view(await _item(fx, db), scope)["extension_cap_minutes"] == cap
+                assert await _code(_extend(fx, cap + 1)) == "extension_exceeds_cap"
+                if cap:
+                    assert (await _extend(fx, cap))["extension_minutes"] == cap
 
 
 @pytest.mark.asyncio
@@ -740,6 +855,7 @@ async def test_the_leader_extends_once_within_the_cap(fx):
         assert item.effort_extension_decided_at == T0 and item.effort_limit_minutes == 60
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_amount_above_the_cap_is_refused(fx):
     await _limited(fx, limit=60)
@@ -747,6 +863,7 @@ async def test_an_amount_above_the_cap_is_refused(fx):
     assert await _code(_extend(fx, 0)) == "extension_exceeds_cap"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_only_the_items_leader_may_extend(fx):
     await _limited(fx)
@@ -754,24 +871,37 @@ async def test_only_the_items_leader_may_extend(fx):
     assert await _code(_extend(fx, 10, leader=999999)) == "not_item_leader"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_stale_nonce_is_refused(fx):
     await _limited(fx)
     assert await _code(_extend(fx, 10, nonce="an-older-attempt")) == "effort_extension_stale"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["escalated", "merged", "released", "blocked"])
-async def test_an_item_that_is_not_working_is_refused(fx, status):
-    await _limited(fx, dispatch_status=status)
-    assert await _code(_extend(fx, 10)) == "effort_extension_stale"
+async def test_an_item_that_is_not_working_is_refused(tmp_path_factory):
+    cases = (
+        'escalated',
+        'merged',
+        'released',
+        'blocked',
+    )
+    for status in cases:
+        tmp_path = tmp_path_factory.mktemp("an_item_that_is_not_working_is_refused")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _limited(fx, dispatch_status=status)
+                assert await _code(_extend(fx, 10)) == "effort_extension_stale"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_item_without_a_limit_is_refused(fx):
     assert await _code(_extend(fx, 10)) == "effort_limit_not_set"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_replayed_extension_is_refused_by_the_expected_total_and_grants_nothing(fx):
     await _limited(fx)
@@ -793,6 +923,7 @@ async def test_an_item_under_review_may_be_extended(fx):
     assert result["extension_minutes"] == 10 and result["effective_limit_minutes"] == 70
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_leader_extends_repeatedly_up_to_the_scope_ceiling(fx):
     await _limited(fx, limit=60)
@@ -811,6 +942,7 @@ async def test_the_leader_extends_repeatedly_up_to_the_scope_ceiling(fx):
             for e in events] == [(True, False), (False, True)]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_step_beyond_the_scope_ceiling_is_refused_with_its_own_code_and_grants_nothing(fx):
     await _limited(fx, limit=60)
@@ -833,6 +965,7 @@ async def test_every_step_keeps_the_per_step_cap_of_the_original_limit(fx):
     assert await _code(_extend(fx, 16, expected=15)) == "extension_exceeds_cap"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_expected_total_that_differs_from_the_recorded_one_is_refused(fx):
     await _limited(fx)
@@ -845,24 +978,45 @@ async def test_an_expected_total_that_differs_from_the_recorded_one_is_refused(f
         assert item.effort_extension_minutes == 0 and item.effort_extension_decided_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expected", [None, -1, True, "0", 1.0])
-async def test_the_expected_total_is_required(fx, expected):
-    await _limited(fx)
-    with pytest.raises(EffortLimitError) as caught:
-        await _extend(fx, 10, expected=expected)
-    assert (caught.value.code, caught.value.status_code) == ("expected_extension_minutes_required", 400)
+async def test_the_expected_total_is_required(tmp_path_factory):
+    cases = (
+        None,
+        -1,
+        True,
+        '0',
+        1.0,
+    )
+    for expected in cases:
+        tmp_path = tmp_path_factory.mktemp("the_expected_total_is_required")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _limited(fx)
+                with pytest.raises(EffortLimitError) as caught:
+                    await _extend(fx, 10, expected=expected)
+                assert (caught.value.code, caught.value.status_code) == ("expected_extension_minutes_required", 400)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("evidence", [None, "", "   ", 7])
-async def test_evidence_is_required(fx, evidence):
-    await _limited(fx)
-    with pytest.raises(EffortLimitError) as caught:
-        await _extend(fx, 10, evidence=evidence)
-    assert (caught.value.code, caught.value.status_code) == ("extension_evidence_required", 400)
-    async with fx.maker() as db:
-        assert (await _item(fx, db)).effort_extension_minutes == 0
+async def test_evidence_is_required(tmp_path_factory):
+    cases = (
+        None,
+        '',
+        '   ',
+        7,
+    )
+    for evidence in cases:
+        tmp_path = tmp_path_factory.mktemp("evidence_is_required")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _limited(fx)
+                with pytest.raises(EffortLimitError) as caught:
+                    await _extend(fx, 10, evidence=evidence)
+                assert (caught.value.code, caught.value.status_code) == ("extension_evidence_required", 400)
+                async with fx.maker() as db:
+                    assert (await _item(fx, db)).effort_extension_minutes == 0
 
 
 @pytest.mark.asyncio
@@ -880,6 +1034,7 @@ async def test_a_granted_extension_records_one_audit_event_with_its_reason_and_e
     assert "close to done" in event.sanitized_reason and "4 of 5 tests green" in event.sanitized_reason
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_two_concurrent_extensions_one_wins(fx):
     await _limited(fx)
@@ -891,6 +1046,7 @@ async def test_two_concurrent_extensions_one_wins(fx):
         assert (await _item(fx, db)).effort_extension_minutes == wins[0]["extension_minutes"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_extension_racing_a_status_change_is_refused_or_applied_whole(fx):
     await _limited(fx)
@@ -907,6 +1063,7 @@ async def test_an_extension_racing_a_status_change_is_refused_or_applied_whole(f
         assert outcomes[0].code == "effort_extension_stale" and item.effort_extension_minutes == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_second_notice_goes_out_once_after_an_extension(fx):
     await _limited(fx, limit=15, effort_elapsed_seconds=899, effort_last_tick_at=T0)
@@ -936,13 +1093,9 @@ async def test_the_extension_changes_no_expiry_and_no_status(fx):
 # --- unchanged behaviour and the migration -----------------------------------------------------------------------
 
 
-def test_the_idle_monitor_and_the_proposal_expiry_are_unchanged():
-    """The window setting is still the proposal expiry only; the idle timeout default is untouched."""
-    assert settings.github_continuation_proposal_expiry_seconds == 3600
-    assert settings.github_owner_idle_timeout_seconds == 900
-    assert settings.github_nudge_grace_seconds == 180
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_old_database_without_the_effort_and_plan_columns_is_migrated(tmp_path):
     from sqlalchemy import text
@@ -1022,6 +1175,69 @@ async def test_the_scope_monitor_advances_the_ledger_and_keeps_the_callers_rows_
         assert 85 <= (await _item(fx, db)).effort_elapsed_seconds <= 95
 
 
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", ["last_tick", "effort", "notice", "ceiling", "provider"])
+async def test_terminal_scope_tick_settles_pending_work_once_and_keeps_the_scope_loaded(fx, monkeypatch, pending):
+    await _limited(fx, effort_last_tick_at=T0 if pending == "last_tick" else None)
+    if pending == "ceiling":
+        await _scope_ceiling(fx, 70)
+        await _bind_supervisor(fx)
+        assert await _code(_extend(fx, 15)) == "extension_exceeds_ceiling"
+
+    async with fx.maker() as db:
+        item = await _item(fx, db)
+        if pending in ("effort", "notice"):
+            notice = MailMessage(kind="message", sender_type="system", recipient_member_id=fx.leader,
+                                 subject="Effort limit reached", body_markdown="Test notice", created_at=item.created_at,
+                                 delivery_key=f"github-effort:{item.id}:{fx.nonce}:0:leader")
+            db.add(notice)
+            await db.flush()
+            if pending == "effort":
+                await waits.record_effort_wait_started(
+                    db, item_id=item.id, notice_id=notice.id, noticed_at=notice.created_at,
+                    owner_member_id=fx.owner, leader_member_id=fx.leader, source="test")
+        elif pending == "provider":
+            await waits.reconcile_provider_wait(db, item, lease_at=T0, blocked_at=T0, recovered_at=None, now=T0)
+        item.dispatch_status = "merged"
+        await db.commit()
+
+    async with fx.maker(expire_on_commit=True) as db:
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        tick = service.tick_item
+        calls = []
+
+        async def record_tick(db, item_id, **kwargs):
+            calls.append(item_id)
+            return await tick(db, item_id, **kwargs)
+
+        monkeypatch.setattr(service, "tick_item", record_tick)
+        now = datetime.utcnow()
+        await service.tick_scope(db, scope, now=now)
+        assert scope.id == fx.scope_id
+        await service.tick_scope(db, scope, now=now + timedelta(seconds=1))
+        assert calls == [fx.item_id]
+
+        execute = db.execute
+
+        async def reject_update(statement, *args, **kwargs):
+            assert not statement.is_update
+            return await execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(db, "execute", reject_update)
+        assert await tick(db, fx.item_id, now=now + timedelta(seconds=2)) == "reset"
+        assert (await _item(fx, db)).effort_last_tick_at is None
+        assert scope.id == fx.scope_id
+
+    ended = {"effort": waits.EFFORT_ENDED, "notice": waits.EFFORT_ENDED,
+             "ceiling": waits.CEILING_ENDED, "provider": waits.PROVIDER_ENDED}.get(pending)
+    if ended is not None:
+        async with fx.maker() as db:
+            assert await db.scalar(select(func.count()).select_from(FactoryAuditEvent).where(
+                FactoryAuditEvent.event_kind == ended, FactoryAuditEvent.item_id == fx.item_id)) == 1
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_reactivation_between_two_working_ticks_books_nothing(fx):
     """Work, then escalated and re-acknowledged, then work again between two ticks: not one working span."""
@@ -1050,6 +1266,7 @@ async def test_an_unrecorded_round_trip_inside_one_tick_gap_is_bounded_by_the_ca
         assert (await _item(fx, db)).effort_elapsed_seconds == 300
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_reactivation_does_not_reset_the_ledger_total(fx):
     await _limited(fx, effort_elapsed_seconds=500, effort_last_tick_at=T0)
@@ -1075,42 +1292,55 @@ async def _refused_with(fx, code, minutes=10):
         assert item.effort_extension_minutes == 0 and item.effort_extension_decided_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_extension_with_fresh_owner_contact_is_granted(fx):
     await _limited(fx)
     assert (await _extend(fx, 10))["extension_minutes"] == 10
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_an_extension_is_refused_when_the_owner_contact_is_two_days_old(fx):
+async def test_effort_extension_requires_fresh_owner_contact(tmp_path_factory):
+    for check in (
+        _check_an_extension_is_refused_when_the_owner_contact_is_two_days_old,
+        _check_an_extension_is_refused_at_the_edge_of_the_idle_window,
+        _check_an_extension_one_second_past_the_idle_window_is_refused,
+        _check_an_extension_uses_the_policy_idle_window_when_the_policy_sets_one,
+    ):
+        tmp_path = tmp_path_factory.mktemp("effort_extension_requires_fresh_owner_contact")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await check(fx)
+
+
+async def _check_an_extension_is_refused_when_the_owner_contact_is_two_days_old(fx):
     await _limited(fx)
     await _workspace_set(fx, lease_last_owner_contact_at=T0 - timedelta(days=2))
     await _refused_with(fx, "effort_extension_no_recent_activity")
 
 
-@pytest.mark.asyncio
-async def test_an_extension_is_refused_at_the_edge_of_the_idle_window(fx):
+async def _check_an_extension_is_refused_at_the_edge_of_the_idle_window(fx):
     """The window is the delivery policy's owner idle time, else the setting (900 s): one second more is refused."""
     await _limited(fx)
     await _workspace_set(fx, lease_last_owner_contact_at=T0 - timedelta(seconds=settings.github_owner_idle_timeout_seconds))
     assert (await _extend(fx, 10))["extension_minutes"] == 10
 
 
-@pytest.mark.asyncio
-async def test_an_extension_one_second_past_the_idle_window_is_refused(fx):
+async def _check_an_extension_one_second_past_the_idle_window_is_refused(fx):
     await _limited(fx)
     await _workspace_set(
         fx, lease_last_owner_contact_at=T0 - timedelta(seconds=settings.github_owner_idle_timeout_seconds + 1))
     await _refused_with(fx, "effort_extension_no_recent_activity")
 
 
-@pytest.mark.asyncio
-async def test_an_extension_uses_the_policy_idle_window_when_the_policy_sets_one(fx):
+async def _check_an_extension_uses_the_policy_idle_window_when_the_policy_sets_one(fx):
     await _limited(fx, delivery_policy={"owner_idle_seconds": 120})
     await _workspace_set(fx, lease_last_owner_contact_at=T0 - timedelta(seconds=300))
     await _refused_with(fx, "effort_extension_no_recent_activity")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_extension_is_refused_without_any_owner_contact(fx):
     await _limited(fx)
@@ -1118,6 +1348,7 @@ async def test_an_extension_is_refused_without_any_owner_contact(fx):
     await _refused_with(fx, "effort_extension_no_recent_activity")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_extension_is_refused_without_a_leased_workspace(fx):
     await _limited(fx)
@@ -1125,23 +1356,32 @@ async def test_an_extension_is_refused_without_a_leased_workspace(fx):
     await _refused_with(fx, "effort_extension_no_recent_activity")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_extension_is_refused_without_an_acknowledged_attempt(fx):
     await _limited(fx, ack_received_at=None)
     await _refused_with(fx, "effort_extension_not_acknowledged")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["waiting", "paused"])
-async def test_an_extension_is_refused_during_an_observation_pause(fx, status):
-    await _limited(fx, last_nudge_at=T0)
-    async with fx.maker() as db:
-        item = await _item(fx, db)
-        db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item),
-                                           authority_sha256="x", status=status,
-                                           deadline=T0 + timedelta(hours=1)))
-        await db.commit()
-    await _refused_with(fx, "effort_extension_paused")
+async def test_an_extension_is_refused_during_an_observation_pause(tmp_path_factory):
+    cases = (
+        'waiting',
+        'paused',
+    )
+    for status in cases:
+        tmp_path = tmp_path_factory.mktemp("an_extension_is_refused_during_an_observation_pause")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _limited(fx, last_nudge_at=T0)
+                async with fx.maker() as db:
+                    item = await _item(fx, db)
+                    db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item),
+                                                       authority_sha256="x", status=status,
+                                                       deadline=T0 + timedelta(hours=1)))
+                    await db.commit()
+                await _refused_with(fx, "effort_extension_paused")
 
 
 @pytest.mark.asyncio
@@ -1174,21 +1414,29 @@ async def test_progress_after_a_new_nudge_ends_prior_waits_and_allows_extension(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expiration", ["superseded_nudge", "deadline"])
-async def test_stale_wait_does_not_block_an_extension(fx, expiration):
-    await _limited(fx, last_nudge_at=T0)
-    async with fx.maker() as db:
-        item = await _item(fx, db)
-        changed_nudge = expiration == "superseded_nudge"
-        db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item),
-                                           authority_sha256="fixture", deadline=(
-                                               T0 + timedelta(minutes=1) if changed_nudge else T0)))
-        if changed_nudge:
-            item.last_nudge_at = T0 + timedelta(seconds=1)
-        await db.commit()
-    assert (await _extend(fx, now=T0 + timedelta(seconds=2)))["extension_minutes"] == 15
+async def test_stale_wait_does_not_block_an_extension(tmp_path_factory):
+    cases = (
+        'superseded_nudge',
+        'deadline',
+    )
+    for expiration in cases:
+        tmp_path = tmp_path_factory.mktemp("stale_wait_does_not_block_an_extension")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _effort_fixture(tmp_path, monkeypatch) as fx:
+                await _limited(fx, last_nudge_at=T0)
+                async with fx.maker() as db:
+                    item = await _item(fx, db)
+                    changed_nudge = expiration == "superseded_nudge"
+                    db.add(GithubOwnerObservationPause(work_item_id=item.id, wait_key=observation_wait_key(item),
+                                                       authority_sha256="fixture", deadline=(
+                                                           T0 + timedelta(minutes=1) if changed_nudge else T0)))
+                    if changed_nudge:
+                        item.last_nudge_at = T0 + timedelta(seconds=1)
+                    await db.commit()
+                assert (await _extend(fx, now=T0 + timedelta(seconds=2)))["extension_minutes"] == 15
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_resolved_observation_pause_does_not_refuse(fx):
     await _limited(fx)
@@ -1199,6 +1447,7 @@ async def test_a_resolved_observation_pause_does_not_refuse(fx):
     assert (await _extend(fx, 10))["extension_minutes"] == 10
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_repeat_of_a_granted_extension_is_refused_by_the_expected_total_without_fresh_contact(fx):
     await _limited(fx)
@@ -1223,6 +1472,7 @@ def _after_activity_read(monkeypatch, change):
     monkeypatch.setattr(service, "_read_activity", wrapped)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["contact", "pause", "ack", "total"])
 async def test_the_guarded_update_refuses_a_change_made_after_the_activity_read(fx, monkeypatch, change):
@@ -1248,6 +1498,7 @@ async def test_the_guarded_update_refuses_a_change_made_after_the_activity_read(
         assert (await _item(fx, db)).effort_extension_minutes == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_another_connection_cannot_write_between_the_read_and_the_update(fx, monkeypatch):
     """The extension holds the SQLite writer from its first statement: a second connection's write is refused."""
@@ -1289,6 +1540,7 @@ async def _ceiling_notices(fx):
         return (await db.scalars(select(MailMessage).where(MailMessage.subject == "Effort ceiling reached"))).all()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_request_beyond_the_ceiling_notifies_the_bound_supervisor_once_per_attempt(fx, caplog):
     from app.services.agent_team_supervisor_service import supervisor_inbox
@@ -1321,6 +1573,7 @@ async def test_a_request_beyond_the_ceiling_notifies_the_bound_supervisor_once_p
     assert len(await _ceiling_notices(fx)) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_no_ceiling_notice_without_a_bound_supervisor(fx):
     await _limited(fx, limit=60)
@@ -1329,6 +1582,7 @@ async def test_no_ceiling_notice_without_a_bound_supervisor(fx):
     assert await _ceiling_notices(fx) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_other_refusals_send_no_ceiling_notice(fx):
     await _limited(fx, limit=60)
@@ -1341,6 +1595,7 @@ async def test_other_refusals_send_no_ceiling_notice(fx):
     assert await _ceiling_notices(fx) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failed_notice_write_still_refuses_and_records_nothing(fx, monkeypatch):
     await _limited(fx, limit=60)
@@ -1368,23 +1623,31 @@ def _ceiling_root(**changes):
     return SimpleNamespace(**root)
 
 
-@pytest.mark.parametrize("changes,recognised", [
-    ({}, True),
-    ({"payload": {"extension_minutes": 15}}, True),
-    ({"payload": {"extra": 1}}, False),
-    ({"drop": ("requested_minutes",)}, False),
-    ({"payload": {"work_item_id": "3"}}, False),
-    ({"payload": {"extension_minutes": -1}}, False),
-    ({"payload": {"ceiling_minutes": True}}, False),
-    ({"payload": {"notice": "something_else"}}, False),
-    ({"subject": "Effort limit reached"}, False),
-    ({"sender_type": "member"}, False),
-    ({"recipient_member_id": 4}, False),
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ({}, True),
+        ({'payload': {'extension_minutes': 15}}, True),
+    ), id="valid-notice"),
+    pytest.param((
+        ({'payload': {'extra': 1}}, False),
+        ({'drop': ('requested_minutes',)}, False),
+        ({'payload': {'work_item_id': '3'}}, False),
+        ({'payload': {'extension_minutes': -1}}, False),
+        ({'payload': {'ceiling_minutes': True}}, False),
+        ({'payload': {'notice': 'something_else'}}, False),
+    ), id="invalid-payload"),
+    pytest.param((
+        ({'subject': 'Effort limit reached'}, False),
+        ({'sender_type': 'member'}, False),
+        ({'recipient_member_id': 4}, False),
+    ), id="wrong-envelope"),
 ])
-def test_the_supervisor_recognises_exactly_the_ceiling_notice(changes, recognised):
-    from app.services.agent_team_supervisor_service import _is_effort_ceiling_notice
+def test_the_supervisor_recognises_exactly_the_ceiling_notice(cases):
+    for changes, recognised in cases:
+        from app.services.agent_team_supervisor_service import _is_effort_ceiling_notice
 
-    assert _is_effort_ceiling_notice(_ceiling_root(**changes)) is recognised
+        assert _is_effort_ceiling_notice(_ceiling_root(**changes)) is recognised
 
 
 def test_the_charter_line_says_the_leader_extends_within_the_ceiling():

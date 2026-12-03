@@ -97,6 +97,56 @@
           "title": "CampaignDispatchItem",
           "type": "object"
         },
+        "CampaignDisposition": {
+          "additionalProperties": false,
+          "properties": {
+            "display_state": {
+              "discriminator": {
+                "mapping": {
+                  "split": "#/$defs/SplitWorkItemDisplay",
+                  "waiting": "#/$defs/WaitingWorkItemDisplay"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/SplitWorkItemDisplay"
+                },
+                {
+                  "$ref": "#/$defs/WaitingWorkItemDisplay"
+                }
+              ],
+              "title": "Display State"
+            },
+            "issue_number": {
+              "exclusiveMinimum": 0,
+              "title": "Issue Number",
+              "type": "integer"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "scope_id": {
+              "exclusiveMinimum": 0,
+              "title": "Scope Id",
+              "type": "integer"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "title",
+            "scope_id",
+            "repository",
+            "issue_number",
+            "display_state"
+          ],
+          "title": "CampaignDisposition",
+          "type": "object"
+        },
         "CampaignDoneItem": {
           "additionalProperties": false,
           "properties": {
@@ -308,6 +358,45 @@
             "reminder_cap"
           ],
           "title": "ReminderAttention",
+          "type": "object"
+        },
+        "SplitWorkItemDisplay": {
+          "properties": {
+            "kind": {
+              "const": "split",
+              "default": "split",
+              "title": "Kind",
+              "type": "string"
+            },
+            "merged_count": {
+              "title": "Merged Count",
+              "type": "integer"
+            },
+            "part_issue_numbers": {
+              "items": {
+                "exclusiveMinimum": 0,
+                "maximum": 2147483647,
+                "type": "integer"
+              },
+              "title": "Part Issue Numbers",
+              "type": "array"
+            },
+            "ready_to_end": {
+              "title": "Ready To End",
+              "type": "boolean"
+            },
+            "total_count": {
+              "title": "Total Count",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "part_issue_numbers",
+            "merged_count",
+            "total_count",
+            "ready_to_end"
+          ],
+          "title": "SplitWorkItemDisplay",
           "type": "object"
         },
         "SupervisorAddress": {
@@ -542,6 +631,13 @@
                 "$ref": "#/$defs/CampaignDispatchItem"
               },
               "title": "Dispatch Order",
+              "type": "array"
+            },
+            "dispositions": {
+              "items": {
+                "$ref": "#/$defs/CampaignDisposition"
+              },
+              "title": "Dispositions",
               "type": "array"
             },
             "done_count": {
@@ -1387,6 +1483,27 @@
           },
           "title": "UnansweredRequestView",
           "type": "object"
+        },
+        "WaitingWorkItemDisplay": {
+          "properties": {
+            "dependency_issue_number": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Dependency Issue Number",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "waiting",
+              "default": "waiting",
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "dependency_issue_number"
+          ],
+          "title": "WaitingWorkItemDisplay",
+          "type": "object"
         }
       },
       "additionalProperties": false,
@@ -1686,6 +1803,11 @@
               "title": "Review",
               "type": "integer"
             },
+            "split": {
+              "default": 0,
+              "title": "Split",
+              "type": "integer"
+            },
             "total": {
               "default": 0,
               "title": "Total",
@@ -1694,6 +1816,11 @@
             "unknown": {
               "default": 0,
               "title": "Unknown",
+              "type": "integer"
+            },
+            "waiting": {
+              "default": 0,
+              "title": "Waiting",
               "type": "integer"
             }
           },
@@ -3397,6 +3524,45 @@
           "title": "SessionAssociation",
           "type": "object"
         },
+        "SplitWorkItemDisplay": {
+          "properties": {
+            "kind": {
+              "const": "split",
+              "default": "split",
+              "title": "Kind",
+              "type": "string"
+            },
+            "merged_count": {
+              "title": "Merged Count",
+              "type": "integer"
+            },
+            "part_issue_numbers": {
+              "items": {
+                "exclusiveMinimum": 0,
+                "maximum": 2147483647,
+                "type": "integer"
+              },
+              "title": "Part Issue Numbers",
+              "type": "array"
+            },
+            "ready_to_end": {
+              "title": "Ready To End",
+              "type": "boolean"
+            },
+            "total_count": {
+              "title": "Total Count",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "part_issue_numbers",
+            "merged_count",
+            "total_count",
+            "ready_to_end"
+          ],
+          "title": "SplitWorkItemDisplay",
+          "type": "object"
+        },
         "TeamReference": {
           "additionalProperties": false,
           "properties": {
@@ -3446,6 +3612,27 @@
             "summary"
           ],
           "title": "WaitingActor",
+          "type": "object"
+        },
+        "WaitingWorkItemDisplay": {
+          "properties": {
+            "dependency_issue_number": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Dependency Issue Number",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "waiting",
+              "default": "waiting",
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "dependency_issue_number"
+          ],
+          "title": "WaitingWorkItemDisplay",
           "type": "object"
         },
         "WorkPolicy": {
@@ -3506,11 +3693,39 @@
                 "active",
                 "review",
                 "attention",
+                "split",
+                "waiting",
                 "finished",
                 "unknown"
               ],
               "title": "Category",
               "type": "string"
+            },
+            "display_state": {
+              "anyOf": [
+                {
+                  "discriminator": {
+                    "mapping": {
+                      "split": "#/$defs/SplitWorkItemDisplay",
+                      "waiting": "#/$defs/WaitingWorkItemDisplay"
+                    },
+                    "propertyName": "kind"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/SplitWorkItemDisplay"
+                    },
+                    {
+                      "$ref": "#/$defs/WaitingWorkItemDisplay"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Display State"
             },
             "item": {
               "$ref": "#/$defs/SafeWorkItem"
@@ -3938,6 +4153,11 @@
               "title": "Review",
               "type": "integer"
             },
+            "split": {
+              "default": 0,
+              "title": "Split",
+              "type": "integer"
+            },
             "total": {
               "default": 0,
               "title": "Total",
@@ -3946,6 +4166,11 @@
             "unknown": {
               "default": 0,
               "title": "Unknown",
+              "type": "integer"
+            },
+            "waiting": {
+              "default": 0,
+              "title": "Waiting",
               "type": "integer"
             }
           },
@@ -4580,6 +4805,45 @@
           "title": "SessionAssociation",
           "type": "object"
         },
+        "SplitWorkItemDisplay": {
+          "properties": {
+            "kind": {
+              "const": "split",
+              "default": "split",
+              "title": "Kind",
+              "type": "string"
+            },
+            "merged_count": {
+              "title": "Merged Count",
+              "type": "integer"
+            },
+            "part_issue_numbers": {
+              "items": {
+                "exclusiveMinimum": 0,
+                "maximum": 2147483647,
+                "type": "integer"
+              },
+              "title": "Part Issue Numbers",
+              "type": "array"
+            },
+            "ready_to_end": {
+              "title": "Ready To End",
+              "type": "boolean"
+            },
+            "total_count": {
+              "title": "Total Count",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "part_issue_numbers",
+            "merged_count",
+            "total_count",
+            "ready_to_end"
+          ],
+          "title": "SplitWorkItemDisplay",
+          "type": "object"
+        },
         "TeamReference": {
           "additionalProperties": false,
           "properties": {
@@ -4631,6 +4895,27 @@
           "title": "WaitingActor",
           "type": "object"
         },
+        "WaitingWorkItemDisplay": {
+          "properties": {
+            "dependency_issue_number": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Dependency Issue Number",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "waiting",
+              "default": "waiting",
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          "required": [
+            "dependency_issue_number"
+          ],
+          "title": "WaitingWorkItemDisplay",
+          "type": "object"
+        },
         "WorkFilters": {
           "additionalProperties": false,
           "properties": {
@@ -4643,6 +4928,8 @@
                 "active",
                 "review",
                 "attention",
+                "split",
+                "waiting",
                 "finished",
                 "unknown"
               ],
@@ -4786,11 +5073,39 @@
                 "active",
                 "review",
                 "attention",
+                "split",
+                "waiting",
                 "finished",
                 "unknown"
               ],
               "title": "Category",
               "type": "string"
+            },
+            "display_state": {
+              "anyOf": [
+                {
+                  "discriminator": {
+                    "mapping": {
+                      "split": "#/$defs/SplitWorkItemDisplay",
+                      "waiting": "#/$defs/WaitingWorkItemDisplay"
+                    },
+                    "propertyName": "kind"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/SplitWorkItemDisplay"
+                    },
+                    {
+                      "$ref": "#/$defs/WaitingWorkItemDisplay"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Display State"
             },
             "item": {
               "$ref": "#/$defs/SafeWorkItem"

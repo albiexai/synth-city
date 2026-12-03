@@ -15,8 +15,20 @@ import time
 from .database_startup_harness import run_entrypoint
 
 
-@pytest.mark.parametrize('collision,agent_root', [(False, ''), (True, ''), (True, '/synthetic/agent-view')])
-def test_t_d1_pinned_v31_references_preserve_records_and_use_current_readers(tmp_path, collision, agent_root):
+pytestmark = pytest.mark.invariant
+
+
+def test_t_d1_pinned_v31_references_preserve_records_and_use_current_readers(tmp_path_factory):
+    for collision, agent_root in ((False, ''), (True, ''), (True, '/synthetic/agent-view')):
+        tmp_path = tmp_path_factory.mktemp('t_d1_pinned_v31_references_pre')
+        try:
+            _check_t_d1_pinned_v31_references_preserve_records_and_use_current_readers(tmp_path, collision, agent_root)
+        except Exception as error:
+            error.add_note(f"Scenario {agent_root=}, {collision=}")
+            raise
+
+
+def _check_t_d1_pinned_v31_references_preserve_records_and_use_current_readers(tmp_path, collision, agent_root):
     install = build_v31_install(tmp_path / 'install')
     if collision:
         for source in install.before.files:
@@ -143,10 +155,19 @@ asyncio.run(check())
             assert original_target.read_bytes() == b'pre-existing target must survive'
 
 
-@pytest.mark.parametrize('cut', ['reference_rows_updated:backups', 'reference_stamps_written:backups',
+def test_t_d5_power_cut_drops_unflushed_sql_and_replays_without_losing_journal(tmp_path_factory):
+    for cut in ['reference_rows_updated:backups', 'reference_stamps_written:backups',
     'reference_committed:backups', 'reference_barrier_verified', 'reference_record_unlinked:0',
-    'reference_record_retired:0'])
-def test_t_d5_power_cut_drops_unflushed_sql_and_replays_without_losing_journal(tmp_path, cut):
+    'reference_record_retired:0']:
+        tmp_path = tmp_path_factory.mktemp('t_d5_power_cut_drops_unflushed')
+        try:
+            _check_t_d5_power_cut_drops_unflushed_sql_and_replays_without_losing_journal(tmp_path, cut)
+        except Exception as error:
+            error.add_note(f"Scenario {cut=}")
+            raise
+
+
+def _check_t_d5_power_cut_drops_unflushed_sql_and_replays_without_losing_journal(tmp_path, cut):
     home = tmp_path / 'home'
     record = reference(home)
     path = create_database(tmp_path / 'db', [record])
@@ -170,9 +191,18 @@ def test_t_d5_power_cut_drops_unflushed_sql_and_replays_without_losing_journal(t
     run_reference(path, [], home)
 
 
-@pytest.mark.parametrize('url', ['sqlite+aiosqlite:///:memory:', 'postgresql://unused/db',
-    'sqlite+aiosqlite:///file:reference-memory?mode=memory&uri=true'])
-def test_pending_journals_fail_closed_on_unsupported_backend(tmp_path, url):
+def test_pending_journals_fail_closed_on_unsupported_backend(tmp_path_factory):
+    for url in ['sqlite+aiosqlite:///:memory:', 'postgresql://unused/db',
+    'sqlite+aiosqlite:///file:reference-memory?mode=memory&uri=true']:
+        tmp_path = tmp_path_factory.mktemp('pending_journals_fail_closed_o')
+        try:
+            _check_pending_journals_fail_closed_on_unsupported_backend(tmp_path, url)
+        except Exception as error:
+            error.add_note(f"Scenario {url=}")
+            raise
+
+
+def _check_pending_journals_fail_closed_on_unsupported_backend(tmp_path, url):
     home = tmp_path / 'home'
     record = reference(home)
     from app.upgrade_references import reference_startup
@@ -264,9 +294,18 @@ def test_t_d5_real_reader_blocks_native_checkpoint_and_records_remain(tmp_path):
     assert not journal(home, record).exists()
 
 
-@pytest.mark.parametrize('cut', ['reference_committed:backups', 'reference_barrier_verified',
-                                'reference_record_unlinked:0', 'reference_record_retired:0'])
-def test_t_d5_actual_init_replays_power_loss_including_undurable_schema(tmp_path, cut):
+def test_t_d5_actual_init_replays_power_loss_including_undurable_schema(tmp_path_factory):
+    for cut in ['reference_committed:backups', 'reference_barrier_verified',
+                                'reference_record_unlinked:0', 'reference_record_retired:0']:
+        tmp_path = tmp_path_factory.mktemp('t_d5_actual_init_replays_power')
+        try:
+            _check_t_d5_actual_init_replays_power_loss_including_undurable_schema(tmp_path, cut)
+        except Exception as error:
+            error.add_note(f"Scenario {cut=}")
+            raise
+
+
+def _check_t_d5_actual_init_replays_power_loss_including_undurable_schema(tmp_path, cut):
     install = build_v31_install(tmp_path / 'install')
     code = r'''
 import asyncio,sqlite3
@@ -311,8 +350,17 @@ asyncio.run(check())
     run_fixture_code(install, code)
 
 
-@pytest.mark.parametrize('result', [(1, 3, 1), (0, -1, -1), (0, 3, 1), None])
-def test_t_d5_unverifiable_checkpoint_cannot_retire_shared_record(tmp_path, result):
+def test_t_d5_unverifiable_checkpoint_cannot_retire_shared_record(tmp_path_factory):
+    for result in ((1, 3, 1), (0, -1, -1), (0, 3, 1), None):
+        tmp_path = tmp_path_factory.mktemp('t_d5_unverifiable_checkpoint_c')
+        try:
+            _check_t_d5_unverifiable_checkpoint_cannot_retire_shared_record(tmp_path, result)
+        except Exception as error:
+            error.add_note(f"Scenario {result=}")
+            raise
+
+
+def _check_t_d5_unverifiable_checkpoint_cannot_retire_shared_record(tmp_path, result):
     home = tmp_path / 'home'
     record = reference(home)
     path = create_database(tmp_path / 'db', [record])
@@ -448,9 +496,18 @@ asyncio.run(check())
 ''')
 
 
-@pytest.mark.parametrize('cut', ['reference_rows_updated:backups', 'reference_committed:attachments',
-                                'reference_barrier_verified', 'reference_record_unlinked:0'])
-def test_t_d5_two_process_starts_share_home_and_database_locks_through_reference_phase(tmp_path, cut):
+def test_t_d5_two_process_starts_share_home_and_database_locks_through_reference_phase(tmp_path_factory):
+    for cut in ['reference_rows_updated:backups', 'reference_committed:attachments',
+                                'reference_barrier_verified', 'reference_record_unlinked:0']:
+        tmp_path = tmp_path_factory.mktemp('t_d5_two_process_starts_share_')
+        try:
+            _check_t_d5_two_process_starts_share_home_and_database_locks_through_reference_phase(tmp_path, cut)
+        except Exception as error:
+            error.add_note(f"Scenario {cut=}")
+            raise
+
+
+def _check_t_d5_two_process_starts_share_home_and_database_locks_through_reference_phase(tmp_path, cut):
     home = tmp_path / 'home'
     record = reference(home)
     path = create_database(tmp_path / 'synth_city.db', [record])
@@ -497,8 +554,17 @@ with reference_startup('sqlite+aiosqlite:///'+str(path),home=home,cwd=path.paren
     assert not journal(home, record).exists()
 
 
-@pytest.mark.parametrize('failure', ['row_write', 'stamp_write', 'commit', 'checkpoint', 'unlink', 'directory'])
-def test_t_d5_failed_io_preserves_landed_files_and_allows_ordinary_replay(tmp_path, failure):
+def test_t_d5_failed_io_preserves_landed_files_and_allows_ordinary_replay(tmp_path_factory):
+    for failure in ('row_write', 'stamp_write', 'commit', 'checkpoint', 'unlink', 'directory'):
+        tmp_path = tmp_path_factory.mktemp('t_d5_failed_io_preserves_lande')
+        try:
+            _check_t_d5_failed_io_preserves_landed_files_and_allows_ordinary_replay(tmp_path, failure)
+        except Exception as error:
+            error.add_note(f"Scenario {failure=}")
+            raise
+
+
+def _check_t_d5_failed_io_preserves_landed_files_and_allows_ordinary_replay(tmp_path, failure):
     home = tmp_path / 'home'
     record = reference(home)
     path = create_database(tmp_path / 'db', [record])
@@ -574,8 +640,17 @@ def test_no_pending_records_do_not_open_a_reference_connection(tmp_path):
     complete_reference_upgrade(None, [], home=tmp_path, ops=NoOpen())
 
 
-@pytest.mark.parametrize('kind', ['reference', 'file'])
-def test_test_instance_pending_recovery_fails_read_only_before_services(tmp_path, kind):
+def test_test_instance_pending_recovery_fails_read_only_before_services(tmp_path_factory):
+    for kind in ('reference', 'file'):
+        tmp_path = tmp_path_factory.mktemp('test_instance_pending_recovery')
+        try:
+            _check_test_instance_pending_recovery_fails_read_only_before_services(tmp_path, kind)
+        except Exception as error:
+            error.add_note(f"Scenario {kind=}")
+            raise
+
+
+def _check_test_instance_pending_recovery_fails_read_only_before_services(tmp_path, kind):
     home = tmp_path / 'home'
     if kind == 'reference':
         reference(home)
@@ -615,8 +690,17 @@ def test_test_instance_unreadable_recovery_directory_fails_closed(tmp_path, monk
                 pytest.fail('test instance treated uninspectable recovery as complete')
 
 
-@pytest.mark.parametrize('prefix', [0, 1, 2, 3])
-def test_t_d5_power_loss_can_keep_any_committed_resource_prefix_without_retirement(tmp_path, prefix):
+def test_t_d5_power_loss_can_keep_any_committed_resource_prefix_without_retirement(tmp_path_factory):
+    for prefix in (0, 1, 2, 3):
+        tmp_path = tmp_path_factory.mktemp('t_d5_power_loss_can_keep_any_c')
+        try:
+            _check_t_d5_power_loss_can_keep_any_committed_resource_prefix_without_retirement(tmp_path, prefix)
+        except Exception as error:
+            error.add_note(f"Scenario {prefix=}")
+            raise
+
+
+def _check_t_d5_power_loss_can_keep_any_committed_resource_prefix_without_retirement(tmp_path, prefix):
     home = tmp_path / 'home'
     first = reference(home)
     second = reference(home, move=first['move_journal_id'], suffix='b')
@@ -666,11 +750,20 @@ def test_t_d5_power_loss_can_keep_any_committed_resource_prefix_without_retireme
     assert read_reference_journals(home=home) == []
 
 
-@pytest.mark.parametrize('template', [
+def test_t_d8_custom_prompt_punctuation_reaches_current_paste(tmp_path_factory):
+    for template in [
     'Inspect {path}.', 'Inspect {path}, then describe it.',
     'image:{path}', 'Inspect "{path}"',
-])
-def test_t_d8_custom_prompt_punctuation_reaches_current_paste(tmp_path, template):
+]:
+        tmp_path = tmp_path_factory.mktemp('t_d8_custom_prompt_punctuation')
+        try:
+            _check_t_d8_custom_prompt_punctuation_reaches_current_paste(tmp_path, template)
+        except Exception as error:
+            error.add_note(f"Scenario {template=}")
+            raise
+
+
+def _check_t_d8_custom_prompt_punctuation_reaches_current_paste(tmp_path, template):
     install = build_v31_install(tmp_path / 'install')
     with sqlite3.connect(install.database) as db:
         old = db.execute("SELECT agent_path FROM bridge_session_attachments "

@@ -144,6 +144,7 @@ async def _race_requests(tmp_path, summaries):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_identical_request_creators_converge_on_one_row(tmp_path):
     outcomes, counts = await _race_requests(tmp_path, ["same plan", "same plan"])
 
@@ -158,6 +159,7 @@ async def test_identical_request_creators_converge_on_one_row(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_conflicting_request_creators_leave_no_orphans(tmp_path):
     outcomes, counts = await _race_requests(tmp_path, ["plan A", "plan B"])
 

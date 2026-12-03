@@ -5,6 +5,9 @@ from app.services.pricing_service import PricingService
 from app.services.usage_service import UsageService, LoadedUsageEntry
 
 
+pytestmark = pytest.mark.invariant
+
+
 class TestPricingService:
     """Tests for PricingService."""
 

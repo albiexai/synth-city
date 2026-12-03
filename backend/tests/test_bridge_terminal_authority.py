@@ -42,6 +42,7 @@ def _connect(namespace: str, target: str, token: str, mode: str):
     )
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 async def test_interactive_token_requires_operator_and_binds_websocket(namespace, monkeypatch):
@@ -80,6 +81,7 @@ async def test_interactive_token_requires_operator_and_binds_websocket(namespace
     assert observed == [("deck:0.0", False)]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 async def test_interactive_token_refuses_unconfigured_operator_and_missing_target(namespace, monkeypatch):
@@ -94,6 +96,7 @@ async def test_interactive_token_refuses_unconfigured_operator_and_missing_targe
     assert missing_target.status_code == 422
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 async def test_readonly_grant_cannot_change_mode_target_or_replay(namespace, monkeypatch):
@@ -127,6 +130,7 @@ async def test_readonly_grant_cannot_change_mode_target_or_replay(namespace, mon
     assert observed == [("deck:0.0", True)]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace,store", [
     ("agent-bridge", agent_bridge._terminal_tokens),
@@ -147,6 +151,7 @@ async def test_expired_and_unknown_mode_grants_fail_closed(namespace, store):
     assert refused.value.code == 4401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_attachment_grant_cannot_be_used_for_terminal():
     token = (await _issue("agent-bridge", purpose="attachment")).json()["token"]
@@ -156,6 +161,7 @@ async def test_attachment_grant_cannot_be_used_for_terminal():
     assert refused.value.code == 4401
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", ["agent-bridge", "cc-bridge"])
 async def test_query_token_and_missing_subprotocol_never_authorize_terminal(namespace):
@@ -169,6 +175,7 @@ async def test_query_token_and_missing_subprotocol_never_authorize_terminal(name
     assert refused.value.code == 4401
 
 
+@pytest.mark.invariant
 def test_readonly_relay_rejects_mode_control_upgrade():
     readonly = PtyRelay("deck:0.0", read_only=True)
     readonly.set_read_only(False)
@@ -181,6 +188,7 @@ def test_readonly_relay_rejects_mode_control_upgrade():
     assert interactive.read_only is False
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_relay_echoes_validated_websocket_subprotocol_before_starting_pty(monkeypatch):
     class StopBeforePty(Exception):

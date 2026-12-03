@@ -29,7 +29,7 @@ const REPOSITORIES = [
 ];
 const reply = (rows: CampaignRow[], over: Partial<CampaignListResponse> = {}): CampaignListResponse => ({
   schema_version: 1, generated_at: NOW, campaigns: rows, total: rows.length, counts: { live: rows.filter((r) => r.status !== "finished").length,
-    finished: rows.filter((r) => r.status === "finished").length }, hidden_unknown_repositories: 0, finished_before_recording: 0, has_more: false, next_cursor: null, ...over,
+    finished: rows.filter((r) => r.status === "finished").length }, hidden_unknown_repositories: 0, finished_before_recording: 0, recording_began_at: null, has_more: false, next_cursor: null, ...over,
 });
 
 let answer: (query: URLSearchParams) => Response = () => jsonResponse(reply([]));
@@ -55,35 +55,31 @@ const table = () => screen.getByRole("table", { name: "Campaigns and their repos
 beforeEach(() => resetFactoryReads());
 afterEach(() => { cleanup(); resetFactoryReads(); });
 
-describe("the rows", () => {
-  it("shows each campaign with its status, merged against scope and its repositories with their counts", async () => {
-    open();
-    await screen.findByRole("table");
-    const live = within(table()).getByRole("link", { name: "release:v4.4" }).closest("tr")!;
-    expect(live).toHaveTextContent("label");
-    expect(live).toHaveTextContent("Live");
-    expect(live).toHaveTextContent("41 / 63");
-    expect(live).toHaveTextContent("o/a1 (58)");
-    expect(live).toHaveTextContent("o/a2 (5)");
-    const frozen = within(table()).getByRole("link", { name: "release:v4.3" }).closest("tr")!;
-    expect(frozen).toHaveTextContent("Finished");
-    expect(frozen).toHaveTextContent("79 / 98");
-    expect(frozen).toHaveTextContent("o/a1 (98)");
-  });
-
-  it("says where the counts come from and how old they are", async () => {
-    open();
-    await screen.findByRole("table");
-    expect(screen.getByText(/Counts as of .*, frozen /)).toBeInTheDocument();
-    expect(screen.getAllByText(/Counts as of/)).toHaveLength(2);
-  });
-
-  it("links each campaign to its page", async () => {
-    open();
-    await screen.findByRole("table");
-    expect(within(table()).getByRole("link", { name: "release:v4.4" })).toHaveAttribute("href", "/insights/retrospectives/1");
-    expect(within(table()).getByRole("link", { name: "v0.22" })).toHaveAttribute("href", "/insights/retrospectives/3");
-  });
+describe("the rows", () => { // invariant
+  it("shows each campaign with its status, counts and repositories, says where the counts come from and how old they are, and links each campaign to its page", async () => {
+    {
+      open();
+      await screen.findByRole("table");
+      const live = within(table()).getByRole("link", { name: "release:v4.4" }).closest("tr")!;
+      expect(live).toHaveTextContent("label");
+      expect(live).toHaveTextContent("Live");
+      expect(live).toHaveTextContent("41 / 63");
+      expect(live).toHaveTextContent("o/a1 (58)");
+      expect(live).toHaveTextContent("o/a2 (5)");
+      const frozen = within(table()).getByRole("link", { name: "release:v4.3" }).closest("tr")!;
+      expect(frozen).toHaveTextContent("Finished");
+      expect(frozen).toHaveTextContent("79 / 98");
+      expect(frozen).toHaveTextContent("o/a1 (98)");
+    }
+    {
+      expect(screen.getByText(/Counts as of .*, frozen /)).toBeInTheDocument();
+      expect(screen.getAllByText(/Counts as of/)).toHaveLength(2);
+    }
+    {
+      expect(within(table()).getByRole("link", { name: "release:v4.4" })).toHaveAttribute("href", "/insights/retrospectives/1");
+      expect(within(table()).getByRole("link", { name: "v0.22" })).toHaveAttribute("href", "/insights/retrospectives/3");
+    }
+  })
 
   it("shows an unknown count as unknown with its reason, never as zero", async () => {
     open();
@@ -107,10 +103,10 @@ describe("the rows", () => {
   });
 });
 
-describe("the summary line", () => {
+describe("the summary line", () => { // invariant
   it("counts campaigns, live and finished, and names the evidenced ones that ended before recording", async () => {
-    open("/insights/retrospectives", () => jsonResponse(reply([LIVE, FROZEN], { finished_before_recording: 2 })));
-    expect(await screen.findByRole("status")).toHaveTextContent("2 campaigns · 1 live · 1 finished (2 before recording began in 4.4)");
+    open("/insights/retrospectives", () => jsonResponse(reply([LIVE, FROZEN], { finished_before_recording: 2, recording_began_at: "2026-11-26T23:30:00" })));
+    expect(await screen.findByRole("status")).toHaveTextContent("2 campaigns · 1 live · 1 finished (2 before recording began on 26 Nov 2026)");
   });
 
   it("does not mention recording when no campaign has that evidence", async () => {
@@ -131,7 +127,7 @@ describe("the summary line", () => {
 
 });
 
-describe("the filters and the URL", () => {
+describe("the filters and the URL", () => { // invariant
   it("asks for live and finished campaigns by default, with every filter at its default", async () => {
     const fixture = open();
     await screen.findByRole("table");
@@ -191,7 +187,7 @@ describe("the filters and the URL", () => {
   });
 });
 
-describe("grouping", () => {
+describe("grouping", () => { // invariant
   const headings = () => within(table()).getAllByRole("rowheader", { hidden: true }).length;
   const groupHeads = () => within(table()).queryAllByRole("columnheader").map((h) => h.textContent).filter((t) => t && !/^(Campaign|Status|Merged|Repositories \(issues\))/.test(t));
 
@@ -218,7 +214,7 @@ describe("grouping", () => {
   });
 });
 
-describe("empty, loading and failed reads", () => {
+describe("empty, loading and failed reads", () => { // invariant
   it("says that there are no campaigns yet, and that no campaign matches a filter", async () => {
     open("/insights/retrospectives", () => jsonResponse(reply([])));
     expect(await screen.findByText("No campaigns yet. A team starts one for its backlog label or milestone.")).toBeInTheDocument();
@@ -242,7 +238,7 @@ describe("empty, loading and failed reads", () => {
   });
 });
 
-describe("coverage, identity and paging (V1 review 114)", () => {
+describe("coverage, identity and paging (V1 review 114)", () => { // invariant
   it("keeps a partial value and says how many outcomes are unknown and why", async () => {
     open("/insights/retrospectives", () => jsonResponse(reply([row({ merged: { value: 41, reason: null, coverage: "partial", unknown_count: 2, reasons: ["delivery_history_missing"] } })])));
     await screen.findByRole("table");
@@ -308,7 +304,7 @@ describe("coverage, identity and paging (V1 review 114)", () => {
   });
 });
 
-describe("every combination of known and unknown numbers (V1 review 116)", () => {
+describe("every combination of known and unknown numbers (V1 review 116)", () => { // invariant
   const cell = (r: CampaignRow) => {
     open("/insights/retrospectives", () => jsonResponse(reply([r])));
     return screen.findByRole("table").then(() => within(table()).getByRole("link", { name: "release:v4.4" }).closest("tr")!.querySelector('[data-l="Merged / in scope"]')!);
@@ -365,7 +361,7 @@ describe("every combination of known and unknown numbers (V1 review 116)", () =>
   });
 });
 
-describe("a team that watches no repository now", () => {
+describe("a team that watches no repository now", () => { // invariant
   const EMPTY = row({ repositories: [], repositories_unknown_reason: "no_repositories_watched" });
 
   it("says that it watches none, and does not call that unknown", async () => {

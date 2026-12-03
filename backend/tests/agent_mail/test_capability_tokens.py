@@ -161,6 +161,7 @@ async def _slot_session(db, slot, token, *, pane_pid=3000, pane_start="111"):
     return session
 
 
+@pytest.mark.invariant
 def test_capability_token_settings_default_to_strict_mode():
     """Use declared defaults without loading private installation values."""
     fields = Settings.model_fields
@@ -168,6 +169,7 @@ def test_capability_token_settings_default_to_strict_mode():
     assert fields["operator_token"].default == ""
 
 
+@pytest.mark.invariant
 def test_session_model_carries_the_three_binding_columns():
     columns = MailAgentSession.__table__.columns
     assert columns["capability_token_hash"].nullable is True
@@ -175,6 +177,7 @@ def test_session_model_carries_the_three_binding_columns():
     assert columns["bound_pane_proc_start"].nullable is True
 
 
+@pytest.mark.invariant
 def test_pane_binding_table_is_unique_on_pid_and_proc_start():
     names = {column.name for column in AgentPaneBinding.__table__.columns}
     assert names == {
@@ -205,6 +208,7 @@ def test_pane_binding_table_is_unique_on_pid_and_proc_start():
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pane_binding_round_trips(db):
     """create_all makes the table; a row survives a raw-SQL read-back."""
     db.add(
@@ -230,6 +234,7 @@ async def test_pane_binding_round_trips(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_ensure_capability_token_mints_once(db, tmp_path):
     _member, session = await agent_mail_service.register_session(db, _register(str(tmp_path)))
     assert session.capability_token_hash is None
@@ -249,6 +254,7 @@ async def test_ensure_capability_token_mints_once(db, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_ensure_capability_token_does_not_rotate(db, tmp_path):
     """The shim re-registers before every tool call. Rotating would break it."""
     _member, session = await agent_mail_service.register_session(db, _register(str(tmp_path)))
@@ -269,6 +275,7 @@ async def test_ensure_capability_token_does_not_rotate(db, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_peek_session_by_key_reads_without_writing(db, tmp_path):
     """The rebind check runs BEFORE register_session, so its lookup must not write.
 
@@ -299,6 +306,7 @@ async def test_peek_session_by_key_reads_without_writing(db, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_two_sessions_get_different_tokens(db, tmp_path):
     _member, first = await agent_mail_service.register_session(
         db, _register(str(tmp_path), session_key="mcp:one")
@@ -312,6 +320,7 @@ async def test_two_sessions_get_different_tokens(db, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_register_route_returns_the_token_once(client, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     body = {
@@ -335,6 +344,7 @@ async def test_register_route_returns_the_token_once(client, tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_hashed_rebind_requires_the_existing_token_under_enforcement(
     client, db, tmp_path, monkeypatch
 ):
@@ -370,6 +380,7 @@ async def test_hashed_rebind_requires_the_existing_token_under_enforcement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_stale_slot_token_cannot_rebind_the_row_to_another_pane(
     client, db, tmp_path, pane_resolver, slot, monkeypatch
 ):
@@ -416,6 +427,7 @@ async def test_stale_slot_token_cannot_rebind_the_row_to_another_pane(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_hashless_existing_row_refuses_rather_than_minting(
     client, db, tmp_path, monkeypatch
 ):
@@ -452,6 +464,7 @@ async def test_a_hashless_existing_row_refuses_rather_than_minting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_refusal_does_not_repoint_the_row(client, db, tmp_path, monkeypatch):
     """The refusal must precede register_session, not follow it."""
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
@@ -490,6 +503,7 @@ async def test_the_refusal_does_not_repoint_the_row(client, db, tmp_path, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_hashless_row_in_grace_mode_neither_mints_nor_refuses(client, db, tmp_path, monkeypatch):
     """The same row shape, enforcement off: 200 with no token, hash still NULL."""
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
@@ -523,6 +537,7 @@ async def test_a_hashless_row_in_grace_mode_neither_mints_nor_refuses(client, db
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_fresh_session_key_from_the_same_pane_still_mints(client, tmp_path):
     """A restarted shim gets a fresh row and token from its new session key."""
     base = {"source": "mcp", "provider": "claude", "cwd": str(tmp_path)}
@@ -540,6 +555,7 @@ async def test_a_fresh_session_key_from_the_same_pane_still_mints(client, tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_resolve_pane_binding_matches_on_pid_and_proc_start(db):
     db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start="111", slot_id=None, preset_id=None))
     await db.commit()
@@ -549,6 +565,7 @@ async def test_resolve_pane_binding_matches_on_pid_and_proc_start(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_resolve_pane_binding_ignores_a_row_with_a_stale_proc_start(db):
     """Pid reuse: the number matches, the process does not."""
     db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start="OLD", slot_id=None, preset_id=None))
@@ -558,6 +575,7 @@ async def test_resolve_pane_binding_ignores_a_row_with_a_stale_proc_start(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_resolve_pane_binding_prunes_rows_for_dead_panes(db, monkeypatch):
     """A row whose pane is gone is deleted, as session rows already are."""
     from app.utils import peer_process
@@ -576,6 +594,7 @@ async def test_resolve_pane_binding_prunes_rows_for_dead_panes(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_resolve_pane_binding_keeps_a_row_it_cannot_observe(db, monkeypatch):
     """None means 'cannot observe'. Never prune on doubt."""
     from app.utils import peer_process
@@ -593,6 +612,7 @@ async def test_resolve_pane_binding_keeps_a_row_it_cannot_observe(db, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_row_with_a_slot_binds_the_session(client, db, tmp_path, pane_resolver, slot):
     db.add(
         AgentPaneBinding(
@@ -626,6 +646,7 @@ async def test_row_with_a_slot_binds_the_session(client, db, tmp_path, pane_reso
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_row_with_a_null_slot_mints_unbound(client, db, tmp_path, pane_resolver):
     db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start="111", slot_id=None, preset_id=None))
     await db.commit()
@@ -643,6 +664,7 @@ async def test_row_with_a_null_slot_mints_unbound(client, db, tmp_path, pane_res
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_no_row_and_no_claim_mints_unbound(client, tmp_path, pane_resolver):
     """A hand-started pane Deck never launched is an ordinary repo member."""
     pane_resolver(_pane())
@@ -652,6 +674,7 @@ async def test_no_row_and_no_claim_mints_unbound(client, tmp_path, pane_resolver
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_no_row_but_a_team_claim_is_bind_pending(
     client, tmp_path, pane_resolver, slot
 ):
@@ -666,6 +689,7 @@ async def test_no_row_but_a_team_claim_is_bind_pending(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_disagreeing_slot_claim_is_403(
     client, db, tmp_path, pane_resolver, slot, other_slot
 ):
@@ -692,6 +716,7 @@ async def test_a_disagreeing_slot_claim_is_403(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_no_pane_ancestor_mints_unbound(client, tmp_path, pane_resolver):
     pane_resolver(None)
     response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
@@ -700,6 +725,7 @@ async def test_no_pane_ancestor_mints_unbound(client, tmp_path, pane_resolver):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_live_slot_session_token_authenticates_under_enforcement(
     client, db, slot, monkeypatch
 ):
@@ -729,6 +755,7 @@ async def test_live_slot_session_token_authenticates_under_enforcement(
         ((1, "NEW"), "reused-pid-token"),
     ],
 )
+@pytest.mark.invariant
 async def test_dead_or_reused_slot_session_token_is_stale(
     client, db, slot, monkeypatch, proc_stat, token
 ):
@@ -746,6 +773,7 @@ async def test_dead_or_reused_slot_session_token_is_stale(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unobservable_slot_session_fails_closed(client, db, slot, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     await _slot_session(db, slot, "unobservable-slot-token")
@@ -761,6 +789,7 @@ async def test_unobservable_slot_session_fails_closed(client, db, slot, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_slot_session_without_a_complete_binding_is_stale(
     client, db, slot, monkeypatch
 ):
@@ -788,6 +817,7 @@ async def test_slot_session_without_a_complete_binding_is_stale(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unbound_manual_session_remains_valid_under_enforcement(
     client, db, monkeypatch
 ):
@@ -822,6 +852,7 @@ async def test_unbound_manual_session_remains_valid_under_enforcement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_explicitly_offline_session_token_is_stale(client, db, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     member = await _member(db, "offline", "offline")
@@ -855,6 +886,7 @@ async def test_explicitly_offline_session_token_is_stale(client, db, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_grace_mode_does_not_apply_slot_liveness_gate(
     client, db, slot, monkeypatch
 ):
@@ -875,6 +907,7 @@ async def test_grace_mode_does_not_apply_slot_liveness_gate(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unresolvable_peer_refuses_under_enforcement(
     client, tmp_path, pane_resolver, monkeypatch
 ):
@@ -889,6 +922,7 @@ async def test_unresolvable_peer_refuses_under_enforcement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_unresolvable_peer_mints_unbound_in_grace_mode(client, tmp_path, pane_resolver, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
     assert settings.mail_capability_tokens_required is False
@@ -902,6 +936,7 @@ async def test_unresolvable_peer_mints_unbound_in_grace_mode(client, tmp_path, p
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_write_with_a_valid_token_derives_the_sender(client, db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     register = await client.post(
@@ -927,6 +962,7 @@ async def test_write_with_a_valid_token_derives_the_sender(client, db, tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_write_with_no_token_is_401_under_enforcement(client, db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     recipient = await _member(db, "other-repo", "other")
@@ -945,6 +981,7 @@ async def test_write_with_no_token_is_401_under_enforcement(client, db, tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_invalid_token_never_falls_back(client, db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
     assert settings.mail_capability_tokens_required is False
@@ -965,6 +1002,7 @@ async def test_an_invalid_token_never_falls_back(client, db, tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_agent_mail_write_requires_a_session_even_in_grace_mode(client, db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
     assert settings.mail_capability_tokens_required is False
@@ -985,6 +1023,7 @@ async def test_agent_mail_write_requires_a_session_even_in_grace_mode(client, db
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_disagreeing_sender_is_403(client, db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     register = await client.post(
@@ -1011,6 +1050,7 @@ async def test_a_disagreeing_sender_is_403(client, db, tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_inbox_without_a_token_is_401(client, db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     member = await _member(db, "inbox-repo", "inbox")
@@ -1020,6 +1060,7 @@ async def test_inbox_without_a_token_is_401(client, db, tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_forged_liveness_attack_writes_nothing(client, db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     register = await client.post(
@@ -1077,6 +1118,7 @@ async def test_the_forged_liveness_attack_writes_nothing(client, db, tmp_path, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_inbox_with_a_token_ignores_a_disagreeing_member_id(
     client, db, tmp_path, monkeypatch
 ):

@@ -22,7 +22,6 @@ from ...models.schemas import (
     PluginUpdatesResponse,
     PluginUpdateResponse,
     PluginUpdateAllResponse,
-    PluginValidationResult,
     PluginValidateRequest,
     AvailablePluginsResponse,
 )
@@ -243,22 +242,6 @@ def get_all_available_plugins():
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Failed to get available plugins: {str(e)}"
-        )
-
-
-@router.post("/plugins/validate", response_model=PluginValidationResult)
-def validate_plugin(request: PluginValidateRequest):
-    """
-    Validate a plugin at the given path.
-
-    Checks for required files and valid plugin.json structure.
-    """
-    try:
-        service = PluginService()
-        return service.validate_plugin(request.path)
-    except Exception as e:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to validate plugin: {str(e)}"
         )
 
 

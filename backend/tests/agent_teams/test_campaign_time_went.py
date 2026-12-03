@@ -27,6 +27,7 @@ from app.models.database import (
     GithubRequiredCheckRecipient,
     GithubRequiredCheckWatch,
     GithubWorkItem,
+    GithubWorkspace,
     MailMessage,
     MailTeamMember,
     TeamGithubScope,
@@ -299,6 +300,380 @@ async def test_unattributed_evidence_is_unknown_with_its_reason(db, world):
     # V1 review 119: the wait it couldn't place makes waiting a lower bound, not 0 with full coverage
     assert went.group_coverage["waiting"] == "partial"
     assert "waiting: unattributed_evidence" in went.unknown_reasons
+
+
+# #1564: the unaccounted time by reason
+async def _unproven_request(db, item, created, decided):
+    """An approval request under a nonce that names no attempt: the item's own evidence, unattributed."""
+    for member in (60, 61):  # the request's leader and owner Mail identities
+        if await db.get(MailTeamMember, member) is None:
+            db.add(MailTeamMember(id=member, identity_key=f"m{member}", repo_id="r", repo_path="/r", repo_name="r",
+                                  display_name=f"M{member}"))
+    await db.flush()
+    db.add(GithubApprovalRequest(
+        work_item_id=item.id, request_kind="initial_plan", dispatch_nonce="nonce-unknown", approval_round=1,
+        owner_member_id=61, leader_member_id=60, request_fingerprint=f"fp-unknown-{created}", status="approved",
+        created_at=_m(created), decided_at=_m(decided)))
+    await db.flush()
+
+
+async def test_the_items_own_evidence_explains_its_unaccounted_time_and_a_team_wait_never_does(db, world):
+    await _recording(db)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 0, launch=a.launch_id)
+    await _unproven_request(db, a, 10, 30)
+    await audit.record_event(  # a team wait no attempt could take: bound to no item
+        db, event_kind="mail_wait_started", source="test", occurred_at=_m(40), fact_time=_m(40),
+        actor=audit.derive_actor(actor_kind="system"), team_preset_id=world.team,
+        after_values={"owner_member_id": 999, "awaited_member_id": 60}, operation_id="mail_wait_started:message:1",
+        action_outcome="applied")
+    went = (await _build(db, world, [10])).time_went
+    assert (went.total_seconds, went.unaccounted_seconds) == (180 * MIN, 180 * MIN)
+    assert went.unaccounted_by_reason == {"attempt_unproven": 20 * MIN, "no_recorded_interval": 160 * MIN}
+    assert sum(went.groups.values()) + sum(went.unaccounted_by_reason.values()) == went.total_seconds
+    # The team wait stays counted, with its reason, but explains none of the item's time.
+    assert went.unattributed == 2
+    assert {"attempt_unproven", "no_open_attempt"} <= set(went.unknown_reasons)
+
+
+async def test_time_before_a_recorder_started_is_unaccounted_because_it_was_not_recording(db, world):
+    await _marker(db, MARKER)
+    db.add(CampaignUpgradeCoverage(id=1, started_at=_m(20)))  # decision waits recorded from 20 minutes in
+    db.add(GithubCheckRunHistoryCoverage(id=1, started_at=T0 - timedelta(days=3)))
+    await db.flush()
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 0, launch=a.launch_id)
+    went = (await _build(db, world, [10])).time_went
+    assert went.group_coverage["waiting"] == "partial"
+    assert went.unaccounted_by_reason == {
+        "decision_waits: recording_started_late": 20 * MIN, "no_recorded_interval": 160 * MIN}
+
+
+async def test_a_recompute_of_an_earlier_frozen_version_keeps_its_cutoff_and_adds_the_breakdown(db, world):
+    """#1531: a recompute measures to version 1's cutoff; under v16 it carries the unaccounted time by reason."""
+    await _two_items(db, world)
+    snapshot = await _build(db, world, [10, 11, 12])
+    old = snapshot.model_dump(mode="json")
+    old["time_went"].pop("unaccounted_by_reason")
+    old["calculation_version"] = "campaign-snapshot-v15"
+    campaign = await campaigns.current(db, world.team)
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v15",
+                            payload=old, created_by="operator"))
+    await db.commit()
+    labelled = [_issue("a1", number, state="closed") for number in (10, 11, 12)]
+    again = await snapshots.recompute(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR)
+    rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
+                             .order_by(CampaignSnapshot.version))).all()
+    assert [(row.version, row.calculation_version) for row in rows] == [
+        (1, "campaign-snapshot-v15"), (2, snapshots.CALCULATION_VERSION)]
+    assert rows[0].payload == old
+    assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
+    reasons = rows[1].payload["time_went"]["unaccounted_by_reason"]
+    assert reasons and sum(reasons.values()) == rows[1].payload["time_went"]["unaccounted_seconds"]
+
+
+# #1569 part 1: the backlog queue before the first dispatch, a Flow measure outside item time
+async def test_the_queue_before_the_first_dispatch_is_measured_and_adds_nothing_to_item_time(db, world):
+    await _recording(db)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)  # created before the campaign: admitted at its start
+    await _dispatch(db, a.id, 180, launch=a.launch_id)
+    snapshot = await _build(db, world, [10], as_of=_m(240))
+    queued = snapshot.flow.queued
+    assert (queued.items, queued.median_seconds, queued.open, queued.unknown, queued.coverage) == (
+        1, 180 * MIN, 0, 0, "full")
+    assert queued.basis == snapshots.QUEUE_BASIS
+    assert snapshot.time_went.total_seconds == 60 * MIN  # from the first dispatch to the cutoff only
+
+
+async def test_an_item_still_queued_at_the_cutoff_is_open_and_not_in_the_median(db, world):
+    await _recording(db)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 60, launch=a.launch_id)
+    await _item(db, world, 11)  # admitted, never dispatched by the cutoff: it has no lifetime key yet
+    queued = (await _build(db, world, [10, 11])).flow.queued
+    assert (queued.items, queued.median_seconds, queued.p85_seconds, queued.open, queued.unknown) == (
+        1, 60 * MIN, 60 * MIN, 1, 0)
+
+
+# The ledger is complete only from the marker on. The item was created a day before the campaign and admitted at its
+# start: a marker after the admission, or one before it but after the creation (V1 review 176), may hide an earlier
+# dispatch, so the first one recorded may be a retry.
+@pytest.mark.parametrize("marker", [_m(30), T0 - timedelta(hours=12)], ids=["after_admission", "after_creation"])
+async def test_a_queue_that_may_hide_an_earlier_dispatch_is_unknown(db, world, marker):
+    await _recording(db, marker=marker)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 60, launch=a.launch_id)
+    queued = (await _build(db, world, [10])).flow.queued
+    assert (queued.items, queued.median_seconds, queued.unknown, queued.coverage) == (0, None, 1, "unavailable")
+    assert "dispatch_before_instrumentation" in queued.unknown_reasons
+
+
+async def test_a_tracking_row_created_after_the_cutoff_leaves_a_known_queue_known(db, world):
+    """V1 review 176: a row that didn't exist at the cutoff is no evidence about the queue then."""
+    await _recording(db)
+    a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+    await _dispatch(db, a.id, 180, launch=a.launch_id)
+    twin = TeamGithubScope(preset_id=world.team, repo_owner="O", repo_name="A1", repo_path="/twin", enabled=True)
+    db.add(twin)
+    await db.flush()
+    db.add(GithubWorkItem(scope_id=twin.id, issue_number=10, issue_title="I", issue_url="u/twin",
+                          github_updated_at=T0, dispatch_status="pending", created_at=_m(300)))
+    await db.flush()
+    queued = (await _build(db, world, [10], as_of=_m(240))).flow.queued
+    assert (queued.items, queued.median_seconds, queued.unknown, queued.coverage) == (1, 180 * MIN, 0, "full")
+
+
+async def test_a_recompute_of_a_v16_frozen_version_keeps_its_cutoff_and_adds_the_queue(db, world):
+    """#1531: a recompute measures to version 1's cutoff; under v17 it carries the queue before dispatch."""
+    await _two_items(db, world)
+    snapshot = await _build(db, world, [10, 11, 12])
+    old = snapshot.model_dump(mode="json")
+    old["flow"].pop("queued")
+    old["calculation_version"] = "campaign-snapshot-v16"
+    campaign = await campaigns.current(db, world.team)
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v16",
+                            payload=old, created_by="operator"))
+    await db.commit()
+    labelled = [_issue("a1", number, state="closed") for number in (10, 11, 12)]
+    again = await snapshots.recompute(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR)
+    rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
+                             .order_by(CampaignSnapshot.version))).all()
+    assert [(row.version, row.calculation_version) for row in rows] == [
+        (1, "campaign-snapshot-v16"), (2, snapshots.CALCULATION_VERSION)]
+    assert rows[0].payload == old
+    assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
+    queued = rows[1].payload["flow"]["queued"]
+    assert (queued["items"], queued["open"]) == (2, 1)  # A and B were dispatched; C is still queued at the cutoff
+
+
+# #1852: the queue split at the dispatch limit by held workspace leases
+async def _policy(db, world, minutes, *, limit=None, autonomy=None):
+    """A recorded configuration change: the scope's dispatch limit, the team's autonomy, or both."""
+    after = {**({"max_concurrent_dispatched": limit} if limit is not None else {}),
+             **({"autonomy_enabled": autonomy} if autonomy is not None else {})}
+    await audit.record_event(
+        db, event_kind="policy_change", source="agent_teams.update_github_scope", occurred_at=_m(minutes),
+        actor=audit.derive_actor(actor_kind="operator"), team_preset_id=world.team, scope_id=world.scopes["a1"],
+        after_values=after, operation_id=f"policy:{minutes}:{sorted(after)}", action_outcome="applied")
+
+
+async def _released(db, world, number, leased, released, *, dispatched=None):
+    """An item whose lease the ledger proves by its applied release; ``dispatched`` inside it starts occupancy."""
+    item = await _item(db, world, number, nonce=f"nonce-{number}", launch=True)
+    if dispatched is not None:
+        await _dispatch(db, item.id, dispatched, launch=item.launch_id)
+    await audit.record_event(
+        db, event_kind="workspace_release", source="test", occurred_at=_m(released),
+        actor=audit.derive_actor(actor_kind="system"), scope_id=world.scopes["a1"], item_id=item.id,
+        operation_id=f"workspace_release:workspace:{number}:leased_at:{_m(leased).isoformat()}",
+        action_outcome="applied")
+    return item
+
+
+async def _held(db, world, number, leased, dispatched, *, failed=None):
+    """An item still holding its workspace at the cutoff (an escalated or failed one keeps it too)."""
+    item = await _item(db, world, number, nonce=f"nonce-{number}", launch=True)
+    await _dispatch(db, item.id, dispatched, launch=item.launch_id)
+    if failed is not None:
+        await audit.record_event(
+            db, event_kind="work_lifecycle", source="test", occurred_at=_m(failed),
+            actor=audit.derive_actor(actor_kind="system"), item_id=item.id, after_values={"dispatch_status": "failed"},
+            context_snapshot={"launch_attempt": audit.launch_attempt_key(item.id, item.launch_id)},
+            action_outcome="applied")
+    db.add(GithubWorkspace(scope_id=world.scopes["a1"], path=f"/tmp/split-{number}", leased_item_id=item.id,
+                           leased_at=_m(leased), lease_token=f"synthetic-lease-{number}"))
+    await db.flush()
+    return item
+
+
+async def _queued_split(db, world, *, dispatched=180, as_of=240, cached=False):
+    """Member 10, admitted at the campaign start and dispatched at ``dispatched``: its queue split."""
+    if await db.scalar(select(GithubWorkItem.id).where(GithubWorkItem.issue_number == 10)) is None:
+        a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+        await _dispatch(db, a.id, dispatched, launch=a.launch_id)
+    return (await _build(db, world, [10], as_of=_m(as_of), cached=cached)).flow.queued.split
+
+
+@pytest.mark.parametrize("case", ["four_leased", "deleted_occupant"])
+async def test_a_full_team_holds_the_queue_at_the_limit(db, world, case):
+    await _recording(db)
+    await _policy(db, world, -60, limit=4, autonomy=True)
+    occupants = [await _released(db, world, n, leased=-30, released=freed, dispatched=-20)
+                 for n, freed in ((20, 180), (21, 300), (22, 300), (23, 300))]  # 4 of 4 leased; the first frees at 180
+    if case == "deleted_occupant":  # V1 review 729: its ledger lifetime still proves the lease
+        await db.delete(occupants[0])
+        await db.flush()
+    split = await _queued_split(db, world)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == (180 * MIN, 0, 0)
+
+
+@pytest.mark.parametrize("case", ["two_leased", "cached_then_leased"])
+async def test_a_free_slot_makes_the_wait_below_the_limit(db, world, case):
+    await _recording(db)
+    await _policy(db, world, -60, limit=4, autonomy=True)
+    for n in (20, 21):  # 2 of 4 leased through the wait
+        await _released(db, world, n, leased=-30, released=300, dispatched=-20)
+    item = await _item(db, world, 22, nonce="nonce-22", launch=True)  # not yet leased
+    split = await _queued_split(db, world, cached=True)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == (0, 180 * MIN, 0)
+    if case == "cached_then_leased":  # V1 review 729: a new lease changes only its workspace row, with no audit event
+        db.add(GithubWorkspace(scope_id=world.scopes["a1"], path="/tmp/split-22", leased_item_id=item.id,
+                               leased_at=_m(60), lease_token="synthetic-lease-22"))
+        await db.commit()
+        split = await _queued_split(db, world, cached=True)
+        assert (split.below_limit_seconds, split.unknown_seconds) == (60 * MIN, 120 * MIN)
+
+
+@pytest.mark.parametrize("case", ["escalated_still_leased", "pre_dispatch_lease", "held_without_start",
+                                  "undated_then_released"])
+async def test_a_held_lease_occupies_a_slot_only_from_its_recorded_dispatch(db, world, case):
+    """A failed or escalated item still holding its workspace occupies a slot; the part of a lease before its item's
+    recorded dispatch is unknown, since the acquisition is not audited (Supervisor instruction on #1852)."""
+    await _recording(db)
+    await _policy(db, world, -60, limit=3, autonomy=True)
+    for n in (20, 21):
+        await _released(db, world, n, leased=-30, released=300, dispatched=-20)
+    if case == "escalated_still_leased":
+        await _held(db, world, 22, leased=-30, dispatched=-20, failed=-10)
+        expected = (180 * MIN, 0, 0)
+    elif case == "pre_dispatch_lease":  # leased at 60, its dispatch recorded only at 120
+        await _held(db, world, 22, leased=60, dispatched=120)
+        expected = (60 * MIN, 60 * MIN, 60 * MIN)
+    elif case == "held_without_start":  # V1 review 729: a held workspace with no leased_at is kept, unknown
+        item = await _held(db, world, 22, leased=-30, dispatched=-20)
+        await db.execute(update(GithubWorkspace).where(GithubWorkspace.leased_item_id == item.id).values(leased_at=None))
+        expected = (0, 0, 180 * MIN)
+    else:  # V1 review 729: a release with no recorded start leaves the time after it known
+        item = await _item(db, world, 22, nonce="nonce-22", launch=True)
+        await audit.record_event(
+            db, event_kind="workspace_release", source="test", occurred_at=_m(60),
+            actor=audit.derive_actor(actor_kind="system"), scope_id=world.scopes["a1"], item_id=item.id,
+            operation_id="workspace_release:workspace:22:leased_at:None", action_outcome="applied")
+        expected = (0, 120 * MIN, 60 * MIN)
+    split = await _queued_split(db, world)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == expected
+    reasons = {"pre_dispatch_lease": ["lease_before_dispatch_record"], "held_without_start": ["lease_start_not_recorded"],
+               "undated_then_released": ["lease_start_not_recorded"]}
+    assert split.unknown_reasons == reasons.get(case, [])
+
+
+@pytest.mark.parametrize("case", ["change_mid_wait", "before_first_policy_change", "autonomy_tie"])
+async def test_the_limit_in_force_is_the_last_recorded_change(db, world, case):
+    await _recording(db)
+    if case == "change_mid_wait":
+        await _policy(db, world, -60, limit=4, autonomy=True)
+        await _policy(db, world, 90, limit=2)
+        expected = (90 * MIN, 90 * MIN, 0)  # 2 leased: below 4 until 90, at 2 after
+    elif case == "before_first_policy_change":  # the first recorded limit is at 90: before it, unknown
+        await _policy(db, world, -60, autonomy=True)
+        await _policy(db, world, 90, limit=4)
+        expected = (0, 90 * MIN, 90 * MIN)
+    else:  # V1 review 729: two changes at one instant resolve in audit order, the later one disabling autonomy
+        await _policy(db, world, -60, limit=4, autonomy=True)
+        await _policy(db, world, -30, autonomy=True)
+        await audit.record_event(
+            db, event_kind="policy_change", source="agent_teams.update_github_scope", occurred_at=_m(-30),
+            actor=audit.derive_actor(actor_kind="operator"), team_preset_id=world.team, scope_id=world.scopes["a1"],
+            after_values={"autonomy_enabled": False}, operation_id="policy:tie:off", action_outcome="applied")
+        expected = (0, 0, 0)
+    for n in (20, 21):
+        await _released(db, world, n, leased=-30, released=300, dispatched=-20)
+    split = await _queued_split(db, world)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == expected
+    if case == "before_first_policy_change":
+        assert split.unknown_reasons == ["limit_before_first_policy_change"]
+    if case == "autonomy_tie":
+        assert split.paused_seconds == 180 * MIN
+
+
+@pytest.mark.parametrize("case", ["lease_audit_starts_mid_wait", "no_marker"])
+async def test_the_queue_before_lease_coverage_is_unknown(db, world, monkeypatch, case):
+    if case == "no_marker":  # V1 review 729: no measurable queue is unavailable, never four zero durations
+        db.add(CampaignUpgradeCoverage(id=1, started_at=T0 - timedelta(days=3)))
+        db.add(GithubCheckRunHistoryCoverage(id=1, started_at=T0 - timedelta(days=3)))
+        await db.flush()
+        a = await _item(db, world, 10, nonce="nonce-a", launch=True)
+        await _dispatch(db, a.id, 180, launch=a.launch_id)
+        queued = (await _build(db, world, [10], as_of=_m(240))).flow.queued
+        assert (queued.unknown, queued.split) == (1, None)
+        return
+    monkeypatch.setattr(snapshots, "LEASE_AUDIT_SINCE", _m(60))  # lease auditing begins an hour into the wait
+    await _recording(db)
+    await _policy(db, world, -60, limit=4, autonomy=True)
+    await _released(db, world, 20, leased=-30, released=300, dispatched=-20)
+    split = await _queued_split(db, world)
+    assert (split.at_limit_seconds, split.below_limit_seconds, split.unknown_seconds) == (0, 120 * MIN, 60 * MIN)
+    assert split.unknown_reasons == ["before_lease_coverage"]
+
+
+# #1853: the queue's below-the-limit time feeds the ranking's "waiting for dispatch (a builder was free)"
+async def _builder_free(db, world, *, held, numbers=(10,), dispatched=180):
+    """Members queued from the campaign start to their dispatch at ``dispatched`` (None: still queued at the cutoff
+    240), with ``held`` of 4 slots leased throughout."""
+    await _recording(db)
+    await _policy(db, world, -60, limit=4, autonomy=True)
+    for n in range(20, 20 + held):
+        await _released(db, world, n, leased=-30, released=300, dispatched=-20)
+    for number in numbers:
+        item = await _item(db, world, number, nonce=f"nonce-{number}", launch=True)
+        if dispatched is not None:
+            await _dispatch(db, item.id, dispatched, launch=item.launch_id)
+    return await _build(db, world, list(numbers), as_of=_m(240))
+
+
+@pytest.mark.parametrize("case", ["free_slot", "full_team", "never_dispatched", "repository_view"])
+async def test_only_the_queue_below_the_limit_is_ranked(db, world, case):
+    if case == "repository_view":  # V1 review 6146314067: a repository row reads the same in both views (#1906)
+        numbers = tuple(range(10, 15))
+        whole = await _builder_free(db, world, held=2, numbers=numbers)
+        top = whole.bottlenecks.whole_campaign.stages[0]
+        assert (top.stage, top.items, top.share) == ("dispatch_builder_free", 5, 1.0)  # the snapshot ranks it
+        row = next(row for row in whole.repositories if row.repo == "o/a1")
+        labelled = [_issue("a1", number, state="closed") for number in numbers]
+        filtered = await snapshots.build_snapshot(db, await campaigns.current(db, world.team),
+                                                  FakeGithub(labelled={"a1": labelled}), as_of=_m(240),
+                                                  cached=False, repository=row.repo)
+        assert next(row for row in filtered.repositories if row.repo == "o/a1").top_bottleneck == row.top_bottleneck
+        assert row.top_bottleneck.stage is None  # the row ranks without the queue in both views
+        return
+    snapshot = await _builder_free(db, world, held=4 if case == "full_team" else 2,
+                                   dispatched=None if case == "never_dispatched" else 180)
+    whole = snapshot.bottlenecks.whole_campaign
+    queued = snapshot.flow.queued.split
+    if case == "full_team":  # the wait at the limit is context beside the team size, never a ranked stage
+        assert (queued.at_limit_seconds, queued.below_limit_seconds) == (180 * MIN, 0)
+        assert (whole.largest_observed, whole.credited_seconds) == (None, 0)
+    else:  # V1 review 6146314067: a queue measured before any dispatch still ranks, item time unknown
+        waited = 240 if case == "never_dispatched" else 180
+        assert queued.below_limit_seconds == waited * MIN
+        observed = whole.largest_observed  # one item: below the 5-item threshold, so observed, not ranked
+        assert (observed.stage, observed.actor, observed.items, observed.credited_seconds) == (
+            "dispatch_builder_free", "dispatch", 1, waited * MIN)
+    # the queue stays outside item time
+    assert snapshot.time_went.total_seconds == (None if case == "never_dispatched" else 60 * MIN)
+
+
+async def test_a_recompute_of_a_v19_frozen_version_keeps_its_cutoff_and_ranks_the_free_builder_wait(db, world):
+    """#1531: a recompute measures to version 1's cutoff; under v20 its ranking carries the below-the-limit queue."""
+    snapshot = await _builder_free(db, world, held=2)
+    old = snapshot.model_dump(mode="json")
+    for window in ("whole_campaign", "last_four_hours"):
+        old["bottlenecks"][window].update(largest_observed=None, credited_seconds=0.0, items=1)
+    old["calculation_version"] = "campaign-snapshot-v19"
+    campaign = await campaigns.current(db, world.team)
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v19",
+                            payload=old, created_by="operator"))
+    await db.commit()
+    labelled = [_issue("a1", 10, state="closed")]
+    again = await snapshots.recompute(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR)
+    rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
+                             .order_by(CampaignSnapshot.version))).all()
+    assert [(row.version, row.calculation_version) for row in rows] == [
+        (1, "campaign-snapshot-v19"), (2, snapshots.CALCULATION_VERSION)]
+    assert rows[0].payload == old
+    assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
+    observed = rows[1].payload["bottlenecks"]["whole_campaign"]["largest_observed"]
+    assert (observed["stage"], observed["credited_seconds"]) == ("dispatch_builder_free", 180 * MIN)
 
 
 async def test_check_runs_recorded_too_late_make_the_section_partial(db, world):
@@ -812,3 +1187,166 @@ async def test_a_stored_snapshot_without_actor_labels_reads_back_with_none(db, w
     payload = (await _build(db, world, [10, 11, 12])).model_dump(mode="json")
     payload.pop("actor_labels")
     assert snapshots.Snapshot.model_validate(payload).actor_labels == {}
+
+
+# #1570: stage waits and the CI share on each side of a change marker, over the item-time comparison's items
+async def _reviewed(db, world, number, dispatched, review):
+    """A member dispatched at ``dispatched``: a 10-minute required check, a ``review``-minute review, merged 5 later."""
+    nonce, head = f"nonce-{number}", f"h{number}"
+    item = await _item(db, world, number, nonce=nonce, launch=True)
+    await _dispatch(db, item.id, dispatched, launch=item.launch_id)
+    watch = await _watch(db, item, nonce, head, completion="success", reviewer=57)
+    await _run(db, world, head, "e2e", dispatched + 5, dispatched + 15, app_slug="github-actions")
+    await _review(db, item, nonce, watch, dispatched + 20, dispatched + 20 + review)
+    await _merged(db, item, dispatched + 25 + review, launch=item.launch_id)
+    return item
+
+
+async def _paused(db, item, start, end):
+    for kind, at in (("pause_wait_started", start), ("pause_wait_ended", end)):
+        await audit.record_event(
+            db, event_kind=kind, source="test", occurred_at=_m(at), fact_time=_m(at),
+            actor=audit.derive_actor(actor_kind="system"), item_id=item.id, after_values={"awaited_role": "operator"},
+            operation_id=f"{kind}:pause:{item.id}", action_outcome="applied")
+
+
+async def _changed(db, world, minutes, field, before, after):
+    await audit.record_event(
+        db, event_kind="policy_change", source="agent_teams.update_github_scope", occurred_at=_m(minutes),
+        actor=audit.derive_actor(actor_kind="operator"), team_preset_id=world.team, scope_id=world.scopes["a1"],
+        before_values={field: before}, after_values={field: after}, operation_id=f"change:{minutes}:{field}",
+        action_outcome="applied")
+
+
+async def _marker_stages(db, world, reviews, *, field="max_approval_rounds", at=100, checks=True, paused=False,
+                         checks_from=None, redispatched=False):
+    """Members 10 and 11 dispatched at 0 and 10, the marker at ``at``, members 12 and 13 at 110 and 120. They share
+    the watched PR 5, so its required runs are theirs. ``paused``: member 10 waits on an effort decision 16-20 and is
+    paused 18-20. ``checks_from``: check runs recorded from that minute. ``redispatched``: member 11 is dispatched
+    again at 170 after its merge, waits on an effort decision 175-195 and merges again at 195."""
+    await _recording(db, checks=checks and checks_from is None)
+    if checks_from is not None:
+        db.add(GithubCheckRunHistoryCoverage(id=1, started_at=_m(checks_from)))
+    (await db.get(TeamGithubScope, world.scopes["a1"])).created_at = T0 - timedelta(days=1)  # before its runs
+    for number, dispatched, review in zip((10, 11, 12, 13), (0, 10, 110, 120), reviews, strict=True):
+        item = await _reviewed(db, world, number, dispatched, review)
+        if paused and number == 10:
+            await _effort(db, item, 16, 20)
+            await _paused(db, item, 18, 20)
+        if redispatched and number == 11:
+            again = await _launch(db, world, 111)
+            await _dispatch(db, item.id, 170, launch=again)
+            await _effort(db, item, 175, 195)
+            await _merged(db, item, 195, launch=again)
+    await _changed(db, world, at, field, 3, 2)
+    snapshot = await _build(db, world, [10, 11, 12, 13], as_of=_m(240))
+    [marker] = snapshot.flow.markers
+    return snapshot, marker, {row.stage: row for row in marker.stages}
+
+
+def _side(side):
+    return side.items, side.median_seconds, side.coverage, side.unknown_reasons
+
+
+# V1 review 6143436430: member 11's later attempt is outside its completed item time, so the before side is unchanged
+@pytest.mark.parametrize("case", ["once", "redispatched_after_merge"])
+async def test_a_review_setting_marker_records_review_waits_and_the_ci_share_on_each_side(db, world, case):
+    redispatched = case == "redispatched_after_merge"
+    snapshot, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), paused=True,
+                                                    redispatched=redispatched)
+    review = stages["review"]
+    assert (_side(review.before), _side(review.after)) == ((2, 30 * MIN, "full", []), (2, 10 * MIN, "full", []))
+    assert (review.changed, review.mapped, review.shown) == (True, True, True)
+    assert [row.stage for row in marker.stages if row.shown] == ["review"]  # the 10-minute checks didn't move
+    # The headline's allocation (Supervisor 42189): member 10's decision wait is its 2 unpaused minutes plus half of
+    # the 2 paused ones, as in the headline's stage rows; a disclosed limit
+    headline = {row.stage: row.share_seconds for row in snapshot.time_went.stages}
+    assert (headline["effort"], headline["pause"]) == ((23 if redispatched else 3) * MIN, 1 * MIN)
+    assert (stages["decision"].before.median_seconds, stages["decision"].before.items) == (1.5 * MIN, 2)
+    # The headline's definition: required-check seconds over attempt seconds, 20 of 110 minutes, then 20 of 70
+    share = marker.ci_share
+    assert (share.before.items, share.before.share, share.before.coverage) == (2, pytest.approx(20 / 110), "full")
+    assert (share.after.items, share.after.share, share.after.coverage) == (2, pytest.approx(20 / 70), "full")
+    # Both sides together are the headline tile. The later attempt, contiguous from the first merge at 65 to 195, is
+    # only in the headline
+    assert snapshot.ci.item_time_share.value == pytest.approx(40 / (310 if redispatched else 180))
+    assert snapshot.flow.marker_limits == ["required_check_changes_not_marker_sources",
+                                           "decision_waits_share_pause_overlap"]
+
+
+async def test_a_marker_with_nothing_dispatched_after_it_says_so_for_every_stage(db, world):
+    _, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), at=200)
+    assert (marker.before.items, marker.after.items) == (4, 0)
+    assert {stage: _side(row.after) for stage, row in stages.items()} == {
+        **{stage: (0, None, "unavailable", ["no_item_dispatched_and_merged_since"])
+           for stage in ("review", "required_check", "decision")},
+        "rework": (0, None, "unavailable", ["stage_not_recorded"])}
+    after = marker.ci_share.after
+    assert (after.items, after.share, after.unknown_reasons) == (0, None, ["no_item_dispatched_and_merged_since"])
+    assert stages["review"].before.items == 4 and not any(row.changed for row in marker.stages)
+
+
+# V1 review 6143436430: items that merged before the recorder started have no recorded wait, never a zero
+@pytest.mark.parametrize("case", ["not_installed", "started_after_the_before_side"])
+async def test_a_stage_without_a_recorder_is_not_recorded_never_zero(db, world, case):
+    late = case == "started_after_the_before_side"
+    _, marker, stages = await _marker_stages(db, world, (30, 30, 10, 10), checks=False,
+                                             checks_from=100 if late else None)
+    unrecorded = (0, None, "unavailable",
+                  [f"check_runs: {'recording_started_late' if late else 'recording_not_installed'}"])
+    for stage in ("review", "required_check"):
+        assert _side(stages[stage].before) == unrecorded
+        assert _side(stages[stage].after) == ((2, 10 * MIN, "full", []) if late else unrecorded)
+        assert not stages[stage].changed
+    assert _side(stages["rework"].before) == (0, None, "unavailable", ["stage_not_recorded"])
+    assert _side(stages["decision"].after) == (2, 0, "full", [])  # its recorder is installed: a recorded zero
+    review = stages["review"]
+    assert (review.changed, review.mapped, review.shown) == (False, True, True)
+    assert (marker.ci_share.before.share, marker.ci_share.before.coverage) == (None, "unavailable")
+
+
+# A stage is changed only when its median moved by at least 20% and 5 minutes; the setting's stage is always shown
+@pytest.mark.parametrize("case", ["under_20_percent", "under_five_minutes", "mapped_unchanged"])
+async def test_a_stage_is_shown_when_it_moved_past_the_threshold_or_the_setting_is_about_it(db, world, case):
+    reviews, field, expected = {
+        "under_20_percent": ((60, 60, 54, 54), "dispatch_label", (False, False, False)),  # 6 minutes, 10%
+        "under_five_minutes": ((10, 10, 7, 7), "dispatch_label", (False, False, False)),  # 30%, 3 minutes
+        "mapped_unchanged": ((30, 30, 30, 30), "max_approval_rounds", (False, True, True)),
+    }[case]
+    _, marker, stages = await _marker_stages(db, world, reviews, field=field)
+    review = stages["review"]
+    assert (review.before.median_seconds, review.after.median_seconds) == (reviews[0] * MIN, reviews[2] * MIN)
+    assert (review.changed, review.mapped, review.shown) == expected
+    assert not any(row.shown for row in marker.stages if row.stage != "review")
+
+
+async def test_a_recompute_of_a_v18_frozen_version_keeps_its_cutoff_and_adds_the_marker_stages(db, world):
+    """#1531: a recompute measures to version 1's cutoff; under v19 its markers carry stage waits and the CI share."""
+    snapshot, _, _ = await _marker_stages(db, world, (30, 30, 10, 10))
+    old = snapshot.model_dump(mode="json")
+    for marker in old["flow"]["markers"]:
+        marker.pop("stages")
+        marker.pop("ci_share")
+    old["flow"].pop("marker_limits")
+    old["calculation_version"] = "campaign-snapshot-v18"
+    campaign = await campaigns.current(db, world.team)
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version="campaign-snapshot-v18",
+                            payload=old, created_by="operator"))
+    await db.commit()
+    labelled = [_issue("a1", number, state="closed") for number in (10, 11, 12, 13)]
+    again = await snapshots.recompute(db, campaign, FakeGithub(labelled={"a1": labelled}), actor=OPERATOR)
+    rows = (await db.scalars(select(CampaignSnapshot).where(CampaignSnapshot.campaign_id == campaign.id)
+                             .order_by(CampaignSnapshot.version))).all()
+    assert [(row.version, row.calculation_version) for row in rows] == [
+        (1, "campaign-snapshot-v18"), (2, snapshots.CALCULATION_VERSION)]
+    assert rows[0].payload == old
+    assert rows[1].payload["as_of"] == old["as_of"] and again.as_of == snapshot.as_of
+    [marker] = rows[1].payload["flow"]["markers"]
+    assert [(row["stage"], row["shown"]) for row in marker["stages"]] == [
+        ("review", True), ("required_check", False), ("decision", False), ("rework", False)]
+    assert marker["stages"][0]["after"]["median_seconds"] == 10 * MIN
+    # Read after the cutoff, the headline share is unknown, and so is the marker's, for the same reason
+    headline = rows[1].payload["ci"]["item_time_share"]
+    assert (headline["value"], marker["ci_share"]["after"]["share"]) == (None, None)
+    assert marker["ci_share"]["after"]["unknown_reasons"] == headline["unknown_reasons"] == [
+        "membership_read_after_cutoff"]

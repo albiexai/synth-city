@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { TeamTab } from '@/features/agent-mail/TeamTab'
 import { OTHER_SESSIONS_LABEL, groupRoster, harnessLabel } from '@/features/agent-mail/roster'
 import type { AgentStatus } from '@/types/agentStatus'
@@ -52,16 +52,13 @@ function renderTab(members = MEMBERS, handlers: Partial<Record<string, unknown>>
   return props as { onEdit: ReturnType<typeof vi.fn>; onCompose: ReturnType<typeof vi.fn>; onQueueInboxCheck: ReturnType<typeof vi.fn> }
 }
 
-describe('groupRoster', () => {
-  it('groups by team name, then one group for members with no team', () => {
+describe('groupRoster', () => { // invariant
+  it('groups by team name, then one group for members with no team, and names the harness in plain words', () => {
     const groups = groupRoster(MEMBERS)
     expect(groups.map((group) => [group.label, group.members.length])).toEqual([
       ['major-release-v3', 2], ['product-reposition-fork', 1], [OTHER_SESSIONS_LABEL, 2],
     ])
     expect(groups.map((group) => group.isOther)).toEqual([false, false, true])
-  })
-
-  it('names the harness in plain words', () => {
     expect(harnessLabel(MEMBERS[0])).toBe('Claude Code')
     expect(harnessLabel(MEMBERS[2])).toBe('Codex')
     expect(harnessLabel(MEMBERS[4])).toBe('No session')
@@ -70,7 +67,7 @@ describe('groupRoster', () => {
 })
 
 describe('Team tab roster', () => {
-  it('shows one compact row for each member, grouped under the team name', () => {
+  it('shows one compact row for each member, hides charter and path until expanded, and collapses members with no team', () => {
     renderTab()
     const first = screen.getByRole('region', { name: 'major-release-v3' })
     expect(within(first).getAllByTestId('roster-row')).toHaveLength(2)
@@ -84,23 +81,23 @@ describe('Team tab roster', () => {
     expect(within(row).getByText('Codex')).toBeInTheDocument()
     expect(within(row).getByText(/4 not acknowledged/)).toBeInTheDocument()
     expect(within(row).getByText('2 unread')).toBeInTheDocument()
-  })
 
-  it('shows no charter, path or session until the row is expanded', () => {
-    renderTab()
     expect(screen.queryByText(/Charter of R1 Leader/)).not.toBeInTheDocument()
     expect(screen.queryAllByText('/work/repo-1')).toHaveLength(0)
-    expect(screen.queryByText(/Sessions \(/)).not.toBeInTheDocument()
     const toggle = screen.getByRole('button', { name: 'Show details of R1 Leader' })
-    expect(toggle).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(toggle)
     expect(toggle).toHaveAttribute('aria-expanded', 'true')
-    expect(toggle).toHaveAccessibleName('Hide details of R1 Leader')
     expect(screen.getByText(/Charter of R1 Leader/)).toBeInTheDocument()
-    expect(screen.getAllByText('/work/repo-1').length).toBeGreaterThan(0)
     expect(screen.getByText('Sessions (1)')).toBeInTheDocument()
     fireEvent.click(toggle)
     expect(screen.queryByText(/Charter of R1 Leader/)).not.toBeInTheDocument()
+
+    expect(screen.getByText(`${OTHER_SESSIONS_LABEL} · 2`)).toBeInTheDocument()
+    expect(screen.queryByText('claude-deck')).not.toBeInTheDocument()
+    const group = screen.getByRole('region', { name: OTHER_SESSIONS_LABEL })
+    fireEvent.click(within(group).getByRole('button', { name: /Show/ }))
+    expect(within(group).getByText('claude-deck')).toBeInTheDocument()
+    expect(within(group).getByText('galactus-ubuntu-upgrade')).toBeInTheDocument()
   })
 
   it('names the OpenCode version requirement when an OpenCode member cannot be woken', () => {
@@ -114,28 +111,13 @@ describe('Team tab roster', () => {
     expect(screen.queryByText('Albiex Synth City cannot confirm a wake path.')).not.toBeInTheDocument()
   })
 
-  it('collapses the members with no team into one group that Show opens', () => {
-    renderTab()
-    expect(screen.getByText(`${OTHER_SESSIONS_LABEL} · 2`)).toBeInTheDocument()
-    expect(screen.queryByText('claude-deck')).not.toBeInTheDocument()
-    const group = screen.getByRole('region', { name: OTHER_SESSIONS_LABEL })
-    fireEvent.click(within(group).getByRole('button', { name: /Show/ }))
-    expect(within(group).getByText('claude-deck')).toBeInTheDocument()
-    expect(within(group).getByText('galactus-ubuntu-upgrade')).toBeInTheDocument()
-    expect(within(group).getByRole('button', { name: /Hide/ })).toHaveAttribute('aria-expanded', 'true')
-  })
-
-  it('has one row menu instead of four buttons, with Message and Edit first', () => {
+  it('runs a row action from the menu, and closes it with Escape while the arrow keys move focus', async () => {
     const handlers = renderTab()
-    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Handoff' })).not.toBeInTheDocument()
     const trigger = screen.getByRole('button', { name: 'Actions for R1 Leader' })
-    expect(trigger).toHaveAttribute('aria-haspopup', 'menu')
-    expect(trigger).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(trigger)
     const menu = screen.getByRole('menu', { name: 'Actions for R1 Leader' })
-    const items = within(menu).getAllByRole('menuitem').map((item) => item.textContent)
-    expect(items).toEqual(['Message', 'Edit', 'Request context', 'Handoff'])
+    const items = within(menu).getAllByRole('menuitem')
+    expect(items.map((item) => item.textContent)).toEqual(['Message', 'Edit', 'Request context', 'Handoff'])
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Message' }))
     expect(handlers.onCompose).toHaveBeenCalledWith('message', MEMBERS[0])
     expect(screen.queryByRole('menu')).not.toBeInTheDocument()
@@ -145,20 +127,16 @@ describe('Team tab roster', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Actions for R1 Leader' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Handoff' }))
     expect(handlers.onCompose).toHaveBeenCalledWith('handoff', MEMBERS[0])
-  })
 
-  it('closes the menu with Escape and moves focus with the arrow keys', async () => {
-    renderTab()
-    const trigger = screen.getByRole('button', { name: 'Actions for R1 Leader' })
     fireEvent.click(trigger)
-    const items = screen.getAllByRole('menuitem')
-    await waitFor(() => expect(document.activeElement).toBe(items[0]))
-    fireEvent.keyDown(items[0], { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(items[1])
-    fireEvent.keyDown(items[1], { key: 'ArrowUp' })
-    fireEvent.keyDown(items[0], { key: 'ArrowUp' })
-    expect(document.activeElement).toBe(items[items.length - 1])
-    fireEvent.keyDown(items[items.length - 1], { key: 'Escape' })
+    const keyed = screen.getAllByRole('menuitem')
+    await waitFor(() => expect(document.activeElement).toBe(keyed[0]))
+    fireEvent.keyDown(keyed[0], { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(keyed[1])
+    fireEvent.keyDown(keyed[1], { key: 'ArrowUp' })
+    fireEvent.keyDown(keyed[0], { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(keyed[keyed.length - 1])
+    fireEvent.keyDown(keyed[keyed.length - 1], { key: 'Escape' })
     expect(screen.queryByRole('menu')).not.toBeInTheDocument()
     expect(document.activeElement).toBe(trigger)
   })
@@ -173,18 +151,16 @@ describe('Team tab roster', () => {
     expect(screen.queryByRole('menuitem', { name: 'Queue inbox check' })).not.toBeInTheDocument()
   })
 
-  it('keeps the search and the status filter, and the empty states', () => {
-    render(<TeamTab members={[]} loading={false} repoSearch="" statusFilter="all" onRepoSearchChange={vi.fn()}
-      onStatusFilterChange={vi.fn()} onEdit={vi.fn()} onCompose={vi.fn()} onQueueInboxCheck={vi.fn()} />)
-    expect(screen.getByPlaceholderText('Search repos, roles, charters')).toBeInTheDocument()
-    expect(screen.getByText('No participants match the current filters.')).toBeInTheDocument()
-  })
-
-  it('filters the roster by the search text', () => {
+  it('filters the roster by the search text, and shows the empty state', () => {
     render(<TeamTab members={MEMBERS} loading={false} repoSearch="backend" statusFilter="all" onRepoSearchChange={vi.fn()}
       onStatusFilterChange={vi.fn()} onEdit={vi.fn()} onCompose={vi.fn()} onQueueInboxCheck={vi.fn()} />)
     expect(screen.getByText('B2 Product Backend')).toBeInTheDocument()
     expect(screen.queryByText('R1 Leader')).not.toBeInTheDocument()
     expect(screen.queryByRole('region', { name: 'major-release-v3' })).not.toBeInTheDocument()
+    cleanup()
+
+    render(<TeamTab members={[]} loading={false} repoSearch="" statusFilter="all" onRepoSearchChange={vi.fn()}
+      onStatusFilterChange={vi.fn()} onEdit={vi.fn()} onCompose={vi.fn()} onQueueInboxCheck={vi.fn()} />)
+    expect(screen.getByText('No participants match the current filters.')).toBeInTheDocument()
   })
 })

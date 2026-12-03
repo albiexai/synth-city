@@ -6,7 +6,7 @@ import re
 from datetime import datetime
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -19,7 +19,77 @@ from app.database import (
     _sqlite_migrate_wait_repositories,
     _sqlite_rebuild_agent_team_slots,
 )
-from app.models.database import AgentTeamPreset, FactoryAuditEvent, GithubMilestoneWait, GithubWorkItem, TeamGithubScope
+from app.models.database import (
+    AgentTeamPreset, FactoryAuditEvent, FactoryContextKey, GithubCheckRunHistory, GithubMilestoneWait, GithubWorkItem,
+    MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
+)
+from app.services.campaign_ask_service import _requests
+
+pytestmark = pytest.mark.invariant
+
+
+@pytest.mark.asyncio
+async def test_hot_lookup_indexes_upgrade_and_are_idempotent():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    observed = datetime(2026, 11, 30, 12)
+    lookup_id = 17
+
+    def digest(number):
+        return hashlib.sha256(f"lookup-fixture-{number}".encode()).hexdigest()
+
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            async with AsyncSession(bind=conn) as session:
+                member = MailTeamMember(identity_key="fixture-member", repo_id="fixture", repo_path="/fixture",
+                                        repo_name="fixture", display_name="Fixture")
+                session.add(member)
+                await session.flush()
+                for number in range(1, 33):
+                    session.add_all((
+                        MailAgentSession(member_id=member.id, source="mcp", session_key=f"fixture-{number}",
+                                         capability_token_hash=digest(number)),
+                        MailMessage(kind="context_request", body_markdown="Fixture", audience_type="work_item",
+                                    audience_id=str(number), delivery_key=f"campaign-ask:fixture:{number}",
+                                    payload={"kind": "campaign_ask", "campaign_id": number, "work_item_id": number}),
+                        GithubCheckRunHistory(repository="fixture/repo", check_run_id=number, head_sha=f"head-{number}",
+                                              scope_id=number, required=True, observed_at=observed),
+                        FactoryContextKey(key_kind="item", numeric_id=number, context_key=f"fixture-{number}",
+                                          retired_at=observed),
+                    ))
+                await session.commit()
+            await conn.commit()
+
+            lookups = {
+                "ix_mail_agent_sessions_capability_token_hash": select(MailAgentSession).where(
+                    MailAgentSession.capability_token_hash == digest(lookup_id)).order_by(MailAgentSession.id),
+                "ix_mail_messages_work_item_payload": select(MailMessage.id).where(
+                    MailMessage.indexed_payload_key("work_item_id").as_integer() == lookup_id),
+                "ix_mail_messages_audience": select(MailMessage.id).where(
+                    MailMessage.audience_type == "work_item", MailMessage.audience_id == str(lookup_id)),
+                "ix_mail_messages_campaign_payload": _requests(lookup_id),
+                "ix_github_check_run_history_scope_head": select(GithubCheckRunHistory.check_run_id).where(
+                    GithubCheckRunHistory.scope_id == lookup_id, GithubCheckRunHistory.repository == "fixture/repo",
+                    GithubCheckRunHistory.head_sha.in_([f"head-{lookup_id}"])),
+                "ix_factory_context_keys_kind_numeric": select(FactoryContextKey.context_key).where(
+                    FactoryContextKey.key_kind == "item", FactoryContextKey.numeric_id == lookup_id),
+            }
+            catalog = text("SELECT name FROM sqlite_master WHERE type = 'index'")
+            existing = set((await conn.scalars(catalog)).all())
+            assert existing.isdisjoint(lookups)
+            before = {name: (await conn.execute(query)).all() for name, query in lookups.items()}
+            assert all(len(rows) == 1 for rows in before.values())
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+                assert set((await conn.scalars(catalog)).all()) >= existing | lookups.keys()
+                for name, query in lookups.items():
+                    compiled = query.compile(dialect=conn.dialect, compile_kwargs={"render_postcompile": True})
+                    parameters = tuple(compiled.params[key] for key in compiled.positiontup)
+                    plan = (await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + str(compiled), parameters)).all()
+                    assert any("SEARCH " in row.detail and name in row.detail for row in plan), (name, plan)
+                    assert (await conn.execute(query)).all() == before[name]
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -1149,16 +1219,46 @@ async def test_legacy_scope_defaults_preserve_custom_settings_on_repeat_migratio
             values = text("SELECT id, merge_check_wait_minutes, effort_extension_cap_minutes, "
                           "effort_extension_cap_percent, max_scope_amendments, max_scope_amendment_requests, "
                           "max_amendment_added_paths, max_companion_paths, "
-                          "continuation_allowed_reasons, verifier_roles FROM team_github_scopes")
+                          "continuation_allowed_reasons, verifier_roles, size_exclusion_globs FROM team_github_scopes")
             await _run_sqlite_compat_migrations(conn)
-            assert (await conn.execute(values)).one() == (1, 60, 30, 25, 3, 8, 16, 32, None, None)
+            assert (await conn.execute(values)).one() == (1, 60, 30, 25, 3, 8, 16, 32, None, None, "[]")
             await conn.execute(text("UPDATE team_github_scopes SET merge_check_wait_minutes=12, "
                                     "effort_extension_cap_minutes=7, effort_extension_cap_percent=10, "
                                     "max_scope_amendments=2, max_scope_amendment_requests=5, "
                                     "max_amendment_added_paths=0, max_companion_paths=12, "
-                                    "continuation_allowed_reasons='[]', verifier_roles='[\"verifier\"]'"))
+                                    "continuation_allowed_reasons='[]', verifier_roles='[\"verifier\"]', "
+                                    "size_exclusion_globs='[\"subprojects/**\"]'"))
             await _run_sqlite_compat_migrations(conn)
-            assert (await conn.execute(values)).one() == (1, 12, 7, 10, 2, 5, 0, 12, "[]", '["verifier"]')
+            assert (await conn.execute(values)).one() == (
+                1, 12, 7, 10, 2, 5, 0, 12, "[]", '["verifier"]', '["subprojects/**"]')
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_review_cause_migration_preserves_legacy_verdicts_and_snapshots_on_repeat():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("CREATE TABLE team_github_scopes (id INTEGER PRIMARY KEY)"))
+            await conn.execute(text("INSERT INTO team_github_scopes VALUES (1)"))
+            tables = ("github_head_reviews", "github_revision_reviews")
+            for table in tables:
+                await conn.execute(text(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, "
+                                        "work_item_id INTEGER NOT NULL, verdict VARCHAR NOT NULL)"))
+                await conn.execute(text(f"INSERT INTO {table} VALUES (1, 7, 'changes_required')"))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == (None,)
+            await conn.execute(text("UPDATE team_github_scopes SET review_causes='[\"Test gap\"]'"))
+            for table in tables:
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                assert (await conn.execute(query)).one() == ("changes_required", None, None, None, None)
+                await conn.execute(text(f"UPDATE {table} SET cause='Test gap', cause_options='[\"Test gap\"]'"))
+            await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT review_causes FROM team_github_scopes"))).one() == ('["Test gap"]',)
+            for table in tables:
+                query = text(f"SELECT verdict, cause, cause_options, corrected_head_sha, regression_test FROM {table}")
+                assert (await conn.execute(query)).one() == ("changes_required", "Test gap", '["Test gap"]', None, None)
     finally:
         await engine.dispose()
 
@@ -1225,6 +1325,8 @@ async def test_pr2_base_migration_does_not_invent_historical_attempt_identity():
         ("agent_team_slots", "capability_tier"),
         ("github_work_items", "issue_difficulty"),
         ("github_work_items", "issue_difficulty_provenance"),
+        ("github_work_items", "attention_disposition"),
+        ("github_check_run_history", "workflow_run_id"),
     ],
 )
 async def test_difficulty_fields_are_added_to_legacy_tables(table, column):

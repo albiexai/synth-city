@@ -9,7 +9,7 @@ small sample with its value and n.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -35,6 +35,17 @@ pytestmark = pytest.mark.asyncio
 CREATED = T0 - timedelta(days=1)
 MARKER = T0 - timedelta(days=2)
 FACTS_FROM = T0 - timedelta(days=3)
+
+
+@pytest.fixture
+def recorded_before_as_of(monkeypatch):
+    """An untimed merge is placed by its record time (``utcnow`` in the audit service). Pin that clock inside the campaign
+    window, one hour before AS_OF, so the test does not depend on the wall clock (it broke once 2026-11-30 09:00 UTC passed)."""
+    class _Recorded(datetime):
+        @classmethod
+        def utcnow(cls):
+            return AS_OF - timedelta(hours=1)
+    monkeypatch.setattr(audit, "datetime", _Recorded)
 
 
 @pytest.fixture(autouse=True)
@@ -120,6 +131,7 @@ def _band(snapshot, band):
 
 
 # Bands, the median and p85
+@pytest.mark.invariant
 async def test_item_time_by_band_has_its_median_and_p85_with_n(db, world):
     small = [(n, 0, 10 * n, 40) for n in range(10, 16)]  # 6 items: 100, 110, ..., 150 minutes
     big = [(20, 0, 30, 401), (21, 0, 60, 2000)]
@@ -135,17 +147,20 @@ async def test_item_time_by_band_has_its_median_and_p85_with_n(db, world):
 
 @pytest.mark.parametrize(("lines", "band"), [(0, "0-100"), (100, "0-100"), (101, "101-400"), (400, "101-400"),
                                              (401, "over-400")])
+@pytest.mark.invariant
 async def test_band_boundaries(db, world, lines, band):
     snapshot = await _snapshot(db, world, [(10, 0, 30, lines)])
     assert _band(snapshot, band).items == 1
 
 
+@pytest.mark.invariant
 async def test_a_small_sample_keeps_its_value_and_n(db, world):
     snapshot = await _snapshot(db, world, [(n, 0, 20, 10) for n in range(10, 14)])
     row = _band(snapshot, "0-100")
     assert (row.items, row.timed, row.median_seconds, row.small_sample) == (4, 4, 20 * 60, True)
 
 
+@pytest.mark.invariant
 async def test_an_empty_band_is_unknown_not_zero(db, world):
     snapshot = await _snapshot(db, world, [(10, 0, 20, 10)])
     row = _band(snapshot, "over-400")
@@ -160,6 +175,7 @@ async def test_an_empty_band_is_unknown_not_zero(db, world):
     (40, T0 + timedelta(days=1), "merged_before_pull_facts_recording"),
     (40, None, "pull_facts_recording_not_installed"),
 ])
+@pytest.mark.invariant
 async def test_an_item_without_usable_pr_facts_is_in_the_unknown_band(db, world, lines, facts_from, reason):
     snapshot = await _snapshot(db, world, [(10, 0, 30, lines)], facts_from=facts_from)
     row = _band(snapshot, "unknown")
@@ -169,11 +185,13 @@ async def test_an_item_without_usable_pr_facts_is_in_the_unknown_band(db, world,
 
 
 # The first dispatch, evidence-only
+@pytest.mark.invariant
 async def test_the_first_dispatch_across_several_attempts_is_used(db, world):
     snapshot = await _snapshot(db, world, [(10, (20, 5, 40), 60, 10)])
     assert _band(snapshot, "0-100").median_seconds == 55 * 60
 
 
+@pytest.mark.invariant
 async def test_a_marker_after_the_search_windows_start_leaves_the_start_unknown(db, world):
     """An earlier dispatch in the campaign may predate the recording, so the recorded one is not taken as the first."""
     snapshot = await _snapshot(db, world, [(10, 30, 60, 10)], marker=_m(10))
@@ -183,12 +201,14 @@ async def test_a_marker_after_the_search_windows_start_leaves_the_start_unknown(
     assert snapshot.item_time.coverage == "unavailable"
 
 
+@pytest.mark.invariant
 async def test_without_the_coverage_marker_the_section_is_unavailable(db, world):
     snapshot = await _snapshot(db, world, [(10, 0, 30, 10), (11, 0, 40, 500)], marker=None)
     assert (snapshot.item_time.timed, snapshot.item_time.coverage) == (0, "unavailable")
     assert "no_forward_coverage_marker" in snapshot.item_time.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_mix_of_evidenced_and_unknown_starts_is_partial(db, world):
     snapshot = await _snapshot(db, world, [(10, 0, 30, 10), (11, None, 40, 10)])
     row = _band(snapshot, "0-100")
@@ -196,6 +216,7 @@ async def test_a_mix_of_evidenced_and_unknown_starts_is_partial(db, world):
     assert "dispatch_not_recorded" in row.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_deleted_items_start_is_not_recorded(db, world):
     snapshot = await _snapshot(db, world, [(10, 0, 30, 10)])
     item = (await db.scalars(text("SELECT id FROM github_work_items WHERE issue_number = 10"))).one()
@@ -209,6 +230,7 @@ async def test_a_deleted_items_start_is_not_recorded(db, world):
     assert "item_lifetime_unknown" in row.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_failed_launch_is_not_a_dispatch(db, world):
     snapshot = await _snapshot(db, world, [(10, 20, 60, 10)])
     item = (await db.scalars(text("SELECT id FROM github_work_items WHERE issue_number = 10"))).one()
@@ -222,6 +244,7 @@ async def test_a_failed_launch_is_not_a_dispatch(db, world):
     assert _band(snapshot, "0-100").median_seconds == 40 * 60
 
 
+@pytest.mark.invariant
 async def test_another_teams_pr_facts_for_the_same_pull_request_are_not_read(db, world):
     await audit.record_event(
         db, event_kind=audit.PULL_FACTS_KIND, source="test", occurred_at=_m(1), fact_time=_m(1),
@@ -233,12 +256,14 @@ async def test_another_teams_pr_facts_for_the_same_pull_request_are_not_read(db,
 
 
 # V1 review 448: the campaign interval
+@pytest.mark.invariant
 async def test_the_first_dispatch_in_the_campaign_is_used(db, world):
     snapshot = await _snapshot(db, world, [(10, (-20, 10), 50, 10)])
     assert _band(snapshot, "0-100").median_seconds == 40 * 60
 
 
 @pytest.mark.parametrize("dispatched", [-20, 60], ids=["only_before_the_campaign", "after_the_merge"])
+@pytest.mark.invariant
 async def test_a_dispatch_outside_the_search_window_is_not_used(db, world, dispatched):
     snapshot = await _snapshot(db, world, [(10, dispatched, 50, 10)])
     row = _band(snapshot, "0-100")
@@ -246,11 +271,13 @@ async def test_a_dispatch_outside_the_search_window_is_not_used(db, world, dispa
     assert "dispatch_not_recorded" in row.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_merge_before_the_campaign_is_not_counted(db, world):
     snapshot = await _snapshot(db, world, [(10, -30, -5, 10)])
     assert snapshot.item_time.items == 0
 
 
+@pytest.mark.invariant
 async def test_a_pr_merged_before_the_campaign_does_not_end_the_campaigns_interval(db, world):
     await _snapshot(db, world, [(10, 10, 30, 10)])
     await _merge(db, world, await _item(db, 10), 10, -5, 10, artifact="o/a1/pull/7")
@@ -258,12 +285,14 @@ async def test_a_pr_merged_before_the_campaign_does_not_end_the_campaigns_interv
     assert _band(await _again(db, world, [10]), "0-100").median_seconds == 20 * 60
 
 
+@pytest.mark.invariant
 async def test_a_marker_before_the_campaign_start_covers_an_item_created_earlier(db, world):
     snapshot = await _snapshot(db, world, [(10, 10, 50, 10)], marker=CREATED + timedelta(hours=1))
     assert _band(snapshot, "0-100").median_seconds == 40 * 60
 
 
 # V1 review 448: the delivering item lifetime
+@pytest.mark.invariant
 async def test_the_dispatch_comes_from_the_tracking_row_that_delivered(db, world):
     """Two scopes spell one repository differently; only the delivering row's dispatch counts."""
     twin = TeamGithubScope(preset_id=world.team, repo_owner="O", repo_name="A1", repo_path="/twin", enabled=True)
@@ -278,6 +307,7 @@ async def test_the_dispatch_comes_from_the_tracking_row_that_delivered(db, world
     assert _band(snapshot, "0-100").median_seconds == 50 * 60
 
 
+@pytest.mark.invariant
 async def test_two_lifetimes_delivering_at_the_same_instant_are_ambiguous(db, world):
     twin = TeamGithubScope(preset_id=world.team, repo_owner="O", repo_name="A1", repo_path="/twin", enabled=True)
     db.add(twin)
@@ -294,6 +324,7 @@ async def test_two_lifetimes_delivering_at_the_same_instant_are_ambiguous(db, wo
     assert "ambiguous_tracking" in row.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_replacement_tracking_row_does_not_supply_the_old_merges_dispatch(db, world):
     await _snapshot(db, world, [(10, None, 50, 10)])
     await db.execute(text("DELETE FROM github_work_items WHERE id = :i"), {"i": await _item(db, 10)})
@@ -309,6 +340,7 @@ async def test_a_replacement_tracking_row_does_not_supply_the_old_merges_dispatc
 
 
 # V1 review 448: a sourced merge time
+@pytest.mark.invariant
 async def test_a_design_artifact_acceptance_does_not_displace_the_pr_merge(db, world):
     await _snapshot(db, world, [(10, 0, 60, 10)])
     await _merge(db, world, await _item(db, 10), 10, 30, None, artifact="design:doc", source="design_artifact_accepted")
@@ -317,7 +349,8 @@ async def test_a_design_artifact_acceptance_does_not_displace_the_pr_merge(db, w
     assert (row.items, row.median_seconds) == (1, 60 * 60)
 
 
-async def test_a_merge_record_without_its_merge_time_is_unknown(db, world):
+@pytest.mark.invariant
+async def test_a_merge_record_without_its_merge_time_is_unknown(db, world, recorded_before_as_of):
     # #1565: with no PR facts and no auto_merged_at; recorded PR facts would date it (GitHub's merged_at)
     await _snapshot(db, world, [(10, 0, None, None)])
     await _merge(db, world, await _item(db, 10), 10, 30, None, timed=False)
@@ -327,6 +360,7 @@ async def test_a_merge_record_without_its_merge_time_is_unknown(db, world):
     assert "merge_time_not_recorded" in snapshot.item_time.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_an_untimed_merge_recorded_after_the_cutoff_adds_no_item(db, world):
     """With no merge time, the record time places the merge: one recorded after the cutoff is not counted."""
     await _snapshot(db, world, [(10, 0, None, None)])
@@ -335,6 +369,7 @@ async def test_an_untimed_merge_recorded_after_the_cutoff_adds_no_item(db, world
     assert (await _again(db, world, [10], as_of=_m(60))).item_time.items == 0
 
 
+@pytest.mark.invariant
 async def test_a_design_only_delivery_adds_no_item(db, world):
     """V1 revision review 115: an explicitly non-merge delivery is outside the item-time population."""
     await _snapshot(db, world, [(10, 0, None, None)])
@@ -344,6 +379,7 @@ async def test_a_design_only_delivery_adds_no_item(db, world):
     assert (snapshot.item_time.items, snapshot.item_time.unknown_reasons) == (0, [])
 
 
+@pytest.mark.invariant
 async def test_a_legacy_automatic_merge_time_still_counts(db, world):
     await _snapshot(db, world, [(10, 10, None, None)])
     item = await db.get(GithubWorkItem, await _item(db, 10))
@@ -355,6 +391,7 @@ async def test_a_legacy_automatic_merge_time_still_counts(db, world):
 
 
 @pytest.mark.parametrize(("lines", "band", "reason"), [(30, "0-100", None), (None, "unknown", "pull_request_facts_missing")])
+@pytest.mark.invariant
 async def test_an_automatic_merge_recorded_as_production_does_has_its_time_and_band(db, world, lines, band, reason):
     """#1565 audit T1: the automatic merge records an untimed sourced fact of its PR and the item's pr_number and
     auto_merged_at; the watcher then records the PR's facts with GitHub's merged_at. The facts date the merge (else
@@ -384,6 +421,7 @@ async def test_an_automatic_merge_recorded_as_production_does_has_its_time_and_b
 
 
 # V1 review 448: tied deliveries
+@pytest.mark.invariant
 async def test_tied_deliveries_with_and_without_an_artifact_do_not_raise(db, world):
     await _snapshot(db, world, [(10, 0, 30, 10)])
     await _merge(db, world, await _item(db, 10), 10, 30, None, artifact="")
@@ -392,6 +430,7 @@ async def test_tied_deliveries_with_and_without_an_artifact_do_not_raise(db, wor
     assert (row.items, row.median_seconds) == (1, 30 * 60)
 
 
+@pytest.mark.invariant
 async def test_tied_deliveries_with_conflicting_artifacts_are_unknown(db, world):
     await _snapshot(db, world, [(10, 0, 30, 10)])
     await _merge(db, world, await _item(db, 10), 10, 30, 500, artifact="o/a1/pull/99")
@@ -402,12 +441,14 @@ async def test_tied_deliveries_with_conflicting_artifacts_are_unknown(db, world)
 
 
 # V1 review 448: coverage and the cache
+@pytest.mark.invariant
 async def test_a_member_with_an_unknown_outcome_makes_the_section_partial(db, world):
     snapshot = await _snapshot(db, world, [(10, 0, 30, 10)], closed=(11,))
     assert (snapshot.item_time.coverage, snapshot.item_time.timed) == ("partial", 1)
     assert "delivery_history_missing" in snapshot.item_time.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_read_gap_and_an_unknown_outcome_keep_both_reasons(db, world):
     """V1 revision review 115: a repository read gap no longer hides the known missing delivery history."""
     await _snapshot(db, world, [(10, 0, 30, 10)], closed=(11,))
@@ -421,6 +462,7 @@ async def test_a_read_gap_and_an_unknown_outcome_keep_both_reasons(db, world):
     assert snapshot.item_time.coverage == "partial"
 
 
+@pytest.mark.invariant
 async def test_installing_the_coverage_marker_misses_the_cache(db, world):
     snapshot = await _snapshot(db, world, [(10, 0, 30, 10)], marker=None, cached=True)
     assert snapshot.item_time.timed == 0
@@ -429,12 +471,14 @@ async def test_installing_the_coverage_marker_misses_the_cache(db, world):
 
 
 # The cutoff
+@pytest.mark.invariant
 async def test_a_merge_after_the_cutoff_is_not_counted(db, world):
     snapshot = await _snapshot(db, world, [(10, 0, 30, 10), (11, 0, 90, 10)], as_of=_m(60))
     assert (_band(snapshot, "0-100").items, snapshot.item_time.items) == (1, 1)
 
 
 # Frozen payloads
+@pytest.mark.invariant
 async def test_a_stored_v2_snapshot_without_the_section_still_reads_back_unchanged(db, world):
     snapshot = await _snapshot(db, world, [(10, 0, 30, 10)])
     old = snapshot.model_dump(mode="json")
@@ -450,6 +494,7 @@ async def test_a_stored_v2_snapshot_without_the_section_still_reads_back_unchang
     assert (await snapshots.latest(db, campaign.id)).payload == old
 
 
+@pytest.mark.invariant
 async def test_a_new_freeze_stores_the_current_version_with_the_section(db, world):
     await _snapshot(db, world, [(10, 0, 30, 10)])
     campaign = await campaigns.current(db, world.team)

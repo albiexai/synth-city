@@ -87,6 +87,7 @@ async def listed_claude(client, headers=None) -> dict:
 # ---- the agent user's version, read from the active launcher ---------------------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_agent_users_native_version_is_shown_by_default_and_names_its_user(scoped, client):
     native_install(scoped.agent, "2.1.400")
@@ -98,6 +99,7 @@ async def test_the_agent_users_native_version_is_shown_by_default_and_names_its_
         assert status["version_unknown_reason"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_controllers_own_scope_keeps_its_existing_version_and_adds_nothing(scoped, client):
     native_install(scoped.agent, "2.1.400")
@@ -119,6 +121,7 @@ async def test_a_single_user_install_keeps_the_controllers_version(scoped, clien
     assert status["version"] == CONTROLLER_VERSION and "version_user" not in status
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_switching_users_leaks_nothing_between_requests(scoped, client):
     native_install(scoped.agent, "2.1.400")
@@ -169,6 +172,7 @@ async def test_an_install_without_an_active_launcher_is_unknown(scoped, client, 
     assert status["version_user"] == AGENT and status["version_source"] is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["regular_file", "dangling", "outside_shape", "not_a_version", "path_like"])
 async def test_a_launcher_that_is_not_a_clean_active_native_install_is_unknown(scoped, client, case):
@@ -196,6 +200,7 @@ async def test_a_launcher_that_is_not_a_clean_active_native_install_is_unknown(s
     assert status["version"] is None and status["version_unknown_reason"] == UNKNOWN_TEXT
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["latest", "2.1", "v2.1.3", "../2.1.3", 2, None, ["2.1.3"]])
 async def test_a_package_version_that_is_not_a_plain_semantic_version_is_unknown(scoped, client, version):
@@ -217,6 +222,7 @@ async def test_a_wrapper_script_at_one_prefix_does_not_hide_the_real_launcher_at
     assert status["version"] == "2.1.400" and status["version_source"] == "native"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_npm_launcher_that_resolves_into_another_package_is_unknown(scoped, client):
     """The launcher must lead into the claude-code package; another package's version says nothing about it."""
@@ -303,6 +309,7 @@ async def test_an_agent_user_without_an_install_is_unknown_with_the_exact_messag
     assert UNKNOWN == UNKNOWN_TEXT
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_install_the_controller_cannot_read_is_unknown_with_the_exact_message(scoped, client):
     if os.geteuid() == 0:
@@ -321,6 +328,7 @@ async def test_an_install_the_controller_cannot_read_is_unknown_with_the_exact_m
 # ---- nothing is executed, other providers and refusals are unchanged -----------------------------------------------------------------
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_nothing_is_executed_to_find_the_agent_users_version(scoped, client):
     """The agent user's version comes from disk. The only programs the status code runs are the controller's own."""
@@ -347,6 +355,7 @@ async def test_other_providers_are_unchanged(scoped, client):
     assert others and all("version_user" not in p and p["version"] in (CONTROLLER_VERSION, None) for p in others)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/providers", "/providers/claude-code/status"])
 async def test_a_user_outside_the_allowed_list_is_refused(scoped, client, route):

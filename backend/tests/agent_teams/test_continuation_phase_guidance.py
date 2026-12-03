@@ -21,7 +21,7 @@ from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401  (fix
 DOCS = Path(__file__).resolve().parents[3] / "docs" / "api" / "agent-mail.md"
 
 
-def test_the_shared_wording_separates_temporary_diagnostics_from_changes_that_stay():
+def test_the_leader_prompt_and_docs_share_the_continuation_phase_guidance():
     assert "Temporary diagnostic changes" in PHASE_GUIDANCE and "`diagnostic`" in PHASE_GUIDANCE
     assert "`revert_diagnostic_changes`" in PHASE_GUIDANCE
     assert "stays in the PR" in PHASE_GUIDANCE and "re-adding tests or code" in PHASE_GUIDANCE
@@ -29,13 +29,20 @@ def test_the_shared_wording_separates_temporary_diagnostics_from_changes_that_st
     assert "`push_pr_head`" in PHASE_GUIDANCE and "`request_verification`" in PHASE_GUIDANCE
     assert "restoration" not in PHASE_GUIDANCE.lower()
 
-
-def test_the_leader_decision_prompt_carries_the_shared_wording():
     prompt = github_approval_service.continuation_leader_decision_nudge_prompt(
         SimpleNamespace(request_message_id=14186, work_item_id=175), SimpleNamespace(revision=3))
     assert PHASE_GUIDANCE in prompt
     assert "restoration" not in prompt.lower()
     assert "synth_city_decide_continuation" in prompt  # the rest of the prompt is unchanged
+
+    text = DOCS.read_text()
+    assert "### Continuation phases" in text
+    section = text.split("### Continuation phases", 1)[1].split("\n### ", 1)[0]
+    assert PHASE_GUIDANCE in section
+    diagnostic = [line for line in section.splitlines() if line.startswith("- **Example, `diagnostic`")]
+    implementation = [line for line in section.splitlines() if line.startswith("- **Example, `implementation`")]
+    assert len(diagnostic) == 1 and "`revert_diagnostic_changes`" in diagnostic[0]
+    assert len(implementation) == 1 and "`push_pr_head`" in implementation[0] and "`request_verification`" in implementation[0]
 
 
 @pytest.mark.asyncio
@@ -66,14 +73,3 @@ async def test_the_recovery_proposal_message_and_nudge_carry_the_shared_wording(
     for text in (message.body_markdown, nudges[0]["nudge_prompt"]):
         assert "restoration" not in text.lower()
         assert "read-only diagnosis" in text  # the rest of each text is unchanged
-
-
-def test_the_docs_describe_both_phases_with_one_example_each():
-    text = DOCS.read_text()
-    assert "### Continuation phases" in text
-    section = text.split("### Continuation phases", 1)[1].split("\n### ", 1)[0]
-    assert PHASE_GUIDANCE in section
-    diagnostic = [line for line in section.splitlines() if line.startswith("- **Example, `diagnostic`")]
-    implementation = [line for line in section.splitlines() if line.startswith("- **Example, `implementation`")]
-    assert len(diagnostic) == 1 and "`revert_diagnostic_changes`" in diagnostic[0]
-    assert len(implementation) == 1 and "`push_pr_head`" in implementation[0] and "`request_verification`" in implementation[0]

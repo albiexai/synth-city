@@ -7,37 +7,62 @@ from app.services.github_client import GithubTreeEntry
 from app.services.github_verification_service import GithubVerificationService
 
 
+@pytest.mark.invariant
 def test_directory_scope_canonicalization_keeps_the_trailing_slash():
     assert github_approval_service._canonical_paths(
         ["docs/", "README.md", "docs/", "assets/images/"]
     ) == ["README.md", "assets/images/", "docs/"]
 
 
-@pytest.mark.parametrize("path", ["/", "./", "../", "docs//", "docs/../", "docs/./", "docs/**", "/docs/", "docs\\images/"])
-def test_directory_scope_refuses_noncanonical_paths(path):
-    with pytest.raises(GithubApprovalError, match="allowed_paths_invalid"):
-        github_approval_service._canonical_paths([path])
+@pytest.mark.invariant
+def test_directory_scope_refuses_noncanonical_paths():
+    path_rows = (
+        '/',
+        './',
+        '../',
+        'docs//',
+        'docs/../',
+        'docs/./',
+        'docs/**',
+        '/docs/',
+        'docs\\images/',
+    )
+    for path in path_rows:
+        try:
+            with pytest.raises(GithubApprovalError, match="allowed_paths_invalid"):
+                github_approval_service._canonical_paths([path])
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {path=}")
+            raise
 
 
-@pytest.mark.parametrize(
-    ("path", "scope", "allowed"),
-    [
-        ("docs/index.md", "docs/", True),
-        ("docs/guide/install.md", "docs/", True),
-        ("docs/.vitepress/config.ts", "docs/", True),
-        ("new-directory/new.md", "new-directory/", True),
-        ("docs-old/index.md", "docs/", False),
-        ("docs", "docs/", False),
-        ("README.md", "docs/", False),
-        ("docs/index.md", "docs", False),
-        ("docs/index.md", "docs/index.md", True),
-        ("docs/index.md/child", "docs/index.md", False),
-    ],
-)
-def test_exact_files_and_explicit_subtrees_have_distinct_authority(path, scope, allowed):
-    assert github_approval_service.path_is_allowed(path, [scope]) is allowed
+@pytest.mark.invariant
+@pytest.mark.parametrize("rows", [
+    pytest.param((
+        ('docs/index.md', 'docs/', True),
+        ('docs/guide/install.md', 'docs/', True),
+        ('docs/.vitepress/config.ts', 'docs/', True),
+        ('new-directory/new.md', 'new-directory/', True),
+    ), id="allowed_subtree_descendants"),
+    pytest.param((
+        ('docs-old/index.md', 'docs/', False),
+        ('docs', 'docs/', False),
+        ('README.md', 'docs/', False),
+        ('docs/index.md', 'docs', False),
+    ), id="outside_or_implicit_subtree"),
+    pytest.param((('docs/index.md', 'docs/index.md', True),), id="exact_file_match"),
+    pytest.param((('docs/index.md/child', 'docs/index.md', False),), id="exact_file_descendant_denied"),
+])
+def test_exact_files_and_explicit_subtrees_have_distinct_authority(rows):
+    for path, scope, allowed in rows:
+        try:
+            assert github_approval_service.path_is_allowed(path, [scope]) is allowed
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {path=}, {scope=}, {allowed=}")
+            raise
 
 
+@pytest.mark.invariant
 def test_directory_scope_covers_additions_deletions_and_mode_changes():
     def entry(path, mode="100644", sha="a"):
         return GithubTreeEntry(path=path, mode=mode, object_type="blob", sha=sha * 40)
@@ -49,6 +74,7 @@ def test_directory_scope_covers_additions_deletions_and_mode_changes():
     assert all(github_approval_service.path_is_allowed(p, ["docs/"]) for p in changed)
 
 
+@pytest.mark.invariant
 def test_import_records_cannot_relabel_files_already_in_an_approved_directory():
     path = "docs/index.md"
     baseline = {path: GithubTreeEntry(path, "100644", "blob", "a" * 40)}

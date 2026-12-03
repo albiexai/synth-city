@@ -14,22 +14,22 @@ function view(value: ReadState<{ ok: boolean }>) {
 }
 
 describe('ReadStatus', () => {
-  it('renders nothing visible while it refreshes data that is already shown', () => {
-    const { container } = view(state({ data: { ok: true }, refreshing: true }))
+  // invariant
+  it("stays silent with existing data before and during a routine refresh", () => {
+    const { container, rerender } = view(state({ data: { ok: true }, refreshing: true }))
     expect(container.textContent).toBe('')
     expect(container.querySelector('p')).toBeNull()
+    rerender(<MemoryRouter><ReadStatus state={state({ data: { ok: true } })} /></MemoryRouter>)
+    expect(container.textContent).toBe('')
   })
 
+  // invariant
   it('renders Loading… while it reads the first data', () => {
     const { container } = view(state({ refreshing: true }))
     expect(container.textContent).toBe('Loading…')
   })
 
-  it('renders nothing when it is not refreshing', () => {
-    const { container } = view(state({ data: { ok: true } }))
-    expect(container.textContent).toBe('')
-  })
-
+  // invariant
   it('announces an error and keeps the last good data message', () => {
     const { getByRole } = view(state({
       data: { ok: true }, refreshing: true, retrying: true, error: new Error('Server error'),
@@ -38,12 +38,14 @@ describe('ReadStatus', () => {
     expect(getByRole('alert').textContent).toContain('Server error')
   })
 
+  // invariant
   it('announces an error that comes before any data', () => {
     const { getByRole, queryByText } = view(state({ error: new Error('Server error') }))
     expect(getByRole('alert').textContent).toBe('Server error')
     expect(queryByText(/out of date/)).toBeNull()
   })
 
+  // invariant
   it('names a missing thing and keeps the way back', () => {
     const error = new ApiHttpError('Not found', 404)
     const { getByRole } = render(

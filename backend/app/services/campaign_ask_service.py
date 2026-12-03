@@ -25,6 +25,7 @@ from app.models.database import (
     AgentTeamPreset,
     AgentTeamSlot,
     Campaign,
+    CampaignFinishRun,
     CampaignSnapshot,
     MailExternalActor,
     MailMessage,
@@ -54,6 +55,16 @@ ROLE_QUESTIONS = {
                  "unclear acceptance, scope drift, item size, builder or model patterns), and what would have "
                  "prevented it. Answer from the snapshot's numbers."),
 }
+LEADER_FINISH_QUESTION = (
+    "Use your own records for this campaign, including plan approvals and rejections, assignments and "
+    "reassignments, splits, scope amendments, and escalations to the Director or Supervisor. "
+    "The snapshot numbers are context.\n\n"
+    "1. Which plans did you send back, and why?\n"
+    "2. Which items did you reassign or split, and what triggered each change?\n"
+    "3. Where did you wait on the Director or Supervisor, and what decision would have removed the wait?\n"
+    "4. What one change to the charter or team setup would have saved the most time? Give the item numbers as evidence.\n\n"
+    'Cite an item number or PR number for every claim. Say "not recorded" when the evidence is missing.'
+)
 VERIFIER_WARNING = ("This request takes the verifier from review. Review is often the busiest lane. Ask a verifier "
                     "in a live campaign only when you need the answer now.")
 DEFAULT_VERIFIER_ROLES = frozenset({"verifier"})
@@ -110,8 +121,8 @@ def _requests(campaign_id: int):
     return select(MailMessage).where(
         MailMessage.kind.in_(("context_request", "message")), MailMessage.thread_root_id.is_(None),
         MailMessage.sender_type == "system", MailMessage.delivery_key.startswith(KEY_PREFIX),
-        MailMessage.payload["kind"].as_string() == "campaign_ask",
-        MailMessage.payload["campaign_id"].as_integer() == campaign_id).order_by(MailMessage.id)
+        MailMessage.indexed_payload_key("kind").as_string() == "campaign_ask",
+        MailMessage.indexed_payload_key("campaign_id").as_integer() == campaign_id).order_by(MailMessage.id)
 
 
 async def read_pinned_snapshot(db: AsyncSession, campaign_id: int, version_id: int) -> PinnedCampaignSnapshot:
@@ -257,15 +268,17 @@ def page_link(campaign_id: int, version_id: int) -> str:
     return f"/insights/retrospectives/{campaign_id}?version={version_id}"
 
 
-async def _send_ask(db, preset_id, version, role, agent_key, member, supervisor, number, director_question=None):
+async def _send_ask(db, preset_id, version, role, agent_key, member, supervisor, number, director_question=None,
+                    *, finish=False):
     campaign_id = version.campaign_id
     payload = {"kind": "campaign_ask", "campaign_id": campaign_id, "snapshot_version_id": version.id,
                "snapshot_version": version.version, "calculation_version": version.calculation_version, "role": role,
                "agent_key": agent_key, "request_token": uuid.uuid4().hex}
+    question = LEADER_FINISH_QUESTION if finish and role == "leader" else ROLE_QUESTIONS[role]
     body = (f"**Campaign {campaign_id}: a question for you ({role}).**\n\n"
             f"Snapshot version {version.id}, calculated up to {version.payload.get('as_of')}. "
             f"Page: {page_link(campaign_id, version.id)}\n\n**Key numbers**\n{_numbers(version.payload, role)}\n\n"
-            f"**Question**\n{ROLE_QUESTIONS[role]}")
+            f"**Question**\n{question}")
     if director_question:
         body += f"\n\n**The Director also asks**\n{director_question}"
     key = f"{KEY_PREFIX}{campaign_id}:{agent_key}:{number}"
@@ -273,8 +286,10 @@ async def _send_ask(db, preset_id, version, role, agent_key, member, supervisor,
     if role == "supervisor":
         # This exact payload is recognized by the bound Supervisor's inbox and reply path.
         payload["supervisor_actor_id"] = supervisor
-        row = MailMessage(kind="message", sender_type="system", audience_type="team_preset", audience_id=str(preset_id),
-                          subject=subject, body_markdown=body, payload=payload, delivery_key=key)
+        row = MailMessage(kind="context_request" if finish else "message", sender_type="system",
+                          audience_type="team_preset", audience_id=str(preset_id),
+                          subject=subject, body_markdown=body, payload=payload, delivery_key=key,
+                          request_status="pending" if finish else None)
         async with db.begin_nested():
             db.add(row)
             await db.flush()
@@ -314,7 +329,7 @@ async def send_finish_batch(db, preset_id: int, version: CampaignSnapshot) -> tu
             if await _unanswered(db, root):
                 root.request_status = "superseded"
         number = max((_key_number(root) for root in prior), default=0) + 1
-        request_ids.append(await _send_ask(db, preset_id, version, role, key, member, supervisor, number))
+        request_ids.append(await _send_ask(db, preset_id, version, role, key, member, supervisor, number, finish=True))
         if member is not None:
             recipients.add(member)
     return request_ids, recipients
@@ -344,12 +359,10 @@ async def finish_views(db, request_ids: list[int]) -> list[dict]:
         if root is None:
             continue
         payload = root.payload
-        if payload["role"] == "supervisor":
-            agent = await db.get(MailExternalActor, payload["supervisor_actor_id"])
-        else:
-            agent = await db.get(MailTeamMember, root.recipient_member_id)
-        views.append({"role": payload["role"], "name": agent.display_name if agent is not None else payload["agent_key"],
-                      "answered": _valid_reply(root, await _thread(db, root)) is not None})
+        answered = _valid_reply(root, await _thread(db, root)) is not None
+        status = "superseded" if root.request_status == "superseded" else "answered" if answered else "pending"
+        # #1659 (DUP-07): the agent_key names the recipient member or the supervisor actor, as _label reads it
+        views.append({"role": payload["role"], "name": await _label(db, payload), "answered": answered, "status": status})
     return views
 
 
@@ -377,8 +390,8 @@ async def frozen_lesson_mail(db, version: CampaignSnapshot, request_ids: list[in
         select(MailMessage).where(
             MailMessage.thread_root_id.in_(list(roots)), MailMessage.sender_type == "system",
             MailMessage.delivery_key.startswith(LESSON_KEY_PREFIX), MailMessage.created_at <= cutoff,
-            MailMessage.payload["kind"].as_string() == "campaign_ask_lesson",
-            MailMessage.payload["campaign_id"].as_integer() == version.campaign_id,
+            MailMessage.indexed_payload_key("kind").as_string() == "campaign_ask_lesson",
+            MailMessage.indexed_payload_key("campaign_id").as_integer() == version.campaign_id,
         ).order_by(MailMessage.id))
     suggestions = [snapshots.FrozenLessonSuggestion(id=lesson.id, text=lesson.body_markdown) for lesson in lessons]
     return suggestions, views
@@ -433,10 +446,10 @@ async def create_ask(db, campaign: Campaign, *, role: str, member_id: int | None
 
 
 async def list_asks(db, campaign: Campaign, client=None, *, cache_membership: bool = False) -> list[CampaignAskView]:
-    """Read asks and their replies from Mail. Polls can reuse a recent GitHub membership observation."""
+    """Read every ask of the campaign and its reply from Mail, the ones that the finish or the freeze closed too (#1575).
+    Polls can reuse a recent GitHub membership observation."""
     requests = (await db.scalars(_requests(campaign.id))).all()
-    return await _views(db, campaign, [root for root in requests if root.request_status != "superseded"], client,
-                        cache_membership=cache_membership)
+    return await _views(db, campaign, list(requests), client, cache_membership=cache_membership)
 
 
 async def _views(db, campaign: Campaign, requests: list[MailMessage], client=None, *,
@@ -445,6 +458,9 @@ async def _views(db, campaign: Campaign, requests: list[MailMessage], client=Non
         await snapshots.current_version(db, campaign, client, cache_membership=cache_membership)
         if requests else (None, None))
     views = []
+    # The finish requests are the ones that the campaign's finish run lists. An ask made before the finish has no such mark.
+    run = await db.get(CampaignFinishRun, campaign.id) if requests else None
+    finish_ids = set(run.request_ids) if run is not None else set()
     for request in requests:
         payload = request.payload
         thread = await _thread(db, request)
@@ -461,7 +477,9 @@ async def _views(db, campaign: Campaign, requests: list[MailMessage], client=Non
         views.append(CampaignAskView(
             id=request.id, campaign_id=campaign.id, role=payload["role"], agent_key=payload["agent_key"],
             agent_label=payload["agent_key"] if referenced is None else await _label(db, payload),
-            status="answered" if reply is not None else "open", director_question=question,
+            status="superseded" if request.request_status == "superseded" else "answered" if reply is not None else "open",
+            kind="finish" if request.id in finish_ids else "director", role_question=_role_question(request.body_markdown),
+            director_question=question,
             created_at=request.created_at, referenced_version_id=payload["snapshot_version_id"],
             page_link=page_link(campaign.id, payload["snapshot_version_id"]),
             referenced_version=payload["snapshot_version"], calculation_version=payload["calculation_version"],
@@ -475,6 +493,14 @@ async def _views(db, campaign: Campaign, requests: list[MailMessage], client=Non
                 id=lesson.id, text=lesson.body_markdown, created_at=lesson.created_at,
                 snapshot_version_id=payload["snapshot_version_id"])))
     return views
+
+
+def _role_question(body: str) -> str | None:
+    """The standard question that the request stored, and nothing else of its body (#1575). The Director's own text is
+    appended after it, so the first heading is the standard one. An older body without the heading gives None."""
+    _, found, rest = body.partition("**Question**\n")
+    question = rest.partition("\n\n**The Director also asks**\n")[0].strip() if found else ""
+    return question or None
 
 
 async def _label(db, payload: dict) -> str:
@@ -511,5 +537,6 @@ async def record_lesson(db, campaign: Campaign, request_id: int, *, text: str, a
     except IntegrityError:
         await db.rollback()
         raise AskError("campaign_ask_lesson_recorded", "A lesson is already recorded for this ask.") from None
-    return next(view for view in await list_asks(db, campaign, client) if view.id == request_id)
+    # #1659 (SIMP-05): only this ask's view, from the row as committed; the request loaded before the commit is expired
+    return (await _views(db, campaign, [await db.get(MailMessage, request_id)], client))[0]
 

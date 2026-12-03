@@ -81,9 +81,14 @@ def _valid_evidence(scope: TeamGithubScope, item: GithubWorkItem, evidence_url) 
 
 
 async def record_head_review(db, item: GithubWorkItem, *, dispatch_nonce, head_sha, reviewer_member_id, verdict,
-                             summary, evidence_url, actor=None) -> GithubHeadReview:
+                             summary, evidence_url, actor=None, cause=None, corrections=None) -> GithubHeadReview:
+    from app.services.github_review_causes import (
+        attach_review_corrections, snapshot_review_causes, validate_review_cause_request,
+    )
+
     if verdict not in VERDICTS or not isinstance(summary, str) or not summary.strip():
         raise GithubApprovalError("structured_review_required", status_code=400)
+    validate_review_cause_request(verdict, cause, corrections)
     if (item.dispatch_nonce != dispatch_nonce or item.pr_number is None or not isinstance(head_sha, str)
             or not re.fullmatch(r"[0-9a-f]{40}", head_sha)):
         raise GithubApprovalError("stale_revision_review")
@@ -113,19 +118,35 @@ async def record_head_review(db, item: GithubWorkItem, *, dispatch_nonce, head_s
              GithubHeadReview.pr_number == item.pr_number, GithubHeadReview.head_sha == head_sha,
              GithubHeadReview.status == "active")
     active = list((await db.scalars(select(GithubHeadReview).where(*where).order_by(GithubHeadReview.id))).all())
-    for row in active:
-        if (row.reviewer_member_id == reviewer_member_id and row.verdict == verdict
-                and row.summary == summary.strip() and row.evidence_url == evidence_url):
-            return row
+    replayed = next((row for row in active if row.reviewer_member_id == reviewer_member_id and row.verdict == verdict
+                     and row.summary == summary.strip() and row.evidence_url == evidence_url and row.cause == cause), None)
+    if replayed is not None and not corrections:
+        return replayed
     now = datetime.utcnow()
-    await db.execute(update(GithubHeadReview).where(*where).values(status="superseded", ended_at=now)
-                     .execution_options(synchronize_session=False))
+    if replayed is None:
+        await db.execute(update(GithubHeadReview).where(*where).values(status="superseded", ended_at=now)
+                         .execution_options(synchronize_session=False))
+    else:
+        claimed = await db.execute(update(GithubHeadReview).where(*where, GithubHeadReview.id == replayed.id)
+                                   .values(status=GithubHeadReview.status).execution_options(synchronize_session=False))
+        if claimed.rowcount != 1:
+            await db.rollback()
+            raise GithubApprovalError("stale_revision_review")
     if await current_reviewer(db, scope, item, reviewer_member_id) is None:
         await db.rollback()
         raise GithubApprovalError("current_independent_reviewer_required", status_code=403)
+    try:
+        cause_options = await snapshot_review_causes(db, scope, verdict, cause)
+        await attach_review_corrections(db, item, head_sha, corrections)
+    except GithubApprovalError:
+        await db.rollback()
+        raise
+    if replayed is not None:
+        await db.commit()
+        return replayed
     fact = GithubHeadReview(work_item_id=item.id, dispatch_nonce=dispatch_nonce, pr_number=item.pr_number,
         head_sha=head_sha, scope_revision=item.active_scope_revision or 0, reviewer_member_id=reviewer_member_id,
-        verdict=verdict, summary=summary.strip(), evidence_url=evidence_url)
+        verdict=verdict, summary=summary.strip(), evidence_url=evidence_url, cause=cause, cause_options=cause_options)
     db.add(fact)
     item.status_note = (f"Reviewer accepted head {_short(head_sha)}; merge gates still apply." if verdict == "accepted"
                         else f"Reviewer requires changes at head {_short(head_sha)}.")

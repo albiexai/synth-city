@@ -1,13 +1,17 @@
 """#1239 part 1: decision waits for plan approvals and continuation decisions."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
+import httpx
 import pytest
 from sqlalchemy import select, text
 
 from app.api.v1 import agent_mail
 from app.config import settings
+from app.database import get_db
+from app.main import app
 from app.models.database import (
     FactoryAuditEvent, GithubApprovalRequest, GithubAttemptScopeRevision, GithubWorkItem, GithubWorkspace,
     MailAgentSession,
@@ -24,7 +28,28 @@ from tests.agent_mail.test_api import (  # noqa: F401  (fixtures of the Mail API
     _stub_continuation_github, client,
 )
 
+from tests.agent_teams.test_github_verification_service import _database as _test_database
+
 pytestmark = pytest.mark.asyncio
+
+
+@asynccontextmanager
+async def _mail_client(db, monkeypatch):
+    monkeypatch.setattr(settings, "operator_token", "test-director-key")
+
+    async def override():
+        yield db
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield client
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
 
 
 async def _events(db, kind=None):
@@ -72,25 +97,32 @@ async def test_a_plan_approval_request_starts_one_wait_on_the_leader(db):
     assert start.actor_member_id == members[1].id
 
 
-@pytest.mark.parametrize("decision", ["approved", "rejected"])
-async def test_a_plan_decision_ends_the_wait_answered_by_the_leader(db, monkeypatch, decision):
-    monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: True)
-    item, members, request = await _initial(db, delivered=True)
-    await github_approval_service.decide(
-        db, item, authenticated_leader_member_id=members[0].id, decision=decision, reason="checked",
-        request_id=request.id)
-    await github_approval_service.decide(  # a replay adds nothing
-        db, item, authenticated_leader_member_id=members[0].id, decision=decision, reason="checked",
-        request_id=request.id)
-    start, end = await _events(db)
-    await db.refresh(request)
-    assert end.event_kind == waits.ENDED and end.request_id == request.id
-    assert end.after_values == {"wait_request_id": request.id, "wait_outcome": decision,
-                                "answered_by_member_id": members[0].id}
-    assert end.fact_time == request.decided_at and end.actor_member_id == members[0].id
-    assert end.item_context_key == start.item_context_key
+async def test_a_plan_decision_ends_the_wait_answered_by_the_leader():
+    cases = (
+        'approved',
+        'rejected',
+    )
+    for decision in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _test_database() as db:
+                monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: True)
+                item, members, request = await _initial(db, delivered=True)
+                await github_approval_service.decide(
+                    db, item, authenticated_leader_member_id=members[0].id, decision=decision, reason="checked",
+                    request_id=request.id)
+                await github_approval_service.decide(  # a replay adds nothing
+                    db, item, authenticated_leader_member_id=members[0].id, decision=decision, reason="checked",
+                    request_id=request.id)
+                start, end = await _events(db)
+                await db.refresh(request)
+                assert end.event_kind == waits.ENDED and end.request_id == request.id
+                assert end.after_values == {"wait_request_id": request.id, "wait_outcome": decision,
+                                            "answered_by_member_id": members[0].id}
+                assert end.fact_time == request.decided_at and end.actor_member_id == members[0].id
+                assert end.item_context_key == start.item_context_key
 
 
+@pytest.mark.invariant
 async def test_a_new_round_supersedes_and_ends_the_earlier_wait_unattributed(db):
     item, members, first = await _initial(db)
     item.approval_round_count += 1
@@ -129,36 +161,52 @@ async def _end_stopped(db, item, members, request):
     await db.commit()
 
 
-@pytest.mark.parametrize(("end", "outcome"), [
-    (_timeout, "superseded"), (_owner_cancel, "cancelled"), (_recovery_cancel, "cancelled"),
-    (_end_stopped, "superseded")])
-async def test_a_plan_request_ended_without_a_decision_ends_its_wait_unattributed(db, end, outcome):
-    item, members, request = await _initial(db)
-    await end(db, item, members, request)
-    await end(db, item, members, request) if end is _end_stopped else None  # a repeat adds nothing
-    (_start, ended) = await _events(db)
-    await db.refresh(request)
-    assert ended.after_values == {"wait_request_id": request.id, "wait_outcome": outcome,
-                                  "answered_by_member_id": None}
-    assert ended.actor_member_id is None and ended.fact_time == request.superseded_at
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        (_timeout, 'superseded'),
+        (_end_stopped, 'superseded'),
+    ), id="superseded"),
+    pytest.param((
+        (_owner_cancel, 'cancelled'),
+        (_recovery_cancel, 'cancelled'),
+    ), id="cancelled"),
+])
+async def test_a_plan_request_ended_without_a_decision_ends_its_wait_unattributed(cases):
+    for end, outcome in cases:
+        async with _test_database() as db:
+            item, members, request = await _initial(db)
+            await end(db, item, members, request)
+            await end(db, item, members, request) if end is _end_stopped else None  # a repeat adds nothing
+            (_start, ended) = await _events(db)
+            await db.refresh(request)
+            assert ended.after_values == {"wait_request_id": request.id, "wait_outcome": outcome,
+                                          "answered_by_member_id": None}
+            assert ended.actor_member_id is None and ended.fact_time == request.superseded_at
 
 
 # Continuation decisions
-@pytest.mark.parametrize("decision", ["approved", "rejected"])
-async def test_a_continuation_request_and_its_decision_are_one_wait(db, client, monkeypatch, decision):
-    item, members, tokens, request = await _continuation(db, client, monkeypatch)
-    body = {"approval_request_id": request.id, "work_item_id": item.id, "dispatch_nonce": item.dispatch_nonce,
-            "decision": decision, "reason": "checked"}
-    for _ in range(2):
-        decided = await client.post("/api/v1/agent-mail/continuation-decisions",
-                                    headers={"X-Synth-City-Session-Token": tokens[0]}, json=body)
-        assert decided.status_code == 200, decided.text
-    start, end = await _events(db)
-    await db.refresh(request)
-    assert start.after_values["request_kind"] == "continuation" and start.request_id == request.id
-    assert end.after_values == {"wait_request_id": request.id, "wait_outcome": decision,
-                                "answered_by_member_id": members[0].id}
-    assert end.fact_time == request.decided_at
+async def test_a_continuation_request_and_its_decision_are_one_wait():
+    cases = (
+        'approved',
+        'rejected',
+    )
+    for decision in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _test_database() as db, _mail_client(db, monkeypatch) as client:
+                item, members, tokens, request = await _continuation(db, client, monkeypatch)
+                body = {"approval_request_id": request.id, "work_item_id": item.id, "dispatch_nonce": item.dispatch_nonce,
+                        "decision": decision, "reason": "checked"}
+                for _ in range(2):
+                    decided = await client.post("/api/v1/agent-mail/continuation-decisions",
+                                                headers={"X-Synth-City-Session-Token": tokens[0]}, json=body)
+                    assert decided.status_code == 200, decided.text
+                start, end = await _events(db)
+                await db.refresh(request)
+                assert start.after_values["request_kind"] == "continuation" and start.request_id == request.id
+                assert end.after_values == {"wait_request_id": request.id, "wait_outcome": decision,
+                                            "answered_by_member_id": members[0].id}
+                assert end.fact_time == request.decided_at
 
 
 async def test_an_expired_continuation_ends_the_wait(db, client, monkeypatch):
@@ -210,6 +258,7 @@ async def test_an_ended_wait_is_not_listed(db, monkeypatch):
     assert await waits.unended_decision_waits(db, now=datetime.utcnow()) == []
 
 
+@pytest.mark.invariant
 async def test_a_request_reusing_a_deleted_items_id_does_not_end_the_old_wait(db):
     """V1 on 0329759d: a scope amendment (no start in part 1) reusing the id must not close the old wait."""
     item, members, request = await _initial(db)
@@ -245,6 +294,7 @@ async def test_a_request_reusing_a_deleted_items_id_does_not_end_the_old_wait(db
     assert (wait.request_id, wait.state, wait.reason) == (request.id, "unknown", "work item deleted")
 
 
+@pytest.mark.invariant
 async def test_a_wait_ends_once_whatever_ends_it_later(db):
     _item, members, request = await _initial(db)
     await waits.record_wait_ended(db, [request.id], outcome="approved", source="test", answered_by_member_id=members[0].id)
@@ -266,6 +316,7 @@ async def test_a_request_without_a_start_gets_no_end(db):
     assert await _events(db) == []
 
 
+@pytest.mark.invariant
 async def test_a_rolled_back_request_leaves_no_wait(db):
     item, members, _tokens = await _dispatch_approval_fixture(db)
     await github_approval_service.create_initial_request(
@@ -274,6 +325,7 @@ async def test_a_rolled_back_request_leaves_no_wait(db):
     assert await _events(db) == []
 
 
+@pytest.mark.invariant
 async def test_the_delivery_metrics_do_not_change(db):
     window = {"window_start": datetime.utcnow() - timedelta(hours=1), "window_end": datetime.utcnow() + timedelta(hours=1)}
     await _initial(db)
@@ -289,6 +341,7 @@ async def test_the_delivery_metrics_do_not_change(db):
     assert await values() == with_waits
 
 
+@pytest.mark.invariant
 async def test_a_request_id_reused_by_a_later_item_is_another_wait(db):
     item, members, request = await _initial(db)
     await db.execute(text("DELETE FROM github_approval_requests"))

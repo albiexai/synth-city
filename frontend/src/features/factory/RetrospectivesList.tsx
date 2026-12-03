@@ -1,8 +1,12 @@
 import { Link, useSearchParams } from 'react-router-dom'
-import { formatServerTime } from '@/lib/serverTime'
+import { formatServerTime, parseServerTime } from '@/lib/serverTime'
 import type { CampaignListResponse, CampaignMeasure, CampaignRepositoryCount, CampaignRow } from '@/types/factory'
 import { RelativeTime } from './components/RelativeTime'
 import { ReadStatus } from './components/ReadStatus'
+import { CampaignAdjustStart } from './components/campaign/CampaignAdjustStart'
+import { CampaignStart } from './components/campaign/CampaignStart'
+import { CAMPAIGN_STATUS } from './components/campaign/campaignFormat'
+import { reasonText, reasonsText, Unknown } from './components/campaign/campaignReasons'
 import { anchor } from './components/styles'
 import { useFactoryFilters, type FilterOption } from './filterOptions'
 import { useObservations } from './reads'
@@ -10,31 +14,11 @@ import { useState } from 'react'
 
 const STATUSES = [['all', 'Live and finished'], ['live', 'Live'], ['finished', 'Finished']] as const
 const GROUPS = [['team', 'Team'], ['repository', 'Repository'], ['none', 'No grouping']] as const
+const RECORDING_DATE: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }
 const select = 'h-9 max-w-64 rounded-md border bg-background px-2'
-
-// What the server's reason codes mean to a person. Unknown is never shown as zero.
-const REASONS: Record<string, string> = {
-  not_read_yet: 'not read yet',
-  no_snapshot: 'no snapshot recorded',
-  before_recording: 'ran before recording began',
-  snapshot_without_repository_counts: 'the snapshot has no repository counts',
-  incomplete_read: 'could not be read',
-  repository_added_after_snapshot: 'added after the last count',
-  no_repositories_watched: 'the team watched no repositories',
-  membership_read_after_cutoff: 'read after the cutoff',
-  departure_after_cutoff: 'a departure after the cutoff',
-  delivery_after_cutoff: 'a delivery after the cutoff',
-  delivery_history_missing: 'delivery history missing',
-  delivery_identity_unknown: 'delivery identity unknown',
-}
-const reasonText = (reason: string | null) => (reason ? REASONS[reason] ?? reason.replaceAll('_', ' ') : 'not recorded')
 
 /** A repository once, whatever the spelling of its owner and name (GitHub names are not case-sensitive). */
 const once = (items: CampaignRepositoryCount[]) => [...new Map(items.map((item) => [item.repo.toLowerCase(), item])).values()]
-
-function Unknown({ reason }: { reason: string | null }) {
-  return <span className="text-muted-foreground"><em>unknown</em> · {reasonText(reason)}</span>
-}
 
 function Choice({ label, value, options, onChange }: {
   label: string
@@ -60,10 +44,13 @@ function nameOf(selector: string) {
   return at < 0 ? { kind: 'selector', name: selector } : { kind: selector.slice(0, at), name: selector.slice(at + 1) }
 }
 
+/** The reasons of a measure: its list, else its single reason, else none. */
+const measureReasons = (measure: CampaignMeasure) => (measure.reasons?.length ? measure.reasons : measure.reason ? [measure.reason] : [])
+
 /** What a measure adds to its value: a partial number says how many outcomes are unknown and why. An unknown one says why. */
 function Note({ label, measure }: { label: string; measure: CampaignMeasure }) {
   const unknown = measure.unknown_count ?? 0
-  const reasons = measure.reasons?.length ? measure.reasons.map(reasonText).join(', ') : reasonText(measure.reason)
+  const reasons = reasonsText(measureReasons(measure))
   if (measure.value === null) return <span className="block text-xs text-muted-foreground">{label}: unknown · {reasons}{unknown > 0 ? ` · ${unknown} unknown` : ''}</span>
   if (measure.coverage !== 'partial' && unknown === 0) return null
   return <span className="block text-xs text-muted-foreground">{label}: partial{unknown > 0 ? ` · ${unknown} unknown` : ''}{measure.reasons?.length ? ` · ${reasons}` : ''}</span>
@@ -76,7 +63,7 @@ function Merged({ merged, scope }: { merged: CampaignMeasure; scope: CampaignMea
     && (merged.unknown_count ?? 0) === (scope.unknown_count ?? 0) && merged.reasons?.join() === scope.reasons?.join()
   if (same) {
     // One line, with everything that the two measures share: all reasons, the coverage and the unknown count.
-    const shared = [merged.reasons?.length ? merged.reasons.map(reasonText).join(', ') : reasonText(merged.reason),
+    const shared = [reasonsText(measureReasons(merged)),
       merged.coverage === 'partial' ? 'partial' : null, (merged.unknown_count ?? 0) > 0 ? `${merged.unknown_count} unknown` : null]
     return <span className="text-muted-foreground"><em>unknown</em> · {shared.filter(Boolean).join(' · ')}</span>
   }
@@ -88,12 +75,12 @@ function Repositories({ row }: { row: CampaignRow }) {
     <>
       {row.repositories.length === 0 ? (row.repositories_unknown_reason === 'no_repositories_watched'
         ? <span className="text-muted-foreground">None · {reasonText('no_repositories_watched')}</span>
-        : <Unknown reason={row.repositories_unknown_reason} />) : (
+        : <Unknown reasons={row.repositories_unknown_reason ? [row.repositories_unknown_reason] : []} />) : (
         <ul>
           {once(row.repositories).map((item) => (
             <li key={item.repo} className="break-words">
               {item.repo} (
-              {item.issues === null ? <Unknown reason={item.reason} /> : item.issues}
+              {item.issues === null ? <Unknown reasons={item.reason ? [item.reason] : []} /> : item.issues}
               )
             </li>
           ))}
@@ -112,7 +99,7 @@ function Repositories({ row }: { row: CampaignRow }) {
 
 const CELL = 'px-3 py-2 align-top max-md:block max-md:before:block max-md:before:text-xs max-md:before:text-muted-foreground max-md:before:content-[attr(data-l)] md:table-cell'
 
-function CampaignLine({ row, scopeId }: { row: CampaignRow; scopeId: string | null }) {
+function CampaignLine({ row, scopeId, onChanged }: { row: CampaignRow; scopeId: string | null; onChanged: () => void }) {
   const { kind, name } = nameOf(row.selector)
   const live = row.status !== 'finished'
   return (
@@ -122,10 +109,13 @@ function CampaignLine({ row, scopeId }: { row: CampaignRow; scopeId: string | nu
         <span className="block text-xs text-muted-foreground">
           {kind} · {live ? 'started' : 'finished'} {formatServerTime(live ? row.started_at : row.finished_at ?? row.started_at, { dateStyle: 'medium' })}
         </span>
+        {row.status === 'active' && row.team && (
+          <span className="mt-1 block"><CampaignAdjustStart teamId={row.team.id} startedAt={row.started_at} onChanged={onChanged} /></span>
+        )}
       </th>
       <td className={CELL} data-l="Status">
         <span className={`rounded border px-2 text-xs font-medium ${live ? 'border-primary/60 text-primary' : 'border-border text-muted-foreground'}`}>
-          {row.status === 'active' ? 'Live' : row.status === 'finishing' ? 'Finishing' : 'Finished'}
+          {CAMPAIGN_STATUS[row.status]}
         </span>
       </td>
       <td className={`${CELL} md:text-right`} data-l="Merged / in scope"><Merged merged={row.merged} scope={row.in_scope} /></td>
@@ -156,7 +146,7 @@ function Summary({ data, shown, filtered }: { data: CampaignListResponse; shown:
   const parts = [
     `${data.total} ${data.total === 1 ? 'campaign' : 'campaigns'}`,
     `${data.counts.live} live`,
-    `${data.counts.finished} finished${data.finished_before_recording > 0 ? ` (${data.finished_before_recording} before recording began in 4.4)` : ''}`,
+    `${data.counts.finished} finished${data.finished_before_recording > 0 ? ` (${data.finished_before_recording} before recording began${data.recording_began_at ? ` on ${parseServerTime(data.recording_began_at).toLocaleDateString('en-GB', RECORDING_DATE)}` : ''})` : ''}`,
   ]
   return (
     <div role="status" className="space-y-1 text-sm text-muted-foreground">
@@ -190,6 +180,8 @@ export function RetrospectivesList() {
   const first = reads.states[0]
   const last = reads.states.at(-1)
   const data = first?.data ?? null
+  const teamId = params.get('team_id')
+  const startableTeams = data?.startable_teams?.filter((team) => !teamId || String(team.id) === teamId) ?? []
   const seen = new Set<number>()
   const campaigns = reads.states.flatMap((state) => state.data?.campaigns ?? []).filter((row) => !seen.has(row.id) && seen.add(row.id))
   const next = last?.data?.has_more ? last.data.next_cursor : null
@@ -213,6 +205,8 @@ export function RetrospectivesList() {
         <Choice label="Status" value={status} onChange={(value) => update({ status: value })} options={STATUSES} />
         <Choice label="Group by" value={group} onChange={(value) => update({ group: value })} options={GROUPS} />
       </form>
+      <CampaignStart teams={startableTeams} onRefresh={() => void reads.refresh()}
+        onStarted={(id) => update({ team_id: String(id), scope_id: '', status: 'live' })} />
       {reads.states.map((state, index) => <ReadStatus key={index} state={state} />)}
       {data && <Summary data={data} shown={campaigns.length} filtered={filtered} />}
       {data && campaigns.length === 0 && (
@@ -237,7 +231,7 @@ export function RetrospectivesList() {
                 {heading && (
                   <tr className="border-t bg-muted/50"><th colSpan={4} scope="colgroup" className="px-3 py-2 text-left font-semibold">{heading}</th></tr>
                 )}
-                {rows.map((row) => <CampaignLine key={row.id} row={row} scopeId={params.get('scope_id')} />)}
+                {rows.map((row) => <CampaignLine key={row.id} row={row} scopeId={params.get('scope_id')} onChanged={() => void reads.refresh()} />)}
               </tbody>
             ))}
           </table>

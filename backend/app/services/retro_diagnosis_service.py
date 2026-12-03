@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel
 
 from app.services.github_check_observation import ACTIONS_APP_ID
+from app.services.retro_ci_status import STATUS_SOURCE, status_actor
 
 if TYPE_CHECKING:
     from app.services.retro_bottleneck_service import (
@@ -292,5 +293,8 @@ def _flaky_check(stage: BottleneckStage, window: Window, check_outcomes: list | 
 
 def _check_actor(row) -> str:
     """The collector's actor for a required check: repository, recorded app and name (#1418)."""
+    sample = getattr(row, "median_seconds", None) or getattr(row, "reruns", None)
+    if getattr(sample, "source", None) == STATUS_SOURCE:
+        return status_actor(row.repository, row.check_name)
     app = f"[{row.app_slug}]" if row.app_slug else ""
     return f"{row.repository}{app}:{row.check_name}"

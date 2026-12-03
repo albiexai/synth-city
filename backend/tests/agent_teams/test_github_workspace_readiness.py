@@ -9,10 +9,10 @@ from app.database import _run_sqlite_compat_migrations
 from app.models.database import AgentTeamPreset, GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.services.github_workspace_readiness import explain_workspace_wait, read_workspace_readiness
 from app.services.github_workspace_service import github_workspace_service
+from tests.agent_teams.test_github_workspace_service import _workspace_database
 
 
-@pytest_asyncio.fixture
-async def workspace_scope(db, tmp_path):
+async def _seed_workspace_scope(db, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     preset = AgentTeamPreset(name="Workspace readiness", created_by="test")
@@ -24,31 +24,110 @@ async def workspace_scope(db, tmp_path):
     return scope
 
 
+@pytest_asyncio.fixture
+async def workspace_scope(db, tmp_path):
+    return await _seed_workspace_scope(db, tmp_path)
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("case", "state", "reason", "wait_reason"),
-    [
-        ("linked", "free", None, "no_free_workspace"),
-        ("primary", "blocked", "workspace_primary", "no_free_workspace"),
-        ("disabled", "blocked", "workspace_disabled", "no_free_workspace"),
-        ("not-dispatchable", "blocked", "workspace_not_dispatchable", "no_free_workspace"),
-        ("missing", "missing", "workspace_missing", "workspace_missing"),
-        ("mismatch", "blocked", "repository_identity_mismatch", "repository_identity_mismatch"),
-        ("standalone", "blocked", "repository_identity_mismatch", "repository_identity_mismatch"),
-        ("linked-path", "blocked", "repository_identity_mismatch", "repository_identity_mismatch"),
-        ("file-path", "blocked", "repository_identity_mismatch", "repository_identity_mismatch"),
-        ("scope-checkout-path", "blocked", "repository_identity_mismatch", "repository_identity_mismatch"),
-        ("scope-top-level-elsewhere", "blocked", "repository_identity_mismatch", "repository_identity_mismatch"),
-        ("main-checkout", "blocked", "repository_identity_mismatch", "repository_identity_mismatch"),
-        ("worktree-top-level-elsewhere", "blocked", "repository_identity_mismatch", "repository_identity_mismatch"),
-        ("unreadable-worktree", "blocked", "workspace_identity_unavailable", "workspace_identity_unavailable"),
-        ("unreadable-repo", "blocked", "repository_identity_unavailable", "repository_identity_unavailable"),
-        ("provision-pending", "blocked", "workspace_provision_incomplete", "workspace_provision_incomplete"),
-        ("provision-failed", "blocked", "workspace_provision_incomplete", "workspace_provision_incomplete"),
-        ("preparation-failed", "blocked", "workspace_preparation_failed", "workspace_preparation_failed"),
-    ],
-)
-async def test_workspace_readiness_cases(
+async def test_workspace_readiness_dispatch_eligibility(tmp_path_factory):
+    for case, state, reason, wait_reason in (
+        ('linked', 'free', None, 'no_free_workspace'),
+        ('primary', 'blocked', 'workspace_primary', 'no_free_workspace'),
+        ('disabled', 'blocked', 'workspace_disabled', 'no_free_workspace'),
+        ('not-dispatchable', 'blocked', 'workspace_not_dispatchable', 'no_free_workspace'),
+    ):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _workspace_database() as db:
+                workspace_scope = await _seed_workspace_scope(db, tmp_path)
+                await _assert_workspace_readiness_cases(
+                    db, tmp_path, monkeypatch, workspace_scope, case, state, reason, wait_reason,
+                )
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_workspace_readiness_missing_checkout(tmp_path_factory):
+    case, state, reason, wait_reason = ('missing', 'missing', 'workspace_missing', 'workspace_missing')
+    tmp_path = tmp_path_factory.mktemp("case")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _workspace_database() as db:
+            workspace_scope = await _seed_workspace_scope(db, tmp_path)
+            await _assert_workspace_readiness_cases(
+                db, tmp_path, monkeypatch, workspace_scope, case, state, reason, wait_reason,
+            )
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_workspace_readiness_repository_identity_mismatch(tmp_path_factory):
+    for case, state, reason, wait_reason in (
+        ('mismatch', 'blocked', 'repository_identity_mismatch', 'repository_identity_mismatch'),
+        ('standalone', 'blocked', 'repository_identity_mismatch', 'repository_identity_mismatch'),
+        ('linked-path', 'blocked', 'repository_identity_mismatch', 'repository_identity_mismatch'),
+        ('file-path', 'blocked', 'repository_identity_mismatch', 'repository_identity_mismatch'),
+        ('scope-checkout-path', 'blocked', 'repository_identity_mismatch', 'repository_identity_mismatch'),
+        ('scope-top-level-elsewhere', 'blocked', 'repository_identity_mismatch', 'repository_identity_mismatch'),
+        ('main-checkout', 'blocked', 'repository_identity_mismatch', 'repository_identity_mismatch'),
+        ('worktree-top-level-elsewhere', 'blocked', 'repository_identity_mismatch', 'repository_identity_mismatch'),
+    ):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _workspace_database() as db:
+                workspace_scope = await _seed_workspace_scope(db, tmp_path)
+                await _assert_workspace_readiness_cases(
+                    db, tmp_path, monkeypatch, workspace_scope, case, state, reason, wait_reason,
+                )
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_workspace_readiness_identity_unavailable(tmp_path_factory):
+    for case, state, reason, wait_reason in (
+        ('unreadable-worktree', 'blocked', 'workspace_identity_unavailable', 'workspace_identity_unavailable'),
+        ('unreadable-repo', 'blocked', 'repository_identity_unavailable', 'repository_identity_unavailable'),
+    ):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _workspace_database() as db:
+                workspace_scope = await _seed_workspace_scope(db, tmp_path)
+                await _assert_workspace_readiness_cases(
+                    db, tmp_path, monkeypatch, workspace_scope, case, state, reason, wait_reason,
+                )
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_workspace_readiness_incomplete_provisioning(tmp_path_factory):
+    for case, state, reason, wait_reason in (
+        ('provision-pending', 'blocked', 'workspace_provision_incomplete', 'workspace_provision_incomplete'),
+        ('provision-failed', 'blocked', 'workspace_provision_incomplete', 'workspace_provision_incomplete'),
+    ):
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _workspace_database() as db:
+                workspace_scope = await _seed_workspace_scope(db, tmp_path)
+                await _assert_workspace_readiness_cases(
+                    db, tmp_path, monkeypatch, workspace_scope, case, state, reason, wait_reason,
+                )
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_workspace_readiness_failed_preparation(tmp_path_factory):
+    case, state, reason, wait_reason = ('preparation-failed', 'blocked', 'workspace_preparation_failed', 'workspace_preparation_failed')
+    tmp_path = tmp_path_factory.mktemp("case")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        async with _workspace_database() as db:
+            workspace_scope = await _seed_workspace_scope(db, tmp_path)
+            await _assert_workspace_readiness_cases(
+                db, tmp_path, monkeypatch, workspace_scope, case, state, reason, wait_reason,
+            )
+
+
+async def _assert_workspace_readiness_cases(
     db, tmp_path, monkeypatch, workspace_scope, case, state, reason, wait_reason,
 ):
     scope = workspace_scope
@@ -110,6 +189,7 @@ async def test_workspace_readiness_cases(
     assert await explain_workspace_wait(db, scope) == wait_reason
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_workspace_wait_reason_migration_preserves_waiting_item(db, workspace_scope):
     item = GithubWorkItem(

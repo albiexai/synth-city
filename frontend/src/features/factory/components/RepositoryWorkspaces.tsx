@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { operatorHeaders } from "@/features/agent-teams/api";
+import { isOperatorTokenRequired } from "@/features/agent-teams/operatorAuth";
 import { useOperatorTokenFlow } from "@/features/agent-teams/useOperatorTokenFlow";
 import { apiClient } from "@/lib/api";
 import { anchor } from "./styles";
@@ -59,7 +60,7 @@ export function RepositoryWorkspaces({ scopeId }: { scopeId: number }) {
       if (result.scope_id !== scopeId) throw new Error("Workspace status scope changed");
       setData(result);
     } catch (error) {
-      if (!(error instanceof Error && error.message === "The Director key is required for this action.")) {
+      if (!isOperatorTokenRequired(error)) {
         setFailed(true);
       }
     } finally {

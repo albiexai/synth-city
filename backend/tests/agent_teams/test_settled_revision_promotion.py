@@ -7,6 +7,8 @@ unheld PR was never promoted to ready_for_review and never auto-merged.
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -15,17 +17,20 @@ import pytest
 from sqlalchemy import delete as _delete
 from sqlalchemy import select as _select
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
+from app.database import Base
 from app.models.database import (
     GithubAttemptScopeRevision, GithubHeadReview, GithubRequiredCheckWatch, GithubRevisionReview, MailTeamMember,
 )
 from app.services import github_head_acceptance_service as acceptance
 from app.services.github_approval_service import github_approval_service
 from app.services.github_check_observation import GithubCheckObservationError
+from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.github_verification_service import github_verification_service as service
 from tests.agent_teams.test_github_verification_service import (  # noqa: F401  (fixtures and helpers shared)
-    _HoldClient, _implementation_revision, _item, _owner, _scope, db,
+    _HoldClient, _implementation_revision, _item, _owner, _scope, _database, db,
 )
 from tests.agent_teams.test_head_acceptance import slot_member
 
@@ -78,6 +83,29 @@ async def settled_case(db, *, policy="auto", pull_head=HEAD, settled_head=HEAD, 
     return Case(db, scope, item, revision, client)
 
 
+@contextmanager
+def _promotion_mocks():
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(github_rate_limit_service, "_observations", OrderedDict())
+        monkeypatch.setattr(service, "_logged_inconsistent", set())
+        yield monkeypatch
+
+
+@asynccontextmanager
+async def _promotion_race_database(path):
+    """Open a fresh file-backed database for the reader and the concurrent writer."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path / 'twin.sqlite'}", connect_args={"timeout": 10})
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        async with maker() as reader:
+            yield reader, maker
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_accepted_green_ready_unheld_item_is_promoted_and_auto_merged(db):
     case = await settled_case(db)
@@ -89,12 +117,24 @@ async def test_an_accepted_green_ready_unheld_item_is_promoted_and_auto_merged(d
     assert (case.revision.status, case.revision.completed_at) == ("completed", SETTLED_AT)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case_kind", [
-    "accepted", "red", "withdrawn", "old_head", "submitted_head", "negative_verdict",
-    "watch_head", "former_verifier", "head_rejected",
+@pytest.mark.parametrize("cases", [
+    pytest.param(('accepted',), id="accepted"),
+    pytest.param(('red',), id="red-ci"),
+    pytest.param(('withdrawn', 'negative_verdict'), id="review-disposition"),
+    pytest.param(('old_head', 'submitted_head', 'watch_head'), id="head-binding"),
+    pytest.param(('former_verifier',), id="former-verifier"),
+    pytest.param(('head_rejected',), id="head-rejected"),
 ])
-async def test_settled_revision_review_can_supply_exact_head_acceptance(db, case_kind):
+async def test_settled_revision_review_can_supply_exact_head_acceptance(cases):
+    for case_kind in cases:
+        with _promotion_mocks():
+            async with _database() as db:
+                await _check_settled_revision_review_can_supply_exact_head_acceptance(db, case_kind)
+
+
+async def _check_settled_revision_review_can_supply_exact_head_acceptance(db, case_kind):
     checks = GREEN
     if case_kind == "red":
         checks = [{"name": "ci", "status": "completed", "conclusion": "failure"}]
@@ -152,6 +192,7 @@ async def test_settled_revision_review_can_supply_exact_head_acceptance(db, case
     assert case.revision.status == "completed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state,changed_head", [("verifying", False), ("verifying", True), ("ready_for_review", True)])
 async def test_settled_poll_clears_unreadable_ci_on_green_or_changed_head(db, state, changed_head):
@@ -173,6 +214,7 @@ async def test_settled_poll_clears_unreadable_ci_on_green_or_changed_head(db, st
         assert case.revision.submitted_head_sha == HEAD
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_settled_promotion_clears_unreadable_ci(db):
     case = await settled_case(db, policy="human")
@@ -190,6 +232,7 @@ async def test_settled_promotion_clears_unreadable_ci(db):
     assert case.item.checks_unavailable_head_sha is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_settled_check_error_is_bound_to_the_observed_head(db):
     case = await settled_case(db)
@@ -204,6 +247,7 @@ async def test_settled_check_error_is_bound_to_the_observed_head(db):
     assert case.item.retry_count == case.client.merge_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_without_the_promotion_step_the_item_stays_verifying(db, monkeypatch):
     """The removal control: this is the gap #957 reports, kept as a test of what the new step is for."""
@@ -214,6 +258,7 @@ async def test_without_the_promotion_step_the_item_stays_verifying(db, monkeypat
     assert case.item.last_verified_sha is None and case.item.merge_wait_started_at is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_human_policy_promotes_to_ready_for_review_and_never_merges(db, monkeypatch):
     notify = AsyncMock()
@@ -226,6 +271,7 @@ async def test_the_human_policy_promotes_to_ready_for_review_and_never_merges(db
     assert notify.await_count == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_same_fixture_differs_between_policies_only_by_the_policy(db, monkeypatch):
     monkeypatch.setattr(service, "_notify_code_pr_ready_for_review", AsyncMock())
@@ -237,23 +283,36 @@ async def test_the_same_fixture_differs_between_policies_only_by_the_policy(db, 
     assert (human.item.dispatch_status, human.client.merge_calls) == ("ready_for_review", 0)
 
 
-BLOCKERS = [
-    ("head_differs", dict(pull_head=OTHER), "verifying", "is not the settled head", None),
-    ("no_acceptance", dict(accepted_head=None), "verifying", "acceptance", None),
-    ("acceptance_for_another_head", dict(accepted_head=OTHER), "verifying", "acceptance", None),
-    ("checks_pending", dict(checks=[{"name": "ci", "status": "in_progress", "conclusion": None}]),
-     "verifying", "checks", None),
-    ("a_check_failed", dict(checks=[{"name": "ci", "status": "completed", "conclusion": "failure"}]),
-     "verifying", "checks", None),
-    ("no_checks", dict(checks=[]), "verifying", "checks", None),
-    ("draft", dict(draft=True), "verifying", "draft", None),
-    ("hold_label", dict(labels=[{"name": "review-hold"}]), "ready_for_review", "held", None),
-]
-
-
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name,overrides,status,word,_unused", BLOCKERS, ids=[b[0] for b in BLOCKERS])
-async def test_each_blocker_records_its_reason_and_merges_nothing(db, name, overrides, status, word, _unused):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('head_differs', dict(pull_head=OTHER), 'verifying', 'is not the settled head', None),
+    ), id="settled-head"),
+    pytest.param((
+        ('no_acceptance', dict(accepted_head=None), 'verifying', 'acceptance', None),
+        ('acceptance_for_another_head', dict(accepted_head=OTHER), 'verifying', 'acceptance', None),
+    ), id="acceptance"),
+    pytest.param((
+        ('checks_pending', dict(checks=[{'name': 'ci', 'status': 'in_progress', 'conclusion': None}]), 'verifying', 'checks', None),
+        ('a_check_failed', dict(checks=[{'name': 'ci', 'status': 'completed', 'conclusion': 'failure'}]), 'verifying', 'checks', None),
+        ('no_checks', dict(checks=[]), 'verifying', 'checks', None),
+    ), id="checks"),
+    pytest.param((('draft', dict(draft=True), 'verifying', 'draft', None),), id="draft"),
+    pytest.param((
+        ('hold_label', dict(labels=[{'name': 'review-hold'}]), 'ready_for_review', 'held', None),
+    ), id="hold"),
+])
+async def test_each_blocker_records_its_reason_and_merges_nothing(cases):
+    for name, overrides, status, word, _unused in cases:
+        with _promotion_mocks():
+            async with _database() as db:
+                await _check_each_blocker_records_its_reason_and_merges_nothing(
+                    db, name, overrides, status, word, _unused,
+                )
+
+
+async def _check_each_blocker_records_its_reason_and_merges_nothing(db, name, overrides, status, word, _unused):
     case = await settled_case(db, **overrides)
     retries_before = case.item.retry_count
     await case.tick()
@@ -274,6 +333,7 @@ async def test_a_reason_is_written_once_not_on_every_poll(db):
     assert (case.item.status_note, case.item.updated_at) == (note, stamp)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_blocker_that_clears_lets_the_next_pass_promote(db):
     case = await settled_case(db, checks=[{"name": "ci", "status": "in_progress", "conclusion": None}])
@@ -284,6 +344,7 @@ async def test_a_blocker_that_clears_lets_the_next_pass_promote(db):
     assert case.item.dispatch_status == "merged" and case.client.merge_calls == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_head_that_moves_during_the_check_read_stops_the_promotion(db):
     case = await settled_case(db)
@@ -299,6 +360,7 @@ async def test_a_head_that_moves_during_the_check_read_stops_the_promotion(db):
     assert case.item.last_verified_sha in (None, HEAD) and case.item.dispatch_status in ("verifying",)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failed_github_read_changes_nothing_and_logs_nothing(db, caplog):
     case = await settled_case(db)
@@ -314,6 +376,7 @@ async def test_a_failed_github_read_changes_nothing_and_logs_nothing(db, caplog)
     assert [r for r in caplog.records if r.name == LOGGER and r.levelno >= logging.INFO] == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_merged_and_closed_outcomes_are_unchanged(db):
     merged = await settled_case(db)
@@ -326,6 +389,7 @@ async def test_the_merged_and_closed_outcomes_are_unchanged(db):
     assert closed.item.dispatch_status == "escalated" and closed.item.escalation_reason == "pr_closed_unmerged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_foreign_open_response_promotes_nothing_and_is_logged_once(db, caplog, monkeypatch):
     monkeypatch.setattr(service, "_logged_inconsistent", set())
@@ -339,6 +403,7 @@ async def test_a_foreign_open_response_promotes_nothing_and_is_logged_once(db, c
     assert len([r for r in caplog.records if r.name == LOGGER and r.levelno == logging.WARNING]) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_acceptance_from_a_reviewer_who_is_no_longer_a_verifier_does_not_promote(db):
     case = await settled_case(db)
@@ -359,10 +424,6 @@ from sqlalchemy import update as _update  # noqa: E402
 
 from app.models.database import GithubWorkItem, TeamGithubScope  # noqa: E402
 from tests.agent_teams.test_head_acceptance import twin  # noqa: E402,F401  (fixture)
-
-WITHDRAWALS = ["revision_superseded", "submitted_head_changed", "completed_at_cleared", "scope_disabled",
-               "attempt_replaced"]
-
 
 def _withdraw(case, kind):
     revision_id, scope_id, item_id = case.revision.id, case.scope.id, case.item.id
@@ -397,9 +458,25 @@ def _withdraw_during(case, maker, kind, call_number):
     return state
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", WITHDRAWALS)
-async def test_a_withdrawal_during_the_first_check_read_promotes_and_merges_nothing(twin, kind):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'revision_superseded',
+        'submitted_head_changed',
+        'completed_at_cleared',
+    ), id="revision"),
+    pytest.param(('scope_disabled',), id="scope"),
+    pytest.param(('attempt_replaced',), id="attempt"),
+])
+async def test_a_withdrawal_during_the_first_check_read_promotes_and_merges_nothing(cases, tmp_path_factory):
+    for kind in cases:
+        with _promotion_mocks():
+            async with _promotion_race_database(tmp_path_factory.mktemp("promotion")) as twin:
+                await _check_a_withdrawal_during_the_first_check_read_promotes_and_merges_nothing(twin, kind)
+
+
+async def _check_a_withdrawal_during_the_first_check_read_promotes_and_merges_nothing(twin, kind):
     db, maker = twin
     case = await settled_case(db)
     state = _withdraw_during(case, maker, kind, 1)
@@ -409,17 +486,30 @@ async def test_a_withdrawal_during_the_first_check_read_promotes_and_merges_noth
     assert case.item.dispatch_status == "verifying" and case.item.last_verified_sha is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", WITHDRAWALS)
-async def test_a_withdrawal_during_a_later_read_before_the_merge_does_not_merge(twin, kind):
-    db, maker = twin
-    case = await settled_case(db)
-    state = _withdraw_during(case, maker, kind, 2)
-    await case.tick()
-    assert state["calls"] >= 2, "the merge path must read the checks again"
-    assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'revision_superseded',
+        'submitted_head_changed',
+        'completed_at_cleared',
+    ), id="revision"),
+    pytest.param(('scope_disabled',), id="scope"),
+    pytest.param(('attempt_replaced',), id="attempt"),
+])
+async def test_a_withdrawal_during_a_later_read_before_the_merge_does_not_merge(cases, tmp_path_factory):
+    for kind in cases:
+        with _promotion_mocks():
+            async with _promotion_race_database(tmp_path_factory.mktemp("promotion")) as twin:
+                db, maker = twin
+                case = await settled_case(db)
+                state = _withdraw_during(case, maker, kind, 2)
+                await case.tick()
+                assert state["calls"] >= 2, "the merge path must read the checks again"
+                assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_with_no_withdrawal_the_two_connection_flow_still_merges(twin):
     db, maker = twin
@@ -430,6 +520,7 @@ async def test_with_no_withdrawal_the_two_connection_flow_still_merges(twin):
     assert case.item.dispatch_status == "merged" and case.client.merge_calls == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_concurrent_switch_to_the_human_policy_still_never_auto_merges(twin):
     db, maker = twin
@@ -451,6 +542,7 @@ async def test_a_concurrent_switch_to_the_human_policy_still_never_auto_merges(t
     assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_terminal_writer_is_taken_once_before_the_promotion_is_written(db, monkeypatch):
     import app.services.github_verification_service as module
@@ -473,6 +565,7 @@ async def test_the_terminal_writer_is_taken_once_before_the_promotion_is_written
 # --- V1 review 5914361919: the boundary judges the revision by status for every phase, and notes are fenced ----
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_revision_turned_diagnostic_and_superseded_before_the_merge_does_not_merge(twin):
     db, maker = twin
@@ -496,19 +589,33 @@ async def test_a_revision_turned_diagnostic_and_superseded_before_the_merge_does
     assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase,status,completed,head,blocked", [
-    ("implementation", "completed", True, HEAD, False),
-    ("implementation", "completed", True, OTHER, True),
-    ("implementation", "completed", False, HEAD, True),
-    ("implementation", "superseded", True, HEAD, True),
-    ("implementation", "active", True, HEAD, True),
-    ("diagnostic", "completed", True, OTHER, False),   # a settled diagnostic restores the baseline: no head match
-    ("diagnostic", "completed", False, OTHER, True),
-    ("diagnostic", "superseded", True, OTHER, True),
-    ("diagnostic", "submitted", True, OTHER, True),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('implementation', 'completed', True, HEAD, False),
+        ('implementation', 'completed', True, OTHER, True),
+        ('implementation', 'completed', False, HEAD, True),
+        ('implementation', 'superseded', True, HEAD, True),
+        ('implementation', 'active', True, HEAD, True),
+    ), id="implementation"),
+    pytest.param((
+        ('diagnostic', 'completed', True, OTHER, False),  # a settled diagnostic restores the baseline: no head match
+        ('diagnostic', 'completed', False, OTHER, True),
+        ('diagnostic', 'superseded', True, OTHER, True),
+        ('diagnostic', 'submitted', True, OTHER, True),
+    ), id="diagnostic"),
 ])
-async def test_the_boundary_judges_a_revision_row_by_its_status_in_every_phase(db, phase, status, completed, head,
+async def test_the_boundary_judges_a_revision_row_by_its_status_in_every_phase(cases):
+    for phase, status, completed, head, blocked in cases:
+        with _promotion_mocks():
+            async with _database() as db:
+                await _check_the_boundary_judges_a_revision_row_by_its_status_in_every_phase(
+                    db, phase, status, completed, head, blocked,
+                )
+
+
+async def _check_the_boundary_judges_a_revision_row_by_its_status_in_every_phase(db, phase, status, completed, head,
                                                                               blocked):
     case = await settled_case(db)
     await db.execute(_update(GithubAttemptScopeRevision).where(GithubAttemptScopeRevision.id == case.revision.id)
@@ -519,6 +626,7 @@ async def test_the_boundary_judges_a_revision_row_by_its_status_in_every_phase(d
     assert (note is not None) == blocked, note
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_item_with_no_revision_row_is_not_judged_by_the_boundary(db):
     case = await settled_case(db)
@@ -530,9 +638,18 @@ async def test_an_item_with_no_revision_row_is_not_judged_by_the_boundary(db):
     assert await service._settled_context_note(db, case.scope, case.item, HEAD, expected) is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocker", ["checks", "acceptance", "head"])
-async def test_a_note_never_overwrites_a_new_attempt_that_replaced_the_item_during_the_read(twin, blocker):
+async def test_a_note_never_overwrites_a_new_attempt_that_replaced_the_item_during_the_read(tmp_path_factory):
+    for blocker in ('checks', 'acceptance', 'head'):
+        with _promotion_mocks():
+            async with _promotion_race_database(tmp_path_factory.mktemp("promotion")) as twin:
+                await _check_a_note_never_overwrites_a_new_attempt_that_replaced_the_item_during_the_read(
+                    twin, blocker,
+                )
+
+
+async def _check_a_note_never_overwrites_a_new_attempt_that_replaced_the_item_during_the_read(twin, blocker):
     db, maker = twin
     overrides = {"checks": dict(checks=[{"name": "ci", "status": "in_progress", "conclusion": None}]),
                  "acceptance": dict(accepted_head=None), "head": dict(pull_head=OTHER)}[blocker]
@@ -571,6 +688,7 @@ async def test_a_note_never_overwrites_a_new_attempt_that_replaced_the_item_duri
 
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_policy_claim_holds_the_writer_across_the_fresh_pr_read(twin):
     """After the policy claim the first connection holds the SQLite writer, so a second connection cannot commit
@@ -639,6 +757,7 @@ async def _change_during_check_read(case, maker, values, call_number=2):
     return state
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_revision_turned_diagnostic_with_another_head_during_the_read_does_not_merge(twin):
     """V1's retained case: phase and submitted head change, status and completion time stay as they were."""
@@ -653,9 +772,16 @@ async def test_a_revision_turned_diagnostic_with_another_head_during_the_read_do
 _REVISION_COLUMNS = [column.name for column in GithubAttemptScopeRevision.__table__.columns if column.name != "id"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("column", _REVISION_COLUMNS)
-async def test_a_change_to_any_revision_column_during_the_read_does_not_merge(twin, column):
+async def test_a_change_to_any_revision_column_during_the_read_does_not_merge(tmp_path_factory):
+    for column in _REVISION_COLUMNS:
+        with _promotion_mocks():
+            async with _promotion_race_database(tmp_path_factory.mktemp("promotion")) as twin:
+                await _check_a_change_to_any_revision_column_during_the_read_does_not_merge(twin, column)
+
+
+async def _check_a_change_to_any_revision_column_during_the_read_does_not_merge(twin, column):
     db, maker = twin
     case = await settled_case(db)
     row = (await db.execute(_select(GithubAttemptScopeRevision.__table__)
@@ -666,6 +792,7 @@ async def test_a_change_to_any_revision_column_during_the_read_does_not_merge(tw
     assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_operation_that_began_on_a_settled_diagnostic_is_not_blocked_by_its_phase(db):
     case = await settled_case(db)
@@ -681,6 +808,7 @@ async def test_an_operation_that_began_on_a_settled_diagnostic_is_not_blocked_by
     assert await service._settled_context_note(db, case.scope, case.item, HEAD, expected) is not None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_revision_row_deleted_during_the_operation_blocks_the_merge(db):
     case = await settled_case(db)

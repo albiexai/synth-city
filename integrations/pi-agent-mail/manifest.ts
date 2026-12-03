@@ -398,7 +398,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_review_binding",
-    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and\n    the optional current first-plan path comparison for the observed PR head and base.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
+    "description": "Assigned reviewer reads the binding needed to record a head or revision review for one item (#999).\n\n    Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the\n    PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and\n    the optional current first-plan path comparison for the observed PR head and base.\n    Also returns the scope's review causes and recent findings with outstanding correction evidence.\n    The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,\n    and never publish it.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -415,7 +415,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_get_team_summary",
-    "description": "Read a team's outcome, parent link, existing attention signals, effort total and next actors.\n\n    For a PR's final hold check, pass its tracked work_item_id. Attention and human actions then keep\n    only that item and unbound signals. Team coverage, HOLD, and native waiting signals still apply.\n    Unknown or incomplete observations keep the total Unknown. This read grants no execution authority.\n    ",
+    "description": "Read a team's outcome, parent link, existing attention signals, effort total and next actors.\n\n    For a PR's final hold check, pass its tracked work_item_id. Attention and human actions then keep\n    only that item and unbound signals. Team coverage, HOLD, and native waiting signals still apply.\n    Scoped reads ask to bypass the cache by default. Set force=True to ask on any read; the server\n    allows one forced observation per team per ten seconds. Check the returned observation timestamp.\n    Unknown or incomplete observations keep the total Unknown. This read grants no execution authority.\n    ",
     "inputSchema": {
       "properties": {
         "preset_id": {
@@ -433,6 +433,18 @@ export const manifest = [
           ],
           "default": null,
           "title": "Work Item Id"
+        },
+        "force": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Force"
         }
       },
       "required": [
@@ -713,6 +725,15 @@ export const manifest = [
         "target"
       ],
       "title": "synth_city_list_bridge_attachmentsArguments",
+      "type": "object"
+    }
+  },
+  {
+    "name": "synth_city_list_campaign_design_reviews",
+    "description": "List current campaign feature reviews for an independent verifier.\n\n    Use the repository's integration branch and preview instructions. If no recipe is set,\n    follow the repository's own instructions. Run the preview separately from this tool.\n    ",
+    "inputSchema": {
+      "properties": {},
+      "title": "synth_city_list_campaign_design_reviewsArguments",
       "type": "object"
     }
   },
@@ -1136,8 +1157,70 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_record_campaign_design_verdict",
+    "description": "Record a verdict for the exact integration build you reviewed.\n\n    Describe how you ran the preview. For each configured viewport use evidence with\n    kind screenshot, viewport width, and a stable HTTPS url. Use kind output and a\n    stable HTTPS url for nonvisual evidence. Findings have element, kind, severity\n    (minor, major, or blocking), and detail. Use a finding for each differs or missing\n    element. Evidence links and descriptions must be safe to share with the campaign.\n    ",
+    "inputSchema": {
+      "properties": {
+        "review_id": {
+          "title": "Review Id",
+          "type": "integer"
+        },
+        "head_sha": {
+          "title": "Head Sha",
+          "type": "string"
+        },
+        "verdict": {
+          "enum": [
+            "matches",
+            "differs",
+            "missing"
+          ],
+          "title": "Verdict",
+          "type": "string"
+        },
+        "run_notes": {
+          "title": "Run Notes",
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "findings": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Findings"
+        }
+      },
+      "required": [
+        "review_id",
+        "head_sha",
+        "verdict",
+        "run_notes",
+        "evidence"
+      ],
+      "title": "synth_city_record_campaign_design_verdictArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_record_head_review",
-    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    ",
+    "description": "Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.\n\n    The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the\n    current head. The fact grants no source or readiness authority; link the source review on this PR.\n    For changes required, use a cause from the review binding. An acceptance can\n    link earlier findings via corrections with review_kind, review_id and an\n    optional repository-relative regression_test.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1163,6 +1246,34 @@ export const manifest = [
         "evidence_url": {
           "title": "Evidence Url",
           "type": "string"
+        },
+        "cause": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cause"
+        },
+        "corrections": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Corrections"
         }
       },
       "required": [
@@ -1179,7 +1290,7 @@ export const manifest = [
   },
   {
     "name": "synth_city_record_revision_review",
-    "description": "Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.\n\n    This fact grants no source, readiness or merge authority. Link the source review;\n    a separate current-Leader settlement must act on it.\n    ",
+    "description": "Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.\n\n    This fact grants no source, readiness or merge authority. Link the source review;\n    a separate current-Leader settlement must act on it. For changes required,\n    choose a cause from the review binding. On acceptance, corrections can name\n    earlier findings with review_kind, review_id and an optional regression_test.\n    ",
     "inputSchema": {
       "properties": {
         "work_item_id": {
@@ -1210,6 +1321,34 @@ export const manifest = [
           "default": "changes_required",
           "title": "Verdict",
           "type": "string"
+        },
+        "cause": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cause"
+        },
+        "corrections": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Corrections"
         }
       },
       "required": [

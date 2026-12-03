@@ -62,10 +62,10 @@ async def _watched(db, item, sha, at, *, nonce="nonce-a", reviewer=V1, completio
 
 
 async def _run(db, item, sha, name, queued, started, done, *, repo="example/repo", pr=5, required=True,
-               workflow=None, attempt=1, conclusion=None):
+               workflow=None, attempt=1, run_id=None, conclusion=None):
     """A check run; ``workflow`` makes it an Actions job of that workflow file and run attempt."""
     actions = {"app_id": ACTIONS_APP_ID, "app_slug": "github-actions", "workflow_path": workflow,
-               "run_attempt": attempt} if workflow else {}
+               "run_attempt": attempt, "workflow_run_id": run_id} if workflow else {}
     db.add(GithubCheckRunHistory(
         repository=repo, check_run_id=next(RUNS), head_sha=sha, scope_id=item.scope_id, pr_number=pr,
         check_name=name, required=required, job_created_at=None if queued is None else _at(queued),
@@ -132,22 +132,30 @@ async def test_required_checks_split_per_check_across_two_repositories(db):
     assert _process(two) == [("process", "required_check", "o/b1:ci/build", 10, 20)]
 
 
-async def test_a_required_gate_job_counts_from_the_first_job_of_its_workflow_run(db):
-    """#1565 audit W4: a required check that is an aggregator job (``needs:`` its shards) waits for the shards, so its
-    interval starts at the first job of the same workflow run on that head: same workflow file, same run attempt.
-    Another workflow's job, or the run attempt before a rerun, is not its start."""
+@pytest.mark.parametrize("run_id", [None, 42], ids=["legacy", "identified"])
+async def test_a_required_gate_job_counts_from_the_first_job_of_its_workflow_run(db, run_id):
+    """A gate starts with the first job of its own run and attempt, including the legacy path fallback."""
     team, item = await _one(db)
     await _watched(db, item, "h1", _at(1), completion=None)
     e2e = ".github/workflows/e2e.yml"
     await _run(db, item, "h1", "other workflow", 2, 2, 9, required=False, workflow=".github/workflows/ci.yml")
-    await _run(db, item, "h1", "E2E shard 1 of 2", 10, 10, 18, required=False, workflow=e2e)
-    await _run(db, item, "h1", "E2E shard 2 of 2", 11, 11, 17, required=False, workflow=e2e)
-    await _run(db, item, "h1", "e2e", 18, 18, 19, workflow=e2e)
-    await _run(db, item, "h1", "E2E shard 1 of 2", 25, 25, 29, required=False, workflow=e2e, attempt=2)
-    await _run(db, item, "h1", "e2e", 30, 30, 31, workflow=e2e, attempt=2)
-    (attempt,) = (await _collect(db, team, as_of=40)).attempts
-    assert _process(attempt) == [("process", "required_check", "example/repo[github-actions]:e2e", 10, 19),
-                                 ("process", "required_check", "example/repo[github-actions]:e2e", 25, 31)]
+    await _run(db, item, "h1", "E2E shard 1 of 2", 10, 10, 18, required=False, workflow=e2e, run_id=run_id)
+    await _run(db, item, "h1", "E2E shard 2 of 2", 11, 11, 17, required=False, workflow=e2e, run_id=run_id)
+    await _run(db, item, "h1", "e2e", 18, 18, 19, workflow=e2e, run_id=run_id)
+    await _run(db, item, "h1", "E2E shard 1 of 2", 25, 25, 29, required=False, workflow=e2e, attempt=2, run_id=run_id)
+    await _run(db, item, "h1", "e2e", 30, 30, 31, workflow=e2e, attempt=2, run_id=run_id)
+    expected_times = [(10, 19), (25, 31)]
+    if run_id is not None:
+        await _run(db, item, "h1", "unbound old shard", 40, 40, 44, required=False, workflow=e2e)
+        reopened_run = run_id + 1
+        await _run(db, item, "h1", "E2E shard 1 of 2", 50, 50, 54, required=False, workflow=e2e, run_id=reopened_run)
+        await _run(db, item, "h1", "e2e", 55, 55, 56, workflow=e2e, run_id=reopened_run)
+        expected_times.append((50, 56))
+    (attempt,) = (await _collect(db, team, as_of=60)).attempts
+    assert _process(attempt) == [
+        ("process", "required_check", "example/repo[github-actions]:e2e", start, end)
+        for start, end in expected_times
+    ]
 
 
 async def test_a_skipped_required_run_is_no_check_time(db):

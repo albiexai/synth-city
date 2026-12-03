@@ -1,6 +1,7 @@
 """Fail-closed scheduler isolation for one preserved recovery attempt."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime
 
 import httpx
@@ -29,15 +30,23 @@ from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
 from app.services.github_verification_service import github_verification_service
 
 
-@pytest_asyncio.fixture
-async def db():
+@asynccontextmanager
+async def _database():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
+    try:
+        async with maker() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db():
+    async with _database() as session:
         yield session
-    await engine.dispose()
 
 
 async def _attempt(db):
@@ -139,16 +148,16 @@ async def _attempt(db):
     return preset, slot, scope, target, unrelated, selector
 
 
-@pytest.mark.parametrize("value", [
-    "1:23:875:4173e3b8851fccc8",
-    "0:23:875:4173e3b8851fccc8:branch",
-    "1:23:0:4173e3b8851fccc8:branch",
-    "1:23:875:wrong:branch",
-    "1:23:875:4173e3b8851fccc8:branch name",
-])
-def test_recovery_only_attempt_rejects_incomplete_or_invalid_identity(value):
-    with pytest.raises(ValueError):
-        GithubRecoveryOnlyAttempt.parse(value)
+def test_recovery_only_attempt_rejects_incomplete_or_invalid_identity():
+    for value in (
+        "1:23:875:4173e3b8851fccc8",
+        "0:23:875:4173e3b8851fccc8:branch",
+        "1:23:0:4173e3b8851fccc8:branch",
+        "1:23:875:wrong:branch",
+        "1:23:875:4173e3b8851fccc8:branch name",
+    ):
+        with pytest.raises(ValueError):
+            GithubRecoveryOnlyAttempt.parse(value)
 
 
 def test_recovery_only_attempt_requires_explicit_activation():
@@ -224,6 +233,7 @@ async def test_recovery_only_scheduler_skips_watcher_dispatch_and_other_items(db
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_recovery_only_scheduler_stops_when_autonomy_turns_off_mid_tick(db, monkeypatch):
     preset, _slot, _scope, _target, _unrelated, selector = await _attempt(db)
     monkeypatch.setattr(settings, "github_recovery_only_attempt", (
@@ -287,10 +297,27 @@ async def test_recovery_only_scheduler_schedules_only_selected_scope(db, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", [
-    "pr", "nonce", "head", "lease", "replaced_token", "revision", "owner", "policy", "merge"
-])
-async def test_recovery_only_scheduler_refuses_stale_or_unsafe_target(db, monkeypatch, changed):
+@pytest.mark.invariant
+async def test_recovery_only_scheduler_refuses_stale_or_unsafe_target():
+    for changed in (
+        "pr",
+        "nonce",
+        "head",
+        "lease",
+        "replaced_token",
+        "revision",
+        "owner",
+        "policy",
+        "merge",
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                await _assert_recovery_only_scheduler_refuses_stale_or_unsafe_target(
+                    db, monkeypatch, changed,
+                )
+
+
+async def _assert_recovery_only_scheduler_refuses_stale_or_unsafe_target(db, monkeypatch, changed):
     _preset, slot, scope, target, unrelated, selector = await _attempt(db)
     monkeypatch.setattr(settings, "github_recovery_only_attempt", (
         f"{selector.scope_id}:{selector.work_item_id}:{selector.pr_number}:"
@@ -497,6 +524,7 @@ async def test_recovery_only_suppresses_dependency_unblock_broadcasts(db, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_recovery_gate_preflight_requires_operator_and_reports_paused_target(db, monkeypatch):
     preset, _slot, scope, _target, _unrelated, selector = await _attempt(db)
     preset.autonomy_enabled = False

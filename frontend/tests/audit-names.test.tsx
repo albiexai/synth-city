@@ -70,7 +70,7 @@ afterEach(() => {
 
 const noMemberId = () => expect(document.body.textContent ?? "").not.toMatch(/\bmember \d+\b/i);
 
-describe("audit names", () => {
+describe("audit names", () => { // invariant
   it("shows no row and no `member <id>` while the name read is pending, then the names", async () => {
     stub({ names: "held" });
     render(<AuditMetricsPage />);

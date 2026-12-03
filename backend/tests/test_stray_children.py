@@ -9,6 +9,8 @@ import pytest
 
 from tests import stray_children
 
+pytestmark = pytest.mark.invariant
+
 FAKE_TOKEN = "f" * 32
 
 ORPHAN_LAUNCHER = """

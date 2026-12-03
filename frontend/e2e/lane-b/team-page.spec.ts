@@ -86,8 +86,26 @@ for (const width of [1440, 390]) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
 
     queued = false
-    await page.goto('/teams/1?tab=autonomy')
-    await expect(page.getByRole('link', { name: 'View in Work ›' })).toBeVisible()
+    const headerWork = '**/api/v1/factory/work-items?team_id=1&limit=1'
+    let releaseHeader!: () => void
+    const headerHeld = new Promise<void>(resolve => { releaseHeader = resolve })
+    await page.route(headerWork, async route => {
+      const response = await route.fetch()
+      await headerHeld
+      await route.fulfill({ response })
+    }, { times: 1 })
+
+    const linkOptions = { name: 'View in Work ›', exact: true }
+    const viewInWork = page.getByRole('tabpanel', { name: 'Autonomy' }).getByRole('link', linkOptions)
+    try {
+      await Promise.all([page.waitForRequest(headerWork), page.goto('/teams/1?tab=autonomy')])
+      await expect(viewInWork).toBeVisible()
+      await expect(page.getByRole('link', linkOptions)).toHaveCount(1)
+    } finally {
+      releaseHeader()
+    }
+    await expect(page.getByRole('link', linkOptions)).toHaveCount(2)
+    await expect(viewInWork).toBeVisible()
     await expect(queue).toHaveCount(0)
   })
 }

@@ -1,4 +1,5 @@
 """C5: file/location T-D6 and allocation-only T-D7, without reference writes."""
+from itertools import product
 import errno
 import hashlib
 import json
@@ -12,18 +13,25 @@ from app import upgrade_bootstrap as migration
 from .database_move_faults import DurableFilesystem, Interrupted
 
 
+pytestmark = pytest.mark.invariant
+
+
 OLD = '.claude-registry'
 NEW = '.albiex-synth-city'
 BINDING = 'upgrade-location-bindings.json'
 
 
-@pytest.fixture
-def roots(tmp_path, monkeypatch):
+def _isolated_roots(tmp_path, monkeypatch):
     home, cwd = tmp_path / 'home', tmp_path / 'backend'
     home.mkdir()
     cwd.mkdir()
     monkeypatch.setenv('HOME', str(home))
     return home, cwd
+
+
+@pytest.fixture
+def roots(tmp_path, monkeypatch):
+    return _isolated_roots(tmp_path, monkeypatch)
 
 
 def put(path, content=b'old-file'):
@@ -55,9 +63,22 @@ def mappings(home, resource):
             for row in record['resources'].get(resource, {}).get('mappings', [])}
 
 
-@pytest.mark.parametrize('database', ['default', 'custom', 'memory', 'postgres'])
-@pytest.mark.parametrize('attachments', ['default', 'custom'])
-def test_t_d6_each_resource_is_eligible_independently(roots, database, attachments):
+def test_t_d6_each_resource_is_eligible_independently(tmp_path_factory):
+    for attachments, database in product(
+        ('default', 'custom'),
+        ('default', 'custom', 'memory', 'postgres'),
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('t_d6_each_resource_is_eligible')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_t_d6_each_resource_is_eligible_independently(roots, database, attachments)
+            except Exception as error:
+                error.add_note(f"Scenario {attachments=}, {database=}")
+                raise
+
+
+def _check_t_d6_each_resource_is_eligible_independently(roots, database, attachments):
     home, cwd = roots
     old_db = put(cwd / 'claude_registry.db', b'original-database')
     backup = put(home / OLD / 'backups/export.zip', b'backup')
@@ -106,8 +127,19 @@ def test_only_old_home_uses_no_replace_unit_rename_and_keeps_inode_metadata(root
     assert not (home / OLD).exists()
 
 
-@pytest.mark.parametrize('nested', ['sibling', 'inside-backups', 'database'])
-def test_t_d6_containment_preserves_custom_locations_and_reports_exclusions(roots, nested):
+def test_t_d6_containment_preserves_custom_locations_and_reports_exclusions(tmp_path_factory):
+    for nested in ('sibling', 'inside-backups', 'database'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('t_d6_containment_preserves_cus')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_t_d6_containment_preserves_custom_locations_and_reports_exclusions(roots, nested)
+            except Exception as error:
+                error.add_note(f"Scenario {nested=}")
+                raise
+
+
+def _check_t_d6_containment_preserves_custom_locations_and_reports_exclusions(roots, nested):
     home, cwd = roots
     backup = put(home / OLD / 'backups/a.zip', b'backup')
     put(home / OLD / 'bridge-attachments/a.png', b'image')
@@ -130,8 +162,19 @@ def test_t_d6_containment_preserves_custom_locations_and_reports_exclusions(root
     assert all(str(protected) not in mapping for mapping in (mappings(home, 'backups'), mappings(home, 'attachments')))
 
 
-@pytest.mark.parametrize('overlap', ['same-root', 'attachment-contains-home'])
-def test_t_d6_unclassifiable_overlap_stops_before_any_database_or_home_move(roots, overlap):
+def test_t_d6_unclassifiable_overlap_stops_before_any_database_or_home_move(tmp_path_factory):
+    for overlap in ('same-root', 'attachment-contains-home'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('t_d6_unclassifiable_overlap_st')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_t_d6_unclassifiable_overlap_stops_before_any_database_or_home_move(roots, overlap)
+            except Exception as error:
+                error.add_note(f"Scenario {overlap=}")
+                raise
+
+
+def _check_t_d6_unclassifiable_overlap_stops_before_any_database_or_home_move(roots, overlap):
     home, cwd = roots
     put(cwd / 'claude_registry.db', b'old-db')
     put(home / OLD / 'backups/a.zip', b'backup')
@@ -244,8 +287,19 @@ def test_t_d7_unmappable_destination_stops_loudly_and_leaves_incoming_file(roots
     assert blocking.read_bytes() == b'not-a-directory'
 
 
-@pytest.mark.parametrize('which', ['source-link', 'target-link', 'source-fifo'])
-def test_special_paths_stop_without_following_or_replacing_them(roots, which):
+def test_special_paths_stop_without_following_or_replacing_them(tmp_path_factory):
+    for which in ('source-link', 'target-link', 'source-fifo'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('special_paths_stop_without_fol')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_special_paths_stop_without_following_or_replacing_them(roots, which)
+            except Exception as error:
+                error.add_note(f"Scenario {which=}")
+                raise
+
+
+def _check_special_paths_stop_without_following_or_replacing_them(roots, which):
     home, cwd = roots
     external = put(home / 'outside', b'private-outside')
     source = put(home / OLD / 'backups/a.zip')
@@ -290,9 +344,19 @@ HOME_CUTS = ['home_journal_durable', 'home_landed:0', 'home_targets_durable',
              'home_file_journal_unlinked', 'home_file_journal_retired']
 
 
-@pytest.mark.parametrize('cut', HOME_CUTS)
 @pytest.mark.parametrize('cross_device', [False, True])
-def test_home_power_cut_resumes_durable_allocation_and_reference_handoff(tmp_path, monkeypatch, cut, cross_device):
+def test_home_power_cut_resumes_durable_allocation_and_reference_handoff(tmp_path_factory, cross_device):
+    for cut in HOME_CUTS:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('home_power_cut_resumes_durable')
+            try:
+                _check_home_power_cut_resumes_durable_allocation_and_reference_handoff(tmp_path, monkeypatch, cut, cross_device)
+            except Exception as error:
+                error.add_note(f"Scenario {cut=}")
+                raise
+
+
+def _check_home_power_cut_resumes_durable_allocation_and_reference_handoff(tmp_path, monkeypatch, cut, cross_device):
     root = tmp_path / 'disk'
     home, cwd = root / 'home', root / 'backend'
     home.mkdir(parents=True)
@@ -318,8 +382,19 @@ def test_home_power_cut_resumes_durable_allocation_and_reference_handoff(tmp_pat
     assert files(home) == before
 
 
-@pytest.mark.parametrize('operation', ['link', 'sync_file', 'sync_dir', 'copy', 'unlink'])
-def test_home_failed_file_operation_preserves_all_bytes_and_can_resume(roots, operation):
+def test_home_failed_file_operation_preserves_all_bytes_and_can_resume(tmp_path_factory):
+    for operation in ('link', 'sync_file', 'sync_dir', 'copy', 'unlink'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('home_failed_file_operation_pre')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_home_failed_file_operation_preserves_all_bytes_and_can_resume(roots, operation)
+            except Exception as error:
+                error.add_note(f"Scenario {operation=}")
+                raise
+
+
+def _check_home_failed_file_operation_preserves_all_bytes_and_can_resume(roots, operation):
     home, cwd = roots
     source = put(home / OLD / 'backups/a.zip', b'incoming')
     put(home / NEW / 'backups/a.zip', b'existing')
@@ -369,8 +444,19 @@ def test_target_arriving_after_allocation_is_never_overwritten_or_counted_as_lan
         references(home)
 
 
-@pytest.mark.parametrize('corruption', ['bool-version', 'outside-root', 'duplicate-target', 'unknown-stage'])
-def test_malformed_retained_reference_record_stops_without_mutating_evidence(roots, corruption):
+def test_malformed_retained_reference_record_stops_without_mutating_evidence(tmp_path_factory):
+    for corruption in ('bool-version', 'outside-root', 'duplicate-target', 'unknown-stage'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('malformed_retained_reference_r')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_malformed_retained_reference_record_stops_without_mutating_evidence(roots, corruption)
+            except Exception as error:
+                error.add_note(f"Scenario {corruption=}")
+                raise
+
+
+def _check_malformed_retained_reference_record_stops_without_mutating_evidence(roots, corruption):
     home, cwd = roots
     put(home / OLD / 'backups/a.zip')
     start(roots)
@@ -417,8 +503,18 @@ def test_existing_c4_binding_uses_mutated_database_without_re_move_or_digest_che
         assert db.execute('SELECT value FROM preserved ORDER BY rowid').fetchall() == [('before',), ('after legitimate open',)]
 
 
-@pytest.mark.parametrize('cut', ['home_journal_durable', 'home_unit_renamed', 'home_targets_durable', 'home_reference_durable'])
-def test_unit_directory_rename_power_cut_preserves_complete_durable_tree(tmp_path, monkeypatch, cut):
+def test_unit_directory_rename_power_cut_preserves_complete_durable_tree(tmp_path_factory):
+    for cut in ('home_journal_durable', 'home_unit_renamed', 'home_targets_durable', 'home_reference_durable'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('unit_directory_rename_power_cu')
+            try:
+                _check_unit_directory_rename_power_cut_preserves_complete_durable_tree(tmp_path, monkeypatch, cut)
+            except Exception as error:
+                error.add_note(f"Scenario {cut=}")
+                raise
+
+
+def _check_unit_directory_rename_power_cut_preserves_complete_durable_tree(tmp_path, monkeypatch, cut):
     root = tmp_path / 'disk'
     home, cwd = root / 'home', root / 'backend'
     home.mkdir(parents=True)
@@ -436,8 +532,19 @@ def test_unit_directory_rename_power_cut_preserves_complete_durable_tree(tmp_pat
     assert not (home / OLD).exists()
 
 
-@pytest.mark.parametrize('resource', ['attachments', 'database'])
-def test_resume_rechecks_new_custom_containment_before_moving_a_previously_planned_file(roots, resource):
+def test_resume_rechecks_new_custom_containment_before_moving_a_previously_planned_file(tmp_path_factory):
+    for resource in ('attachments', 'database'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('resume_rechecks_new_custom_con')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_resume_rechecks_new_custom_containment_before_moving_a_previously_planned_file(roots, resource)
+            except Exception as error:
+                error.add_note(f"Scenario {resource=}")
+                raise
+
+
+def _check_resume_rechecks_new_custom_containment_before_moving_a_previously_planned_file(roots, resource):
     home, cwd = roots
     protected = put(home / OLD / 'backups/uploads/custom.data', b'newly-custom')
     put(home / OLD / 'backups/a.zip', b'backup')
@@ -502,8 +609,19 @@ def test_durable_writer_refuses_records_its_recovery_reader_cannot_read(roots):
     assert not record.exists()
 
 
-@pytest.mark.parametrize('strategy', ['unit', 'files'])
-def test_resume_preserves_new_missing_database_parent_before_any_resource_mutation(roots, strategy):
+def test_resume_preserves_new_missing_database_parent_before_any_resource_mutation(tmp_path_factory):
+    for strategy in ('unit', 'files'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('resume_preserves_new_missing_d')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_resume_preserves_new_missing_database_parent_before_any_resource_mutation(roots, strategy)
+            except Exception as error:
+                error.add_note(f"Scenario {strategy=}")
+                raise
+
+
+def _check_resume_preserves_new_missing_database_parent_before_any_resource_mutation(roots, strategy):
     home, cwd = roots
     source = put(home / OLD / 'backups/a.zip', b'backup')
     if strategy == 'files':
@@ -523,8 +641,19 @@ def test_resume_preserves_new_missing_database_parent_before_any_resource_mutati
     assert (home / OLD).is_dir()
 
 
-@pytest.mark.parametrize('strategy', ['unit', 'files'])
-def test_resume_preserves_empty_new_unrecorded_custom_attachment_directory(roots, strategy):
+def test_resume_preserves_empty_new_unrecorded_custom_attachment_directory(tmp_path_factory):
+    for strategy in ('unit', 'files'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('resume_preserves_empty_new_unr')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_resume_preserves_empty_new_unrecorded_custom_attachment_directory(roots, strategy)
+            except Exception as error:
+                error.add_note(f"Scenario {strategy=}")
+                raise
+
+
+def _check_resume_preserves_empty_new_unrecorded_custom_attachment_directory(roots, strategy):
     home, cwd = roots
     source = put(home / OLD / 'backups/a.zip', b'backup')
     if strategy == 'files':
@@ -601,8 +730,19 @@ def make_boundary_tree(roots):
     return {row['source'] for row in plan['files']}
 
 
-@pytest.mark.parametrize('strategy', ['unit', 'files', 'exdev'])
-def test_generated_boundary_plan_reserves_every_transition_and_restarts(roots, strategy):
+def test_generated_boundary_plan_reserves_every_transition_and_restarts(tmp_path_factory):
+    for strategy in ('unit', 'files', 'exdev'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('generated_boundary_plan_reserv')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_generated_boundary_plan_reserves_every_transition_and_restarts(roots, strategy)
+            except Exception as error:
+                error.add_note(f"Scenario {strategy=}")
+                raise
+
+
+def _check_generated_boundary_plan_reserves_every_transition_and_restarts(roots, strategy):
     home, cwd = roots
     expected = make_boundary_tree(roots)
     if strategy == 'files':
@@ -629,8 +769,19 @@ def test_generated_boundary_plan_reserves_every_transition_and_restarts(roots, s
     assert not (home / OLD).exists()
 
 
-@pytest.mark.parametrize('strategy', ['unit', 'files', 'exdev'])
-def test_larger_than_reader_bound_collection_migrates_without_volume_ceiling(roots, strategy):
+def test_larger_than_reader_bound_collection_migrates_without_volume_ceiling(tmp_path_factory):
+    for strategy in ('unit', 'files', 'exdev'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('larger_than_reader_bound_colle')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_larger_than_reader_bound_collection_migrates_without_volume_ceiling(roots, strategy)
+            except Exception as error:
+                error.add_note(f"Scenario {strategy=}")
+                raise
+
+
+def _check_larger_than_reader_bound_collection_migrates_without_volume_ceiling(roots, strategy):
     home, cwd = roots
     for index in range(1900):
         put(home / OLD / 'backups' / f'{index:04d}', b'x')
@@ -669,8 +820,19 @@ def test_public_reference_reader_refuses_any_unclosed_file_phase(roots):
         references(home)
 
 
-@pytest.mark.parametrize('conflict', ['source', 'target', 'diagnostics'])
-def test_public_reference_reader_rejects_cross_record_ownership_conflicts(roots, conflict):
+def test_public_reference_reader_rejects_cross_record_ownership_conflicts(tmp_path_factory):
+    for conflict in ('source', 'target', 'diagnostics'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('public_reference_reader_reject')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_public_reference_reader_rejects_cross_record_ownership_conflicts(roots, conflict)
+            except Exception as error:
+                error.add_note(f"Scenario {conflict=}")
+                raise
+
+
+def _check_public_reference_reader_rejects_cross_record_ownership_conflicts(roots, conflict):
     import uuid
     home, cwd = roots
     put(home / OLD / 'backups/a.zip')
@@ -707,9 +869,19 @@ def partition_fixture(roots, monkeypatch):
     return expected
 
 
-@pytest.mark.parametrize('cut', ['home_reference_published:0', 'home_reference_published:1',
-                               'home_references_complete', 'home_file_journal_unlinked'])
-def test_partition_publication_power_cut_never_exposes_partial_set_and_resumes_same_ids(tmp_path, monkeypatch, cut):
+def test_partition_publication_power_cut_never_exposes_partial_set_and_resumes_same_ids(tmp_path_factory):
+    for cut in ['home_reference_published:0', 'home_reference_published:1',
+                               'home_references_complete', 'home_file_journal_unlinked']:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('partition_publication_power_cu')
+            try:
+                _check_partition_publication_power_cut_never_exposes_partial_set_and_resumes_same_ids(tmp_path, monkeypatch, cut)
+            except Exception as error:
+                error.add_note(f"Scenario {cut=}")
+                raise
+
+
+def _check_partition_publication_power_cut_never_exposes_partial_set_and_resumes_same_ids(tmp_path, monkeypatch, cut):
     root = tmp_path / 'disk'
     home, cwd = root / 'home', root / 'backend'
     home.mkdir(parents=True)
@@ -738,8 +910,19 @@ def test_partition_publication_power_cut_never_exposes_partial_set_and_resumes_s
     assert len(before) >= len(retained)
 
 
-@pytest.mark.parametrize('corruption', ['missing', 'duplicate', 'foreign', 'digest'])
-def test_partition_descriptor_corruption_refuses_before_movement(roots, monkeypatch, corruption):
+def test_partition_descriptor_corruption_refuses_before_movement(tmp_path_factory):
+    for corruption in ('missing', 'duplicate', 'foreign', 'digest'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('partition_descriptor_corruptio')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_partition_descriptor_corruption_refuses_before_movement(roots, monkeypatch, corruption)
+            except Exception as error:
+                error.add_note(f"Scenario {corruption=}")
+                raise
+
+
+def _check_partition_descriptor_corruption_refuses_before_movement(roots, monkeypatch, corruption):
     home, cwd = roots
     expected = partition_fixture(roots, monkeypatch)
     class Pause(migration.FileOps):
@@ -769,8 +952,19 @@ def test_partition_descriptor_corruption_refuses_before_movement(roots, monkeypa
     assert all(Path(source).read_bytes() == data for source, data in expected.items())
 
 
-@pytest.mark.parametrize('boundary', ['linked-first', 'linked-last', 'sync-first', 'sync-last'])
-def test_reference_publication_sync_failure_keeps_manifest_and_resume_ids(roots, monkeypatch, boundary):
+def test_reference_publication_sync_failure_keeps_manifest_and_resume_ids(tmp_path_factory):
+    for boundary in ('linked-first', 'linked-last', 'sync-first', 'sync-last'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('reference_publication_sync_fai')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_reference_publication_sync_failure_keeps_manifest_and_resume_ids(roots, monkeypatch, boundary)
+            except Exception as error:
+                error.add_note(f"Scenario {boundary=}")
+                raise
+
+
+def _check_reference_publication_sync_failure_keeps_manifest_and_resume_ids(roots, monkeypatch, boundary):
     home, cwd = roots
     expected = partition_fixture(roots, monkeypatch)
     class Failure(migration.FileOps):
@@ -804,8 +998,19 @@ def test_reference_publication_sync_failure_keeps_manifest_and_resume_ids(roots,
     assert {source: Path(target).read_bytes() for source, target in mappings(home, 'backups').items()} == expected
 
 
-@pytest.mark.parametrize('caller', ['startup', 'reader'])
-def test_absent_file_journal_is_directory_durable_before_open_or_ready_handoff(roots, monkeypatch, caller):
+def test_absent_file_journal_is_directory_durable_before_open_or_ready_handoff(tmp_path_factory):
+    for caller in ('startup', 'reader'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('absent_file_journal_is_directo')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_absent_file_journal_is_directory_durable_before_open_or_ready_handoff(roots, monkeypatch, caller)
+            except Exception as error:
+                error.add_note(f"Scenario {caller=}")
+                raise
+
+
+def _check_absent_file_journal_is_directory_durable_before_open_or_ready_handoff(roots, monkeypatch, caller):
     home, cwd = roots
     put(home / OLD / 'backups/a.zip')
     start(roots)
@@ -822,8 +1027,18 @@ def test_absent_file_journal_is_directory_durable_before_open_or_ready_handoff(r
     assert home in synced, 'a prior process may have unlinked the root before its directory barrier'
 
 
-@pytest.mark.parametrize('cut', ['copy_written:0', 'copy_synced:0', 'copy_verified:0', 'home_landed:0'])
-def test_partitioned_copy_progress_power_cut_resumes_without_changing_reference_ids(tmp_path, monkeypatch, cut):
+def test_partitioned_copy_progress_power_cut_resumes_without_changing_reference_ids(tmp_path_factory):
+    for cut in ('copy_written:0', 'copy_synced:0', 'copy_verified:0', 'home_landed:0'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('partitioned_copy_progress_powe')
+            try:
+                _check_partitioned_copy_progress_power_cut_resumes_without_changing_reference_ids(tmp_path, monkeypatch, cut)
+            except Exception as error:
+                error.add_note(f"Scenario {cut=}")
+                raise
+
+
+def _check_partitioned_copy_progress_power_cut_resumes_without_changing_reference_ids(tmp_path, monkeypatch, cut):
     root = tmp_path / 'disk'
     home, cwd = root / 'home', root / 'backend'
     home.mkdir(parents=True)
@@ -845,8 +1060,18 @@ def test_partitioned_copy_progress_power_cut_resumes_without_changing_reference_
     assert {source: Path(target).read_bytes() for source, target in mappings(home, 'backups').items()} == expected
 
 
-@pytest.mark.parametrize('position', ['first', 'last'])
-def test_partition_reference_link_before_directory_sync_power_cut_restores_manifest_closure(tmp_path, monkeypatch, position):
+def test_partition_reference_link_before_directory_sync_power_cut_restores_manifest_closure(tmp_path_factory):
+    for position in ('first', 'last'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('partition_reference_link_befor')
+            try:
+                _check_partition_reference_link_before_directory_sync_power_cut_restores_manifest_closure(tmp_path, monkeypatch, position)
+            except Exception as error:
+                error.add_note(f"Scenario {position=}")
+                raise
+
+
+def _check_partition_reference_link_before_directory_sync_power_cut_restores_manifest_closure(tmp_path, monkeypatch, position):
     root = tmp_path / 'disk'
     home, cwd = root / 'home', root / 'backend'
     home.mkdir(parents=True)
@@ -875,8 +1100,19 @@ def test_partition_reference_link_before_directory_sync_power_cut_restores_manif
     assert {source: Path(target).read_bytes() for source, target in mappings(home, 'backups').items()} == expected
 
 
-@pytest.mark.parametrize('corruption', ['missing', 'foreign', 'extra-mapping'])
-def test_internal_pending_reference_recovery_completes_missing_and_refuses_contradictions(roots, monkeypatch, corruption):
+def test_internal_pending_reference_recovery_completes_missing_and_refuses_contradictions(tmp_path_factory):
+    for corruption in ('missing', 'foreign', 'extra-mapping'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('internal_pending_reference_rec')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_internal_pending_reference_recovery_completes_missing_and_refuses_contradictions(roots, monkeypatch, corruption)
+            except Exception as error:
+                error.add_note(f"Scenario {corruption=}")
+                raise
+
+
+def _check_internal_pending_reference_recovery_completes_missing_and_refuses_contradictions(roots, monkeypatch, corruption):
     import uuid
     home, cwd = roots
     expected = partition_fixture(roots, monkeypatch)
@@ -947,8 +1183,19 @@ def test_legacy_conversion_preserves_already_published_complete_v1_record_bytes(
     assert not journal.exists()
 
 
-@pytest.mark.parametrize('strategy', ['unit', 'files'])
-def test_directory_only_plan_also_scales_past_the_reader_bound(roots, strategy):
+def test_directory_only_plan_also_scales_past_the_reader_bound(tmp_path_factory):
+    for strategy in ('unit', 'files'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('directory_only_plan_also_scale')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_directory_only_plan_also_scales_past_the_reader_bound(roots, strategy)
+            except Exception as error:
+                error.add_note(f"Scenario {strategy=}")
+                raise
+
+
+def _check_directory_only_plan_also_scales_past_the_reader_bound(roots, strategy):
     home, cwd = roots
     old = home / OLD
     old.mkdir()
@@ -1000,8 +1247,19 @@ def test_power_cut_model_cannot_commit_a_finally_block_after_interruption(roots,
         durable.sync_dir(home)
 
 
-@pytest.mark.parametrize('resource', ['database', 'attachments'])
-def test_files_resume_preserves_existing_ancestor_of_new_missing_custom_parent(roots, resource):
+def test_files_resume_preserves_existing_ancestor_of_new_missing_custom_parent(tmp_path_factory):
+    for resource in ('database', 'attachments'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            tmp_path = tmp_path_factory.mktemp('files_resume_preserves_existin')
+            roots = _isolated_roots(tmp_path, monkeypatch)
+            try:
+                _check_files_resume_preserves_existing_ancestor_of_new_missing_custom_parent(roots, resource)
+            except Exception as error:
+                error.add_note(f"Scenario {resource=}")
+                raise
+
+
+def _check_files_resume_preserves_existing_ancestor_of_new_missing_custom_parent(roots, resource):
     home, cwd = roots
     source = put(home / OLD / 'backups/a.zip')
     (home / NEW).mkdir()

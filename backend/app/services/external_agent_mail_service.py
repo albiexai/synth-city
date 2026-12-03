@@ -415,11 +415,17 @@ class ExternalAgentMailService:
         message_id: int,
     ) -> ExternalAgentMailRequestStatus:
         """Acknowledge a request as an external actor without member evidence."""
+        from app.services.agent_team_supervisor_service import is_supervisor_message
+
         # Apply the same actor access gate before any request state change.
         thread = await self.thread(db, actor, message_id)
         root = await db.get(MailMessage, thread.root.id)
         if root.kind not in {"context_request", "handoff"}:
             raise ValueError("Message is not a request")
+        # A Supervisor finish request needs a lesson reply. A receipt acknowledgement
+        # must leave its pending, answered or superseded status intact.
+        if root.kind == "context_request" and is_supervisor_message(thread.root):
+            return await self.request_status(db, actor, root.id)
         if root.request_status in {"pending", "answered"}:
             if root.request_status == "pending":
                 # #1240: the request ends without an answer from a known member.

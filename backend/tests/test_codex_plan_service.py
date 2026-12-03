@@ -61,6 +61,7 @@ def _write_rollout(path: Path, rows: list[dict]) -> None:
     )
 
 
+@pytest.mark.invariant
 def test_codex_plan_snapshots_omit_prompt_like_fields(tmp_path):
     from app.services.codex_plan_service import CodexPlanService
 
@@ -134,6 +135,7 @@ def test_codex_plan_snapshots_omit_prompt_like_fields(tmp_path):
     assert "PREVIEW_PROMPT_SENTINEL" not in serialized
 
 
+@pytest.mark.invariant
 def test_codex_plan_uses_latest_snapshot_and_project_filter(tmp_path):
     from app.services.codex_plan_service import CodexPlanService
 
@@ -260,6 +262,7 @@ async def test_plan_api_dispatches_codex_provider(monkeypatch, tmp_path):
     assert response["plans"][0]["source"] == "codex-cli"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_plan_api_rejects_unknown_provider():
     from app.api.v1 import plans as plans_api

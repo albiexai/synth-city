@@ -23,7 +23,7 @@ from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_supervisor_service import is_supervisor_message, supervisor_inbox
 from app.services.github_verification_service import github_verification_service as service
 from tests.agent_teams.test_github_verification_service import (  # noqa: F401  (fixtures and helpers)
-    _HoldClient, _diagnostic_revision, _http_error, _item, _scope, capability_enforcement, db,
+    _HoldClient, _database, _diagnostic_revision, _http_error, _item, _scope, capability_enforcement, db,
 )
 
 HEAD = "a" * 40
@@ -34,6 +34,10 @@ SUCCESS = [{"name": "ci", "status": "completed", "conclusion": "success"}]
 @pytest.fixture(autouse=True)
 def gate(monkeypatch):
     """The reviewer-acceptance gate is covered in test_head_acceptance.py; here it answers 'accepted' unless a test says no."""
+    return _accepted_gate(monkeypatch)
+
+
+def _accepted_gate(monkeypatch):
     mock = AsyncMock(return_value=None)
     monkeypatch.setattr(acceptance, "gate_note", mock)
     return mock
@@ -98,6 +102,7 @@ async def _poll(db, scope, client, times=1):
 
 # ---- the daily cap on a ready item ----
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cap_reached_records_the_reason_and_sends_one_notice_to_each_side(db):
     scope = await _scope(db, merge_policy="auto", max_auto_merges_per_day=1)
@@ -123,6 +128,7 @@ async def test_cap_reached_records_the_reason_and_sends_one_notice_to_each_side(
     assert operator[0].payload["reason"] == "auto_merge_cap_reached"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_no_operator_notice_without_a_bound_supervisor(db):
     scope = await _scope(db, merge_policy="auto", max_auto_merges_per_day=0)
@@ -131,6 +137,7 @@ async def test_no_operator_notice_without_a_bound_supervisor(db):
     assert await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_merge_below_the_cap_still_happens_and_sends_no_not_fired_notice(db):
     scope = await _scope(db, merge_policy="auto", max_auto_merges_per_day=2)
@@ -144,6 +151,7 @@ async def test_a_merge_below_the_cap_still_happens_and_sends_no_not_fired_notice
 
 # ---- usage ----
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_usage_counts_only_this_scopes_merges_of_the_last_24_hours(db):
     scope = await _scope(db, merge_policy="auto", max_auto_merges_per_day=5)
@@ -169,6 +177,7 @@ async def test_the_scope_list_carries_usage_and_the_cap(db):
 
 # ---- an escalated item ----
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_eligible_settled_diagnostic_escalation_merges_the_accepted_head(db, gate):
     scope, item, revision, client = await _escalated(db)
@@ -189,12 +198,33 @@ async def test_an_eligible_settled_diagnostic_escalation_merges_the_accepted_hea
     assert await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", [
-    "head_changed", "not_accepted", "hold_label", "draft", "no_leader_approval", "human_policy", "already_given_back",
-    "pending_approval", "design_issue", "foreign_pr", "other_pr_number",
+@pytest.mark.parametrize("case_rows", [
+    pytest.param(('head_changed', 'not_accepted'), id="exact_acceptance"),
+    pytest.param(('hold_label', 'draft', 'human_policy'), id="ready_under_merge_policy"),
+    pytest.param(('no_leader_approval',), id="current_leader_approval"),
+    pytest.param((
+        'already_given_back',
+        'design_issue',
+        'foreign_pr',
+        'other_pr_number',
+    ), id="eligible_bound_attempt"),
+    pytest.param(('pending_approval',), id="pending_scope_decision"),
 ])
-async def test_every_other_case_stays_escalated_and_silent(db, gate, case):
+async def test_every_other_case_stays_escalated_and_silent(case_rows):
+    for case in case_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                gate = _accepted_gate(monkeypatch)
+                async with _database() as db:
+                    await _check_every_other_case_stays_escalated_and_silent(db, gate, case)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {case=}")
+            raise
+
+
+async def _check_every_other_case_stays_escalated_and_silent(db, gate, case):
     scope, item, revision, client = await _escalated(db)
     if case == "head_changed":
         client.pull["head"]["sha"] = OTHER
@@ -231,6 +261,7 @@ async def test_every_other_case_stays_escalated_and_silent(db, gate, case):
     assert await _notices(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_escalation_that_is_not_a_settled_diagnostic_is_not_eligible_and_says_so_once(db):
     scope, item, _revision, client = await _escalated(db, settled=False)
@@ -246,6 +277,7 @@ async def test_an_escalation_that_is_not_a_settled_diagnostic_is_not_eligible_an
     assert notices[0].payload["detail"] == "escalated: retry_count_exhausted"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_diagnostic_for_another_escalation_is_not_a_settled_one(db):
     scope, item, revision, client = await _escalated(db)
@@ -256,6 +288,7 @@ async def test_a_diagnostic_for_another_escalation_is_not_a_settled_one(db):
     assert item.dispatch_status == "escalated" and "item_not_eligible" in item.status_note
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_later_revision_means_the_diagnostic_is_no_longer_the_newest(db):
     scope, item, revision, client = await _escalated(db)
@@ -270,6 +303,7 @@ async def test_a_later_revision_means_the_diagnostic_is_no_longer_the_newest(db)
     assert item.dispatch_status == "escalated" and client.merge_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_cap_reached_on_an_eligible_escalated_item_records_it_once_and_stays_escalated(db):
     scope, item, _revision, client = await _escalated(db, cap=1)
@@ -286,9 +320,20 @@ async def test_cap_reached_on_an_eligible_escalated_item_records_it_once_and_sta
     assert client.merge_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["retry_count", "last_verified_sha", "pending_approval", "nonce"])
-async def test_a_change_while_github_is_read_stops_the_transition(db, change):
+async def test_a_change_while_github_is_read_stops_the_transition():
+    change_rows = ('retry_count', 'last_verified_sha', 'pending_approval', 'nonce')
+    for change in change_rows:
+        try:
+            async with _database() as db:
+                await _check_a_change_while_github_is_read_stops_the_transition(db, change)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {change=}")
+            raise
+
+
+async def _check_a_change_while_github_is_read_stops_the_transition(db, change):
     """The conditional update is the fence: whatever moved after the first read leaves the item escalated."""
     scope, item, revision, client = await _escalated(db)
 
@@ -317,6 +362,7 @@ async def test_a_change_while_github_is_read_stops_the_transition(db, change):
     assert client.merge_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_item_merged_outside_is_still_recorded_as_before(db):
     scope, item, _revision, client = await _escalated(db)
@@ -366,32 +412,46 @@ async def _note(db, item_id):
     return await db.scalar(select(GithubWorkItem.status_note).where(GithubWorkItem.id == item_id))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["escalated", "ready"])
-async def test_the_bound_supervisor_sees_exactly_one_notice_and_nobody_else_does(db, state):
-    scope, item, client = await _not_fired_state(db, state)
-    await _poll(db, scope, client, times=3)
+async def test_the_bound_supervisor_sees_exactly_one_notice_and_nobody_else_does():
+    state_rows = ('escalated', 'ready')
+    for state in state_rows:
+        try:
+            async with _database() as db:
+                scope, item, client = await _not_fired_state(db, state)
+                await _poll(db, scope, client, times=3)
 
-    seen = await supervisor_inbox(db, SimpleNamespace(id=6))
-    assert len(seen) == 1
-    assert seen[0].payload["notice"] == "auto_merge_not_fired" and seen[0].payload["work_item_id"] == item.id
-    with pytest.raises(PermissionError):
-        await supervisor_inbox(db, SimpleNamespace(id=9))  # an actor bound to no team
-    other = AgentTeamPreset(name="Other", description="", created_by="t", supervisor_actor_id=7)
-    db.add(other)
-    await db.commit()
-    assert await supervisor_inbox(db, SimpleNamespace(id=7)) == []  # another team's Supervisor sees nothing of it
+                seen = await supervisor_inbox(db, SimpleNamespace(id=6))
+                assert len(seen) == 1
+                assert seen[0].payload["notice"] == "auto_merge_not_fired" and seen[0].payload["work_item_id"] == item.id
+                with pytest.raises(PermissionError):
+                    await supervisor_inbox(db, SimpleNamespace(id=9))  # an actor bound to no team
+                other = AgentTeamPreset(name="Other", description="", created_by="t", supervisor_actor_id=7)
+                db.add(other)
+                await db.commit()
+                assert await supervisor_inbox(db, SimpleNamespace(id=7)) == []  # another team's Supervisor sees nothing of it
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {state=}")
+            raise
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["escalated", "ready"])
-async def test_the_leader_receives_the_notice_once_and_never_the_operator_row(db, state):
-    scope, _item, client = await _not_fired_state(db, state)
-    await _poll(db, scope, client, times=3)
-    assert len(await _leader_receipts(db, scope, with_payload_key="auto_merge_not_fired" if state == "ready" else "github_auto_merge_not_fired")) == 1
-    assert await _leader_receipts(db, scope, with_payload_key="notice") == []  # the operator row has no member receipts
-    operator = _to_operator(await _notices(db))
-    assert len(operator) == 1 and (await db.execute(select(MailReceipt).where(MailReceipt.message_id == operator[0].id))).first() is None
+async def test_the_leader_receives_the_notice_once_and_never_the_operator_row():
+    state_rows = ('escalated', 'ready')
+    for state in state_rows:
+        try:
+            async with _database() as db:
+                scope, _item, client = await _not_fired_state(db, state)
+                await _poll(db, scope, client, times=3)
+                assert len(await _leader_receipts(db, scope, with_payload_key="auto_merge_not_fired" if state == "ready" else "github_auto_merge_not_fired")) == 1
+                assert await _leader_receipts(db, scope, with_payload_key="notice") == []  # the operator row has no member receipts
+                operator = _to_operator(await _notices(db))
+                assert len(operator) == 1 and (await db.execute(select(MailReceipt).where(MailReceipt.message_id == operator[0].id))).first() is None
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {state=}")
+            raise
 
 
 def _row(**overrides):
@@ -404,6 +464,7 @@ def _row(**overrides):
     return SimpleNamespace(**base)
 
 
+@pytest.mark.invariant
 def test_the_supervisor_recognizer_accepts_only_the_exact_notice_shape():
     assert is_supervisor_message(_row()) is True
     good = _row().payload
@@ -431,11 +492,22 @@ class _Boom(RuntimeError):
     pass
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["escalated", "ready"])
 @pytest.mark.parametrize("boundary", ["operator_row", "before_leader_send", "after_leader_commit"])
-async def test_a_failure_at_any_boundary_leaves_nothing_half_done_and_the_next_poll_completes_it(
-        db, monkeypatch, state, boundary):
+async def test_a_failure_at_any_boundary_leaves_nothing_half_done_and_the_next_poll_completes_it(boundary):
+    state_rows = ('escalated', 'ready')
+    for state in state_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                async with _database() as db:
+                    await _check_a_failure_at_any_boundary_leaves_nothing_half_done_and_the_next_poll_completes_it(db, monkeypatch, state, boundary)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {state=}")
+            raise
+
+
+async def _check_a_failure_at_any_boundary_leaves_nothing_half_done_and_the_next_poll_completes_it(db, monkeypatch, state, boundary):
     scope, item, client = await _not_fired_state(db, state)
     item_id = item.id  # a rollback expires the objects; keep plain values
     original_send = agent_mail_service.send_broadcast
@@ -493,6 +565,10 @@ DONE = {"name": "optional", "status": "completed", "conclusion": "success"}
 
 @pytest.fixture
 def clock(monkeypatch):
+    return _frozen_clock(monkeypatch)
+
+
+def _frozen_clock(monkeypatch):
     import app.services.github_verification_service as verification_module
 
     class Clock(datetime):
@@ -532,6 +608,7 @@ async def _stalled(db, clock):
     return scope, item, client
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_check_rerun_long_after_an_earlier_wait_gets_a_fresh_wait_not_a_false_stall(db, clock):
     scope, item, client = await _ready(db)
@@ -554,6 +631,7 @@ async def test_a_check_rerun_long_after_an_earlier_wait_gets_a_fresh_wait_not_a_
     assert await _ready_messages(db) == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_capped_item_merges_once_capacity_returns_and_is_not_notified_again(db):
     scope, item, client = await _ready(db, cap=1)
@@ -574,6 +652,7 @@ async def test_a_capped_item_merges_once_capacity_returns_and_is_not_notified_ag
     assert len(_to_operator(await _notices(db))) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_capped_item_still_passes_every_gate_when_offered_again(db):
     scope, item, client = await _ready(db, cap=1)
@@ -589,6 +668,7 @@ async def test_a_capped_item_still_passes_every_gate_when_offered_again(db):
     assert "held for independent review" in item.status_note  # the note names the cause that applies now
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_stalled_item_merges_once_the_same_heads_checks_are_green(db, clock):
     scope, item, client = await _stalled(db, clock)
@@ -605,6 +685,7 @@ async def test_a_stalled_item_merges_once_the_same_heads_checks_are_green(db, cl
     assert len(await _ready_messages(db)) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_stalled_item_with_a_pending_commit_status_stays_with_a_human(db, clock):
     scope, item, client = await _stalled(db, clock)
@@ -618,9 +699,25 @@ async def test_a_stalled_item_with_a_pending_commit_status_stays_with_a_human(db
     assert len(await _ready_messages(db)) == 1
 
 
-@pytest.mark.parametrize("state", ["failure", "error", "success"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_stalled_item_is_offered_again_only_when_its_commit_statuses_succeeded(db, clock, state):
+@pytest.mark.parametrize("state_rows", [
+    pytest.param(('failure', 'error'), id="negative_commit_status"),
+    pytest.param(('success',), id="successful_commit_status"),
+])
+async def test_a_stalled_item_is_offered_again_only_when_its_commit_statuses_succeeded(state_rows):
+    for state in state_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                clock = _frozen_clock(monkeypatch)
+                async with _database() as db:
+                    await _check_a_stalled_item_is_offered_again_only_when_its_commit_statuses_succeeded(db, clock, state)
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {state=}")
+            raise
+
+
+async def _check_a_stalled_item_is_offered_again_only_when_its_commit_statuses_succeeded(db, clock, state):
     scope, item, client = await _stalled(db, clock)
     note = item.status_note
     client.check_runs = SUCCESS + [DONE]
@@ -637,33 +734,49 @@ async def test_a_stalled_item_is_offered_again_only_when_its_commit_statuses_suc
     assert len(await _ready_messages(db)) == 1
 
 
-@pytest.mark.parametrize("moved", ["pull", "verified"])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_stalled_item_whose_head_moved_is_not_offered_again(db, clock, moved):
-    scope, item, client = await _stalled(db, clock)
-    note = item.status_note
-    client.pull["head"]["sha"] = OTHER
-    if moved == "verified":  # a later head was verified, but the stall was recorded for the earlier one
-        item.last_verified_sha = OTHER
-        await db.commit()
-    client.check_runs = list(SUCCESS)
-    await _poll(db, scope, client)
-    await db.refresh(item)
-    assert item.status_note == note and client.merge_calls == 0
+async def test_a_stalled_item_whose_head_moved_is_not_offered_again():
+    moved_rows = ('pull', 'verified')
+    for moved in moved_rows:
+        try:
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                clock = _frozen_clock(monkeypatch)
+                async with _database() as db:
+                    scope, item, client = await _stalled(db, clock)
+                    note = item.status_note
+                    client.pull["head"]["sha"] = OTHER
+                    if moved == "verified":  # a later head was verified, but the stall was recorded for the earlier one
+                        item.last_verified_sha = OTHER
+                        await db.commit()
+                    client.check_runs = list(SUCCESS)
+                    await _poll(db, scope, client)
+                    await db.refresh(item)
+                    assert item.status_note == note and client.merge_calls == 0
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {moved=}")
+            raise
 
 
-@pytest.mark.parametrize("note", [
-    "Auto-merge blocked: distinct current-round leader approval is required (approval is missing).",
-    "Auto-merge blocked by repository policy; requires human merge.",
-    "Auto-merge failed with GitHub status 500; requires human merge.",
-    "Auto-merge retry budget exhausted after transient merge failure: mergeable_state=blocked",
-])
+@pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_other_human_merge_fallbacks_stay_with_a_human(db, note):
-    scope, item, client = await _ready(db)
-    item.status_note = note
-    await db.commit()
-    await _poll(db, scope, client, times=2)
-    await db.refresh(item)
-    assert item.status_note == note and client.merge_calls == 0
-    assert await _ready_messages(db) == []
+async def test_other_human_merge_fallbacks_stay_with_a_human():
+    note_rows = (
+        'Auto-merge blocked: distinct current-round leader approval is required (approval is missing).',
+        'Auto-merge blocked by repository policy; requires human merge.',
+        'Auto-merge failed with GitHub status 500; requires human merge.',
+        'Auto-merge retry budget exhausted after transient merge failure: mergeable_state=blocked',
+    )
+    for note in note_rows:
+        try:
+            async with _database() as db:
+                scope, item, client = await _ready(db)
+                item.status_note = note
+                await db.commit()
+                await _poll(db, scope, client, times=2)
+                await db.refresh(item)
+                assert item.status_note == note and client.merge_calls == 0
+                assert await _ready_messages(db) == []
+        except (Exception, pytest.fail.Exception) as error:
+            error.add_note(f"Case parameters {note=}")
+            raise

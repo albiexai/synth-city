@@ -6,6 +6,7 @@ with their reason. A repository that can't be read leaves the membership incompl
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
 import httpx
@@ -25,6 +26,7 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services import campaign_record_service as campaigns
+from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.github_client import GithubClient, GithubClientResponseError
 
@@ -38,9 +40,9 @@ def _app_pragmas(connection, _record):
     connection.execute("PRAGMA journal_mode=WAL")
 
 
-@pytest_asyncio.fixture
-async def db(tmp_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'campaigns.db'}")
+@asynccontextmanager
+async def _db_session(directory):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{directory / 'campaigns.db'}")
     # As the application runs SQLite (V1 review 6072435444): with foreign keys enforced.
     event.listen(engine.sync_engine, "connect", _app_pragmas)
     async with engine.begin() as conn:
@@ -50,6 +52,12 @@ async def db(tmp_path):
             yield session
     finally:
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path):
+    async with _db_session(tmp_path) as session:
+        yield session
 
 
 def _issue(repo, number, state="open", labels=("v4.4",), milestone=None):
@@ -85,6 +93,9 @@ class FakeGithub:
         self._check(repo)
         return self.milestone_issues.get((repo, milestone), [])
 
+    async def get_pull(self, owner, repo, number):
+        raise GithubClientResponseError("Pull request details are not seeded")
+
 
 class World:
     pass
@@ -93,6 +104,24 @@ class World:
 @pytest_asyncio.fixture
 async def world(db):
     """Team A watches o/a1 and o/a2; team B watches o/b1."""
+    return await _seed_world(db)
+
+
+@asynccontextmanager
+async def fresh_world(tmp_path, tag):
+    """A database and world of their own, for one variant of a folded test. The snapshot cache is keyed by campaign
+    id, which starts at 1 in every database, so it is cleared on the way in and out."""
+    directory = tmp_path / tag
+    directory.mkdir()
+    snapshots.clear_cache()
+    try:
+        async with _db_session(directory) as session:
+            yield session, await _seed_world(session)
+    finally:
+        snapshots.clear_cache()
+
+
+async def _seed_world(db):
     w = World()
     team, other = AgentTeamPreset(name="A"), AgentTeamPreset(name="B")
     db.add_all([team, other])
@@ -124,6 +153,7 @@ async def _stopped(db, item_id, outcome, at, **evidence):
 
 
 # The record
+@pytest.mark.invariant
 async def test_a_campaign_is_bound_to_the_team_lifetime_with_its_selector(db, world):
     campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
     key = await audit.current_context_key(db, "team", world.team)
@@ -138,30 +168,37 @@ async def test_a_campaign_is_bound_to_the_team_lifetime_with_its_selector(db, wo
     assert (started.team_context_key, started.actor_kind) == (key, "operator")
 
 
-@pytest.mark.parametrize("selector", ["", "label:", "milestone:  ", "parent:1238", "Label:v4.4", "v4.4"])
-async def test_a_malformed_selector_is_refused(db, world, selector):
-    with pytest.raises(campaigns.CampaignError) as refused:
-        await campaigns.start(db, world.team, selector, started_at=T0, actor=OPERATOR)
-    assert refused.value.code == "campaign_selector_invalid"
-    assert (await db.scalars(select(Campaign))).all() == []
+@pytest.mark.invariant
+async def test_a_malformed_selector_is_refused(tmp_path):
+    # Scenario: each malformed selector on a database of its own (was 6 parametrized cases).
+    for n, selector in enumerate(["", "label:", "milestone:  ", "parent:1238", "Label:v4.4", "v4.4"]):
+        async with fresh_world(tmp_path, f"selector-{n}") as (db, world):
+            with pytest.raises(campaigns.CampaignError) as refused:
+                await campaigns.start(db, world.team, selector, started_at=T0, actor=OPERATOR)
+            assert refused.value.code == "campaign_selector_invalid", selector
+            assert (await db.scalars(select(Campaign))).all() == [], selector
 
 
-@pytest.mark.parametrize("status", ["active", "finishing"])
-async def test_a_team_has_at_most_one_active_or_finishing_campaign(db, world, status):
-    first = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
-    await db.execute(update(Campaign).where(Campaign.id == first.id).values(status=status))
-    await db.commit()
-    with pytest.raises(campaigns.CampaignError) as refused:
-        await campaigns.start(db, world.team, "milestone:v4.5", started_at=T0, actor=OPERATOR)
-    assert refused.value.code == "campaign_already_active"
-    # The database itself refuses a second one, whatever wrote it.
-    db.add(Campaign(team_context_key=first.team_context_key, preset_id=world.team, selector="label:x",
-                    status="active", started_at=T0))
-    with pytest.raises(IntegrityError):
-        await db.commit()
-    await db.rollback()
+@pytest.mark.invariant
+async def test_a_team_has_at_most_one_active_or_finishing_campaign(tmp_path):
+    # Scenario: an active, then a finishing first campaign, each on a database of its own (was 2 parametrized cases).
+    for status in ("active", "finishing"):
+        async with fresh_world(tmp_path, status) as (db, world):
+            first = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+            await db.execute(update(Campaign).where(Campaign.id == first.id).values(status=status))
+            await db.commit()
+            with pytest.raises(campaigns.CampaignError) as refused:
+                await campaigns.start(db, world.team, "milestone:v4.5", started_at=T0, actor=OPERATOR)
+            assert refused.value.code == "campaign_already_active", status
+            # The database itself refuses a second one, whatever wrote it.
+            db.add(Campaign(team_context_key=first.team_context_key, preset_id=world.team, selector="label:x",
+                            status="active", started_at=T0))
+            with pytest.raises(IntegrityError):
+                await db.commit()
+            await db.rollback()
 
 
+@pytest.mark.invariant
 async def test_a_finished_campaign_makes_room_for_the_next(db, world):
     first = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
     await db.execute(update(Campaign).where(Campaign.id == first.id).values(
@@ -172,6 +209,7 @@ async def test_a_finished_campaign_makes_room_for_the_next(db, world):
     assert (await campaigns.current(db, world.team)).id == second.id
 
 
+@pytest.mark.invariant
 async def test_an_unknown_status_is_refused_by_the_database(db, world):
     db.add(Campaign(team_context_key="team:1:x", preset_id=world.team, selector="label:x", status="paused",
                     started_at=T0))
@@ -180,6 +218,7 @@ async def test_an_unknown_status_is_refused_by_the_database(db, world):
     await db.rollback()
 
 
+@pytest.mark.invariant
 async def test_a_new_team_lifetime_does_not_inherit_the_old_campaign(db, world):
     await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
     # The preset id is reused after its team was deleted: the old lifetime key is retired.
@@ -195,6 +234,7 @@ async def test_a_new_team_lifetime_does_not_inherit_the_old_campaign(db, world):
 
 
 # Membership across the team's repositories
+@pytest.mark.invariant
 async def test_a_label_campaign_has_members_from_every_repository_the_team_watches(db, world):
     campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
     github = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 2, state="closed"),
@@ -207,6 +247,7 @@ async def test_a_label_campaign_has_members_from_every_repository_the_team_watch
     assert [(r.repo, r.complete) for r in membership.repositories] == [("o/a1", True), ("o/a2", True)]
 
 
+@pytest.mark.invariant
 async def test_a_milestone_campaign_matches_the_title_in_each_repository(db, world):
     campaign = await campaigns.start(db, world.team, "milestone:v4.4", started_at=T0, actor=OPERATOR)
     github = FakeGithub(  # GitHub milestones are per repository: the same title has a different number in each
@@ -219,67 +260,75 @@ async def test_a_milestone_campaign_matches_the_title_in_each_repository(db, wor
     assert membership.complete is True
 
 
-@pytest.mark.parametrize("milestones,reason", [
-    ([], "milestone_not_found"),
-    ([{"number": 2, "title": "v4.4"}, {"number": 3, "title": "v4.4"}], "milestone_ambiguous"),
-])
-async def test_a_milestone_that_is_not_exactly_one_leaves_that_repository_incomplete(db, world, milestones, reason):
-    campaign = await campaigns.start(db, world.team, "milestone:v4.4", started_at=T0, actor=OPERATOR)
-    github = FakeGithub(milestones={"a1": [{"number": 7, "title": "v4.4"}], "a2": milestones},
-                        milestone_issues={("a1", 7): [_issue("a1", 1, milestone=7)]})
-    membership = await campaigns.members(db, campaign, github)
-    assert membership.complete is False
-    assert [(r.repo, r.complete, r.reason) for r in membership.repositories] == [
-        ("o/a1", True, None), ("o/a2", False, reason)]
-    assert [(m.repo, m.issue_number) for m in membership.members] == [("o/a1", 1)]
-
-
-async def test_an_unreadable_repository_leaves_the_membership_incomplete_not_empty(db, world):
-    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
-    membership = await campaigns.members(db, campaign, FakeGithub(labelled={"a1": [_issue("a1", 1)]},
-                                                                  broken={"a2"}))
-    assert membership.complete is False
-    assert [(r.repo, r.complete, r.reason) for r in membership.repositories] == [
-        ("o/a1", True, None), ("o/a2", False, "github_unreadable")]
+@pytest.mark.invariant
+async def test_an_unresolved_repository_leaves_the_membership_incomplete_not_empty(tmp_path):
+    # Scenario: no matching milestone, two matching milestones, and an unreadable repository, each on a database of
+    # its own (was test_a_milestone_that_is_not_exactly_one_leaves_that_repository_incomplete[2 cases] and
+    # test_an_unreadable_repository_leaves_the_membership_incomplete_not_empty).
+    for milestones, reason in (([], "milestone_not_found"),
+                               ([{"number": 2, "title": "v4.4"}, {"number": 3, "title": "v4.4"}],
+                                "milestone_ambiguous")):
+        async with fresh_world(tmp_path, reason) as (db, world):
+            campaign = await campaigns.start(db, world.team, "milestone:v4.4", started_at=T0, actor=OPERATOR)
+            github = FakeGithub(milestones={"a1": [{"number": 7, "title": "v4.4"}], "a2": milestones},
+                                milestone_issues={("a1", 7): [_issue("a1", 1, milestone=7)]})
+            membership = await campaigns.members(db, campaign, github)
+            assert membership.complete is False, reason
+            assert [(r.repo, r.complete, r.reason) for r in membership.repositories] == [
+                ("o/a1", True, None), ("o/a2", False, reason)]
+            assert [(m.repo, m.issue_number) for m in membership.members] == [("o/a1", 1)], reason
+    async with fresh_world(tmp_path, "unreadable") as (db, world):
+        campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+        membership = await campaigns.members(db, campaign, FakeGithub(labelled={"a1": [_issue("a1", 1)]},
+                                                                      broken={"a2"}))
+        assert membership.complete is False
+        assert [(r.repo, r.complete, r.reason) for r in membership.repositories] == [
+            ("o/a1", True, None), ("o/a2", False, "github_unreadable")]
 
 
 # Deferral and supersession (#1219)
-@pytest.mark.parametrize("outcome,evidence,destination", [
-    ("deferred", {"target_milestone": "v4.5"}, "v4.5"),
-    ("superseded", {"superseding_pr_number": 1400, "merge_commit_sha": "a" * 40}, "PR #1400"),
-])
-async def test_a_deferred_or_superseded_issue_leaves_membership_with_its_reason(db, world, outcome, evidence,
-                                                                               destination):
-    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
-    await _stopped(db, world.items[("a1", 2)], outcome, T0 + timedelta(hours=2), **evidence)
-    github = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 2)], "a2": []})  # it still carries the label
-    membership = await campaigns.members(db, campaign, github)
-    assert [(m.repo, m.issue_number) for m in membership.members] == [("o/a1", 1)]
-    (departure,) = membership.departures
-    assert (departure.repo, departure.issue_number, departure.outcome, departure.destination, departure.reason,
-            departure.at) == ("o/a1", 2, outcome, destination, "Tracking moved to the recorded destination.",
-                              T0 + timedelta(hours=2))
+@pytest.mark.invariant
+async def test_a_deferred_or_superseded_issue_leaves_membership_with_its_reason(tmp_path):
+    # Scenario: a deferral, then a supersession, each on a database of its own (was 2 parametrized cases).
+    for outcome, evidence, destination in (
+            ("deferred", {"target_milestone": "v4.5"}, "v4.5"),
+            ("superseded", {"superseding_pr_number": 1400, "merge_commit_sha": "a" * 40}, "PR #1400")):
+        async with fresh_world(tmp_path, outcome) as (db, world):
+            campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+            await _stopped(db, world.items[("a1", 2)], outcome, T0 + timedelta(hours=2), **evidence)
+            github = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 2)], "a2": []})  # still labelled
+            membership = await campaigns.members(db, campaign, github)
+            assert [(m.repo, m.issue_number) for m in membership.members] == [("o/a1", 1)], outcome
+            (departure,) = membership.departures
+            assert (departure.repo, departure.issue_number, departure.outcome, departure.destination, departure.reason,
+                    departure.at) == ("o/a1", 2, outcome, destination, "Tracking moved to the recorded destination.",
+                                      T0 + timedelta(hours=2))
 
 
-async def test_departures_outside_the_campaign_or_the_team_do_not_count(db, world):
-    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
-    await _stopped(db, world.items[("a1", 1)], "deferred", T0 - timedelta(days=1), target_milestone="v4.3")
-    await _stopped(db, world.items[("b1", 9)], "deferred", T0 + timedelta(hours=1), target_milestone="v4.5")
-    github = FakeGithub(labelled={"a1": [_issue("a1", 1)], "a2": []})
-    membership = await campaigns.members(db, campaign, github)
-    assert [(m.repo, m.issue_number) for m in membership.members] == [("o/a1", 1)]
-    assert membership.departures == []
-
-
-async def test_a_finished_campaign_ignores_departures_after_its_finish(db, world):
-    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
-    await db.execute(update(Campaign).where(Campaign.id == campaign.id).values(
-        status="finished", finished_at=T0 + timedelta(days=1)))
-    await db.commit()
-    await db.refresh(campaign)
-    await _stopped(db, world.items[("a1", 2)], "deferred", T0 + timedelta(days=2), target_milestone="v4.5")
-    membership = await campaigns.members(db, campaign, FakeGithub(labelled={"a1": [_issue("a1", 2)], "a2": []}))
-    assert [(m.issue_number) for m in membership.members] == [2] and membership.departures == []
+@pytest.mark.invariant
+async def test_departures_outside_the_campaign_team_or_finish_do_not_count(tmp_path):
+    # Scenario: a departure before the start and another team's departure; then a departure after a finished
+    # campaign's finish; each on a database of its own (was
+    # test_departures_outside_the_campaign_or_the_team_do_not_count and
+    # test_a_finished_campaign_ignores_departures_after_its_finish).
+    async with fresh_world(tmp_path, "outside") as (db, world):
+        campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+        await _stopped(db, world.items[("a1", 1)], "deferred", T0 - timedelta(days=1), target_milestone="v4.3")
+        await _stopped(db, world.items[("b1", 9)], "deferred", T0 + timedelta(hours=1), target_milestone="v4.5")
+        github = FakeGithub(labelled={"a1": [_issue("a1", 1)], "a2": []})
+        membership = await campaigns.members(db, campaign, github)
+        assert [(m.repo, m.issue_number) for m in membership.members] == [("o/a1", 1)]
+        assert membership.departures == []
+    async with fresh_world(tmp_path, "after-finish") as (db, world):
+        campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+        await db.execute(update(Campaign).where(Campaign.id == campaign.id).values(
+            status="finished", finished_at=T0 + timedelta(days=1)))
+        await db.commit()
+        await db.refresh(campaign)
+        await _stopped(db, world.items[("a1", 2)], "deferred", T0 + timedelta(days=2), target_milestone="v4.5")
+        membership = await campaigns.members(db, campaign,
+                                             FakeGithub(labelled={"a1": [_issue("a1", 2)], "a2": []}))
+        assert [(m.issue_number) for m in membership.members] == [2] and membership.departures == []
 
 
 # Team lifetime and retained history (V1 review 6072435444)
@@ -292,6 +341,7 @@ async def _delete_team(db, preset_id):
     await db.commit()
 
 
+@pytest.mark.invariant
 async def test_a_retired_campaign_never_reads_the_replacement_teams_repositories(db, world):
     campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
     await _delete_team(db, world.team)
@@ -309,6 +359,7 @@ async def test_a_retired_campaign_never_reads_the_replacement_teams_repositories
     assert await campaigns.current(db, world.team) is None
 
 
+@pytest.mark.invariant
 async def test_a_replacement_during_the_membership_read_is_never_queried(db, world, tmp_path):
     """V1 review 6073257579: a second session replaces the team while the first is reading its lifetime."""
     from sqlalchemy import create_engine
@@ -348,35 +399,40 @@ async def test_a_replacement_during_the_membership_read_is_never_queried(db, wor
     assert [(m.repo, m.issue_number) for m in membership.members] == [("o/a1", 1)]
 
 
-async def test_a_deferral_survives_deleting_its_work_item(db, world):
-    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
-    await _stopped(db, world.items[("a1", 2)], "deferred", T0 + timedelta(hours=2), target_milestone="v4.5")
-    await db.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": world.items[("a1", 2)]})
-    await db.commit()
-    membership = await campaigns.members(db, campaign, FakeGithub(labelled={"a1": [_issue("a1", 2)], "a2": []}))
-    assert membership.members == []  # the still-labelled issue stays out
-    (departure,) = membership.departures
-    assert (departure.repo, departure.issue_number, departure.destination, departure.reason) == (
-        "o/a1", 2, "v4.5", "Tracking moved to the recorded destination.")
+@pytest.mark.invariant
+async def test_a_recorded_departure_survives_its_work_item_being_deleted_or_reused(tmp_path):
+    # Scenario: the departed item's row is deleted; then its id comes back as another team's issue; each on a
+    # database of its own (was test_a_deferral_survives_deleting_its_work_item and
+    # test_a_reused_work_item_id_cannot_redirect_a_recorded_departure).
+    async with fresh_world(tmp_path, "deleted") as (db, world):
+        campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+        await _stopped(db, world.items[("a1", 2)], "deferred", T0 + timedelta(hours=2), target_milestone="v4.5")
+        await db.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": world.items[("a1", 2)]})
+        await db.commit()
+        membership = await campaigns.members(db, campaign,
+                                             FakeGithub(labelled={"a1": [_issue("a1", 2)], "a2": []}))
+        assert membership.members == []  # the still-labelled issue stays out
+        (departure,) = membership.departures
+        assert (departure.repo, departure.issue_number, departure.destination, departure.reason) == (
+            "o/a1", 2, "v4.5", "Tracking moved to the recorded destination.")
+    async with fresh_world(tmp_path, "reused") as (db, world):
+        team_campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+        other_campaign = await campaigns.start(db, world.other, "label:v4.4", started_at=T0, actor=OPERATOR)
+        item_id = world.items[("a1", 2)]
+        await _stopped(db, item_id, "deferred", T0 + timedelta(hours=2), target_milestone="v4.5")
+        await db.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": item_id})
+        await db.commit()
+        # The id comes back as another team's issue.
+        db.add(GithubWorkItem(id=item_id, scope_id=world.scopes["b1"], issue_number=2, issue_title="Other",
+                              issue_url="https://x/b1/2", github_updated_at=T0, dispatch_status="pending"))
+        await db.commit()
+        other = await campaigns.members(db, other_campaign, FakeGithub(labelled={"b1": [_issue("b1", 2)]}))
+        assert [(m.repo, m.issue_number) for m in other.members] == [("o/b1", 2)] and other.departures == []
+        team = await campaigns.members(db, team_campaign, FakeGithub(labelled={"a1": [], "a2": []}))
+        assert [(d.repo, d.issue_number) for d in team.departures] == [("o/a1", 2)]
 
 
-async def test_a_reused_work_item_id_cannot_redirect_a_recorded_departure(db, world):
-    team_campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
-    other_campaign = await campaigns.start(db, world.other, "label:v4.4", started_at=T0, actor=OPERATOR)
-    item_id = world.items[("a1", 2)]
-    await _stopped(db, item_id, "deferred", T0 + timedelta(hours=2), target_milestone="v4.5")
-    await db.execute(text("DELETE FROM github_work_items WHERE id = :id"), {"id": item_id})
-    await db.commit()
-    # The id comes back as another team's issue.
-    db.add(GithubWorkItem(id=item_id, scope_id=world.scopes["b1"], issue_number=2, issue_title="Other",
-                          issue_url="https://x/b1/2", github_updated_at=T0, dispatch_status="pending"))
-    await db.commit()
-    other = await campaigns.members(db, other_campaign, FakeGithub(labelled={"b1": [_issue("b1", 2)]}))
-    assert [(m.repo, m.issue_number) for m in other.members] == [("o/b1", 2)] and other.departures == []
-    team = await campaigns.members(db, team_campaign, FakeGithub(labelled={"a1": [], "a2": []}))
-    assert [(d.repo, d.issue_number) for d in team.departures] == [("o/a1", 2)]
-
-
+@pytest.mark.invariant
 async def test_a_campaign_for_a_missing_team_is_refused_before_anything_is_written(db, world):
     with pytest.raises(campaigns.CampaignError) as refused:
         await campaigns.start(db, 999, "label:v4.4", started_at=T0, actor=OPERATOR)
@@ -388,6 +444,7 @@ async def test_a_campaign_for_a_missing_team_is_refused_before_anything_is_writt
 
 
 # The label reader
+@pytest.mark.invariant
 async def test_the_label_reader_reads_every_page_in_all_states_and_skips_pull_requests():
     requests = []
 
@@ -408,6 +465,7 @@ async def test_the_label_reader_reads_every_page_in_all_states_and_skips_pull_re
     assert [issue["number"] for issue in issues] == [1, 2] and len(requests) == 2
 
 
+@pytest.mark.invariant
 async def test_the_label_reader_refuses_an_issue_without_the_label():
     data = [_issue("r", 1, labels=("other",))]
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=data)),

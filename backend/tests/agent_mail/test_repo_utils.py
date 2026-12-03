@@ -1,6 +1,8 @@
 """Tests for repo identity derivation."""
 import subprocess
 
+import pytest
+
 from app.utils.repo_utils import derive_repo_identity
 
 
@@ -8,6 +10,7 @@ def _git(args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
+@pytest.mark.invariant
 def test_non_git_dir_uses_normalized_path(tmp_path):
     d = tmp_path / "plain"
     d.mkdir()
@@ -17,12 +20,14 @@ def test_non_git_dir_uses_normalized_path(tmp_path):
     assert len(ident["repo_id"]) == 16
 
 
+@pytest.mark.invariant
 def test_same_dir_is_stable(tmp_path):
     d = tmp_path / "stable"
     d.mkdir()
     assert derive_repo_identity(str(d)) == derive_repo_identity(str(d))
 
 
+@pytest.mark.invariant
 def test_worktrees_share_repo_id(tmp_path):
     main = tmp_path / "main"
     main.mkdir()

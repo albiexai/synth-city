@@ -31,23 +31,35 @@ function serve(page: unknown) {
   );
 }
 
-describe("compact Work list", () => {
-  it("shows one compact row per item with issue, repository, team, state, owner, PR and age", async () => {
-    const item = workItem.dispatched.response.work_item;
-    serve({ ...first, items: [item, ...first.items.slice(1)] });
-    renderRoute(<WorkPage />, "/work");
-    await settle();
-    const table = document.querySelector("[data-work-table]") as HTMLElement;
-    const headers = within(table).getAllByRole("columnheader").map((h) => h.textContent);
-    expect(headers).toEqual(["Issue", "Team", "State", "Owner", "PR", "Updated"]);
-    expect(within(table).queryByText(/Record observation|Open details|Stage|Actions/)).not.toBeInTheDocument();
-    const row = within(table).getAllByRole("row")[1];
-    expect(within(row).getByRole("link", { name: new RegExp(`^#${item.item.issue_number} `) })).toHaveAttribute("href", `/work/${item.item.id}`);
-    expect(within(row).getByText(item.repository.display_name)).toBeInTheDocument();
-    expect(within(row).getByText(item.team.name)).toBeInTheDocument();
-    expect(within(row).getByText("In progress")).toBeInTheDocument();
-    expect(within(row).queryByText(/raw status|phase|implementation/i)).not.toBeInTheDocument();
-  });
+describe("compact Work list", () => { // invariant
+  it("shows one compact row per item with issue, repository, team, state, owner, PR and age, and uses one plain sentence as the intro", async () => {
+    {
+      const item = workItem.dispatched.response.work_item;
+      serve({ ...first, items: [item, ...first.items.slice(1)] });
+      renderRoute(<WorkPage />, "/work");
+      await settle();
+      const table = document.querySelector("[data-work-table]") as HTMLElement;
+      const headers = within(table).getAllByRole("columnheader").map((h) => h.textContent);
+      expect(headers).toEqual(["Issue", "Team", "State", "Owner", "PR", "Updated"]);
+      expect(within(table).queryByText(/Record observation|Open details|Stage|Actions/)).not.toBeInTheDocument();
+      const row = within(table).getAllByRole("row")[1];
+      expect(within(row).getByRole("link", { name: new RegExp(`^#${item.item.issue_number} `) })).toHaveAttribute("href", `/work/${item.item.id}`);
+      expect(within(row).getByText(item.repository.display_name)).toBeInTheDocument();
+      expect(within(row).getByText(item.team.name)).toBeInTheDocument();
+      expect(within(row).getByText("In progress")).toBeInTheDocument();
+      expect(within(row).queryByText(/raw status|phase|implementation/i)).not.toBeInTheDocument();
+    }
+    cleanup()
+
+    {
+      serve(first);
+      renderRoute(<WorkPage />, "/work");
+      await settle();
+      expect(screen.getByText("Work across your teams. Open an item to see its history and actions.")).toBeInTheDocument();
+      expect(screen.queryByText(/Assigned harness filters describe/)).not.toBeInTheDocument();
+      await act(async () => undefined);
+    }
+  })
 
   it("shows Waiting for only while the work is not finished", async () => {
     const waitingFinished = structuredClone(finished);
@@ -142,6 +154,7 @@ describe("compact Work list", () => {
     const initial = `team_id=${repo.team.id}&scope_id=${repo.scope_id}&provider=codex-cli`;
     renderRoute(<WorkPage />, `/work?${initial}`);
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     fireEvent.change(screen.getByRole("combobox", { name: "Owner" }), { target: { value: "23" } });
     fireEvent.click(screen.getByRole("button", { name: "Queued" }));
     await settle();
@@ -154,6 +167,7 @@ describe("compact Work list", () => {
     resetFactoryReads();
     renderRoute(<WorkPage />, `/work?${query}`);
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     expect(screen.getByRole("combobox", { name: "Owner" })).toHaveValue("23");
     expect(screen.getByRole("option", { name: "Avery · Builder" })).toBeInTheDocument();
     expect(screen.getByText(/Expected order, recomputed on each poll/)).toBeInTheDocument();
@@ -163,14 +177,5 @@ describe("compact Work list", () => {
       expect(within(cells[0]).getByText(queued.repository.display_name)).toBeInTheDocument();
       expect(within(cells[2]).getByText(label, { exact: true })).toBeInTheDocument();
     }
-  });
-
-  it("uses one plain sentence as the intro", async () => {
-    serve(first);
-    renderRoute(<WorkPage />, "/work");
-    await settle();
-    expect(screen.getByText("Work across your teams. Open an item to see its history and actions.")).toBeInTheDocument();
-    expect(screen.queryByText(/Assigned harness filters describe/)).not.toBeInTheDocument();
-    await act(async () => undefined);
   });
 });

@@ -65,6 +65,7 @@ async def start(client, campaign, expected=OPEN, **kwargs):
     return await client.post(path(campaign), json={"confirm": "FINISH", "expected_open_issues": expected}, **kwargs)
 
 
+@pytest.mark.invariant
 async def test_finish_requires_direct_operator_and_confirmation(client, db, campaign, tmp_path):
     refusal = await client.get(path(campaign), headers={"X-Synth-City-Operator-Token": ""})
     assert refusal.status_code == 401 and "operator_token_required" in refusal.text
@@ -82,6 +83,7 @@ async def test_finish_requires_direct_operator_and_confirmation(client, db, camp
     assert await db.scalar(select(CampaignSnapshot.id)) is None
 
 
+@pytest.mark.invariant
 async def test_finish_requires_current_complete_open_issue_observation(client, db, campaign, github):
     preview = await client.get(path(campaign))
     assert preview.status_code == 200, preview.text
@@ -97,6 +99,7 @@ async def test_finish_requires_current_complete_open_issue_observation(client, d
     assert await db.scalar(select(CampaignSnapshot.id)) is None
 
 
+@pytest.mark.invariant
 async def test_first_freeze_survives_restart_and_keeps_early_open_issues(client, campaign, github, tmp_path):
     result = await start(client, campaign)
     assert result.status_code == 200, result.text
@@ -157,6 +160,7 @@ async def test_first_freeze_survives_restart_and_keeps_early_open_issues(client,
         await engine.dispose()
 
 
+@pytest.mark.invariant
 async def test_freeze_rolls_back_status_and_version_if_publication_fails(client, db, campaign, monkeypatch):
     assert (await start(client, campaign)).status_code == 200
     campaign_id = campaign.id

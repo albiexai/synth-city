@@ -19,6 +19,7 @@ from app.models.factory_schemas import (
     TeamWaitingInput,
 )
 from app.models.schemas import SupervisorObservation
+from app.services.agent_activity_service import _team_inputs
 from app.services.agent_team_summary_service import AgentTeamSummaryService, agent_team_summary_service
 
 NOW = datetime.now(timezone.utc)
@@ -194,6 +195,7 @@ async def test_scope_filter_drops_every_other_repository_row(db, world, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_repository_of_another_team_gives_this_team_no_needs_you_rows(db, world, monkeypatch):
     service, _ = await _service(db, world, monkeypatch)
     result = await service.needs_you(db, world.ids["team"], scope_id=world.ids["b1"])
@@ -242,22 +244,27 @@ async def test_both_filters_must_match(db, world, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filters", [{"scope_id": "a1"}, {"provider": "codex-cli"}, {"scope_id": "b1"},
-                                     {"scope_id": "a1", "provider": "claude-code"}])
-async def test_the_filter_reaches_the_summary_and_the_trim_only_touches_the_team_wide_lists(
-        db, world, monkeypatch, filters):
+@pytest.mark.invariant
+async def test_the_filter_reaches_the_summary_and_the_trim_only_touches_the_team_wide_lists(db, world, monkeypatch):
     """The work-based parts are narrowed where the summary builds them (see test_team_campaign_filters.py); this
     method passes the filter down and trims only the lists that come from team-wide services."""
     service, full = await _service(db, world, monkeypatch)
-    kwargs = {k: (world.ids[v] if k == "scope_id" else v) for k, v in filters.items()}
-    result = await service.needs_you(db, world.ids["team"], **kwargs)
-    assert service.asked == [{"scope_id": kwargs.get("scope_id"), "provider": kwargs.get("provider")}]
     trimmed = {"human_actions", "attention", "required_ci_unreadable", "reminder_attention",
                "waiting_input", "supervisor_observation"}
-    assert result.model_dump(exclude=trimmed) == full.model_dump(exclude=trimmed)
+    for filters in (
+        {"scope_id": world.ids["a1"]},
+        {"provider": "codex-cli"},
+        {"scope_id": world.ids["b1"]},
+        {"scope_id": world.ids["a1"], "provider": "claude-code"},
+    ):
+        service.asked.clear()
+        result = await service.needs_you(db, world.ids["team"], **filters)
+        assert service.asked == [{"scope_id": filters.get("scope_id"), "provider": filters.get("provider")}]
+        assert result.model_dump(exclude=trimmed) == full.model_dump(exclude=trimmed)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_unknown_preset_stays_none(db, world, monkeypatch):
     service, _ = await _service(db, world, monkeypatch)
     assert await service.needs_you(db, 999999, scope_id=world.ids["a1"]) is None
@@ -265,6 +272,7 @@ async def test_an_unknown_preset_stays_none(db, world, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("own_attention", [False, True])
+@pytest.mark.invariant
 async def test_pr_guard_ignores_other_items_and_keeps_team_coverage(db, world, client, monkeypatch, own_attention):
     ids, items = world.ids, world.items
     world.i1.pr_number = 101
@@ -282,13 +290,15 @@ async def test_pr_guard_ignores_other_items_and_keeps_team_coverage(db, world, c
                                   "valid_until": observed_at + timedelta(seconds=30),
                                   "human_actions": actions, "attention": attention})
 
-    async def summary(db, preset_id, **filters):
+    async def summary(db, preset_id, *, publication, work_item_id=None):
+        publication.snapshot = await agent_team_summary_service._snapshot(db, preset_id, work_item_id=work_item_id)
+        publication.native = {row[0]: row for row in await _team_inputs(db, preset_id, 256)}
         return full
 
     monkeypatch.setattr(agent_team_summary_service, "summary", summary)
     url = f"/api/v1/agent-teams/presets/{ids['team']}/summary"
     plain = (await client.get(url)).json()
-    scoped_response = await client.get(url, params={"work_item_id": items["i1"]})
+    scoped_response = await client.get(url, params={"work_item_id": items["i1"], "force": "true"})
     assert scoped_response.status_code == 200
     scoped = scoped_response.json()
     assert scoped["attention"] == ([plain["attention"][-1]] if own_attention else [])
@@ -297,15 +307,30 @@ async def test_pr_guard_ignores_other_items_and_keeps_team_coverage(db, world, c
         assert scoped[field] == plain[field]
     assert (await client.get(url, params={"work_item_id": items["ib"]})).status_code == 404
 
+    params = {"work_item_id": items["i1"], "force": "true"}
+    cached = (await client.get(url, params=params)).json()
+    assert cached == scoped
+    world.i1.dispatch_status = "verifying"
+    await db.commit()
+    changed = (await client.get(url, params=params)).json()
+    assert changed["checked_at"] == scoped["checked_at"]
+    assert not changed["coverage_complete"]
+    assert changed["remaining_work"]["state"] == "unknown"
+    assert [(reason["code"], reason["work_item_id"]) for reason in changed["coverage_reason"]] == [
+        ("source_changed", items["i1"]),
+    ]
+
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_pr_guard_preserves_global_hold_waits_and_unknown_coverage(db, world, monkeypatch):
     service, full = await _service(db, world, monkeypatch)
     full = full.model_copy(update={"coverage_complete": False, "hold_code": "hold",
                                   "valid_until": datetime.now(timezone.utc) + timedelta(seconds=30)})
     monkeypatch.setattr("app.services.agent_team_summary_service.hold_code", lambda: "hold")
 
-    async def summary(db, preset_id):
+    async def summary(db, preset_id, *, work_item_id):
+        assert work_item_id == world.items["i1"]
         return full
 
     monkeypatch.setattr(service, "summary", summary)
@@ -322,6 +347,7 @@ async def test_pr_guard_preserves_global_hold_waits_and_unknown_coverage(db, wor
     (False, True, (), ("window_expired",)),
     (True, True, ("native_unknown", "source_changed"), ("window_expired",)),
 ])
+@pytest.mark.invariant
 async def test_pr_guard_explains_changes_during_action_binding(db, world, monkeypatch, hold_starts,
                                                        expires, prior_codes, new_codes):
     service, full = await _service(db, world, monkeypatch)
@@ -338,8 +364,9 @@ async def test_pr_guard_explains_changes_during_action_binding(db, world, monkey
     original_execute = db.execute
     summary_returned = False
 
-    async def summary(db, preset_id):
+    async def summary(db, preset_id, *, work_item_id):
         nonlocal summary_returned
+        assert work_item_id == world.items["i1"]
         summary_returned = True
         return full
 
@@ -398,11 +425,13 @@ async def test_http_filters_are_validated_and_optional(db, world, client, monkey
     assert (await client.get(url, params={"provider": ""})).status_code == 422
     assert (await client.get(url, params={"scope_id": 999999})).status_code == 404
     assert (await client.get(url, params={"scope_id": 0})).status_code == 422
+    assert (await client.get(url, params={"force": "invalid"})).status_code == 422
     assert (await client.get("/api/v1/agent-teams/presets/999999/summary",
                              params={"scope_id": world.ids["a1"]})).status_code == 404
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_http_filtered_read_narrows_only_the_needs_you_lists(db, world, client, monkeypatch):
     service, full = await _service(db, world, monkeypatch)
     monkeypatch.setattr(agent_team_summary_service, "summary", service.summary)

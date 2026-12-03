@@ -1,6 +1,5 @@
 import { NavLink, Navigate, Outlet, useLocation } from 'react-router-dom'
 import { cn } from '@/lib/utils'
-import { RetrospectivesList } from './RetrospectivesList'
 
 // #1251: Insights replaces the Audit entry. Its tabs are Retrospectives (the default) and Audit log (the old Audit page).
 const TABS = [
@@ -29,10 +28,6 @@ export function InsightsPage() {
       <Outlet />
     </section>
   )
-}
-
-export function RetrospectivesTab() {
-  return <RetrospectivesList />
 }
 
 function useQueryAndHash() {

@@ -22,14 +22,15 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Switch } from "@/components/ui/switch";
 import type { MCPServer, MCPTestConnectionResponse } from "@/types/mcp";
 import { toast } from "sonner";
-import { apiClient } from "@/lib/api";
+import { apiClient, buildEndpoint } from "@/lib/api";
 import { CLICKABLE_CARD } from "@/lib/constants";
 import { getServerStatus } from "./mcpStatus";
 
 interface MCPServerCardProps {
   server: MCPServer;
+  projectPath?: string;
   onEdit: (server: MCPServer) => void;
-  onDelete: (name: string, scope: string) => void;
+  onDelete: (server: MCPServer) => void;
   onTestComplete: () => void;
   onViewDetail: (server: MCPServer) => void;
   onToggle: (server: MCPServer, enabled: boolean) => void;
@@ -84,6 +85,7 @@ const STATUS_COLORS = {
 
 export function MCPServerCard({
   server,
+  projectPath,
   onEdit,
   onDelete,
   onTestComplete,
@@ -115,10 +117,11 @@ export function MCPServerCard({
     setTesting(true);
     setTestResult(null);
     try {
-      const response = await apiClient<MCPTestConnectionResponse>(
-        `mcp/servers/${encodeURIComponent(server.name)}/test?scope=${server.scope}`,
-        { method: "POST" }
-      );
+      const endpoint = buildEndpoint(`mcp/servers/${encodeURIComponent(server.name)}/test`, {
+        scope: server.scope,
+        project_path: projectPath,
+      });
+      const response = await apiClient<MCPTestConnectionResponse>(endpoint, { method: "POST" });
 
       if (response && typeof response.success === "boolean") {
         setTestResult(response);
@@ -145,7 +148,7 @@ export function MCPServerCard({
   const handleDelete = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (confirm(`Are you sure you want to delete the MCP server "${server.name}"?`)) {
-      onDelete(server.name, server.scope);
+      onDelete(server);
     }
   };
 

@@ -22,7 +22,7 @@ beforeEach(() => {
 })
 afterEach(() => vi.useRealTimers())
 
-describe('useAgentActivity', () => {
+describe('useAgentActivity', () => { // invariant
   it('keeps every badge between good polls, with a slow reply', async () => {
     vi.mocked(fetchAgentTeamActivity).mockImplementation(
       () => new Promise(resolve => { setTimeout(() => resolve(response()), 1_500) }),

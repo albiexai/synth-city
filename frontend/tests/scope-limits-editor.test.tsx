@@ -1,5 +1,5 @@
 import { MemoryRouter } from 'react-router-dom'
-import { act, render as renderUi, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render as renderUi, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RepositorySettings } from '../src/features/agent-teams/RepositorySettings'
@@ -56,31 +56,57 @@ const flush = () => act(async () => { await new Promise((resolve) => setTimeout(
 const effort = () => screen.getByLabelText('Effort ceiling (minutes)')
 const save = () => screen.getByRole('button', { name: 'Save' })
 
-beforeEach(() => {
+function resetEditorFixture() {
   setOperatorToken('director-key')
-  vi.mocked(updateTeamGithubScope).mockClear()
+  vi.mocked(updateTeamGithubScope).mockReset().mockResolvedValue({} as Awaited<ReturnType<typeof updateTeamGithubScope>>)
   vi.mocked(fetchScopeSettings).mockReset().mockResolvedValue(page([entry(7, { max_item_effort_minutes: { before: 60, after: 120 } })]))
-})
+}
+
+beforeEach(resetEditorFixture)
+
+async function runVariants(rows: readonly (readonly [label: string, run: () => Promise<void>])[]) {
+  const failures: { label: string; error: unknown }[] = []
+  for (const [label, run] of rows) {
+    resetEditorFixture()
+    try {
+      await run()
+    } catch (error) {
+      failures.push({ label, error })
+    } finally {
+      cleanup()
+      clearOperatorToken()
+    }
+  }
+  expect(failures).toEqual([])
+}
+
 afterEach(() => clearOperatorToken())
 
 describe('the review hold and effort limit editors', () => {
-  it('shows the current values in the repository settings, and "none" for a cleared label', () => {
-    const view = render(<RepositorySettings scope={scope} autonomyEnabled={false} refresh={vi.fn()} onRemoved={vi.fn()} />)
-    const section = screen.getByRole('region', { name: 'Review hold and effort limit' })
-    expect(within(section).getByText('review-hold')).toBeInTheDocument()
-    expect(within(section).getByText('120 minutes')).toBeInTheDocument()
-    view.rerender(<RepositorySettings scope={{ ...scope, review_hold_label: null }} autonomyEnabled={false} refresh={vi.fn()} onRemoved={vi.fn()} />)
-    expect(within(screen.getByRole('region', { name: 'Review hold and effort limit' })).getByText('No hold label')).toBeInTheDocument()
+  // invariant
+  it('tightens safety bounds without confirmation', async () => {
+    await runVariants([
+      ['restrict continuation reasons', async () => {
+        const { user } = await openEditor()
+        await user.click(screen.getByLabelText('owner offline'))
+        expect(screen.queryByLabelText('Type safety_bounds to confirm')).toBeNull()
+        await user.click(save())
+        expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { continuation_allowed_reasons: ['plan_blocked'] }, 'director-key')
+      }],
+      ['lower amendment request limit', async () => {
+        const { user } = await openEditor({ max_scope_amendment_requests: 5 })
+        const requests = screen.getByLabelText('Amendment requests')
+        expect(requests).toHaveValue('5')
+        await user.clear(requests); await user.type(requests, '0')
+        expect(screen.queryByLabelText('Type safety_bounds to confirm')).not.toBeInTheDocument()
+        await user.click(save())
+        await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2,
+          { max_scope_amendment_requests: 0 }, 'director-key'))
+      }],
+    ])
   })
 
-  it('lets the Director tighten continuation reasons without confirmation', async () => {
-    const { user } = await openEditor()
-    await user.click(screen.getByLabelText('owner offline'))
-    expect(screen.queryByLabelText('Type safety_bounds to confirm')).toBeNull()
-    await user.click(save())
-    expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { continuation_allowed_reasons: ['plan_blocked'] }, 'director-key')
-  })
-
+  // invariant
   it('requires confirmation to restore reasons and the wider default for named revision verdicts', async () => {
     const { user } = await openEditor({ continuation_allowed_reasons: ['plan_blocked'], verifier_roles: ['verifier'] })
     await user.click(screen.getByLabelText('owner offline'))
@@ -94,24 +120,19 @@ describe('the review hold and effort limit editors', () => {
     }, 'director-key')
   })
 
-  it('reads the ranges and the history from the server with the Director key', async () => {
-    await openEditor()
-    expect(fetchScopeSettings).toHaveBeenCalledWith(2, 'director-key', undefined)
-    expect(screen.getByText(/20 to 600 minutes/)).toHaveTextContent('default 90')
-    expect(screen.getByText('Effort ceiling: 60 → 120')).toBeInTheDocument()
-    expect(screen.getByText(/director/)).toBeInTheDocument()
-    expect(screen.getByText('Raised for the audit')).toBeInTheDocument()
+  // invariant
+  it('refuses invalid effort values without sending a request', async () => {
+    await runVariants(['19', '601', '30.5', 'abc', ''].map(value => [JSON.stringify(value) ?? 'missing', async () => {
+      const { user } = await openEditor()
+      await user.clear(effort())
+      if (value) await user.type(effort(), value)
+      await user.click(save())
+      expect(await screen.findByRole('alert')).toHaveTextContent(/whole number of minutes from 20 to 600/)
+      expect(updateTeamGithubScope).not.toHaveBeenCalled()
+    }] as const))
   })
 
-  it.each(['19', '601', '30.5', 'abc', ''])('refuses the effort value "%s" and sends no request', async (value) => {
-    const { user } = await openEditor()
-    await user.clear(effort())
-    if (value) await user.type(effort(), value)
-    await user.click(save())
-    expect(await screen.findByRole('alert')).toHaveTextContent(/whole number of minutes from 20 to 600/)
-    expect(updateTeamGithubScope).not.toHaveBeenCalled()
-  })
-
+  // invariant
   it('accepts the ends of the server range', async () => {
     const { user } = await openEditor()
     for (const value of ['20', '600']) {
@@ -120,8 +141,15 @@ describe('the review hold and effort limit editors', () => {
     }
   })
 
-  it('refuses an empty or blank label, and clearing the label sends an explicit null', async () => {
-    const { user } = await openEditor()
+  // invariant
+  it('shows the current hold and effort, rejects blank labels and sends explicit null to clear', async () => {
+    const user = userEvent.setup()
+    const view = render(withScope({}))
+    const section = screen.getByRole('region', { name: 'Review hold and effort limit' })
+    expect(within(section).getByText('review-hold')).toBeInTheDocument()
+    expect(within(section).getByText('120 minutes')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Edit review hold and effort limit for example/project' }))
+    await screen.findByText(/20 to 600 minutes/)
     await user.clear(screen.getByLabelText('Review hold label'))
     await user.click(save())
     expect(await screen.findByRole('alert')).toHaveTextContent(/Enter a label, or choose to clear it/)
@@ -131,16 +159,12 @@ describe('the review hold and effort limit editors', () => {
     await user.click(screen.getByLabelText('No hold label (clear it)'))
     await user.click(save())
     await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { review_hold_label: null }, 'director-key'))
+    await user.keyboard('{Escape}')
+    view.rerender(withScope({ review_hold_label: null }))
+    expect(within(screen.getByRole('region', { name: 'Review hold and effort limit' })).getByText('No hold label')).toBeInTheDocument()
   })
 
-  it('sends only the changed fields and the reason', async () => {
-    const { user } = await openEditor()
-    await user.clear(effort()); await user.type(effort(), '90')
-    await user.type(screen.getByLabelText('Reason (optional)'), 'Shorter items')
-    await user.click(save())
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { max_item_effort_minutes: 90, reason: 'Shorter items' }, 'director-key'))
-  })
-
+  // invariant
   it('shows the effect of each safety bound increase before requiring typed confirmation', async () => {
     const { user } = await openEditor()
     const amendments = screen.getByLabelText('Approved amendments')
@@ -157,17 +181,7 @@ describe('the review hold and effort limit editors', () => {
       { max_scope_amendments: 4, max_companion_paths: 40, confirm: 'safety_bounds' }, 'director-key'))
   })
 
-  it('saves a lower safety bound without a confirmation', async () => {
-    const { user } = await openEditor({ max_scope_amendment_requests: 5 })
-    const requests = screen.getByLabelText('Amendment requests')
-    expect(requests).toHaveValue('5')
-    await user.clear(requests); await user.type(requests, '0')
-    expect(screen.queryByLabelText('Type safety_bounds to confirm')).not.toBeInTheDocument()
-    await user.click(save())
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2,
-      { max_scope_amendment_requests: 0 }, 'director-key'))
-  })
-
+  // invariant
   it('edits the first-plan path requirement and shows it in history', async () => {
     const { user } = await openEditor()
     const required = screen.getByRole('checkbox', { name: 'Require paths in the first plan' })
@@ -181,28 +195,38 @@ describe('the review hold and effort limit editors', () => {
     expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { initial_paths_required: true }, 'director-key')
   })
 
-  it('sends nothing when no value changed, and says so instead of keeping an old refusal on screen', async () => {
-    const { user } = await openEditor()
-    await user.clear(effort()); await user.type(effort(), '19'); await user.click(save())
-    expect(await screen.findByRole('alert')).toHaveTextContent(/from 20 to 600/)
-    await user.clear(effort()); await user.type(effort(), '120'); await user.click(save())
-    expect(await screen.findByRole('alert')).toHaveTextContent('No value changed.')
-    expect(screen.queryByText(/from 20 to 600/)).not.toBeInTheDocument()
-    expect(updateTeamGithubScope).not.toHaveBeenCalled()
+  // invariant
+  it('clears an old refusal when the corrected input is submitted', async () => {
+    await runVariants([
+      ['unchanged value', async () => {
+        const { user } = await openEditor()
+        await user.clear(effort()); await user.type(effort(), '19'); await user.click(save())
+        expect(await screen.findByRole('alert')).toHaveTextContent(/from 20 to 600/)
+        await user.clear(effort()); await user.type(effort(), '120'); await user.click(save())
+        expect(await screen.findByRole('alert')).toHaveTextContent('No value changed.')
+        expect(screen.queryByText(/from 20 to 600/)).not.toBeInTheDocument()
+        expect(updateTeamGithubScope).not.toHaveBeenCalled()
+      }],
+      ['changed value with a pending save', async () => {
+        vi.mocked(updateTeamGithubScope).mockReturnValueOnce(new Promise(() => undefined)) // a save that is still pending
+        const { user } = await openEditor()
+        await user.clear(effort()); await user.type(effort(), '19'); await user.click(save())
+        expect(await screen.findByRole('alert')).toHaveTextContent(/from 20 to 600/)
+        await user.clear(effort()); await user.type(effort(), '90'); await user.click(save())
+        await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalled())
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      }],
+    ])
   })
 
-  it('removes an old refusal as soon as a valid save starts', async () => {
-    vi.mocked(updateTeamGithubScope).mockReturnValueOnce(new Promise(() => undefined)) // a save that is still pending
-    const { user } = await openEditor()
-    await user.clear(effort()); await user.type(effort(), '19'); await user.click(save())
-    expect(await screen.findByRole('alert')).toHaveTextContent(/from 20 to 600/)
-    await user.clear(effort()); await user.type(effort(), '90'); await user.click(save())
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalled())
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-  })
-
-  it('shows a saved change in the history, after the settings refresh', async () => {
+  // invariant
+  it('reads the server ranges and history, saves only the change and shows the new event', async () => {
     const { user, refresh } = await openEditor()
+    expect(fetchScopeSettings).toHaveBeenCalledWith(2, 'director-key', undefined)
+    expect(screen.getByText(/20 to 600 minutes/)).toHaveTextContent('default 90')
+    expect(screen.getByText('Effort ceiling: 60 → 120')).toBeInTheDocument()
+    expect(screen.getByText(/director/)).toBeInTheDocument()
+    expect(screen.getByText('Raised for the audit')).toBeInTheDocument()
     vi.mocked(fetchScopeSettings).mockResolvedValue(page([
       entry(9, { max_item_effort_minutes: { before: 120, after: 90 } }, { reason: 'Shorter items' }),
       entry(7, { max_item_effort_minutes: { before: 60, after: 120 } }),
@@ -212,8 +236,10 @@ describe('the review hold and effort limit editors', () => {
     expect(refresh).toHaveBeenCalled()
     expect(screen.getByLabelText('Reason (optional)')).toHaveValue('')
     expect(fetchScopeSettings).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { max_item_effort_minutes: 90, reason: 'Shorter items' }, 'director-key'))
   })
 
+  // invariant
   it('pages the history with the cursor, and shows hidden values as hidden', async () => {
     vi.mocked(fetchScopeSettings).mockResolvedValueOnce(page([entry(7, {}, { redacted_fields: ['build_command_hint'], reason: null })], 7))
     const { user } = await openEditor()
@@ -225,6 +251,7 @@ describe('the review hold and effort limit editors', () => {
     expect(screen.queryByRole('button', { name: 'Load more history' })).not.toBeInTheDocument()
   })
 
+  // invariant
   it('shows a server refusal as text and keeps the form', async () => {
     vi.mocked(updateTeamGithubScope).mockRejectedValueOnce(new Error('max_item_effort_minutes must be at most 600'))
     const { user } = await openEditor()
@@ -233,6 +260,7 @@ describe('the review hold and effort limit editors', () => {
     expect(effort()).toHaveValue('90')
   })
 
+  // invariant
   it('does not save when the server ranges could not be read', async () => {
     vi.mocked(fetchScopeSettings).mockRejectedValue(new Error('settings unavailable'))
     const user = userEvent.setup()
@@ -244,6 +272,7 @@ describe('the review hold and effort limit editors', () => {
     expect(screen.getByText('The history is not available.')).toBeInTheDocument()
   })
 
+  // invariant
   it('keeps an unsaved ceiling and reason when the settings refresh in the background, and lets untouched fields follow the server', async () => {
     const { user, view } = await openEditor()
     await user.clear(effort()); await user.type(effort(), '222'); await user.type(screen.getByLabelText('Reason (optional)'), 'Audit')
@@ -256,14 +285,7 @@ describe('the review hold and effort limit editors', () => {
     await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { max_item_effort_minutes: 90, reason: 'Audit' }, 'director-key'))
   })
 
-  it('keeps an edited label over a background change of the same field', async () => {
-    const { user, view } = await openEditor()
-    await user.clear(screen.getByLabelText('Review hold label')); await user.type(screen.getByLabelText('Review hold label'), 'mine')
-    view.rerender(withScope({ review_hold_label: 'theirs' }))
-    await flush()
-    expect(screen.getByLabelText('Review hold label')).toHaveValue('mine')
-  })
-
+  // invariant
   it('loads one history page for each cursor, even after a double click, and shows each event once', async () => {
     vi.mocked(fetchScopeSettings).mockResolvedValueOnce(page([entry(7, { max_item_effort_minutes: { before: 60, after: 120 } })], 7))
     const { user } = await openEditor()
@@ -276,6 +298,7 @@ describe('the review hold and effort limit editors', () => {
     expect(screen.getAllByText('Effort ceiling: 60 → 120')).toHaveLength(1)
   })
 
+  // invariant
   it('discards a history page that arrives after a newer load', async () => {
     vi.mocked(fetchScopeSettings).mockResolvedValueOnce(page([entry(7, { max_item_effort_minutes: { before: 60, after: 120 } })], 7))
     const { user } = await openEditor()
@@ -290,15 +313,20 @@ describe('the review hold and effort limit editors', () => {
     expect(screen.queryByText('Effort ceiling: 30 → 60')).not.toBeInTheDocument()
   })
 
+  // invariant
   it('says "No changes recorded yet." only after a successful read that found no entries', async () => {
     vi.mocked(fetchScopeSettings).mockResolvedValue(page([]))
     await openEditor()
     expect(screen.getByText('No changes recorded yet.')).toBeInTheDocument()
   })
 
-  it('keeps a typed replacement label when another client clears the stored label, and saves it', async () => {
+  // invariant
+  it('preserves and saves the edited label through background replacement and clearing', async () => {
     const { user, view } = await openEditor()
     await user.clear(screen.getByLabelText('Review hold label')); await user.type(screen.getByLabelText('Review hold label'), 'mine')
+    view.rerender(withScope({ review_hold_label: 'theirs' }))
+    await flush()
+    expect(screen.getByLabelText('Review hold label')).toHaveValue('mine')
     view.rerender(withScope({ review_hold_label: null }))
     await flush()
     expect(screen.getByLabelText('Review hold label')).toBeEnabled()
@@ -308,6 +336,7 @@ describe('the review hold and effort limit editors', () => {
     await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledWith(2, { review_hold_label: 'mine' }, 'director-key'))
   })
 
+  // invariant
   it('locks the fields while a save is pending, and unlocks them when it ends', async () => {
     const slow = deferred<object>()
     vi.mocked(updateTeamGithubScope).mockReturnValueOnce(slow.promise as never)
@@ -319,22 +348,41 @@ describe('the review hold and effort limit editors', () => {
     await waitFor(() => expect(effort()).toBeEnabled())
   })
 
-  it('does not let a save that ends after the dialog was reopened touch the new draft or the history', async () => {
-    const slow = deferred<object>()
-    vi.mocked(updateTeamGithubScope).mockReturnValueOnce(slow.promise as never)
-    const { user } = await openEditor()
-    await user.clear(effort()); await user.type(effort(), '90'); await user.click(save())
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledTimes(1))
-    await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit review hold and effort limit for example/project' }))
-    await screen.findByText(/20 to 600 minutes/)
-    await user.type(screen.getByLabelText('Reason (optional)'), 'second draft')
-    slow.resolve({})
-    await flush()
-    expect(screen.getByLabelText('Reason (optional)')).toHaveValue('second draft')
-    expect(fetchScopeSettings).toHaveBeenCalledTimes(2)
+  // invariant
+  it('isolates an old save response from the reopened editor', async () => {
+    await runVariants([
+      ['old save succeeds', async () => {
+        const slow = deferred<object>()
+        vi.mocked(updateTeamGithubScope).mockReturnValueOnce(slow.promise as never)
+        const { user } = await openEditor()
+        await user.clear(effort()); await user.type(effort(), '90'); await user.click(save())
+        await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledTimes(1))
+        await user.keyboard('{Escape}')
+        await user.click(screen.getByRole('button', { name: 'Edit review hold and effort limit for example/project' }))
+        await screen.findByText(/20 to 600 minutes/)
+        await user.type(screen.getByLabelText('Reason (optional)'), 'second draft')
+        slow.resolve({})
+        await flush()
+        expect(screen.getByLabelText('Reason (optional)')).toHaveValue('second draft')
+        expect(fetchScopeSettings).toHaveBeenCalledTimes(2)
+      }],
+      ['old save fails', async () => {
+        const old = deferred<object>()
+        vi.mocked(updateTeamGithubScope).mockReturnValueOnce(old.promise as never)
+        const { user } = await openEditor()
+        await user.clear(effort()); await user.type(effort(), '90'); await user.click(save())
+        await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledTimes(1))
+        await user.keyboard('{Escape}')
+        await user.click(screen.getByRole('button', { name: 'Edit review hold and effort limit for example/project' }))
+        await screen.findByText(/20 to 600 minutes/)
+        await act(async () => { old.reject(new Error('old save failed')) })
+        await flush()
+        expect(screen.queryByText(/old save failed/)).not.toBeInTheDocument()
+      }],
+    ])
   })
 
+  // invariant
   it('forgets the old history cursor on reopen, and offers more history only after that read succeeded', async () => {
     vi.mocked(fetchScopeSettings).mockResolvedValueOnce(page([entry(7, { max_item_effort_minutes: { before: 60, after: 120 } })], 7))
     const { user } = await openEditor()
@@ -346,20 +394,7 @@ describe('the review hold and effort limit editors', () => {
     expect(screen.queryByRole('button', { name: 'Load more history' })).not.toBeInTheDocument()
   })
 
-  it('does not show the error of a save from an older session in the new one', async () => {
-    const old = deferred<object>()
-    vi.mocked(updateTeamGithubScope).mockReturnValueOnce(old.promise as never)
-    const { user } = await openEditor()
-    await user.clear(effort()); await user.type(effort(), '90'); await user.click(save())
-    await waitFor(() => expect(updateTeamGithubScope).toHaveBeenCalledTimes(1))
-    await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('button', { name: 'Edit review hold and effort limit for example/project' }))
-    await screen.findByText(/20 to 600 minutes/)
-    await act(async () => { old.reject(new Error('old save failed')) })
-    await flush()
-    expect(screen.queryByText(/old save failed/)).not.toBeInTheDocument()
-  })
-
+  // invariant
   it('keeps the new session locked while its own save runs, when an older save ends first', async () => {
     const old = deferred<object>(), current = deferred<object>()
     vi.mocked(updateTeamGithubScope).mockReturnValueOnce(old.promise as never).mockReturnValueOnce(current.promise as never)

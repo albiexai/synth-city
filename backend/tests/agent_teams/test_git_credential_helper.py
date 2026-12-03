@@ -4,6 +4,8 @@ import os
 import subprocess
 import urllib.error
 
+import pytest
+
 from mcp_shim import git_credential_helper
 
 
@@ -24,6 +26,7 @@ class _Response:
         return self._body
 
 
+@pytest.mark.invariant
 def test_get_posts_git_fields_and_prints_only_credentials(monkeypatch, capsys):
     seen = []
 
@@ -57,6 +60,7 @@ def test_get_posts_git_fields_and_prints_only_credentials(monkeypatch, capsys):
     }
 
 
+@pytest.mark.invariant
 def test_non_get_operation_is_a_noop(monkeypatch, capsys):
     monkeypatch.setattr(
         git_credential_helper.urllib.request,
@@ -71,6 +75,7 @@ def test_non_get_operation_is_a_noop(monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
+@pytest.mark.invariant
 def test_refusal_prints_no_password_or_secret(monkeypatch, capsys):
     def refused(*_args, **_kwargs):
         raise urllib.error.URLError("backend unavailable")
@@ -97,6 +102,7 @@ def test_refusal_prints_no_password_or_secret(monkeypatch, capsys):
     assert "do-not-print-this" not in captured.err
 
 
+@pytest.mark.invariant
 def test_malformed_json_refuses_without_response_echo(monkeypatch, capsys):
     monkeypatch.setattr(
         git_credential_helper.urllib.request,
@@ -111,6 +117,7 @@ def test_malformed_json_refuses_without_response_echo(monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
+@pytest.mark.invariant
 def test_git_use_http_path_delivers_the_repository_path(tmp_path):
     home = tmp_path / "home"
     home.mkdir()

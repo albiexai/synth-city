@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest'
 import { TeamWorkSettingsEditor } from '@/features/agent-teams/EditTeamPanel'
 import type { TeamWorkSettingsResponse } from '@/types/agentTeams'
 
-it('edits only changed overrides, including explicit false, and clears a timeout', async () => {
+it('edits only changed overrides, including explicit false, and clears a timeout', async () => { // invariant
   let data: TeamWorkSettingsResponse = {
     defaults: {
       mail_request_unanswered_seconds: 1200, github_team_idle_timeout_seconds: 1800, github_publish_summaries_enabled: true,

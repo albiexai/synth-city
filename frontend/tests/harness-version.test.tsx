@@ -61,7 +61,7 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); resetProviderOperations(); vi.restoreAllMocks() })
 
-describe('the harness card shows the chosen user\'s Claude Code version', () => {
+describe('the harness card shows the chosen user\'s Claude Code version', () => { // invariant
   it('shows the agent user\'s version and not the controller\'s when the controller has a claude', async () => {
     await openList(AGENT_KNOWN); const claude = card('Claude Code')
 
@@ -98,7 +98,7 @@ describe('the harness card shows the chosen user\'s Claude Code version', () => 
   })
 })
 
-describe('the harness page shows the chosen user\'s Claude Code version', () => {
+describe('the harness page shows the chosen user\'s Claude Code version', () => { // invariant
   it('names the version and its user, and still says the controller has no claude when installed is false', async () => {
     await openPage({ ...AGENT_KNOWN, installed: false })
 

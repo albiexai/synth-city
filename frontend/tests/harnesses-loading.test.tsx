@@ -23,7 +23,7 @@ beforeEach(() => {
   mocks.catalog = { state: 'loading', catalog: null, refreshing: false }
 })
 
-describe('Harnesses page while it loads', () => {
+describe('Harnesses page while it loads', () => { // invariant
   it('shows a skeleton card for every harness and no unknown or unavailable text while the registry loads', () => {
     renderPage()
 

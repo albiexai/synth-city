@@ -8,11 +8,14 @@ a freeze or the Director's recompute adds a version and leaves the earlier ones 
 from __future__ import annotations
 
 import asyncio
+import inspect
+from contextlib import asynccontextmanager
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 
 from app.database import Base
 from app.models.database import (
@@ -21,6 +24,7 @@ from app.models.database import (
     CampaignUpgradeCoverage,
     GithubCheckRunHistory,
     GithubCheckRunHistoryCoverage,
+    GithubCommitStatusHistory,
     GithubMergeAttemptCoverage,
     GithubRequiredCheckWatch,
     GithubRateLimitHistoryCoverage,
@@ -29,17 +33,22 @@ from app.models.database import (
     MailTeamMember,
     TeamGithubScope,
 )
+from app.models.repository_test_suites import RepositoryTestSuite
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
+from app.services import campaign_suite_metrics_service as suite_metrics
 from app.services import factory_audit_service as audit
 from app.services.factory_metrics_service import build_metrics_window
 from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.github_rate_limit_history import _active_writers
+from app.services.repository_test_evidence import RepositoryTestEvidence
+from app.services.repository_test_reports import SuiteCounts
 from tests.agent_teams.test_campaign_record import (  # noqa: F401  (fixtures)
     FakeGithub,
     _issue,
     _stopped,
     db as db,
+    fresh_world,
     world as world
 )
 
@@ -109,7 +118,41 @@ def _measures(snapshot):
     return {sample.name: sample for sample in snapshot.metrics}
 
 
+async def _run_cases(tmp_path, monkeypatch, cases):
+    """Run each ``(case, variant)`` of a folded test with its own patches and its own database and world from
+    ``fresh_world``, which clears the snapshot cache on entry and exit; ``tmp_path`` is that variant's directory."""
+    for n, (case, variant) in enumerate(cases):
+        wanted = set(inspect.signature(case).parameters)
+        with monkeypatch.context() as mp:
+            async with fresh_world(tmp_path, f"v{n}") as (fresh_db, fresh):
+                arguments = dict(variant)
+                if "db" in wanted:
+                    arguments["db"] = fresh_db
+                if "world" in wanted:
+                    arguments["world"] = fresh
+                if "monkeypatch" in wanted:
+                    arguments["monkeypatch"] = mp
+                if "tmp_path" in wanted:
+                    arguments["tmp_path"] = tmp_path / f"v{n}"
+                try:
+                    await case(**arguments)
+                except (AssertionError, pytest.fail.Exception) as failure:  # an assert or an unmet pytest.raises
+                    failure.add_note(f"case: {case.__name__}, variant: {variant}")
+                    raise
+
+
+def _run_rows(case, variants):
+    """Run a pure-function case once per row, naming the failing row."""
+    for variant in variants:
+        try:
+            case(**variant)
+        except (AssertionError, pytest.fail.Exception) as failure:
+            failure.add_note(f"case: {case.__name__}, variant: {variant}")
+            raise
+
+
 # The acceptance
+@pytest.mark.invariant
 async def test_the_same_inputs_give_the_same_snapshot(db, world):
     campaign = await _campaign(db, world)
     first = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
@@ -125,6 +168,7 @@ async def test_the_same_inputs_give_the_same_snapshot(db, world):
     assert first.calculation_version == snapshots.CALCULATION_VERSION
 
 
+@pytest.mark.invariant
 async def test_a_partial_membership_is_unknown_with_a_reason(db, world):
     campaign = await _campaign(db, world)
     snapshot = await snapshots.build_snapshot(db, campaign, _client(broken={"a2"}), as_of=AS_OF, cached=False)
@@ -135,6 +179,7 @@ async def test_a_partial_membership_is_unknown_with_a_reason(db, world):
     assert by_name["deferred"].value == 0  # departures are recorded facts, not GitHub reads
 
 
+@pytest.mark.invariant
 async def test_a_campaign_from_before_the_recording_is_a_lower_bound_with_a_reason(db, world):
     campaign = await _campaign(db, world, recording=T0 + timedelta(days=2))
     snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
@@ -147,6 +192,7 @@ async def test_a_campaign_from_before_the_recording_is_a_lower_bound_with_a_reas
     assert not coverage["rate_limit_windows"].covered
 
 
+@pytest.mark.invariant
 async def test_a_campaign_without_a_recording_marker_is_unknown_not_zero(db, world):
     campaign = await _campaign(db, world, recording=None)
     rate = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False))[
@@ -155,6 +201,7 @@ async def test_a_campaign_without_a_recording_marker_is_unknown_not_zero(db, wor
     assert "recording_not_installed" in rate.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_a_departure_counts_as_deferred(db, world):
     campaign = await _campaign(db, world)
     await _stopped(db, world.items[("a1", 1)], "deferred", T0 + timedelta(days=1), target_milestone="v4.5")
@@ -163,14 +210,42 @@ async def test_a_departure_counts_as_deferred(db, world):
 
 
 # The cache
-async def test_a_poll_within_the_lifetime_is_served_from_the_cache(db, world):
+@pytest.mark.invariant
+async def test_a_live_read_is_served_from_the_cache_while_its_records_are_unchanged(tmp_path, monkeypatch):
+    # Scenario: a poll within the cache lifetime, then another team's audit event, each on its own database (was
+    # test_a_poll_within_the_lifetime_is_served_from_the_cache and
+    # test_another_teams_audit_event_leaves_a_live_read_cached).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_poll_within_the_lifetime_is_served_from_the_cache, {}),
+        (_case_another_teams_audit_event_leaves_a_live_read_cached, {})])
+
+
+async def _case_a_poll_within_the_lifetime_is_served_from_the_cache(db, world):
     campaign = await _campaign(db, world)
     first = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     assert await snapshots.build_snapshot(db, campaign, _client(broken={"a1", "a2"}), as_of=AS_OF) is first
 
 
-@pytest.mark.parametrize("record", ["departure", "rate_limit_window", "work_item", "campaign_start"])
-async def test_a_new_record_invalidates_the_cache(db, world, record):
+@pytest.mark.invariant
+async def test_a_change_the_snapshot_reads_misses_the_cache(tmp_path, monkeypatch):
+    # Scenario: a new departure, rate-limit window, work item or campaign start; a start changed without an event; a
+    # newly watched repository; a status change at an unchanged timestamp; a legacy merge time set later; and the
+    # factory-evidence changes; each on its own database (was test_a_new_record_invalidates_the_cache[4 cases],
+    # test_a_changed_campaign_start_misses_the_cache_without_any_event,
+    # test_a_newly_watched_repository_misses_the_cache,
+    # test_a_status_change_at_an_unchanged_timestamp_misses_the_cache,
+    # test_a_legacy_merge_time_set_later_misses_the_cache and test_factory_evidence_changes_miss_the_snapshot_cache).
+    await _run_cases(tmp_path, monkeypatch, [
+        *[(_case_a_new_record_invalidates_the_cache, {"record": record})
+          for record in ["departure", "rate_limit_window", "work_item", "campaign_start"]],
+        (_case_a_changed_campaign_start_misses_the_cache_without_any_event, {}),
+        (_case_a_newly_watched_repository_misses_the_cache, {}),
+        (_case_a_status_change_at_an_unchanged_timestamp_misses_the_cache, {}),
+        (_case_a_legacy_merge_time_set_later_misses_the_cache, {}),
+        (_case_factory_evidence_changes_miss_the_snapshot_cache, {})])
+
+
+async def _case_a_new_record_invalidates_the_cache(db, world, record):
     campaign = await _campaign(db, world)
     first = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     if record == "departure":
@@ -193,6 +268,7 @@ async def test_a_new_record_invalidates_the_cache(db, world, record):
     assert second is not first and second != first
 
 
+@pytest.mark.invariant
 async def test_the_cache_expires_after_its_lifetime(db, world, monkeypatch):
     campaign = await _campaign(db, world)
     now = [1000.0]
@@ -206,7 +282,7 @@ async def test_the_cache_expires_after_its_lifetime(db, world, monkeypatch):
 
 # #1565: a live read is served from the cache while this team's records are unchanged, and concurrent live reads share
 # one build
-async def test_another_teams_audit_event_leaves_a_live_read_cached(db, world):
+async def _case_another_teams_audit_event_leaves_a_live_read_cached(db, world):
     campaign = await _campaign(db, world)
     first = await snapshots.build_snapshot(db, campaign, _client())
     await audit.record_event(db, event_kind="owner_status_report", source="test",
@@ -216,6 +292,7 @@ async def test_another_teams_audit_event_leaves_a_live_read_cached(db, world):
     assert await snapshots.build_snapshot(db, campaign, _client()) is first
 
 
+@pytest.mark.invariant
 async def test_concurrent_live_reads_of_one_campaign_share_one_build(db, world, monkeypatch):
     campaign = await _campaign(db, world)
     builds, release = [], asyncio.Event()
@@ -239,6 +316,7 @@ async def test_concurrent_live_reads_of_one_campaign_share_one_build(db, world, 
     assert builds == [1] and one is two
 
 
+@pytest.mark.invariant
 async def test_a_cancelled_build_lets_a_waiting_read_build_itself(db, world, monkeypatch):
     # V2 review (PR #1566): the request that builds is cancelled; a read waiting for it builds instead of failing
     campaign = await _campaign(db, world)
@@ -265,6 +343,7 @@ async def test_a_cancelled_build_lets_a_waiting_read_build_itself(db, world, mon
     assert first.cancelled()
 
 
+@pytest.mark.invariant
 async def test_a_failed_build_does_not_leave_later_reads_waiting(db, world, monkeypatch):
     campaign = await _campaign(db, world)
 
@@ -285,6 +364,7 @@ async def _versions(db, campaign_id):
                              .order_by(CampaignSnapshot.version))).all()
 
 
+@pytest.mark.invariant
 async def test_each_freeze_or_recompute_creates_a_new_version_and_leaves_earlier_ones_unchanged(db, world):
     campaign = await _campaign(db, world)
     first = await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
@@ -299,11 +379,17 @@ async def test_each_freeze_or_recompute_creates_a_new_version_and_leaves_earlier
     assert (await snapshots.latest(db, campaign.id)).version == 2
 
 
-@pytest.mark.parametrize("actor", [
-    audit.derive_actor(actor_kind="member", member_id=61), SYSTEM,
-    audit.derive_actor(actor_kind="external_actor", external_actor_id=6),
-], ids=["member", "system", "supervisor"])
-async def test_only_the_director_recomputes_a_frozen_snapshot(db, world, actor):
+@pytest.mark.invariant
+async def test_only_the_director_recomputes_a_frozen_snapshot(tmp_path, monkeypatch):
+    # Scenario: a member, the system and the Supervisor each try to recompute, each on its own database (was 3
+    # parametrized cases).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_only_the_director_recomputes_a_frozen_snapshot, {"actor": actor}) for actor in [
+            audit.derive_actor(actor_kind="member", member_id=61), SYSTEM,
+            audit.derive_actor(actor_kind="external_actor", external_actor_id=6)]])
+
+
+async def _case_only_the_director_recomputes_a_frozen_snapshot(db, world, actor):
     campaign = await _campaign(db, world)
     await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
     with pytest.raises(campaigns.CampaignError) as refused:
@@ -312,6 +398,7 @@ async def test_only_the_director_recomputes_a_frozen_snapshot(db, world, actor):
     assert [row.version for row in await _versions(db, campaign.id)] == [1]
 
 
+@pytest.mark.invariant
 async def test_a_recompute_needs_a_frozen_snapshot(db, world):
     campaign = await _campaign(db, world)
     with pytest.raises(campaigns.CampaignError) as refused:
@@ -320,6 +407,7 @@ async def test_a_recompute_needs_a_frozen_snapshot(db, world):
     assert await _versions(db, campaign.id) == []
 
 
+@pytest.mark.invariant
 async def test_a_frozen_snapshot_records_who_made_it(db, world):
     campaign = await _campaign(db, world)
     await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
@@ -327,6 +415,7 @@ async def test_a_frozen_snapshot_records_who_made_it(db, world):
     assert [row.created_by for row in await _versions(db, campaign.id)] == ["system", "operator"]
 
 
+@pytest.mark.invariant
 async def test_the_snapshot_table_is_created_on_upgrade_and_keeps_existing_rows(db, world):
     """A database from before #1244 gains the table at start; the campaign and its records stay."""
     campaign = await _campaign(db, world)
@@ -339,12 +428,13 @@ async def test_the_snapshot_table_is_created_on_upgrade_and_keeps_existing_rows(
     assert (await campaigns.current(db, world.team)).id == campaign.id
 
 
+@pytest.mark.invariant
 async def test_the_metrics_window_samples_keep_no_calculation_version(db, world):
     window = await build_metrics_window(db, window_start=T0, window_end=AS_OF)
     assert window.metrics and all(sample.calculation_version is None for sample in window.metrics)
 
 
-async def test_a_changed_campaign_start_misses_the_cache_without_any_event(db, world):
+async def _case_a_changed_campaign_start_misses_the_cache_without_any_event(db, world):
     campaign = await _campaign(db, world)
     first = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     await db.execute(text("UPDATE campaigns SET started_at = :start WHERE id = :id"),
@@ -355,6 +445,7 @@ async def test_a_changed_campaign_start_misses_the_cache_without_any_event(db, w
     assert second is not first and second.started_at == T0 - timedelta(days=3)
 
 
+@pytest.mark.invariant
 async def test_a_superseded_issue_is_not_deferred(db, world):
     campaign = await _campaign(db, world)
     await _stopped(db, world.items[("a1", 1)], "superseded", T0 + timedelta(days=1), superseding_pr_number=77)
@@ -362,7 +453,26 @@ async def test_a_superseded_issue_is_not_deferred(db, world):
     assert (by_name["deferred"].value, by_name["issues_in_scope"].value) == (0, 2)
 
 
-async def test_another_teams_delivery_of_the_same_issue_is_not_merged_here(db, world):
+@pytest.mark.invariant
+@pytest.mark.parametrize("boundary", ["another_team_attribution", "replacement_team_race"])
+async def test_another_teams_fact_never_counts_here(tmp_path, monkeypatch, boundary):
+    # Scenario: [another_team_attribution] another team's delivery of the same issue, and a fact naming another team
+    # read through a live item; [replacement_team_race] a replacement team during the read with a legacy auto-merge or a
+    # keyless row. Each variant on its own database and patches (was
+    # test_another_teams_delivery_of_the_same_issue_is_not_merged_here,
+    # test_a_fact_that_names_another_team_never_counts_here_through_a_live_item and
+    # test_a_replacement_team_during_the_read_never_adds_to_the_old_campaign[2 cases]).
+    await _run_cases(tmp_path, monkeypatch, {
+        "another_team_attribution": [
+            (_case_another_teams_delivery_of_the_same_issue_is_not_merged_here, {}),
+            (_case_a_fact_that_names_another_team_never_counts_here_through_a_live_item, {})],
+        "replacement_team_race": [
+            (_case_a_replacement_team_during_the_read_never_adds_to_the_old_campaign, {"evidence": evidence})
+            for evidence in ["legacy_auto_merge", "keyless_row"]],
+    }[boundary])
+
+
+async def _case_another_teams_delivery_of_the_same_issue_is_not_merged_here(db, world):
     """Team B watches o/a2 too and delivered #3 there; for team A's campaign, a2#3 stays closed without delivery."""
     from app.models.database import TeamGithubScope
 
@@ -383,8 +493,31 @@ async def test_another_teams_delivery_of_the_same_issue_is_not_merged_here(db, w
 CUTOFF = T0 + timedelta(days=5)
 
 
-@pytest.mark.parametrize("hours,deferred,in_scope", [(-1, 1, 2), (1, 0, None)], ids=["before", "after"])
-async def test_a_departure_counts_only_up_to_the_cutoff(db, world, hours, deferred, in_scope):
+@pytest.mark.invariant
+async def test_a_fact_before_the_cutoff_counts(tmp_path, monkeypatch):
+    # Scenario: a departure, a delivery, a legacy automatic merge and a recorded non-delivery an hour before the cutoff,
+    # each on its own database (was the [before] cases of test_a_departure_counts_only_up_to_the_cutoff,
+    # test_a_delivery_counts_only_up_to_the_cutoff, test_a_legacy_auto_merge_without_a_delivery_row_counts_as_merged
+    # and test_a_recorded_non_delivery_counts_only_up_to_the_cutoff).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_departure_counts_only_up_to_the_cutoff, {"hours": -1, "deferred": 1, "in_scope": 2}),
+        (_case_a_delivery_counts_only_up_to_the_cutoff, {"hours": -1, "merged": 2}),
+        (_case_a_legacy_auto_merge_without_a_delivery_row_counts_as_merged, {"hours": -1, "merged": 2}),
+        (_case_a_recorded_non_delivery_counts_only_up_to_the_cutoff, {"hours": -1, "undelivered": 1})])
+
+
+@pytest.mark.invariant
+async def test_a_fact_after_the_cutoff_is_never_counted_as_known(tmp_path, monkeypatch):
+    # Scenario: the same four facts an hour after the cutoff, each on its own database, each keeping its unknown reason
+    # or unknown count (was the [after] cases of the same four tests).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_departure_counts_only_up_to_the_cutoff, {"hours": 1, "deferred": 0, "in_scope": None}),
+        (_case_a_delivery_counts_only_up_to_the_cutoff, {"hours": 1, "merged": None}),
+        (_case_a_legacy_auto_merge_without_a_delivery_row_counts_as_merged, {"hours": 1, "merged": None}),
+        (_case_a_recorded_non_delivery_counts_only_up_to_the_cutoff, {"hours": 1, "undelivered": None})])
+
+
+async def _case_a_departure_counts_only_up_to_the_cutoff(db, world, hours, deferred, in_scope):
     campaign = await _campaign(db, world)
     await _stopped(db, world.items[("a1", 1)], "deferred", CUTOFF + timedelta(hours=hours), target_milestone="v4.5")
     by_name = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=CUTOFF, cached=False))
@@ -394,8 +527,7 @@ async def test_a_departure_counts_only_up_to_the_cutoff(db, world, hours, deferr
         assert "departure_after_cutoff" in by_name["issues_in_scope"].unknown_reasons
 
 
-@pytest.mark.parametrize("hours,merged", [(-1, 2), (1, None)], ids=["before", "after"])
-async def test_a_delivery_counts_only_up_to_the_cutoff(db, world, hours, merged):
+async def _case_a_delivery_counts_only_up_to_the_cutoff(db, world, hours, merged):
     campaign = await _campaign(db, world)
     await _deliver(db, world.items[("a2", 3)], CUTOFF + timedelta(hours=hours))
     by_name = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=CUTOFF, cached=False))
@@ -406,6 +538,7 @@ async def test_a_delivery_counts_only_up_to_the_cutoff(db, world, hours, merged)
         assert by_name["closed_without_delivery"].value == 0
 
 
+@pytest.mark.invariant
 async def test_a_membership_read_after_the_cutoff_is_unknown(db, world):
     campaign = await _campaign(db, world)
     snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=CUTOFF,
@@ -416,7 +549,7 @@ async def test_a_membership_read_after_the_cutoff_is_unknown(db, world):
     assert _measures(snapshot)["deferred"].value == 0  # recorded facts stay known
 
 
-async def test_a_newly_watched_repository_misses_the_cache(db, world):
+async def _case_a_newly_watched_repository_misses_the_cache(db, world):
     from app.models.database import TeamGithubScope
 
     campaign = await _campaign(db, world)
@@ -429,7 +562,7 @@ async def test_a_newly_watched_repository_misses_the_cache(db, world):
     assert (_measures(first)["issues_in_scope"].value, _measures(second)["issues_in_scope"].value) == (3, 4)
 
 
-async def test_a_status_change_at_an_unchanged_timestamp_misses_the_cache(db, world):
+async def _case_a_status_change_at_an_unchanged_timestamp_misses_the_cache(db, world):
     campaign = await _campaign(db, world)
     first = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     latest = await db.scalar(select(func.max(GithubWorkItem.updated_at)))
@@ -440,6 +573,7 @@ async def test_a_status_change_at_an_unchanged_timestamp_misses_the_cache(db, wo
     assert second is not first
 
 
+@pytest.mark.invariant
 async def test_a_cache_hit_reports_rate_limit_coverage_that_became_incomplete(db, world, monkeypatch):
     from app.services.github_rate_limit_history import GithubRateLimitHistory
 
@@ -460,7 +594,42 @@ async def test_a_cache_hit_reports_rate_limit_coverage_that_became_incomplete(db
     assert second.friction.rate_limited_time == rate
 
 
-async def test_a_repeated_finish_returns_the_first_frozen_version(db, world):
+@pytest.mark.parametrize("late, seconds, reasons, coverage", [
+    (True, 120.0, ["before_recording"], "partial"),
+    (True, None, ["before_recording", "rate_limit_history_incomplete"], "unavailable"),
+    (False, 120.0, [], "full"),
+    (False, None, ["rate_limit_history_incomplete"], "partial"),
+])
+async def test_the_rate_limit_time_is_read_once_from_the_recording_or_the_campaign_start(
+        monkeypatch, late, seconds, reasons, coverage):
+    """#1946: one read of the rate-limit time, from the recording start when recording began inside the campaign,
+    else from the campaign start, with each case's own reasons and coverage."""
+    asked = []
+
+    async def rate_limit_time(session, since, until):
+        asked.append(since)
+        return SimpleNamespace(seconds=seconds, sample_count=3)
+
+    monkeypatch.setattr(snapshots, "campaign_rate_limit_time", rate_limit_time)
+    recording = T0 + timedelta(days=2) if late else T0 - timedelta(days=1)
+    entry = SimpleNamespace(measure="rate_limit_windows", started_at=recording, covered=not late,
+                            reason=snapshots.BEFORE_RECORDING if late else None)
+    sample = await snapshots._rate_limited(None, [entry], T0, AS_OF)
+    assert asked == [(recording if late else T0).replace(tzinfo=UTC)]
+    assert (sample.value, sample.sample_count, sample.unknown_reasons, sample.coverage) == (seconds, 3, reasons, coverage)
+
+
+@pytest.mark.invariant
+async def test_a_frozen_snapshot_is_never_rewritten(tmp_path, monkeypatch):
+    # Scenario: a repeated finish, then two simultaneous first finishes on a second session of that variant's own file,
+    # each on its own database (was test_a_repeated_finish_returns_the_first_frozen_version and
+    # test_two_simultaneous_first_finishes_both_return_version_one).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_a_repeated_finish_returns_the_first_frozen_version, {}),
+        (_case_two_simultaneous_first_finishes_both_return_version_one, {})])
+
+
+async def _case_a_repeated_finish_returns_the_first_frozen_version(db, world):
     campaign = await _campaign(db, world)
     first = await snapshots.freeze(db, campaign, _client(), actor=SYSTEM, as_of=AS_OF)
     await _stopped(db, world.items[("a1", 1)], "deferred", T0 + timedelta(days=1), target_milestone="v4.5")
@@ -484,7 +653,7 @@ async def _second_session(tmp_path):
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 
-async def test_two_simultaneous_first_finishes_both_return_version_one(db, world, tmp_path):
+async def _case_two_simultaneous_first_finishes_both_return_version_one(db, world, tmp_path):
     import asyncio
 
     campaign = await _campaign(db, world)
@@ -503,6 +672,7 @@ async def test_two_simultaneous_first_finishes_both_return_version_one(db, world
     assert [row.version for row in await _versions(db, campaign.id)] == [1]
 
 
+@pytest.mark.invariant
 async def test_two_concurrent_director_recomputes_keep_every_version(db, world, tmp_path):
     import asyncio
 
@@ -524,6 +694,7 @@ async def test_two_concurrent_director_recomputes_keep_every_version(db, world, 
     assert [row.version for row in await _versions(db, campaign_id)] == [1, 2, 3]
 
 
+@pytest.mark.invariant
 async def test_a_recorded_non_delivery_is_not_merged(db, world):
     campaign = await _campaign(db, world)
     await audit.record_delivery_fact(
@@ -536,6 +707,7 @@ async def test_a_recorded_non_delivery_is_not_merged(db, world):
 
 
 # V1 review 6080664549 (findings 1, 2 and 4; finding 3 is #1395)
+@pytest.mark.invariant
 async def test_a_recompute_reads_membership_after_the_cutoff_as_unknown(db, world):
     """GitHub's membership today says nothing about an earlier cutoff: the normal recompute entry point is unknown."""
     campaign = await _campaign(db, world)
@@ -549,6 +721,7 @@ async def test_a_recompute_reads_membership_after_the_cutoff_as_unknown(db, worl
         assert in_scope.value is None and "membership_read_after_cutoff" in in_scope.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_an_overlapping_refresh_never_replaces_a_newer_cutoffs_entry(db, world, monkeypatch):
     campaign = await _campaign(db, world)
     older, newer = T0 + timedelta(days=2), T0 + timedelta(days=4)
@@ -571,6 +744,7 @@ async def test_an_overlapping_refresh_never_replaces_a_newer_cutoffs_entry(db, w
     assert (await snapshots.build_snapshot(db, campaign, _client(), as_of=newer)).as_of == newer
 
 
+@pytest.mark.invariant
 async def test_a_retired_team_without_repositories_does_not_keep_a_cached_zero(db, world):
     from app.models.database import AgentTeamPreset
 
@@ -592,8 +766,26 @@ async def _delete_item(db, item_id):
     await db.commit()
 
 
-@pytest.mark.parametrize("scope_link", [True, False], ids=["scope_kept", "scope_link_gone"])
-async def test_a_deleted_items_recorded_merge_still_counts_as_merged(db, world, scope_link):
+@pytest.mark.invariant
+async def test_a_degraded_merge_link_is_still_placed(tmp_path, monkeypatch):
+    # Scenario: a deleted item's recorded merge with its scope kept or its scope link gone, an upgraded row without its
+    # identity read through its live item, an upgraded row whose item is gone placed by its live scope, a repository
+    # owner in another capitalization, and a deleted scope's merge placed by its surviving team reference, each on its
+    # own database (was test_a_deleted_items_recorded_merge_still_counts_as_merged[2 cases],
+    # test_an_upgraded_delivery_row_without_its_identity_is_read_through_its_live_item,
+    # test_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope,
+    # test_a_repository_owner_is_matched_whatever_its_capitalization and
+    # test_a_deleted_scopes_merge_is_placed_by_its_surviving_team_reference).
+    await _run_cases(tmp_path, monkeypatch, [
+        *[(_case_a_deleted_items_recorded_merge_still_counts_as_merged, {"scope_link": scope_link})
+          for scope_link in [True, False]],
+        (_case_an_upgraded_delivery_row_without_its_identity_is_read_through_its_live_item, {}),
+        (_case_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope, {}),
+        (_case_a_repository_owner_is_matched_whatever_its_capitalization, {}),
+        (_case_a_deleted_scopes_merge_is_placed_by_its_surviving_team_reference, {})])
+
+
+async def _case_a_deleted_items_recorded_merge_still_counts_as_merged(db, world, scope_link):
     campaign = await _campaign(db, world)
     await _delete_item(db, world.items[("a1", 2)])
     if not scope_link:  # the team key alone places it
@@ -604,8 +796,7 @@ async def test_a_deleted_items_recorded_merge_still_counts_as_merged(db, world, 
     assert (by_name["merged"].unknown_count, by_name["merged"].coverage) == (0, "full")
 
 
-@pytest.mark.parametrize("hours,merged", [(-1, 2), (1, None)], ids=["before", "after"])
-async def test_a_legacy_auto_merge_without_a_delivery_row_counts_as_merged(db, world, hours, merged):
+async def _case_a_legacy_auto_merge_without_a_delivery_row_counts_as_merged(db, world, hours, merged):
     campaign = await _campaign(db, world, undelivered=False)
     item = await db.get(GithubWorkItem, world.items[("a2", 3)])
     item.auto_merged_at = CUTOFF + timedelta(hours=hours)
@@ -618,7 +809,28 @@ async def test_a_legacy_auto_merge_without_a_delivery_row_counts_as_merged(db, w
         assert (by_name["closed_without_delivery"].value, by_name["merged"].unknown_count) == (0, 0)
 
 
-async def test_a_closed_issue_without_any_evidence_is_unknown_not_undelivered(db, world):
+@pytest.mark.invariant
+@pytest.mark.parametrize("boundary", ["known_zero_non_delivery", "known_merge_kept"])
+async def test_an_issue_without_usable_evidence_is_one_unknown(tmp_path, monkeypatch, boundary):
+    # Scenario: [known_zero_non_delivery] a closed issue without any evidence, and an outcome that is not a
+    # non-delivery, each leaving one unknown beside a known zero; [known_merge_kept] a non-delivery that cannot be
+    # placed beside a merge, and a reopened issue's known merge beside an unknown closed issue. Each variant on its own
+    # database (was
+    # test_a_closed_issue_without_any_evidence_is_unknown_not_undelivered,
+    # test_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown,
+    # test_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges and
+    # test_a_reopened_issues_known_merge_is_kept_beside_an_unknown_closed_issue).
+    await _run_cases(tmp_path, monkeypatch, {
+        "known_zero_non_delivery": [
+            (_case_a_closed_issue_without_any_evidence_is_unknown_not_undelivered, {}),
+            (_case_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown, {})],
+        "known_merge_kept": [
+            (_case_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges, {}),
+            (_case_a_reopened_issues_known_merge_is_kept_beside_an_unknown_closed_issue, {})],
+    }[boundary])
+
+
+async def _case_a_closed_issue_without_any_evidence_is_unknown_not_undelivered(db, world):
     campaign = await _campaign(db, world, undelivered=False)
     by_name = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False))
     for name, known in (("merged", 1), ("closed_without_delivery", 0)):
@@ -628,6 +840,7 @@ async def test_a_closed_issue_without_any_evidence_is_unknown_not_undelivered(db
     assert by_name["issues_in_scope"].value == 3
 
 
+@pytest.mark.invariant
 async def test_nothing_known_about_any_closed_issue_is_unknown_not_zero(db, world):
     campaign = await _campaign(db, world, undelivered=False)
     await _delete_item(db, world.items[("a1", 2)])
@@ -640,8 +853,7 @@ async def test_nothing_known_about_any_closed_issue_is_unknown_not_zero(db, worl
         assert (by_name[name].value, by_name[name].unknown_count, by_name[name].coverage) == (None, 2, "unavailable")
 
 
-@pytest.mark.parametrize("hours,undelivered", [(-1, 1), (1, None)], ids=["before", "after"])
-async def test_a_recorded_non_delivery_counts_only_up_to_the_cutoff(db, world, hours, undelivered):
+async def _case_a_recorded_non_delivery_counts_only_up_to_the_cutoff(db, world, hours, undelivered):
     campaign = await _campaign(db, world, undelivered=False)
     await _close_undelivered(db, world.items[("a2", 3)], CUTOFF + timedelta(hours=hours))
     by_name = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=CUTOFF, cached=False))
@@ -655,7 +867,7 @@ def _strip(*fields):
                 + ", ".join(f"'$.{field}'" for field in fields) + ") WHERE event_kind = 'delivery_evidence'")
 
 
-async def test_an_upgraded_delivery_row_without_its_identity_is_read_through_its_live_item(db, world):
+async def _case_an_upgraded_delivery_row_without_its_identity_is_read_through_its_live_item(db, world):
     campaign = await _campaign(db, world)
     await db.execute(_strip("issue_number", "repo_owner", "repo_name"))
     await db.execute(text("UPDATE factory_audit_events SET team_context_key = NULL, scope_id = NULL, "
@@ -666,6 +878,7 @@ async def test_an_upgraded_delivery_row_without_its_identity_is_read_through_its
     assert by_name["merged"].unknown_count == 0
 
 
+@pytest.mark.invariant
 async def test_an_upgraded_delivery_row_whose_item_is_gone_leaves_the_closed_issues_unknown(db, world):
     """Its merge can't be placed: it may be any closed issue's, so none of them is known to be undelivered."""
     campaign = await _campaign(db, world)
@@ -678,7 +891,7 @@ async def test_an_upgraded_delivery_row_whose_item_is_gone_leaves_the_closed_iss
         assert by_name[name].unknown_reasons == ["delivery_identity_unknown"]
 
 
-async def test_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown(db, world):
+async def _case_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown(db, world):
     campaign = await _campaign(db, world, undelivered=False)
     await audit.record_delivery_fact(
         db, item_id=world.items[("a2", 3)], delivery_outcome="unknown", completion_kind="unknown",
@@ -690,7 +903,7 @@ async def test_an_outcome_that_is_not_a_non_delivery_leaves_the_issue_unknown(db
     assert (sample.value, sample.unknown_count, sample.unknown_reasons) == (0, 1, ["delivery_history_missing"])
 
 
-async def test_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges(db, world):
+async def _case_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges(db, world):
     """Only an unplaced merge could be any closed issue's; an unplaced non-delivery leaves just that issue unknown."""
     campaign = await _campaign(db, world)
     await db.execute(text("UPDATE factory_audit_events SET context_snapshot = json_remove(context_snapshot, "
@@ -704,7 +917,7 @@ async def test_a_non_delivery_that_cannot_be_placed_does_not_hide_the_merges(db,
 
 
 # V1 review 6085711218
-async def test_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope(db, world):
+async def _case_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope(db, world):
     """No team key, the item deleted, but the row's scope is the team's own and its snapshot names the issue."""
     campaign = await _campaign(db, world)
     await _close_undelivered(db, world.items[("a1", 2)], T0 + timedelta(hours=12))  # before its merge
@@ -717,7 +930,7 @@ async def test_an_upgraded_row_whose_item_is_gone_is_placed_by_its_live_scope(db
     assert by_name["merged"].unknown_count == 0
 
 
-async def test_a_repository_owner_is_matched_whatever_its_capitalization(db, world):
+async def _case_a_repository_owner_is_matched_whatever_its_capitalization(db, world):
     from app.models.database import TeamGithubScope
 
     campaign = await _campaign(db, world)  # a1#2's merge is recorded under owner "o"
@@ -730,14 +943,14 @@ async def test_a_repository_owner_is_matched_whatever_its_capitalization(db, wor
     assert by_name["merged"].unknown_count == 0
 
 
-async def test_a_reopened_issues_known_merge_is_kept_beside_an_unknown_closed_issue(db, world):
+async def _case_a_reopened_issues_known_merge_is_kept_beside_an_unknown_closed_issue(db, world):
     campaign = await _campaign(db, world, undelivered=False)
     reopened = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 2)], "a2": [_issue("a2", 3, state="closed")]})
     by_name = _measures(await snapshots.build_snapshot(db, campaign, reopened, as_of=AS_OF, cached=False))
     assert (by_name["merged"].value, by_name["merged"].unknown_count, by_name["merged"].coverage) == (1, 1, "partial")
 
 
-async def test_a_legacy_merge_time_set_later_misses_the_cache(db, world):
+async def _case_a_legacy_merge_time_set_later_misses_the_cache(db, world):
     campaign = await _campaign(db, world, undelivered=False)
     first = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF))
     assert (first["merged"].value, first["merged"].unknown_count) == (1, 1)
@@ -749,7 +962,7 @@ async def test_a_legacy_merge_time_set_later_misses_the_cache(db, world):
 
 
 # V1 review 6086115646
-async def test_a_deleted_scopes_merge_is_placed_by_its_surviving_team_reference(db, world):
+async def _case_a_deleted_scopes_merge_is_placed_by_its_surviving_team_reference(db, world):
     """No team key, the scope deleted with its items, and the team watching the repository again."""
     from app.models.database import TeamGithubScope
 
@@ -768,6 +981,7 @@ async def test_a_deleted_scopes_merge_is_placed_by_its_surviving_team_reference(
     assert by_name["merged"].unknown_count == 0
 
 
+@pytest.mark.invariant
 async def test_one_repository_watched_under_two_spellings_counts_each_issue_once(db, world):
     from app.models.database import TeamGithubScope
 
@@ -780,7 +994,7 @@ async def test_one_repository_watched_under_two_spellings_counts_each_issue_once
         3, 1, 1)
 
 
-async def test_a_fact_that_names_another_team_never_counts_here_through_a_live_item(db, world):
+async def _case_a_fact_that_names_another_team_never_counts_here_through_a_live_item(db, world):
     """The reconciliation writer keeps the original attempt's team key; the item and scope are this team's now."""
     campaign = await _campaign(db, world)
     other = await audit.context_key_for(db, "team", world.other)
@@ -795,8 +1009,7 @@ async def test_a_fact_that_names_another_team_never_counts_here_through_a_live_i
 
 
 # V1 review 6086713296
-@pytest.mark.parametrize("evidence", ["legacy_auto_merge", "keyless_row"])
-async def test_a_replacement_team_during_the_read_never_adds_to_the_old_campaign(db, world, monkeypatch, evidence):
+async def _case_a_replacement_team_during_the_read_never_adds_to_the_old_campaign(db, world, monkeypatch, evidence):
     """The team is retired and replaced under the same preset id after its membership was read: the replacement's
     merge of a2#3 (closed without delivery for the old team) must not count for the old campaign."""
     from app.models.database import FactoryContextKey
@@ -825,6 +1038,7 @@ async def test_a_replacement_team_during_the_read_never_adds_to_the_old_campaign
 
 
 # #1252: the issue count of each repository
+@pytest.mark.invariant
 async def test_a_snapshot_counts_the_issues_of_each_repository(db, world):
     campaign = await _campaign(db, world)
     snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
@@ -833,6 +1047,29 @@ async def test_a_snapshot_counts_the_issues_of_each_repository(db, world):
     assert sum(r.issues for r in snapshot.repositories) == _measures(snapshot)["issues_in_scope"].value
 
 
+async def test_a_build_reads_the_pr_facts_and_the_coverage_marker_once_for_every_repository_row(db, world):
+    """#1685: the team lifetime's PR facts and the forward-coverage marker are read once per build; the recorded PR
+    facts, each repository row's merge times and the friction observations share them."""
+    campaign = await _campaign(db, world)
+    statements: list[tuple[str, str]] = []
+
+    def record(conn, cursor, statement, parameters, *args):
+        statements.append((statement, repr(parameters)))
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert [(row.repo, row.issues) for row in snapshot.repositories] == [("o/a1", 2), ("o/a2", 1)]
+    pull_reads = [sql for sql, params in statements if "FROM factory_audit_events" in sql
+                  and audit.PULL_FACTS_KIND in params and "event_kind != " not in sql]  # friction excludes them
+    marker_reads = [sql for sql, _ in statements if "deck_compat_migrations" in sql and "sqlite_master" in sql]
+    assert (len(pull_reads), len(marker_reads)) == (1, 1)
+
+
+@pytest.mark.invariant
 async def test_a_repository_that_could_not_be_read_has_an_unknown_count(db, world):
     campaign = await _campaign(db, world)
     snapshot = await snapshots.build_snapshot(db, campaign, _client(broken=("a2",)), as_of=AS_OF, cached=False)
@@ -841,6 +1078,7 @@ async def test_a_repository_that_could_not_be_read_has_an_unknown_count(db, worl
     assert (by_repo["o/a2"].issues, by_repo["o/a2"].complete) == (None, False) and by_repo["o/a2"].reason
 
 
+@pytest.mark.invariant
 async def test_a_snapshot_stored_before_repository_counts_still_reads(db, world):
     campaign = await _campaign(db, world)
     payload = (await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)).model_dump(mode="json")
@@ -848,6 +1086,7 @@ async def test_a_snapshot_stored_before_repository_counts_still_reads(db, world)
     assert snapshots.Snapshot.model_validate(payload).repositories == []
 
 
+@pytest.mark.invariant
 async def test_the_cached_snapshot_is_read_without_building_one(db, world):
     campaign = await _campaign(db, world)
     assert snapshots.cached_snapshot(campaign.id) is None
@@ -855,6 +1094,7 @@ async def test_the_cached_snapshot_is_read_without_building_one(db, world):
     assert snapshots.cached_snapshot(campaign.id) == built
 
 
+@pytest.mark.invariant
 async def test_a_cutoff_gap_leaves_every_repository_count_unknown_in_the_snapshot(db, world):
     campaign = await _campaign(db, world)
     snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, observed_at=AS_OF + timedelta(days=1), cached=False)
@@ -891,6 +1131,66 @@ def _ci_run(world, run_id, *, repo="a1", pr=101, head="a" * 40, name="Compile", 
         workflow_path=workflow)
 
 
+def _commit_status(world, status_id, state, at, *, required="required", head="a" * 40, context="Compile",
+                   pr=101, observed=None):
+    when = T0 + timedelta(seconds=at)
+    return GithubCommitStatusHistory(
+        repository="o/a1", scope_id=world.scopes["a1"], pr_number=pr, head_sha=head, status_id=status_id,
+        required_state=required, context=context, state=state, created_at=when, updated_at=when,
+        observed_at=observed or when,
+    )
+
+
+async def test_new_commit_status_evidence_invalidates_the_cache_and_adds_ci_duration(db, world):
+    campaign = await _ci_campaign(db, world)
+    db.add_all([
+        _ci_run(world, 2),
+        _commit_status(world, 1, "pending", 5),
+    ])
+    await db.commit()
+    before = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    assert before.ci.required_checks[1].median_seconds.value is None
+    assert before.ci.required_checks[1].median_seconds.unknown_count == 1
+    assert await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF) is before
+    stored = before.model_dump(mode="json")
+
+    db.add_all([
+        _commit_status(world, 2, "success", 29, required="unknown"),
+        _commit_status(world, 2, "success", 29),
+        _commit_status(world, 3, "pending", 15, pr=999),
+    ])
+    await db.commit()
+    after = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    actions, status = after.ci.required_checks
+    assert actions == before.ci.required_checks[0]
+    assert (status.median_seconds.value, status.median_seconds.sample_count, status.median_seconds.source) == (
+        24, 1, "github_commit_status_history")
+    assert status.queue_seconds.value is None
+    assert "ci_does_not_report_queue_time" in status.queue_seconds.unknown_reasons
+    assert after.ci.observed_checks.value == 2
+    assert snapshots.Snapshot.model_validate(stored).model_dump(mode="json") == stored
+
+
+async def test_commit_statuses_with_unknown_requirements_or_missing_starts_stay_unknown(db, world):
+    campaign = await _ci_campaign(db, world)
+    db.add_all([
+        _commit_status(world, 1, "success", 31, context="Required without pending"),
+        _commit_status(world, 2, "pending", 5, context="Unknown requirement", required="unknown"),
+        _commit_status(world, 3, "success", 15, context="Unknown requirement", required="unknown"),
+        _commit_status(world, 4, "pending", 2, context="Required without pending", head="b" * 40),
+        _commit_status(world, 5, "pending", 2, context="Required without pending",
+                       observed=AS_OF + timedelta(seconds=1)),
+    ])
+    await db.commit()
+    result = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    (required,) = result.ci.required_checks
+    assert required.check_name == "Required without pending"
+    assert required.median_seconds.value is None and required.median_seconds.unknown_count == 2
+    assert result.ci.non_required_checks == []
+    assert "commit_status_requirement_unknown" in result.ci.observed_checks.unknown_reasons
+
+
+@pytest.mark.invariant
 async def test_ci_measures_work_for_two_apps_and_preserve_their_evidence(db, world):
     campaign = await _ci_campaign(db, world)
     runs = [
@@ -935,6 +1235,7 @@ async def test_ci_measures_work_for_two_apps_and_preserve_their_evidence(db, wor
     assert refreshed_actions.flaky_heads.value == 0
 
 
+@pytest.mark.invariant
 async def test_a_skipped_check_run_is_not_a_ci_measure(db, world):
     """#1565 audit C1: GitHub reports a skipped matrix job under its unexpanded name with no run time. It is dropped
     from the timings, the outcomes and the observed checks."""
@@ -951,6 +1252,7 @@ async def test_a_skipped_check_run_is_not_a_ci_measure(db, world):
     assert ci.observed_checks.value == 1
 
 
+@pytest.mark.invariant
 async def test_a_check_row_names_its_workflow_file_when_its_runs_agree(db, world):
     """#1565 item 15 (audit C4): the page groups the non-required checks by workflow file, one row per workflow with
     its shards' totals. A check row carries its runs' workflow path; none when no run recorded one or they differ."""
@@ -972,6 +1274,7 @@ async def test_a_check_row_names_its_workflow_file_when_its_runs_agree(db, world
         "Lint": None, "Docs": None, "Pages": None}
 
 
+@pytest.mark.invariant
 async def test_ci_unknowns_and_queue_load_use_only_observed_overlapping_prs(db, world):
     campaign = await _ci_campaign(db, world)
     db.add(GithubWorkItem(scope_id=world.scopes["a1"], issue_number=4, issue_title="Issue 4",
@@ -998,6 +1301,7 @@ async def test_ci_unknowns_and_queue_load_use_only_observed_overlapping_prs(db, 
     assert partial.ci.item_time_share.value is None
 
 
+@pytest.mark.invariant
 async def test_friction_uses_scoped_merge_path_waits_and_errors_through_the_cutoff(db, world, monkeypatch):
     from app.services import retro_attempt_collector
     campaign = await _ci_campaign(db, world)
@@ -1103,6 +1407,7 @@ async def test_friction_uses_scoped_merge_path_waits_and_errors_through_the_cuto
     assert (outside.artifact, outside.merged_by, outside.merged_by_type) == ("o/a1/pull/101", "Integration Bot", "Bot")
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize(("version", "sections_to_omit"), [
     ("campaign-snapshot-v4", {"bottlenecks", "flow", "size"}),
     ("campaign-snapshot-v7", set()),
@@ -1124,8 +1429,16 @@ async def test_ci_friction_are_additive_to_older_frozen_snapshots(db, world, ver
     assert restored.size == (None if "size" in sections_to_omit else new.size)
 
 
-@pytest.mark.parametrize("recorded_merge_time", [True, False])
-async def test_friction_reconciles_the_automatic_merge_fallback_by_pr_and_item(
+@pytest.mark.invariant
+async def test_friction_reconciles_the_automatic_merge_fallback_by_pr_and_item(tmp_path, monkeypatch):
+    # Scenario: a recorded merge time, then none, each on its own database and audit clock patch (was 2 parametrized
+    # cases).
+    await _run_cases(tmp_path, monkeypatch, [
+        (_case_friction_reconciles_the_automatic_merge_fallback_by_pr_and_item, {"recorded_merge_time": recorded})
+        for recorded in [True, False]])
+
+
+async def _case_friction_reconciles_the_automatic_merge_fallback_by_pr_and_item(
         db, world, recorded_merge_time, monkeypatch):
     class AuditClockAfterCutoff(datetime):
         @classmethod
@@ -1157,12 +1470,21 @@ async def test_friction_reconciles_the_automatic_merge_fallback_by_pr_and_item(
     assert "merge_path_unknown" in result.friction.hand_merges.unknown_reasons
 
 
-@pytest.mark.parametrize(("gaps", "value", "coverage"), [
-    (["before_recording", "before_recording"], 0, "partial"),  # the merge-path and PR-facts recorders' own reason
-    ([], 0, "full"),
-    (["before_recording", "merge_path_unknown"], None, "unavailable"),
-    (["delivery_history_missing"], None, "unavailable")])
-def test_a_measured_zero_is_a_lower_bound_only_when_its_one_gap_is_before_recording(gaps, value, coverage):
+@pytest.mark.invariant
+@pytest.mark.parametrize("rows", [
+    [(["before_recording", "before_recording"], 0, "partial")],  # the merge-path and PR-facts recorders' own reason
+    [([], 0, "full")],
+    [(["before_recording", "merge_path_unknown"], None, "unavailable"),
+     (["delivery_history_missing"], None, "unavailable")],
+], ids=["lower_bound", "full", "unknown"])
+def test_a_measured_zero_is_a_lower_bound_only_when_its_one_gap_is_before_recording(rows):
+    # Scenario: the two gap sets that leave a zero unknown share one case; the lower-bound and full outcomes stay
+    # separate (was 4 parametrized cases).
+    _run_rows(_case_a_measured_zero_is_a_lower_bound_only_when_its_one_gap_is_before_recording,
+              [{"gaps": gaps, "value": value, "coverage": coverage} for gaps, value, coverage in rows])
+
+
+def _case_a_measured_zero_is_a_lower_bound_only_when_its_one_gap_is_before_recording(gaps, value, coverage):
     """#1565 (the Director's decision, audit C-1 option 3): zero over a population whose only gap is the time before its
     recording began is that zero, partial; any other gap leaves it unknown, never zero."""
     sample = snapshots._retro_population_sample("hand_merges", "pull_request", 0, 123, "pull_request_facts", gaps,
@@ -1170,6 +1492,7 @@ def test_a_measured_zero_is_a_lower_bound_only_when_its_one_gap_is_before_record
     assert (sample.value, sample.coverage, sample.sample_count, sample.unknown_count) == (value, coverage, 123, 21)
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("unknown_after_recording", [False, True])
 async def test_hand_merges_reruns_and_rate_limit_measured_since_recording_began_are_lower_bounds(
         db, world, unknown_after_recording):
@@ -1209,6 +1532,7 @@ async def test_hand_merges_reruns_and_rate_limit_measured_since_recording_began_
     assert (rate.value, rate.coverage, rate.unknown_reasons) == (0.0, "partial", ["before_recording"])
 
 
+@pytest.mark.invariant
 async def test_ci_groups_a_missing_app_id_only_when_the_slug_is_unambiguous(db, world):
     campaign = await _ci_campaign(db, world)
     first = _ci_run(world, 11, app="buildbot", outcome="failure", queued=None)
@@ -1231,6 +1555,7 @@ async def test_ci_groups_a_missing_app_id_only_when_the_slug_is_unambiguous(db, 
     assert "check_app_identity_ambiguous" in ambiguous.ci.observed_checks.unknown_reasons
 
 
+@pytest.mark.invariant
 async def test_campaign_ci_counts_a_shared_pr_once_when_all_its_issues_are_members(db, world):
     campaign = await _ci_campaign(db, world)
     second = await db.get(GithubWorkItem, world.items["a1", 2])
@@ -1248,6 +1573,7 @@ async def test_campaign_ci_counts_a_shared_pr_once_when_all_its_issues_are_membe
     assert uncertain.ci.required_checks == []
 
 
+@pytest.mark.invariant
 async def test_exact_credits_reach_the_diagnosis_but_never_the_stored_snapshot(db, world):
     """#1495: the exact item time and queue medians are kept on the built sections only."""
     import json
@@ -1275,6 +1601,7 @@ async def test_exact_credits_reach_the_diagnosis_but_never_the_stored_snapshot(d
     assert readback.ci.queue_under_load.quiet_exact is None and readback.time_went.total_exact is None
 
 
+@pytest.mark.invariant
 async def test_the_exact_item_time_sums_recorded_microseconds(db, world, monkeypatch):
     """#1495: two attempts of 0.1 s and 0.2 s are 3/10 s exactly; their float sum is 0.30000000000000004 s."""
     from fractions import Fraction
@@ -1329,12 +1656,14 @@ async def _waiting(db, world, monkeypatch, *, ambiguous=False, checks_late=False
     return section
 
 
+@pytest.mark.invariant
 async def test_a_membership_gap_leaves_the_waiting_denominator_unknown(db, world, monkeypatch):
     """Every member is timed, but the membership read has a gap: members may be missing from the population."""
     section = await _waiting(db, world, monkeypatch, gaps=["github_membership_unavailable"])
     assert (section.unknown_items, section.group_coverage["waiting"], section.waiting_exact) == (0, "full", None)
 
 
+@pytest.mark.invariant
 async def test_an_unplaced_provider_interval_keeps_the_waiting_denominator(db, world, monkeypatch):
     """V1 review 527: the same population with a provider interval whose launch can't be placed: process evidence is
     partial, but every member and its waits are known."""
@@ -1345,6 +1674,7 @@ async def test_an_unplaced_provider_interval_keeps_the_waiting_denominator(db, w
     assert (section.group_coverage["waiting"], section.waiting_exact) == ("full", 2 * Fraction(40 * 60))
 
 
+@pytest.mark.invariant
 async def test_the_waiting_denominator_covers_the_whole_population(db, world, monkeypatch):
     from fractions import Fraction
 
@@ -1352,6 +1682,7 @@ async def test_the_waiting_denominator_covers_the_whole_population(db, world, mo
     assert (section.group_coverage["waiting"], section.waiting_exact) == ("full", 2 * Fraction(40 * 60))
 
 
+@pytest.mark.invariant
 async def test_an_ambiguous_member_leaves_the_waiting_denominator_unknown(db, world, monkeypatch):
     """V1 review 523: an item with overlapping lifetimes is left out, so the campaign's waiting time isn't known."""
     section = await _waiting(db, world, monkeypatch, ambiguous=True)
@@ -1359,6 +1690,7 @@ async def test_an_ambiguous_member_leaves_the_waiting_denominator_unknown(db, wo
     assert section.waiting_exact is None
 
 
+@pytest.mark.invariant
 async def test_a_process_only_gap_keeps_the_waiting_denominator(db, world, monkeypatch):
     from fractions import Fraction
 
@@ -1367,6 +1699,7 @@ async def test_a_process_only_gap_keeps_the_waiting_denominator(db, world, monke
     assert section.waiting_exact == 2 * Fraction(40 * 60)
 
 
+@pytest.mark.invariant
 async def test_factory_time_is_the_union_of_an_attempts_spans_up_to_its_limit(db, world, monkeypatch):
     """#1497: overlapping sources count once, and nothing after the limit was reached counts."""
     from fractions import Fraction
@@ -1397,6 +1730,7 @@ async def test_factory_time_is_the_union_of_an_attempts_spans_up_to_its_limit(db
     assert "factory" not in section.model_dump_json()
 
 
+@pytest.mark.invariant
 async def test_factory_time_runs_from_the_recorded_dispatch(db, world, monkeypatch):
     """V1 review 6100372271: 12 blocked minutes in the hour from dispatch to the limit, whatever the wider window, and
     a rollback wholly before the dispatch doesn't count."""
@@ -1423,7 +1757,7 @@ async def test_factory_time_runs_from_the_recorded_dispatch(db, world, monkeypat
     assert section.factory_results == [(("o/a1", 1), Fraction(12 * 60), Fraction(60 * 60), 1)]
 
 
-async def test_factory_evidence_changes_miss_the_snapshot_cache(db, world):
+async def _case_factory_evidence_changes_miss_the_snapshot_cache(db, world):
     """V1 review 6100372271: a poll rollback or an owner-observation row, inserted or updated, rebuilds the snapshot."""
     from app.models.database import GithubOwnerObservationPause, OperationsFinding
 
@@ -1457,10 +1791,313 @@ async def test_factory_evidence_changes_miss_the_snapshot_cache(db, world):
 
 
 # v4.4.1: "Waits on a decision" counts decisions, not Mail replies or answers on screen
-@pytest.mark.parametrize("stage, counted", [("decision", True), ("effort", True), ("ceiling", True), ("hold", True),
-                                            ("mail", False), ("input", False), ("dispatch", False), ("pause", False),
-                                            ("pending", False), ("a_new_stage", False)])
-def test_only_a_wait_for_a_decision_counts_as_a_decision_wait(stage, counted):
+@pytest.mark.invariant
+@pytest.mark.parametrize(("stages", "counted"), [
+    (["decision", "effort", "ceiling", "hold"], True),
+    (["mail", "input", "dispatch", "pause", "pending", "a_new_stage"], False),
+], ids=["counted", "not_counted"])
+def test_only_a_wait_for_a_decision_counts_as_a_decision_wait(stages, counted):
+    # Scenario: every stage of each outcome, keeping both checks per stage (was 10 parametrized cases).
+    _run_rows(_case_only_a_wait_for_a_decision_counts_as_a_decision_wait,
+              [{"stage": stage, "counted": counted} for stage in stages])
+
+
+def _case_only_a_wait_for_a_decision_counts_as_a_decision_wait(stage, counted):
     from types import SimpleNamespace
     assert snapshots._is_decision_wait(SimpleNamespace(group="waiting", stage=stage)) is counted
     assert snapshots._is_decision_wait(SimpleNamespace(group="process", stage=stage)) is False
+
+
+def _suite_time(at):
+    return at.replace(tzinfo=UTC).isoformat()
+
+
+def _suite_commit(sha, at, *parents):
+    return {"sha": sha, "commit": {"committer": {"date": _suite_time(at)}},
+            "parents": [{"sha": parent} for parent in parents]}
+
+
+class _SuiteHistory(FakeGithub):
+    def __init__(self):
+        super().__init__(labelled=_client().labelled)
+        self.cutoff = T0 + timedelta(days=5)
+        self.tip, self.merge, self.base, self.side = (character * 40 for character in "abcd")
+        self.merge_time = self.cutoff - timedelta(hours=8)
+        self.history = [
+            _suite_commit(self.tip, self.cutoff + timedelta(hours=1), self.merge),
+            _suite_commit(self.merge, self.merge_time, self.base, self.side),
+            _suite_commit(self.side, self.cutoff - timedelta(days=2), self.base),
+            _suite_commit(self.base, T0 - timedelta(hours=2)),
+        ]
+        self.push_queries = []
+        self.pull_numbers = {42}
+        self.linked_checks = {104: (self.side, 200)}
+        self.workflow_path = ".github/workflows/build.yml"
+        self.push_runs = [
+            (100, T0 - timedelta(hours=1), self.base, self.workflow_path),
+            (101, T0 + timedelta(hours=1), self.base, self.workflow_path),
+            (102, self.merge_time + timedelta(hours=1), self.merge, self.workflow_path),
+            (103, self.cutoff + timedelta(hours=2), self.tip, self.workflow_path),
+        ]
+
+    @asynccontextmanager
+    async def test_evidence_session(self):
+        yield self
+
+    async def get_ref(self, owner, repo, branch, *, token):
+        assert (owner, repo, branch) == ("o", "a1", "release/historical")
+        return {"ref": f"refs/heads/{branch}", "object": {"type": "commit", "sha": self.tip}}
+
+    async def read_suite_commit_page(self, owner, repo, head_sha, *, token):
+        assert (owner, repo, head_sha) == ("o", "a1", self.tip)
+        return self.history
+
+    async def get_pull(self, owner, repo, number):
+        pull = await self.read_test_evidence_object(f"/repos/{owner}/{repo}/pulls/{number}", token=None)
+        return {**pull, "state": "closed"}
+
+    async def read_test_evidence_object(self, endpoint, *, token, params=None):
+        if endpoint.startswith("/repos/o/a1/pulls/"):
+            number = int(endpoint.rsplit("/", 1)[1])
+            assert number in self.pull_numbers
+            return {"number": number, "merged": True, "merged_at": _suite_time(self.merge_time),
+                    "merge_commit_sha": self.merge, "commits": 2, "additions": 75, "deletions": 25,
+                    "base": {"ref": "release/historical", "sha": self.side, "repo": {"full_name": "o/a1"}}}
+        if endpoint.startswith("/repos/o/a1/check-runs/"):
+            check_id = int(endpoint.rsplit("/", 1)[1])
+            sha, run_id = self.linked_checks[check_id]
+            return {"id": check_id, "head_sha": sha, "name": "unit", "status": "completed",
+                    "app": {"id": ACTIONS_APP_ID, "slug": "github-actions"},
+                    "details_url": f"https://github.com/o/a1/actions/runs/{run_id}/job/{check_id}"}
+        assert endpoint == "/repos/o/a1/actions/runs"
+        assert params["branch"] == "release/historical" and params["event"] == "push"
+        assert params["status"] == "completed" and params["page"] == 1
+        self.push_queries.append(params)
+        lower, upper = [datetime.fromisoformat(value) for value in params["created"].split("..")]
+        runs = []
+        for identity, at, sha, workflow_path in self.push_runs:
+            if lower <= at.replace(tzinfo=UTC) <= upper:
+                runs.append({"id": identity, "run_attempt": 1, "head_sha": sha, "created_at": _suite_time(at),
+                             "name": "Build", "path": workflow_path, "event": "push",
+                             "head_branch": "release/historical", "status": "completed",
+                             "repository": {"full_name": "o/a1"}})
+        return {"workflow_runs": runs, "total_count": len(runs)}
+
+
+async def test_suite_growth_resolves_first_parent_anchors_at_the_historical_cutoff():
+    client = _SuiteHistory()
+    history = await suite_metrics._first_parent_history(client, "o", "a1", "release/historical", T0, None)
+    assert [commit.sha for commit in history] == [client.tip, client.merge, client.base]
+    assert suite_metrics._anchor(history, T0).sha == client.base
+    assert suite_metrics._anchor(history, client.cutoff).sha == client.merge
+    assert suite_metrics._anchor(history, T0 - timedelta(days=1)) is None
+    pull = await suite_metrics._read_pull(client, "o/a1", 42, T0, client.cutoff, None)
+    assert pull.base_sha == client.side
+    assert suite_metrics._previous_base(pull, {commit.sha: commit for commit in history}, client.cutoff) == client.base
+    one_parent = suite_metrics._Commit(client.merge, client.merge_time, (client.base,))
+    assert suite_metrics._previous_base(pull, {client.merge: one_parent}, client.cutoff) is None
+    assert await suite_metrics._read_pull(client, "o/a1", 42, client.merge_time + timedelta(seconds=1),
+                                          client.cutoff, None) is None
+    assert await suite_metrics._read_pull(client, "o/a1", 42, T0, client.merge_time - timedelta(seconds=1), None) is None
+
+    client.history[1] = _suite_commit(client.merge, client.cutoff + timedelta(hours=2), client.base, client.side)
+    skewed = await suite_metrics._first_parent_history(client, "o", "a1", "release/historical", T0, None)
+    assert skewed == []
+
+
+async def _suite_review_result(client, names):
+    scope = SimpleNamespace(
+        repo_owner="o", repo_name="a1", base_ref="origin/release/historical", github_auth_mode="ambient",
+        delivery_policy={},
+        test_suites=[{"name": name, "workflow": "Build", "job": name,
+                      "detector": "pytest", "source_globs": ["tests/test_*.py"]} for name in names],
+    )
+    merges = {("o/a1", number): (f"o/a1/pull/{number}", client.merge_time) for number in client.pull_numbers}
+    growth = await suite_metrics.collect_campaign_suite_growth(
+        client, ["o/a1"], {"o/a1": [scope]}, merges, [], 0, T0, client.cutoff, membership_complete=True,
+    )
+    return growth.repositories[0]
+
+
+async def test_suite_growth_keeps_missing_and_incompatible_counts_explicit(monkeypatch):
+    before, after = "a" * 40, "b" * 40
+    reported = suite_metrics.SuiteCount(value=12, unit="test_cases", source="report", sha=before)
+    old = suite_metrics.SuiteCount(value=0, unit="test_definitions", source="source", sha=before)
+    new = suite_metrics.SuiteCount(value=20, unit="test_definitions", source="source", sha=after)
+    measured = {before: [(T0, reported)]}
+    assert suite_metrics._count_pair(measured, {after: new}, before, after, T0, AS_OF) == (reported, new)
+    assert suite_metrics._count_pair(measured, {before: old, after: new}, before, after, T0, AS_OF) == (old, new)
+    assert suite_metrics._count_pair({}, {}, before, after, T0, AS_OF) == (None, None)
+    assert suite_metrics._size_totals([old, None])[1].model_dump() == {
+        "unit": "test_definitions", "value": 0, "known_suites": 1, "expected_suites": 2,
+    }
+    daily = suite_metrics._size_totals([old, reported, None])
+    assert [(row.unit, row.value, row.known_suites, row.expected_suites) for row in daily] == [
+        ("test_cases", 12, 1, 3), ("test_definitions", 0, 1, 3),
+    ]
+    end_report = suite_metrics.SuiteCount(value=35, unit="test_cases", source="check_output", sha=after)
+    suites = [suite_metrics.SuiteGrowth(
+        name=name, workflow="Build", job=name, required=False, start=start, end=end,
+        first_two_days=suite_metrics.RuntimeSummary(), last_two_days=suite_metrics.RuntimeSummary(),
+    ) for name, start, end in [("cases", reported, end_report), ("definitions", old, new), ("mixed", reported, new)]]
+    totals = suite_metrics._growth_totals(suites)
+    assert [(row.unit, row.start, row.end, row.change, row.known_suites, row.expected_suites) for row in totals] == [
+        ("test_cases", 12, 35, 23, 1, 3), ("test_definitions", 0, 20, 20, 1, 3),
+    ]
+    unknown = suite_metrics._pull_summary({}, 2)[0]
+    assert (unknown.bands, unknown.median, unknown.known_pulls, unknown.expected_pulls) == (None, None, 0, 2)
+
+    async def evidence(reader, owner, repo, suite, sha, *, token, run_id=None, run_attempt=None, source_cache=None):
+        source, count, started = "unknown", None, None
+        if run_id is None:
+            if suite.name == "definitions" or suite.name == "mixed" and sha == reader.merge:
+                source, count = "source", 5 if sha == reader.base else 15
+        elif suite.name == "cases" or suite.name == "mixed" and sha == reader.base:
+            source, count = "report", 6 if sha == reader.base else 30
+            started = next(at for identity, at, _, _ in reader.push_runs if identity == run_id).replace(tzinfo=UTC)
+        return RepositoryTestEvidence(
+            "o/a1", suite.workflow, suite.job, sha, source, SuiteCounts(count) if count is not None else None,
+            job_seconds=30 if started else None, job_started_at=started,
+            job_completed_at=started + timedelta(seconds=30) if started else None,
+        )
+
+    monkeypatch.setattr(suite_metrics, "observe_repository_test_evidence", evidence)
+    for names in [("mixed",), ("cases", "absent"), ("cases", "definitions")]:
+        row = await _suite_review_result(_SuiteHistory(), names)
+        assert [(pull.known_pulls, pull.expected_pulls, pull.bands) for pull in row.pulls] == [(0, 1, None)] * 2, names
+        if names == ("mixed",):
+            suite = row.suites[0]
+            assert (suite.start.unit, suite.end.unit, suite.change) == ("test_cases", "test_definitions", None)
+
+    client = _SuiteHistory()
+    row = await _suite_review_result(client, ("cases",))
+    assert row.pulls[0].known_pulls == 1
+    client.pull_numbers.add(43)
+    row = await _suite_review_result(client, ("cases",))
+    assert [(pull.known_pulls, pull.expected_pulls) for pull in row.pulls] == [(0, 2)] * 2
+    assert "previous_merge_base_unknown" in row.unknown_reasons
+
+    client = _SuiteHistory()
+    client.push_runs.append((106, client.merge_time + timedelta(hours=2), client.merge, ".github/workflows/other.yml"))
+    row = await _suite_review_result(client, ("cases",))
+    assert "workflow_name_ambiguous" in row.unknown_reasons
+    assert (row.suites[0].start, row.suites[0].end, row.suites[0].last_two_days.n) == (None, None, 0)
+
+
+async def test_suite_runtime_excludes_zero_and_source_counts(monkeypatch):
+    at = T0 + timedelta(hours=1)
+    sha = "a" * 40
+    rows = []
+    positive = [("report", 3, seconds) for seconds in (10, 20, 30, 40, 50, 60, 70)]
+    for identity, (source, value, seconds) in enumerate(
+        [*positive, ("check_output", 12, 120), ("report", 0, 999), ("source", 200, None)], 1,
+    ):
+        run = suite_metrics._Run(identity, 1, sha, at, "Build", ".github/workflows/build.yml")
+        rows.append((run, RepositoryTestEvidence("o/a1", "Build", "unit", sha, source, SuiteCounts(value),
+                                                job_seconds=seconds, job_started_at=at.replace(tzinfo=UTC))))
+    assert suite_metrics._runtime(rows, T0, AS_OF).model_dump() == {
+        "median_seconds": 45, "p85_seconds": 70, "n": 8, "unknown": 1,
+    }
+    assert suite_metrics._runtime(rows, T0, at, end_exclusive=True).n == 0
+
+    async def crosses_cutoff(*args, **kwargs):
+        return RepositoryTestEvidence(
+            "o/a1", "Build", "unit", sha, "report", SuiteCounts(15), job_seconds=120,
+            job_started_at=(AS_OF - timedelta(minutes=1)).replace(tzinfo=UTC),
+            job_completed_at=(AS_OF + timedelta(minutes=1)).replace(tzinfo=UTC),
+        )
+
+    monkeypatch.setattr(suite_metrics, "observe_repository_test_evidence", crosses_cutoff)
+    scope = SimpleNamespace(repo_owner="o", repo_name="a1")
+    suite = RepositoryTestSuite(name="unit", workflow="Build", job="unit")
+    run = suite_metrics._Run(12, 1, sha, AS_OF - timedelta(minutes=1), "Build", ".github/workflows/build.yml")
+    assert await suite_metrics._observe_run(_SuiteHistory(), scope, suite, run, AS_OF, None) is None
+
+
+async def test_suite_growth_bands_use_net_counts_and_link_the_top_five():
+    pulls = [suite_metrics.PullGrowth(url=f"https://github.com/o/a1/pull/{i}", merge_sha="a" * 40,
+                                     previous_base_sha="b" * 40, net_tests=count, changed_lines=100)
+             for i, count in enumerate((-2, 0, 1, 5, 6, 20, 21, 51), 1)]
+    summary = suite_metrics._pull_summary({"test_cases": pulls}, 9)[0]
+    assert summary.bands == {"below 0": 1, "0": 1, "1–5": 2, "6–20": 2, "over 20": 2}
+    assert summary.median == 5.5
+    assert [pull.url.rsplit("/", 1)[1] for pull in summary.top] == ["8", "7", "6", "5", "4"]
+    assert summary.net_tests_per_100_lines == 12.75
+    assert (summary.known_pulls, summary.expected_pulls, summary.pulls_with_changed_lines) == (8, 9, 8)
+
+
+async def test_frozen_snapshot_adds_suite_growth_and_retains_original_payload(db, world, monkeypatch):
+    client = _SuiteHistory()
+    check_line_at = client.merge_time + timedelta(hours=2)
+    late_pull_at = client.merge_time + timedelta(hours=3)
+    client.push_runs.append((106, check_line_at, client.merge, client.workflow_path))
+    client.linked_checks[105] = (client.merge, 201)
+    scope = await db.get(TeamGithubScope, world.scopes["a1"])
+    scope.created_at = T0 - timedelta(days=1)
+    scope.base_ref = "origin/release/current"
+    scope.test_suites = [{"name": name, "workflow": "Build", "job": name} for name in ("unit", "optional")]
+    scope.delivery_policy = {"required_checks": [{"name": "unit"}]}
+    unconfigured = await db.get(TeamGithubScope, world.scopes["a2"])
+    unconfigured.created_at = scope.created_at
+    campaign = await campaigns.start(db, world.team, "label:v4.4", started_at=T0, actor=OPERATOR)
+    await _record_merge_fixture(db, world.items[("a1", 2)], observed_at=client.merge_time,
+                                fact_time=client.merge_time, artifact="o/a1/pull/42")
+    for check_id, started in ((104, 7200), (105, int((late_pull_at - T0).total_seconds()))):
+        check = _ci_run(world, check_id, pr=42, head=client.linked_checks[check_id][0], name="unit", started=started,
+                        completed=started + 45, workflow=client.workflow_path)
+        check.workflow_name = "Build"
+        check.run_attempt = 1
+        db.add(check)
+    await db.commit()
+
+    async def observe(reader, owner, repo, suite, sha, *, token, run_id, run_attempt):
+        assert reader is client and (owner, repo, run_attempt) == ("o", "a1", 1)
+        count, seconds, started = {
+            100: (6, 30, T0 - timedelta(hours=1)), 101: (0, None, T0 + timedelta(hours=1)),
+            102: (30, 45, client.merge_time + timedelta(hours=1)),
+            106: (90, 45, check_line_at),
+            200: (12, 20, T0 + timedelta(hours=2)),
+            201: (80, 45, late_pull_at),
+        }[run_id]
+        if suite.name == "optional":
+            count, seconds = 2, 480
+        check_id = {200: 104, 201: 105}.get(run_id)
+        return RepositoryTestEvidence(
+            "o/a1", "Build", suite.job, sha, "check_output" if run_id == 106 else "report", SuiteCounts(count),
+            job_seconds=seconds, job_id=check_id, check_run_id=check_id,
+            job_started_at=started.replace(tzinfo=UTC),
+            job_completed_at=(started + timedelta(seconds=seconds or 1)).replace(tzinfo=UTC),
+        )
+
+    monkeypatch.setattr(suite_metrics, "observe_repository_test_evidence", observe)
+    assert (await snapshots.build_snapshot(db, campaign, client)).ci.suite_growth is None
+    first = await snapshots.freeze(db, campaign, client, actor=OPERATOR, as_of=client.cutoff)
+    growth = first.ci.suite_growth
+    row, missing = growth.repositories
+    assert (row.branch, row.start_sha, row.end_sha) == ("release/historical", client.base, client.merge)
+    assert missing.unknown_reasons == ["suites_not_configured"]
+    suite, optional = row.suites
+    assert (suite.start.value, suite.end.value, suite.change, suite.change_percent) == (6, 30, 24, 400)
+    assert suite.end.source == "report"
+    assert (suite.first_two_days.n, suite.first_two_days.median_seconds) == (1, 20)
+    assert (suite.last_two_days.n, suite.last_two_days.median_seconds) == (3, 45)
+    assert suite.required and not optional.required
+    assert optional.last_two_days.median_seconds == 480
+    assert growth.pulls[0].bands["over 20"] == 1
+    assert growth.pulls[0].top[0].previous_base_sha == client.base
+    slowest = growth.daily[-1].slowest_required_suite
+    assert (slowest.suite, slowest.median_seconds) == ("unit", 45)
+    assert row.daily[-1].suite_counts["unit"] == suite.end
+    assert (growth.repositories_with_counts, growth.expected_repositories) == (1, 2)
+    assert client.push_queries
+
+    frozen = await snapshots._first(db, campaign.id)
+    old_payload = {**frozen.payload, "ci": dict(frozen.payload["ci"])}
+    old_payload["ci"].pop("suite_growth")
+    assert snapshots.metrics_digest(frozen.payload) == snapshots.metrics_digest(old_payload)
+    frozen.payload = old_payload
+    await db.commit()  # represent a version frozen before suite growth existed
+    assert snapshots.Snapshot.model_validate(old_payload).ci.suite_growth is None
+    recomputed = await snapshots.recompute(db, campaign, client, actor=OPERATOR, observed_at=client.cutoff)
+    assert recomputed.ci.suite_growth == growth
+    assert (await snapshots._first(db, campaign.id)).payload == old_payload

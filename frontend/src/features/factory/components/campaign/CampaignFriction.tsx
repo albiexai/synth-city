@@ -1,14 +1,15 @@
 import type { SnapshotFriction } from "@/types/factory";
-import { anchor, panel } from "../styles";
+import { anchor } from "../styles";
+import { Unknown } from "./campaignReasons";
+import { Section } from "./SectionShell";
 import { SnapshotSample } from "./SnapshotSample";
 
 const pullArtifact = /^([a-z\d][a-z\d-]*\/(?!\.{1,2}\/)[a-z\d_.-]+)\/pull\/([1-9]\d*)$/i;
 
 export function CampaignFriction({ friction }: { friction?: SnapshotFriction | null }) {
   return (
-    <section aria-labelledby="campaign-friction" className={`${panel} min-w-0`}>
-      <h4 id="campaign-friction" className="font-semibold">Friction</h4>
-      {friction == null ? <p className="text-sm text-muted-foreground">Unknown · friction was not recorded in this snapshot.</p> : (
+    <Section id="campaign-friction" title="Friction" surface="detail">
+      {friction == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_friction"]} /></p> : (
         <>
           <dl className="grid gap-3 text-sm sm:grid-cols-2">
             <SnapshotSample label="Hand merges" sample={friction.hand_merges} />
@@ -21,7 +22,7 @@ export function CampaignFriction({ friction }: { friction?: SnapshotFriction | n
           </dl>
           {!!friction.outside_merges?.length && (
             <div className="space-y-2">
-              <h5 className="text-sm font-semibold">Pull requests merged outside the policy</h5>
+              <h4 className="text-sm font-semibold">Pull requests merged outside the policy</h4>
               <ul aria-label="Outside merges" className="space-y-1 text-sm">
                 {friction.outside_merges.map(({ artifact, merged_by, merged_by_type }) => {
                   const pull = pullArtifact.exec(artifact);
@@ -39,6 +40,6 @@ export function CampaignFriction({ friction }: { friction?: SnapshotFriction | n
           )}
         </>
       )}
-    </section>
+    </Section>
   );
 }

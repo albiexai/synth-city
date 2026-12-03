@@ -140,7 +140,7 @@ beforeEach(() => {
   vi.mocked(launchAgentTeam).mockResolvedValue(result);
 });
 
-describe("Autonomy refresh and recurring polling", () => {
+describe("Autonomy refresh and recurring polling", () => { // invariant
   const retained: GithubWorkItem = {
     id: 91, scope_id: 2, repo_owner: "synthetic", repo_name: "retained",
     issue_number: 91, issue_title: "Retained synthetic issue", issue_url: "https://example.test/issues/91",
@@ -253,7 +253,7 @@ describe("Autonomy refresh and recurring polling", () => {
   });
 });
 
-describe("AgentTeamsPage launch authorization", () => {
+describe("AgentTeamsPage launch authorization", () => { // invariant
   it("shows only the token dialog before the first plan request", async () => {
     const user = userEvent.setup();
     render(
@@ -378,7 +378,7 @@ describe("AgentTeamsPage launch authorization", () => {
   });
 });
 
-describe("Teams current route and stale reads", () => {
+describe("Teams current route and stale reads", () => { // invariant
   function Navigation() {
     const navigate = useNavigate();
     return (
