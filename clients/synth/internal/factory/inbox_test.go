@@ -31,6 +31,11 @@ func TestInboxTeamCoverageAndRouting(t *testing.T) {
 	if a.WorkID != 45 || a.IssueNumber != 8 || !strings.Contains(a.Detail, "PR #17") || b.WorkID != 22 || a.Key == b.Key || s.SlotID != 5 || s.TeamID != 1 || s.WorkID != 0 || !strings.Contains(s.Detail, "Sign-in") || r.WorkID != 31 || r.SlotID != 0 {
 		t.Fatalf("ambiguous projection: %+v", inbox.Rows)
 	}
+	for _, row := range inbox.Rows {
+		if row.Supervisor != (row.Title == "Supervisor overdue") || (row.Supervisor && row.TeamID != 1) {
+			t.Fatalf("wrong Supervisor drill-down: %+v", row)
+		}
+	}
 	if _, err = c.Inbox(t.Context(), 2); err == nil {
 		t.Fatal("failed selected team looked empty")
 	}

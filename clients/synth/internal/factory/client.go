@@ -134,6 +134,12 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) (json.
 }
 
 func (c *Client) getWithOperatorToken(ctx context.Context, path string, params url.Values, operatorToken string) (json.RawMessage, error) {
+	if operatorToken != "" {
+		host := c.base.Hostname()
+		if c.base.Scheme != "https" && !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+			return nil, errors.New("operator credentials require HTTPS or a loopback controller")
+		}
+	}
 	u := c.base
 	u.Path = path
 	u.RawQuery = params.Encode()

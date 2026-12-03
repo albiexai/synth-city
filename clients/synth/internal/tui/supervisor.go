@@ -1,0 +1,231 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+
+	"synth.local/client/internal/factory"
+)
+
+type supervisorPanel struct {
+	team factory.Team
+	readState
+	observation factory.SupervisorObservation
+	offset      int
+}
+
+type supervisorResult struct {
+	panel       *supervisorPanel
+	ticket      uint64
+	observation factory.SupervisorObservation
+	err         error
+}
+
+func (m *model) openSupervisor(team factory.Team) tea.Cmd {
+	if team.ID <= 0 {
+		return nil // An observation always belongs to one explicitly chosen team.
+	}
+	m.closeSupervisor()
+	m.supervisor = &supervisorPanel{team: team}
+	return m.readSupervisor()
+}
+
+func (m *model) readSupervisor() tea.Cmd {
+	a := m.supervisor
+	if a == nil || a.cancel != nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	a.cancel, a.due = cancel, time.Time{}
+	a.ticket++
+	client, team, ticket := m.client, a.team.ID, a.ticket
+	return func() tea.Msg {
+		o, err := client.Supervisor(ctx, team)
+		return supervisorResult{a, ticket, o, err}
+	}
+}
+
+func (m *model) receiveSupervisor(msg supervisorResult, now time.Time) {
+	a := m.supervisor
+	if a == nil || a != msg.panel || a.ticket != msg.ticket || a.cancel == nil {
+		return
+	}
+	a.stop()
+	a.err = msg.err
+	if msg.err == nil {
+		a.observation, a.lastGood = msg.observation, now
+	}
+	if !m.frozen {
+		a.due = now.Add(m.interval)
+	}
+}
+
+func (m *model) closeSupervisor() {
+	if a := m.supervisor; a != nil {
+		a.stop()
+		m.supervisor = nil
+	}
+}
+
+func (m *model) supervisorKey(key string) tea.Cmd {
+	a := m.supervisor
+	switch key {
+	case "esc", "S":
+		m.closeSupervisor()
+	case "r":
+		return m.readSupervisor()
+	case "home", "g":
+		a.offset = 0
+	case "up", "k", "down", "j", "pgup", "pgdown", "end", "G":
+		page := max(1, m.height-2)
+		last := max(0, len(a.rows(false, max(1, m.width), time.Now(), m.frozen))-page)
+		a.offset = min(a.offset, last)
+		switch key {
+		case "up", "k":
+			a.offset = max(0, a.offset-1)
+		case "down", "j":
+			a.offset = min(last, a.offset+1)
+		case "pgup":
+			a.offset = max(0, a.offset-page)
+		case "pgdown":
+			a.offset = min(last, a.offset+page)
+		default:
+			a.offset = last
+		}
+	}
+	return nil
+}
+
+// Keep the clock comparison descriptive: only the controller can assign status
+// or raise an overdue finding. A cached observation may outlive its deadline.
+func supervisorTime(at, now time.Time) string {
+	if at.IsZero() {
+		return "not reported"
+	}
+	d := at.Sub(now)
+	relative := "now"
+	if d != 0 {
+		elapsed := d.Abs()
+		var span string
+		switch {
+		case elapsed >= time.Hour:
+			span = fmt.Sprintf("%d h", elapsed/time.Hour)
+		case elapsed >= time.Minute:
+			span = fmt.Sprintf("%d min", elapsed/time.Minute)
+		case elapsed >= time.Second:
+			span = fmt.Sprintf("%d s", elapsed/time.Second)
+		default:
+			span = "<1 s"
+		}
+		if d > 0 {
+			relative = "in " + span
+		} else {
+			relative = span + " ago"
+		}
+	}
+	return relative + " · " + at.Local().Format("2006-01-02 15:04:05 -0700")
+}
+
+func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []string {
+	var rows []string
+	add := func(style lipgloss.Style, text string) {
+		for line := range strings.SplitSeq(ansi.Wrap(text, width, ""), "\n") {
+			rows = append(rows, p.apply(style, clip(line, width)))
+		}
+	}
+	switch {
+	case errors.Is(a.err, factory.ErrSupervisorAuth):
+		add(danger, "Authentication required · set a valid SYNTH_CITY_OPERATOR_TOKEN")
+	case errors.Is(a.err, factory.ErrUnavailable):
+		add(danger, "Disconnected · cannot reach the controller")
+	case errors.Is(a.err, factory.ErrSchema):
+		add(danger, "Incompatible Supervisor observation · check the controller version")
+	case a.err != nil:
+		add(danger, "Read failed · "+plain(a.err.Error()))
+	case a.cancel != nil:
+		add(quiet, "Reading Supervisor observation…")
+	}
+	if frozen {
+		add(quiet, "Polling frozen · r to refresh once")
+	}
+	if a.lastGood.IsZero() {
+		return rows
+	}
+	o := a.observation
+	switch o.Status {
+	case "healthy":
+		add(ready, "Check-in: Healthy")
+	case "late":
+		add(alert, "Check-in: Late")
+	case "absent":
+		add(alert, "Check-in absent")
+	case "none":
+		add(quiet, "No binding · this team has no bound Supervisor")
+	}
+	if o.Overdue {
+		add(danger, "Supervisor check-in overdue")
+	}
+	if a.err != nil {
+		add(alert, "Stale · last successful read: "+supervisorTime(a.lastGood, now))
+	} else {
+		add(quiet, "Last successful read: "+supervisorTime(a.lastGood, now))
+	}
+	actor := plain(o.ActorName)
+	if o.ActorID > 0 {
+		actor = strings.TrimSpace(actor + " #" + strconv.FormatInt(o.ActorID, 10))
+	} else if o.Status == "none" {
+		actor = "not bound"
+	}
+	version := "not reported"
+	if o.BindingVersion != nil {
+		version = strconv.FormatInt(*o.BindingVersion, 10)
+	}
+	add(heading, "Actor: "+metadataValue(actor)+" · Binding version: "+version)
+	if o.Status != "none" {
+		add(heading, "Last check-in: "+supervisorTime(o.CheckedAt, now))
+		add(heading, "Next check due: "+supervisorTime(o.NextCheckAt, now))
+	}
+	add(quiet, fmt.Sprintf("Grace period: %d s", o.GraceSeconds))
+	add(quiet, "No managed console")
+	if o.Status != "none" {
+		add(accent, "Last report")
+		add(heading, metadataValue(plain(o.Note)))
+	}
+	return rows
+}
+
+func renderSupervisor(s screen, p ink) string {
+	a, w, h := s.supervisor, s.Width, s.Height
+	if w < 1 || h < 1 {
+		return ""
+	}
+	scope := plain(teamLabel(a.team))
+	if a.err != nil && !a.lastGood.IsZero() {
+		scope = "Stale · " + scope // Still visible when scrolled down into the report.
+	}
+	lines := []string{panelTitle(p, "Supervisor", scope, w)}
+	if h == 1 {
+		return lines[0]
+	}
+	rows := a.rows(p, w, s.Now, s.Frozen)
+	page := h - 2
+	start := min(a.offset, max(0, len(rows)-page))
+	lines = append(lines, rows[start:min(start+page, len(rows))]...)
+	for len(lines) < h-1 {
+		lines = append(lines, "")
+	}
+	hints := "Esc back  r refresh"
+	if len(rows) > page {
+		hints += "  ↑/↓ scroll  PgUp/PgDn page"
+	}
+	lines = append(lines, commandBar(p, hints, w))
+	return strings.Join(lines, "\n")
+}

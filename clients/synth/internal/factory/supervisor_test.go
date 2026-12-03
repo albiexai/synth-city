@@ -1,0 +1,83 @@
+package factory
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSupervisorReadsActorAndTiming(t *testing.T) {
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "fixture-operator")
+	const healthy = `{"status":"healthy","actor_id":5,"address":{"actor_id":5,"display_name":"\u001b[31mNorth"},"note":"ready\nnow","checked_at":"2026-12-03T08:00:00","next_check_at":"2026-12-03T10:15:00+02:00","grace_seconds":90,"binding_version":0,"team_context_key":"scope"}`
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.RequestURI() != "/api/v1/agent-teams/presets/9/supervisor" || r.Header.Get("X-Synth-City-Operator-Token") != "fixture-operator" {
+			t.Errorf("unexpected observation request")
+		}
+		io.WriteString(w, healthy)
+	})
+	o, err := c.Supervisor(t.Context(), 9)
+	if err != nil || o.ActorName != "North" || o.ActorID != 5 || o.BindingVersion == nil || *o.BindingVersion != 0 || o.CheckedAt.Hour() != 8 || o.NextCheckAt.Sub(o.CheckedAt) != 15*time.Minute || strings.ContainsAny(o.Note, "\x1b\n") || o.Overdue {
+		t.Fatalf("bad observation: %+v %v", o, err)
+	}
+}
+func TestSupervisorStatuses(t *testing.T) {
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "fixture")
+	for _, tc := range []struct {
+		name, wire  string
+		ok, overdue bool
+	}{{"legacy unbound", `{"status":"none","grace_seconds":60}`, true, false}, {"absent without promise", `{"status":"absent","actor_id":2,"grace_seconds":60,"attention":"Supervisor check-in overdue"}`, true, true}, {"quiet late", `{"status":"late","actor_id":2,"checked_at":"2026-12-03T08:00:00Z","next_check_at":"2026-12-03T08:10:00Z","grace_seconds":120,"attention":null}`, true, false}, {"unknown status", `{"status":"offline","actor_id":2,"grace_seconds":120}`, false, false}, {"actor mismatch", `{"status":"absent","actor_id":2,"address":{"actor_id":7},"grace_seconds":60}`, false, false}, {"invalid timestamp", `{"status":"absent","actor_id":5,"checked_at":"never","grace_seconds":90}`, false, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := serve(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, tc.wire) })
+			o, err := c.Supervisor(t.Context(), 4)
+			if (err == nil) != tc.ok || (!tc.ok && !errors.Is(err, ErrSchema)) || o.BindingVersion != nil || o.Overdue != tc.overdue {
+				t.Fatalf("%+v %v", o, err)
+			}
+		})
+	}
+}
+func TestSupervisorCredentialBoundary(t *testing.T) {
+	const token = "fixture-secret"
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", token)
+	c, _ := New("http://controller.example")
+	c.http.Transport = transportFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("request escaped credential boundary")
+		return nil, errors.New("unexpected request")
+	})
+	if _, err := c.Supervisor(t.Context(), 1); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatal(err)
+	}
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", "")
+	if _, err := c.Supervisor(t.Context(), 1); !errors.Is(err, ErrSupervisorAuth) {
+		t.Fatal(err)
+	}
+	t.Setenv("SYNTH_CITY_OPERATOR_TOKEN", token)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("followed protected redirect") }))
+	defer target.Close()
+	for _, status := range []int{401, 403, 404, 302} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", target.URL)
+				http.Error(w, token, status)
+			})
+			_, err := c.Supervisor(t.Context(), 1)
+			if err == nil || strings.Contains(err.Error(), token) || errors.Is(err, ErrSupervisorAuth) != (status == 401 || status == 403) {
+				t.Fatalf("wrong error class for %d", status)
+			}
+		})
+	}
+	c, _ = New("https://controller.example")
+	c.http.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("X-Synth-City-Operator-Token") != token {
+			t.Error("missing HTTPS auth")
+		}
+		return nil, errors.New("tunnel closed")
+	})
+	if _, err := c.Supervisor(t.Context(), 1); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+}

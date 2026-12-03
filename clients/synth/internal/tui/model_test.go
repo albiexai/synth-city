@@ -57,6 +57,10 @@ func (s *script) AgentPanes(ctx context.Context, team int64) ([]factory.AgentPan
 
 func (s *script) Inbox(context.Context, int64) (factory.Inbox, error)            { return factory.Inbox{}, nil }
 func (s *script) PreviewPane(context.Context, factory.AgentPane) (string, error) { return "", nil }
+func (s *script) Supervisor(ctx context.Context, team int64) (factory.SupervisorObservation, error) {
+	s.lastCtx = ctx
+	return factory.SupervisorObservation{Status: "none"}, nil
+}
 
 func row(id int64, cat string) factory.Work {
 	return factory.Work{ID: id, Category: cat, Title: "work"}

@@ -5,11 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"regexp"
-	"strings"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -35,10 +33,6 @@ func (c *Client) OpenAgentTerminal(ctx context.Context, pane AgentPane, interact
 	}
 	mode, operator := "readonly", ""
 	if interactive {
-		host := c.base.Hostname()
-		if c.base.Scheme != "https" && !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
-			return nil, errors.New("interactive terminals require HTTPS or a loopback controller")
-		}
 		operator = os.Getenv("SYNTH_CITY_OPERATOR_TOKEN")
 		if operator == "" {
 			return nil, errors.New("set SYNTH_CITY_OPERATOR_TOKEN for an interactive terminal")
