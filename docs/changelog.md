@@ -9,6 +9,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.2] - 2026-12-03
+
+Albiex Synth City 4.4.2 covers four themes: a substantially richer campaign retrospective, a summary-first Overview, reduced server load, and test-suite reform. The retrospective gains three tabs with a dedicated CI detail page, CI suite-size tracking with per-repository growth and daily trend, review rounds with blocking-cause data by size band, queue-split analysis at the dispatch limit, unaccounted time by reason, change-marker before-and-after evidence, a design-review gate, and finish lesson requests from each role. The Director can now start a second campaign and adjust an active campaign's start date. The Overview is redesigned to answer the morning questions in about two screens; split items and holds no longer raise false attention alerts. Polling cadence drops, identical heavy reads are shared and budget-capped, write-lock contention is reduced, and the most expensive queries are eliminated. The backend test suite falls from 11,220 to 7,506 collected cases, and end-to-end flows for every major UI feature are enforced by a feature map in CI.
+
+**Not in this release (planned for 4.5):** the rest of the test-suite cut, to at most 5,600 backend cases (#1577); idle backend memory growth (#1576); stale continuation context (#1379); date-format corrections (#1167); a push-based change feed instead of polling (#1903); the dispatch-status lease check (#1910); audited required-check change markers (#1885); Work and Overview category and filter corrections (#1937, #1938).
+
+### Added
+
+- **The campaign retrospective page has three tabs—Overview, Analysis, Details—with a dedicated CI detail page.** Sections are visually distinct and URL-driven; the CI detail page has its own route and deep links from the retrospective (#1571 parts 1–7b).
+
+- **CI suite size, timing and trend appear in the retrospective.** Suites are configurable per repository scope with bounded JUnit evidence. The retrospective shows total size, a daily trend, growth versus review rounds, a per-repository breakdown, and a headline tile and trend chart (#1580 parts 1–4b-ii).
+
+- **Review rounds and blocking-cause data are recorded and shown by size band.** The cause of each blocking finding is captured at review; the retrospective shows rounds per item, first-pass acceptance rate, and a cause breakdown (#1573 parts 1–2).
+
+- **Queue time is split at the dispatch limit.** Using a proven-occupancy rule, the time queued items waited is split into time at the dispatch limit, time with a builder free, paused time and unknown time. The measure and its split appear on the Analysis tab, and Bottlenecks names "Waiting for dispatch (a builder was free)" with the time at the limit as context (#1569 parts 1–4, #1906, #1923).
+
+- **Unaccounted time is broken down by reason** on the campaign page (#1564, #1845).
+
+- **"Where the time went" labels its totals as summed across items** and shows per-item averages (#1563).
+
+- **Change markers show stage waits and CI share before and after**, and a Copy evidence control copies a marker's full evidence, including stages hidden by the threshold (#1570, #1883, #1916).
+
+- **A design review against the mockup is required before the campaign can finish.** Settings, reference admission, verifier verdicts and evidence, and the finish gate are wired up; screenshots are not stored (#1578 parts 1–3).
+
+- **Finish lesson requests are visible until and after the freeze.** The Supervisor's request shows as pending before Freeze now. The Leader is asked only about what it saw (plans, reassignments, splits, escalations). The Director's ask stays after the finish; Agents' views lists every ask, not only the latest (#1572, #1574, #1575).
+
+- **The Director can start a second campaign and adjust an active campaign's start date.** The team's first-dispatch time is offered as the default (#1589, #1637 parts A–B).
+
+- **The Overview is redesigned as a summary-first page.** A factory status line now reports scheduler-stopped, recovery-only, and intake-blocked states in amber with a details link. Each team appears as a compact row: name, run state, campaign progress bar, attention badge, next actor. The full campaign card, full team summary cards, Active work, and the Repositories section are removed; filters collapse to a Filter button with removable chips (#1647 parts 1–6, 3a–3b).
+
+- **A Documentation link in the sidebar and in-app links point to the documentation site** (#1818).
+
+- **Slot changes (model and member rotations) are recorded** so retrospectives can count them (#1455).
+
+### Changed
+
+- **The backend test suite fell from 11,220 to 7,506 collected cases (−33%).** Five batches covered core dispatch and GitHub, harnesses and sessions, retrospectives and Agent Mail, and frontend unit tests (#1584–#1588). The ≤5,600 target was not fully met; the remaining cuts move to 4.5 (#1577). End-to-end flows for every major UI feature are now enforced by a feature map in CI (#1579 parts 1–8b).
+
+- **Split items and deliberate holds no longer appear as attention items.** They are shown as "Split into N parts" or "Waiting for #N" (#1904, #1905).
+
+- **Factory pages poll every 15–30 seconds, pause when hidden, and refresh after an action.** One live-campaign list is shared across the page (#1648, #1760).
+
+- **Identical heavy reads are shared across clients** with a short cache and ETag/304 support. Per-client read budgets return 429 with Retry-After when a client overruns its limit (#1901, #1902).
+
+- **Team summary observations use a single shared flight with a 10-second cache**, with a health finding when overloaded (#1515, #1651).
+
+- **ESLint errors are resolved and `npm run lint` runs as a required CI check** (#1661, #1744, #1746).
+
+### Performance
+
+- **SQLite write-lock contention is reduced.** The write lock is no longer held across GitHub calls or workspace provisioning, and the owner-observation pause closes its write transaction on every exit. Hot lookups for request authentication, Mail audience, campaign ask, check-run scope and context keys are indexed (#1717, #1718, #1719).
+
+- **The most expensive backend queries are eliminated.** N+1 queries in the attempt collector and snapshot builder, full-snapshot JSON round-trips, empty-set JOINs, watcher deferral queries, per-poll historical scans, and redundant dispatch and approval reads are removed. The snapshot build reads PR facts and starts instrumentation once per build (#1656, #1658, #1659, #1660, #1678, #1679, #1680, #1685, #1928, #1946).
+
+- **The first campaign page load after a restart is no longer held up by a cold cost-reader cache** (#1568).
+
+### Fixed
+
+- **Settling a merged revision no longer fails and rolls back the whole GitHub poll** (#1770).
+
+- **A scope amendment is no longer refused as `amendment_baseline_unverifiable`** when the approved plan stored its paths as intended paths (#1793).
+
+- **A scoped summary read no longer fails with `source_changed` or `fence_changed` whenever another item writes** (#1875).
+
+- **A failed non-required check run no longer blocks promotion** when required checks are configured (#1847).
+
+- **Item size excludes generated, vendored and lock files** (#1874).
+
+- **CI timing also counts commit statuses, not only check runs**; source labels tell them apart (#1582, #1764, #1765).
+
+- **A gate check's workflow run is keyed on its run id**, so CI timing no longer merges two runs of the same workflow on the same head (#1567).
+
+- **One cost reader serves every member**, and file descriptors are closed on cache hits (#1655).
+
+- **Auto-merge final authority checks are deduplicated**, fixing initial-fence drift and CI-signal guard behaviour (#1657).
+
+- **MCP server headers and environment variables are masked in API responses.** Storing a masked placeholder leaves the credential unchanged; connection tests use the raw stored value. Project and global entries are kept distinct when names collide (#1740, #1820).
+
+- **The Teams page no longer shows an empty roster while loading or after a failed read** (#1833).
+
+- **Unattributed campaign cost evidence is now shown in the UI** (#1509).
+
+- **The campaign page's reason codes, stage labels, item-time bands and cost details share one set of formatters, and the UI has one API client**, removing drift between pages (#1662, #1663, #1756, #1757).
+
+- **The "recording began" label shows the date**, not the Synth City version (#1583).
+
 ## [4.4.1] - 2026-11-30
 
 Albiex Synth City 4.4.1 fixes the campaign retrospective. In 4.4.0 a campaign page could hold gigabytes of memory, and on the v4.4 campaign it showed numbers that were wrong: item time in hundreds of days, no merged pull requests, unknown cost for every member and the dispatch queue as the top bottleneck. Upgrading recalculates every snapshot (calculation version `campaign-snapshot-v14`). A campaign frozen on 4.4.0 keeps its stored numbers; recompute it to apply the fixes.

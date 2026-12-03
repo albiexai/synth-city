@@ -27,7 +27,7 @@ wheels = [
 
 [[package]]
 name = "albiex-synth-city-backend"
-version = "4.4.1"
+version = "4.4.2"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
