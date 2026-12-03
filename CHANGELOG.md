@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Albiex Synth City 4.4.2 covers four themes: a substantially richer campaign retrospective, a summary-first Overview, reduced server load, and test-suite reform. The retrospective gains three tabs with a dedicated CI detail page, CI suite-size tracking with per-repository growth and daily trend, review rounds with blocking-cause data by size band, queue-split analysis at the dispatch limit, unaccounted time by reason, change-marker before-and-after evidence, a design-review gate, and finish lesson requests from each role. The Director can now start a second campaign and adjust an active campaign's start date. The Overview is redesigned to answer the morning questions in about two screens; split items and holds no longer raise false attention alerts. Polling cadence drops, identical heavy reads are shared and budget-capped, write-lock contention is resolved, and the most expensive queries are eliminated. The backend test suite falls from 11,220 to 7,506 collected cases, and end-to-end flows for every major UI feature are enforced by a feature map in CI.
 
-**Not in this release (planned for 4.5):** the rest of the test-suite cut, to at most 5,600 backend cases (#1577); idle backend memory growth (#1576); stale continuation context (#1379); date-format corrections (#1167); a push-based change feed instead of polling (#1903); the dispatch-status lease-token fix (#1910); audited required-check change markers (#1885); Work and Overview category and filter corrections (#1937, #1938).
+**Not in this release (planned for 4.5):** the rest of the test-suite cut, to at most 5,600 backend cases (#1577); idle backend memory growth (#1576); stale continuation context (#1379); date-format corrections (#1167); a push-based change feed instead of polling (#1903); the dispatch-status lease check (#1910); audited required-check change markers (#1885); Work and Overview category and filter corrections (#1937, #1938).
 
 ### Added
 
@@ -21,11 +21,13 @@ Albiex Synth City 4.4.2 covers four themes: a substantially richer campaign retr
 
 - **Review rounds and blocking-cause data are recorded and shown by size band.** The cause of each blocking finding is captured at review; the retrospective shows rounds per item, first-pass acceptance rate, and a cause breakdown (#1573 parts 1–2).
 
-- **Queue time is split at the dispatch limit.** A proven-occupancy rule separates time the queue grew because every builder was busy from time items waited with a free builder available. Both measures and the split appear on the Analysis tab (#1569 parts 1–4, #1906).
+- **Queue time is split at the dispatch limit.** Using a proven-occupancy rule, the time queued items waited is split into time at the dispatch limit, time with a builder free, paused time and unknown time. The measure and its split appear on the Analysis tab, and Bottlenecks names "Waiting for dispatch (a builder was free)" with the time at the limit as context (#1569 parts 1–4, #1906, #1923).
 
-- **Unaccounted time is broken down by reason** on the campaign page (#1563, #1564, #1845).
+- **Unaccounted time is broken down by reason** on the campaign page (#1564, #1845).
 
-- **Change markers show stage waits and CI share before and after**, and full marker evidence is preserved on copy (#1570, #1883, #1916).
+- **"Where the time went" labels its totals as summed across items** and shows per-item averages (#1563).
+
+- **Change markers show stage waits and CI share before and after**, and a Copy evidence control copies a marker's full evidence, including stages hidden by the threshold (#1570, #1883, #1916).
 
 - **A design review against the mockup is required before the campaign can finish.** Settings, reference admission, verifier verdicts and evidence, and the finish gate are wired up; screenshots are not stored (#1578 parts 1–3).
 
@@ -41,7 +43,7 @@ Albiex Synth City 4.4.2 covers four themes: a substantially richer campaign retr
 
 ### Changed
 
-- **The backend test suite fell from 11,220 to 7,506 collected cases (−33%).** Five batches covered core dispatch and GitHub, infrastructure and harnesses, retrospectives and Agent Mail, and frontend unit tests. The ≤5,600 target was not fully met; the remaining cuts move to 4.5. End-to-end flows for every major UI feature are now enforced by a feature map in CI (#1579 parts 1–8b).
+- **The backend test suite fell from 11,220 to 7,506 collected cases (−33%).** Five batches covered core dispatch and GitHub, harnesses and sessions, retrospectives and Agent Mail, and frontend unit tests (#1584–#1588). The ≤5,600 target was not fully met; the remaining cuts move to 4.5 (#1577). End-to-end flows for every major UI feature are now enforced by a feature map in CI (#1579 parts 1–8b).
 
 - **Split items and deliberate holds no longer appear as attention items.** They are shown as "Split into N parts" or "Waiting for #N" (#1904, #1905).
 
@@ -55,7 +57,7 @@ Albiex Synth City 4.4.2 covers four themes: a substantially richer campaign retr
 
 ### Performance
 
-- **SQLite write-lock contention is resolved.** The write lock is no longer held across GitHub calls or workspace provisioning, and the owner-observation pause closes its write transaction on every exit. Hot lookups on capability token hash, Mail audience, campaign ask, check-run scope, and context keys are indexed (#1717, #1718, #1719).
+- **SQLite write-lock contention is reduced.** The write lock is no longer held across GitHub calls or workspace provisioning, and the owner-observation pause closes its write transaction on every exit. Hot lookups for request authentication, Mail audience, campaign ask, check-run scope and context keys are indexed (#1717, #1718, #1719).
 
 - **The most expensive backend queries are eliminated.** N+1 queries in the attempt collector and snapshot builder, full-snapshot JSON round-trips, empty-set JOINs, watcher deferral queries, per-poll historical scans, and redundant dispatch and approval reads are removed. The snapshot build reads PR facts and starts instrumentation once per build (#1656, #1658, #1659, #1660, #1678, #1679, #1680, #1685, #1928, #1946).
 
@@ -73,7 +75,11 @@ Albiex Synth City 4.4.2 covers four themes: a substantially richer campaign retr
 
 - **Item size excludes generated, vendored and lock files** (#1874).
 
-- **CI timing covers commit statuses from any app**, not only GitHub Actions; source labels distinguish the two (#1582).
+- **CI timing also counts commit statuses, not only check runs**; source labels tell them apart (#1582, #1764, #1765).
+
+- **A gate check's workflow run is keyed on its run id**, so CI timing no longer merges two runs of the same workflow on the same head (#1567).
+
+- **One cost reader serves every member**, and file descriptors are closed on cache hits (#1655).
 
 - **Auto-merge final authority checks are deduplicated**, fixing initial-fence drift and CI-signal guard behaviour (#1657).
 
