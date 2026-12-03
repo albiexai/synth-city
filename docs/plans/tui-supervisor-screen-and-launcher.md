@@ -1,6 +1,6 @@
 # TUI Supervisor screen and managed launcher
 
-**Status: revised after the [factory Supervisor’s review of `a8cd4fb`](https://github.com/albiexai/synth-city/pull/1943#issuecomment-7359365985) (approve with changes).** The read-only screen can ship independently. The runner and launcher must pass the release gates below before live enablement. This plan does not authorize dispatch, launch, rebinding, or deployment. The Go client is a separate change in [PR #1919](https://github.com/albiexai/synth-city/pull/1919).
+**Status: plan approved.** The [factory Supervisor approved revision `065fd55`](https://github.com/albiexai/synth-city/pull/1943#issuecomment-7373363536) after the [initial review](https://github.com/albiexai/synth-city/pull/1943#issuecomment-7359365985). The read-only screen can proceed independently: the Supervisor verified that controller v4.4.2 already returns `binding_version` and `team_context_key`. The runner and launcher are approved as a design only; managed launch stays disabled until the release gates pass on a non-production controller. This plan does not authorize dispatch, launch, rebinding, or deployment. The Go client is a separate change in [PR #1919](https://github.com/albiexai/synth-city/pull/1919).
 
 ## Goal and ownership
 
@@ -51,11 +51,11 @@ Store the served team context keys and binding versions, resolved checkout, harn
 
 **Reconnect** attaches to the same running process, even without a native provider session ID. **Resume** starts a new process and new `run_id` from a saved provider conversation. If the run is still active, offer Reconnect instead.
 
-## Director decision before PR 3: recovery authority (L5)
+## Director decision: observation and reporting only (L5)
 
 The deployed external Supervisor uses operator-only recovery actions as well as Agent Mail. A managed run under the agent account must have **neither direct database access nor the full operator credential**. Inventory its required reads and expose missing observations via read-only API routes. Limit working directories to approved checkout roots under the agent account.
 
-**Recommendation, not an authorization:** ship managed runs for observation and reporting first. Label that limitation in the launch form; do not present one as a replacement for a Supervisor responsible for live recoveries. Before PR 3, the Director must choose that restricted scope or explicitly enumerate delegated recoveries and approve a separate scoped Supervisor grant, distinct from both Mail and operator credentials. Until decided, no managed recovery writes.
+**Option A, decided 2026-12-03:** managed Supervisors may observe and report, but cannot perform recovery writes. The PR 3 launch form must say **Observation and reporting only — no recovery actions** before the Director confirms a launch. Do not present a managed run as a replacement for an external Supervisor responsible for live recoveries. A separate [scoped Supervisor grant design (#1953)](https://github.com/albiexai/synth-city/issues/1953) addresses possible future recovery authority; it grants no permissions here and is not a dependency for the read-only screen.
 
 ## Release gates
 
@@ -69,6 +69,6 @@ PR 1 has its own read-only exit criterion above. Before enabling managed launch,
 6. With a recent external check-in, launch fails without typed acknowledgement. After acknowledgement, a later untagged check-in raises the overlap finding. A known interactive prompt raises **Waiting for input** without waiting for a missed check-in; ordinary output does not.
 7. Exercise each pinned harness: missing or mismatched session, another checkout or account, ambiguous Codex nonce, changed provider configuration, expired login, missing checkout and unsupported effort. Reject invalid identity or launch options before spawn; a harness-reported login failure must leave no active run and must not trigger a fresh launch.
 
-**Release blockers from review:** R1, R2, R3, L1 and L2. L5 is a Director decision, not a permission granted by this review. Failure of a release gate keeps managed launch disabled; it does not block the observation screen.
+**Release blockers from review:** R1, R2, R3, L1 and L2. Passing these gates permits consideration of live launch only within the observation-and-reporting scope; it does not grant recovery authority. Failure of a release gate keeps managed launch disabled and does not block the read-only screen.
 
 References: [Supervisor guide](../guide/supervisor-guide.md), [supervised factory playbook](../guide/supervised-factory-playbook.md), [Agent Bridge API](../api/agent-bridge.md).
