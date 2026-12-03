@@ -63,13 +63,21 @@ func TestSupervisorDeadlineAndControllerFinding(t *testing.T) {
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), due)
 	boundary := due.Add(30 * time.Second)
 	view = render(m.screen(boundary))
-	if !strings.Contains(view, "Check-in: Late") || !strings.Contains(view, "Next check due: 30 s ago") || strings.Contains(view, "overdue") || strings.Contains(view, "absent") {
+	if !strings.Contains(view, "Check-in: Late") || !strings.Contains(view, "Next check due: 30 s ago") || strings.Contains(view, "overdue") || strings.Contains(view, "Missed check-in") {
 		t.Fatal(view)
 	}
 	r.observation.Status, r.observation.Overdue = "absent", true
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), boundary)
 	view = render(m.screen(boundary))
-	if !strings.Contains(view, "Check-in absent") || !strings.Contains(view, "Supervisor check-in overdue") || !strings.Contains(view, "Reviewed the queue") || !strings.Contains(view, "Last check-in: 20 min ago") {
+	if !strings.Contains(view, "Missed check-in · grace expired now") || !strings.Contains(view, "Supervisor check-in overdue") || !strings.Contains(view, "Reviewed the queue") || !strings.Contains(view, "Last check-in: 20 min ago") {
+		t.Fatal(view)
+	}
+	view = render(m.screen(boundary.Add(45*time.Minute + 51*time.Second)))
+	if !strings.Contains(view, "Missed check-in · grace expired 46 min ago") {
+		t.Fatal(view)
+	}
+	view = render(m.screen(boundary.Add(-time.Minute)))
+	if !strings.Contains(view, "Missed check-in") || strings.Contains(view, "grace expired") {
 		t.Fatal(view)
 	}
 }
@@ -80,18 +88,24 @@ func TestSupervisorUnboundIsNotMissingCheckIn(t *testing.T) {
 	r.observation = factory.SupervisorObservation{Status: "none", BindingVersion: &zero}
 	m.receiveSupervisor(m.openSupervisor(factory.Team{ID: 9})().(supervisorResult), epoch)
 	view := render(m.screen(epoch))
-	if !strings.Contains(view, "No binding") || !strings.Contains(view, "Actor: not bound · Binding version: 0") || strings.Contains(view, "Check-in absent") {
+	if !strings.Contains(view, "No binding") || !strings.Contains(view, "Actor: not bound · Binding version: 0") || strings.Contains(view, "No check-in recorded") {
 		t.Fatal(view)
 	}
 	r.observation = factory.SupervisorObservation{Status: "absent", ActorID: 7, GraceSeconds: 120}
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
 	view = render(m.screen(epoch))
-	for _, want := range []string{"Check-in absent", "Actor: #7", "Binding version: not reported", "Last check-in: not reported", "Next check due: not reported"} {
+	for _, want := range []string{"No check-in recorded", "Actor: #7", "Binding version: not reported", "Last check-in: not reported", "Next check due: not reported"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %q:\n%s", want, view)
 		}
 	}
 	if strings.Contains(view, "No binding") || strings.Contains(view, "overdue") {
+		t.Fatal(view)
+	}
+	r.observation.CheckedAt = epoch
+	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
+	view = render(m.screen(epoch))
+	if !strings.Contains(view, "No next check-in reported") || strings.Contains(view, "No check-in recorded") || strings.Contains(view, "Missed check-in") {
 		t.Fatal(view)
 	}
 }

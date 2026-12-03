@@ -110,7 +110,10 @@ func supervisorTime(at, now time.Time) string {
 	if at.IsZero() {
 		return "not reported"
 	}
-	d := at.Sub(now)
+	return supervisorRelative(at.Sub(now)) + " · " + at.Local().Format("2006-01-02 15:04:05 -0700")
+}
+
+func supervisorRelative(d time.Duration) string {
 	relative := "now"
 	if d != 0 {
 		elapsed := d.Abs()
@@ -131,7 +134,7 @@ func supervisorTime(at, now time.Time) string {
 			relative = span + " ago"
 		}
 	}
-	return relative + " · " + at.Local().Format("2006-01-02 15:04:05 -0700")
+	return relative
 }
 
 func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []string {
@@ -166,7 +169,25 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 	case "late":
 		add(alert, "Check-in: Late")
 	case "absent":
-		add(alert, "Check-in absent")
+		switch {
+		case o.CheckedAt.IsZero():
+			add(alert, "No check-in recorded")
+		case o.NextCheckAt.IsZero():
+			add(alert, "No next check-in reported")
+		default:
+			headline := "Missed check-in"
+			// Status comes from the controller. Only describe the elapsed grace
+			// period when the local clock also places its end in the past.
+			sinceDue := now.Sub(o.NextCheckAt)
+			if int64(sinceDue/time.Second) >= o.GraceSeconds {
+				elapsed := sinceDue - time.Duration(o.GraceSeconds)*time.Second
+				if elapsed >= time.Minute {
+					elapsed = elapsed.Round(time.Minute)
+				}
+				headline += " · grace expired " + supervisorRelative(-elapsed)
+			}
+			add(alert, headline)
+		}
 	case "none":
 		add(quiet, "No binding · this team has no bound Supervisor")
 	}
