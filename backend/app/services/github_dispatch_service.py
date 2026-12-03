@@ -58,7 +58,9 @@ from app.services.github_dispatch_difficulty import (
 )
 from app.services.github_dispatch_priority import dispatch_order_key, priority_from_labels
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
+from app.services.github_work_item_disposition_service import pending_dispatch_allowed
 from app.services.session_recovery import recover_session
+from app.services.work_item_states import disposition_kind
 from app.services.github_workspace_service import (
     _RELEASABLE_STATUSES,
     GithubWorkspaceConfigError,
@@ -434,6 +436,8 @@ class GithubDispatchService:
     ) -> RetryEligibility:
         if item.dispatch_status != "escalated":
             return RetryEligibility(False, "not_escalated")
+        if disposition_kind(item.dispatch_status, item.attention_disposition) == "split":
+            return RetryEligibility(False, "work_item_split")
         if item.active_scope_revision > 0:
             return RetryEligibility(False, "active_continuation")
         if pending_approval:
@@ -874,13 +878,17 @@ class GithubDispatchService:
                 item.status_note = str(exc)
         await db.commit()
 
-    async def reset_for_retry(self, db: AsyncSession, item: GithubWorkItem) -> None:
+    async def reset_for_retry(self, db: AsyncSession, item: GithubWorkItem, *, automatic: bool = False) -> None:
         """Request re-dispatch, deferring while the item still holds a lease.
 
         The deferred path must preserve the escalation reason because PR recovery
         and escalation idempotence both depend on it while the item remains
         escalated.
         """
+        await db.refresh(item, with_for_update=True)
+        mark = disposition_kind(item.dispatch_status, item.attention_disposition)
+        if mark == "split" or (automatic and mark):
+            return
         held = (
             await db.execute(
                 select(GithubWorkspace).where(
@@ -898,6 +906,7 @@ class GithubDispatchService:
             item.updated_at = now
             return
         item.dispatch_status = "pending"
+        item.attention_disposition = None
         item.escalation_reason = None
         item.pending_reason = None
         item.handoff_state = None
@@ -932,6 +941,7 @@ class GithubDispatchService:
             item.pr_number is not None
             or item.active_scope_revision != 0
             or item.retry_requested_at is not None
+            or disposition_kind(item.dispatch_status, item.attention_disposition)
         ):
             return False
         pending_approval = (
@@ -1006,6 +1016,7 @@ class GithubDispatchService:
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status.in_(("escalated", "failed")),
                     GithubWorkItem.retry_requested_at.is_not(None),
+                    GithubWorkItem.attention_disposition.is_(None),
                     GithubWorkItem.pr_number.is_(None),
                     GithubWorkItem.active_scope_revision == 0,
                     ~exists(
@@ -1202,6 +1213,11 @@ class GithubDispatchService:
         if item.dispatch_status != "pending" or expected_identity != _item_identity(item):
             await db.commit()
             return False
+        if item.attention_disposition is not None and not await db.scalar(
+            select(GithubWorkItem.id).where(GithubWorkItem.id == item_id, pending_dispatch_allowed())
+        ):
+            await db.commit()
+            return False
         preset = await db.get(AgentTeamPreset, preset_id, populate_existing=True)
         if scope.preset_id == preset_id and preset is not None and preset.dispatch_paused:
             item.pending_reason = "dispatch_paused"
@@ -1236,6 +1252,7 @@ class GithubDispatchService:
         # "dispatched" includes the committed start intent. A crash after
         # this boundary requires recovery; it cannot trigger a second launch.
         item.dispatch_status = "dispatched"
+        item.attention_disposition = None
         item.owner_slot_id = owner_slot_id
         item.routing_method = routing_method
         item.pending_reason = None
@@ -1360,6 +1377,7 @@ class GithubDispatchService:
                 select(GithubWorkItem).where(
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.dispatch_status == "pending",
+                    pending_dispatch_allowed(),
                 ).order_by(GithubWorkItem.issue_number, GithubWorkItem.id)
                 .execution_options(populate_existing=True)
             )
@@ -1375,6 +1393,8 @@ class GithubDispatchService:
                 )
         pending.sort(key=dispatch_order_key)
         await db.commit()
+        if not pending:
+            return
 
         # #1081: owner slots a higher-ranked item found busy in this poll. A slot that frees during the walk goes to
         # the top-ranked waiting item on the next poll, not to whichever item is checked next.
@@ -1383,23 +1403,27 @@ class GithubDispatchService:
         )
 
         milestone = preset.backlog_milestone if preset else None
-        milestone_conflict = milestone and list((await milestone_routes(db, scope)).values()).count(milestone) > 1
+        if milestone and (
+            not issue_details_are_authoritative
+            or list((await milestone_routes(db, scope)).values()).count(milestone) > 1
+        ):
+            return
         busy_slots: set[int] = set()
         for item in pending:
             pending_identity = _item_identity(item)
             issue_labels = issue_labels_by_number.get(item.issue_number, [])
-            if milestone_conflict or (milestone and not issue_details_are_authoritative):
-                continue
             details = issue_details_by_number.get(item.issue_number)
-            if milestone and details is not None and milestone_title(details) != milestone:
-                try:
-                    await defer_milestone_exit(db, scope, item, milestone_title(details), details.get("updated_at"))
-                except ValueError as exc:
-                    if str(exc) != "item_not_stopped":
-                        await db.rollback()
-                        for loaded in (scope, preset, *preset_slots, *pending):
-                            await db.refresh(loaded)
-                continue
+            if milestone and details is not None:
+                observed_milestone = milestone_title(details)
+                if observed_milestone != milestone:
+                    try:
+                        await defer_milestone_exit(db, scope, item, observed_milestone, details.get("updated_at"))
+                    except ValueError as exc:
+                        if str(exc) != "item_not_stopped":
+                            await db.rollback()
+                            for loaded in (scope, preset, *preset_slots, *pending):
+                                await db.refresh(loaded)
+                    continue
             if issue_details_are_authoritative and (
                 item.issue_number not in issue_details_by_number
                 or scope.dispatch_label not in issue_labels
@@ -1920,6 +1944,9 @@ class GithubDispatchService:
         reassign_to_slot_id: int | None,
         actor: dict | None = None,
     ) -> None:
+        await db.refresh(item, with_for_update=True)
+        if disposition_kind(item.dispatch_status, item.attention_disposition) == "split":
+            raise ResumeAttemptError("work_item_split", "A split parent cannot resume a prepared attempt")
         if (
             item.dispatch_status != "escalated"
             or item.escalation_reason != "prepared_owner_unavailable"
@@ -1999,6 +2026,7 @@ class GithubDispatchService:
                 )
 
         item.dispatch_status = "pending"
+        item.attention_disposition = None
         item.escalation_reason = None
         item.pending_reason = None
         if reassigned:
@@ -3152,8 +3180,6 @@ class GithubDispatchService:
         observed_before = datetime.utcnow()
         await effort_limit_service.tick_scope(db, scope)
         # #1338: close the operator waits (holds, pauses) that ended without a release, for every item of the scope.
-        from app.services import decision_wait_service as decision_waits
-
         try:
             if await decision_waits.reconcile_operator_waits(db, scope_id=scope.id, now=datetime.now(UTC)):
                 await db.commit()
@@ -4180,7 +4206,8 @@ class GithubDispatchService:
             session_identity = (session.id, session.last_seen_at, session.capability_token_hash)
             now = datetime.utcnow()
             observed = await asyncio.wait_for(activity._bounded_native_read(
-                lambda: activity._observe(*entry, now.replace(tzinfo=timezone.utc))), timeout=2.0)
+                preset_id, ("leader", entry), lambda: activity._observe(*entry, now.replace(tzinfo=timezone.utc)),
+            ), timeout=2.0)
             refreshed = await activity._team_inputs(db, preset_id, max_rows=128)
             if next((row for row in refreshed if row[0] == slot_id), None) != entry:
                 return False

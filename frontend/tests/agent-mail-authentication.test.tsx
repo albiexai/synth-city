@@ -45,7 +45,7 @@ function SetupProbe() {
   return <button onClick={() => void setup.reload()}>{setup.loading ? 'Loading' : 'Reload'}</button>
 }
 
-describe('Agent Mail authentication', () => {
+describe('Agent Mail authentication', () => { // invariant
   it('waits for the person to enter the shared Director key, and reads nothing after Cancel', async () => {
     const interval = vi.spyOn(window, 'setInterval')
     render(<MemoryRouter><AgentMailPage /></MemoryRouter>)
@@ -153,7 +153,7 @@ function HarnessSetupProbe() {
   return <HarnessMailSetup providerId="codex-cli" harnessInstalled setup={setup} />
 }
 
-describe('Harness Mail key entry', () => {
+describe('Harness Mail key entry', () => { // invariant
   it('waits for deliberate key entry before its first protected read', async () => {
     render(<HarnessSetupProbe />)
     const enter = await screen.findByRole('button', { name: 'Enter the Director key' })
@@ -205,7 +205,7 @@ describe('Harness Mail key entry', () => {
 })
 
 
-describe('Mail without a configured Director key', () => {
+describe('Mail without a configured Director key', () => { // invariant
   it('keeps Mail reads available and shows a non-blocking recommendation', async () => {
     vi.mocked(fetchAgentMailAuthenticationStatus).mockResolvedValue({ director_key_configured: false })
     render(<MemoryRouter><AgentMailPage /></MemoryRouter>)
@@ -228,7 +228,7 @@ describe('Mail without a configured Director key', () => {
 })
 
 
-it('refreshes public key mode after 401 and keeps automatic reads stopped', async () => {
+it('refreshes public key mode after 401 and keeps automatic reads stopped', async () => { // invariant
   setOperatorToken('refused-director-key')
   vi.mocked(fetchAgentMailAuthenticationStatus).mockResolvedValueOnce({ director_key_configured: true })
     .mockResolvedValue({ director_key_configured: false })
@@ -245,7 +245,7 @@ it('refreshes public key mode after 401 and keeps automatic reads stopped', asyn
 })
 
 
-it.each([401, 503])('keeps the install confirmation open after HTTP %s', async (code) => {
+it.each([401, 503])('keeps the install confirmation open after HTTP %s', async (code) => { // invariant
   setOperatorToken('test-director-key')
   vi.mocked(applyCodexAgentMailInstall).mockRejectedValue(new ApiHttpError('Install unavailable', code))
   render(<HarnessSetupProbe />)

@@ -15,9 +15,8 @@ from app.utils import peer_process
 
 # ---------------------------------------------------------------- parsing
 
-@pytest.mark.parametrize(
-    "output,expected",
-    [
+def test_parse_accepts_prefixed_and_bare_versions():
+    cases = [
         ("opencode v2.0.29\n", (2, 0, 29)),
         ("2.0.29\n", (2, 0, 29)),
         ("v2.2.7", (2, 2, 7)),
@@ -25,18 +24,23 @@ from app.utils import peer_process
         ("1.0.0", (1, 0, 0)),
         ("opencode v2.1.0-beta.3", (2, 1, 0)),
         ("warning: something\nopencode v2.0.0\n", (2, 0, 0)),
-    ],
-)
-def test_parse_accepts_prefixed_and_bare_versions(output, expected):
-    assert ov.parse_opencode_version(output) == expected
+    ]
+    for output, expected in cases:
+        assert ov.parse_opencode_version(output) == expected
 
 
-@pytest.mark.parametrize(
-    "output",
-    ["", "opencode", "version 2", "2.0", "opencode v2.0.29 extra", "codex-cli 2.0.0", "v2.x.1"],
-)
-def test_parse_returns_none_for_anything_else(output):
-    assert ov.parse_opencode_version(output) is None
+def test_parse_returns_none_for_anything_else():
+    output_cases = [
+        "",
+        "opencode",
+        "version 2",
+        "2.0",
+        "opencode v2.0.29 extra",
+        "codex-cli 2.0.0",
+        "v2.x.1",
+    ]
+    for output in output_cases:
+        assert ov.parse_opencode_version(output) is None
 
 
 # ---------------------------------------------------------------- probe of the trusted binary
@@ -58,6 +62,7 @@ def fake_path(tmp_path, monkeypatch):
     ov.clear_cache()
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize(
     "body,state,version",
     [
@@ -81,11 +86,13 @@ def test_gate_states_from_fake_binaries(fake_path, body, state, version):
         assert gate.reason == ov.REASON_UNKNOWN
 
 
+@pytest.mark.invariant
 def test_gate_is_unknown_without_a_binary(fake_path):
     gate = ov.opencode_version_gate()
     assert gate.state == "unknown" and not gate.ready and gate.identity is None
 
 
+@pytest.mark.invariant
 def test_gate_times_out_as_unknown(fake_path, monkeypatch):
     monkeypatch.setattr(ov, "PROBE_TIMEOUT_SECONDS", 0.2)
     _fake_opencode(fake_path, 'sleep 5; echo "opencode v2.0.29"')
@@ -95,6 +102,7 @@ def test_gate_times_out_as_unknown(fake_path, monkeypatch):
     assert time.monotonic() - started < 3
 
 
+@pytest.mark.invariant
 def test_probe_runs_with_an_empty_environment_allowlist(fake_path, tmp_path, monkeypatch):
     monkeypatch.setenv("SYNTH_CITY_TEAM_SLOT_ID", "29")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "must-not-leak")
@@ -107,6 +115,7 @@ def test_probe_runs_with_an_empty_environment_allowlist(fake_path, tmp_path, mon
     assert "must-not-leak" not in seen.read_text()
 
 
+@pytest.mark.invariant
 def test_probe_result_is_cached_and_invalidated_when_the_binary_changes(fake_path, tmp_path):
     counter = tmp_path / "count"
     binary = _fake_opencode(fake_path, f'echo x >> "{counter}"; echo "opencode v2.0.29"')
@@ -121,6 +130,7 @@ def test_probe_result_is_cached_and_invalidated_when_the_binary_changes(fake_pat
     assert counter.read_text().count("x") == 2
 
 
+@pytest.mark.invariant
 def test_probe_result_expires_after_the_ttl(fake_path, tmp_path, monkeypatch):
     counter = tmp_path / "count"
     _fake_opencode(fake_path, f'echo x >> "{counter}"; echo "opencode v2.0.29"')
@@ -132,6 +142,7 @@ def test_probe_result_expires_after_the_ttl(fake_path, tmp_path, monkeypatch):
     assert counter.read_text().count("x") == 2
 
 
+@pytest.mark.invariant
 def test_binary_replaced_during_the_probe_is_unknown(fake_path, tmp_path):
     # The fake binary replaces itself while it runs: the identity observed after
     # the probe no longer matches the one that was probed.
@@ -187,6 +198,7 @@ def _shell():
     return "/bin/sh"
 
 
+@pytest.mark.invariant
 def test_registration_accepts_a_member_running_the_trusted_v2_binary(proc, trusted_v2):
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
     proc.add(10, 1, "bash", start="500", exe=_shell(), children=(20,))
@@ -196,6 +208,7 @@ def test_registration_accepts_a_member_running_the_trusted_v2_binary(proc, trust
     assert gate.state == "ok" and gate.ready
 
 
+@pytest.mark.invariant
 def test_registration_accepts_a_wrapper_parent_only_through_its_trusted_child(proc, trusted_v2):
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=40)
     proc.add(10, 1, "bash", start="500", exe=_shell())
@@ -207,6 +220,7 @@ def test_registration_accepts_a_wrapper_parent_only_through_its_trusted_child(pr
     assert not ov.member_gate_for_peer(pane, (40, 20, 10)).ready
 
 
+@pytest.mark.invariant
 def test_registration_refuses_a_member_running_another_binary(proc, trusted_v2, tmp_path):
     other = _fake_opencode(tmp_path / "elsewhere", 'echo "opencode v2.0.29"')  # same output, different file
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
@@ -217,6 +231,7 @@ def test_registration_refuses_a_member_running_another_binary(proc, trusted_v2, 
     assert gate.state == "unknown" and gate.reason == ov.REASON_UNKNOWN
 
 
+@pytest.mark.invariant
 def test_registration_refuses_v1_even_with_a_matching_process(proc, fake_path):
     v1 = _fake_opencode(fake_path, 'echo "opencode 1.17.11"')
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
@@ -227,6 +242,7 @@ def test_registration_refuses_v1_even_with_a_matching_process(proc, fake_path):
     assert gate.state == "unsupported" and gate.reason == ov.REASON_REQUIRED
 
 
+@pytest.mark.invariant
 def test_registration_refuses_a_deleted_executable(proc, trusted_v2):
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
     proc.add(10, 1, "bash", start="500", exe=_shell())
@@ -235,6 +251,7 @@ def test_registration_refuses_a_deleted_executable(proc, trusted_v2):
     assert ov.member_gate_for_peer(pane, (30, 20, 10)).state == "unknown"
 
 
+@pytest.mark.invariant
 def test_registration_refuses_when_the_pid_is_reused_during_the_check(proc, trusted_v2, monkeypatch):
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
     proc.add(10, 1, "bash", start="500", exe=_shell())
@@ -258,6 +275,7 @@ def test_registration_refuses_when_the_pid_is_reused_during_the_check(proc, trus
     monkeypatch.setattr(ov.os, "readlink", readlink)
     assert ov.member_gate_for_peer(pane, (30, 20, 10)).state == "unknown"
 
+@pytest.mark.invariant
 def test_registration_refuses_unknown_identity(proc, trusted_v2):
     assert ov.member_gate_for_peer(None, ()).state == "unknown"
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
@@ -265,6 +283,7 @@ def test_registration_refuses_unknown_identity(proc, trusted_v2):
     assert ov.member_gate_for_peer(pane, (30, 20, 10)).state == "unknown"
 
 
+@pytest.mark.invariant
 def test_registration_refuses_a_stale_pane(proc, trusted_v2):
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
     proc.add(10, 1, "bash", start="999", exe=_shell())  # pane pid reused
@@ -273,6 +292,7 @@ def test_registration_refuses_a_stale_pane(proc, trusted_v2):
     assert ov.member_gate_for_peer(pane, (30, 20, 10)).state == "unknown"
 
 
+@pytest.mark.invariant
 def test_pane_check_finds_the_trusted_v2_descendant(proc, trusted_v2):
     proc.add(10, 1, "bash", start="500", exe=_shell(), children=(20,))
     proc.add(20, 10, "opencode", exe=trusted_v2, children=(21,))
@@ -280,6 +300,7 @@ def test_pane_check_finds_the_trusted_v2_descendant(proc, trusted_v2):
     assert ov.member_gate_for_pane(10, "500").ready
 
 
+@pytest.mark.invariant
 def test_pane_check_refuses_without_a_trusted_descendant(proc, trusted_v2, tmp_path):
     other = _fake_opencode(tmp_path / "elsewhere", 'echo "opencode v2.0.29"')
     proc.add(10, 1, "bash", start="500", exe=_shell(), children=(20,))
@@ -287,6 +308,7 @@ def test_pane_check_refuses_without_a_trusted_descendant(proc, trusted_v2, tmp_p
     assert ov.member_gate_for_pane(10, "500").state == "unknown"
 
 
+@pytest.mark.invariant
 def test_pane_check_refuses_a_stale_pane_and_unreadable_children(proc, trusted_v2):
     proc.add(10, 1, "bash", start="500", exe=_shell(), children=(20,))
     proc.add(20, 10, "opencode", exe=trusted_v2)
@@ -295,6 +317,7 @@ def test_pane_check_refuses_a_stale_pane_and_unreadable_children(proc, trusted_v
     assert ov.member_gate_for_pane(10, "500").state == "unknown"
 
 
+@pytest.mark.invariant
 def test_pane_check_refuses_v1(proc, fake_path):
     v1 = _fake_opencode(fake_path, 'echo "opencode 1.17.11"')
     proc.add(10, 1, "bash", start="500", exe=_shell(), children=(20,))
@@ -303,6 +326,7 @@ def test_pane_check_refuses_v1(proc, fake_path):
     assert gate.state == "unsupported" and gate.reason == ov.REASON_REQUIRED
 
 
+@pytest.mark.invariant
 def test_binary_replaced_after_the_probe_refuses_running_members(proc, fake_path):
     binary = _fake_opencode(fake_path, 'echo "opencode v2.0.29"')
     proc.add(10, 1, "bash", start="500", exe=_shell(), children=(20,))
@@ -320,6 +344,7 @@ def test_binary_replaced_after_the_probe_refuses_running_members(proc, fake_path
     assert ov.member_gate_for_pane(10, "500").state == "unknown"
 
 
+@pytest.mark.invariant
 def test_readiness_strings_match_the_gate_module():
     from app.services import provider_readiness_service as readiness
 
@@ -329,6 +354,7 @@ def test_readiness_strings_match_the_gate_module():
 
 # ---------------------------------------------------------------- review findings (bounds and parent edges)
 
+@pytest.mark.invariant
 def test_probe_output_is_capped_while_reading(fake_path, monkeypatch):
     monkeypatch.setattr(ov, "PROBE_TIMEOUT_SECONDS", 3.0)
     _fake_opencode(fake_path, 'echo "opencode v2.0.29"; head -c 2097152 /dev/zero')
@@ -338,6 +364,7 @@ def test_probe_output_is_capped_while_reading(fake_path, monkeypatch):
     assert time.monotonic() - started < 3
 
 
+@pytest.mark.invariant
 def test_probe_returns_by_its_deadline_when_a_detached_child_keeps_stdout(fake_path, monkeypatch):
     monkeypatch.setattr(ov, "PROBE_TIMEOUT_SECONDS", 0.5)
     # setsid moves the child out of the probe's process group; it keeps stdout open.
@@ -348,6 +375,7 @@ def test_probe_returns_by_its_deadline_when_a_detached_child_keeps_stdout(fake_p
     assert gate.state == "unknown"
 
 
+@pytest.mark.invariant
 def test_pane_check_refuses_a_listed_child_whose_pid_now_has_another_parent(proc, trusted_v2):
     # The pane lists 20 as a child, but pid 20 now belongs to an unrelated
     # trusted-v2 process whose parent is 99 (the pid was reused).
@@ -356,6 +384,7 @@ def test_pane_check_refuses_a_listed_child_whose_pid_now_has_another_parent(proc
     assert ov.member_gate_for_pane(10, "500").state == "unknown"
 
 
+@pytest.mark.invariant
 def test_registration_refuses_a_stale_peer_chain(proc, trusted_v2):
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
     proc.add(10, 1, "bash", start="500", exe=_shell())
@@ -364,6 +393,7 @@ def test_registration_refuses_a_stale_peer_chain(proc, trusted_v2):
     assert ov.member_gate_for_peer(pane, (30, 20, 10)).state == "unknown"
 
 
+@pytest.mark.invariant
 def test_registration_refuses_when_the_shim_no_longer_descends_from_the_trusted_process(proc, trusted_v2):
     pane = peer_process.PeerPane(pane_pid=10, pane_proc_start="500", tmux_target="%1", peer_pid=30)
     proc.add(10, 1, "bash", start="500", exe=_shell())
@@ -372,6 +402,7 @@ def test_registration_refuses_when_the_shim_no_longer_descends_from_the_trusted_
     assert ov.member_gate_for_peer(pane, (30, 20, 10)).state == "unknown"
 
 
+@pytest.mark.invariant
 def test_pane_process_itself_may_be_the_trusted_tui(proc, trusted_v2):
     proc.add(10, 1, "opencode", start="500", exe=trusted_v2)
     assert ov.member_gate_for_pane(10, "500").ready

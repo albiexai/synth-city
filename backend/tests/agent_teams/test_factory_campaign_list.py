@@ -11,7 +11,7 @@ from datetime import timedelta
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, update
+from sqlalchemy import delete, event, update
 
 from app.database import get_db
 from app.main import app
@@ -95,6 +95,50 @@ async def test_a_frozen_snapshot_beats_a_live_one(db, world):
     assert _by_repo(row) == {"o/a1": (2, None), "o/a2": (1, None)}
 
 
+async def test_the_list_transfers_only_the_latest_final_snapshot(db, world, client):
+    campaign = await _start(db, world.team)
+    snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
+    payload = snapshot.model_dump(mode="json")
+    # Older data can have unused entries after the two measures this view reads.
+    payload["metrics"].append(None)
+    for version, offset, purpose in ((-1, 2, "ask"), (1, 1, "final"), (2, 0, "final")):
+        db.add(CampaignSnapshot(campaign_id=campaign.id, version=version, purpose=purpose, created_by="operator",
+                                calculation_version=snapshot.calculation_version,
+                                payload={**payload, "as_of": (AS_OF + timedelta(days=offset)).isoformat()}))
+    campaign.status, campaign.finished_at = "finished", AS_OF
+    ask_only = await _start(db, world.other)
+    db.add(CampaignSnapshot(campaign_id=ask_only.id, version=-1, purpose="ask", created_by="operator",
+                            calculation_version=snapshot.calculation_version,
+                            payload={**payload, "campaign_id": ask_only.id}))
+    await db.commit()
+
+    health = await client.get(f"/api/v1/factory/campaigns/{campaign.id}/health")
+    assert health.status_code == 200
+    assert (health.json()["source"], health.json()["as_of"]) == ("frozen", AS_OF.isoformat())
+
+    statements = []
+
+    def observe_statement(_conn, _cursor, statement, params, _context, _executemany):
+        if "FROM campaign_snapshots" in statement:
+            statements.append((statement, params))
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", observe_statement)
+    try:
+        rows = {row.id: row for row in (await _list(db)).campaigns}
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_statement)
+    latest = rows[campaign.id]
+    assert (latest.source.kind, latest.source.as_of) == ("frozen", AS_OF)
+    live = rows[ask_only.id]
+    assert (live.status, live.source, live.merged.value, live.merged.reason) == ("active", None, None, "not_read_yet")
+    (statement, params), = statements
+    async with db.bind.connect() as connection:
+        result = await connection.exec_driver_sql(statement, params)
+        assert result.keys() == ["campaign_id", "payload", "created_at"]
+        assert len(result.all()) == 1
+
+
 async def test_a_repository_that_could_not_be_read_has_no_count_and_its_reason(db, world):
     campaign = await _start(db, world.team)
     await snapshots.build_snapshot(db, campaign, _client(broken=("a2",)), as_of=AS_OF)
@@ -144,6 +188,7 @@ async def test_only_evidenced_finished_campaigns_are_counted_as_before_recording
     await db.commit()
     response = await _list(db)
     assert response.finished_before_recording == 1  # only the first ended before the marker
+    assert response.recording_began_at == T0 + timedelta(days=4)  # the page names this date
     assert (response.counts.live, response.counts.finished) == (0, 3)
 
 
@@ -168,6 +213,7 @@ async def test_filters_by_team_status_and_repository(db, world):
     assert [row.id for row in (await _list(db, status="finished")).campaigns] == [done_b.id]
     by_repository = await _list(db, scope_id=world.scopes["a1"])
     assert [row.id for row in by_repository.campaigns] == [live_a.id]
+    assert [team.id for team in by_repository.startable_teams] == [world.other]
     # The finished campaign of team B has no known repositories, so the filter hides it and says so.
     assert by_repository.hidden_unknown_repositories == 1
     assert (await _list(db)).hidden_unknown_repositories == 0
@@ -191,6 +237,8 @@ async def test_pages_follow_the_cursor(db, world):
     assert (len(first.campaigns), first.has_more, first.next_cursor, first.total) == (2, True, "2", 3)
     last = await _list(db, limit=2, cursor=first.next_cursor)
     assert (len(last.campaigns), last.has_more, last.next_cursor) == (1, False, None)
+    assert {team.id for team in first.startable_teams} == {world.team, world.other}
+    assert last.startable_teams == first.startable_teams
 
 
 async def test_bad_arguments_are_refused(db, world):
@@ -296,7 +344,9 @@ async def test_a_finishing_campaign_follows_its_current_scopes_too(db, world):
     await db.execute(update(Campaign).where(Campaign.id == campaign.id).values(status="finishing"))
     await db.execute(delete(TeamGithubScope).where(TeamGithubScope.repo_name == "a2"))
     await db.commit()
-    assert _by_repo((await _list(db)).campaigns[0]) == {"o/a1": (2, None)}
+    data = await _list(db)
+    assert _by_repo(data.campaigns[0]) == {"o/a1": (2, None)}
+    assert [team.id for team in data.startable_teams] == [world.other]
 
 
 async def test_a_live_campaign_of_a_retired_team_keeps_its_recorded_repositories(db, world):

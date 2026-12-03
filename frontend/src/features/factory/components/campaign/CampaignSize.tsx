@@ -1,7 +1,8 @@
 import type { SnapshotSize, SnapshotSizeMeasure } from "@/types/factory";
-import { panel } from "../styles";
-
-const reasons = (values: string[]) => values.join(", ").replaceAll("_", " ");
+import { formatDuration } from "../../auditSummary";
+import { Section } from "./SectionShell";
+import { Coverage } from "./CampaignMeasures";
+import { reasonsText, Unknown } from "./campaignReasons";
 
 function Measure({ name, measure }: { name: string; measure: SnapshotSizeMeasure }) {
   return (
@@ -9,22 +10,21 @@ function Measure({ name, measure }: { name: string; measure: SnapshotSizeMeasure
       <dt className="font-medium">{name}</dt>
       <dd>Median {measure.median ?? "unknown"} · largest {measure.largest ?? "unknown"}</dd>
       <dd className="text-muted-foreground wrap-anywhere">
-        n = {measure.items} · {measure.coverage} coverage
+        n = {measure.items} · <Coverage coverage={measure.coverage} /> coverage
         {measure.unknown > 0 && ` · ${measure.unknown} unknown`}
-        {measure.unknown_reasons.length > 0 && ` · ${reasons(measure.unknown_reasons)}`}
+        {measure.unknown_reasons.length > 0 && ` · ${reasonsText(measure.unknown_reasons)}`}
       </dd>
     </div>
   );
 }
 
-export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
+export function CampaignSize({ size, atLimitSeconds }: { size?: SnapshotSize | null; atLimitSeconds?: number }) {
   return (
-    <section aria-labelledby="campaign-size" className={`${panel} min-w-0`}>
-      <h4 id="campaign-size" className="font-semibold">Size</h4>
-      {size == null ? <p className="text-sm text-muted-foreground">Unknown · size was not recorded in this snapshot.</p> : (
+    <Section id="campaign-size" title="Size" surface="overview">
+      {size == null ? <p className="text-sm"><Unknown reasons={["snapshot_without_size"]} /></p> : (
         <>
           <p className="text-sm text-muted-foreground wrap-anywhere">
-            {size.coverage} coverage{size.unknown_reasons.length > 0 && ` · ${reasons(size.unknown_reasons)}`}
+            <Coverage coverage={size.coverage} /> coverage{size.unknown_reasons.length > 0 && ` · ${reasonsText(size.unknown_reasons)}`}
           </p>
           <dl className="grid gap-3 text-sm sm:grid-cols-2">
             <div>
@@ -38,14 +38,23 @@ export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
             <div>
               <dt className="font-medium">Configured slots</dt>
               <dd>{size.team_size === null ? "Unknown" : `${size.team_size} · includes disabled slots`}</dd>
+              {atLimitSeconds != null && (
+                <dd className="text-xs text-muted-foreground wrap-anywhere">
+                  Recorded queue time at the dispatch limit · {atLimitSeconds === 0 ? "0 min" : formatDuration(atLimitSeconds)}
+                </dd>
+              )}
             </div>
             <Measure name="Lines changed per PR" measure={size.lines} />
             <Measure name="Files changed per PR" measure={size.files} />
             <div>
-              <dt className="font-medium">Model and member changes</dt>
-              <dd>{size.model_changes ?? "Unknown"} model · {size.member_changes ?? "unknown"} member</dd>
-              {(size.model_changes === null || size.member_changes === null) && (
-                <dd className="text-muted-foreground wrap-anywhere">{reasons([size.changes_reason])}</dd>
+              <dt className="font-medium">Slot changes</dt>
+              <dd>
+                {size.model_changes ?? "Unknown"} model
+                {size.harness_changes != null && <> · {size.harness_changes} harness</>}
+                {" · "}{size.member_changes ?? "unknown"} member · team-wide
+              </dd>
+              {size.changes_reason && (
+                <dd className="text-muted-foreground wrap-anywhere">{reasonsText([size.changes_reason])}</dd>
               )}
             </div>
             <div>
@@ -62,8 +71,24 @@ export function CampaignSize({ size }: { size?: SnapshotSize | null }) {
               )}
             </div>
           </dl>
+          {!!size.pull_line_sizes?.length && (
+            <details className="text-sm">
+              <summary className="cursor-pointer font-medium">Pull request line counts</summary>
+              <ul className="mt-2 space-y-2">
+                {size.pull_line_sizes.map((pull) => (
+                  <li key={pull.artifact} className="wrap-anywhere">
+                    <a className="underline" href={`https://github.com/${pull.artifact}`}>{pull.artifact.replace("/pull/", "#")}</a>
+                    {" · "}{pull.counted_lines ?? "Unknown"} counted lines · {pull.all_lines ?? "unknown"} total
+                    {" · "}{pull.filtered
+                      ? `${pull.excluded_lines} lines excluded (generated, vendored or lock files)`
+                      : "Not filtered"}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
         </>
       )}
-    </section>
+    </Section>
   );
 }

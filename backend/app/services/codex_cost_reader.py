@@ -239,19 +239,23 @@ def _lines(path: Path, uid: int, max_bytes: int):
                     if not isinstance(row, dict) or not isinstance(row.get("type"), str):
                         raise _Unknown("format_unknown")
                     yield row
-    return identity, rows
+    return identity, rows, stream
 
 
 def _facts(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, max_bytes: int):
     """The rollout's usage events as (at, model, gained totals) and its workspace, or the reason it is unknown.
     Cached per file version, session and workspaces."""
     try:
-        identity, rows = _lines(path, uid, max_bytes)
+        identity, rows, stream = _lines(path, uid, max_bytes)
     except _Unknown as unknown:
         return None, None, unknown.reason
     key = (str(path), identity, session_id, workspaces)
     hit = _FACTS_CACHE.get(key)
     if hit is not None:
+        try:
+            stream.close()
+        except OSError:
+            return None, None, "native_log_unreadable"
         return hit
     events: list[tuple[datetime, str, dict[str, int]]] = []
     workspace: Path | None = None

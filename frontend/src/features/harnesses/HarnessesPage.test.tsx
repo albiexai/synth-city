@@ -137,16 +137,13 @@ describe('harness status on the list and on each page', () => {
     resetProviderOperations()
   })
 
-  it('reads the same status for ready operating data', async () => {
-    const catalogs = Object.fromEntries(providerIds.map(id => [id, operatingCatalog(id, 'ready')]))
-    const { listed, pages } = await compareListAndPages(catalogs)
-    expect(pages).toEqual(listed)
-  })
-
-  it('reads the same status for not-yet-observed operating data', async () => {
-    const catalogs = Object.fromEntries(providerIds.map(id => [id, operatingCatalog(id, 'unknown')]))
-    const { listed, pages } = await compareListAndPages(catalogs)
-    expect(pages).toEqual(listed)
+  it('reads the same status on the list and on each page, for ready and for not-yet-observed operating data', async () => {
+    for (const configuration of ['ready', 'unknown'] as const) {
+      resetProviderOperations()
+      const catalogs = Object.fromEntries(providerIds.map(id => [id, operatingCatalog(id, configuration)]))
+      const { listed, pages } = await compareListAndPages(catalogs)
+      expect(pages).toEqual(listed)
+    }
   })
 
   it('shows the observed readiness shortly after a pending observation completes', async () => {

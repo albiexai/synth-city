@@ -32,7 +32,7 @@ test('@active other screens link to Work with a filter instead of listing work i
     await expect(page.locator('main table'), `no work table on ${route}`).toHaveCount(0)
     await expect(page.locator('main a[href^="/work?"]').first(), `a filtered Work link on ${route}`).toBeVisible()
   }
-  // The Overview shows short previews only; each one links to the full, filtered list.
+  // The Overview lists no work table since #1647 part 3b. If it shows a preview again, that one links to the full, filtered list.
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
   await page.waitForLoadState('networkidle').catch(() => undefined)
@@ -57,7 +57,6 @@ test('@active one item shows the same status words and time on every screen that
   const views = {
     work: await statusAndTime(page, '/work'),
     item: await statusAndTime(page, '/work/2'),
-    overview: await statusAndTime(page, '/'),
   }
   const statuses = new Set(Object.values(views).map(view => view.status))
   expect(statuses.size, `status words: ${JSON.stringify(views)}`).toBe(1)

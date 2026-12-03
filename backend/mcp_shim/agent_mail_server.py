@@ -1177,14 +1177,21 @@ def synth_city_update_team_campaign(
 
 
 @mcp.tool()
-def synth_city_get_team_summary(preset_id: int, work_item_id: int | None = None) -> dict:
+def synth_city_get_team_summary(
+    preset_id: int, work_item_id: int | None = None, force: bool | None = None,
+) -> dict:
     """Read a team's outcome, parent link, existing attention signals, effort total and next actors.
 
     For a PR's final hold check, pass its tracked work_item_id. Attention and human actions then keep
     only that item and unbound signals. Team coverage, HOLD, and native waiting signals still apply.
+    Scoped reads ask to bypass the cache by default. Set force=True to ask on any read; the server
+    allows one forced observation per team per ten seconds. Check the returned observation timestamp.
     Unknown or incomplete observations keep the total Unknown. This read grants no execution authority.
     """
-    filters = {"params": {"work_item_id": work_item_id}} if work_item_id is not None else {}
+    params = {} if work_item_id is None else {"work_item_id": work_item_id}
+    if force is True or (force is None and work_item_id is not None):
+        params["force"] = True
+    filters = {"params": params} if params else {}
     result = _team_request("GET", f"/presets/{preset_id}/summary", **filters)
     if not result["ok"]:
         return result
@@ -1769,28 +1776,75 @@ def synth_city_leader_end_stopped(work_item_id: int, expected_dispatch_generatio
 
 @mcp.tool()
 def synth_city_record_revision_review(work_item_id: int, revision: int, dispatch_nonce: str,
-    head_sha: str, summary: str, evidence_url: str, verdict: str = "changes_required") -> dict:
+    head_sha: str, summary: str, evidence_url: str, verdict: str = "changes_required",
+    cause: str | None = None, corrections: list[dict[str, Any]] | None = None) -> dict:
     """Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.
 
     This fact grants no source, readiness or merge authority. Link the source review;
-    a separate current-Leader settlement must act on it.
+    a separate current-Leader settlement must act on it. For changes required,
+    choose a cause from the review binding. On acceptance, corrections can name
+    earlier findings with review_kind, review_id and an optional regression_test.
     """
     return _revision_review_request(f"/github-work-items/{work_item_id}/revision-reviews",
         {"revision": revision, "dispatch_nonce": dispatch_nonce, "head_sha": head_sha,
-         "summary": summary, "evidence_url": evidence_url, "verdict": verdict})
+         "summary": summary, "evidence_url": evidence_url, "verdict": verdict,
+         **_review_cause_fields(cause, corrections)})
 
 
 @mcp.tool()
 def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_sha: str, verdict: str,
-    summary: str, evidence_url: str) -> dict:
+    summary: str, evidence_url: str, cause: str | None = None,
+    corrections: list[dict[str, Any]] | None = None) -> dict:
     """Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.
 
     The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the
     current head. The fact grants no source or readiness authority; link the source review on this PR.
+    For changes required, use a cause from the review binding. An acceptance can
+    link earlier findings via corrections with review_kind, review_id and an
+    optional repository-relative regression_test.
     """
     return _revision_review_request(f"/github-work-items/{work_item_id}/head-reviews",
         {"dispatch_nonce": dispatch_nonce, "head_sha": head_sha, "verdict": verdict,
-         "summary": summary, "evidence_url": evidence_url})
+         "summary": summary, "evidence_url": evidence_url, **_review_cause_fields(cause, corrections)})
+
+
+def _review_cause_fields(cause, corrections) -> dict:
+    return {key: value for key, value in {"cause": cause, "corrections": corrections}.items() if value is not None}
+
+
+@mcp.tool()
+def synth_city_list_campaign_design_reviews() -> dict:
+    """List current campaign feature reviews for an independent verifier.
+
+    Use the repository's integration branch and preview instructions. If no recipe is set,
+    follow the repository's own instructions. Run the preview separately from this tool.
+    """
+    error = _guard()
+    if error:
+        return error
+    result = _dispatch_request("GET", "/campaign-design-reviews")
+    if not result["ok"]:
+        return result
+    return {"ok": True, "reviews": result["data"], **_counts()}
+
+
+@mcp.tool()
+def synth_city_record_campaign_design_verdict(
+    review_id: int, head_sha: str, verdict: Literal["matches", "differs", "missing"],
+    run_notes: str, evidence: list[dict], findings: list[dict] | None = None,
+) -> dict:
+    """Record a verdict for the exact integration build you reviewed.
+
+    Describe how you ran the preview. For each configured viewport use evidence with
+    kind screenshot, viewport width, and a stable HTTPS url. Use kind output and a
+    stable HTTPS url for nonvisual evidence. Findings have element, kind, severity
+    (minor, major, or blocking), and detail. Use a finding for each differs or missing
+    element. Evidence links and descriptions must be safe to share with the campaign.
+    """
+    return _revision_review_request(f"/campaign-design-reviews/{review_id}/verdict", {
+        "head_sha": head_sha, "verdict": verdict, "run_notes": run_notes,
+        "evidence": evidence, "findings": findings or [],
+    })
 
 
 @mcp.tool()
@@ -1800,6 +1854,7 @@ def synth_city_get_review_binding(work_item_id: int) -> dict:
     Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the
     PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and
     the optional current first-plan path comparison for the observed PR head and base.
+    Also returns the scope's review causes and recent findings with outstanding correction evidence.
     The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,
     and never publish it.
     """

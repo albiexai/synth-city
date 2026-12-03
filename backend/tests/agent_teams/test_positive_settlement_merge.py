@@ -15,7 +15,7 @@ from sqlalchemy import func, select, update
 from app.api.v1.agent_teams import _RELEASABLE_STATUSES
 from app.models.database import FactoryAuditEvent, GithubAttemptScopeRevision, GithubHeadReview, GithubWorkItem
 from app.services.github_verification_service import github_verification_service as service
-from tests.agent_teams.test_github_verification_service import db  # noqa: F401  (fixture)
+from tests.agent_teams.test_github_verification_service import _database, db  # noqa: F401  (fixture)
 from tests.agent_teams.test_head_acceptance import twin  # noqa: F401  (fixture)
 from tests.agent_teams.test_merged_item_settlement import MERGED, _submitted, _tick
 
@@ -49,6 +49,7 @@ def _skips(caplog):
     return [r for r in caplog.records if r.name == LOGGER and "inconsistent" in r.getMessage()]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_pr_merged_at_the_settled_head_records_the_merge_and_the_item_is_releasable(db):
     scope, item, revision, client = await _settled(db)
@@ -61,6 +62,7 @@ async def test_a_pr_merged_at_the_settled_head_records_the_merge_and_the_item_is
     assert await _outcome_events(db, revision.id) == events_before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_pr_merged_at_a_different_head_escalates_and_records_no_merge(db):
     scope, item, revision, client = await _settled(db, pull_head="other-head")
@@ -70,6 +72,7 @@ async def test_a_pr_merged_at_a_different_head_escalates_and_records_no_merge(db
     assert revision.status == "completed" and revision.completed_at == SETTLED_AT
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_pr_merged_at_an_accepted_head_settles_even_when_it_is_not_the_settled_head(db):
     scope, item, revision, client = await _settled(db, pull_head="accepted-head")
@@ -81,6 +84,7 @@ async def test_a_pr_merged_at_an_accepted_head_settles_even_when_it_is_not_the_s
     assert item.dispatch_status == "merged" and revision.status == "completed"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_open_pr_changes_nothing_and_logs_nothing_over_several_polls(db, caplog, fresh_log_memory):
     scope, item, revision, client = await _settled(db, pull=dict(state="open", merged=False, merged_at=None))
@@ -91,6 +95,7 @@ async def test_an_open_pr_changes_nothing_and_logs_nothing_over_several_polls(db
     assert [r for r in caplog.records if r.name == LOGGER and r.levelno >= logging.INFO] == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_pr_closed_without_merge_escalates_and_leaves_the_settled_revision(db):
     scope, item, revision, client = await _settled(db, pull=dict(state="closed", merged=False, merged_at=None))
@@ -99,6 +104,7 @@ async def test_a_pr_closed_without_merge_escalates_and_leaves_the_settled_revisi
     assert revision.status == "completed" and revision.completed_at == SETTLED_AT
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_genuinely_inconsistent_item_logs_one_warning_not_one_per_poll(db, caplog, fresh_log_memory):
     scope, item, revision, client = await _settled(db, pull=dict(state="open", merged=False, merged_at=None))
@@ -111,6 +117,7 @@ async def test_a_genuinely_inconsistent_item_logs_one_warning_not_one_per_poll(d
     assert len(skips) == 1 and skips[0].levelno == logging.WARNING and str(item.id) in skips[0].getMessage()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_changed_inconsistent_state_logs_again(db, caplog, fresh_log_memory):
     scope, item, revision, client = await _settled(db, pull=dict(state="open", merged=False, merged_at=None))
@@ -126,6 +133,7 @@ async def test_a_changed_inconsistent_state_logs_again(db, caplog, fresh_log_mem
     assert len(_skips(caplog)) == 2
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["revision", "item"])
 async def test_a_change_during_the_awaited_pr_read_settles_nothing(twin, change):
@@ -171,6 +179,7 @@ async def _unchanged(db, item, revision):
             revision.completed_at)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_closed_response_cannot_escalate_an_attempt_that_replaced_the_settled_one_during_the_read(twin):
     db, maker = twin
@@ -189,6 +198,7 @@ async def test_a_closed_response_cannot_escalate_an_attempt_that_replaced_the_se
     assert (item.dispatch_nonce, item.dispatch_status, item.status_note) == ("new-attempt", "dispatched", "new attempt healthy")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_closed_response_for_another_pr_cannot_escalate_the_item(db):
     scope, item, revision, client = await _settled(db, pull=CLOSED)
@@ -198,6 +208,7 @@ async def test_a_closed_response_for_another_pr_cannot_escalate_the_item(db):
     assert await _unchanged(db, item, revision) == before and item.dispatch_status == "verifying"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_closed_pr_that_reads_open_on_the_second_read_escalates_nothing(db):
     scope, item, revision, client = await _settled(db, pull=CLOSED)
@@ -214,6 +225,7 @@ async def test_a_closed_pr_that_reads_open_on_the_second_read_escalates_nothing(
     assert len(calls) == 2 and await _unchanged(db, item, revision) == before
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pull", [OPEN, MERGED, CLOSED])
 @pytest.mark.parametrize("failing_read", [1, 2])
@@ -247,6 +259,7 @@ async def test_an_unreadable_pr_changes_nothing_and_logs_nothing_then_recovers_w
         assert after[1].startswith("Settled revision not promoted:")
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pull", [MERGED, CLOSED])
 async def test_a_foreign_or_malformed_first_response_is_contained_and_logged_once(db, caplog, fresh_log_memory, pull):
@@ -260,6 +273,7 @@ async def test_a_foreign_or_malformed_first_response_is_contained_and_logged_onc
     assert len([r for r in _quiet(caplog) if r.levelno == logging.WARNING]) == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_failing_settled_item_does_not_stop_the_other_items_of_the_poll(db, fresh_log_memory):
     scope, item, revision, client = await _settled(db, pull=MERGED)
@@ -281,6 +295,7 @@ async def test_a_failing_settled_item_does_not_stop_the_other_items_of_the_poll(
     assert 77 in seen, "the poll stopped at the failing settled item"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_settlement_event_and_time_survive_the_merge_and_a_repeat_poll(db):
     scope, item, revision, client = await _settled(db)
@@ -332,10 +347,20 @@ async def _with_healthy_second_item(db, scope, item, client):
     return other
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pull", [MERGED, CLOSED])
-@pytest.mark.parametrize("shape", SHAPES)
-async def test_a_malformed_real_client_response_is_contained_and_the_poll_goes_on(db, shape, pull):
+async def test_a_malformed_real_client_response_is_contained_and_the_poll_goes_on(pull):
+    for shape in SHAPES:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(service, "_logged_inconsistent", set())
+            async with _database() as db:
+                await _assert_a_malformed_real_client_response_is_contained_and_the_poll_goes_on(
+                    db, shape, pull,
+                )
+
+
+async def _assert_a_malformed_real_client_response_is_contained_and_the_poll_goes_on(db, shape, pull):
     from app.services.github_client import GithubClient
     scope, item, revision, client = await _settled(db, pull=pull)
     await _with_healthy_second_item(db, scope, item, client)
@@ -356,9 +381,17 @@ async def test_a_malformed_real_client_response_is_contained_and_the_poll_goes_o
     assert await _unchanged(db, item, revision) == before and item.dispatch_status == "verifying"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["base_repo_string", "head_string"])
-async def test_a_malformed_final_reread_of_the_merge_is_contained(db, shape):
+async def test_a_malformed_final_reread_of_the_merge_is_contained():
+    for shape in ('base_repo_string', 'head_string'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(service, "_logged_inconsistent", set())
+            async with _database() as db:
+                await _assert_a_malformed_final_reread_of_the_merge_is_contained(db, shape)
+
+
+async def _assert_a_malformed_final_reread_of_the_merge_is_contained(db, shape):
     scope, item, revision, client = await _settled(db)
     original, calls = client.get_pull, []
 
@@ -378,6 +411,7 @@ async def test_a_malformed_final_reread_of_the_merge_is_contained(db, shape):
     assert await _unchanged(db, item, revision) == before and item.dispatch_status == "verifying"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_implementation_error_inside_the_settled_path_is_not_swallowed(db, monkeypatch):
     scope, item, revision, client = await _settled(db)

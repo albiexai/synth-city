@@ -1,3 +1,4 @@
+import { DOC_PATHS, docsUrl } from "@/lib/constants";
 import { parseServerTime } from "@/lib/serverTime";
 import type { MetricSample, MetricsWindow } from "./auditApi";
 
@@ -5,7 +6,7 @@ import type { MetricSample, MetricsWindow } from "./auditApi";
 // format what the metrics read returns. They never change a value and never
 // turn an unknown value into zero.
 
-export const GUIDE_URL = "https://github.com/albiexai/synth-city/blob/master/docs/guide/factory-audit-and-metrics.md";
+export const GUIDE_URL = docsUrl(DOC_PATHS.factoryAudit);
 
 const DAY_MS = 24 * 3600 * 1000;
 

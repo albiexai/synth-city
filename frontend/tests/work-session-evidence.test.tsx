@@ -31,7 +31,7 @@ const details = () => screen.getByText('Technical details').closest('details') a
 beforeEach(() => { resetFactoryReads() })
 afterEach(() => { cleanup(); resetFactoryReads(); vi.unstubAllGlobals() })
 
-describe('the owner session on the Work page', () => {
+describe('the owner session on the Work page', () => { // invariant
   it('shows an online agent that has no verified pane as that, not as "unknown"', async () => {
     await open(withSession(detail.pending, { agent_status: status() }))
 

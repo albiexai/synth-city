@@ -112,6 +112,7 @@ async def _notices(maker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_open_question_is_recorded_once_and_escalated_to_the_supervisor(maker, team):
     from app.models.database import MailExternalActor
     from app.services.agent_team_supervisor_service import require_supervisor_thread, supervisor_inbox
@@ -136,6 +137,7 @@ async def test_an_open_question_is_recorded_once_and_escalated_to_the_supervisor
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_only_the_matching_generation_clears_the_wait(maker, team):
     first, second = _gen(), _gen(5000)
     await _post("open", first)
@@ -149,6 +151,7 @@ async def test_only_the_matching_generation_clears_the_wait(maker, team):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_clear_before_its_open_is_a_no_op_and_the_late_open_is_retained(maker, team):
     generation = _gen()
     await _post("clear", generation)
@@ -158,6 +161,7 @@ async def test_a_clear_before_its_open_is_a_no_op_and_the_late_open_is_retained(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_stale_clear_cannot_erase_a_newer_wait_across_workers(maker, team):
     old, new = _gen(), _gen(5000)
     await _post("open", old)
@@ -175,6 +179,7 @@ async def test_a_stale_clear_cannot_erase_a_newer_wait_across_workers(maker, tea
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["gate", "no_pane", "other_pane", "session_closed", "slot_disabled", "generation"])
+@pytest.mark.invariant
 async def test_unverified_or_stale_identity_records_nothing(maker, team, change):
     from sqlalchemy import update
     from app.models.database import AgentTeamSlot, MailAgentSession
@@ -202,6 +207,7 @@ async def test_unverified_or_stale_identity_records_nothing(maker, team, change)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_payload_cannot_choose_a_slot(maker, team):
     await _post("open", _gen(), team_slot_id=999999, team_preset_id=999999)
     notices = await _notices(maker)
@@ -236,6 +242,7 @@ async def test_an_unsupervised_team_notifies_the_current_leader(maker, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_delayed_older_open_never_replaces_a_newer_wait(maker, team):
     old, new = _gen(), _gen(5000)
     await _post("open", new)
@@ -247,6 +254,7 @@ async def test_a_delayed_older_open_never_replaces_a_newer_wait(maker, team):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_equal_generation_collision_is_retained_not_cleared(maker, team):
     # Two plugin processes for the same pane can pick the same millisecond. Ordering cannot be
     # proved, so the wait is kept: the old process's clear must not erase the new one's wait.
@@ -272,6 +280,7 @@ async def _record(maker, state, generation):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("schedule", ["clear_first", "open_first"])
+@pytest.mark.invariant
 async def test_forced_worker_schedules_never_lose_the_newer_wait(maker, team, schedule):
     old, new = _gen(), _gen(5000)
     await _record(maker, "open", old)
@@ -288,6 +297,7 @@ async def test_forced_worker_schedules_never_lose_the_newer_wait(maker, team, sc
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_backend_restart_keeps_the_wait_and_its_generation(maker, team, tmp_path):
     generation = _gen()
     await _record(maker, "open", generation)
@@ -302,6 +312,7 @@ async def test_a_backend_restart_keeps_the_wait_and_its_generation(maker, team, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_generation_round_trips_exactly_and_started_at_is_server_time(maker, team):
     from datetime import datetime, timedelta
     generation = _gen(-3_600_000)  # the plugin's clock reads one hour behind
@@ -317,6 +328,7 @@ async def test_the_generation_round_trips_exactly_and_started_at_is_server_time(
 
 
 @pytest.mark.parametrize("value", [True, False, 1.5, "1700000000000", None, 0, -5, float("inf"), 10**20])
+@pytest.mark.invariant
 def test_only_a_bounded_integer_millisecond_generation_is_accepted(value):
     from app.services import opencode_input_wait
     now = opencode_input_wait.datetime.utcnow()
@@ -325,6 +337,7 @@ def test_only_a_bounded_integer_millisecond_generation_is_accepted(value):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["closed_at", "retired", "replaced_member", "rebound_pane"])
+@pytest.mark.invariant
 async def test_closed_retired_replaced_or_rebound_identity_records_nothing(maker, team, change):
     from datetime import datetime
     from sqlalchemy import update
@@ -352,6 +365,7 @@ async def test_closed_retired_replaced_or_rebound_identity_records_nothing(maker
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_replayed_clear_after_a_new_wait_with_the_same_generation_keeps_it(maker, team):
     # V1 counterexample: open A(T), clear A(T), open B(T), delayed duplicate clear A(T).
     generation = _gen()
@@ -371,6 +385,7 @@ async def _set(maker, team, **values):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_equal_generation_marks_the_wait_uncertain_and_keeps_it(maker, team):
     generation = _gen()
     assert await _record(maker, "open", generation) is True
@@ -383,6 +398,7 @@ async def test_an_equal_generation_marks_the_wait_uncertain_and_keeps_it(maker, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_older_open_after_a_clear_starts_an_uncertain_wait(maker, team):
     old, new = _gen(), _gen(5000)
     await _record(maker, "open", new)
@@ -399,6 +415,7 @@ async def test_an_older_open_after_a_clear_starts_an_uncertain_wait(maker, team)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_older_open_during_a_wait_is_a_no_op(maker, team):
     old, new = _gen(), _gen(5000)
     await _record(maker, "open", new)
@@ -408,6 +425,7 @@ async def test_an_older_open_during_a_wait_is_a_no_op(maker, team):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_duplicate_clear_is_a_no_op_and_keeps_the_fence(maker, team):
     generation = _gen()
     await _record(maker, "open", generation)
@@ -421,6 +439,7 @@ async def test_a_duplicate_clear_is_a_no_op_and_keeps_the_fence(maker, team):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("uncertain", [None, False])
+@pytest.mark.invariant
 async def test_a_legacy_wait_without_a_generation_gives_no_clear_authority(maker, team, uncertain):
     from datetime import datetime
     generation = _gen()
@@ -431,6 +450,7 @@ async def test_a_legacy_wait_without_a_generation_gives_no_clear_authority(maker
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_uncertainty_survives_a_newer_open_and_a_backend_restart(maker, team, tmp_path):
     generation, newer = _gen(), _gen(5000)
     await _record(maker, "open", generation)
@@ -449,6 +469,7 @@ async def test_uncertainty_survives_a_newer_open_and_a_backend_restart(maker, te
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_one_notice_per_continuous_wait(maker, team):
     first = _gen()
     await _record(maker, "open", first)
@@ -464,6 +485,7 @@ async def test_one_notice_per_continuous_wait(maker, team):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["closed_at", "retired", "replaced_member", "rebound_pane"])
+@pytest.mark.invariant
 async def test_a_clear_after_an_authority_change_is_a_no_op(maker, team, change):
     from datetime import datetime
     from sqlalchemy import update
@@ -494,6 +516,7 @@ async def test_a_clear_after_an_authority_change_is_a_no_op(maker, team, change)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["clear", "question"])
+@pytest.mark.invariant
 async def test_the_native_wait_recorder_leaves_the_opencode_fence_alone(maker, team, reason):
     from datetime import datetime
     from app.services import agent_activity_service

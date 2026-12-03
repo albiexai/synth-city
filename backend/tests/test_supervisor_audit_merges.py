@@ -67,8 +67,7 @@ class GitHub:
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(value))
 
 
-@pytest.fixture
-def evidence(tmp_path):
+def _audit_evidence(tmp_path):
     path = tmp_path / "evidence #1.sqlite"
     with sqlite3.connect(path) as db:
         db.executescript("""
@@ -91,6 +90,11 @@ def evidence(tmp_path):
     return path
 
 
+@pytest.fixture
+def evidence(tmp_path):
+    return _audit_evidence(tmp_path)
+
+
 def change(path, sql):
     with sqlite3.connect(path) as db:
         db.execute(sql)
@@ -105,6 +109,7 @@ def run(path, github, *args):
     return result, out.getvalue(), err.getvalue()
 
 
+@pytest.mark.invariant
 def test_accepted_merge_is_a_get_only_read_of_readonly_db(evidence, monkeypatch):
     connect = sqlite3.connect
 
@@ -121,34 +126,51 @@ def test_accepted_merge_is_a_get_only_read_of_readonly_db(evidence, monkeypatch)
     assert not gh.writes and evidence.read_bytes() == before
 
 
-@pytest.mark.parametrize("sql", [
-    "DELETE FROM github_head_reviews",
-    "UPDATE github_head_reviews SET head_sha = 'some other head'",
-    "UPDATE github_head_reviews SET status = 'superseded'",
-    "UPDATE github_head_reviews SET verdict = 'changes_required'",
-    "UPDATE github_head_reviews SET dispatch_nonce = 'previous-attempt'",
-    "UPDATE github_head_reviews SET pr_number = 99",
-    "UPDATE github_work_items SET scope_id = 99",
-    "UPDATE agent_team_slots SET role = 'builder'",
-    "UPDATE agent_team_slots SET enabled = 0",
-    "UPDATE agent_team_slots SET preset_id = 99",
-    "UPDATE mail_team_members SET team_preset_id = 99",
-    "UPDATE github_work_items SET owner_slot_id = 23",
-    "UPDATE agent_team_presets SET leader_slot_id = 23",
-    "INSERT INTO mail_team_members VALUES (5, 2, 23, '2026-11-27')",
-    "INSERT INTO github_head_reviews SELECT 2, work_item_id, dispatch_nonce, pr_number, head_sha, status, "
-    "'changes_required', reviewer_member_id FROM github_head_reviews",
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'DELETE FROM github_head_reviews',
+        "UPDATE github_head_reviews SET status = 'superseded'",
+    ), id="active-review"),
+    pytest.param(("UPDATE github_head_reviews SET head_sha = 'some other head'",), id="head"),
+    pytest.param((
+        "UPDATE github_head_reviews SET verdict = 'changes_required'",
+        "INSERT INTO github_head_reviews SELECT 2, work_item_id, dispatch_nonce, pr_number, head_sha, status, 'changes_required', reviewer_member_id FROM github_head_reviews",
+    ), id="verdict"),
+    pytest.param((
+        "UPDATE github_head_reviews SET dispatch_nonce = 'previous-attempt'",
+    ), id="attempt"),
+    pytest.param(('UPDATE github_head_reviews SET pr_number = 99',), id="pull"),
+    pytest.param(('UPDATE github_work_items SET scope_id = 99',), id="tracked-scope"),
+    pytest.param((
+        "UPDATE agent_team_slots SET role = 'builder'",
+        'UPDATE agent_team_slots SET enabled = 0',
+    ), id="verifier-role"),
+    pytest.param((
+        'UPDATE agent_team_slots SET preset_id = 99',
+        'UPDATE mail_team_members SET team_preset_id = 99',
+    ), id="verifier-team"),
+    pytest.param((
+        'UPDATE github_work_items SET owner_slot_id = 23',
+        'UPDATE agent_team_presets SET leader_slot_id = 23',
+    ), id="reviewer-independence"),
+    pytest.param((
+        "INSERT INTO mail_team_members VALUES (5, 2, 23, '2026-11-27')",
+    ), id="current-member"),
 ])
-def test_each_missing_condition_means_no_acceptance(evidence, sql):
-    change(evidence, sql)
-    code, out, err = run(evidence, GitHub(pull()))
-    assert code == 1 and "PR #1 merged without proven exact-head acceptance." in out and not err
+def test_each_missing_condition_means_no_acceptance(cases, tmp_path_factory):
+    for sql in cases:
+        evidence = _audit_evidence(tmp_path_factory.mktemp("merge-audit"))
+        change(evidence, sql)
+        code, out, err = run(evidence, GitHub(pull()))
+        assert code == 1 and "PR #1 merged without proven exact-head acceptance." in out and not err
 
 
 def open_pull(**changes):
     return pull(state="open", merged_at=None, labels=["keep-me"]) | changes
 
 
+@pytest.mark.invariant
 def test_explicit_restore_only_adds_the_configured_label(evidence):
     change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
     row = open_pull()
@@ -159,24 +181,42 @@ def test_explicit_restore_only_adds_the_configured_label(evidence):
     assert ("GET", "repos/o/r/pulls/1") in gh.reads
 
 
-@pytest.mark.parametrize("changes", [
-    {"head": "b" * 40}, {"draft": True}, {"state": "closed"}, {"number": 2},
-    {"base": "other"}, {"repo": "elsewhere/r"}, {"labels": ["review-hold"]},
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(({'head': 'b' * 40},), id="head"),
+    pytest.param(({'draft': True}, {'state': 'closed'}), id="open-and-ready"),
+    pytest.param((
+        {'number': 2},
+        {'base': 'other'},
+        {'repo': 'elsewhere/r'},
+    ), id="pull-identity"),
+    pytest.param(({'labels': ['review-hold']},), id="hold"),
 ])
-def test_restore_checks_the_current_pull_again(evidence, changes):
-    change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
-    gh = GitHub(open_pull(), current=open_pull(**changes))
-    assert run(evidence, gh, "--restore-hold")[0] != 0
-    assert gh.writes == [] and ("GET", "repos/o/r/pulls/1") in gh.reads
+def test_restore_checks_the_current_pull_again(cases, tmp_path_factory):
+    for changes in cases:
+        evidence = _audit_evidence(tmp_path_factory.mktemp("merge-audit"))
+        change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
+        gh = GitHub(open_pull(), current=open_pull(**changes))
+        assert run(evidence, gh, "--restore-hold")[0] != 0
+        assert gh.writes == [] and ("GET", "repos/o/r/pulls/1") in gh.reads
 
 
-@pytest.mark.parametrize("update", [
-    "UPDATE github_head_reviews SET status = 'active'",
-    "UPDATE team_github_scopes SET enabled = 0",
-    "UPDATE team_github_scopes SET preset_id = 99",
-    "DELETE FROM github_work_items",
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(("UPDATE github_head_reviews SET status = 'active'",), id="acceptance"),
+    pytest.param((
+        'UPDATE team_github_scopes SET enabled = 0',
+        'UPDATE team_github_scopes SET preset_id = 99',
+    ), id="scope"),
+    pytest.param(('DELETE FROM github_work_items',), id="work-item"),
 ])
-def test_evidence_changing_during_the_github_read_prevents_restoration(evidence, update):
+def test_evidence_changing_during_the_github_read_prevents_restoration(cases, tmp_path_factory):
+    for update in cases:
+        evidence = _audit_evidence(tmp_path_factory.mktemp("merge-audit"))
+        _check_evidence_changing_during_the_github_read_prevents_restoration(evidence, update)
+
+
+def _check_evidence_changing_during_the_github_read_prevents_restoration(evidence, update):
     change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
 
     def refresh():
@@ -187,6 +227,7 @@ def test_evidence_changing_during_the_github_read_prevents_restoration(evidence,
     assert run(evidence, gh, "--restore-hold")[0] == 1 and gh.writes == []
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("changes", [{"draft": True}, {"number": 2}, {"labels": ["review-hold"]}])
 def test_draft_untracked_or_already_held_pull_is_left_alone(evidence, changes):
     change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
@@ -195,6 +236,7 @@ def test_draft_untracked_or_already_held_pull_is_left_alone(evidence, changes):
     assert gh.writes == [] and gh.reads == [("GET", "repos/o/r/pulls")]
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("setting", ["review_hold_label = NULL", "enabled = 0"])
 def test_restore_needs_an_enabled_scope_with_a_configured_hold(evidence, setting):
     change(evidence, f"UPDATE team_github_scopes SET {setting}")
@@ -202,6 +244,7 @@ def test_restore_needs_an_enabled_scope_with_a_configured_hold(evidence, setting
     assert run(evidence, gh, "--restore-hold")[0] == 2 and not gh.writes
 
 
+@pytest.mark.invariant
 def test_complete_pagination_and_default_base_resolution(evidence, monkeypatch):
     change(evidence, "UPDATE team_github_scopes SET base_ref = 'origin/HEAD'")
     monkeypatch.setattr(audit, "PAGE_SIZE", 1)
@@ -211,6 +254,7 @@ def test_complete_pagination_and_default_base_resolution(evidence, monkeypatch):
     assert ("GET", "repos/o/r") in gh.reads
 
 
+@pytest.mark.invariant
 def test_incomplete_listing_stops_before_any_label_write(evidence, monkeypatch):
     change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
     monkeypatch.setattr(audit, "PAGE_SIZE", 1)
@@ -219,13 +263,16 @@ def test_incomplete_listing_stops_before_any_label_write(evidence, monkeypatch):
     assert run(evidence, gh, "--restore-hold")[0] == 2 and gh.writes == []
 
 
-@pytest.mark.parametrize("bad", [pull(head=TOKEN), {"body": TOKEN}, pull(merged_at=TOKEN)])
-def test_malformed_github_evidence_fails_without_echoing_data(evidence, bad):
-    gh = GitHub(bad)
-    code, out, err = run(evidence, gh, "--restore-hold")
-    assert code == 2 and not out and err.startswith("error: ") and gh.writes == []
+@pytest.mark.invariant
+def test_malformed_github_evidence_fails_without_echoing_data(tmp_path_factory):
+    for bad in (pull(head=TOKEN), {'body': TOKEN}, pull(merged_at=TOKEN)):
+        evidence = _audit_evidence(tmp_path_factory.mktemp("merge-audit"))
+        gh = GitHub(bad)
+        code, out, err = run(evidence, gh, "--restore-hold")
+        assert code == 2 and not out and err.startswith("error: ") and gh.writes == []
 
 
+@pytest.mark.invariant
 def test_github_failure_does_not_echo_command_output(evidence):
     def denied(command, **kwargs):
         raise subprocess.CalledProcessError(1, command, output=TOKEN, stderr=TOKEN)
@@ -234,6 +281,7 @@ def test_github_failure_does_not_echo_command_output(evidence):
 
 
 
+@pytest.mark.invariant
 def test_invalid_arguments_are_reported_without_echoing_them(evidence, capsys):
     code, out, err = run(evidence, GitHub(), f"--{TOKEN}")
     captured = capsys.readouterr()
@@ -241,6 +289,7 @@ def test_invalid_arguments_are_reported_without_echoing_them(evidence, capsys):
     assert not captured.out and not captured.err
 
 
+@pytest.mark.invariant
 def test_ambiguous_work_item_cannot_prove_acceptance_or_restore_hold(evidence):
     change(evidence, "INSERT INTO github_work_items VALUES (5, 1, 1, 21, 'other-attempt')")
     merged = GitHub(pull())
@@ -252,42 +301,58 @@ def test_ambiguous_work_item_cannot_prove_acceptance_or_restore_hold(evidence):
     assert open_.reads == [("GET", "repos/o/r/pulls")] and open_.writes == []
 
 
-@pytest.mark.parametrize("changes", [{}, {"base": "other"}, {"repo": "another/repo"}],
-                         ids=["duplicate", "wrong-base", "wrong-repository"])
-def test_invalid_listing_cannot_start_restoration(evidence, changes):
-    change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
-    row = open_pull()
-    gh = GitHub(row, open_pull(number=1 if not changes else 2, **changes), current=row)
-    code, out, err = run(evidence, gh, "--restore-hold")
-    assert code == 2 and not out and "listing" in err and gh.writes == []
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param(({},), id="duplicate"),
+    pytest.param(({'base': 'other'}, {'repo': 'another/repo'}), id="pull-identity"),
+])
+def test_invalid_listing_cannot_start_restoration(cases, tmp_path_factory):
+    for changes in cases:
+        evidence = _audit_evidence(tmp_path_factory.mktemp("merge-audit"))
+        change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
+        row = open_pull()
+        gh = GitHub(row, open_pull(number=1 if not changes else 2, **changes), current=row)
+        code, out, err = run(evidence, gh, "--restore-hold")
+        assert code == 2 and not out and "listing" in err and gh.writes == []
 
 
-@pytest.mark.parametrize("setting", ["repo_owner = 'o/other'", "repo_name = 'r?query'", "repo_name = '..'"])
-def test_invalid_repository_is_rejected_before_github_access(evidence, setting):
-    change(evidence, f"UPDATE team_github_scopes SET {setting}")
-    gh = GitHub()
-    code, out, err = run(evidence, gh, "--restore-hold")
-    assert code == 2 and not out and "valid GitHub repository" in err and gh.reads == []
+@pytest.mark.invariant
+def test_invalid_repository_is_rejected_before_github_access(tmp_path_factory):
+    for setting in (
+        "repo_owner = 'o/other'",
+        "repo_name = 'r?query'",
+        "repo_name = '..'",
+    ):
+        evidence = _audit_evidence(tmp_path_factory.mktemp("merge-audit"))
+        change(evidence, f"UPDATE team_github_scopes SET {setting}")
+        gh = GitHub()
+        code, out, err = run(evidence, gh, "--restore-hold")
+        assert code == 2 and not out and "valid GitHub repository" in err and gh.reads == []
 
 
-@pytest.mark.parametrize("base", ["HEAD", "refs/heads/main"])
-def test_invalid_base_is_rejected_before_listing(evidence, base):
-    change(evidence, f"UPDATE team_github_scopes SET base_ref = '{base}'")
-    gh = GitHub()
-    code, out, err = run(evidence, gh, "--restore-hold")
-    assert code == 2 and not out and "valid GitHub base branch" in err and gh.reads == []
+@pytest.mark.invariant
+def test_invalid_base_is_rejected_before_listing(tmp_path_factory):
+    for base in ('HEAD', 'refs/heads/main'):
+        evidence = _audit_evidence(tmp_path_factory.mktemp("merge-audit"))
+        change(evidence, f"UPDATE team_github_scopes SET base_ref = '{base}'")
+        gh = GitHub()
+        code, out, err = run(evidence, gh, "--restore-hold")
+        assert code == 2 and not out and "valid GitHub base branch" in err and gh.reads == []
 
 
-@pytest.mark.parametrize("labels", [["keep-me"], ["review-hold", None], {"review-hold": True}])
-def test_unconfirmed_label_add_reports_an_error(evidence, labels):
-    change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
-    row = open_pull()
-    gh = GitHub(row, current=row, added_labels=labels)
-    code, out, err = run(evidence, gh, "--restore-hold")
-    assert code == 2 and "hold restored" not in out and "did not confirm" in err
-    assert gh.writes == [("repos/o/r/issues/1/labels", {"labels": ["review-hold"]})]
+@pytest.mark.invariant
+def test_unconfirmed_label_add_reports_an_error(tmp_path_factory):
+    for labels in (['keep-me'], ['review-hold', None], {'review-hold': True}):
+        evidence = _audit_evidence(tmp_path_factory.mktemp("merge-audit"))
+        change(evidence, "UPDATE github_head_reviews SET status = 'superseded'")
+        row = open_pull()
+        gh = GitHub(row, current=row, added_labels=labels)
+        code, out, err = run(evidence, gh, "--restore-hold")
+        assert code == 2 and "hold restored" not in out and "did not confirm" in err
+        assert gh.writes == [("repos/o/r/issues/1/labels", {"labels": ["review-hold"]})]
 
 
+@pytest.mark.invariant
 def test_oversized_response_is_rejected_before_audit(evidence, monkeypatch):
     row = pull()
     monkeypatch.setattr(audit.common, "MAX_BYTES", len(json.dumps([row])) - 1)
@@ -296,14 +361,16 @@ def test_oversized_response_is_rejected_before_audit(evidence, monkeypatch):
     assert code == 2 and not out and "response is too large" in err and gh.writes == []
 
 
-@pytest.mark.parametrize("metadata", [{}, {"default_branch": None}, {"default_branch": 42}, BASE])
-def test_missing_default_base_is_rejected_before_listing(evidence, metadata):
-    change(evidence, "UPDATE team_github_scopes SET base_ref = 'origin/HEAD'")
-    gh = GitHub()
-    gh.repository = metadata
-    code, out, err = run(evidence, gh, "--restore-hold")
-    assert code == 2 and not out and "valid GitHub base branch" in err
-    assert gh.reads == [("GET", "repos/o/r")] and gh.writes == []
+@pytest.mark.invariant
+def test_missing_default_base_is_rejected_before_listing(tmp_path_factory):
+    for metadata in ({}, {'default_branch': None}, {'default_branch': 42}, BASE):
+        evidence = _audit_evidence(tmp_path_factory.mktemp("merge-audit"))
+        change(evidence, "UPDATE team_github_scopes SET base_ref = 'origin/HEAD'")
+        gh = GitHub()
+        gh.repository = metadata
+        code, out, err = run(evidence, gh, "--restore-hold")
+        assert code == 2 and not out and "valid GitHub base branch" in err
+        assert gh.reads == [("GET", "repos/o/r")] and gh.writes == []
 
 
 def test_label_confirmation_accepts_the_github_label_casing(evidence):

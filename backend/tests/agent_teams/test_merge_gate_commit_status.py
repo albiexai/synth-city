@@ -15,7 +15,7 @@ from app.services import github_head_acceptance_service as acceptance
 from app.services.github_approval_service import github_approval_service
 from app.services.github_verification_service import github_verification_service as service
 from tests.agent_teams.test_github_verification_service import (  # noqa: F401  (fixtures and helpers shared)
-    _HoldClient, _item, _scope, db,
+    _HoldClient, _item, _scope, _database, db,
 )
 from tests.agent_teams.test_settled_revision_promotion import settled_case
 from tests.agent_teams.test_superseded_revision_promotion import superseded_case
@@ -57,18 +57,22 @@ async def _case(db, monkeypatch, path):
 PATHS = ["ordinary", "settled", "superseded"]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["failure", "error"])
 @pytest.mark.parametrize("path", PATHS)
-async def test_a_failed_commit_status_is_refused_on_every_merge_path_and_named(db, monkeypatch, path, state):
-    case = await _case(db, monkeypatch, path)
-    case.client.combined_status = _status(state)
-    for _ in range(2):
-        await case.tick()
-    assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
-    assert "commit status failed" in case.item.status_note and CONTEXT in case.item.status_note
+async def test_a_failed_commit_status_is_refused_on_every_merge_path_and_named(path):
+    for state in ('failure', 'error'):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _database() as db:
+                case = await _case(db, monkeypatch, path)
+                case.client.combined_status = _status(state)
+                for _ in range(2):
+                    await case.tick()
+                assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
+                assert "commit status failed" in case.item.status_note and CONTEXT in case.item.status_note
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", PATHS)
 async def test_a_pending_commit_status_is_waited_for_on_every_merge_path(db, monkeypatch, path):
@@ -79,6 +83,7 @@ async def test_a_pending_commit_status_is_waited_for_on_every_merge_path(db, mon
     assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", PATHS)
 async def test_a_successful_commit_status_merges_on_every_merge_path(db, monkeypatch, path):
@@ -89,6 +94,7 @@ async def test_a_successful_commit_status_merges_on_every_merge_path(db, monkeyp
     assert case.item.dispatch_status == "merged" and case.client.merge_calls == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "named"), [
     ({"state": "failure", "statuses": []}, "failed commit status contexts"),  # failed, with no context listed
@@ -113,6 +119,7 @@ def _script(client, successes):
     return reads
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("path", "successes"), [("ordinary", 1), ("settled", 2), ("superseded", 2)])
 async def test_a_status_that_turns_pending_before_the_final_green_read_is_not_merged(db, monkeypatch, path, successes):

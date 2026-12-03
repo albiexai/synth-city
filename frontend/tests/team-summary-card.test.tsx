@@ -4,12 +4,13 @@ import { act, cleanup, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TeamSummaryCard } from '../src/features/agent-teams/TeamSummaryCard'
 import { AgentTeamsPage } from '../src/features/agent-teams/AgentTeamsPage'
-import { OverviewPage } from '../src/features/factory/pages/OverviewPage'
 import { fetchAgentTeamPresets } from '../src/features/agent-teams/api'
 import { resetFactoryReads } from '../src/features/factory/reads'
 import type { AgentTeamPreset, AgentTeamSummary } from '../src/types/agentTeams'
-import overview from './fixtures/factory/v1-p04/overview.json'
 import { fixtureFetch, jsonResponse, renderRoute, settle } from './helpers/factory'
+
+// Format any thrown value, including a string or null, so a collect-all handler cannot throw itself.
+const describeError = (error: unknown) => (error instanceof Error ? error.message : String(error)).split('\n')[0]
 
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/features/agent-teams/api')>()
@@ -138,46 +139,51 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('team summary card', () => {
+describe('team summary card', () => { // invariant
   const find = (card: HTMLElement, text: string | RegExp) =>
     typeof text === 'string' ? within(card).getByText(text, { exact: false }) : within(card).getByText(text)
-  for (const { name, data, expects } of cases) {
-    describe(name, () => {
-      it('renders on the Overview', async () => {
-        fixtureFetch((path, query) => {
-          if (path === 'agent-teams/presets') return jsonResponse({ presets: [preset] })
-          if (path === 'agent-teams/presets/1/summary') return jsonResponse(data)
-          if (path === 'factory/overview') return jsonResponse(overview.normal.response)
-          if (path === 'factory/repositories' && query.get('limit') === '100') return jsonResponse({ repositories: [] })
-          return jsonResponse({ items: [], rows: [], total: 0, has_more: false, generated_at: stamp })
-        })
-        renderRoute(<OverviewPage />, '/', '/')
-        await settle()
-        await settle()
-        const card = screen.getByRole('region', { name: 'Team summary: Release crew' })
-        expect(within(card).getByRole('link', { name: 'Release crew' })).toHaveAttribute('href', '/teams/1')
-        for (const text of expects) expect(find(card, text)).toBeInTheDocument()
-        expect(within(card).getByRole('link', { name: '#490' })).toHaveAttribute('href', ISSUE)
-        expect(within(card).getByText('None, not required.')).toBeInTheDocument()
-      })
+  type Scenario = (typeof cases)[number]
+  async function showsOnTheTeamPage({ data, expects }: Scenario) {
+    vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [preset] })
+    fixtureFetch((path) => path === 'agent-teams/presets/1/summary'
+      ? jsonResponse(data) : jsonResponse({ detail: 'x' }, 404))
+    render(
+      <MemoryRouter initialEntries={['/teams/1']}>
+        <Routes><Route path="/teams/:teamId" element={<AgentTeamsPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    const card = await screen.findByRole('region', { name: 'Team summary' })
+    await settle()
+    for (const text of expects) expect(find(card, text)).toBeInTheDocument()
+    // The name is in the form already, so the card does not repeat it.
+    expect(within(card).queryByRole('heading')).not.toBeInTheDocument()
+  }
+  // Every row runs and every failing row is named, so an early failure cannot hide a later one.
+  async function collectAll(rows: Scenario[], run: (row: Scenario) => Promise<void>) {
+    const failures: string[] = []
+    for (const row of rows) {
+      try {
+        await run(row)
+      } catch (error) {
+        failures.push(`${row.name}: ${describeError(error)}`)
+      } finally {
+        cleanup()
+        resetFactoryReads()
+      }
+    }
+    expect(failures).toEqual([])
+  }
 
-      it('renders at the top of the team page', async () => {
-        vi.mocked(fetchAgentTeamPresets).mockResolvedValue({ presets: [preset] })
-        fixtureFetch((path) => path === 'agent-teams/presets/1/summary'
-          ? jsonResponse(data) : jsonResponse({ detail: 'x' }, 404))
-        render(
-          <MemoryRouter initialEntries={['/teams/1']}>
-            <Routes><Route path="/teams/:teamId" element={<AgentTeamsPage />} /></Routes>
-          </MemoryRouter>,
-        )
-        const card = await screen.findByRole('region', { name: 'Team summary' })
-        await settle()
-        for (const text of expects) expect(find(card, text)).toBeInTheDocument()
-        // The name is in the form already, so the card does not repeat it.
-        expect(within(card).queryByRole('heading')).not.toBeInTheDocument()
-      })
+  // Unknown, incomplete, truncation, present, absent and HOLD scenarios: one test on the team page. The Overview shows team rows, not cards (#1647 part 3b).
+  const sharedMode = ['a team with no semantic progress', 'a team with an unanswered request']
+  for (const scenario of cases.filter((row) => !sharedMode.includes(row.name))) {
+    describe(scenario.name, () => { // invariant
+      it('renders at the top of the team page', () => showsOnTheTeamPage(scenario))
     })
   }
+  // Two scenarios of one mode share a collect-all test.
+  const looped = cases.filter((row) => sharedMode.includes(row.name))
+  it('renders no semantic progress and an unanswered request at the top of the team page', () => collectAll(looped, showsOnTheTeamPage))
 
   it('shows Unknown when the server says unknown, and never an estimate', async () => {
     fixtureFetch(() => jsonResponse(summary({
@@ -229,19 +235,37 @@ describe('team summary card', () => {
 })
 
 
-it.each(['example/repo', `example/${'r'.repeat(80)}`])('shows the complete observed queue for repository %s without promising a launch', (repository) => {
-  const data = summary({ campaign: {
-    backlog_state: 'backlog unavailable', done_count: 0, latest_done: [],
-    under_way_count: 0, under_way: [], queued_count: 0, queued: [],
-    dispatch_order: [
-      { title: 'Priority work', scope_id: 1, repository, issue_number: 789, priority: 1, dispatch_position: 1 },
-      { title: 'Oldest fallback', scope_id: 1, repository, issue_number: 788, priority: null, dispatch_position: 2 },
-    ], not_started_count: null, not_started_groups: [], decisions_ahead: [],
-  } })
+it('shows the complete observed queue for each repository name without promising a launch', () => { // invariant
+  // Both names run, and every failing name is reported, so the long name cannot hide the short one.
+  const failures: string[] = []
+  for (const repository of ['example/repo', `example/${'r'.repeat(80)}`]) {
+    try {
+      const data = summary({ campaign: {
+        backlog_state: 'backlog unavailable', done_count: 0, latest_done: [],
+        under_way_count: 0, under_way: [], queued_count: 0, queued: [],
+        dispatch_order: [
+          { title: 'Priority work', scope_id: 1, repository, issue_number: 789, priority: 1, dispatch_position: 1 },
+          { title: 'Oldest fallback', scope_id: 1, repository, issue_number: 788, priority: null, dispatch_position: 2 },
+        ], not_started_count: null, not_started_groups: [], decisions_ahead: [],
+      } })
+      render(<MemoryRouter><CampaignProgress presets={[preset]} summaries={[data]} /></MemoryRouter>)
+      expect(screen.getByText(`Dispatch order in ${repository}: 1 · #789 · priority 1`)).toBeInTheDocument()
+      expect(screen.getByText(`Dispatch order in ${repository}: 2 · #788 · oldest first`)).toBeInTheDocument()
+      expect(screen.getByText(/Last-polled order per repository/)).toHaveTextContent(/routing and capacity gates/)
+      const texts = screen.getByRole('article').textContent!
+      expect(texts.indexOf('Priority work')).toBeLessThan(texts.indexOf('Oldest fallback'))
+    } catch (error) {
+      failures.push(`${repository}: ${describeError(error)}`)
+    } finally {
+      cleanup()
+    }
+  }
+  expect(failures).toEqual([])
+})
+
+// #1647 part 3b: the Teams page row keeps its link to the team's finished campaigns, built by the same component as the Overview's.
+it('keeps the link to the finished campaigns on the Teams page row', () => {
+  const data = summary({ campaign: { ...noWork.campaign!, campaign_status: 'finished', finished_campaign_count: 2 } })
   render(<MemoryRouter><CampaignProgress presets={[preset]} summaries={[data]} /></MemoryRouter>)
-  expect(screen.getByText(`Dispatch order in ${repository}: 1 · #789 · priority 1`)).toBeInTheDocument()
-  expect(screen.getByText(`Dispatch order in ${repository}: 2 · #788 · oldest first`)).toBeInTheDocument()
-  expect(screen.getByText(/Last-polled order per repository/)).toHaveTextContent(/routing and capacity gates/)
-  const texts = screen.getByRole('article').textContent!
-  expect(texts.indexOf('Priority work')).toBeLessThan(texts.indexOf('Oldest fallback'))
+  expect(screen.getByRole('link', { name: '2 finished campaigns ›' })).toHaveAttribute('href', '/work?team_id=1&category=finished')
 })

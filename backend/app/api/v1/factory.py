@@ -1,23 +1,26 @@
 """Local observational delivery reads; legacy protected remedies stay separate."""
 import asyncio
+import re
 import subprocess
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.database import get_db
-from app.api.v1.deps import operator_audit_actor, operator_write_context, require_operator
+from app.api.v1.deps import factory_read_visibility, operator_audit_actor, operator_write_context, require_operator
 from app.config import settings
 from app.models import factory_schemas as wire
 from app.models.database import Campaign
+from app.models.repository_test_suites import RepositoryTestSuite, TestDetector
 from app.models.schemas import (
     FactoryReviewAcceptanceDeclaration, SetupPreflightRequest, SetupPreflightResponse,
     SetupPreflightCheck,
@@ -32,6 +35,7 @@ from app.services import factory_campaign_list_service as campaign_list_service
 from app.services import factory_projection_service as projections
 from app.services import milestone_state_service
 from app.services.retro_bottleneck_service import CampaignBottleneckResponse
+from app.services.shared_read_cache import shared_read_cache
 from app.utils.repo_utils import is_primary_github_checkout
 
 
@@ -77,6 +81,55 @@ def _github_rate_limited(exc: httpx.HTTPStatusError) -> bool:
     message = body.get("message", "") if isinstance(body, dict) else ""
     message = message.casefold() if isinstance(message, str) else ""
     return "rate limit" in message or "secondary rate" in message
+
+
+_FRAMEWORK_SIGNALS: tuple[tuple[str, TestDetector], ...] = (
+    (r"\bpytest\b", "pytest"), (r"\bunittest\b", "unittest"),
+    (r"\bplaywright\b", "playwright"), (r"\b(?:jest|vitest|mocha)\b", "javascript"),
+    (r"\b(?:gtest|google[ -]test)\b", "google_test"), (r"\bcatch2\b", "catch2"),
+    (r"\bgo test\b", "go"), (r"\bcargo test\b", "rust"),
+    (r"\bjunit\b", "junit"), (r"\bxunit\b", "xunit"),
+)
+_LANGUAGE_SIGNALS: dict[str, TestDetector] = {
+    "python": "pytest", "javascript": "javascript", "typescript": "javascript",
+    "go": "go", "rust": "rust", "java": "junit",
+}
+_SOURCE_GLOBS: dict[TestDetector, list[str]] = {
+    "pytest": ["**/test_*.py", "**/*_test.py"], "unittest": ["**/test_*.py"],
+    "javascript": ["**/*.test.*", "**/*.spec.*"], "playwright": ["**/*.spec.*"],
+    "google_test": ["**/*test*.cc", "**/*test*.cpp"], "catch2": ["**/*test*.cpp"],
+    "go": ["**/*_test.go"], "rust": ["**/*.rs"], "junit": ["**/*Test.java"],
+    "xunit": ["**/*Tests.cs"],
+}
+
+
+def _test_suite_suggestions(
+    jobs: list[tuple[str, str]], language: str,
+) -> list[RepositoryTestSuite]:
+    suggestions: list[RepositoryTestSuite] = []
+    observed: set[tuple[str, str]] = set()
+    for workflow, job in jobs:
+        workflow, job = workflow.strip(), job.strip()
+        key = workflow, job
+        if key in observed or not (1 <= len(workflow) <= 255 and 1 <= len(job) <= 255):
+            continue
+        observed.add(key)
+        detector = next((
+            name for pattern, name in _FRAMEWORK_SIGNALS if re.search(pattern, job, re.IGNORECASE)
+        ), None)
+        if detector is None and not re.search(r"\b(?:tests?|testing|ctest|specs?|e2e|end.to.end)\b", job, re.IGNORECASE):
+            continue
+        if detector is None:
+            detector = next((
+                name for pattern, name in _FRAMEWORK_SIGNALS if re.search(pattern, workflow, re.IGNORECASE)
+            ), _LANGUAGE_SIGNALS.get(language.casefold()))
+        suggestions.append(RepositoryTestSuite(
+            name=job, workflow=workflow, job=job, detector=detector,
+            source_globs=_SOURCE_GLOBS.get(detector, []) if detector else [],
+        ))
+        if len(suggestions) == 12:
+            break
+    return suggestions
 
 
 @router.post("/setup-preflight", response_model=SetupPreflightResponse)
@@ -299,6 +352,20 @@ async def setup_preflight(
         "Apply the documented backend restart when settings change, then repeat this check.",
         "Create missing labels on GitHub, then repeat this check.",
     ]
+    suggestions: list[RepositoryTestSuite] = []
+    if request.include_suite_suggestions and repository_info and checks["base_branch"].status == "ready":
+        branch = (repository_info.get("default_branch") if request.base_ref == "origin/HEAD"
+                  else request.base_ref.removeprefix("origin/"))
+        if isinstance(branch, str) and branch:
+            try:
+                jobs = await asyncio.wait_for(
+                    github_client.sample_workflow_jobs(request.repo_owner, request.repo_name, branch),
+                    timeout=4.0,
+                )
+            except (TimeoutError, httpx.HTTPError, GithubClientResponseError):
+                jobs = []
+            language = repository_info.get("language")
+            suggestions = _test_suite_suggestions(jobs, language if isinstance(language, str) else "")
     return SetupPreflightResponse(
         status=status,
         observed_at=checked_at,
@@ -306,15 +373,22 @@ async def setup_preflight(
         checks=checks,
         configuration_presence=configuration_presence,
         host_guidance=host_guidance,
+        test_suite_suggestions=suggestions,
     )
 
 
-async def read_snapshot(db: AsyncSession = Depends(get_db)):
+@asynccontextmanager
+async def _read_snapshot(db: AsyncSession):
     # sqlite3's legacy mode does not begin on SELECT. Establish a real read
     # snapshot before counts/records/authority reads; never acquire a writer.
     if db.get_bind().dialect.name == "sqlite" and not db.in_transaction():
         await db.execute(text("BEGIN"))
     with db.no_autoflush:
+        yield db
+
+
+async def read_snapshot(db: AsyncSession = Depends(get_db)):
+    async with _read_snapshot(db):
         yield db
 
 
@@ -328,31 +402,58 @@ def filters(
 
 def work_filters(
     selected: wire.FactoryFilters = Depends(filters),
-    category: str = Query("all", pattern="^(all|open|queued|active|review|attention|finished|unknown)$"),
+    category: str = Query("all", pattern="^(all|open|queued|active|review|attention|split|waiting|finished|unknown)$"),
     owner_slot_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    issue_number: int | None = Query(None, ge=1, le=2**63 - 1),
+    sort: str = Query("updated", pattern="^(updated|status|priority)$"),
 ):
-    return wire.WorkFilters(**selected.model_dump(), category=category, owner_slot_id=owner_slot_id)
+    return wire.WorkFilters(**selected.model_dump(), category=category, owner_slot_id=owner_slot_id,
+                            issue_number=issue_number, sort=sort)
+
+
+async def _shared_projection(request, db, visibility, query, model, load, *, retain=None):
+    async def load_snapshot():
+        # Cache hits, denied requests and single-flight waiters do not hold a
+        # read transaction. The producer owns its snapshot after admission.
+        sessions = async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)
+        async with sessions() as snapshot, _read_snapshot(snapshot):
+            return await load(snapshot)
+
+    return await shared_read_cache.response(
+        database=db.get_bind(), visibility=visibility, query=query,
+        condition=",".join(request.headers.getlist("if-none-match")), model=model, load=load_snapshot, retain=retain,
+        remote_address=request.client.host if request.client else "",
+    )
 
 
 @router.get("/overview", response_model=wire.OverviewResponse)
-async def overview(selected: wire.FactoryFilters = Depends(filters), db=Depends(read_snapshot)):
-    return await projections.overview(db, selected)
+async def overview(request: Request, selected: wire.FactoryFilters = Depends(filters), db=Depends(get_db),
+                   visibility: tuple = Depends(factory_read_visibility)):
+    return await _shared_projection(request, db, visibility, ("overview", *selected.model_dump().values()),
+                                    wire.OverviewResponse, lambda snapshot: projections.overview(snapshot, selected))
 
 
 @router.get("/work-items", response_model=wire.WorkListResponse)
 async def work_items(
+    request: Request,
     selected: wire.WorkFilters = Depends(work_filters),
     limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None),
-    db=Depends(read_snapshot),
+    db=Depends(get_db), visibility: tuple = Depends(factory_read_visibility),
 ):
-    return await projections.work_list(db, selected, limit, cursor)
+    # Key by field name: model_dump() omits unset optional filters, so positional values alone would
+    # give owner_slot_id=N and issue_number=N the same shared-read key.
+    query = ("work-list", tuple(selected.model_dump().items()), limit, cursor)
+    return await _shared_projection(request, db, visibility, query, wire.WorkListResponse,
+                                    lambda snapshot: projections.work_list(snapshot, selected, limit, cursor))
 
 
 @router.get("/work-items/{item_id}", response_model=wire.WorkDetailResponse)
-async def work_item(item_id: int, db=Depends(read_snapshot)):
+async def work_item(item_id: int, request: Request, db=Depends(get_db),
+                    visibility: tuple = Depends(factory_read_visibility)):
     if not 0 < item_id < 2**63:
         raise projections.FactoryReadError("invalid_filter", 422)
-    return await projections.work_detail(db, item_id)
+    return await _shared_projection(request, db, visibility, ("work-detail", item_id), wire.WorkDetailResponse,
+                                    lambda snapshot: projections.work_detail(snapshot, item_id))
 
 
 @router.get("/milestone-states", response_model=wire.MilestoneStatesResponse)
@@ -377,15 +478,24 @@ async def repositories(
 
 @router.get("/campaigns", response_model=campaign_list_service.CampaignListResponse)
 async def campaigns(
+    request: Request,
     selected: wire.FactoryFilters = Depends(filters),
     status: str = Query("all"),
     limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None),
-    db=Depends(read_snapshot),
+    db=Depends(get_db), visibility: tuple = Depends(factory_read_visibility),
 ):
     """#1252: the campaigns list. It reads the database and the snapshot cache only, never GitHub."""
-    await projections.validate_filters(db, selected)
-    return await campaign_list_service.campaign_list(
-        db, team_id=selected.team_id, scope_id=selected.scope_id, status=status, limit=limit, cursor=cursor)
+    async def load(snapshot):
+        await projections.validate_filters(snapshot, selected)
+        return await campaign_list_service.campaign_list(
+            snapshot, team_id=selected.team_id, scope_id=selected.scope_id, status=status, limit=limit, cursor=cursor)
+
+    try:
+        offset = int(cursor) if cursor else 0
+    except ValueError:
+        raise projections.FactoryReadError("invalid_filter", 422) from None
+    query = ("campaign-list", *selected.model_dump().values(), status, limit, offset)
+    return await _shared_projection(request, db, visibility, query, campaign_list_service.CampaignListResponse, load)
 
 
 @router.get("/campaigns/{campaign_id}/bottlenecks", response_model=CampaignBottleneckResponse)
@@ -403,14 +513,21 @@ async def campaign_bottlenecks(
 
 
 @router.get("/campaigns/{campaign_id}/health", response_model=campaign_health_service.CampaignHealthResponse)
-async def campaign_health(campaign_id: int, db=Depends(read_snapshot)):
+async def campaign_health(campaign_id: int, request: Request, db=Depends(get_db),
+                          visibility: tuple = Depends(factory_read_visibility)):
     """#1256: item time, cost and the last-four-hours bottleneck for the Overview health block. Read only."""
     if not 0 < campaign_id < 2**63:
         raise projections.FactoryReadError("invalid_filter", 422)
-    campaign = await db.get(Campaign, campaign_id)
-    if campaign is None:
-        raise projections.FactoryReadError("resource_not_found", 404)
-    return await campaign_health_service.campaign_health(db, campaign, github_client)
+    async def load(snapshot):
+        campaign = await snapshot.get(Campaign, campaign_id)
+        if campaign is None:
+            raise projections.FactoryReadError("resource_not_found", 404)
+        return await campaign_health_service.campaign_health(snapshot, campaign, github_client)
+
+    return await _shared_projection(
+        request, db, visibility, ("campaign-health", campaign_id), campaign_health_service.CampaignHealthResponse,
+        load, retain=lambda result: result.source != "building",
+    )
 
 
 @router.get("/campaigns/{campaign_id}/snapshot", response_model=campaign_page_service.CampaignPageResponse)

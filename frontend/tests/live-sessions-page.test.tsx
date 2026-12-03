@@ -36,17 +36,17 @@ function session(id: number, team: number, teamName: string): CCSession {
 
 afterEach(cleanup)
 
-describe('Live sessions page', () => {
-  it('is titled Live sessions with a plain subtitle', () => {
+describe('Live sessions page', () => { // invariant
+  it('is titled Live sessions with a plain subtitle, keeps Team lanes enabled with All teams selected and opens a team picker', () => {
     mocks.sessions = [session(1, 1, 'Alpha')]
     render(<MemoryRouter><CCBridgePage /></MemoryRouter>)
 
     expect(screen.getByRole('heading', { name: 'Live sessions' })).toBeInTheDocument()
     expect(screen.getByText('Watch your agents work. Up to 4 at a time.')).toBeInTheDocument()
     expect(screen.queryByText(/Agent Bridge/)).toBeNull()
-  })
+    cleanup()
 
-  it('keeps Team lanes enabled with All teams selected and opens a team picker', () => {
+    // Team lanes stay enabled with All teams selected, and open a team picker.
     mocks.sessions = [session(1, 1, 'Alpha'), session(2, 2, 'Beta')]
     render(<MemoryRouter><CCBridgePage /></MemoryRouter>)
 

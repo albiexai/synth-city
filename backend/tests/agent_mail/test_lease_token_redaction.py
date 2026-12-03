@@ -55,6 +55,7 @@ async def _brief(db, owner):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_message_list_never_returns_a_lease_token(client, db):
     owner = await _member(db, "lease-owner", "lease-owner")
     await _brief(db, owner)
@@ -74,6 +75,7 @@ async def test_message_list_never_returns_a_lease_token(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_thread_read_never_returns_a_lease_token(client, db):
     owner = await _member(db, "lease-thread", "lease-thread")
     sent = await _brief(db, owner)
@@ -86,6 +88,7 @@ async def test_thread_read_never_returns_a_lease_token(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_owner_inbox_still_delivers_the_lease_token(client, db):
     owner = await _member(db, "lease-inbox", "lease-inbox")
     headers = await _session_headers(db, owner, "lease-inbox")
@@ -98,6 +101,7 @@ async def test_owner_inbox_still_delivers_the_lease_token(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_actor_thread_never_returns_a_lease_token(client, db):
     owner = await _member(db, "lease-external", "lease-external")
     actor = await client.post(
@@ -121,6 +125,7 @@ async def test_external_actor_thread_never_returns_a_lease_token(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_request_status_reads_never_return_a_lease_token(client, db):
     owner = await _member(db, "lease-request", "lease-request")
     actor = await client.post(

@@ -7,13 +7,14 @@ evidence, is unattributed with its reason, never placed by time. Mail and input 
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.database import (
@@ -27,6 +28,7 @@ from app.models.database import (
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubCheckRunHistory,
+    GithubCommitStatusHistory,
     GithubHeadReview,
     GithubRequiredCheckWatch,
     GithubRevisionReview,
@@ -53,9 +55,10 @@ def _at(minutes: float) -> datetime:
     return T0 + timedelta(minutes=minutes)
 
 
-@pytest_asyncio.fixture
-async def db(tmp_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'retro.db'}")
+@asynccontextmanager
+async def _fresh_db(tmp_path, tag="retro"):
+    """A database of its own at ``tmp_path / f"{tag}.db"``, as the ``db`` fixture gives each test."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / f'{tag}.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:
@@ -63,6 +66,12 @@ async def db(tmp_path):
             yield session
     finally:
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path):
+    async with _fresh_db(tmp_path) as session:
+        yield session
 
 
 async def _team(db, items=1):
@@ -162,10 +171,12 @@ async def _watch(db, item, nonce, sha, at, *, pr=5):
     return row
 
 
-async def _revision_verdict(db, item, revision, watch, at, *, nonce="nonce-a", verdict="changes_required", status=None):
+async def _revision_verdict(db, item, revision, watch, at, *, nonce="nonce-a", verdict="changes_required", status=None,
+                            ended_at=None, cause=None):
     db.add(GithubRevisionReview(work_item_id=item.id, revision_id=revision.id, watch_id=watch.id, dispatch_nonce=nonce,
                                 head_sha=watch.head_sha, reviewer_member_id=57, expected_lease_token_hash="h",
                                 verdict=verdict, summary="s", evidence_url="u", created_at=at,
+                                ended_at=ended_at, cause=cause,
                                 **({"status": status} if status else {})))
     await db.flush()
 
@@ -302,11 +313,17 @@ async def test_a_withdrawn_verdict_is_no_rework_and_two_verdicts_on_one_head_are
     revision = await _revision(db, item, "nonce-a")
     watch = await _watch(db, item, "nonce-a", "h1", _at(5))
     await _head(db, item, "nonce-a", "h1", _at(5), verdict="changes_required", reviewed=_at(10))
-    await _revision_verdict(db, item, revision, watch, _at(11))  # the same head again: still one rework
+    await _revision_verdict(db, item, revision, watch, _at(11), cause="Missing test")
     other = await _watch(db, item, "nonce-a", "h2", _at(20))
     await _revision_verdict(db, item, revision, other, _at(25), status="withdrawn")  # retracted: none
+    later = await _watch(db, item, "nonce-a", "h3", _at(30))
+    await _revision_verdict(db, item, revision, later, _at(35), status="withdrawn", ended_at=_at(80))
     (attempt,) = (await _collect(db, team, as_of=60)).attempts
     assert attempt.changes_required == 1
+    assert [(review.pr_number, review.head_sha, review.cause) for review in attempt.reviews] == [
+        (5, "h1", None), (5, "h1", "Missing test"), (5, "h3", None)]
+    (after_withdrawal,) = (await _collect(db, team, as_of=90)).attempts
+    assert [review.head_sha for review in after_withdrawal.reviews] == ["h1", "h1"]
 
 
 # Several attempts: windows and evidence-only attribution
@@ -387,6 +404,7 @@ async def test_an_old_nonce_first_seen_after_the_redispatch_stays_out_of_the_new
     assert all(s[1] != "building" for a in (first, second) for s in _spans(a))
     assert [(u.source, u.reason, u.start, u.end) for u in result.unattributed] == [
         ("building", "after_attempt_end", _at(65), _at(80))]
+    assert result.review_gaps == {item.id: {"outside_attempts"}}
 
 
 async def test_a_late_record_without_evidence_is_unproven_not_the_new_attempt(db):
@@ -553,10 +571,12 @@ async def test_a_revision_verdict_to_the_next_head_is_building_only_with_proof(d
     building = [s for s in _spans(result.attempts[0]) if s[1] == "building"]
     if proof == "proven":
         assert (building, result.unattributed) == ([("active", "building", "owner", 10, 25)], [])
+        assert result.review_gaps == {}
     else:
         assert building == []
         reason = "attempt_unproven" if proof == "unproven" else "attempt_conflict"
         assert ("revision_review", reason) in _lost(result)
+        assert result.review_gaps == {item.id: {reason}}
 
 
 async def test_overlapping_head_and_revision_verdicts_count_their_building_once(db):
@@ -589,6 +609,49 @@ async def test_a_check_of_the_same_commit_on_another_pr_is_not_this_pairs_head(d
     await _head(db, item, "nonce-a", "h2", _at(15), pr=6)  # the same commit, checked earlier on PR 6
     (attempt,) = (await _collect(db, team, as_of=60)).attempts
     assert [s for s in _spans(attempt) if s[1] == "building"] == [("active", "building", "owner", 10, 35)]
+
+
+async def test_a_required_commit_status_places_one_gate_interval_on_the_watched_head(db):
+    team, (item,) = await _team(db)
+    scope = await db.get(TeamGithubScope, item.scope_id)
+    scope.created_at = _at(-30)
+    await _dispatch(db, item, 1, T0, current_nonce="nonce-a")
+    await _watch(db, item, "nonce-a", "candidate", _at(3))
+
+    def event(number, state, created, *, observed=20, updated=None, requirement="required",
+              pr=5, sha="candidate", context="ci/external"):
+        return GithubCommitStatusHistory(
+            repository="example/repo", scope_id=item.scope_id, pr_number=pr, head_sha=sha,
+            status_id=number, context=context, state=state, required_state=requirement,
+            created_at=_at(created), updated_at=_at(updated) if updated is not None else None,
+            observed_at=_at(observed),
+        )
+
+    db.add_all([
+        event(1, "pending", 4, observed=5, requirement="unknown"),
+        event(1, "pending", 4),
+        event(2, "pending", 6),
+        event(3, "success", 11, updated=12),
+        event(4, "pending", 2, pr=6),
+        event(5, "success", 13, pr=6),
+        event(6, "pending", 1, sha="different"),
+        event(7, "success", 9, sha="different"),
+        event(8, "pending", 5, requirement="unknown", context="ci/unknown"),
+        event(9, "success", 10, requirement="unknown", context="ci/unknown"),
+        GithubCheckRunHistory(
+            repository="example/repo", scope_id=item.scope_id, pr_number=5, head_sha="candidate",
+            check_run_id=3, check_name="ci/external", app_id=404, app_slug="buildbot", required=True,
+            job_created_at=_at(1), started_at=_at(7), completed_at=_at(9), observed_at=_at(20),
+        ),
+    ])
+    (attempt,) = (await _collect(db, team, as_of=30)).attempts
+    assert [span for span in _spans(attempt) if span[1] == "required_check"] == [
+        ("process", "required_check", "example/repo[buildbot]:ci/external", 7, 9),
+        ("process", "required_check", "example/repo[commit status]:ci/external", 4, 12),
+    ]
+    assert attempt.placed_required_runs == {
+        ("example/repo", 3), ("example/repo", item.scope_id, 5, "candidate", 3),
+    }
 
 
 @pytest.mark.parametrize("family", ["effort", "pause", "ceiling"])
@@ -740,7 +803,8 @@ async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=
                 after={"awaited_role": "leader"})  # a hold on the same request is not a decision wait
 
 
-@pytest.mark.parametrize(("case", "facts"), [
+# Each row: (the correction's inputs, the expected wait facts); verbatim from the former parametrize list.
+DECISION_ROWS = [
     ({}, WaitFacts("continuation", "approved", "small")),  # two paths added to the approved set
     ({"kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small")),
     ({"allowed": ("a.py", "b.py", "c.py", "d.py")}, WaitFacts("continuation", "approved", "other")),  # three added
@@ -779,8 +843,44 @@ async def _correction(db, item, *, kind="continuation", base=("a.py",), allowed=
     ({"base": (), "initial_plan": ("rejected", {"allowed_paths": ["a.py"]}, "valid")},
      WaitFacts("continuation", "approved", "unknown")),
     # the wait-start event's recorded kind is kept: the amendment writer stores a continuation request
-    ({"recorded_kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small"))])
-async def test_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(db, case, facts):
+    ({"recorded_kind": "scope_amendment"}, WaitFacts("scope_amendment", "approved", "small")),
+]
+
+# A row shares a collected case only with rows of the same expected class from the same source.
+DECISION_GROUPS = {
+    "small_default": [0],
+    "small_from_revision_history": [11, 13],
+    "small_from_initial_plan": [18],
+    "scope_amendment_kind_requested_or_recorded": [1, 25],
+    "initial_plan_kind": [7],
+    "other_large_base_set": [2],
+    "other_large_from_revision_history": [12],
+    "other_large_from_initial_plan": [19],
+    "other_from_verdicts": [5, 6],
+    "other_rejected_status": [9],
+    "unknown_no_base_set": [3],
+    "unknown_no_revision": [4],
+    "unknown_pending_status": [8],
+    "unknown_path_set_timing": [10, 17],
+    "unknown_revision_history_failure": [14, 15, 16],
+    "unknown_initial_plan_binding_failure": [20, 21, 22, 23, 24],
+}
+
+
+@pytest.mark.parametrize("group", list(DECISION_GROUPS))
+async def test_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(tmp_path, group):
+    # Scenario: every row of the group, each on its own database (was 26 parametrized cases).
+    for n in DECISION_GROUPS[group]:
+        case, facts = DECISION_ROWS[n]
+        async with _fresh_db(tmp_path, f"v{n}") as db:
+            try:
+                await _case_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(db, case, facts)
+            except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                error.add_note(f"group: {group}, row {n}: {case!r}")
+                raise
+
+
+async def _case_a_decision_wait_carries_its_request_kind_outcome_and_correction_class(db, case, facts):
     team, (item,) = await _team(db)
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
     await _correction(db, item, **case)
@@ -795,14 +895,38 @@ def test_a_wait_without_a_recorded_request_is_of_unknown_kind():
     assert _wait_facts(None, None, "approved", [], {}, _at(120)) == WaitFacts(None, "approved", "unknown")
 
 
-@pytest.mark.parametrize(("status", "as_of", "facts"), [
+# Each row: (the request's final status, the read's as_of, the expected wait facts); verbatim from the former
+# parametrize list.
+HISTORICAL_ROWS = [
     ("approved", 45, WaitFacts("continuation", None, "unknown")),  # neither the decision nor the outcome is known yet
     ("approved", 60, WaitFacts("continuation", "approved", "small")),
     ("rejected", 45, WaitFacts("continuation", None, "unknown")),  # V1 review 527: a later rejection isn't known yet
     ("rejected", 60, WaitFacts("continuation", "approved", "other")),
     ("superseded", 45, WaitFacts("continuation", None, "unknown")),  # nor a later withdrawal
-    ("superseded", 60, WaitFacts("continuation", "approved", "other"))])
-async def test_a_historical_read_never_shows_a_later_decision(db, status, as_of, facts):
+    ("superseded", 60, WaitFacts("continuation", "approved", "other")),
+]
+
+HISTORICAL_GROUPS = {
+    "before_the_decision": [0, 2, 4],
+    "after_approved": [1],
+    "after_rejected_or_superseded": [3, 5],
+}
+
+
+@pytest.mark.parametrize("group", list(HISTORICAL_GROUPS))
+async def test_a_historical_read_never_shows_a_later_decision(tmp_path, group):
+    # Scenario: every row of the group, each on its own database (was 6 parametrized cases).
+    for n in HISTORICAL_GROUPS[group]:
+        status, as_of, facts = HISTORICAL_ROWS[n]
+        async with _fresh_db(tmp_path, f"v{n}") as db:
+            try:
+                await _case_a_historical_read_never_shows_a_later_decision(db, status, as_of, facts)
+            except (AssertionError, pytest.fail.Exception) as error:  # an assert or an unmet pytest.raises
+                error.add_note(f"group: {group}, row {n}: {status} at {as_of}")
+                raise
+
+
+async def _case_a_historical_read_never_shows_a_later_decision(db, status, as_of, facts):
     """V1 reviews 523 and 527: the same persisted wait, opened at 40 and decided at 50, read on both sides of its end."""
     team, (item,) = await _team(db)
     await _dispatch(db, item, 1, _at(0), current_nonce="nonce-a")
@@ -1017,3 +1141,47 @@ async def test_each_paused_row_ends_at_its_recorded_end_within_its_own_dispatch(
         ("observation_paused", 25, 30), ("observation_paused", 25, 30)]  # its own event and its row, to 30
     assert [span for span in _factory(first) if span[0] == "observation_paused"] == [
         ("observation_paused", 5, 10), ("observation_paused", 5, 10)]
+
+
+async def test_the_collector_reads_each_items_check_runs_once_and_the_poll_rollbacks_once_per_team(db):
+    """#1656: the item's repository comes from its identity read, its heads' check runs from one read for all its
+    attempts, and the poll rollbacks from one read for the team; each attempt still gets only its own heads' runs."""
+    team, items = await _team(db, items=2)
+    db.add(_poll(65, 75))
+    for item in items:
+        await _dispatch(db, item, 1, _at(0))
+        await _bound(db, item, 1, await _revision(db, item, f"a{item.id}"), _at(30))
+        await _dispatch(db, item, 2, _at(60), current_nonce=f"b{item.id}")
+        # the second attempt's head ``c`` ran inside the first attempt's window: it is still not the first's
+        for nonce, sha, at in ((f"a{item.id}", f"h{item.id}a", 10), (f"b{item.id}", f"h{item.id}b", 70),
+                               (f"b{item.id}", f"h{item.id}c", 40)):
+            await _watch(db, item, nonce, sha, _at(at))
+            db.add(GithubCheckRunHistory(repository="example/repo", check_run_id=next(RUNS), head_sha=sha,
+                                         scope_id=item.scope_id, pr_number=5, check_name="ci", required=True,
+                                         conclusion="success", job_created_at=_at(at), started_at=_at(at),
+                                         completed_at=_at(at + 5), observed_at=_at(at)))
+    await db.commit()
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    engine = db.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        result = await collect_team_attempts(db, team.id, campaign_start=_at(-10), as_of=_at(120))
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    reads = [sum(f"FROM {table}" in sql for sql in statements) for table in (
+        "github_check_run_history", "operations_findings")]
+    assert reads == [2, 1]
+    assert not [sql for sql in statements if "FROM team_github_scopes \nWHERE team_github_scopes.id" in sql]
+    by_item = {item.id: [a for a in result.attempts if a.item_id == item.id] for item in items}
+    for first, second in by_item.values():
+        assert ([s for s in _spans(first) if s[1] == "required_check"],
+                [s for s in _spans(second) if s[1] == "required_check"]) == (
+            [("process", "required_check", "example/repo:ci", 10, 15)],
+            [("process", "required_check", "example/repo:ci", 70, 75)])
+        assert ([s for s in _factory(first) if s[0] == "poll_rolled_back"],
+                [s for s in _factory(second) if s[0] == "poll_rolled_back"]) == (
+            [], [("poll_rolled_back", 65, 75)])

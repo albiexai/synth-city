@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
+from app.utils.safe_paths import PathNotAllowed, allowed_path, real_path
 
 from app.utils.path_utils import (
     convert_path_to_folder_name,
@@ -53,6 +54,34 @@ class MemoryService:
         if project_path:
             return Path(project_path) / "CLAUDE.local.md"
         return Path.cwd() / "CLAUDE.local.md"
+
+    @classmethod
+    def _is_managed(cls, path: Path) -> bool:
+        """The managed policy file by canonical identity, so a symlink or `..` cannot reach it (#1738 review)."""
+        return real_path(path) == real_path(cls._get_managed_claude_md())
+
+    @classmethod
+    def _checked_rules_dir(cls, project_path: str) -> Optional[Path]:
+        """The real rules folder when it lies inside the project, else None (#1738 review)."""
+        try:
+            return allowed_path(str(cls._get_rules_dir(project_path)), roots=[project_path])
+        except PathNotAllowed:
+            return None
+
+    @staticmethod
+    def _rule_files(rules_dir: Path) -> List[Tuple[Path, Path]]:
+        """(listed path, real path) of each rule: Markdown inside the rules folder, never a credential file.
+
+        ``rules_dir`` is the checked real folder. A link out of it is skipped, and callers read the real path, so the
+        file opened is the file checked (#1738 review).
+        """
+        files = []
+        for rule_file in sorted(rules_dir.rglob("*.md")):
+            try:
+                files.append((rule_file, allowed_path(str(rule_file), roots=[rules_dir], suffixes=(".md",))))
+            except PathNotAllowed:
+                continue
+        return files
 
     @staticmethod
     def _get_rules_dir(project_path: Optional[str]) -> Path:
@@ -196,9 +225,9 @@ class MemoryService:
         )
 
         # Rules directory
-        rules_dir = cls._get_rules_dir(project_path)
-        if rules_dir.exists():
-            for rule_file in sorted(rules_dir.rglob("*.md")):
+        rules_dir = cls._checked_rules_dir(project_path) if project_path else None
+        if rules_dir is not None and rules_dir.exists():
+            for rule_file, _ in cls._rule_files(rules_dir):
                 rel_path = rule_file.relative_to(rules_dir)
                 files.append(
                     {
@@ -273,7 +302,7 @@ class MemoryService:
         path = Path(file_path).expanduser()
 
         # Don't allow writing to managed path
-        if str(path) == str(cls._get_managed_claude_md()):
+        if cls._is_managed(path):
             return {
                 "success": False,
                 "error": "Cannot modify managed policy file",
@@ -310,7 +339,7 @@ class MemoryService:
         path = Path(file_path).expanduser()
 
         # Don't allow deleting managed path
-        if str(path) == str(cls._get_managed_claude_md()):
+        if cls._is_managed(path):
             return {
                 "success": False,
                 "error": "Cannot delete managed policy file",
@@ -350,15 +379,15 @@ class MemoryService:
         if not project_path:
             return []  # no project chosen: not the backend's working directory (#1068)
 
-        rules_dir = cls._get_rules_dir(project_path)
+        rules_dir = cls._checked_rules_dir(project_path)
         rules = []
 
-        if not rules_dir.exists():
+        if rules_dir is None or not rules_dir.exists():
             return rules
 
-        for rule_file in sorted(rules_dir.rglob("*.md")):
+        for rule_file, checked in cls._rule_files(rules_dir):
             rel_path = rule_file.relative_to(rules_dir)
-            content = rule_file.read_text(encoding="utf-8")
+            content = checked.read_text(encoding="utf-8")
             frontmatter, body = cls._parse_rule_frontmatter(content)
 
             # Get paths from frontmatter (for path-scoped rules)
@@ -405,10 +434,13 @@ class MemoryService:
             # Nothing to create a rule in. Never create one in the backend's working directory (#1068).
             return {"success": False, "error": "Choose a project first: there is no project to add a rule to.", "path": ""}
 
-        rules_dir = cls._get_rules_dir(project_path)
-        rules_dir.mkdir(parents=True, exist_ok=True)
-
-        rule_path = rules_dir / f"{name}.md"
+        rules_dir = cls._checked_rules_dir(project_path)
+        if rules_dir is None:
+            return {"success": False, "error": "path_not_allowed", "path": ""}
+        try:
+            rule_path = allowed_path(str(rules_dir / f"{name}.md"), roots=[rules_dir], suffixes=(".md",))
+        except PathNotAllowed:
+            return {"success": False, "error": "path_not_allowed", "path": ""}
 
         # Build frontmatter if we have metadata
         frontmatter_parts = []
@@ -462,13 +494,14 @@ class MemoryService:
 
     @classmethod
     def resolve_imports(
-        cls, file_path: str, visited: Optional[set] = None
+        cls, file_path: str, visited: Optional[set] = None, allow=None
     ) -> Dict[str, Any]:
         """Resolve the import tree for a memory file.
 
         Args:
             file_path: Path to the memory file
             visited: Set of already-visited paths (for cycle detection)
+            allow: Optional check that returns a file's checked real path, or None when it may not be read
 
         Returns:
             Dict with import tree structure
@@ -489,18 +522,27 @@ class MemoryService:
 
         visited.add(path_str)
 
+        # Codebase audit 2026-11-30, WS-3 CRIT-1: an import outside the allowed memory files is listed, never read.
+        # ``allow`` returns the checked real path, and that is the file read and the base of relative imports, so the
+        # file opened is the file checked (#1738 review). The tree still shows the import as written.
+        checked = path
+        if allow is not None:
+            checked = allow(path)
+            if checked is None:
+                return {"path": str(path), "exists": False, "cycle": False, "imports": [], "error": "path_not_allowed"}
+
         result = {
             "path": str(path),
-            "exists": path.exists(),
+            "exists": checked.exists(),
             "cycle": False,
             "imports": [],
         }
 
-        if not path.exists():
+        if not checked.exists():
             return result
 
         try:
-            content = path.read_text(encoding="utf-8")
+            content = checked.read_text(encoding="utf-8")
             imports = cls._extract_imports(content)
 
             for imp in imports:
@@ -508,12 +550,12 @@ class MemoryService:
                 if imp.startswith("~/"):
                     imp_path = Path(imp).expanduser()
                 elif imp.startswith("./") or imp.startswith("../"):
-                    imp_path = (path.parent / imp).resolve()
+                    imp_path = (checked.parent / imp).resolve()
                 else:
                     imp_path = Path(imp)
 
                 # Recursively resolve
-                imp_tree = cls.resolve_imports(str(imp_path), visited.copy())
+                imp_tree = cls.resolve_imports(str(imp_path), visited.copy(), allow=allow)
                 result["imports"].append(imp_tree)
 
         except Exception as e:

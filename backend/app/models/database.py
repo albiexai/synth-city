@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     event,
+    literal,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -276,9 +277,14 @@ class TeamGithubScope(Base):
     repo_path: Mapped[str] = mapped_column(String, nullable=False)
     dispatch_label: Mapped[str] = mapped_column(String, default="albiex-synth-city-ready", nullable=False)
     design_label: Mapped[str] = mapped_column(String, default="albiex-synth-city-design", nullable=False)
+    design_review: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     merge_policy: Mapped[str] = mapped_column(String, default="human", nullable=False)
     review_hold_label: Mapped[str | None] = mapped_column(String, nullable=True)
+    review_causes: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
     delivery_policy: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}", nullable=False)
+    # Legacy seeds can omit optional suite configuration. The scope API exposes an empty list in that case.
+    test_suites: Mapped[list[dict] | None] = mapped_column(JSON, default=list, server_default="[]")
+    size_exclusion_globs: Mapped[list[str] | None] = mapped_column(JSON, default=list, server_default="[]")
     delivery_policy_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     max_approval_rounds: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     max_concurrent_dispatched: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
@@ -406,8 +412,11 @@ class GithubWorkItem(Base):
     issue_title: Mapped[str] = mapped_column(String, nullable=False)
     issue_url: Mapped[str] = mapped_column(String, nullable=False)
     github_updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    design_reference: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    design_reference_observed: Mapped[bool | None] = mapped_column(Boolean, default=False, server_default="0")
     issue_type: Mapped[str] = mapped_column(String, default="code", nullable=False)
     dispatch_status: Mapped[str] = mapped_column(String, default="pending", nullable=False)
+    attention_disposition: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     # A milestone return gets a new item while its predecessor remains addressable.
     milestone_replaced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     pending_reason: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -611,11 +620,39 @@ class GithubCheckRunHistory(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime)
     job_created_at: Mapped[datetime | None] = mapped_column(DateTime)
     run_attempt: Mapped[int | None] = mapped_column(Integer)
+    workflow_run_id: Mapped[int | None] = mapped_column(BigInteger)
     workflow_name: Mapped[str | None] = mapped_column(String)
     workflow_path: Mapped[str | None] = mapped_column(String)
     observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
     __table_args__ = (Index("ix_github_check_run_history_head", "repository", "head_sha"),)
+
+
+class GithubCommitStatusHistory(Base):
+    """Append-only observations of a GitHub status event and its PR requirement."""
+
+    __tablename__ = "github_commit_status_history"
+
+    repository: Mapped[str] = mapped_column(String, primary_key=True)
+    scope_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    pr_number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    head_sha: Mapped[str] = mapped_column(String, primary_key=True)
+    status_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # A subsequent known classification has its own row and preserves the original observation.
+    required_state: Mapped[str] = mapped_column(String, primary_key=True)
+    context: Mapped[str] = mapped_column(String, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "required_state IN ('required', 'not_required', 'unknown')",
+            name="ck_github_commit_status_history_required_state",
+        ),
+        Index("ix_github_commit_status_history_head", "repository", "head_sha"),
+    )
 
 
 class GithubMergeAttempt(Base):
@@ -1005,6 +1042,11 @@ class MailMessage(Base):
         ),
     )
 
+    @classmethod
+    def indexed_payload_key(cls, key: str):
+        """Render a fixed JSON path so SQLite can match its expression index."""
+        return cls.payload[literal(key, type_=JSON.JSONStrIndexType(), literal_execute=True)]
+
 
 class MailReceipt(Base):
     """Per-recipient read/ack state for a message."""
@@ -1196,7 +1238,14 @@ class GithubAttemptScopeRevision(Base):
     )
 
 
-class GithubRevisionReview(Base):
+class GithubReviewCauseColumns:
+    cause: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    cause_options: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    corrected_head_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    regression_test: Mapped[str | None] = mapped_column(String(400), nullable=True)
+
+
+class GithubRevisionReview(GithubReviewCauseColumns, Base):
     """Authenticated revision verdict bound to its watched PR head."""
 
     __tablename__ = "github_revision_reviews"
@@ -1218,7 +1267,7 @@ class GithubRevisionReview(Base):
     settlement_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
-class GithubHeadReview(Base):
+class GithubHeadReview(GithubReviewCauseColumns, Base):
     """Authenticated reviewer verdict bound to one PR head; the auto-merge gate reads it.
 
     It grants no source authority. A newer fact for the same work item, nonce, PR and head supersedes older ones.
@@ -1286,6 +1335,75 @@ class Campaign(Base):
     # The recorded actor reference of whoever finished it (an operator key proves no person).
     finished_by: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class CampaignDesignReview(Base):
+    """Review of one delivered generation of a campaign feature."""
+
+    __tablename__ = "campaign_design_reviews"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "scope_context_key", "feature_digest", name="uq_campaign_design_generation"),
+        CheckConstraint("verdict IN ('matches', 'differs', 'missing')", name="ck_campaign_design_verdict"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"), index=True)
+    scope_id: Mapped[int] = mapped_column(Integer, index=True)
+    scope_context_key: Mapped[str] = mapped_column(String)
+    repo_owner: Mapped[str] = mapped_column(String)
+    repo_name: Mapped[str] = mapped_column(String)
+    source_issue_number: Mapped[int] = mapped_column(Integer)
+    feature_digest: Mapped[str] = mapped_column(String)
+    reference: Mapped[dict] = mapped_column(JSON)
+    deliveries: Mapped[list[dict]] = mapped_column(JSON)
+    integration_ref: Mapped[str] = mapped_column(String)
+    preview: Mapped[dict] = mapped_column(JSON)
+    opened_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    verdict: Mapped[str | None] = mapped_column(String)
+    reviewed_head_sha: Mapped[str | None] = mapped_column(String)
+    reviewer_member_id: Mapped[int | None] = mapped_column(Integer)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    run_notes: Mapped[str | None] = mapped_column(Text)
+    evidence: Mapped[list[dict] | None] = mapped_column(JSON)
+
+
+class CampaignDesignDeliveryAcceptance(Base):
+    """The Director's decision for one undelivered campaign feature generation."""
+
+    __tablename__ = "campaign_design_delivery_acceptances"
+
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"), primary_key=True)
+    scope_context_key: Mapped[str] = mapped_column(String, primary_key=True)
+    feature_digest: Mapped[str] = mapped_column(String, primary_key=True)
+    accepted_at: Mapped[datetime] = mapped_column(DateTime)
+    accepted_by: Mapped[str] = mapped_column(String)
+    reason: Mapped[str] = mapped_column(Text)
+
+
+class CampaignDesignFinding(Base):
+    """An element that differs from the reference, with its follow-up or acceptance."""
+
+    __tablename__ = "campaign_design_findings"
+    __table_args__ = (
+        UniqueConstraint("review_id", "position", name="uq_campaign_design_finding_position"),
+        CheckConstraint("kind IN ('differs', 'missing')", name="ck_campaign_design_finding_kind"),
+        CheckConstraint("publication IN ('pending', 'uncertain', 'linked')", name="ck_campaign_design_publication"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    review_id: Mapped[int] = mapped_column(ForeignKey("campaign_design_reviews.id", ondelete="CASCADE"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    element: Mapped[str] = mapped_column(String)
+    kind: Mapped[str] = mapped_column(String)
+    severity: Mapped[str] = mapped_column(String)
+    detail: Mapped[str] = mapped_column(Text)
+    marker: Mapped[str] = mapped_column(String, unique=True)
+    publication: Mapped[str] = mapped_column(String, default="pending")
+    followup_issue_number: Mapped[int | None] = mapped_column(Integer)
+    followup_issue_url: Mapped[str | None] = mapped_column(String)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime)
+    accepted_by: Mapped[str | None] = mapped_column(String)
+    acceptance_reason: Mapped[str | None] = mapped_column(Text)
 
 
 class CampaignUpgradeBackfill(Base):

@@ -1,4 +1,4 @@
-import type { Locator } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
@@ -71,3 +71,57 @@ for (const theme of ['light', 'dark'] as Theme[]) {
     await expectKeyboardReachable(page, page.locator('main'), 3)
   })
 }
+
+// #1775: the summary (/harnesses/:id/summary opens the harness page) counts the seeded native data on its tiles, and a
+// tile opens its page, at desktop and phone widths. Other journeys edit the same seed, so a count only has to be a
+// number above zero. When one data source cannot be read, the tiles and links stay and every count is left out: an
+// unknown count is never shown as zero.
+const VIEWPORTS = [
+  { name: 'desktop', width: 1440, height: 900 },
+  { name: 'phone', width: 390, height: 844 },
+] as const
+const HOOKS_READ = /\/api\/v1\/hooks(\?|$)/
+
+/** The count line of the tile whose page link has this name. */
+function tileCount(page: Page, name: string): Locator {
+  return page.locator('main li').filter({ has: page.getByRole('link', { name, exact: true }) }).locator('[data-plain="count"]')
+}
+
+test('@active the summary counts the seeded native data and a tile opens its page', async ({ page }) => {
+  for (const { name, width, height } of VIEWPORTS) {
+    await test.step(`${name} (${width}px)`, async () => {
+      await page.setViewportSize({ width, height })
+      await page.goto('/harnesses/claude-code/summary')
+      await expect(page).toHaveURL(/\/harnesses\/claude-code$/)
+      await expect(tileCount(page, 'Hooks')).toHaveText(/^[1-9]\d* hooks?$/)
+      await expect(tileCount(page, 'MCP servers')).toHaveText(/^[1-9]\d* servers?$/)
+      await expect(tileCount(page, 'Permissions')).toHaveText(/^[1-9]\d* rules?$/)
+      await page.getByRole('link', { name: 'Hooks', exact: true }).click()
+      await expect(page).toHaveURL(/\/harnesses\/claude-code\/hooks$/)
+      await expect(page.getByRole('heading', { name: 'Hooks', exact: true })).toBeVisible()
+      await expect(page.locator('main').getByText('PreToolUse').first()).toBeVisible()
+    })
+  }
+})
+
+test('@active a summary source that cannot be read leaves every count out, never zero', async ({ page, guard }) => {
+  guard.expectStatus('GET', HOOKS_READ, 503)
+  await page.route(HOOKS_READ, route => route.fulfill({ status: 503, json: { detail: 'Unavailable' } }))
+  for (const { name, width, height } of VIEWPORTS) {
+    await test.step(`${name} (${width}px)`, async () => {
+      await page.setViewportSize({ width, height })
+      const failed = page.waitForResponse(response => HOOKS_READ.test(response.url()) && response.status() === 503)
+      await page.goto('/harnesses/claude-code/summary')
+      await expect(page).toHaveURL(/\/harnesses\/claude-code$/)
+      await failed
+      await page.waitForLoadState('networkidle')
+      await expect(page.getByRole('link', { name: 'Hooks', exact: true })).toBeVisible()
+      await expect(page.locator('main [data-plain="count"]')).toHaveCount(0)
+      await expect(page.locator('main').getByText(/^0 /)).toHaveCount(0)
+      // The other pages stay reachable.
+      await page.getByRole('link', { name: 'MCP servers', exact: true }).click()
+      await expect(page).toHaveURL(/\/harnesses\/claude-code\/mcp$/)
+      await expect(page.getByRole('heading', { name: 'MCP servers' }).first()).toBeVisible()
+    })
+  }
+})

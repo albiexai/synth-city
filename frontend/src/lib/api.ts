@@ -6,23 +6,34 @@ const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 // #1173: pages that show server data read it again at once after a write the user made. A write that succeeds
 // calls notifyApiWrite. The shared reads register one listener. Every fetch that writes outside this file calls it too.
-const writeListeners = new Set<() => void>()
-export function onApiWrite(listener: () => void) {
+// The endpoint is given when the writer knows it, so a reader can find what the write touched.
+const writeListeners = new Set<(endpoint?: string) => void>()
+export function onApiWrite(listener: (endpoint?: string) => void) {
   writeListeners.add(listener)
   return () => { writeListeners.delete(listener) }
 }
 /** Call after a write request succeeded. A read (GET, HEAD, OPTIONS) does nothing. */
-export function notifyApiWrite(method?: string) {
+export function notifyApiWrite(method?: string, endpoint?: string) {
   if (READ_METHODS.has((method ?? 'GET').toUpperCase())) return
-  writeListeners.forEach((listener) => listener())
+  writeListeners.forEach((listener) => listener(endpoint))
+}
+
+// Codebase audit 2026-11-30 (WS-3 CRIT-1): these reads return the content of a file the caller names, so the backend
+// asks for the Director key on them too when one is configured.
+const FILE_CONTENT_READS = ['config/raw', 'codex-config/file', 'codex-config/raw', 'memory/file', 'memory/imports']
+
+function isFileContentRead(endpoint?: string): boolean {
+  if (!endpoint) return false
+  const path = endpoint.replace(/^\/+/, '').replace(/^api\/v1\//, '').split('?')[0]
+  return FILE_CONTENT_READS.includes(path)
 }
 
 /**
- * The stored Director key for a write request, so settings writes pass the
- * backend's guard when a key is configured. Reads never carry it.
+ * The stored Director key for a write request, so settings writes pass the backend's guard when a key is
+ * configured. Reads carry it only for the file-content reads above.
  */
-export function operatorWriteHeaders(method = 'GET'): Record<string, string> {
-  if (READ_METHODS.has(method.toUpperCase())) return {}
+export function operatorWriteHeaders(method = 'GET', endpoint?: string): Record<string, string> {
+  if (READ_METHODS.has(method.toUpperCase()) && !isFileContentRead(endpoint)) return {}
   const token = getOperatorToken()
   return token ? { 'X-Synth-City-Operator-Token': token } : {}
 }
@@ -71,7 +82,7 @@ const operatorErrorMessages: Record<string, string> = {
   scope_identity_in_use: 'This repo has active work. Change its identity or base ref only after that work is finished.',
 }
 
-function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {
+export function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {
   if (typeof error.detail === 'string') return operatorErrorMessages[error.detail] ?? error.detail
   if (Array.isArray(error.detail)) {
     const messages = error.detail.map((item) => item.msg).filter(Boolean)
@@ -114,35 +125,7 @@ export class ApiClient {
     endpoint: string,
     options?: RequestInit
   ): Promise<T> {
-    assertBrowserNativeRequest(endpoint, options?.method ?? 'GET')
-    const url = `${API_BASE_URL}${endpoint}`
-
-    try {
-      const response = await fetch(url, {
-        ...options,
-        headers: {
-          'Content-Type': 'application/json',
-          ...operatorWriteHeaders(options?.method),
-          ...scopeUserHeaders(),
-          ...options?.headers,
-        },
-      })
-
-      if (!response.ok) {
-        const error: ApiError = await response.json().catch(() => ({
-          message: `HTTP ${response.status}: ${response.statusText}`,
-        }))
-        throw httpError(response, error)
-      }
-
-      notifyApiWrite(options?.method)
-      return response.json()
-    } catch (error) {
-      if (error instanceof Error) {
-        throw error
-      }
-      throw new Error('An unknown error occurred', { cause: error })
-    }
+    return apiClient<T>(endpoint, options)
   }
 
   async get<T>(endpoint: string): Promise<T> {
@@ -180,13 +163,13 @@ export async function apiClient<T>(endpoint: string, options?: RequestInit): Pro
       ...options,
       headers: {
         'Content-Type': 'application/json',
-        ...operatorWriteHeaders(options?.method),
+        ...operatorWriteHeaders(options?.method, endpoint),
           ...scopeUserHeaders(),
         ...options?.headers,
       },
     })
 
-    if (response.ok) notifyApiWrite(options?.method)
+    if (response.ok) notifyApiWrite(options?.method, endpoint)
 
     // Handle 204 No Content responses
     if (response.status === 204) {

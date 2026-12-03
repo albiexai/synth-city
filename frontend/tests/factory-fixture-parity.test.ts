@@ -16,7 +16,7 @@ import frontendP04Manifest from './fixtures/factory/v1-p04/manifest.json'
 
 // Frozen contract parity across lanes and versions. The P01 v1 copies stay
 // immutable history; the P04 v1-p04 copies carry the explicit Leader contract.
-describe('frozen factory fixture parity and provenance', () => {
+describe('frozen factory fixture parity and provenance', () => { // invariant
   it('keeps the P01 v1 copies identical across lanes', () => {
     expect(frontendLegacyWorkItem).toEqual(backendLegacyWorkItem)
     expect(frontendLegacyWorkItems).toEqual(backendLegacyWorkItems)

@@ -62,6 +62,7 @@ class CampaignFinishingView(BaseModel):
     role: Literal["leader", "supervisor", "verifier"]
     name: str
     answered: bool  # a valid reply to the finish question, by the rule that the freeze uses
+    status: Literal["pending", "answered", "superseded"]
 
 
 class CampaignFinishingStatus(BaseModel):
@@ -75,7 +76,7 @@ class CampaignPageResponse(BaseModel):
     schema_version: Literal[1] = 1
     campaign: CampaignPageHeader
     scope: CampaignPageScope = CampaignPageScope()
-    source: Literal["live", "frozen", "unavailable"]
+    source: Literal["live", "frozen", "building", "unavailable"]
     frozen_at: datetime | None  # when the frozen version was stored
     snapshot_version: int | None = None
     snapshot: snapshots.Snapshot | None
@@ -104,6 +105,16 @@ def _valid(stored, campaign: Campaign) -> snapshots.Snapshot | None:
     return snapshot if snapshot.campaign_id == campaign.id else None  # a version of another campaign is never shown here
 
 
+async def _stored(db, campaign: Campaign):
+    """#1659 (DUP-09): the latest stored version and its validated snapshot, read once, and whether SQLite could not
+    decode it (it decodes the stored JSON while it reads the row; other errors stay errors)."""
+    try:
+        stored = await snapshots.latest(db, campaign.id)
+    except json.JSONDecodeError:
+        return None, None, True
+    return stored, _valid(stored, campaign), False
+
+
 async def campaign_page(db, campaign: Campaign, client, repository: str | None = None) -> CampaignPageResponse:
     header = CampaignPageHeader(
         id=campaign.id, selector=campaign.selector, status=campaign.status, started_at=_naive_utc(campaign.started_at),
@@ -113,21 +124,20 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
     if repository is not None:
         scope = CampaignPageScope(kind="repository", repository=repository, team_wide=TEAM_WIDE)
     if campaign.status != "finished":
-        snapshot = await (snapshots.build_snapshot(db, campaign, client) if repository is None
-                          else snapshots.build_snapshot(db, campaign, client, repository=repository))
-        if repository is not None and snapshot.repositories:
-            scope = scope.model_copy(update={"repository": snapshot.repositories[0].repo})
+        snapshot = await snapshots.read_live_snapshot(db, campaign, client, repository=repository)
+        if repository is not None and snapshot is not None:
+            if snapshot.repositories:
+                scope = scope.model_copy(update={"repository": snapshot.repositories[0].repo})
+            if snapshot.size is not None and snapshot.size.harness_changes is not None:
+                scope = scope.model_copy(update={"team_wide": [*scope.team_wide, "size.harness_changes"]})
         status = await finishing_status(db, campaign.id) if campaign.status == "finishing" and repository is None else None
         return CampaignPageResponse(
-            campaign=header, scope=scope, source="live", frozen_at=None, snapshot=snapshot, reason=None,
-            ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" else None,
+            campaign=header, scope=scope, source="live" if snapshot is not None else "building",
+            frozen_at=None, snapshot=snapshot, reason=None if snapshot is not None else "snapshot_building",
+            ready_to_finish=snapshot.ready_to_finish if campaign.status == "active" and snapshot is not None else None,
             finishing=CampaignFinishingStatus.model_validate(status) if status is not None else None)
+    stored, frozen, unreadable = await _stored(db, campaign)
     if repository is not None:  # a finished campaign has only its campaign-wide frozen version: never rebuilt or guessed
-        try:
-            stored = await snapshots.latest(db, campaign.id)
-            frozen = _valid(stored, campaign)
-        except json.JSONDecodeError:
-            frozen = None
         # The frozen version establishes the campaign's repositories only when it is valid, is this campaign's, and lists
         # every repository with a complete read and a usable owner/name. Then a name that it does not list is refused.
         # Otherwise (invalid, older, foreign or incomplete data) the view is just not stored.
@@ -136,16 +146,13 @@ async def campaign_page(db, campaign: Campaign, client, repository: str | None =
             raise snapshots.RepositoryNotInCampaign(repository)
         return CampaignPageResponse(campaign=header, scope=scope, source="unavailable", frozen_at=None, snapshot=None,
                                     reason="repository_view_not_stored")
-    unreadable = CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None,
-                                      reason="snapshot_invalid")
-    try:
-        stored = await snapshots.latest(db, campaign.id)
-    except json.JSONDecodeError:  # SQLite decodes the stored JSON while it reads the row. Other errors stay errors.
-        return unreadable
+    invalid = CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None,
+                                   reason="snapshot_invalid")
+    if unreadable:
+        return invalid
     if stored is None:
         return CampaignPageResponse(campaign=header, source="unavailable", frozen_at=None, snapshot=None, reason="no_snapshot")
-    snapshot = _valid(stored, campaign)
-    if snapshot is None:
-        return unreadable
+    if frozen is None:
+        return invalid
     return CampaignPageResponse(campaign=header, source="frozen", frozen_at=_naive_utc(stored.created_at),
-                                snapshot_version=stored.version, snapshot=snapshot, reason=None)
+                                snapshot_version=stored.version, snapshot=frozen, reason=None)

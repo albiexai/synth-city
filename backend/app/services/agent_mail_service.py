@@ -203,6 +203,7 @@ class AgentMailService:
                 async with db.begin_nested():
                     db.add(member)
                     await db.flush()
+                    await self._record_slot_member_bound(db, member)
             except IntegrityError:
                 result = await db.execute(
                     select(MailTeamMember).where(
@@ -223,6 +224,19 @@ class AgentMailService:
                 member.charter = values["charter"]  # type: ignore[assignment]
             member.updated_at = datetime.utcnow()
         return member
+
+    async def _record_slot_member_bound(self, db: AsyncSession, member: MailTeamMember) -> None:
+        if member.participant_kind != "team_slot" or member.team_slot_id is None:
+            return
+        slot = await db.get(AgentTeamSlot, member.team_slot_id)
+        if slot is None or slot.preset_id != member.team_preset_id:
+            return
+        from app.services import factory_audit_service as audit
+
+        await audit.record_slot_change(
+            db, slot, before={"slot_member_id": None}, after={"slot_member_id": member.id},
+            source="agent_mail_service.bind_slot_member", actor=audit.derive_actor(actor_kind="system"),
+        )
 
     async def _get_or_create_repo_member(self, db: AsyncSession, cwd: str) -> MailTeamMember:
         return await self._get_or_create_member_by_values(db, self._repo_member_values(cwd))
@@ -1643,6 +1657,15 @@ class AgentMailService:
                 await decision_waits.record_mail_wait_ended(
                     db, root.id, outcome="answered", answered_by_member_id=request.sender_member_id,
                     source="agent_mail_service._send_message")
+        elif sender_actor_id is not None and asked_version is not None and payload.get("kind") != "campaign_ask_lesson":
+            # The Supervisor answers through the actor reply route. Resolve its pending finish
+            # request atomically with the reply, leaving a request sealed by the freeze superseded.
+            await db.execute(update(MailMessage).where(
+                MailMessage.id == request.thread_root_id,
+                MailMessage.kind == "context_request",
+                MailMessage.request_status == "pending",
+                MailMessage.payload["supervisor_actor_id"].as_integer() == sender_actor_id,
+            ).values(request_status="answered"))
 
         return message, recipients
 

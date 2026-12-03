@@ -1,16 +1,15 @@
-import { Link, useSearchParams } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { formatServerTime } from "@/lib/serverTime";
 import type { AgentTeamPreset, AgentTeamSummary, CampaignUnderWayItem } from "@/types/agentTeams";
 import { RelativeTime } from "../RelativeTime";
 import { anchor } from "../styles";
-import { workLink } from "../../filterHelpers";
 import { campaignShown, finishedCampaigns } from "./campaign";
 import { CampaignBar } from "./CampaignBar";
-import { CampaignHealth } from "./CampaignHealth";
+import { FinishedCampaigns } from "./FinishedCampaigns";
 import type { CampaignHealthResponse } from "@/types/factory";
 import type { ReadState } from "../../reads";
 
-/** A team's live campaign and the read of its health (#1256). A card without one shows no health block. */
+/** A team's live campaign and the read of its health (#1256). A team row without one shows no health. */
 export type CampaignHealthRead = { campaignId: number; state: ReadState<CampaignHealthResponse> };
 
 function parentLabel(url: string | null) {
@@ -43,7 +42,7 @@ function More({ count, to }: { count: number; to: string }) {
   );
 }
 
-function CampaignCard({ preset, summary, health }: { preset: AgentTeamPreset; summary: AgentTeamSummary; health?: CampaignHealthRead }) {
+function CampaignCard({ preset, summary }: { preset: AgentTeamPreset; summary: AgentTeamSummary }) {
   const c = summary.campaign!;
   const notStarted = c.not_started_count ?? 0;
   // Escalated or failed items need attention (#1129); older responses omit the count.
@@ -171,7 +170,6 @@ function CampaignCard({ preset, summary, health }: { preset: AgentTeamPreset; su
           </ol>
         </div>
       )}
-      {health && <CampaignHealth teamId={preset.id} campaignId={health.campaignId} state={health.state} />}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dashed pt-3 text-sm">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-muted-foreground">Your decisions ahead:</span>
@@ -203,28 +201,16 @@ function CampaignCard({ preset, summary, health }: { preset: AgentTeamPreset; su
 export function CampaignProgress({
   presets,
   summaries,
-  health,
 }: {
   presets: AgentTeamPreset[];
   summaries: (AgentTeamSummary | null)[];
-  health?: Record<number, CampaignHealthRead>;
 }) {
   const cards = presets.flatMap((preset, index) => {
     const summary = summaries[index];
     return summary && campaignShown(summary.campaign) ? [{ preset, summary }] : [];
   });
-  const [params] = useSearchParams();
-  // Work filters one team at a time, so each team with finished campaigns gets its own link, with the page's filters.
-  const finished = presets.flatMap((preset, index) => {
-    const count = finishedCampaigns(summaries[index]?.campaign);
-    if (count === 0) return [];
-    const query = new URLSearchParams(params);
-    query.set("team_id", String(preset.id));
-    return [{ preset, count, href: workLink(query, "finished") }];
-  });
-  const finishedTotal = finished.reduce((total, team) => total + team.count, 0);
-  const finishedLabel = `${finishedTotal} finished ${finishedTotal === 1 ? "campaign" : "campaigns"}`;
-  if (cards.length === 0 && finished.length === 0) return null;
+  const hasFinished = presets.some((_, index) => finishedCampaigns(summaries[index]?.campaign) > 0);
+  if (cards.length === 0 && !hasFinished) return null;
   return (
     <section aria-labelledby="progress-heading" className="space-y-2">
       <div className="flex items-baseline justify-between gap-3">
@@ -236,23 +222,11 @@ export function CampaignProgress({
       {cards.length > 0 && (
         <div className="rounded-lg border bg-card">
           {cards.map(({ preset, summary }) => (
-            <CampaignCard key={preset.id} preset={preset} summary={summary} health={health?.[preset.id]} />
+            <CampaignCard key={preset.id} preset={preset} summary={summary} />
           ))}
         </div>
       )}
-      {finished.length === 1 && (
-        <p className="text-sm" data-testid="finished-campaigns">
-          <Link className={anchor} to={finished[0].href}>{finishedLabel} ›</Link>
-        </p>
-      )}
-      {finished.length > 1 && (
-        <p className="flex flex-wrap gap-x-3 gap-y-1 text-sm" data-testid="finished-campaigns">
-          <span>{finishedLabel}:</span>
-          {finished.map(({ preset, href }) => (
-            <Link key={preset.id} className={anchor} to={href}>{preset.name} ›</Link>
-          ))}
-        </p>
-      )}
+      <FinishedCampaigns presets={presets} summaries={summaries} />
     </section>
   );
 }

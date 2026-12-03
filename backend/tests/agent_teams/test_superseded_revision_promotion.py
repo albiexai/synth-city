@@ -24,9 +24,10 @@ from app.services.github_approval_service import github_approval_service
 from app.services.github_ci_watch_service import github_ci_watch_service as ci_watch
 from app.services.github_verification_service import github_verification_service as service
 from tests.agent_teams.test_github_verification_service import (  # noqa: F401  (fixtures and helpers shared)
-    _HoldClient, _implementation_revision, _item, _owner, _scope, db,
+    _HoldClient, _implementation_revision, _item, _owner, _scope, _database, db,
 )
 from tests.agent_teams.test_head_acceptance import slot_member, twin  # noqa: F401  (fixtures and helpers shared)
+from tests.agent_teams.test_settled_revision_promotion import _promotion_mocks, _promotion_race_database
 
 OLD = "c" * 40  # the head the superseded revision submitted
 HEAD = "a" * 40  # the head pushed afterwards and accepted
@@ -95,9 +96,16 @@ def _untouched(case):
     assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["stopped", "plain"])
-async def test_an_accepted_green_ready_unheld_item_on_a_superseded_revision_is_merged(db, shape):
+async def test_an_accepted_green_ready_unheld_item_on_a_superseded_revision_is_merged():
+    for shape in ('stopped', 'plain'):
+        with _promotion_mocks():
+            async with _database() as db:
+                await _check_an_accepted_green_ready_unheld_item_on_a_superseded_revision_is_merged(db, shape)
+
+
+async def _check_an_accepted_green_ready_unheld_item_on_a_superseded_revision_is_merged(db, shape):
     case = await superseded_case(db, shape=shape)
     assert case.item.dispatch_status == "dispatched" and case.item.last_verified_sha == OLD
     await case.tick()
@@ -107,17 +115,21 @@ async def test_an_accepted_green_ready_unheld_item_on_a_superseded_revision_is_m
     assert (case.revision.status, case.revision.completed_at) == ("superseded", ENDED_AT)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["stopped", "plain"])
-async def test_without_the_promotion_step_the_item_stays_dispatched(db, monkeypatch, shape):
-    """The removal control: this is the gap #972 reports, kept as a test of what the new step is for."""
-    monkeypatch.setattr(service, "_promote_settled_revision", AsyncMock())
-    case = await superseded_case(db, shape=shape)
-    await case.tick()
-    assert case.item.dispatch_status == "dispatched" and case.client.merge_calls == 0
-    assert case.item.last_verified_sha == OLD
+async def test_without_the_promotion_step_the_item_stays_dispatched():
+    for shape in ('stopped', 'plain'):
+        with _promotion_mocks() as monkeypatch:
+            async with _database() as db:
+                """The removal control: this is the gap #972 reports, kept as a test of what the new step is for."""
+                monkeypatch.setattr(service, "_promote_settled_revision", AsyncMock())
+                case = await superseded_case(db, shape=shape)
+                await case.tick()
+                assert case.item.dispatch_status == "dispatched" and case.client.merge_calls == 0
+                assert case.item.last_verified_sha == OLD
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_without_the_observer_the_item_stays_dispatched(db, monkeypatch):
     monkeypatch.setattr(service, "_observe_superseded_revision", AsyncMock())
@@ -126,6 +138,7 @@ async def test_without_the_observer_the_item_stays_dispatched(db, monkeypatch):
     assert case.item.dispatch_status == "dispatched" and case.client.merge_calls == 0
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_human_policy_promotes_to_ready_for_review_and_never_merges(db, monkeypatch):
     notify = AsyncMock()
@@ -138,24 +151,35 @@ async def test_the_human_policy_promotes_to_ready_for_review_and_never_merges(db
     _untouched(case)
 
 
-BLOCKERS = [
-    ("no_acceptance", dict(accepted_head=None), "dispatched", "acceptance"),
-    ("acceptance_for_the_old_head", dict(accepted_head=OLD), "dispatched", "acceptance"),
-    ("acceptance_for_another_head", dict(accepted_head=OTHER), "dispatched", "acceptance"),
-    ("checks_pending", dict(checks=[{"name": "ci", "status": "in_progress", "conclusion": None}]),
-     "dispatched", "checks"),
-    ("a_check_failed", dict(checks=[{"name": "ci", "status": "completed", "conclusion": "failure"}]),
-     "dispatched", "checks"),
-    ("no_checks", dict(checks=[]), "dispatched", "checks"),
-    ("draft", dict(draft=True), "dispatched", "draft"),
-    ("hold_label", dict(labels=[{"name": "review-hold"}]), "ready_for_review", "held"),
-]
-
-
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["stopped", "plain"])
-@pytest.mark.parametrize("name,overrides,status,word", BLOCKERS, ids=[b[0] for b in BLOCKERS])
-async def test_each_blocker_records_its_reason_and_merges_nothing(db, shape, name, overrides, status, word):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('no_acceptance', dict(accepted_head=None), 'dispatched', 'acceptance'),
+        ('acceptance_for_the_old_head', dict(accepted_head=OLD), 'dispatched', 'acceptance'),
+        ('acceptance_for_another_head', dict(accepted_head=OTHER), 'dispatched', 'acceptance'),
+    ), id="acceptance"),
+    pytest.param((
+        ('checks_pending', dict(checks=[{'name': 'ci', 'status': 'in_progress', 'conclusion': None}]), 'dispatched', 'checks'),
+        ('a_check_failed', dict(checks=[{'name': 'ci', 'status': 'completed', 'conclusion': 'failure'}]), 'dispatched', 'checks'),
+        ('no_checks', dict(checks=[]), 'dispatched', 'checks'),
+    ), id="checks"),
+    pytest.param((('draft', dict(draft=True), 'dispatched', 'draft'),), id="draft"),
+    pytest.param((
+        ('hold_label', dict(labels=[{'name': 'review-hold'}]), 'ready_for_review', 'held'),
+    ), id="hold"),
+])
+async def test_each_blocker_records_its_reason_and_merges_nothing(cases):
+    for shape in ('stopped', 'plain'):
+        for name, overrides, status, word in cases:
+            with _promotion_mocks():
+                async with _database() as db:
+                    await _check_each_blocker_records_its_reason_and_merges_nothing(
+                        db, shape, name, overrides, status, word,
+                    )
+
+
+async def _check_each_blocker_records_its_reason_and_merges_nothing(db, shape, name, overrides, status, word):
     case = await superseded_case(db, shape=shape, **overrides)
     retries_before = case.item.retry_count
     await case.tick()
@@ -175,6 +199,7 @@ async def test_a_reason_is_written_once_not_on_every_poll(db):
     assert (case.item.status_note, case.item.updated_at) == (note, stamp)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_blocker_that_clears_lets_the_next_pass_promote(db):
     case = await superseded_case(db, checks=[{"name": "ci", "status": "in_progress", "conclusion": None}])
@@ -185,6 +210,7 @@ async def test_a_blocker_that_clears_lets_the_next_pass_promote(db):
     assert case.item.dispatch_status == "merged" and case.client.merge_calls == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_head_that_moves_during_the_check_read_stops_the_promotion(db):
     case = await superseded_case(db)
@@ -200,9 +226,16 @@ async def test_a_head_that_moves_during_the_check_read_stops_the_promotion(db):
     assert case.item.last_verified_sha == OLD
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["stopped", "plain"])
-async def test_a_promoted_item_is_carried_to_the_merge_by_a_later_poll(db, shape):
+async def test_a_promoted_item_is_carried_to_the_merge_by_a_later_poll():
+    for shape in ('stopped', 'plain'):
+        with _promotion_mocks():
+            async with _database() as db:
+                await _check_a_promoted_item_is_carried_to_the_merge_by_a_later_poll(db, shape)
+
+
+async def _check_a_promoted_item_is_carried_to_the_merge_by_a_later_poll(db, shape):
     """Neither shape may strand a promoted item: a hold on the first poll is read again on the next."""
     case = await superseded_case(db, shape=shape, labels=[{"name": "review-hold"}])
     await case.tick()
@@ -212,6 +245,7 @@ async def test_a_promoted_item_is_carried_to_the_merge_by_a_later_poll(db, shape
     assert case.item.dispatch_status == "merged" and case.client.merge_calls == 1
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["escalated", "merged"])
 async def test_an_item_that_is_not_dispatched_or_in_review_is_left_alone(db, status):
@@ -220,6 +254,7 @@ async def test_an_item_that_is_not_dispatched_or_in_review_is_left_alone(db, sta
     assert case.client.merge_calls == 0 and case.item.dispatch_status == status
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_handoff_in_progress_is_not_promoted(db):
     case = await superseded_case(db, handoff_state="pending")
@@ -228,6 +263,7 @@ async def test_a_handoff_in_progress_is_not_promoted(db):
     assert case.item.last_verified_sha == OLD
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["diagnostic"])
 async def test_only_an_implementation_revision_is_promoted(db, phase):
@@ -239,6 +275,7 @@ async def test_only_an_implementation_revision_is_promoted(db, phase):
     assert case.client.merge_calls == 0 and case.item.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_the_merged_and_closed_outcomes_are_unchanged(db):
     merged = await superseded_case(db, shape="plain")
@@ -251,6 +288,7 @@ async def test_the_merged_and_closed_outcomes_are_unchanged(db):
     assert closed.client.merge_calls == 0 and closed.item.dispatch_status == "dispatched"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_foreign_open_response_promotes_nothing(db, monkeypatch):
     monkeypatch.setattr(service, "_logged_inconsistent", set())
@@ -260,9 +298,6 @@ async def test_a_foreign_open_response_promotes_nothing(db, monkeypatch):
         await case.tick()
     assert case.client.merge_calls == 0 and case.item.dispatch_status == "dispatched"
     assert case.item.last_verified_sha == OLD
-
-
-WITHDRAWALS = ["revision_changed", "revision_completed", "scope_disabled", "attempt_replaced"]
 
 
 def _withdraw(case, kind):
@@ -295,9 +330,21 @@ def _withdraw_during(case, maker, kind, call_number):
     return state
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", WITHDRAWALS)
-async def test_a_change_during_the_first_check_read_promotes_and_merges_nothing(twin, kind):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('revision_changed', 'revision_completed'), id="revision"),
+    pytest.param(('scope_disabled',), id="scope"),
+    pytest.param(('attempt_replaced',), id="attempt"),
+])
+async def test_a_change_during_the_first_check_read_promotes_and_merges_nothing(cases, tmp_path_factory):
+    for kind in cases:
+        with _promotion_mocks():
+            async with _promotion_race_database(tmp_path_factory.mktemp("promotion")) as twin:
+                await _check_a_change_during_the_first_check_read_promotes_and_merges_nothing(twin, kind)
+
+
+async def _check_a_change_during_the_first_check_read_promotes_and_merges_nothing(twin, kind):
     db, maker = twin
     case = await superseded_case(db)
     state = _withdraw_during(case, maker, kind, 1)
@@ -307,17 +354,26 @@ async def test_a_change_during_the_first_check_read_promotes_and_merges_nothing(
     assert case.item.last_verified_sha == OLD
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", WITHDRAWALS)
-async def test_a_change_during_a_later_read_before_the_merge_does_not_merge(twin, kind):
-    db, maker = twin
-    case = await superseded_case(db)
-    state = _withdraw_during(case, maker, kind, 2)
-    await case.tick()
-    assert state["calls"] >= 2, "the merge path must read the checks again"
-    assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
+@pytest.mark.parametrize("cases", [
+    pytest.param(('revision_changed', 'revision_completed'), id="revision"),
+    pytest.param(('scope_disabled',), id="scope"),
+    pytest.param(('attempt_replaced',), id="attempt"),
+])
+async def test_a_change_during_a_later_read_before_the_merge_does_not_merge(cases, tmp_path_factory):
+    for kind in cases:
+        with _promotion_mocks():
+            async with _promotion_race_database(tmp_path_factory.mktemp("promotion")) as twin:
+                db, maker = twin
+                case = await superseded_case(db)
+                state = _withdraw_during(case, maker, kind, 2)
+                await case.tick()
+                assert state["calls"] >= 2, "the merge path must read the checks again"
+                assert case.client.merge_calls == 0 and case.item.dispatch_status != "merged"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_with_no_change_the_two_connection_flow_still_merges(twin):
     db, maker = twin
@@ -338,9 +394,18 @@ async def _demote_the_accepting_reviewer(db):
     await db.commit()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["stopped", "plain"])
-async def test_an_acceptance_from_a_reviewer_who_is_no_longer_a_verifier_does_not_promote(db, shape):
+async def test_an_acceptance_from_a_reviewer_who_is_no_longer_a_verifier_does_not_promote():
+    for shape in ('stopped', 'plain'):
+        with _promotion_mocks():
+            async with _database() as db:
+                await _check_an_acceptance_from_a_reviewer_who_is_no_longer_a_verifier_does_not_promote(
+                    db, shape,
+                )
+
+
+async def _check_an_acceptance_from_a_reviewer_who_is_no_longer_a_verifier_does_not_promote(db, shape):
     case = await superseded_case(db, shape=shape)
     await _demote_the_accepting_reviewer(db)
     await case.tick()
@@ -350,9 +415,16 @@ async def test_an_acceptance_from_a_reviewer_who_is_no_longer_a_verifier_does_no
     _untouched(case)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["stopped", "plain"])
-async def test_the_observer_consults_the_acceptance_gate(db, monkeypatch, shape):
+async def test_the_observer_consults_the_acceptance_gate():
+    for shape in ('stopped', 'plain'):
+        with _promotion_mocks() as monkeypatch:
+            async with _database() as db:
+                await _check_the_observer_consults_the_acceptance_gate(db, monkeypatch, shape)
+
+
+async def _check_the_observer_consults_the_acceptance_gate(db, monkeypatch, shape):
     """The control: with the entry gate forced open the former-verifier fixture is promoted, so the gate is what
     stops it at entry; and the final fence, which reads the verifier role itself, still refuses the merge."""
     monkeypatch.setattr(acceptance, "gate_note", AsyncMock(return_value=None))
@@ -367,13 +439,6 @@ async def test_the_observer_consults_the_acceptance_gate(db, monkeypatch, shape)
 
 REQUIRED = ["Full backend regression tests", "Product CI gate", "Changed Python undefined names", "e2e",
             "Rename old-name guard"]
-LATE = ["handoff", "escalated", "revision_pointer", "phase", "scope_disabled", "human_policy", "autonomy_off",
-        "paused", "hold", "reviewer_role", "acceptance_negative", "approval_round", "workspace_release",
-        # V1 review 5924614352: current participants, a re-acquired lease and every column of the revision row
-        "verifier_replaced", "leader_replaced", "owner_disabled", "workspace_reacquired", "budget_changed",
-        "revision_summary_changed"]
-
-
 async def _configured_case(db, monkeypatch):
     """The superseded fixture under a modern delivery policy: all five required job identities, autonomy on."""
     monkeypatch.setattr(ci_watch, "_wake", AsyncMock(return_value=True))
@@ -451,9 +516,38 @@ def _late_change(case, maker, kind, monkeypatch, fact_id, slot_id):
     return state
 
 
+# V1 review 5924614352 added participant, lease reacquisition, and revision-row changes.
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", LATE + ["never"])
-async def test_authority_withdrawn_at_the_last_label_read_does_not_merge(twin, monkeypatch, kind):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'handoff',
+        'escalated',
+        'revision_pointer',
+        'phase',
+        'approval_round',
+    ), id="item-state"),
+    pytest.param(('scope_disabled', 'human_policy', 'autonomy_off'), id="merge-policy"),
+    pytest.param(('paused',), id="operator-pause"),
+    pytest.param(('hold',), id="review-hold"),
+    pytest.param(('reviewer_role', 'verifier_replaced'), id="verifier"),
+    pytest.param(('acceptance_negative',), id="negative-review"),
+    pytest.param(('leader_replaced',), id="leader"),
+    pytest.param(('owner_disabled',), id="owner"),
+    pytest.param(('workspace_release', 'workspace_reacquired'), id="workspace-lease"),
+    pytest.param(('budget_changed', 'revision_summary_changed'), id="revision-row"),
+    pytest.param(('never',), id="unchanged"),
+])
+async def test_authority_withdrawn_at_the_last_label_read_does_not_merge(cases, tmp_path_factory):
+    for kind in cases:
+        with _promotion_mocks() as monkeypatch:
+            async with _promotion_race_database(tmp_path_factory.mktemp("promotion")) as twin:
+                await _check_authority_withdrawn_at_the_last_label_read_does_not_merge(
+                    twin, monkeypatch, kind,
+                )
+
+
+async def _check_authority_withdrawn_at_the_last_label_read_does_not_merge(twin, monkeypatch, kind):
     db, maker = twin
     case = await _configured_case(db, monkeypatch)
     fact = (await db.execute(select(GithubHeadReview))).scalar_one()
@@ -467,12 +561,30 @@ async def test_authority_withdrawn_at_the_last_label_read_does_not_merge(twin, m
         assert case.client.merge_calls == 0, (kind, case.item.dispatch_status, case.item.status_note)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["handoff", "paused", "workspace_release", "human_policy", "autonomy_off",
-                                  "approval_round", "reviewer_role", "acceptance_negative", "hold",
-                                  "verifier_replaced", "leader_replaced", "owner_disabled", "workspace_reacquired",
-                                  "budget_changed", "revision_summary_changed"])
-async def test_authority_withdrawn_at_the_final_local_boundary_does_not_merge(twin, monkeypatch, kind):
+@pytest.mark.parametrize("cases", [
+    pytest.param(('handoff', 'approval_round'), id="item-state"),
+    pytest.param(('human_policy', 'autonomy_off'), id="merge-policy"),
+    pytest.param(('paused',), id="operator-pause"),
+    pytest.param(('hold',), id="review-hold"),
+    pytest.param(('reviewer_role', 'verifier_replaced'), id="verifier"),
+    pytest.param(('acceptance_negative',), id="negative-review"),
+    pytest.param(('leader_replaced',), id="leader"),
+    pytest.param(('owner_disabled',), id="owner"),
+    pytest.param(('workspace_release', 'workspace_reacquired'), id="workspace-lease"),
+    pytest.param(('budget_changed', 'revision_summary_changed'), id="revision-row"),
+])
+async def test_authority_withdrawn_at_the_final_local_boundary_does_not_merge(cases, tmp_path_factory):
+    for kind in cases:
+        with _promotion_mocks() as monkeypatch:
+            async with _promotion_race_database(tmp_path_factory.mktemp("promotion")) as twin:
+                await _check_authority_withdrawn_at_the_final_local_boundary_does_not_merge(
+                    twin, monkeypatch, kind,
+                )
+
+
+async def _check_authority_withdrawn_at_the_final_local_boundary_does_not_merge(twin, monkeypatch, kind):
     """The change lands after the last awaited check of the merge path and before the merge call."""
     db, maker = twin
     case = await _configured_case(db, monkeypatch)
@@ -493,9 +605,16 @@ async def test_authority_withdrawn_at_the_final_local_boundary_does_not_merge(tw
     assert case.client.merge_calls == 0, (kind, case.item.dispatch_status, case.item.status_note)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["stopped", "plain"])
-async def test_a_missing_lease_at_entry_is_refused_precisely(db, shape):
+async def test_a_missing_lease_at_entry_is_refused_precisely():
+    for shape in ('stopped', 'plain'):
+        with _promotion_mocks():
+            async with _database() as db:
+                await _check_a_missing_lease_at_entry_is_refused_precisely(db, shape)
+
+
+async def _check_a_missing_lease_at_entry_is_refused_precisely(db, shape):
     case = await superseded_case(db, shape=shape)
     await db.execute(update(GithubWorkspace).where(GithubWorkspace.leased_item_id == case.item.id)
                      .values(leased_item_id=None, lease_token=None))
@@ -506,6 +625,7 @@ async def test_a_missing_lease_at_entry_is_refused_precisely(db, shape):
     _untouched(case)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_item_that_carries_an_escalation_reason_is_refused_at_entry(db):
     case = await superseded_case(db)
@@ -518,9 +638,16 @@ async def test_an_item_that_carries_an_escalation_reason_is_refused_at_entry(db)
     _untouched(case)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["stopped", "plain"])
-async def test_a_replaced_acquisition_at_entry_is_refused_precisely(db, shape):
+async def test_a_replaced_acquisition_at_entry_is_refused_precisely():
+    for shape in ('stopped', 'plain'):
+        with _promotion_mocks():
+            async with _database() as db:
+                await _check_a_replaced_acquisition_at_entry_is_refused_precisely(db, shape)
+
+
+async def _check_a_replaced_acquisition_at_entry_is_refused_precisely(db, shape):
     """A re-acquired workspace has a new token while the revision keeps the hash it was approved with."""
     case = await superseded_case(db, shape=shape)
     await db.execute(update(GithubWorkspace).where(GithubWorkspace.leased_item_id == case.item.id)
@@ -532,6 +659,7 @@ async def test_a_replaced_acquisition_at_entry_is_refused_precisely(db, shape):
     _untouched(case)
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_refusal_note_never_overwrites_a_replaced_attempt(twin):
     """An already promoted item is replaced by a new dispatch while the capture is awaited."""

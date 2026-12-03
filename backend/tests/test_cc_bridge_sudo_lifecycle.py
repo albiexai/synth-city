@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "backend-tests.yml"
 PRIVILEGED_FILE = "tests/test_cc_bridge_real_sudo.py"
 
+@pytest.mark.invariant
 def test_the_privileged_regression_has_no_other_way_to_switch_on():
     hosted_linux = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Linux"}
     assert is_ephemeral_hosted_runner(hosted_linux)
@@ -45,6 +46,7 @@ def test_the_privileged_regression_has_no_other_way_to_switch_on():
     assert not is_ephemeral_hosted_runner({"SYNTH_CITY_PRIVILEGED_TESTS": "1"})
 
 
+@pytest.mark.invariant
 def test_the_expected_bounding_set_has_no_chown_and_no_kill():
     assert EXPECTED_CAPBND == 0x800C6
     assert not EXPECTED_CAPBND & (1 << CAP_CHOWN)
@@ -96,23 +98,27 @@ def fake_environment(version_output=SUDO_ORIGINAL, package=PACKAGE_EXPECTED, res
     }
 
 
+@pytest.mark.invariant
 def test_the_expected_sudo_is_the_exact_production_upstream_version():
     assert EXPECTED_SUDO_UPSTREAM == "1.9.15p5"
 
 
-@pytest.mark.parametrize("text,expected", [
-    (SUDO_ORIGINAL, "1.9.15p5"),
-    (SUDO_OTHER_UPSTREAM, "1.9.16p2"),
-    (SUDO_RS, None),
-    ("", None),
-    ("garbage\n", None),
-    ("Sudo version\n", None),
-    ("something Sudo version 1.9.15p5\n", None),
-])
-def test_the_sudo_version_is_read_from_the_first_line_only(text, expected):
-    assert parse_sudo_version(text) == expected
+@pytest.mark.invariant
+def test_the_sudo_version_is_read_from_the_first_line_only():
+    cases = [
+        (SUDO_ORIGINAL, "1.9.15p5"),
+        (SUDO_OTHER_UPSTREAM, "1.9.16p2"),
+        (SUDO_RS, None),
+        ("", None),
+        ("garbage\n", None),
+        ("Sudo version\n", None),
+        ("something Sudo version 1.9.15p5\n", None),
+    ]
+    for text, expected in cases:
+        assert parse_sudo_version(text) == expected
 
 
+@pytest.mark.invariant
 def test_the_original_sudo_is_attested_with_its_executable_package_image_and_kernel():
     facts = attest_sudo(**fake_environment())
     require_original_sudo(facts)
@@ -126,12 +132,14 @@ def test_the_original_sudo_is_attested_with_its_executable_package_image_and_ker
         assert fragment in text
 
 
+@pytest.mark.invariant
 def test_a_package_revision_that_differs_is_reported_and_not_hidden():
     facts = attest_sudo(**fake_environment(package="sudo\t1.9.15p5-3ubuntu5.24.04.9\tamd64"))
     require_original_sudo(facts)  # the upstream version is what is claimed
     assert "1.9.15p5-3ubuntu5.24.04.9" in format_sudo_facts(facts)
 
 
+@pytest.mark.invariant
 def test_another_upstream_version_stops_the_test_and_names_both_versions():
     facts = attest_sudo(**fake_environment(version_output=SUDO_OTHER_UPSTREAM))
     with pytest.raises(SudoAttestationError) as error:
@@ -139,6 +147,7 @@ def test_another_upstream_version_stops_the_test_and_names_both_versions():
     assert "1.9.16p2" in str(error.value) and "1.9.15p5" in str(error.value)
 
 
+@pytest.mark.invariant
 def test_sudo_rs_stops_the_test_and_is_named():
     facts = attest_sudo(**fake_environment(version_output=SUDO_RS, resolved="/usr/lib/cargo/bin/sudo"))
     assert facts["is_sudo_rs"] is True and facts["upstream_version"] is None
@@ -147,6 +156,7 @@ def test_sudo_rs_stops_the_test_and_is_named():
     assert "sudo-rs" in str(error.value)
 
 
+@pytest.mark.invariant
 def test_a_missing_sudo_stops_the_test_and_says_so():
     facts = attest_sudo(**fake_environment(found=None))
     with pytest.raises(SudoAttestationError) as error:
@@ -154,6 +164,7 @@ def test_a_missing_sudo_stops_the_test_and_says_so():
     assert "no sudo" in str(error.value).lower()
 
 
+@pytest.mark.invariant
 def test_an_unreadable_package_identity_is_reported_as_unknown_and_does_not_hide_the_version():
     facts = attest_sudo(**fake_environment(package=""))
     assert facts["package"] == "unknown"
@@ -183,6 +194,7 @@ def _privileged_job():
     return jobs[0]
 
 
+@pytest.mark.invariant
 def test_the_full_suite_ignores_only_the_privileged_file_and_the_other_jobs_are_unchanged():
     """The suite runs as shards (#1013): the shard assignment and the gate's full collection both leave out only the file."""
     import importlib.util
@@ -200,6 +212,7 @@ def test_the_full_suite_ignores_only_the_privileged_file_and_the_other_jobs_are_
     assert jobs["backend"]["name"] != "Full backend regression tests"
 
 
+@pytest.mark.invariant
 def test_the_dedicated_job_runs_on_the_ubuntu_2404_runner_and_executes_the_privileged_file():
     job = _privileged_job()
     assert job["runs-on"] == "ubuntu-24.04"
@@ -209,6 +222,7 @@ def test_the_dedicated_job_runs_on_the_ubuntu_2404_runner_and_executes_the_privi
     assert any("tests.real_sudo_support" in run for run in runs), "the sudo attestation step is missing"
 
 
+@pytest.mark.invariant
 def test_the_dedicated_job_cannot_succeed_without_running_the_test():
     job = _privileged_job()
     assert "continue-on-error" not in set(_keys(_workflow())), "no job or step may use continue-on-error"
@@ -269,6 +283,7 @@ def destructive(fake):
     return [c for c in fake.commands if c[0] in ("rm", "userdel", "pkill")]
 
 
+@pytest.mark.invariant
 def test_a_preflight_collision_creates_nothing_and_cleanup_touches_nothing(lifecycle, monkeypatch):
     agent, fake = lifecycle
     monkeypatch.setattr(agent, "_user_exists", lambda: True)  # the generated name is already taken
@@ -282,6 +297,7 @@ def test_a_preflight_collision_creates_nothing_and_cleanup_touches_nothing(lifec
     assert "useradd" not in fake.names()
 
 
+@pytest.mark.invariant
 def test_a_colliding_file_is_never_overwritten(lifecycle, monkeypatch):
     agent, fake = lifecycle
     agent.owned["user"] = True  # setup got as far as the user
@@ -294,6 +310,7 @@ def test_a_colliding_file_is_never_overwritten(lifecycle, monkeypatch):
     assert "left in place" in str(error.value)
 
 
+@pytest.mark.invariant
 def test_the_first_creation_of_the_rules_is_exclusive_and_replacement_needs_ownership(lifecycle):
     agent, fake = lifecycle
     agent.setpriv = "/usr/bin/setpriv"
@@ -305,6 +322,7 @@ def test_the_first_creation_of_the_rules_is_exclusive_and_replacement_needs_owne
     assert any(c[0] == "install" and agent.dropin in c for c in fake.commands)
 
 
+@pytest.mark.invariant
 def test_a_partial_setup_cleans_only_what_exists(lifecycle):
     agent, fake = lifecycle
     agent.owned["user"] = True
@@ -316,6 +334,7 @@ def test_a_partial_setup_cleans_only_what_exists(lifecycle):
     assert not any(c[0] == "rm" and agent.dropin in c for c in fake.commands)
 
 
+@pytest.mark.invariant
 def test_cleanup_continues_after_a_command_raises_and_reports_it(lifecycle, monkeypatch):
     agent, fake = lifecycle
     fake.raise_for = ("pkill",)  # the very first cleanup command times out
@@ -327,6 +346,7 @@ def test_cleanup_continues_after_a_command_raises_and_reports_it(lifecycle, monk
     assert "pkill" in str(error.value)
 
 
+@pytest.mark.invariant
 def test_a_surviving_process_stops_the_user_deletion_and_fails_the_cleanup(lifecycle, monkeypatch):
     agent, fake = lifecycle
     agent.owned.update(user=True, dropin=True, root_dir=True)
@@ -342,6 +362,7 @@ def test_a_surviving_process_stops_the_user_deletion_and_fails_the_cleanup(lifec
 # --- residual failure paths found in review: a partial rules file, and unreadable processes -----
 
 
+@pytest.mark.invariant
 def test_a_failure_after_the_rules_file_is_reserved_is_still_cleaned_up(lifecycle):
     """The file exists but writing its content fails. It is the test's own file, so it is removed."""
     agent, fake = lifecycle
@@ -355,6 +376,7 @@ def test_a_failure_after_the_rules_file_is_reserved_is_still_cleaned_up(lifecycl
     assert any(c[0] == "rm" and agent.dropin in c for c in fake.commands), "the partial file was not removed"
 
 
+@pytest.mark.invariant
 def test_a_reservation_that_is_not_proven_leaves_an_existing_file_alone(lifecycle, monkeypatch):
     agent, fake = lifecycle
     agent.setpriv = "/usr/bin/setpriv"
@@ -383,6 +405,7 @@ def other_uid_status(pid):
     return "Name:\tsh\nUid:\t1000\t1000\t1000\t1000\n"
 
 
+@pytest.mark.invariant
 def test_an_unreadable_process_keeps_the_user_and_fails_the_cleanup(observed, monkeypatch):
     agent, fake = observed
     monkeypatch.setattr(agent, "_proc_pids", lambda: ["10", "11"])
@@ -400,6 +423,7 @@ def test_an_unreadable_process_keeps_the_user_and_fails_the_cleanup(observed, mo
     assert "processes" in str(error.value)
 
 
+@pytest.mark.invariant
 def test_a_process_that_disappeared_is_not_a_survivor(observed, monkeypatch):
     agent, fake = observed
     monkeypatch.setattr(agent, "_proc_pids", lambda: ["10", "11"])
@@ -414,6 +438,7 @@ def test_a_process_that_disappeared_is_not_a_survivor(observed, monkeypatch):
     assert "userdel" in fake.names()
 
 
+@pytest.mark.invariant
 def test_a_process_of_the_created_uid_keeps_the_user(observed, monkeypatch):
     agent, fake = observed
     monkeypatch.setattr(agent, "_proc_pids", lambda: ["11"])
@@ -424,6 +449,7 @@ def test_a_process_of_the_created_uid_keeps_the_user(observed, monkeypatch):
     assert "11" in str(error.value)
 
 
+@pytest.mark.invariant
 def test_an_invalid_process_status_is_unknown_and_keeps_the_user(observed, monkeypatch):
     agent, fake = observed
     monkeypatch.setattr(agent, "_proc_pids", lambda: ["11"])

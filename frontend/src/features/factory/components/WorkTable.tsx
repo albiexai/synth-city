@@ -12,14 +12,47 @@ const STATE_STYLE: Record<WorkProjection["category"], string> = {
   review: "border-amber-500/60 text-amber-800 dark:text-amber-300",
   active: "border-primary/60 text-primary",
   queued: "border-border text-muted-foreground",
+  split: "border-border text-muted-foreground",
+  waiting: "border-border text-muted-foreground",
   finished: "border-border text-muted-foreground",
   unknown: "border-border text-muted-foreground",
 };
 
 // "Waiting for" is shown only while the work is not finished and someone is awaited.
 function waitingText(work: WorkProjection) {
-  if (!work.waiting || work.category === "finished") return null;
+  if (!work.waiting || work.category === "finished" || work.display_state) return null;
   return `Waiting for ${waitingActorLabel(work.waiting.actor)}: ${work.waiting.summary}`;
+}
+
+/** The state word of one item (#1905). A held item names the issue that it waits for, as a link. */
+export function StateText({ work }: { work: WorkProjection }) {
+  const state = work.display_state;
+  if (state?.kind !== "waiting") return <>{stateLabel(work)}</>;
+  return (
+    <>
+      Waiting for{" "}
+      <GithubLink identity={work.repository.github} kind="issues" id={state.dependency_issue_number}>
+        #{state.dependency_issue_number}
+      </GithubLink>
+    </>
+  );
+}
+
+/** The parts of a split parent, as links, and Ready to end when every part has merged (#1905). */
+export function SplitParts({ work }: { work: WorkProjection }) {
+  const state = work.display_state;
+  if (state?.kind !== "split") return null;
+  return (
+    <p className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+      <span>Parts:</span>
+      {state.part_issue_numbers.map((number) => (
+        <GithubLink key={number} identity={work.repository.github} kind="issues" id={number}>
+          #{number}
+        </GithubLink>
+      ))}
+      {state.ready_to_end && <strong className="text-foreground">Ready to end</strong>}
+    </p>
+  );
 }
 
 const ordinals = new Intl.PluralRules("en", { type: "ordinal" });
@@ -75,7 +108,7 @@ export function WorkTable({ rows, showOwnerQueue = false }: { rows: WorkProjecti
                     <span
                       className={`shrink-0 rounded border px-2 text-xs font-medium ${STATE_STYLE[work.category]}`}
                     >
-                      {stateLabel(work)}
+                      <StateText work={work} />
                     </span>
                     {position && (
                       <span className="shrink-0 text-xs font-medium">
@@ -99,6 +132,7 @@ export function WorkTable({ rows, showOwnerQueue = false }: { rows: WorkProjecti
                       </span>
                     )}
                   </div>
+                  <SplitParts work={work} />
                   <ScopeEffortLimit minutes={work.item.scope_default_effort_limit_minutes} />
                   <PlanEstimate estimate={work.item.plan_estimate_minutes} limit={work.item.plan_limit_minutes} />
                   <PlanRefusalNotice refusal={work.item.plan_refusal} />

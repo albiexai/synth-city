@@ -9,6 +9,7 @@ The rules are the Supervisor's design answers (2026-11-27):
   Concurrent stages in that group share the instant equally, so the shares add up to the group's time.
 - Active time comes only from recorded intervals. Time no interval covers is unaccounted, never active.
 - Each stage's own wall time and the overlap (time covered more than once) are reported beside the shares.
+- #1564: the uncovered spans themselves are returned too, so the snapshot can say why each part is unaccounted.
 """
 from __future__ import annotations
 
@@ -68,6 +69,7 @@ class AttemptStages:
     overlap_seconds: float = 0.0  # time covered by more than one stage
     total_exact: Fraction = Fraction(0)  # the window from recorded microseconds, exactly (#1495)
     groups_exact: dict[str, Fraction] = field(default_factory=dict)  # each group's time, exactly (#1496)
+    gaps: list[tuple[datetime, datetime]] = field(default_factory=list)  # the unaccounted spans (#1564)
 
 
 def breakdown(window: AttemptWindow, intervals: list[StageInterval]) -> AttemptStages:
@@ -88,6 +90,7 @@ def breakdown(window: AttemptWindow, intervals: list[StageInterval]) -> AttemptS
     groups = dict.fromkeys(GROUPS, 0.0)
     groups_exact = dict.fromkeys(GROUPS, Fraction(0))
     unaccounted = overlap = 0.0
+    gaps: list[tuple[datetime, datetime]] = []
     edges = sorted({window.start, window.end, *(t for start, end, _, _ in clipped for t in (start, end))})
     for left, right in pairwise(edges):
         seconds = (right - left).total_seconds()
@@ -97,6 +100,7 @@ def breakdown(window: AttemptWindow, intervals: list[StageInterval]) -> AttemptS
             shares[key].wall_seconds += seconds
         if not present:
             unaccounted += seconds
+            gaps.append((left, right))  # never adjacent: every edge bounds an interval of positive length
             continue
         if len(present) > 1:
             overlap += seconds
@@ -116,7 +120,8 @@ def breakdown(window: AttemptWindow, intervals: list[StageInterval]) -> AttemptS
     return AttemptStages(
         total_seconds=(window.end - window.start).total_seconds(), start_label=window.start_label, groups=groups,
         stages=[shares[key] for key in keys], unaccounted_seconds=unaccounted,
-        overlap_seconds=overlap, total_exact=exact_seconds(window.end - window.start), groups_exact=groups_exact)
+        overlap_seconds=overlap, total_exact=exact_seconds(window.end - window.start), groups_exact=groups_exact,
+        gaps=gaps)
 
 
 def exact_seconds(duration: timedelta) -> Fraction:

@@ -167,6 +167,7 @@ async def test_output_error_closes_idle_client_and_relay(monkeypatch):
     assert "test:send-error" not in pty_relay._active_relays
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_old_relay_does_not_deregister_replacement(monkeypatch):
     fake_relay_io(monkeypatch)
@@ -370,6 +371,7 @@ def test_resize_reaches_a_command_behind_a_second_pty(monkeypatch, owned, tmp_pa
         os.close(master)
 
 
+@pytest.mark.invariant
 def test_orphaned_inner_shell_is_reaped_when_sighup_is_ignored(owned, tmp_path):
     """Regression: with SIGHUP ignored, closing the relay pty used to leave the inner shell running."""
     pid_file = tmp_path / "inner.pid"
@@ -406,6 +408,7 @@ def stand_in_tmux(monkeypatch, tmp_path, body):
     monkeypatch.setattr(pty_relay, "TMUX_BINARY", str(script))
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_attach_stderr_goes_to_the_log_and_not_the_terminal(monkeypatch, tmp_path, caplog):
     stand_in_tmux(monkeypatch, tmp_path, "echo sudo: kill failed >&2; echo visible-output; sleep 0.2")
@@ -421,6 +424,7 @@ async def test_attach_stderr_goes_to_the_log_and_not_the_terminal(monkeypatch, t
     assert "test:stderr" in logged[0]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_attach_stderr_log_is_bounded(monkeypatch, tmp_path, caplog):
     stand_in_tmux(
@@ -448,6 +452,7 @@ def test_a_failed_resize_is_logged_once_per_relay(caplog):
     assert "test:log-once" in failures[0].getMessage()
 
 
+@pytest.mark.invariant
 def test_closing_the_relay_stops_reading_attach_stderr():
     """After close() nothing reads the old stderr fd, which the process may reuse."""
     read_end, write_end = os.pipe()
@@ -487,6 +492,7 @@ def queued_bytes(fd):
     return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
 
 
+@pytest.mark.invariant
 def test_one_stderr_callback_reads_a_bounded_amount_and_yields():
     """A producer that never stops must not keep one callback running: it returns, the loop runs."""
     read_end, write_end = pipe_with_room()
@@ -549,6 +555,7 @@ def draining_took_several_turns(seen_at_callback):
     return len(seen_at_callback) >= 2 and seen_at_callback[-1] > seen_at_callback[0]
 
 
+@pytest.mark.invariant
 def test_stderr_log_allowance_is_never_exceeded(caplog):
     relay = pty_relay.PtyRelay("test:stderr-allowance", read_only=False)
     limit = pty_relay._ATTACH_STDERR_RAW_LIMIT  # the total limit minus the advice line reserved up front
@@ -619,6 +626,7 @@ class FrameWebSocket:
         self.client_state = WebSocketState.DISCONNECTED
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_pty_allocation_failure_sends_one_fixed_hint_that_names_use_pty_and_no_raw_text(monkeypatch, tmp_path, caplog):
     stand_in_tmux(monkeypatch, tmp_path, FAILS_WITH_A_CONTROLLING_TERMINAL)
@@ -636,6 +644,7 @@ async def test_a_pty_allocation_failure_sends_one_fixed_hint_that_names_use_pty_
     assert len(logged) == 1 and "test:attach-fails" in logged[0]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_unrelated_attach_failure_keeps_the_generic_message(monkeypatch, tmp_path, caplog):
     stand_in_tmux(monkeypatch, tmp_path, FAILS_FOR_ANOTHER_REASON)
@@ -671,6 +680,7 @@ async def test_an_attach_that_exits_cleanly_without_output_sends_no_error_frame(
     assert websocket.frames == []
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_attach_that_cannot_start_sends_the_fixed_frame_and_logs_the_reason(monkeypatch, caplog):
     monkeypatch.setattr(pty_relay, "TMUX_BINARY", "/nonexistent-dir/tmux")
@@ -698,6 +708,7 @@ def advice_records(caplog):
     return [r for r in caplog.records if pty_relay.ATTACH_PTY_ADVICE in r.getMessage()]
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_phrase_split_across_two_separate_writes_still_gets_the_hint(monkeypatch, tmp_path, caplog):
     stand_in_tmux(monkeypatch, tmp_path, SPLIT_ACROSS_TWO_WRITES)
@@ -712,19 +723,22 @@ async def test_a_phrase_split_across_two_separate_writes_still_gets_the_hint(mon
     assert len(advice_records(caplog)) == 1
 
 
-@pytest.mark.parametrize("cut", range(1, len(PHRASE)))
-def test_the_phrase_is_found_when_it_is_split_at_any_offset(cut, caplog):
-    relay = pty_relay.PtyRelay("test:any-offset", read_only=False)
-    text = "sudo: " + PHRASE + ": Operation not permitted\n"
-    start = text.index(PHRASE)
-    with caplog.at_level(logging.WARNING, logger=pty_relay.logger.name):
-        relay._log_attach_stderr(text[: start + cut].encode())
-        assert not relay._pty_allocation_failed or cut == len(PHRASE)
-        relay._log_attach_stderr(text[start + cut :].encode())
-    assert relay._pty_allocation_failed
-    assert len(advice_records(caplog)) == 1
+@pytest.mark.invariant
+def test_the_phrase_is_found_when_it_is_split_at_any_offset(caplog):
+    for cut in range(1, len(PHRASE)):
+        caplog.clear()
+        relay = pty_relay.PtyRelay("test:any-offset", read_only=False)
+        text = "sudo: " + PHRASE + ": Operation not permitted\n"
+        start = text.index(PHRASE)
+        with caplog.at_level(logging.WARNING, logger=pty_relay.logger.name):
+            relay._log_attach_stderr(text[: start + cut].encode())
+            assert not relay._pty_allocation_failed or cut == len(PHRASE)
+            relay._log_attach_stderr(text[start + cut :].encode())
+        assert relay._pty_allocation_failed
+        assert len(advice_records(caplog)) == 1
 
 
+@pytest.mark.invariant
 def test_the_phrase_is_found_over_many_tiny_reads(caplog):
     relay = pty_relay.PtyRelay("test:tiny-reads", read_only=False)
     with caplog.at_level(logging.WARNING, logger=pty_relay.logger.name):
@@ -734,6 +748,7 @@ def test_the_phrase_is_found_over_many_tiny_reads(caplog):
     assert len(advice_records(caplog)) == 1
 
 
+@pytest.mark.invariant
 def test_a_gap_between_two_pieces_does_not_fabricate_the_phrase(caplog):
     relay = pty_relay.PtyRelay("test:no-fabrication", read_only=False)
     with caplog.at_level(logging.WARNING, logger=pty_relay.logger.name):
@@ -744,6 +759,7 @@ def test_a_gap_between_two_pieces_does_not_fabricate_the_phrase(caplog):
     assert advice_records(caplog) == []
 
 
+@pytest.mark.invariant
 def test_the_tail_is_bounded_by_the_phrase_length():
     relay = pty_relay.PtyRelay("test:tail-bound", read_only=False)
     for _ in range(200):
@@ -751,6 +767,7 @@ def test_the_tail_is_bounded_by_the_phrase_length():
     assert len(relay._stderr_tail) <= len(PHRASE) - 1
 
 
+@pytest.mark.invariant
 def test_a_repeated_marker_logs_the_advice_exactly_once(caplog):
     relay = pty_relay.PtyRelay("test:repeated", read_only=False)
     with caplog.at_level(logging.WARNING, logger=pty_relay.logger.name):
@@ -761,6 +778,7 @@ def test_a_repeated_marker_logs_the_advice_exactly_once(caplog):
     assert len(advice_records(caplog)) == 1
 
 
+@pytest.mark.invariant
 def test_the_advice_is_logged_in_full_even_after_the_raw_log_was_suppressed(caplog):
     relay = pty_relay.PtyRelay("test:late-marker", read_only=False)
     with caplog.at_level(logging.WARNING, logger=pty_relay.logger.name):
@@ -776,12 +794,14 @@ def test_the_advice_is_logged_in_full_even_after_the_raw_log_was_suppressed(capl
     assert len([r for r in caplog.records if "suppressed" in r.getMessage()]) == 1
 
 
+@pytest.mark.invariant
 def test_the_advice_names_the_rule_and_claims_no_delivery():
     advice = pty_relay.ATTACH_PTY_ADVICE
     assert "`!use_pty`" in advice and "setup docs" in advice
     assert "browser" not in advice.lower() and "lane" not in advice.lower() and "client" not in advice.lower()
 
 
+@pytest.mark.invariant
 def test_an_unrelated_failure_logs_no_advice(caplog):
     relay = pty_relay.PtyRelay("test:unrelated", read_only=False)
     with caplog.at_level(logging.WARNING, logger=pty_relay.logger.name):

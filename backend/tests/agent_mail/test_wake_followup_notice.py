@@ -99,6 +99,7 @@ def no_wakes(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_silent_rewake_notifies_the_leader_and_the_supervisor_once_each(db, native, no_wakes):
     t = await team(db)
     await delivered_rewake(db, t.builder.id)
@@ -127,6 +128,7 @@ async def test_a_silent_rewake_notifies_the_leader_and_the_supervisor_once_each(
     (None, None, True, True),
     (None, None, False, False),
 ])
+@pytest.mark.invariant
 async def test_notice_uses_current_team_policy(
     db, native, no_wakes, monkeypatch, enabled, delay, installation_enabled, due,
 ):
@@ -146,6 +148,7 @@ async def test_notice_uses_current_team_policy(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("field", "value"), [("wake_followup_enabled", False), ("wake_followup_delay_seconds", 301)])
+@pytest.mark.invariant
 async def test_policy_change_during_native_read_cancels_notice(db, no_wakes, monkeypatch, field, value):
     t = await team(db, wake_followup_enabled=True)
     await delivered_rewake(db, t.builder.id)
@@ -163,6 +166,7 @@ async def test_policy_change_during_native_read_cancels_notice(db, no_wakes, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_notice_wakes_nobody(db, native, no_wakes):
     t = await team(db)
     await delivered_rewake(db, t.builder.id)
@@ -178,6 +182,7 @@ async def test_the_notice_wakes_nobody(db, native, no_wakes):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_second_tick_adds_no_second_notice(db, native, no_wakes):
     t = await team(db)
     await delivered_rewake(db, t.builder.id)
@@ -190,6 +195,7 @@ async def test_a_second_tick_adds_no_second_notice(db, native, no_wakes):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_two_concurrent_ticks_send_one_notice_each(tmp_path, monkeypatch, no_wakes):
     """Two repository jobs sweep at once. The unique delivery key and the sweep lock keep it to one each."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/mail.db")
@@ -221,6 +227,7 @@ async def test_two_concurrent_ticks_send_one_notice_each(tmp_path, monkeypatch, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("activity", ["read", "acked", "sent"])
+@pytest.mark.invariant
 async def test_mail_activity_after_the_rewake_means_no_notice(db, native, no_wakes, activity):
     t = await team(db)
     await delivered_rewake(db, t.builder.id)
@@ -250,6 +257,7 @@ async def test_mail_activity_after_the_rewake_means_no_notice(db, native, no_wak
     SimpleNamespace(activity_state="idle", idle_since=None),
     None,
 ])
+@pytest.mark.invariant
 async def test_native_evidence_that_is_not_known_idle_before_the_rewake_sends_no_notice(
         db, native, no_wakes, status):
     t = await team(db)
@@ -263,6 +271,7 @@ async def test_native_evidence_that_is_not_known_idle_before_the_rewake_sends_no
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_an_unknown_state_that_becomes_known_idle_gets_one_notice_then(db, native, no_wakes):
     t = await team(db)
     await delivered_rewake(db, t.builder.id)
@@ -278,6 +287,7 @@ async def test_an_unknown_state_that_becomes_known_idle_gets_one_notice_then(db,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_mail_read_during_the_native_read_cancels_the_notice(db, no_wakes, monkeypatch):
     t = await team(db)
     await delivered_rewake(db, t.builder.id)
@@ -306,6 +316,7 @@ async def test_mail_read_during_the_native_read_cancels_the_notice(db, no_wakes,
     {"result": "refused"},                    # the member never got the text
     {"result": "cancelled"},
 ])
+@pytest.mark.invariant
 async def test_a_rewake_outside_the_rule_sends_no_notice(db, native, no_wakes, options):
     t = await team(db)
     await delivered_rewake(db, t.builder.id, **options)
@@ -330,6 +341,7 @@ async def test_no_active_work_item_is_said_plainly(db, native, no_wakes):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_team_without_a_supervisor_notifies_the_leader_only(db, native, no_wakes):
     t = await team(db, supervisor=None)
     await delivered_rewake(db, t.builder.id)
@@ -338,18 +350,6 @@ async def test_a_team_without_a_supervisor_notifies_the_leader_only(db, native, 
     await wake_followup_service.tick(db, NOW)
 
     assert [m.delivery_key for m in await notices(db)] == ["rewake-notice:7:leader"]
-
-
-@pytest.mark.asyncio
-async def test_the_notice_can_be_switched_off(db, native, no_wakes, monkeypatch):
-    t = await team(db)
-    await delivered_rewake(db, t.builder.id)
-    native[t.builder.id] = idle(aware(REWAKE_AT - timedelta(minutes=10)))
-    monkeypatch.setattr(settings, "wake_followup_enabled", False)
-
-    await wake_followup_service.tick(db, NOW)
-
-    assert await notices(db) == []
 
 
 async def written_supervisor_notice(db, native):
@@ -362,6 +362,7 @@ async def written_supervisor_notice(db, native):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_supervisor_notice_reaches_the_bound_supervisors_inbox_and_thread_gate(db, native, no_wakes):
     """A raw row is not delivery. The Supervisor reads through supervisor_inbox and require_supervisor_thread."""
     t, row = await written_supervisor_notice(db, native)
@@ -376,6 +377,7 @@ async def test_the_supervisor_notice_reaches_the_bound_supervisors_inbox_and_thr
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_another_actor_cannot_read_the_notice(db, native, no_wakes):
     t, row = await written_supervisor_notice(db, native)
     other = SimpleNamespace(id=SUPERVISOR_ID + 1)
@@ -387,6 +389,7 @@ async def test_another_actor_cannot_read_the_notice(db, native, no_wakes):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_the_supervisor_notice_has_a_fixed_subject_and_an_exact_payload(db, native, no_wakes):
     t, row = await written_supervisor_notice(db, native)
 
@@ -415,6 +418,7 @@ async def test_the_supervisor_notice_has_a_fixed_subject_and_an_exact_payload(db
     {"supervisor_actor_id": "6"},
     {"audience_type": "member"},
 ])
+@pytest.mark.invariant
 async def test_a_changed_shape_is_not_a_supervisor_message(db, native, no_wakes, change):
     """The gate is not broadened: any deviation from the strict shape is refused."""
     t, row = await written_supervisor_notice(db, native)
@@ -439,6 +443,7 @@ async def test_a_changed_shape_is_not_a_supervisor_message(db, native, no_wakes,
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_a_notice_without_a_slot_or_work_item_is_still_a_supervisor_message(db, native, no_wakes):
     t, row = await written_supervisor_notice(db, native)
     payload = dict(row.payload, slot_id=None, issue_number=None)

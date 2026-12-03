@@ -11,6 +11,9 @@ from app.main import app
 from app.models import factory_schemas as wire
 from app.models.database import GithubWorkItem, MailAgentSession, TeamGithubScope
 from app.services import factory_projection_service as projection
+from app.services import heavy_read_admission as admission_module
+from app.services import shared_read_cache as cache_module
+from app.services.operations_health_service import operations_health_service
 
 pytestmark = pytest.mark.asyncio
 FIXTURES = Path(__file__).parent / "fixtures" / "v1-p04"
@@ -43,11 +46,20 @@ async def test_frontend_backend_fixture_parity():
         assert "explicit_assignment" not in p01_text
 
 
+@pytest.mark.invariant
 async def test_frozen_response_contract(factory_client, factory_store, monkeypatch, request):
     files = {}
     ids = factory_store.ids
+    now = 0.0
+    monkeypatch.setattr(cache_module, "monotonic", lambda: now)
+    monkeypatch.setattr(admission_module, "monotonic", lambda: now)
+    monkeypatch.setattr(cache_module, "heavy_read_admission", admission_module.HeavyReadAdmission())
+    monkeypatch.setattr(operations_health_service, "_session", factory_store.maker)
 
     async def record(file, scenario, endpoint, query=None, status=200, method="GET", **kwargs):
+        nonlocal now
+        # Each fixture scenario observes its own staged state after any preceding TTL.
+        now += cache_module.READ_TTL_SECONDS
         response = await factory_client.request(method, endpoint, params=query, **kwargs)
         assert response.status_code == status, response.text
         files.setdefault(file, {})[scenario] = {
@@ -200,6 +212,7 @@ V13_FORBIDDEN_FIELDS = {
 }
 
 
+@pytest.mark.invariant
 async def test_v13_frozen_responses_enforce_explicit_field_allowlist():
     """V13: projections omit nonce/head identity, workspace paths, and raw summaries.
 
@@ -208,7 +221,7 @@ async def test_v13_frozen_responses_enforce_explicit_field_allowlist():
     """
     safe_item_keys = set(wire.SafeWorkItem.model_fields) - {
         "scope_default_effort_limit_minutes", "plan_estimate_minutes", "plan_limit_minutes", "plan_refusal",
-        "difficulty_provenance",
+        "difficulty_provenance", "dispatch_priority",
     }
     summary = json.loads((FIXTURES / "schema.json").read_text())["models"]["AgentTeamSummaryResponse"]
     assert set(summary["properties"]) == set(wire.AgentTeamSummaryResponse.model_fields)
@@ -243,7 +256,6 @@ async def test_v13_frozen_responses_enforce_explicit_field_allowlist():
     for scenario in work_list.values():
         for projection in scenario["response"]["items"]:
             assert set(projection["item"]) == safe_item_keys
-
 
 
 async def test_contract_versions_manifest_hashes():

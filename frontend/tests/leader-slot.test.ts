@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { autonomousLeaderSlotId } from '../src/features/agent-teams/leaderSlot'
 
-describe('autonomous Leader selection', () => {
+describe('autonomous Leader selection', () => { // invariant
   it('uses the assigned enabled slot, not order or descriptive Role text', () => {
     const slots = [
       { id: 1, position: 0, enabled: false, role: 'leader' },

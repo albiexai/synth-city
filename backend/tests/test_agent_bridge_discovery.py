@@ -9,12 +9,13 @@ import pytest
 def opencode_member_argv(monkeypatch):
     # OpenCode discovery needs the pane process's readable argv (#731). Give the
     # synthetic PID 444 an explicit member argv so the test never reads host /proc.
-    from app.services import opencode_process_identity
+    from app.services.providers import opencode_cli
 
     argv = {444: ["/usr/local/bin/opencode", "/repo/d", "--standalone", "--session", "ses_fixture"]}
-    monkeypatch.setattr(opencode_process_identity, "read_argv", lambda pid: argv.get(pid))
+    monkeypatch.setattr(opencode_cli.opencode_process_identity, "read_argv", lambda pid: argv.get(pid))
 
 
+@pytest.mark.invariant
 def test_discover_agent_sessions_returns_mixed_providers(opencode_member_argv):
     from app.services.agent_bridge.discovery import discover_agent_sessions
 
@@ -60,6 +61,7 @@ def test_discover_agent_sessions_can_filter_provider(opencode_member_argv):
     assert sessions[0]["provider"] == "codex-cli"
 
 
+@pytest.mark.invariant
 def test_discover_agent_sessions_includes_team_environment():
     from app.services.agent_bridge.discovery import discover_agent_sessions
 
@@ -104,6 +106,7 @@ def test_discover_agent_sessions_includes_team_environment():
             "team_slot_color": "green",
         }
     ]
+@pytest.mark.invariant
 def test_team_environment_accepts_only_the_new_namespace():
     from app.services.agent_bridge.discovery import _parse_tmux_environment
 
@@ -112,3 +115,69 @@ def test_team_environment_accepts_only_the_new_namespace():
     assert _parse_tmux_environment(old) == {}
     assert _parse_tmux_environment(new + "\n" + old) == {
         "team_preset_id": 71, "team_slot_id": 72, "team_slot_name": "New"}
+
+
+def test_launch_snapshot_only_follows_the_exact_spawned_pane(monkeypatch, tmp_path):
+    from app.services.agent_bridge import discovery, spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    # Same cwd and team context for every row, including a sibling and reused targets.
+    panes = "\n".join([
+        "repo:1.1|repo|main|%7|/repo|111|codex",
+        "repo:1.2|repo|main|%8|/repo|112|codex",
+        "repo:1.1|repo|main|%7|/repo|113|codex",
+        "repo:1.1|repo|main|%9|/repo|111|codex",
+        "repo:1.1|repo|main|%7|/repo|111|claude",
+        "other:1.1|other|main|%7|/repo|111|codex",
+    ])
+    outputs = {
+        "new-session": "111|%7|1.1\n",
+        "list-panes": panes,
+        "show-environment": "SYNTH_CITY_TEAM_SLOT_ID=20\nSYNTH_CITY_MODEL=not-the-launch-model",
+    }
+    monkeypatch.setattr(spawn, "_spawned_sessions", {})
+    monkeypatch.setattr(spawn, "_session_name_for", lambda _: "repo")
+    monkeypatch.setattr(spawn.subprocess, "run", lambda argv, **_: SimpleNamespace(
+        returncode=0, stdout=outputs[argv[1]], stderr="",
+    ))
+    spawn.spawn_session("codex-cli", SpawnCommandOptions(
+        directory=str(tmp_path), model="gpt-5.5", reasoning_effort="high",
+        profile="private-profile", prompt="private prompt",
+    ))
+    sessions = discovery.discover_agent_sessions()
+    assert sessions[0]["launch_metadata"] == {"model": "gpt-5.5", "reasoning_effort": "high"}
+    assert all("launch_metadata" not in other for other in sessions[1:])
+
+
+@pytest.mark.parametrize(("provider", "command", "options", "expected"), [
+    ("codex-cli", "codex", {}, None),
+    ("copilot-cli", "copilot", {"platform": "bedrock", "reasoning_effort": "unknown"}, None),
+    ("codex-cli", "codex", {"model": "gpt-5.5\nprivate text"}, None),
+    ("claude-code", "claude", {"platform": "bedrock", "bedrock_model": " vendor.model-v1 "},
+     {"platform": "bedrock", "model": "vendor.model-v1"}),
+    ("claude-code", "claude", {"platform": "bedrock",
+     "bedrock_model": "arn:aws:bedrock:us-east-1:123456789012:inference-profile/private"},
+     {"platform": "bedrock"}),
+    ("muse-cli", "muse", {"model": " muse-spark-1.3 "}, {"platform": "meta", "model": "muse-spark-1.3"}),
+    ("antigravity-cli", "agy", {"reasoning_effort": "max"}, {"platform": "google", "reasoning_effort": "max"}),
+])
+def test_discovery_only_publishes_applied_public_settings(monkeypatch, tmp_path, provider, command, options, expected):
+    from app.services.agent_bridge import discovery, spawn
+    from app.services.providers.base import SpawnCommandOptions
+
+    outputs = {
+        "new-session": "111|%7|1.1",
+        "list-panes": f"repo:1.1|repo|main|%7|/repo|111|{command}",
+        "show-environment": "",
+    }
+    monkeypatch.setattr(spawn, "_spawned_sessions", {})
+    monkeypatch.setattr(spawn, "_session_name_for", lambda _: "repo")
+    monkeypatch.setattr(spawn.subprocess, "run", lambda argv, **_: SimpleNamespace(
+        returncode=0, stdout=outputs[argv[1]], stderr="",
+    ))
+    spawn.spawn_session(provider, SpawnCommandOptions(directory=str(tmp_path), **options))
+    pane, = discovery.discover_agent_sessions(provider)
+    if expected is None:
+        assert "launch_metadata" not in pane
+    else:
+        assert pane["launch_metadata"] == expected

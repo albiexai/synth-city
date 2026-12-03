@@ -51,7 +51,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); resetProviderOperations(); vi.restoreAllMocks() })
 
 describe('compact harness list', () => {
-  it('shows status, version, page count and the number of teams on one card per harness', async () => {
+  it('shows status, version, page count and the number of teams on one card per harness', async () => { // invariant
     open(); await settle()
 
     // One card per harness, Antigravity CLI included (#738).
@@ -65,7 +65,7 @@ describe('compact harness list', () => {
     expect(within(card('Pi')).getByText(/No settings pages in Synth City/)).toBeInTheDocument()
   })
 
-  it('shows the page count only when the teams cannot be read', async () => {
+  it('shows the page count only when the teams cannot be read', async () => { // invariant
     vi.mocked(fetchAgentTeamPresets).mockRejectedValue(new Error('no'))
     open(); await settle()
 
@@ -73,7 +73,7 @@ describe('compact harness list', () => {
     expect(screen.queryByText(/used by/)).toBeNull()
   })
 
-  it('shows Not found in neutral grey with an install link, not an error colour', async () => {
+  it('shows Not found in neutral grey with an install link, not an error colour', async () => { // invariant
     open({ 'copilot-cli': { installed: false } }); await settle()
 
     const copilot = card('Copilot CLI')
@@ -84,7 +84,7 @@ describe('compact harness list', () => {
     expect(within(copilot).getByRole('link', { name: /How to install/ })).toHaveAttribute('href', '/harnesses/copilot-cli')
   })
 
-  it('shows the split-user search and distinguishes a launcher from an installed CLI', async () => {
+  it('shows the split-user search and distinguishes a launcher from an installed CLI', async () => { // invariant
     open({ 'copilot-cli': { installed: false, unavailable_code: 'launcher_cli_missing' },
       'opencode-cli': { installed: false } }); await settle()
 
@@ -100,7 +100,7 @@ describe('compact harness list', () => {
     expect(screen.getByText(/Installed for another account/)).toHaveTextContent("Install it for the factory's users, or put it on their PATH.")
   })
 
-  it('shows Needs setup in amber with the reason in one line', async () => {
+  it('shows Needs setup in amber with the reason in one line', async () => { // invariant
     const scenarios = fixture.scenarios as unknown as Record<string, ProviderOperations>
     open({}, id => (id === 'codex-cli' ? scenarios.mail_not_positively_configured : catalogs[id as AgentProviderId])); await settle()
 
@@ -111,14 +111,14 @@ describe('compact harness list', () => {
     expect(within(codex).getByText(/Codex Agent Mail MCP is not installed/)).toBeInTheDocument()
   })
 
-  it('opens the harness page when the whole card is clicked or when Enter or Space is pressed on it', async () => {
+  it('opens the harness page when the whole card is clicked, with Enter and Space on the focused card, and once for the inner link', async () => { // invariant
     open(); await settle()
 
     fireEvent.click(within(card('Codex CLI')).getByText(/settings pages/))
     expect(screen.getByLabelText('route')).toHaveTextContent('/harnesses/codex-cli')
-  })
 
-  it('opens the harness page with Enter and Space on the focused card, and once for the inner link', async () => {
+    // Enter and Space on the focused card, and once for the inner link (a fresh list: the click left the page).
+    cleanup(); resetProviderOperations()
     open(); await settle()
 
     fireEvent.keyDown(card('Claude Code'), { key: 'Enter' })
@@ -129,17 +129,14 @@ describe('compact harness list', () => {
     expect(screen.getByLabelText('route')).toHaveTextContent('/harnesses/codex-cli')
   })
 
-  it('shows no technical word, no Technical details and no Refresh button on a card', async () => {
+  it('shows no technical word, no Technical details and no Refresh button on a card, and uses the clickable card style, reachable by keyboard', async () => { // invariant
     open(); await settle()
 
     for (const article of screen.getAllByRole('article')) expect(article.textContent).not.toMatch(TECHNICAL)
     expect(screen.queryByText('Technical details')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Refresh observations' })).toBeNull()
-  })
 
-  it('uses the clickable card style and is reachable by keyboard', async () => {
-    open(); await settle()
-
+    // The cards use the clickable card style and are reachable by keyboard.
     for (const article of screen.getAllByRole('article')) {
       expect(article).toHaveAttribute('tabindex', '0')
       expect(article.className).toContain('border-2')

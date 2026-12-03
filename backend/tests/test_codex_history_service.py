@@ -2,7 +2,10 @@
 
 import json
 
+import pytest
 
+
+@pytest.mark.invariant
 def test_codex_history_diagnostics_omit_history_text_and_summarize_sessions(tmp_path):
     from app.services.codex_history_service import CodexHistoryService
 
@@ -74,6 +77,7 @@ def test_codex_history_diagnostics_handle_malformed_files(tmp_path):
     assert diagnostics["models_cache"]["parse_error"]
 
 
+@pytest.mark.invariant
 def test_codex_history_diagnostics_truncate_large_history_and_cache(tmp_path):
     from app.services.codex_history_service import CodexHistoryService
 
@@ -105,6 +109,7 @@ def test_codex_history_diagnostics_truncate_large_history_and_cache(tmp_path):
     assert "model-a" not in serialized
 
 
+@pytest.mark.invariant
 def test_provider_history_diagnostics_endpoint_is_codex_only(monkeypatch, tmp_path):
     from app.api.v1 import providers as providers_api
     from app.services.codex_history_service import CodexHistoryService

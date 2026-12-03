@@ -260,19 +260,23 @@ def _lines(path: Path, uid: int, max_bytes: int):
                 if remaining < 0 or not line.endswith(b"\n"):
                     return  # the line being written now: read on a later build
                 yield line
-    return identity, rows
+    return identity, rows, stream
 
 
 def _facts(path: Path, session_id: str, workspaces: tuple[Path, ...], uid: int, max_bytes: int):
     """The session's messages as (message_id, model, at, tokens), each message once, and its workspace; or the reason it
     is unknown. Cached per file version, session and workspaces."""
     try:
-        identity, rows = _lines(path, uid, max_bytes)
+        identity, rows, stream = _lines(path, uid, max_bytes)
     except _Unknown as unknown:
         return None, None, unknown.reason
     key = (str(path), identity, session_id, workspaces)
     hit = _FACTS_CACHE.get(key)
     if hit is not None:
+        try:
+            stream.close()
+        except OSError:
+            return None, None, "native_log_unreadable"
         return hit
     owner: Path | None = None
     seen: set[str] = set()

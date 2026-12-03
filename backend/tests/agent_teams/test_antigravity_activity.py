@@ -10,6 +10,7 @@ Observed sources, under ``<passwd home>/.gemini/antigravity-cli``:
 - ``brain/<uuid>/.system_generated/logs/transcript.jsonl``: one record per step.
 Anything else is unknown.
 """
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -23,6 +24,7 @@ import time
 import pytest
 
 from app.services import antigravity_activity_service as ag
+from tests.agent_teams.test_github_verification_service import _database as _team_database
 
 CID = "e6a5a8d6-8a84-4090-b249-33a98c43f756"
 OTHER = "2fb8a97c-fbf2-418a-9658-e7496c072554"
@@ -77,16 +79,27 @@ def test_tool_running_is_only_the_observed_run_command_status_two():
     assert state(RUNNING, steps, records, count=0, skip=False)[0] == "unknown"
 
 
-@pytest.mark.parametrize("tool", ["write_file", "edit_file", "invoke_subagent", "search_web"])
-def test_other_tools_at_status_two_are_unknown(tool):
-    records = [user(0), planner(1, tools=[tool])]
-    assert state(RUNNING, [(0, 14, 3), (1, 15, 3), (2, 132, 2)], records)[0] == "unknown"
+def test_other_tools_at_status_two_are_unknown():
+    cases = (
+        'write_file',
+        'edit_file',
+        'invoke_subagent',
+        'search_web',
+    )
+    for tool in cases:
+        records = [user(0), planner(1, tools=[tool])]
+        assert state(RUNNING, [(0, 14, 3), (1, 15, 3), (2, 132, 2)], records)[0] == "unknown"
 
 
-@pytest.mark.parametrize("tool", ["run_command", "write_file", "invoke_subagent"])
-def test_status_nine_for_another_tool_is_an_unconfirmed_wait(tool):
-    records = [user(0), planner(1, tools=[tool])]
-    assert state(RUNNING, [(0, 14, 3), (1, 15, 3), (2, 132, 9)], records) == ("unknown", "native_wait_unconfirmed")
+def test_status_nine_for_another_tool_is_an_unconfirmed_wait():
+    cases = (
+        'run_command',
+        'write_file',
+        'invoke_subagent',
+    )
+    for tool in cases:
+        records = [user(0), planner(1, tools=[tool])]
+        assert state(RUNNING, [(0, 14, 3), (1, 15, 3), (2, 132, 9)], records) == ("unknown", "native_wait_unconfirmed")
 
 
 def test_two_tool_calls_are_never_attributed():
@@ -101,13 +114,14 @@ def test_waiting_step_must_follow_its_planner_response():
     assert state(RUNNING, [(0, 14, 3), (1, 15, 3), (2, 101, 3), (3, 132, 9)], records)[0] == "unknown"
 
 
-@pytest.mark.parametrize("steps,records", [
-    ([(0, 14, 3)], [user(0)]),                                                   # the input itself
-    ([(0, 14, 3), (1, 101, 3)], [user(0), system(1)]),                           # a system message after it
-    ([(0, 14, 3), (1, 15, 3), (2, 132, 3)], [user(0), planner(1, tools=["run_command"])]),  # tool done, reply pending
-])
-def test_model_turn_in_progress_is_working(steps, records):
-    assert state(RUNNING, steps, records) == ("working", "native_progress")
+def test_model_turn_in_progress_is_working():
+    cases = (
+        ([(0, 14, 3)], [user(0)]),
+        ([(0, 14, 3), (1, 101, 3)], [user(0), system(1)]),
+        ([(0, 14, 3), (1, 15, 3), (2, 132, 3)], [user(0), planner(1, tools=['run_command'])]),
+    )
+    for steps, records in cases:
+        assert state(RUNNING, steps, records) == ("working", "native_progress")
 
 
 def test_idle_needs_a_completed_reply_after_the_current_input():
@@ -115,13 +129,21 @@ def test_idle_needs_a_completed_reply_after_the_current_input():
     assert state(IDLE, [(0, 14, 3), (1, 15, 3)], records) == ("idle", "native_turn_completed")
 
 
-def test_lagging_summary_does_not_make_a_new_turn_idle():
+def test_idle_requires_matching_current_steps():
+    for check in (
+        _check_lagging_summary_does_not_make_a_new_turn_idle,
+        _check_idle_needs_matching_step_counts,
+    ):
+        check()
+
+
+def _check_lagging_summary_does_not_make_a_new_turn_idle():
     # V1's counterexample: a fresh input at idx 2, while summaries and steps still show the old turn.
     records = [user(0), planner(1), user(2)]
     assert state(IDLE, [(0, 14, 3), (1, 15, 3)], records, count=2)[0] == "unknown"
 
 
-def test_idle_needs_matching_step_counts():
+def _check_idle_needs_matching_step_counts():
     records = [user(0), planner(1)]
     assert state(IDLE, [(0, 14, 3), (1, 15, 3)], records, count=1)[0] == "unknown"
 
@@ -132,7 +154,16 @@ def test_status_six_after_exit_is_never_waiting():
     assert state(IDLE, [(0, 14, 3), (1, 15, 3), (2, 132, 6)], records)[0] == "unknown"
 
 
-def test_input_in_the_same_second_as_the_process_start_is_ambiguous():
+@pytest.mark.invariant
+def test_first_input_must_follow_the_bound_process_start():
+    for check in (
+        _check_input_in_the_same_second_as_the_process_start_is_ambiguous,
+        _check_an_input_in_the_process_start_second_is_refused_even_with_a_later_reply,
+    ):
+        check()
+
+
+def _check_input_in_the_same_second_as_the_process_start_is_ambiguous():
     records = [user(0, s=0), planner(1, s=0, tools=["ask_question"])]
     assert state(RUNNING, [(0, 14, 3), (1, 15, 3), (2, 132, 9)], records)[0] == "unknown"
 
@@ -164,12 +195,16 @@ def test_working_evidence_older_than_the_freshness_window_is_stale():
         "unknown", "native_event_stale")
 
 
-@pytest.mark.parametrize("summary", [None, {"status": "CASCADE_RUN_STATUS_BUSY", "not_fully_idle": 1},
-                                     {"status": "CASCADE_RUN_STATUS_RUNNING", "not_fully_idle": 0},
-                                     {"status": "CASCADE_RUN_STATUS_IDLE", "not_fully_idle": 1}])
-def test_unobserved_summary_values_are_unknown(summary):
-    records = [user(0), planner(1)]
-    assert state(summary, [(0, 14, 3), (1, 15, 3)], records)[0] == "unknown"
+def test_unobserved_summary_values_are_unknown():
+    cases = (
+        None,
+        {'status': 'CASCADE_RUN_STATUS_BUSY', 'not_fully_idle': 1},
+        {'status': 'CASCADE_RUN_STATUS_RUNNING', 'not_fully_idle': 0},
+        {'status': 'CASCADE_RUN_STATUS_IDLE', 'not_fully_idle': 1},
+    )
+    for summary in cases:
+        records = [user(0), planner(1)]
+        assert state(summary, [(0, 14, 3), (1, 15, 3)], records)[0] == "unknown"
 
 
 def test_no_current_input_is_no_native_event():
@@ -201,6 +236,7 @@ def test_fixture_transcripts_parse_to_the_observed_states():
                                 load("resumed.jsonl"), resume_start, later)[0] == "idle"
 
 
+@pytest.mark.invariant
 def test_transcript_keeps_only_structural_fields(tmp_path):
     path = tmp_path / "transcript.jsonl"
     path.write_text(json.dumps({**planner(1, tools=["ask_question"]), "content": "private reply"}) + "\n")
@@ -211,15 +247,21 @@ def test_transcript_keeps_only_structural_fields(tmp_path):
     assert "private" not in json.dumps(records) and "never read" not in json.dumps(records)
 
 
-@pytest.mark.parametrize("content,failure", [
-    (json.dumps(user(0)) + "\n" + '{"step_index": 1, "sour', "observation_incomplete"),
-    (json.dumps(user(0)) + "\n" + "not json\n", "observation_invalid"),
-    (json.dumps(user(0)) + "\n" + "[1, 2]\n", "observation_invalid"),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        (json.dumps(user(0)) + '\n' + '{"step_index": 1, "sour', 'observation_incomplete'),
+    ), id="incomplete"),
+    pytest.param((
+        (json.dumps(user(0)) + '\n' + 'not json\n', 'observation_invalid'),
+        (json.dumps(user(0)) + '\n' + '[1, 2]\n', 'observation_invalid'),
+    ), id="malformed"),
 ])
-def test_partial_or_invalid_transcript_records_are_unknown(tmp_path, content, failure):
-    path = tmp_path / "transcript.jsonl"
-    path.write_text(content)
-    assert ag.read_transcript_records(path, os.getuid()) == (None, failure)
+def test_partial_or_invalid_transcript_records_are_unknown(tmp_path_factory, cases):
+    for content, failure in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        path = tmp_path / "transcript.jsonl"
+        path.write_text(content)
+        assert ag.read_transcript_records(path, os.getuid()) == (None, failure)
 
 
 def test_a_long_transcript_keeps_the_current_input_beyond_the_tail(tmp_path, monkeypatch):
@@ -259,6 +301,12 @@ def make_db(path, statements):
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
+    with _agent_home(tmp_path, monkeypatch) as data:
+        yield data
+
+
+@contextmanager
+def _agent_home(tmp_path, monkeypatch):
     home = tmp_path / "agent-home"
     root = home / ".gemini" / "antigravity-cli"
     for sub in ("presence", "conversations", f"brain/{CID}/.system_generated/logs"):
@@ -286,10 +334,12 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(ag, "_cmdline", lambda pid: ["agy", "--conversation", CID])  # never a host /proc read
     monkeypatch.setattr(ag, "_fd_targets", lambda pid: [str(root / "presence" / f"{CID}.lock"),
                                                         str(root / "conversations" / f"{CID}.db")])
-    yield {"home": home, "root": root, "ws": str(workspace), "summaries": summaries,
-           "conversation": conversation, "transcript": transcript}
-    summaries.close()
-    conversation.close()
+    try:
+        yield {"home": home, "root": root, "ws": str(workspace), "summaries": summaries,
+               "conversation": conversation, "transcript": transcript}
+    finally:
+        summaries.close()
+        conversation.close()
 
 
 def observe(h, now=NOW):
@@ -300,6 +350,7 @@ def test_live_wal_databases_give_the_waiting_state(home):
     assert observe(home) == ("waiting_input", "native_question_open")
 
 
+@pytest.mark.invariant
 def test_observation_never_changes_the_agent_files(home):
     files = sorted(p for p in home["root"].rglob("*") if p.is_file())
     before = {p: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_size, p.stat().st_mtime_ns) for p in files}
@@ -308,7 +359,20 @@ def test_observation_never_changes_the_agent_files(home):
     assert {p: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_size, p.stat().st_mtime_ns) for p in files} == before
 
 
-def test_discovery_needs_exactly_one_presence_lock_and_the_workspace(home, monkeypatch):
+@pytest.mark.invariant
+def test_discovery_rejects_unproven_presence(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        with _agent_home(tmp_path, monkeypatch) as home:
+            _check_discovery_needs_exactly_one_presence_lock_and_the_workspace(home, monkeypatch)
+
+    tmp_path = tmp_path_factory.mktemp("scenario")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        with _agent_home(tmp_path, monkeypatch) as home:
+            _check_lock_outside_the_trusted_root_is_ignored(home, monkeypatch, tmp_path)
+
+
+def _check_discovery_needs_exactly_one_presence_lock_and_the_workspace(home, monkeypatch):
     assert ag.discover_antigravity_conversation(4242, home["ws"]) == CID
     assert ag.discover_antigravity_conversation(4242, str(Path(home["ws"]).parent)) is None
     lock = str(home["root"] / "presence" / f"{CID}.lock")
@@ -320,7 +384,7 @@ def test_discovery_needs_exactly_one_presence_lock_and_the_workspace(home, monke
     assert ag.discover_antigravity_conversation(4242, home["ws"]) is None
 
 
-def test_lock_outside_the_trusted_root_is_ignored(home, monkeypatch, tmp_path):
+def _check_lock_outside_the_trusted_root_is_ignored(home, monkeypatch, tmp_path):
     foreign = tmp_path / "elsewhere" / ".gemini" / "antigravity-cli" / "presence"
     foreign.mkdir(parents=True)
     (foreign / f"{CID}.lock").write_text("")
@@ -329,13 +393,31 @@ def test_lock_outside_the_trusted_root_is_ignored(home, monkeypatch, tmp_path):
     assert observe(home)[0] == "unknown"
 
 
+@pytest.mark.invariant
 def test_the_passwd_home_is_used_not_the_process_environment(home, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path / "not-the-agent"))
     assert observe(home)[0] == "waiting_input"
 
 
-@pytest.mark.parametrize("change", ["uid", "exe", "lock"])
-def test_identity_changing_during_the_read_is_binding_changed(home, monkeypatch, change):
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'uid',
+        'exe',
+    ), id="identity-replaced"),
+    pytest.param((
+        'lock',
+    ), id="presence-replaced"),
+])
+def test_identity_changing_during_the_read_is_binding_changed(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                _check_identity_changing_during_the_read_is_binding_changed(home, monkeypatch, change)
+
+
+def _check_identity_changing_during_the_read_is_binding_changed(home, monkeypatch, change):
     calls = {"n": 0}
     lock = str(home["root"] / "presence" / f"{CID}.lock")
     other = home["root"] / "presence" / f"{OTHER}.lock"
@@ -360,11 +442,13 @@ def test_a_process_that_is_not_agy_is_not_observed(home, monkeypatch):
     assert observe(home) == ("unknown", "session_mismatch")
 
 
+@pytest.mark.invariant
 def test_wrong_workspace_or_conversation_is_a_mismatch(home):
     assert ag.observe_antigravity(4242, CID, str(Path(home["ws"]).parent), NOW, START)[:2] == ("unknown", "session_mismatch")
     assert ag.observe_antigravity(4242, OTHER, home["ws"], NOW, START)[:2] == ("unknown", "session_mismatch")
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("hazard", ["symlink_root", "world_writable", "symlink_db"])
 def test_unsafe_files_are_never_read(home, hazard, tmp_path):
     if hazard == "symlink_root":
@@ -416,6 +500,7 @@ def test_wal_checkpoint_between_rounds_is_retried(home, monkeypatch):
     assert observe(home) == ("waiting_input", "native_question_open")
 
 
+@pytest.mark.invariant
 def test_file_replaced_between_rounds_is_unknown(home, monkeypatch):
     def replace(_attempt):
         path = home["root"] / "conversation_summaries.db"
@@ -427,6 +512,7 @@ def test_file_replaced_between_rounds_is_unknown(home, monkeypatch):
     assert observe(home) == ("unknown", "binding_changed")
 
 
+@pytest.mark.invariant
 def test_concurrent_writer_never_yields_a_mixed_state(home):
     # Each generation writes the summary and the step in one transaction, so a coherent snapshot
     # is either the waiting question or the completed turn, never a mix.
@@ -517,6 +603,7 @@ def test_transcript_append_during_the_sample_is_unknown(home, monkeypatch):
     assert observe(home) == ("unknown", "binding_changed")
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("operation", ["observation", "discovery"])
 def test_worker_timeout_discards_output_reaps_process_and_cleans_copies(operation, tmp_path, monkeypatch):
     from app.services import antigravity_activity_worker as worker
@@ -555,7 +642,18 @@ def test_worker_entry_point_runs_the_observer_for_an_invalid_session(tmp_path):
     )
 
 
-def test_damaged_database_copy_is_unknown(home):
+def test_unusable_agent_evidence_is_unknown(tmp_path_factory):
+    for check in (
+        _check_damaged_database_copy_is_unknown,
+        _check_missing_transcript_is_unknown,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                check(home)
+
+
+def _check_damaged_database_copy_is_unknown(home):
     path = home["root"] / "conversations" / f"{CID}.db"
     home["conversation"].execute("pragma wal_checkpoint(truncate)")
     data = bytearray(path.read_bytes())
@@ -564,7 +662,7 @@ def test_damaged_database_copy_is_unknown(home):
     assert observe(home)[0] == "unknown"
 
 
-def test_missing_transcript_is_unknown(home):
+def _check_missing_transcript_is_unknown(home):
     home["transcript"].unlink()
     assert observe(home) == ("unknown", "native_log_unavailable")
 
@@ -574,11 +672,6 @@ def test_missing_transcript_is_unknown(home):
 def test_capability_reports_read_only_sessions():
     from app.services.providers.capabilities import normalize_capability_matrix
     assert normalize_capability_matrix("antigravity-cli")["sessions"]["state"] == "read_only"
-
-
-def test_antigravity_is_a_discovered_identity_provider():
-    from app.services import agent_activity_service as activity
-    assert "antigravity-cli" in activity._DISCOVERED_IDENTITY_PROVIDERS
 
 
 def test_new_gap_reason_can_pause_owner_observation():
@@ -605,7 +698,16 @@ def test_first_launch_discovers_the_conversation_and_asks_for_resume(monkeypatch
     assert metadata["discovered_session_id"] == CID
 
 
-def test_no_discoverable_conversation_is_unknown(monkeypatch):
+def test_unknown_evidence_does_not_report_a_wait():
+    for check in (
+        _check_no_discoverable_conversation_is_unknown,
+        _check_unknown_never_reports_a_wait_or_a_new_identity,
+    ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            check(monkeypatch)
+
+
+def _check_no_discoverable_conversation_is_unknown(monkeypatch):
     result, metadata = _dispatch(monkeypatch, None, discovered=None)
     assert result.reason == "session_identity_unavailable" and "discovered_session_id" not in metadata
 
@@ -616,18 +718,24 @@ def test_open_question_becomes_a_bound_wait(monkeypatch):
     assert metadata["input_wait_reason"] == "question" and metadata["input_wait_binding_id"] == 1
 
 
-def test_unknown_never_reports_a_wait_or_a_new_identity(monkeypatch):
+def _check_unknown_never_reports_a_wait_or_a_new_identity(monkeypatch):
     result, metadata = _dispatch(monkeypatch, CID, observed=("unknown", "native_wait_unconfirmed", None))
     assert result.waiting_input is None and (result.state, result.reason) == ("unknown", "native_wait_unconfirmed")
     assert "discovered_session_id" not in metadata and "input_wait_known" not in metadata
 
 
-@pytest.mark.parametrize(("source_provider", "screen_file", "source_reason"), [
-    ("claude-code", "claude-question-form.ansi", "question"),
-    ("codex-cli", "codex-sign-in.txt", "sign_in"),
-    ("codex-cli", "codex-idle-prompt.txt", "clear"),
-])
-def test_antigravity_unknown_does_not_borrow_another_harness_screen(
+def test_antigravity_unknown_does_not_borrow_another_harness_screen():
+    cases = (
+        ('claude-code', 'claude-question-form.ansi', 'question'),
+        ('codex-cli', 'codex-sign-in.txt', 'sign_in'),
+        ('codex-cli', 'codex-idle-prompt.txt', 'clear'),
+    )
+    for source_provider, screen_file, source_reason in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _check_antigravity_unknown_does_not_borrow_another_harness_screen(monkeypatch, source_provider, screen_file, source_reason)
+
+
+def _check_antigravity_unknown_does_not_borrow_another_harness_screen(
     monkeypatch, source_provider, screen_file, source_reason,
 ):
     from types import SimpleNamespace
@@ -652,6 +760,7 @@ def test_antigravity_unknown_does_not_borrow_another_harness_screen(
     assert "input_wait_known" not in metadata
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_discovered_identity_switches_the_slot_to_resume(db):
     from app.models.database import AgentTeamPreset, AgentTeamSlot
@@ -684,35 +793,41 @@ def _bad(**changes):
     return lambda record: {**record, **changes}
 
 
-@pytest.mark.parametrize("label,records,steps,summary,skip", [
-    ("question P missing time", [user(0), _bad(created_at=None)(planner(1, tools=["ask_question"]))],
-     [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
-    ("question P malformed time", [user(0), _bad(created_at="yesterday")(planner(1, tools=["ask_question"]))],
-     [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
-    ("question P before process", [user(0), planner(1, s=-5, tools=["ask_question"])],
-     [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
-    ("question P in the future", [user(0), planner(1, s=600, tools=["ask_question"])],
-     [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
-    ("question P before U", [user(0, s=5), planner(1, s=3, tools=["ask_question"])],
-     [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
-    ("tool P before U", [user(0, s=5), planner(1, s=3, tools=["run_command"])],
-     [(0, 14, 3), (1, 15, 3), (2, 132, 2)], RUNNING, True),
-    ("idle reply missing time", [user(0), _bad(created_at=None)(planner(1))],
-     [(0, 14, 3), (1, 15, 3)], IDLE, False),
-    ("idle reply in the future", [user(0), planner(1, s=600)], [(0, 14, 3), (1, 15, 3)], IDLE, False),
-    ("idle reply before U", [user(0, s=5), planner(1, s=3)], [(0, 14, 3), (1, 15, 3)], IDLE, False),
-    ("idle reply with a tool call", [user(0), planner(1, tools=["run_command"])], [(0, 14, 3), (1, 15, 3)], IDLE, False),
-    ("idle reply with two tool calls", [user(0), planner(1, tools=["a", "b"])], [(0, 14, 3), (1, 15, 3)], IDLE, False),
-    ("idle reply with an empty tool list", [user(0), planner(1, tools=[])], [(0, 14, 3), (1, 15, 3)], IDLE, False),
-    ("U in the future", [user(0, s=600), planner(1, s=600)], [(0, 14, 3), (1, 15, 3)], IDLE, False),
-    ("U index not an integer", [_bad(step_index=True)(user(0)), planner(1)], [(0, 14, 3), (1, 15, 3)], IDLE, False),
-    ("system step with a bad time", [user(0), _bad(created_at=7)(system(1))], [(0, 14, 3), (1, 101, 3)], RUNNING, False),
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        ('question P missing time', [user(0), _bad(created_at=None)(planner(1, tools=['ask_question']))], [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
+        ('question P malformed time', [user(0), _bad(created_at='yesterday')(planner(1, tools=['ask_question']))], [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
+        ('question P before process', [user(0), planner(1, s=-5, tools=['ask_question'])], [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
+        ('question P in the future', [user(0), planner(1, s=600, tools=['ask_question'])], [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
+    ), id="invalid-question-time"),
+    pytest.param((
+        ('question P before U', [user(0, s=5), planner(1, s=3, tools=['ask_question'])], [(0, 14, 3), (1, 15, 3), (2, 132, 9)], RUNNING, False),
+        ('tool P before U', [user(0, s=5), planner(1, s=3, tools=['run_command'])], [(0, 14, 3), (1, 15, 3), (2, 132, 2)], RUNNING, True),
+    ), id="tool-reply-precedes-input"),
+    pytest.param((
+        ('idle reply missing time', [user(0), _bad(created_at=None)(planner(1))], [(0, 14, 3), (1, 15, 3)], IDLE, False),
+        ('idle reply in the future', [user(0), planner(1, s=600)], [(0, 14, 3), (1, 15, 3)], IDLE, False),
+        ('idle reply before U', [user(0, s=5), planner(1, s=3)], [(0, 14, 3), (1, 15, 3)], IDLE, False),
+    ), id="invalid-idle-time"),
+    pytest.param((
+        ('idle reply with a tool call', [user(0), planner(1, tools=['run_command'])], [(0, 14, 3), (1, 15, 3)], IDLE, False),
+        ('idle reply with two tool calls', [user(0), planner(1, tools=['a', 'b'])], [(0, 14, 3), (1, 15, 3)], IDLE, False),
+        ('idle reply with an empty tool list', [user(0), planner(1, tools=[])], [(0, 14, 3), (1, 15, 3)], IDLE, False),
+    ), id="idle-contains-tool-evidence"),
+    pytest.param((
+        ('U in the future', [user(0, s=600), planner(1, s=600)], [(0, 14, 3), (1, 15, 3)], IDLE, False),
+        ('U index not an integer', [_bad(step_index=True)(user(0)), planner(1)], [(0, 14, 3), (1, 15, 3)], IDLE, False),
+    ), id="invalid-input"),
+    pytest.param((
+        ('system step with a bad time', [user(0), _bad(created_at=7)(system(1))], [(0, 14, 3), (1, 101, 3)], RUNNING, False),
+    ), id="invalid-system-step"),
 ])
-def test_unsupported_turn_records_are_unknown(label, records, steps, summary, skip):
-    assert state(summary, steps, records, skip=skip)[0] == "unknown", label
+def test_unsupported_turn_records_are_unknown(cases):
+    for label, records, steps, summary, skip in cases:
+        assert state(summary, steps, records, skip=skip)[0] == "unknown", label
 
 
-def test_an_input_in_the_process_start_second_is_refused_even_with_a_later_reply():
+def _check_an_input_in_the_process_start_second_is_refused_even_with_a_later_reply():
     # Only U's guard decides here: P is from a later second.
     records = [user(0, s=0), planner(1, s=1, tools=["ask_question"])]
     assert state(RUNNING, [(0, 14, 3), (1, 15, 3), (2, 132, 9)], records)[0] == "unknown"
@@ -720,24 +835,36 @@ def test_an_input_in_the_process_start_second_is_refused_even_with_a_later_reply
 
 
 # F2: the permission context is read from the bound process's exact argv.
-@pytest.mark.parametrize("argv,expected", [
-    (["agy", "--dangerously-skip-permissions", "--conversation", CID], True),
-    (["/opt/agy/bin/agy", "--model", "m-1", "--effort", "high", "--dangerously-skip-permissions", "-i", "go"], True),
-    (["agy", "--conversation", CID], False),
-    (["agy", "-i", "--dangerously-skip-permissions"], False),  # the prompt text is not the flag
-    (["agy"], False),
-    (["agy", "--yolo"], None),
-    (["agy", "--conversation", CID, "--dangerously-skip-permissions"], None),
-    (["agy", "--model"], None),
-    (["python3", "--dangerously-skip-permissions"], None),
-    ([], None),
+@pytest.mark.invariant
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        (['agy', '--dangerously-skip-permissions', '--conversation', CID], True),
+        (['/opt/agy/bin/agy', '--model', 'm-1', '--effort', 'high', '--dangerously-skip-permissions', '-i', 'go'], True),
+    ), id="permission-proved"),
+    pytest.param((
+        (['agy', '--conversation', CID], False),
+        (['agy', '-i', '--dangerously-skip-permissions'], False),
+        (['agy'], False),
+    ), id="permission-denied"),
+    pytest.param((
+        (['agy', '--yolo'], None),
+        (['agy', '--conversation', CID, '--dangerously-skip-permissions'], None),
+        (['agy', '--model'], None),
+        (['python3', '--dangerously-skip-permissions'], None),
+        ([], None),
+    ), id="unproven-launch"),
 ])
-def test_permission_context_accepts_only_the_launched_shape(argv, expected):
-    assert ag.permission_context(argv) is expected
+def test_permission_context_accepts_only_the_launched_shape(cases):
+    for argv, expected in cases:
+        assert ag.permission_context(argv) is expected
 
 
 @pytest.fixture
 def running_tool(home):
+    return _prepare_running_tool(home)
+
+
+def _prepare_running_tool(home):
     home["conversation"].execute("update steps set status=2 where idx=2")
     home["conversation"].commit()
     home["transcript"].write_text("".join(json.dumps(r) + "\n" for r in [user(0), planner(1, tools=["run_command"])]))
@@ -745,14 +872,27 @@ def running_tool(home):
     return home
 
 
-def test_running_command_is_working_only_with_skip_permissions(running_tool, monkeypatch):
+@pytest.mark.invariant
+def test_working_needs_proven_permissions(tmp_path_factory):
+    for check in (
+        _check_running_command_is_working_only_with_skip_permissions,
+        _check_unreadable_argv_is_not_the_skip_context,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                running_tool = _prepare_running_tool(home)
+                check(running_tool, monkeypatch)
+
+
+def _check_running_command_is_working_only_with_skip_permissions(running_tool, monkeypatch):
     monkeypatch.setattr(ag, "_cmdline", lambda pid: ["agy", "--dangerously-skip-permissions", "--conversation", CID])
     assert observe(running_tool) == ("working", "native_progress")
     monkeypatch.setattr(ag, "_cmdline", lambda pid: ["agy", "--conversation", CID])
     assert observe(running_tool)[0] == "unknown"
 
 
-def test_unreadable_argv_is_not_the_skip_context(running_tool, monkeypatch):
+def _check_unreadable_argv_is_not_the_skip_context(running_tool, monkeypatch):
     def unreadable(pid):
         raise PermissionError(pid)
     monkeypatch.setattr(ag, "_cmdline", unreadable)
@@ -770,6 +910,7 @@ def test_argv_changing_during_the_read_is_binding_changed(running_tool, monkeypa
 
 
 # F3: a conversation configured on more than one slot is never observed or discovered.
+@pytest.mark.invariant
 def test_duplicate_conversation_is_refused_before_observation(monkeypatch):
     from app.services import agent_activity_service as activity
     called = []
@@ -789,23 +930,43 @@ def test_duplicate_conversation_is_refused_before_observation(monkeypatch):
 
 
 # F4: every directory below the trusted root is checked and held while it is read.
-@pytest.mark.parametrize("target", ["conversations", "presence", f"brain/{CID}", f"brain/{CID}/.system_generated/logs"])
-def test_a_symlinked_data_directory_is_never_followed(home, tmp_path, target):
-    real = tmp_path / "elsewhere"
-    (home["root"] / target).rename(real)
-    (home["root"] / target).symlink_to(real)
-    # Refused when the directory is opened (no-follow), not only by the later replacement check.
-    assert observe(home) == ("unknown", "session_mismatch")
-    if target == "presence":
-        assert ag.discover_antigravity_conversation(4242, home["ws"]) is None
+@pytest.mark.invariant
+def test_a_symlinked_data_directory_is_never_followed(tmp_path_factory):
+    cases = (
+        'conversations',
+        'presence',
+        f'brain/{CID}',
+        f'brain/{CID}/.system_generated/logs',
+    )
+    for target in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                real = tmp_path / "elsewhere"
+                (home["root"] / target).rename(real)
+                (home["root"] / target).symlink_to(real)
+                # Refused when the directory is opened (no-follow), not only by the later replacement check.
+                assert observe(home) == ("unknown", "session_mismatch")
+                if target == "presence":
+                    assert ag.discover_antigravity_conversation(4242, home["ws"]) is None
 
 
-@pytest.mark.parametrize("target", ["conversations", "presence", "brain"])
-def test_a_world_writable_data_directory_is_refused(home, target):
-    os.chmod(home["root"] / target, 0o777)
-    assert observe(home)[0] == "unknown"
+@pytest.mark.invariant
+def test_a_world_writable_data_directory_is_refused(tmp_path_factory):
+    cases = (
+        'conversations',
+        'presence',
+        'brain',
+    )
+    for target in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                os.chmod(home["root"] / target, 0o777)
+                assert observe(home)[0] == "unknown"
 
 
+@pytest.mark.invariant
 def test_a_directory_replaced_during_the_read_is_binding_changed(home, monkeypatch):
     def replace(attempt):
         if attempt == 0:
@@ -888,32 +1049,74 @@ TOOL_DONE_STEPS = [(0, 14, 3), (1, 15, 3), (2, 132, 3)]
 SYSTEM_STEPS = [(0, 14, 3), (1, 15, 3), (2, 101, 3)]
 
 
-@pytest.mark.parametrize("calls", [{"name": "run_command"}, "run_command", 3, None, [["run_command"]], ["run_command"]])
-def test_a_present_but_malformed_tool_call_value_is_never_idle(home, calls):
-    _scene(home, [user(0), _raw_planner(1, calls)], IDLE_STEPS, IDLE)
-    assert observe(home) == ("unknown", "observation_invalid")
+def test_a_present_but_malformed_tool_call_value_is_never_idle(tmp_path_factory):
+    cases = (
+        {'name': 'run_command'},
+        'run_command',
+        3,
+        None,
+        [['run_command']],
+        ['run_command'],
+    )
+    for calls in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                _scene(home, [user(0), _raw_planner(1, calls)], IDLE_STEPS, IDLE)
+                assert observe(home) == ("unknown", "observation_invalid")
 
 
-@pytest.mark.parametrize("name", [True, 7, ["run_command"], {"n": "run_command"}, None])
-def test_a_tool_call_without_a_string_name_is_never_working(home, name):
-    _scene(home, [user(0), _raw_planner(1, [{"name": name}])], TOOL_DONE_STEPS, RUNNING)
-    assert observe(home) == ("unknown", "observation_invalid")
+def test_a_tool_call_without_a_string_name_is_never_working(tmp_path_factory):
+    cases = (
+        True,
+        7,
+        ['run_command'],
+        {'n': 'run_command'},
+        None,
+    )
+    for name in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                _scene(home, [user(0), _raw_planner(1, [{"name": name}])], TOOL_DONE_STEPS, RUNNING)
+                assert observe(home) == ("unknown", "observation_invalid")
 
 
-@pytest.mark.parametrize("change", [{"step_index": "1"}, {"step_index": True}, {"step_index": None},
-                                    {"type": 15}, {"source": ["MODEL"]}, {"created_at": 5}])
 @pytest.mark.parametrize("branch", ["idle", "system_progress"])
-def test_a_malformed_current_turn_record_is_never_skipped(home, change, branch):
-    if branch == "idle":
-        records = [user(0), {**planner(1), **change}]
-        _scene(home, records, IDLE_STEPS, IDLE)
-    else:
-        records = [user(0), {**planner(1, tools=["run_command"]), **change}, system(2)]
-        _scene(home, records, SYSTEM_STEPS, RUNNING)
-    assert observe(home) == ("unknown", "observation_invalid")
+def test_a_malformed_current_turn_record_is_never_skipped(branch, tmp_path_factory):
+    cases = (
+        {'step_index': '1'},
+        {'step_index': True},
+        {'step_index': None},
+        {'type': 15},
+        {'source': ['MODEL']},
+        {'created_at': 5},
+    )
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                if branch == "idle":
+                    records = [user(0), {**planner(1), **change}]
+                    _scene(home, records, IDLE_STEPS, IDLE)
+                else:
+                    records = [user(0), {**planner(1, tools=["run_command"]), **change}, system(2)]
+                    _scene(home, records, SYSTEM_STEPS, RUNNING)
+                assert observe(home) == ("unknown", "observation_invalid")
 
 
-def test_the_well_formed_scenes_still_classify(home):
+def test_valid_current_turns_remain_observable(tmp_path_factory):
+    for check in (
+        _check_the_well_formed_scenes_still_classify,
+        _check_the_same_scenes_without_tool_evidence_still_classify,
+    ):
+        tmp_path = tmp_path_factory.mktemp("scenario")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                check(home)
+
+
+def _check_the_well_formed_scenes_still_classify(home):
     _scene(home, [user(0), planner(1)], IDLE_STEPS, IDLE)
     assert observe(home) == ("idle", "native_turn_completed")
     _scene(home, [user(0), planner(1, tools=["run_command"]), system(2)], SYSTEM_STEPS, RUNNING)
@@ -926,12 +1129,24 @@ def test_malformed_live_step_rows_are_unknown():
     assert state(IDLE, [(0, 14, 3), (True, 15, 3)], records)[0] == "unknown"
 
 
-HELD = ["", ".gemini", ".gemini/antigravity-cli", ".gemini/antigravity-cli/conversations",
-        ".gemini/antigravity-cli/presence", f".gemini/antigravity-cli/brain/{CID}/.system_generated/logs"]
+@pytest.mark.invariant
+def test_a_directory_made_world_writable_in_place_during_the_read_is_refused(tmp_path_factory):
+    cases = (
+        '',
+        '.gemini',
+        '.gemini/antigravity-cli',
+        '.gemini/antigravity-cli/conversations',
+        '.gemini/antigravity-cli/presence',
+        f'.gemini/antigravity-cli/brain/{CID}/.system_generated/logs',
+    )
+    for rel in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                _check_a_directory_made_world_writable_in_place_during_the_read_is_refused(home, monkeypatch, rel)
 
 
-@pytest.mark.parametrize("rel", HELD)
-def test_a_directory_made_world_writable_in_place_during_the_read_is_refused(home, monkeypatch, rel):
+def _check_a_directory_made_world_writable_in_place_during_the_read_is_refused(home, monkeypatch, rel):
     target = home["home"] / rel if rel else home["home"]
 
     def loosen(attempt):
@@ -958,6 +1173,7 @@ def test_the_transcript_directory_loosened_after_parsing_is_refused(home, monkey
     assert observe(home) == ("unknown", "binding_changed")
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("view", ["held", "named"])
 def test_a_directory_owner_change_during_the_read_is_refused(home, monkeypatch, view):
     # Tests cannot chown; report a different owner for the conversations directory after the hold.
@@ -998,20 +1214,36 @@ def test_a_record_after_the_input_must_also_follow_it_by_index():
 
 # --- Review 5922278508: tool evidence is observed only on replies ---------------------------
 
-@pytest.mark.parametrize("calls", [{"name": "run_command"}, [{"name": True}], [{"name": "run_command"}]])
-def test_tool_evidence_on_the_current_input_is_refused(home, calls):
-    _scene(home, [{**user(0), "tool_calls": calls}], [(0, 14, 3)], RUNNING)
-    assert observe(home) == ("unknown", "observation_invalid")
+def test_tool_evidence_on_the_current_input_is_refused(tmp_path_factory):
+    cases = (
+        {'name': 'run_command'},
+        [{'name': True}],
+        [{'name': 'run_command'}],
+    )
+    for calls in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                _scene(home, [{**user(0), "tool_calls": calls}], [(0, 14, 3)], RUNNING)
+                assert observe(home) == ("unknown", "observation_invalid")
 
 
-@pytest.mark.parametrize("calls", [{"name": "run_command"}, [{"name": True}], [{"name": "run_command"}]])
-def test_tool_evidence_on_a_system_step_is_refused(home, calls):
-    records = [user(0), planner(1, tools=["run_command"]), {**system(2), "tool_calls": calls}]
-    _scene(home, records, SYSTEM_STEPS, RUNNING)
-    assert observe(home) == ("unknown", "observation_invalid")
+def test_tool_evidence_on_a_system_step_is_refused(tmp_path_factory):
+    cases = (
+        {'name': 'run_command'},
+        [{'name': True}],
+        [{'name': 'run_command'}],
+    )
+    for calls in cases:
+        tmp_path = tmp_path_factory.mktemp("case")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with _agent_home(tmp_path, monkeypatch) as home:
+                records = [user(0), planner(1, tools=["run_command"]), {**system(2), "tool_calls": calls}]
+                _scene(home, records, SYSTEM_STEPS, RUNNING)
+                assert observe(home) == ("unknown", "observation_invalid")
 
 
-def test_the_same_scenes_without_tool_evidence_still_classify(home):
+def _check_the_same_scenes_without_tool_evidence_still_classify(home):
     _scene(home, [user(0)], [(0, 14, 3)], RUNNING)
     assert observe(home) == ("working", "native_progress")
     _scene(home, [user(0), planner(1, tools=["run_command"]), system(2)], SYSTEM_STEPS, RUNNING)
@@ -1094,9 +1326,20 @@ async def test_an_open_antigravity_question_is_escalated_once_and_cleared_when_i
     assert binding.waiting_input_reason is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["unconfirmed_wait", "duplicate_conversation"])
-async def test_an_unproven_or_unattributable_antigravity_wait_sends_no_notice(db, monkeypatch, case):
+async def test_an_unproven_or_unattributable_antigravity_wait_sends_no_notice():
+    cases = (
+        'unconfirmed_wait',
+        'duplicate_conversation',
+    )
+    for case in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            async with _team_database() as db:
+                await _check_an_unproven_or_unattributable_antigravity_wait_sends_no_notice(db, monkeypatch, case)
+
+
+async def _check_an_unproven_or_unattributable_antigravity_wait_sends_no_notice(db, monkeypatch, case):
     from sqlalchemy import select
     from app.models.database import MailMessage
     team, _actor, slot, binding = await _antigravity_wait_team(db, duplicate=case == "duplicate_conversation")

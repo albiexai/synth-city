@@ -42,6 +42,7 @@ async def registered(db, tmp_path):
 @pytest.mark.parametrize("enforce", [True, False])
 @pytest.mark.parametrize("presented", [None, "wrong", "correct"])
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_closed_key_never_registers_or_rebinds(client, db, registered, monkeypatch, enforce, presented):
     monkeypatch.setattr(settings, "mail_capability_tokens_required", enforce)
     request, member, session, token = registered
@@ -58,6 +59,7 @@ async def test_closed_key_never_registers_or_rebinds(client, db, registered, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_self_close_replay_is_private_and_heartbeats_cannot_reopen(client, db, registered):
     request, _, session, token = registered
     headers = {"X-Synth-City-Session-Token": token}
@@ -75,6 +77,7 @@ async def test_self_close_replay_is_private_and_heartbeats_cannot_reopen(client,
 
 @pytest.mark.parametrize("liveness", [True, None, False])
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_operator_retirement_exact_identity_and_admission_barrier(client, db, registered, monkeypatch, liveness):
     request, _, session, _ = registered
     session.bound_pane_pid = 54321
@@ -98,6 +101,7 @@ async def test_operator_retirement_exact_identity_and_admission_barrier(client, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_register_row_appearing_after_initial_miss_is_guarded(db, tmp_path, monkeypatch):
     request = MailAgentRegisterRequest(source="mcp", provider="pi-cli", cwd=str(tmp_path), session_key="mcp:race")
     inserted = False
@@ -119,6 +123,7 @@ async def test_register_row_appearing_after_initial_miss_is_guarded(db, tmp_path
 
 
 @pytest.mark.parametrize("error", [PermissionError(), OSError(), ValueError()])
+@pytest.mark.invariant
 def test_strict_liveness_refuses_unobservable_process(monkeypatch, error):
     import builtins
     def unavailable(*_args, **_kwargs):
@@ -127,6 +132,7 @@ def test_strict_liveness_refuses_unobservable_process(monkeypatch, error):
     assert peer_process.pane_is_alive_strict(42, "1") is None
 
 
+@pytest.mark.invariant
 def test_strict_liveness_distinguishes_missing_reused_and_malformed(monkeypatch):
     import builtins
     current = peer_process.read_proc_stat(os.getpid())
@@ -138,6 +144,7 @@ def test_strict_liveness_distinguishes_missing_reused_and_malformed(monkeypatch)
 
 
 @pytest.mark.parametrize("pane_pid", ["../etc/passwd", "42/../../", -1, 0, True, 3.5])
+@pytest.mark.invariant
 def test_strict_liveness_rejects_invalid_pid_before_file_access(monkeypatch, pane_pid):
     import builtins
 
@@ -149,6 +156,7 @@ def test_strict_liveness_rejects_invalid_pid_before_file_access(monkeypatch, pan
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_operator_retirement_rejects_path_pid(client, monkeypatch):
     monkeypatch.setattr(settings, "operator_token", "fixture-operator")
     response = await client.post(
@@ -160,6 +168,7 @@ async def test_operator_retirement_rejects_path_pid(client, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_mint_close_race_is_a_structured_conflict(client, db, tmp_path, monkeypatch):
     original = agent_mail_service.ensure_capability_token
     async def close_before_mint(database, session):
@@ -175,6 +184,7 @@ async def test_mint_close_race_is_a_structured_conflict(client, db, tmp_path, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_compat_closed_column_migration_is_repeatable_and_keeps_rows(db, registered):
     _, _, session, _ = registered
     session_id = session.id
@@ -187,6 +197,7 @@ async def test_compat_closed_column_migration_is_repeatable_and_keeps_rows(db, r
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_closed_key_created_on_a_second_connection_cannot_be_resurrected(tmp_path, monkeypatch):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'race.sqlite'}")
     async with engine.begin() as connection:
@@ -223,6 +234,7 @@ async def test_closed_key_created_on_a_second_connection_cannot_be_resurrected(t
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_retirement_serializes_with_inflight_pane_admission(tmp_path, monkeypatch):
     from app.api.v1.agent_mail import DeadPaneRetirement, retire_dead_pane
 

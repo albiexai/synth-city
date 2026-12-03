@@ -41,6 +41,7 @@ from app.models.database import (
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
     GithubCheckRunHistory,
+    GithubCommitStatusHistory,
     GithubHeadReview,
     GithubOwnerObservationPause,
     GithubRequiredCheckRecipient,
@@ -53,6 +54,7 @@ from app.models.database import (
 )
 from app.services import factory_audit_service as audit
 from app.services.github_check_observation import ACTIONS_APP_ID
+from app.services.retro_ci_status import RequiredRunKey, StatusRun, status_actor, status_runs
 from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts
 
 # #1565 (the Director's decision for 4.4.1): an item's time starts at its first dispatch. Time before it, the backlog
@@ -86,13 +88,23 @@ class CollectedAttempt:
     intervals: list[StageInterval] = field(default_factory=list)
     owner_member_id: int | None = None
     opened_at: datetime | None = None  # the window's start before the campaign clip, for lookups at a wait's start
-    placed_required_runs: set[tuple[str, int]] = field(default_factory=set)
+    placed_required_runs: set[RequiredRunKey] = field(default_factory=set)
     # #1497: when the attempt reached its effort limit or ceiling (its first effort or ceiling wait), and its recorded
     # factory-caused spans (source, start, end) within its window, apart from the stage intervals
     limit_reached_at: datetime | None = None
     factory_spans: list[tuple[str, datetime, datetime]] = field(default_factory=list)
     # #1565 audit A2: the attempt's changes-required verdicts in its shown window, exact-head and revision reviews
     changes_required: int = 0
+    reviews: list[CollectedReview] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CollectedReview:
+    pr_number: int
+    head_sha: str
+    at: datetime
+    verdict: str
+    cause: str | None
 
 
 @dataclass
@@ -103,10 +115,25 @@ class TeamAttempts:
     item_identity: dict[int, tuple[str, int]] = field(default_factory=dict)
     # items whose lifetime changed while they were read (V1 review 121): dropped, never another lifetime's evidence
     unstable_items: set[int] = field(default_factory=set)
+    # #1569: each item's admission (its row's creation) and its first dispatch by ``as_of``, shown or not. A row
+    # without a lifetime key was never dispatched: the dispatcher allocates the key at the first dispatch
+    item_created: dict[int, datetime] = field(default_factory=dict)
+    item_scope: dict[int, int] = field(default_factory=dict)  # #1852: each item's scope, for its dispatch limit
+    first_dispatched: dict[int, datetime] = field(default_factory=dict)
+    review_gaps: dict[int, set[str]] = field(default_factory=dict)
 
 
 def _naive(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC).replace(tzinfo=None) if value is not None and value.tzinfo else value
+
+
+def _review_time_at_cutoff(review, period: tuple[datetime, datetime]) -> datetime | None:
+    start, cutoff = period
+    at = _naive(review.created_at)
+    ended = _naive(review.ended_at)
+    if not start <= at <= cutoff or review.status == "withdrawn" and (ended is None or ended <= cutoff):
+        return None
+    return at
 
 
 def _when(event: FactoryAuditEvent) -> datetime:
@@ -253,10 +280,15 @@ async def collect_team_attempts(db, preset_id: int, *, campaign_start: datetime,
              r.repo_owner, r.repo_name, r.context_key) for r in (await db.execute(query.order_by(GithubWorkItem.id))).all()]
     out.item_identity = {row[0].id: (f"{row[1]}/{row[2]}".lower(), row[0].issue_number) for row in rows}
     keys = {row[0].id: row[3] for row in rows}
+    out.item_created = {row[0].id: _naive(row[0].created_at) for row in rows}
+    out.item_scope = {row[0].id: row[0].scope_id for row in rows}
     seen = {row[0].id: (row[0].scope_id, row[0].issue_number, row[0].created_at) for row in rows}
     every: list[CollectedAttempt] = []  # shown or not: who was open when a wait began (V1 review 434)
+    # #1656: read once per team, not once per item; each item keeps only its own repository's rollbacks
+    rollbacks = await _poll_rollbacks(db)
     for row in rows:
-        every += await _collect_item(db, row[0], out, period, keys[row[0].id])
+        every += await _collect_item(db, row[0], out, period, keys[row[0].id],
+                                     repository=out.item_identity[row[0].id][0], rollbacks=rollbacks)
 
     async def same_row(item_id: int) -> bool:
         now = (await db.execute(select(GithubWorkItem.scope_id, GithubWorkItem.issue_number, GithubWorkItem.created_at)
@@ -271,7 +303,8 @@ async def collect_team_attempts(db, preset_id: int, *, campaign_start: datetime,
         if current == key:
             continue
         if key is None and current is not None and await same_row(item_id):
-            every += await _collect_item(db, row[0], out, period, current)
+            every += await _collect_item(db, row[0], out, period, current,
+                                         repository=out.item_identity[item_id][0], rollbacks=rollbacks)
             if await audit.current_context_key(db, "item", item_id) == current and await same_row(item_id):
                 continue
         out.unstable_items.add(item_id)
@@ -279,6 +312,8 @@ async def collect_team_attempts(db, preset_id: int, *, campaign_start: datetime,
         out.attempts = [a for a in out.attempts if a.item_id not in out.unstable_items]
         out.unattributed = [u for u in out.unattributed if u.item_id not in out.unstable_items]
         every = [a for a in every if a.item_id not in out.unstable_items]
+        for item_id in out.unstable_items:
+            out.review_gaps.pop(item_id, None)
     team_key = team_context_key or await audit.current_context_key(db, "team", preset_id)
     events = (await db.execute(_columns(FactoryAuditEvent).where(
         FactoryAuditEvent.team_context_key == team_key, FactoryAuditEvent.team_context_key.is_not(None),
@@ -300,6 +335,9 @@ async def collect_team_attempts(db, preset_id: int, *, campaign_start: datetime,
     return out
 
 
+_READ = object()  # _factory_spans reads the item's repository itself when the caller passes none
+
+
 def _columns(model):
     """A select of the model's mapped columns. Its rows carry the entity's attribute names but are read as the rows are
     now: a session already holding one of them would get its cached, possibly stale attributes back from an entity
@@ -319,7 +357,10 @@ class _ItemRow:
     launch_id: int | None
 
 
-async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key: str | None = None):
+async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key: str | None = None, *,
+                        repository: str | None, rollbacks: list):
+    """``repository`` is the item's scope repository as its identity read it, lowercased as the check history records
+    it, and ``rollbacks`` the team's poll rollback findings (#1656: neither is read again per attempt or item)."""
     campaign_start, as_of = period
     if item_key is None:
         return []
@@ -343,6 +384,8 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
     attempts: list[CollectedAttempt] = []
     # #1565: the first window starts at the first dispatch, never at admission (``item.created_at``)
     start = _naive(launches[0].occurred_at) if launches else None
+    if start is not None:
+        out.first_dispatched[item.id] = start
     for n, event in enumerate(launches):
         key, dispatched = event.context_snapshot["launch_attempt"], _naive(event.occurred_at)
         following = _naive(launches[n + 1].occurred_at) if n + 1 < len(launches) else as_of
@@ -394,6 +437,7 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
                                 .where(GithubRequiredCheckWatch.work_item_id == item.id))).all()
     verdicts = (await db.execute(_columns(GithubRevisionReview).where(GithubRevisionReview.work_item_id == item.id)
                                  .order_by(GithubRevisionReview.created_at, GithubRevisionReview.id))).all()
+    review_gaps: set[str] = set()
     rows: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
     for source, table, span in (("approval_request", requests, lambda r: (r.created_at, r.decided_at)),
                                 ("head_review", reviews, lambda r: (r.created_at, r.ended_at)),
@@ -402,6 +446,8 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             attempt, reason = mapped(row.dispatch_nonce)
             if attempt is None:
                 _lose(out, period, source, item.id, *map(_naive, span(row)), reason)
+                if source == "head_review" and _review_time_at_cutoff(row, period) is not None:
+                    review_gaps.add(reason)
             else:
                 rows[attempt.launch_attempt][source].append(row)
     # A revision verdict counts through its bound revision and watch, which must name the same nonce and head.
@@ -417,19 +463,38 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             attempt, reason = None, "attempt_conflict"
         if attempt is None:
             _lose(out, period, "revision_review", item.id, _naive(verdict.created_at), _naive(verdict.ended_at), reason)
+            if _review_time_at_cutoff(verdict, period) is not None:
+                review_gaps.add(reason)
         else:
             rows[attempt.launch_attempt]["revision_review"].append((watch.pr_number, verdict))
 
-    # Active: planning and building, from recorded times only
+    # Active: planning and building, from recorded times only. Each attempt's watched and reviewed heads, and their
+    # check runs in one read for the whole item (#1656: not three reads per attempt).
+    heads_of: dict[str, tuple[set, set]] = {}
     for attempt in attempts:
         mine = rows[attempt.launch_attempt]
+        watched = {(w.pr_number, w.head_sha) for w in mine["check_watch"]}
+        heads_of[attempt.launch_attempt] = watched, watched | {(r.pr_number, r.head_sha) for r in mine["head_review"]} | {
+            (pr, v.head_sha) for pr, v in mine["revision_review"]}
+    check_runs = await _check_runs(db, item, repository, {pair for _, pairs in heads_of.values() for pair in pairs})
+    for attempt in attempts:
+        mine = rows[attempt.launch_attempt]
+        bound_reviews = [(r.pr_number, r) for r in mine["head_review"]] + mine["revision_review"]
         # V2 review (PR #1566): a rework is one PR head that a verifier asked to change: a withdrawn verdict is not one,
         # and two verdicts on the same head (its exact-head and its revision verdict, or a repeat) are one rework.
         attempt.changes_required = len({
             (pr, review.head_sha)
-            for pr, review in [(r.pr_number, r) for r in mine["head_review"]] + mine["revision_review"]
+            for pr, review in bound_reviews
             if review.verdict == "changes_required" and getattr(review, "status", None) != "withdrawn"
             and attempt.window.start <= _naive(review.created_at) <= attempt.window.end})
+        for pr, review in bound_reviews:
+            at = _review_time_at_cutoff(review, period)
+            if at is None:
+                continue
+            if attempt.window.start <= at <= attempt.window.end:
+                attempt.reviews.append(CollectedReview(pr, review.head_sha, at, review.verdict, review.cause))
+            else:
+                review_gaps.add("outside_attempts")
         owners = ({r.owner_member_id for r in mine["approval_request"]}
                   | {r.owner_member_id for r in revisions if mapped(r.dispatch_nonce)[0] is attempt})
         attempt.owner_member_id = owners.pop() if len(owners) == 1 else None
@@ -437,9 +502,13 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
         if plans:
             _place(out, period, attempt, "active", "planning", "owner", attempt.dispatched_at,
                    _naive(plans[0].created_at))
-        repository = await _repository(db, item)
-        heads = await _head_times(db, item, repository, {(r.pr_number, r.head_sha) for r in mine["head_review"] + mine["check_watch"]}
-                                  | {(pr, v.head_sha) for pr, v in mine["revision_review"]})
+        watched, head_pairs = heads_of[attempt.launch_attempt]
+        heads = _head_times(check_runs, head_pairs)
+        statuses = await _commit_status_runs(db, item, repository, head_pairs, period[1])
+        for status in statuses:
+            if status.started_at is not None:
+                pair = status.pr_number, status.head_sha
+                heads[pair] = min(heads.get(pair, status.started_at), status.started_at)
         approved = next((r for r in plans if r.status == "approved" and r.decided_at), None)
         starts = ([(_naive(approved.decided_at), None)] if approved else []) + [
             (_naive(r.created_at), r.head_sha) for r in mine["head_review"] + [v for _, v in mine["revision_review"]]
@@ -449,10 +518,12 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             if following:
                 _place(out, period, attempt, "active", "building", "owner", begun, min(following))
         # Process: required checks per check, and review per verifier (#1418)
-        watched = {(w.pr_number, w.head_sha) for w in mine["check_watch"]}
-        firsts = await _workflow_run_starts(db, item, repository, watched)
-        for run in await _required_runs(db, item, repository, watched):
-            queued, ended = _naive(run.job_created_at or run.started_at), _naive(run.completed_at)
+        firsts = _workflow_run_starts(check_runs, watched)
+        for run in _required_runs(check_runs, watched):
+            actions = run.app_id == ACTIONS_APP_ID and run.app_slug == "github-actions"
+            other_app = not actions and (run.app_id is not None or run.app_slug is not None)
+            queued = _naive(run.started_at if other_app else (run.job_created_at or run.started_at))
+            ended = _naive(run.completed_at)
             if queued is None or ended is None:
                 continue
             # #1565 audit W4: a required aggregator job (``needs:`` its shards) waits for its workflow run's first job
@@ -460,12 +531,12 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             # Keep the app separate from the name, which can contain punctuation.
             app = f"[{run.app_slug}]" if run.app_slug else ""
             actor = f"{run.repository}{app}:{run.check_name}"
-            before = len(attempt.intervals)
-            _place(out, period, attempt, "process", "required_check", actor, queued, ended)
-            if (len(attempt.intervals) > before
-                    or queued == ended and attempt.window.start <= queued <= attempt.window.end):
-                # Zero-length runs are evidenced at a point and add no interval to the stage engine.
-                attempt.placed_required_runs.add((run.repository.lower(), run.check_run_id))
+            _place_required_run(out, period, attempt, actor, queued, ended, (run.repository.lower(), run.check_run_id))
+        for status in statuses:
+            if (status.required is True and (status.pr_number, status.head_sha) in watched
+                    and status.started_at is not None and status.completed_at is not None):
+                _place_required_run(out, period, attempt, status_actor(status.repository, status.check_name),
+                                    status.started_at, status.completed_at, status.key)
         for watch in mine["check_watch"]:
             for member, noticed, verdict in await _reviews(db, watch, mine["head_review"], mine["revision_review"]):
                 _place(out, period, attempt, "process", "review", f"member:{member}", noticed, verdict)
@@ -501,11 +572,15 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
                 facts = _wait_facts(by_request.get(start.request_id), values.get("request_kind"), outcomes.get(op),
                                     all_reviews, revisions_by_id, period[1], initial_plans)
             _place(out, period, attempt, "waiting", family, values.get("awaited_role") or "unknown", at, end, facts)
-    await _factory_spans(db, item, attempts, events, as_of)
+    await _factory_spans(db, item, attempts, events, as_of, ends=ends, repository=repository, rollbacks=rollbacks)
+    if review_gaps:
+        out.review_gaps[item.id] = review_gaps
     return attempts
 
 
-async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], events, as_of: datetime) -> None:
+async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], events, as_of: datetime, *,
+                         ends: dict[str, datetime] | None = None, repository: str | None | object = _READ,
+                         rollbacks: list | None = None) -> None:
     """#1497: each attempt's limit time and recorded factory-caused spans, from its recorded dispatch to its end.
 
     The limit time is the attempt's first recorded effort or ceiling wait start at or before ``as_of``, however short
@@ -513,9 +588,12 @@ async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], e
     them (a provider or ceiling wait by its launch, the others by time), so evidence before the campaign start is
     kept. The item's owner-observation rows add their waiting stretch (to its recorded end, its pause or its
     deadline) and their paused stretch (to its resumption, or ``as_of`` while paused), and the poll rollbacks of the
-    item's repository add their window (to their resolution, or ``as_of`` while open) (V1 review 6100372271)."""
+    item's repository add their window (to their resolution, or ``as_of`` while open) (V1 review 6100372271).
+
+    The collector passes the ``ends`` of these events, the item's ``repository`` and the team's ``rollbacks``; each one
+    not given is read here (#1656)."""
     by_key = {a.launch_attempt: a for a in attempts}
-    ends = _ends(events)
+    ends = _ends(events) if ends is None else ends
 
     def holder(event, family: str) -> CollectedAttempt | None:
         at = _when(event)
@@ -533,10 +611,19 @@ async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], e
 
     reached: dict[int, datetime] = {}
     own: dict[int, list[tuple[str, datetime, datetime]]] = defaultdict(list)
-    for event in events:
+    waiting_ended, pause_ended = {}, {}
+    for event in events:  # one pass (#1656)
+        if event.event_kind == "observation_wait_ended":
+            if (pause_id := (event.after_values or {}).get("wait_pause_id")) is not None:
+                waiting_ended[pause_id] = min(waiting_ended.get(pause_id, _when(event)), _when(event))
+            continue
         family = event.event_kind.removesuffix("_wait_started")
         if family not in ("effort", "ceiling", "provider", "pause") or family == event.event_kind:
             continue
+        # a paused row's recorded end: its pause wait's end event (V1 review 6100498017)
+        if family == "pause" and (pause_id := (event.after_values or {}).get("wait_pause_id")) is not None:
+            if (end := _end_of(event, "pause", ends)) is not None:
+                pause_ended[pause_id] = min(pause_ended.get(pause_id, end), end)
         at = _when(event)
         attempt = holder(event, family) if at <= as_of else None
         if attempt is None:
@@ -546,16 +633,6 @@ async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], e
         else:
             own[id(attempt)].append(("provider_blocked" if family == "provider" else "observation_paused", at,
                                      min(_end_of(event, family, ends) or as_of, as_of)))
-    waiting_ended, pause_ended = {}, {}
-    for event in events:  # a paused row's recorded end: its pause wait's end event (V1 review 6100498017)
-        pause_id = (event.after_values or {}).get("wait_pause_id") if event.event_kind == "pause_wait_started" else None
-        end = _end_of(event, "pause", ends) if pause_id is not None else None
-        if end is not None:
-            pause_ended[pause_id] = min(pause_ended.get(pause_id, end), end)
-    for event in events:
-        pause_id = (event.after_values or {}).get("wait_pause_id") if event.event_kind == "observation_wait_ended" else None
-        if pause_id is not None:
-            waiting_ended[pause_id] = min(waiting_ended.get(pause_id, _when(event)), _when(event))
     shared, waiting, paused = [], [], []
     for row in (await db.execute(_columns(GithubOwnerObservationPause).where(
             GithubOwnerObservationPause.work_item_id == item.id))).all():
@@ -566,12 +643,12 @@ async def _factory_spans(db, item: _ItemRow, attempts: list[CollectedAttempt], e
         paused_end = min(recorded) if recorded else (as_of if row.status == "paused" else None)
         if row.paused_at and paused_end is not None:
             paused.append(("observation_paused", _naive(row.paused_at), min(paused_end, as_of)))
-    repository = await _repository(db, item)
+    if repository is _READ:
+        repository = await _repository(db, item)
     if repository is not None:
         shared += [("poll_rolled_back", _naive(row.first_seen_at),
                     min(_naive(row.resolved_at), as_of) if row.resolved_at else as_of)
-                   for row in (await db.execute(_columns(OperationsFinding).where(
-                       OperationsFinding.kind == "poll_rolled_back"))).all()
+                   for row in (await _poll_rollbacks(db) if rollbacks is None else rollbacks)
                    if row.subject.lower() == f"repo:{repository}"]
     for attempt in attempts:
         low, high = _naive(attempt.dispatched_at), attempt.window.end
@@ -590,38 +667,66 @@ async def _repository(db, item: _ItemRow) -> str | None:
     return f"{scope.repo_owner}/{scope.repo_name}".lower() if scope is not None else None
 
 
-async def _required_runs(db, item: _ItemRow, repository: str | None,
-                         pairs: set[tuple[int, str]]) -> list:
-    """The required check runs of the watched (PR, SHA) pairs in the scope's own repository. A skipped run never ran
-    and is no check time (#1565 audit C1), as in the snapshot's CI measures."""
+async def _poll_rollbacks(db) -> list:
+    """Every recorded poll rollback finding; each item keeps those of its own repository."""
+    return (await db.execute(_columns(OperationsFinding).where(OperationsFinding.kind == "poll_rolled_back"))).all()
+
+
+async def _check_runs(db, item: _ItemRow, repository: str | None, pairs: set[tuple[int, str]]) -> list:
+    """The check runs of the (PR, SHA) pairs' heads in the scope's own repository, in one read for the item; the
+    filters below take each attempt's pairs from them."""
     if not pairs or repository is None:
         return []
-    runs = (await db.execute(_columns(GithubCheckRunHistory).where(
+    return (await db.execute(_columns(GithubCheckRunHistory).where(
         GithubCheckRunHistory.scope_id == item.scope_id, GithubCheckRunHistory.repository == repository,
-        GithubCheckRunHistory.required.is_(True),
         GithubCheckRunHistory.head_sha.in_({sha for _, sha in pairs})))).all()
-    return [run for run in runs if (run.pr_number, run.head_sha) in pairs and run.conclusion != "skipped"]
+
+
+def _required_runs(runs: list, pairs: set[tuple[int, str]]) -> list:
+    """The required check runs of the watched (PR, SHA) pairs. A skipped run never ran and is no check time (#1565
+    audit C1), as in the snapshot's CI measures."""
+    return [run for run in runs
+            if run.required is True and (run.pr_number, run.head_sha) in pairs and run.conclusion != "skipped"]
+
+
+async def _commit_status_runs(db, item: _ItemRow, repository: str | None,
+                              pairs: set[tuple[int, str]], as_of: datetime) -> list[StatusRun]:
+    if not pairs or repository is None:
+        return []
+    status = GithubCommitStatusHistory
+    rows = (await db.execute(_columns(status).join(TeamGithubScope, TeamGithubScope.id == status.scope_id).where(
+        status.scope_id == item.scope_id, status.repository == repository, status.observed_at <= as_of,
+        status.observed_at >= TeamGithubScope.created_at, status.head_sha.in_({sha for _, sha in pairs}),
+    ))).all()
+    return status_runs((row for row in rows if (row.pr_number, row.head_sha) in pairs), as_of)
+
+
+def _place_required_run(out, period, attempt: CollectedAttempt, actor: str, started: datetime, ended: datetime,
+                        key: RequiredRunKey) -> None:
+    before = len(attempt.intervals)
+    _place(out, period, attempt, "process", "required_check", actor, started, ended)
+    if (len(attempt.intervals) > before
+            or started == ended and attempt.window.start <= started <= attempt.window.end):
+        # Zero-length runs are evidenced at a point and add no interval to the stage engine.
+        attempt.placed_required_runs.add(key)
 
 
 def _workflow_run(run) -> tuple | None:
-    """An Actions job's workflow run on its head: (PR, SHA, workflow file, run attempt); None for another app's run or
-    a job whose workflow file isn't recorded. A rerun is another run attempt, so it starts again."""
-    if run.app_id != ACTIONS_APP_ID or run.app_slug != "github-actions" or not run.workflow_path:
+    """Identify an Actions run attempt on its watched head, using the workflow path for legacy rows."""
+    if run.app_id != ACTIONS_APP_ID or run.app_slug != "github-actions":
         return None
-    return run.pr_number, run.head_sha, run.workflow_path, run.run_attempt
+    workflow = run.workflow_run_id if run.workflow_run_id is not None else run.workflow_path
+    if not workflow:
+        return None
+    return run.pr_number, run.head_sha, workflow, run.run_attempt
 
 
-async def _workflow_run_starts(db, item: _ItemRow, repository: str | None,
-                               pairs: set[tuple[int, str]]) -> dict[tuple, datetime]:
+def _workflow_run_starts(runs: list, pairs: set[tuple[int, str]]) -> dict[tuple, datetime]:
     """#1565 audit W4: each watched head's Actions workflow runs, by their first job's queue start (job creation, else
     start), required or not, in the scope's repository. A required gate that ``needs:`` the shards of its run starts
     when the run's first job does, so the shards' time is the check's time."""
-    if not pairs or repository is None:
-        return {}
     firsts: dict[tuple, datetime] = {}
-    for run in (await db.execute(_columns(GithubCheckRunHistory).where(
-            GithubCheckRunHistory.scope_id == item.scope_id, GithubCheckRunHistory.repository == repository,
-            GithubCheckRunHistory.head_sha.in_({sha for _, sha in pairs})))).all():
+    for run in runs:
         key, at = _workflow_run(run), _naive(run.job_created_at or run.started_at)
         if key is not None and at is not None and (run.pr_number, run.head_sha) in pairs:
             firsts[key] = min(firsts.get(key, at), at)
@@ -658,15 +763,10 @@ async def _reviews(db, watch, head_reviews, revision_verdicts):
     return sorted(found, key=lambda review: (review[1], review[0]))
 
 
-async def _head_times(db, item: _ItemRow, repository: str | None,
-                      pairs: set[tuple[int, str]]) -> dict[tuple[int, str], datetime]:
+def _head_times(runs: list, pairs: set[tuple[int, str]]) -> dict[tuple[int, str], datetime]:
     """Each observed (PR, SHA) pair's first check run in the scope's repository; another PR's run is not that head."""
-    if not pairs or repository is None:
-        return {}
     firsts: dict[tuple[int, str], datetime] = {}
-    for run in (await db.execute(_columns(GithubCheckRunHistory).where(
-            GithubCheckRunHistory.scope_id == item.scope_id, GithubCheckRunHistory.repository == repository,
-            GithubCheckRunHistory.head_sha.in_({sha for _, sha in pairs})))).all():
+    for run in runs:
         pair = (run.pr_number, run.head_sha)
         for at in (run.job_created_at, run.started_at):
             if pair in pairs and at is not None:

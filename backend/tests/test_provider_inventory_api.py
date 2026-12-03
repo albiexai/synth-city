@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.mark.invariant
 def test_codex_mcp_inventory_parses_json_and_redacts(monkeypatch):
     from app.api.v1 import providers as providers_api
 
@@ -148,6 +149,7 @@ def test_codex_feature_inventory_parses_known_features(monkeypatch):
     ]
 
 
+@pytest.mark.invariant
 def test_codex_mcp_add_uses_cli_command_args_and_env(monkeypatch):
     from app.api.v1 import providers as providers_api
 
@@ -215,6 +217,7 @@ def test_codex_mcp_add_uses_url_cli_args(monkeypatch):
     ]
 
 
+@pytest.mark.invariant
 def test_codex_mcp_add_rejects_ambiguous_payload():
     from app.api.v1 import providers as providers_api
 
@@ -322,6 +325,7 @@ def test_codex_plugin_remove_uses_cli_remove(monkeypatch):
     assert "secret-value" not in response["stderr"]
 
 
+@pytest.mark.invariant
 def test_codex_plugin_mutation_rejects_unsafe_selectors():
     from app.api.v1 import providers as providers_api
     from pydantic import ValidationError
@@ -344,6 +348,7 @@ def test_codex_plugin_mutation_rejects_unsafe_selectors():
     assert remove_exc.value.status_code == 400
 
 
+@pytest.mark.invariant
 def test_codex_plugin_enable_disable_are_explicitly_unsupported():
     from app.api.v1 import providers as providers_api
 
@@ -358,6 +363,7 @@ def test_codex_plugin_enable_disable_are_explicitly_unsupported():
     assert "does not expose plugin disable" in disable_exc.value.detail
 
 
+@pytest.mark.invariant
 def test_codex_plugin_enable_disable_reject_unsafe_selectors():
     from app.api.v1 import providers as providers_api
 

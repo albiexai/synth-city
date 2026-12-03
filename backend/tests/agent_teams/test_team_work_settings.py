@@ -12,6 +12,7 @@ from tests.test_audit_via import SESSION_TOKEN, _session
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_work_settings_http_protection_validation_and_history(client, db, monkeypatch):
     teams = [AgentTeamPreset(name=name) for name in ("A", "B")]
     db.add_all(teams)
@@ -73,52 +74,43 @@ async def test_duplicate_preset_preserves_work_overrides(db):
     assert {name: getattr(copied, name) for name in TeamWorkSettings.model_fields} == overrides.model_dump()
 
 
-@pytest.mark.parametrize(("field", "value", "error_type"), [
-    ("mail_request_unanswered_seconds", True, "int_type"),
-    ("mail_request_unanswered_seconds", "60", "int_type"),
-    ("github_team_idle_timeout_seconds", True, "int_type"),
-    ("github_team_idle_timeout_seconds", "30", "int_type"),
-    ("github_publish_summaries_enabled", "false", "bool_type"),
-    ("github_publish_summaries_enabled", 0, "bool_type"),
-    ("github_owner_idle_timeout_seconds", True, "int_type"),
-    ("github_owner_idle_timeout_seconds", "60", "int_type"),
-    ("github_nudge_grace_seconds", True, "int_type"),
-    ("github_nudge_grace_seconds", "30", "int_type"),
-    ("wake_followup_enabled", "false", "bool_type"),
-    ("wake_followup_enabled", 0, "bool_type"),
-    ("wake_followup_delay_seconds", True, "int_type"),
-    ("wake_followup_delay_seconds", "30", "int_type"),
+TIMEOUT_BOUNDS = (
+    ("mail_request_unanswered_seconds", 60, 86400),
+    ("github_team_idle_timeout_seconds", 30, 86400),
+    ("github_owner_idle_timeout_seconds", 60, 86400),
+    ("github_nudge_grace_seconds", 30, 3600),
+    ("wake_followup_delay_seconds", 30, 3600),
+)
+
+
+@pytest.mark.parametrize(("error_type", "cases"), [
+    pytest.param("int_type", tuple(
+        (field, value) for field, minimum, _maximum in TIMEOUT_BOUNDS for value in (True, str(minimum))
+    ), id="strict-integer"),
+    pytest.param("bool_type", (
+        ("github_publish_summaries_enabled", "false"), ("github_publish_summaries_enabled", 0),
+        ("wake_followup_enabled", "false"), ("wake_followup_enabled", 0),
+    ), id="strict-boolean"),
 ])
-def test_work_overrides_reject_coerced_types(field, value, error_type):
-    with pytest.raises(ValidationError) as invalid:
-        AgentTeamPresetUpdate(**{field: value})
-    assert [(error["loc"], error["type"]) for error in invalid.value.errors()] == [((field,), error_type)]
+def test_work_overrides_reject_coerced_types(error_type, cases):
+    for field, value in cases:
+        with pytest.raises(ValidationError) as invalid:
+            AgentTeamPresetUpdate(**{field: value})
+        assert [(error["loc"], error["type"]) for error in invalid.value.errors()] == [((field,), error_type)]
 
 
-@pytest.mark.parametrize(("field", "minimum"), [
-    ("mail_request_unanswered_seconds", 60),
-    ("github_team_idle_timeout_seconds", 30),
-    ("github_owner_idle_timeout_seconds", 60),
-    ("github_nudge_grace_seconds", 30),
-    ("wake_followup_delay_seconds", 30),
-])
-def test_work_timeout_accepts_its_minimum_and_refuses_one_second_less(field, minimum):
-    assert getattr(AgentTeamPresetUpdate(**{field: minimum}), field) == minimum
-    with pytest.raises(ValidationError, match="greater than or equal to"):
-        AgentTeamPresetUpdate(**{field: minimum - 1})
+def test_work_timeout_accepts_its_minimum_and_refuses_one_second_less():
+    for field, minimum, _maximum in TIMEOUT_BOUNDS:
+        assert getattr(AgentTeamPresetUpdate(**{field: minimum}), field) == minimum
+        with pytest.raises(ValidationError, match="greater than or equal to"):
+            AgentTeamPresetUpdate(**{field: minimum - 1})
 
 
-@pytest.mark.parametrize(("field", "maximum"), [
-    ("mail_request_unanswered_seconds", 86400),
-    ("github_team_idle_timeout_seconds", 86400),
-    ("github_owner_idle_timeout_seconds", 86400),
-    ("github_nudge_grace_seconds", 3600),
-    ("wake_followup_delay_seconds", 3600),
-])
-def test_work_timeout_accepts_its_maximum_and_refuses_one_second_more(field, maximum):
-    assert getattr(AgentTeamPresetUpdate(**{field: maximum}), field) == maximum
-    with pytest.raises(ValidationError, match="less than or equal to"):
-        AgentTeamPresetUpdate(**{field: maximum + 1})
+def test_work_timeout_accepts_its_maximum_and_refuses_one_second_more():
+    for field, _minimum, maximum in TIMEOUT_BOUNDS:
+        assert getattr(AgentTeamPresetUpdate(**{field: maximum}), field) == maximum
+        with pytest.raises(ValidationError, match="less than or equal to"):
+            AgentTeamPresetUpdate(**{field: maximum + 1})
 
 
 @pytest.mark.asyncio
@@ -139,6 +131,7 @@ async def test_work_settings_history_excludes_same_team_autonomy_audit(client, d
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_work_setting_is_locked_before_mutation_and_through_audit(db, monkeypatch):
     preset = AgentTeamPreset(name="Locked work settings")
     db.add(preset)
@@ -184,6 +177,7 @@ async def test_work_setting_is_locked_before_mutation_and_through_audit(db, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_dispatch_pause_is_a_director_action_and_records_history(client, db, tmp_path):
     team = AgentTeamPreset(name="Drain", autonomy_enabled=True)
     db.add(team)
@@ -223,6 +217,7 @@ async def test_dispatch_pause_is_a_director_action_and_records_history(client, d
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_dispatch_pause_locks_preset_before_reading_state(db, monkeypatch):
     team = AgentTeamPreset(name="Locked dispatch pause")
     db.add(team)
@@ -261,6 +256,7 @@ async def test_dispatch_pause_locks_preset_before_reading_state(db, monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_dispatch_pause_rolls_back_when_audit_write_fails(db, monkeypatch):
     team = AgentTeamPreset(name="Audit unavailable")
     db.add(team)

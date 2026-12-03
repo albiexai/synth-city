@@ -2,10 +2,10 @@ name: E2E
 
 on:
   pull_request:
-    branches: [master, release/v3.1, release/v4.0, release/v4.1, release/v4.2, release/v4.3, release/v4.4]
+    branches: [master, release/v3.1, release/v4.0, release/v4.1, release/v4.2, release/v4.3, release/v4.4, release/v4.4.2]
     types: [opened, synchronize, reopened]
   push:
-    branches: [master, release/v3.1, release/v4.0, release/v4.1, release/v4.2, release/v4.3, release/v4.4]
+    branches: [master, release/v3.1, release/v4.0, release/v4.1, release/v4.2, release/v4.3, release/v4.4, release/v4.4.2]
 
 permissions:
   contents: read
@@ -186,3 +186,9 @@ jobs:
             --output "$RUNNER_TEMP/e2e-manifest.json" \
             --artifacts "$RUNNER_TEMP/e2e-journey-artifacts" \
             --registry .workflow-ci/.github/known-flakes.json
+      - name: Validate the end-to-end feature map
+        if: needs.e2e-scope.outputs.run_suites == 'true'
+        working-directory: candidate
+        run: |
+          node --test ../.workflow-ci/scripts/ci/check_e2e_feature_map.test.mjs
+          node ../.workflow-ci/scripts/ci/check_e2e_feature_map.mjs frontend "$RUNNER_TEMP/e2e-manifest.json"

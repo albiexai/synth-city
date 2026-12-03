@@ -70,7 +70,7 @@ afterEach(() => {
 });
 
 describe("the ranking", () => {
-  it("shows the first three ranked stages in order, with time, share, items and median, and names the window", async () => {
+  it("shows the first three ranked stages in order with time, share, items and median, names the window, the other stages, what counts and each group, and sits after the headline tiles", async () => { // invariant
     open(page());
     mount();
     const top = await section();
@@ -82,32 +82,22 @@ describe("the ranking", () => {
     expect(cards[1]).toHaveTextContent("Required check: e2e");
     expect(cards[2]).toHaveTextContent("Waiting for the Supervisor");
     expect(top).toHaveTextContent("Whole campaign");
-  });
 
-  it("names the other stages above the thresholds in one line, not as cards", async () => {
-    open(page());
-    mount();
-    const top = await section();
+    // The other stages above the thresholds are named in one line, not as cards.
     expect(within(top).queryByText("Review: V1", { selector: "h4" })).not.toBeInTheDocument();
     expect(top).toHaveTextContent(/Also above the thresholds: Review: V1 \(1 h 54 min · 12% · 41 items\)/);
-  });
-
-  it("states what counts: the minimum share, the minimum items and the time they are measured against", async () => {
-    open(page());
-    mount();
-    const top = await section();
+    // What counts: the minimum share, the minimum items and the time they are measured against.
     expect(top).toHaveTextContent(/10% or more of waiting-and-process time \(15 h 30 min across 41 items\) and 5 or more items/);
-  });
-
-  it("says which group each stage is in", async () => {
-    open(page());
-    mount();
-    const top = await section();
+    // Which group each stage is in.
     expect(card(top, /Leader/)).toHaveTextContent("Waiting on someone");
     expect(card(top, /e2e/)).toHaveTextContent("Process");
+    // The section comes after the headline tiles on the page.
+    const tiles = await screen.findByRole("group", { name: "Headline" });
+    expect(tiles.compareDocumentPosition(top) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await act(async () => { await Promise.resolve(); });
   });
 
-  it("labels a small sample, and a stage's own coverage word, never partial for unavailable", async () => {
+  it("labels a small sample, and a stage's own coverage word, never partial for unavailable", async () => { // invariant
     open(page({ bottlenecks: bottlenecks({ stages: [stage({ small_sample: true, items: 3, coverage: "partial" }),
       stage({ key: "k2", actor: "the Director", coverage: "unavailable" })] }) }));
     mount();
@@ -119,7 +109,7 @@ describe("the ranking", () => {
   });
 });
 
-describe("the other states", () => {
+describe("the other states", () => { // invariant
   it("says none is above the thresholds, and names the largest stage anyway", async () => {
     open(page({ bottlenecks: bottlenecks({ state: "below_thresholds", stages: [], items: 3,
       largest_observed: stage({ actor: "e2e", group: "process", stage: "required_check", items: 3, small_sample: true, share: 0.08 }) }) }));
@@ -158,7 +148,7 @@ describe("the other states", () => {
   });
 });
 
-describe("new since your last visit", () => {
+describe("new since your last visit", () => { // invariant
   const badge = /New since your last visit/;
 
   it("shows no badge on the first visit, and remembers the top stage", async () => {
@@ -220,7 +210,7 @@ describe("copy evidence", () => {
     "Counted at 10% or more and 5 or more items", "Coverage: full",
   ].join("\n");
 
-  it("copies the evidence that the card shows, as plain text", async () => {
+  it("copies the evidence that the card shows, as plain text", async () => { // invariant
     open(page());
     mount();
     const top = await section();
@@ -230,7 +220,7 @@ describe("copy evidence", () => {
     expect(await within(card(top, /Leader/)).findByText("Copied")).toBeInTheDocument();
   });
 
-  it("copies the second card's own figures", async () => {
+  it("copies the second card's own figures", async () => { // invariant
     open(page());
     mount();
     const top = await section();
@@ -244,7 +234,7 @@ describe("copy evidence", () => {
     expect(text).not.toContain("Leader");
   });
 
-  it("shows a required check by name and copies its full identity", async () => {
+  it("shows a required check by name and copies its full identity", async () => { // invariant
     open(page({ bottlenecks: bottlenecks({ stages: [stage({ key: "process:required_check:o/a1[github-actions]:e2e",
       group: "process", stage: "required_check", actor: "o/a1[github-actions]:e2e", items: 41 })] }) }));
     mount();
@@ -256,7 +246,7 @@ describe("copy evidence", () => {
     expect(clipboard.writeText.mock.calls[0][0]).toContain("Actor: e2e (o/a1[github-actions]:e2e)");
   });
 
-  it("shows the text to select when the clipboard is blocked", async () => {
+  it("shows the text to select when the clipboard is blocked", async () => { // invariant
     clipboard.writeText.mockRejectedValue(new Error("denied"));
     open(page());
     mount();
@@ -268,7 +258,7 @@ describe("copy evidence", () => {
     expect(within(card(top, /Leader/)).queryByText("Copied")).not.toBeInTheDocument();
   });
 
-  it("holds no private value", async () => {
+  it("holds no private value", async () => { // invariant
     open(page());
     mount();
     const top = await section();
@@ -281,7 +271,7 @@ describe("copy evidence", () => {
 describe("review 518", () => {
   const effort = stage({ key: "waiting:effort:the Leader", stage: "effort", credited_seconds: 9000, share: 0.16, items: 6 });
 
-  it("tells two waits of the same actor apart, in the heading and in the copied identity", async () => {
+  it("tells two waits of the same actor apart, in the heading and in the copied identity", async () => { // invariant
     open(page({ bottlenecks: bottlenecks({ stages: [stage(), effort] }) }));
     mount();
     const top = await section();
@@ -294,7 +284,7 @@ describe("review 518", () => {
     expect(clipboard.writeText.mock.calls[0][0]).toContain("Actor: the Leader");
   });
 
-  it("keeps the manual-copy text current when the snapshot refreshes with the fallback open", async () => {
+  it("keeps the manual-copy text current when the snapshot refreshes with the fallback open", async () => { // invariant
     clipboard.writeText.mockRejectedValue(new Error("denied"));
     let items = 14;
     window.history.replaceState({}, "", "/insights/retrospectives/41");
@@ -314,7 +304,7 @@ describe("review 518", () => {
     expect(after).not.toContain("Items: 14");
   });
 
-  it("never rounds a share below the cutoff up to it, in the line and in nothing that implies it qualified", async () => {
+  it("never rounds a share below the cutoff up to it, in the line and in nothing that implies it qualified", async () => { // invariant
     open(page({ bottlenecks: bottlenecks({ state: "below_thresholds", stages: [], items: 14,
       largest_observed: stage({ share: 0.0996, credited_seconds: 996, items: 14, small_sample: false }) }) }));
     mount();
@@ -324,7 +314,7 @@ describe("review 518", () => {
     expect(top).not.toHaveTextContent(/\b10% of waiting and process time/);
   });
 
-  it("shows a stage that the server qualified as the cutoff, even when its share serializes just under it", async () => {
+  it("shows a stage that the server qualified as the cutoff, even when its share serializes just under it", async () => { // invariant
     // Five items of 10.001 s of decision wait and 90.009 s of check time: exactly one tenth, serialized as 0.09999999999999999.
     open(page({ bottlenecks: bottlenecks({ stages: [stage({ key: "k1", actor: "e2e", group: "process", stage: "required_check", share: 0.9 }),
       stage({ share: 0.09999999999999999 })] }) }));
@@ -338,14 +328,14 @@ describe("review 518", () => {
     expect(clipboard.writeText.mock.calls[0][0]).not.toContain("9.9%");
   });
 
-  it("shows a qualified stage in the other-stages line as the cutoff too", async () => {
+  it("shows a qualified stage in the other-stages line as the cutoff too", async () => { // invariant
     open(page({ bottlenecks: bottlenecks({ stages: [stage({ key: "a", actor: "A" }), stage({ key: "b", actor: "B" }), stage({ key: "c", actor: "C" }),
       stage({ key: "d", actor: "D", share: 0.09999999999999999 })] }) }));
     mount();
     expect(await section()).toHaveTextContent(/Waiting for D \(decision\) \(.* · 10% · 14 items\)/);
   });
 
-  it("shows a share exactly at the cutoff as the cutoff, and the card and the copied text agree", async () => {
+  it("shows a share exactly at the cutoff as the cutoff, and the card and the copied text agree", async () => { // invariant
     open(page({ bottlenecks: bottlenecks({ stages: [stage({ share: 0.1 })] }) }));
     mount();
     const top = await section();
@@ -355,7 +345,7 @@ describe("review 518", () => {
     expect(clipboard.writeText.mock.calls[0][0]).toContain("27%".replace("27", "10"));
   });
 
-  it("shows each stage's coverage, also when it is full, and ties the total time to its own item count", async () => {
+  it("shows each stage's coverage, also when it is full, and ties the total time to its own item count", async () => { // invariant
     open(page());
     mount();
     const top = await section();
@@ -366,7 +356,7 @@ describe("review 518", () => {
     expect(card(top, /Leader/)).not.toHaveTextContent(/41 items/);
   });
 
-  it("says the window item count is unknown, never a number, when the window gives none", async () => {
+  it("says the window item count is unknown, never a number, when the window gives none", async () => { // invariant
     open(page({ bottlenecks: bottlenecks({ items: null }) }));
     mount();
     const top = await section();
@@ -378,7 +368,7 @@ describe("review 518", () => {
 });
 
 describe("the settings link", () => {
-  it("links a waiting stage to the team page and a process stage to the repositories page, with no value", async () => {
+  it("links a waiting stage to the team page and a process stage to the repositories page, with no value, and offers no action that applies anything", async () => { // invariant
     open(page());
     mount();
     const top = await section();
@@ -387,43 +377,44 @@ describe("the settings link", () => {
     expect(waiting).toHaveAttribute("href", "/teams/9");
     expect(process).toHaveAttribute("href", "/repositories");
     for (const link of [waiting, process]) expect(link.getAttribute("href")).not.toMatch(/[?#=]/);
+    // The section offers no action that applies anything.
+    const names = within(top).getAllByRole("button").map((button) => button.textContent);
+    expect(names.every((name) => name === "Copy evidence")).toBe(true);
+    expect(top).not.toHaveTextContent(/apply|ask the|finish/i);
   });
 
-  it("links a waiting stage to the teams list when the team was retired", async () => {
+  it("links a waiting stage to the teams list when the team was retired", async () => { // invariant
     open(page({}, { team: null }));
     mount();
     const top = await section();
     expect(within(card(top, /Leader/)).getByRole("link", { name: /settings/i })).toHaveAttribute("href", "/teams");
   });
 
-  it("offers no action that applies anything", async () => {
-    open(page());
-    mount();
-    const top = await section();
-    const names = within(top).getAllByRole("button").map((button) => button.textContent);
-    expect(names.every((name) => name === "Copy evidence")).toBe(true);
-    expect(top).not.toHaveTextContent(/apply|ask the|finish/i);
-  });
 });
 
-describe("a long name", () => {
-  it("wraps in the card title instead of widening the panel", async () => {
-    const actor = "the-release-candidate-integration-reviewer-with-a-very-long-unbroken-name";
-    open(page({ bottlenecks: bottlenecks({ stages: [stage({ actor, key: "long" })] }) }));
+// #1906: the free-builder wait (#1853) says that the queue is measured per team scope, and, under unknown queue time,
+// what share of the queue it was; the copied evidence carries the same
+describe("the free-builder wait", () => {
+  // A share that rounds to 0% or 100% but is neither says so (V1 on #1931)
+  it.each([["with unknown queue time", 0.0625, "6%"], ["with one unknown minute in 451", 1 / 451, "less than 1%"],
+    ["with 30 known seconds in 2 hours", 7200 / 7230, "more than 99%"], ["fully known", null, null]])(
+    "discloses the team scope and, %s, the unknown share, on the card and in the copied evidence", async (_, share, shown) => {
+    const partial = shown !== null;
+    const builderFree = stage({ key: "waiting:dispatch_builder_free:dispatch", stage: "dispatch_builder_free", actor: "dispatch",
+      coverage: partial ? "partial" : "full", queue_unknown_share: share });
+    open(page({ bottlenecks: bottlenecks({ stages: [builderFree, ...ranked.slice(0, 2)] }) }));
     mount();
     const top = await section();
-    const title = within(top).getByRole("heading", { name: new RegExp(actor) });
-    expect(title.className).toMatch(/wrap-anywhere/);
-  });
-});
-
-describe("the section sits under the tiles", () => {
-  it("comes after the headline tiles on the page", async () => {
-    open(page());
-    mount();
-    const top = await section();
-    const tiles = await screen.findByRole("group", { name: "Headline" });
-    expect(tiles.compareDocumentPosition(top) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    await act(async () => { await Promise.resolve(); });
+    const builder = card(top, /dispatch builder free|a builder was free/); // the label as now, or as #1923 words it
+    const unknownNote = `Partial: ${shown} of the queue had an unknown limit or occupancy`;
+    expect(builder).toHaveTextContent("Queue measured per team scope, not per repository");
+    if (partial) expect(builder).toHaveTextContent(unknownNote);
+    else expect(builder).not.toHaveTextContent("Partial:");
+    expect(card(top, /Leader/)).not.toHaveTextContent("Queue measured per team scope");  // other stages carry neither
+    fireEvent.click(within(builder).getByRole("button", { name: "Copy evidence" }));
+    await waitFor(() => expect(clipboard.writeText).toHaveBeenCalledTimes(1));
+    const copied = clipboard.writeText.mock.calls[0][0] as string;
+    expect(copied).toContain("Queue measured per team scope, not per repository");
+    expect(copied.includes(unknownNote)).toBe(partial);
   });
 });

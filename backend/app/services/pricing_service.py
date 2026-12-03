@@ -11,10 +11,9 @@ from typing import Optional
 class PricingService:
     """Service for model pricing and cost calculation."""
 
-    # Bump when MODEL_PRICING changes so cached usage aggregates are recalculated.
-    PRICING_VERSION = "2026-11-29"
-    # #1249: the date the prices below were taken, for "at prices as of <date>". Move it with PRICING_VERSION.
+    # Update the dated price reference when MODEL_PRICING changes so cached usage is recalculated.
     PRICES_AS_OF = date(2026, 11, 29)
+    PRICING_VERSION = PRICES_AS_OF.isoformat()
 
     # Default token threshold for tiered pricing (200k tokens)
     TIERED_THRESHOLD = 200_000

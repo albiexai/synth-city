@@ -80,6 +80,62 @@ async def test_preflight_returns_allowlisted_ready_checks(client, monkeypatch, t
 
 
 @pytest.mark.asyncio
+async def test_setup_opt_in_uses_observed_jobs_and_never_gates_readiness(client, monkeypatch, tmp_path):
+    from app.services.github_client import GithubClient
+
+    checkout = _init_checkout(tmp_path / "synthetic-repo")
+    monkeypatch.setattr(settings, "github_token", PRIVATE)
+    request_paths = []
+    actions_available = True
+
+    def github(request):
+        path = request.url.path.removeprefix("/repos/example/synthetic-repo")
+        request_paths.append(path)
+        if path == "":
+            return httpx.Response(200, json={"default_branch": "main", "language": "Python"})
+        if path == "/labels":
+            return httpx.Response(200, json=[{"name": "dispatch"}, {"name": "design"}])
+        if path == "/actions/runs":
+            assert request.url.params["branch"] == "main"
+            assert request.url.params["status"] == "completed"
+            if not actions_available:
+                return httpx.Response(403)
+            return httpx.Response(200, json={"workflow_runs": [{"id": 7, "workflow_id": 13, "name": "CI"}]})
+        assert path == "/actions/runs/7/jobs"
+        return httpx.Response(200, json={"jobs": [
+            {"name": "Unit tests", "conclusion": "success"},
+            {"name": "Google Test", "conclusion": "failure"},
+            {"name": "Build", "conclusion": "success"},
+            {"name": "Skipped tests", "conclusion": "skipped"},
+        ]})
+
+    body = {
+        "repo_owner": "example", "repo_name": "synthetic-repo", "repo_path": str(checkout),
+        "dispatch_label": "dispatch", "design_label": "design", "dispatch_auth_mode": "token",
+    }
+    async with httpx.AsyncClient(base_url="https://api.github.com", transport=httpx.MockTransport(github)) as upstream:
+        monkeypatch.setattr("app.api.v1.factory.github_client", GithubClient(http=upstream, token=PRIVATE))
+        regular = await client.post("/api/v1/factory/setup-preflight", json=body)
+        assert regular.json()["test_suite_suggestions"] == []
+        assert not any(path.startswith("/actions/") for path in request_paths)
+
+        requested = {**body, "include_suite_suggestions": True}
+        response = await client.post("/api/v1/factory/setup-preflight", json=requested)
+        assert response.status_code == 200
+        assert response.json()["status"] == "ready"
+        assert [(suite["workflow"], suite["job"], suite["detector"])
+                for suite in response.json()["test_suite_suggestions"]] == [
+                    ("CI", "Unit tests", "pytest"), ("CI", "Google Test", "google_test"),
+                ]
+
+        actions_available = False
+        unavailable = await client.post("/api/v1/factory/setup-preflight", json=requested)
+        assert unavailable.json()["status"] == "ready"
+        assert unavailable.json()["test_suite_suggestions"] == []
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_preflight_presence_map_and_host_guidance_are_safe(client, monkeypatch, tmp_path):
     checkout = _init_checkout(tmp_path / "synthetic-repo")
     monkeypatch.setattr(settings, "github_token", "")
@@ -241,6 +297,7 @@ async def test_preflight_permission_denied_403_remains_blocked(client, monkeypat
     assert response.json()["checks"]["repository_read"]["code"] == "repository_not_readable"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_requires_primary_checkout_and_exact_remote_identity(client, monkeypatch, tmp_path):
     checkout = _init_checkout(
@@ -279,6 +336,7 @@ async def test_preflight_requires_primary_checkout_and_exact_remote_identity(cli
     assert linked.json()["checks"]["checkout_identity"]["code"] == "checkout_identity_mismatch"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_github_app_requires_bot_login(client, monkeypatch, tmp_path):
     checkout = _init_checkout(tmp_path / "synthetic-repo")
@@ -341,6 +399,7 @@ async def test_preflight_github_app_requires_bot_login(client, monkeypatch, tmp_
     assert ready.json()["checks"]["dispatch_auth"]["code"] == "github_app_installation_available"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_checks_explicit_base_branch_and_rejects_invalid_value(client, monkeypatch, tmp_path):
     checkout = _init_checkout(tmp_path / "synthetic-repo")
@@ -372,6 +431,7 @@ async def test_preflight_checks_explicit_base_branch_and_rejects_invalid_value(c
     assert invalid.json()["checks"]["base_branch"]["code"] == "base_branch_invalid"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_preflight_requires_operator_and_uses_safe_validation(client):
     denied = await client.post(
@@ -388,6 +448,7 @@ async def test_preflight_requires_operator_and_uses_safe_validation(client):
     assert invalid.json()["detail"]["code"] == "invalid_filter"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_v13_preflight_logs_and_response_expose_no_secret_values(client, monkeypatch, tmp_path, caplog):
     import logging

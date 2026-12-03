@@ -7,6 +7,7 @@ import os
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,6 +32,10 @@ def git(directory: Path, *args: str) -> str:
 
 @pytest.fixture
 def checkout(tmp_path):
+    return _prepare_checkout(tmp_path)
+
+
+def _prepare_checkout(tmp_path):
     group_root = tmp_path / "scopes"
     group_root.mkdir()
     repo = group_root / "repo"
@@ -62,6 +67,7 @@ async def test_publishes_owned_checkout_with_valid_git_backlink(checkout):
     assert destination.stat().st_gid == destination.parent.stat().st_gid
 
 
+@pytest.mark.invariant
 def test_atomic_publication_preserves_an_occupied_destination(tmp_path):
     from app.services.dispatch_workspace_provisioning import _open_directory, _rename_noreplace
 
@@ -79,6 +85,7 @@ def test_atomic_publication_preserves_an_occupied_destination(tmp_path):
     assert existing.stat().st_ino == original_inode
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_runs_only_in_private_staging_when_publication_is_refused(checkout, monkeypatch):
     from app.services import dispatch_workspace_provisioning as provisioning
@@ -103,6 +110,7 @@ async def test_git_runs_only_in_private_staging_when_publication_is_refused(chec
     assert not destination.exists()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_failed_provision_preserves_unverified_public_path(checkout):
     from app.services.dispatch_workspace_provisioning import provision_owned_worktree
@@ -124,9 +132,30 @@ async def test_failed_provision_preserves_unverified_public_path(checkout):
     assert (destination / "retained.txt").read_text(encoding="utf-8") == "owned by another workspace"
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["staged", "common_dir", "source", "parent", "published"])
-async def test_provision_refuses_changed_identity_at_each_boundary(checkout, monkeypatch, boundary):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'staged',
+        'source',
+        'parent',
+    ), id="before-publish"),
+    pytest.param((
+        'common_dir',
+    ), id="wrong-common-dir"),
+    pytest.param((
+        'published',
+    ), id="after-publish"),
+])
+async def test_provision_refuses_changed_identity_at_each_boundary(tmp_path_factory, cases):
+    for boundary in cases:
+        tmp_path = tmp_path_factory.mktemp("provision_refuses_changed_identity_at_each_boundary")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            checkout = _prepare_checkout(tmp_path)
+            await _check_provision_refuses_changed_identity_at_each_boundary(checkout, monkeypatch, boundary)
+
+
+async def _check_provision_refuses_changed_identity_at_each_boundary(checkout, monkeypatch, boundary):
     from app.services import dispatch_workspace_provisioning as provisioning
 
     scope, destination, private_root = checkout
@@ -179,6 +208,7 @@ async def test_provision_refuses_changed_identity_at_each_boundary(checkout, mon
     assert destination.exists() == (boundary == "published")
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("fault", ["content", "owner", "link_count"])
 def test_worktree_backlink_requires_its_original_content_and_ownership(tmp_path, monkeypatch, fault):
     from app.services import dispatch_workspace_provisioning as provisioning
@@ -209,27 +239,40 @@ def test_worktree_backlink_requires_its_original_content_and_ownership(tmp_path,
     assert backlink.read_bytes() == content
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [0o770, 0o702])
-async def test_worktree_staging_directory_must_be_private(checkout, mode):
-    from app.services.dispatch_workspace_provisioning import provision_owned_worktree
+async def test_worktree_staging_directory_must_be_private(tmp_path_factory):
+    cases = (
+        504,
+        450,
+    )
+    for mode in cases:
+        tmp_path = tmp_path_factory.mktemp("worktree_staging_directory_must_be_private")
+        checkout = _prepare_checkout(tmp_path)
+        from app.services.dispatch_workspace_provisioning import provision_owned_worktree
 
-    scope, destination, private_root = checkout
-    private_root.chmod(mode)
+        scope, destination, private_root = checkout
+        private_root.chmod(mode)
 
-    async def runner(_arguments):
-        pytest.fail("Git ran without a private staging directory")
+        async def runner(_arguments):
+            pytest.fail("Git ran without a private staging directory")
 
-    with pytest.raises(GithubWorkspaceError) as refused:
-        await provision_owned_worktree(GithubWorkspaceService(runner), scope, destination, staging_root=private_root)
+        with pytest.raises(GithubWorkspaceError) as refused:
+            await provision_owned_worktree(GithubWorkspaceService(runner), scope, destination, staging_root=private_root)
 
-    assert refused.value.block_code == "workspace_staging_unavailable"
-    assert list(private_root.iterdir()) == []
-    assert not destination.exists()
+        assert refused.value.block_code == "workspace_staging_unavailable"
+        assert list(private_root.iterdir()) == []
+        assert not destination.exists()
 
 
 @pytest_asyncio.fixture
 async def scope_database(tmp_path, monkeypatch, checkout):
+    async with _scope_database(tmp_path, monkeypatch, checkout) as resource:
+        yield resource
+
+
+@asynccontextmanager
+async def _scope_database(tmp_path, monkeypatch, checkout):
     from app.services import dispatch_workspace_provisioning as provisioning
 
     scope, _, private_root = checkout
@@ -263,6 +306,7 @@ async def scope_database(tmp_path, monkeypatch, checkout):
         await engine.dispose()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_scope_create_grow_and_shrink_preserve_existing_leased_worktree(scope_database):
     sessions, repo, team_id = scope_database
@@ -298,9 +342,31 @@ async def test_scope_create_grow_and_shrink_preserve_existing_leased_worktree(sc
         assert (last_path / "example.txt").is_file()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["different_clone", "same_common_dir", "pool_changed", "registered_worktree", "resolved_path"])
-async def test_scope_growth_checks_existing_worktrees_against_the_proposed_checkout(scope_database, monkeypatch, change):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'same_common_dir',
+        'resolved_path',
+    ), id="compatible"),
+    pytest.param((
+        'different_clone',
+        'registered_worktree',
+    ), id="mismatched-checkout"),
+    pytest.param((
+        'pool_changed',
+    ), id="pool-race"),
+])
+async def test_scope_growth_checks_existing_worktrees_against_the_proposed_checkout(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scope_growth_checks_existing_worktrees_against_the_proposed_checkout")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            checkout = _prepare_checkout(tmp_path)
+            async with _scope_database(tmp_path, monkeypatch, checkout) as scope_database:
+                await _check_scope_growth_checks_existing_worktrees_against_the_proposed_checkout(scope_database, monkeypatch, change)
+
+
+async def _check_scope_growth_checks_existing_worktrees_against_the_proposed_checkout(scope_database, monkeypatch, change):
     from app.services import dispatch_workspace_provisioning as provisioning
 
     sessions, repo_path, team_id = scope_database
@@ -376,9 +442,27 @@ async def test_scope_growth_checks_existing_worktrees_against_the_proposed_check
             assert git(Path(row.path), "rev-parse", "--path-format=absolute", "--git-common-dir") == active_common
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["pending", "main_checkout", "moved_worktree", "proposed_subdirectory"])
-async def test_checkout_match_requires_verified_worktrees_at_their_roots(monkeypatch, fault):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'pending',
+    ), id="unpublished"),
+    pytest.param((
+        'main_checkout',
+    ), id="main-checkout"),
+    pytest.param((
+        'moved_worktree',
+        'proposed_subdirectory',
+    ), id="moved-or-nested"),
+])
+async def test_checkout_match_requires_verified_worktrees_at_their_roots(cases):
+    for fault in cases:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            await _check_checkout_match_requires_verified_worktrees_at_their_roots(monkeypatch, fault)
+
+
+async def _check_checkout_match_requires_verified_worktrees_at_their_roots(monkeypatch, fault):
     from app.services import dispatch_workspace_provisioning as provisioning
 
     proposed = "/fixture/alternate"
@@ -445,9 +529,36 @@ async def test_concurrent_pool_reservations_keep_unverified_checkout_disabled(sc
         assert ready.enabled and ready.dispatchable and ready.provision_error is None
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["scope", "trust", "capacity", "directory", "leased_row", "replaced_row"])
-async def test_scope_or_trust_changed_before_publication_keeps_workspace_disabled(scope_database, monkeypatch, change):
+@pytest.mark.parametrize("cases", [
+    pytest.param((
+        'scope',
+    ), id="scope-changed"),
+    pytest.param((
+        'trust',
+    ), id="trust-refusal"),
+    pytest.param((
+        'capacity',
+    ), id="capacity-changed"),
+    pytest.param((
+        'directory',
+    ), id="path-changed"),
+    pytest.param((
+        'leased_row',
+        'replaced_row',
+    ), id="row-changed"),
+])
+async def test_scope_or_trust_changed_before_publication_keeps_workspace_disabled(tmp_path_factory, cases):
+    for change in cases:
+        tmp_path = tmp_path_factory.mktemp("scope_or_trust_changed_before_publication_keeps_workspace_disabled")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            checkout = _prepare_checkout(tmp_path)
+            async with _scope_database(tmp_path, monkeypatch, checkout) as scope_database:
+                await _check_scope_or_trust_changed_before_publication_keeps_workspace_disabled(scope_database, monkeypatch, change)
+
+
+async def _check_scope_or_trust_changed_before_publication_keeps_workspace_disabled(scope_database, monkeypatch, change):
     from app.services import dispatch_workspace_provisioning as provisioning
 
     sessions, repo, team_id = scope_database
@@ -503,9 +614,20 @@ async def test_scope_or_trust_changed_before_publication_keeps_workspace_disable
         assert Path(workspace.path, "example.txt").is_file()
 
 
+@pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("matches_policy", [True, False], ids=["configured-agent", "different-agent"])
-async def test_split_user_trust_uses_the_configured_accounts_and_the_same_identity(tmp_path, monkeypatch, matches_policy):
+async def test_split_user_trust_uses_the_configured_accounts_and_the_same_identity(tmp_path_factory):
+    cases = (
+        True,
+        False,
+    )
+    for matches_policy in cases:
+        tmp_path = tmp_path_factory.mktemp("split_user_trust_uses_the_configured_accounts_and_the_same_identity")
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            await _check_split_user_trust_uses_the_configured_accounts_and_the_same_identity(tmp_path, monkeypatch, matches_policy)
+
+
+async def _check_split_user_trust_uses_the_configured_accounts_and_the_same_identity(tmp_path, monkeypatch, matches_policy):
     from app.services import dispatch_workspace_provisioning as provisioning
     from app.services.agent_config_settings import AgentConfigSettings
 

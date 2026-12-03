@@ -32,8 +32,11 @@ export type FactoryCounts = {
   finished: number;
   queued: number;
   review: number;
+  // #1905: a split parent and a deliberate hold are counted apart from attention. Absent when zero.
+  split?: number;
   total: number;
   unknown: number;
+  waiting?: number;
 };
 
 export type FactoryFilters = {
@@ -226,12 +229,18 @@ export type WorkPolicy = {
   merge_policy: string;
 };
 
+// #1905: what a split parent or a held item shows instead of an attention state.
+export type WorkItemDisplayState =
+  | { kind: "split"; part_issue_numbers: number[]; merged_count: number; total_count: number; ready_to_end: boolean }
+  | { kind: "waiting"; dependency_issue_number: number };
+
 export type WorkProjection = {
   actions: FactoryAction[];
   approver: ApproverReference | null;
   approver_session: SessionAssociation;
   category:
-    "queued" | "active" | "review" | "attention" | "finished" | "unknown";
+    "queued" | "active" | "review" | "attention" | "split" | "waiting" | "finished" | "unknown";
+  display_state?: WorkItemDisplayState;
   item: SafeWorkItem;
   links: LinkHints;
   owner: OwnerReference | null;
@@ -278,6 +287,8 @@ export type WorkFilters = {
     | "active"
     | "review"
     | "attention"
+    | "split"
+    | "waiting"
     | "finished"
     | "unknown";
   provider: string | null;
@@ -396,6 +407,7 @@ export type HealthBottleneckStage = {
   median_seconds: number;
   small_sample: boolean;
   coverage: HealthCoverage;
+  queue_unknown_share?: number | null; // #1906: the free-builder wait's unknown queue time, as a share of the queue
 };
 export type HealthBottleneckWindow = {
   window: "whole_campaign" | "last_four_hours";
@@ -413,7 +425,7 @@ export type HealthBottleneckWindow = {
 export type CampaignHealthResponse = {
   schema_version: 1;
   campaign_id: number;
-  source: "live" | "frozen" | "unavailable";
+  source: "live" | "frozen" | "building" | "unavailable";
   as_of: string | null;
   item_time: HealthItemTime | null;
   item_time_reason: string | null;
@@ -473,6 +485,71 @@ export type SnapshotCI = {
     quiet_queue_seconds: SnapshotMetric;
     loaded_queue_seconds: SnapshotMetric;
   };
+  suite_growth?: CampaignSuiteGrowth | null; // #1580: only a frozen or recomputed snapshot measures it
+};
+// #1580 part 4a: the growth of each repository's test suites from the campaign start to its end.
+export type SuiteCountUnit = "test_cases" | "test_definitions";
+export type SuiteCount = { value: number; unit: SuiteCountUnit; source: "report" | "check_output" | "source"; sha: string };
+// #1889: the CI time of a suite job in the first or the last two days of the campaign. Only runs with tests count.
+export type RuntimeSummary = { median_seconds: number | null; p85_seconds: number | null; n: number; unknown: number };
+export type SuiteGrowth = {
+  name: string;
+  workflow: string;
+  job: string;
+  required: boolean;
+  start: SuiteCount | null;
+  end: SuiteCount | null;
+  change: number | null;
+  change_percent: number | null;
+  first_two_days?: RuntimeSummary; // absent in a snapshot from before #1859 part 4b
+  last_two_days?: RuntimeSummary;
+};
+export type SuiteGrowthTotal = {
+  unit: SuiteCountUnit;
+  start: number | null;
+  end: number | null;
+  change: number | null;
+  change_percent: number | null;
+  known_suites: number;
+  expected_suites: number;
+};
+export type PullGrowth = { url: string; net_tests: number };
+export type PullGrowthSummary = {
+  unit: SuiteCountUnit;
+  bands: Record<string, number> | null;
+  median: number | null;
+  top: PullGrowth[];
+  known_pulls: number;
+  expected_pulls: number;
+  net_tests_per_100_lines?: number | null;
+  pulls_with_changed_lines?: number; // the pull requests that have both a count and their changed lines
+};
+export type RepositoryGrowth = {
+  repository: string;
+  suites: SuiteGrowth[];
+  size: SuiteGrowthTotal[];
+  pulls: PullGrowthSummary[];
+  daily?: SuiteDay[];
+  unknown_reasons: string[];
+};
+// #1924: one UTC day of the campaign: the size of the suites and the slowest required suite's CI time that day.
+export type SlowestSuite = { repository: string; suite: string; median_seconds: number; n: number };
+export type SuiteDay = {
+  date: string;
+  size: { unit: SuiteCountUnit; value: number | null; known_suites: number; expected_suites: number }[];
+  suite_counts?: Record<string, SuiteCount | null> | null;
+  slowest_required_suite: SlowestSuite | null;
+  known_required_suites: number;
+  expected_required_suites: number;
+};
+export type CampaignSuiteGrowth = {
+  repositories: RepositoryGrowth[];
+  size: SuiteGrowthTotal[];
+  pulls: PullGrowthSummary[];
+  daily?: SuiteDay[]; // absent in a snapshot from before the daily series was recorded
+  expected_repositories: number;
+  repositories_with_counts: number;
+  unknown_reasons: string[];
 };
 export type TimeWentGroup = "waiting" | "process" | "active";
 export type TimeWentStage = {
@@ -491,6 +568,7 @@ export type SnapshotTimeWent = {
   groups: Partial<Record<TimeWentGroup, number | null>>;
   group_coverage?: Partial<Record<TimeWentGroup, HealthCoverage>>;
   unaccounted_seconds: number | null;
+  unaccounted_by_reason?: Record<string, number> | null; // #1564: sums to unaccounted_seconds; absent before v16
   stages: TimeWentStage[];
   changes_required?: number | null; // #1565: changes-required review verdicts in the attempts; absent before v4.4.1
   coverage: HealthCoverage;
@@ -500,8 +578,32 @@ export type SnapshotMarkerSide = { items: number; median_seconds: number | null;
 // #1565: a changed field's recorded values. ``recorded`` is false when the ledger did not keep them (free text).
 export type SnapshotFieldValue = boolean | number | string | string[] | null;
 export type SnapshotFieldChange = { field: string; before: SnapshotFieldValue; after: SnapshotFieldValue; recorded: boolean };
+// #1570: a ranked stage's wait, or the CI share, on one side of a change marker. Absent before v19.
+export type SnapshotMarkerStageSide = {
+  items: number; median_seconds: number | null; coverage: HealthCoverage; unknown_reasons?: string[];
+};
+export type SnapshotMarkerStage = {
+  stage: string; // review, required_check, decision or rework
+  before: SnapshotMarkerStageSide;
+  after: SnapshotMarkerStageSide;
+  changed: boolean; // moved by at least 20% and 5 minutes
+  mapped: boolean; // a changed field is about this stage
+  shown: boolean; // changed or mapped; every stage stays in the data
+};
+export type SnapshotMarkerShareSide = { items: number; share: number | null; coverage: HealthCoverage; unknown_reasons?: string[] };
 // #1565: an operator pause of the team (autonomy off, or the dispatch limit at 0), from start to end (null: still paused).
 export type SnapshotPausedSpan = { field: string; source: string; start: string; end: string | null };
+// #1852: the queue's time by why it waited; unknown is never counted as either side of the limit. Absent before v18.
+export type SnapshotQueueSplit = {
+  at_limit_seconds: number; below_limit_seconds: number; paused_seconds: number; unknown_seconds: number;
+  unknown_reasons: string[];
+};
+// #1569: from admission to each member's first dispatch, outside item time.
+export type SnapshotQueueMeasure = {
+  items: number; median_seconds: number | null; p85_seconds: number | null; small_sample: boolean;
+  open: number; unknown: number; coverage: HealthCoverage; unknown_reasons: string[]; basis?: string;
+  split?: SnapshotQueueSplit | null;
+};
 export type SnapshotFlow = {
   merges: number;
   unknown_merges: number;
@@ -517,8 +619,12 @@ export type SnapshotFlow = {
     after: SnapshotMarkerSide;
     straddling: number;
     unknown: number;
+    stages?: SnapshotMarkerStage[]; // #1570: absent before v19
+    ci_share?: { before: SnapshotMarkerShareSide; after: SnapshotMarkerShareSide } | null; // #1570
   }[];
   marker_coverage: string;
+  marker_limits?: string[]; // #1570: the comparison's disclosed limits; absent before v19
+  queued?: SnapshotQueueMeasure | null; // #1569: the backlog queue before each first dispatch; absent before v17
   coverage: string;
   unknown_reasons: string[];
 };
@@ -550,11 +656,20 @@ export type SnapshotSize = {
   unknown_prs: number;
   lines: SnapshotSizeMeasure;
   files: SnapshotSizeMeasure;
+  pull_line_sizes?: {
+    artifact: string;
+    all_lines: number | null;
+    counted_lines: number | null;
+    excluded_lines: number | null;
+    filtered: boolean;
+    reason: string | null;
+  }[] | null;
   team_size: number | null;
   team_size_basis: string;
   model_changes: number | null;
+  harness_changes?: number | null;
   member_changes: number | null;
-  changes_reason: string;
+  changes_reason: string | null;
   mail_messages: number | null;
   mail_by_role: { role: string; messages: number }[];
   mail_scope: string;
@@ -581,6 +696,24 @@ export type SnapshotRepositoryRow = {
   ci_share?: SnapshotMetric | null;
   top_bottleneck?: SnapshotRepositoryBottleneck | null;
 };
+export type SnapshotReviewRound = "0" | "1" | "2" | "3+";
+export type SnapshotReviewBand = "0-100" | "101-400" | "over-400" | "unknown";
+export type SnapshotReviewStats = {
+  items: number;
+  unknown_items?: number;
+  rounds: Record<SnapshotReviewRound, number>;
+  median_rounds: number | null;
+  first_pass_accepted: number;
+  first_pass_rate: number | null;
+  causes: { cause: string | null; count: number }[];
+};
+export type SnapshotReviews = {
+  overall: SnapshotReviewStats;
+  by_size: (SnapshotReviewStats & { band: SnapshotReviewBand })[];
+  coverage: string;
+  unknown_reasons: string[];
+};
+
 export type CampaignSnapshot = {
   repositories?: SnapshotRepositoryRow[];
   campaign_id: number;
@@ -597,7 +730,10 @@ export type CampaignSnapshot = {
   bottlenecks?: CampaignBottlenecksSection | null;
   flow?: SnapshotFlow | null;
   size?: SnapshotSize | null;
+  reviews?: SnapshotReviews | null;
   lessons?: CampaignLessons | null;
+  design_reviews?: CampaignDesignReview[] | null;
+  design_review_notes?: CampaignDesignNote[] | null;
   actor_labels?: Record<string, string>; // #1565: "member:57" -> its slot's display name; absent before v4.4.1
 };
 // #1257: the ranking in two labelled windows. The page of #1493 shows the whole-campaign one.
@@ -610,13 +746,54 @@ export type CampaignBottlenecksSection = {
 };
 // #1502: the Director-only finish preview and its result. Open issues are frozen as open when the campaign finishes.
 // #1541: #1530's read-only finishing status, set only for a finishing campaign's campaign-wide read.
-export type CampaignFinishingView = { role: "leader" | "supervisor" | "verifier"; name: string; answered: boolean };
+export type CampaignFinishingView = {
+  role: "leader" | "supervisor" | "verifier";
+  name: string;
+  answered: boolean;
+  status?: "pending" | "answered" | "superseded";
+};
 export type CampaignFinishingStatus = { snapshot_taken_at: string; deadline_at: string; views: CampaignFinishingView[] };
 export type CampaignOpenIssue = { repo: string; issue_number: number; title: string; state: string };
+export type CampaignDesignFinding = {
+  id: number;
+  element: string;
+  detail: string;
+  kind: "differs" | "missing";
+  severity: "minor" | "major" | "blocking";
+  followup_issue_number: number | null;
+  accepted_at: string | null;
+  acceptance_reason: string | null;
+};
+export type CampaignDesignReview = {
+  id: number;
+  repo_owner: string;
+  repo_name: string;
+  source_issue_number: number;
+  verdict: "matches" | "differs" | "missing";
+  reviewed_head_sha: string;
+  evidence: Array<{ kind: "screenshot" | "output"; url: string; viewport: number | null }>;
+  findings: CampaignDesignFinding[];
+};
+export type CampaignDesignBlocker = {
+  repo: string;
+  source_issue_number: number | null;
+  reason: "design_evidence_unavailable" | "design_delivery_pending" | "design_verdict_required"
+    | "design_followup_unlinked" | "design_followup_open" | "design_followup_unavailable";
+  finding: CampaignDesignFinding | null;
+  delivery?: { scope_id: number; source_issue_number: number; feature_digest: string };
+};
+export type CampaignDesignNote = {
+  repo: string;
+  issue_number: number;
+  kind: "closed_without_reference" | "delivery_accepted";
+  acceptance_reason: string | null;
+};
 export type CampaignFinishState = {
   campaign_id: number;
   status: CampaignStatus;
   open_issues: CampaignOpenIssue[];
+  design_blockers?: CampaignDesignBlocker[];
+  design_review_notes?: CampaignDesignNote[];
   staged_snapshot_id: number | null;
 };
 export type CampaignPageResponse = {
@@ -634,7 +811,7 @@ export type CampaignPageResponse = {
   };
   // #1254: what the read covers. ``team_wide`` lists the field paths that a repository read does not split.
   scope?: { kind: "campaign" | "repository"; repository: string | null; team_wide: string[] };
-  source: "live" | "frozen" | "unavailable";
+  source: "live" | "frozen" | "building" | "unavailable";
   frozen_at: string | null;
   snapshot_version?: number | null;
   snapshot: CampaignSnapshot | null;
@@ -647,7 +824,10 @@ export type CampaignAsk = {
   role: "leader" | "supervisor" | "verifier";
   agent_key: string;
   agent_label: string;
-  status: "open" | "answered";
+  // "superseded": the finish or the freeze closed the request without a reply. A reply that came later is still in ``reply``.
+  status: "open" | "answered" | "superseded";
+  kind?: "director" | "finish"; // #1575: a finish request is one of the campaign's finish run
+  role_question?: string | null; // #1575: the standard question that the request stored; null for an older format
   director_question: string | null;
   created_at: string;
   referenced_version_id: number;
@@ -666,10 +846,12 @@ export type CampaignListResponse = {
   schema_version: 1;
   generated_at: string;
   campaigns: CampaignRow[];
+  startable_teams: { id: number; name: string }[];
   total: number;
   counts: { live: number; finished: number };
   hidden_unknown_repositories: number;
   finished_before_recording: number;
+  recording_began_at: string | null;
   has_more: boolean;
   next_cursor: string | null;
 };

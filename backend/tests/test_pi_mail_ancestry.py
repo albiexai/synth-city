@@ -15,6 +15,7 @@ import pytest
 from app.utils import peer_process
 
 
+@pytest.mark.invariant
 def test_actual_pi_shim_kernel_ancestry_and_reload_on_disposable_socket(tmp_path, monkeypatch):
     pi = shutil.which("pi")
     tmux = shutil.which("tmux")

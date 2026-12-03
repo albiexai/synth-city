@@ -329,21 +329,8 @@ export interface AgentTeamSlotInput {
   position?: number | null
 }
 
-export interface AgentTeamSlotUpdate {
-  display_name?: string
-  provider?: AgentTeamProvider | string
-  repo_path?: string
-  role?: string | null
-  charter?: string | null
-  ui_color?: string | null
-  bootstrap_prompt?: string | null
-  controlled_language_enabled?: boolean
-  launch_mode?: string
-  launch_options?: SlotLaunchOptions
-  area_labels?: string[] | null
-  expertise?: string | null
-  capability_tier?: CapabilityTier | null
-  enabled?: boolean
+// Every input field can change. A slot's position never clears, so it cannot be null here.
+export interface AgentTeamSlotUpdate extends Omit<Partial<AgentTeamSlotInput>, 'position'> {
   position?: number
 }
 
@@ -435,7 +422,42 @@ export interface TeamGithubScopeSafetyBounds {
   max_companion_paths?: number
 }
 
+export type RepositoryTestDetector =
+  | 'pytest' | 'unittest' | 'javascript' | 'playwright' | 'google_test' | 'catch2'
+  | 'check' | 'go' | 'rust' | 'junit' | 'xunit' | 'regex'
+
+export interface RepositoryTestSuite {
+  name: string
+  workflow: string
+  job: string
+  report_glob?: string | null
+  artifact_glob?: string | null
+  source_globs?: string[]
+  detector?: RepositoryTestDetector | null
+  source_regex?: string | null
+}
+
+export interface RepositoryDesignReviewSettings {
+  reference_heading: string
+  reference_label: string | null
+  preview_command: string | null
+  seed_command: string | null
+  viewports: number[]
+}
+
+export const DEFAULT_REPOSITORY_DESIGN_REVIEW: RepositoryDesignReviewSettings = {
+  reference_heading: 'Design',
+  reference_label: null,
+  preview_command: null,
+  seed_command: null,
+  viewports: [1440, 390],
+}
+
 export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
+  test_suites?: RepositoryTestSuite[]
+  review_causes?: string[]
+  design_review?: RepositoryDesignReviewSettings
+  size_exclusion_globs?: string[]
   id: number
   preset_id: number
   repo_owner: string
@@ -476,6 +498,10 @@ export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
 }
 
 export interface TeamGithubScopeInput {
+  test_suites?: RepositoryTestSuite[]
+  review_causes?: string[] | null
+  design_review?: RepositoryDesignReviewSettings
+  size_exclusion_globs?: string[]
   repo_owner: string
   repo_name: string
   repo_path: string
@@ -496,30 +522,12 @@ export interface TeamGithubScopeInput {
   enabled?: boolean
 }
 
-export interface TeamGithubScopeUpdate extends TeamGithubScopeSafetyBounds {
-  repo_owner?: string
-  repo_name?: string
-  repo_path?: string
-  dispatch_label?: string
-  design_label?: string
-  merge_policy?: TeamGithubMergePolicy
-  max_approval_rounds?: number
-  max_concurrent_dispatched?: number
-  max_verification_retries?: number
-  max_auto_merges_per_day?: number
-  base_ref?: string
-  github_auth_mode?: 'unknown' | 'ambient' | 'app'
-  builds_out_of_tree?: boolean
-  build_dir_template?: string
-  build_command_hint?: string | null
-  max_build_parallelism?: number
+export interface TeamGithubScopeUpdate extends TeamGithubScopeSafetyBounds, Partial<TeamGithubScopeInput> {
   // null clears the hold label; an empty string is invalid.
   review_hold_label?: string | null
   max_item_effort_minutes?: number
-  initial_paths_required?: boolean
   confirm?: string
   reason?: string
-  enabled?: boolean
 }
 
 export interface ScopeSettingDefinition { type?: string; minimum?: number; maximum?: number; default?: unknown; choices?: string[]; default_head_roles?: string[] }

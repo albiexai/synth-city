@@ -24,13 +24,14 @@ function page(edit: (snapshot: Json) => void = () => {}) {
   edit(body.snapshot);
   return body;
 }
-function open(body: unknown) {
-  window.history.replaceState({}, "", "/insights/retrospectives/1");
+function open(body: unknown, path = "/insights/retrospectives/1") {
+  window.history.replaceState({}, "", path);
   return fixtureFetch((requested) => requested === "factory/campaigns/1/snapshot"
     ? jsonResponse(body)
     : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }));
 }
 const mount = () => render(<ThemeProvider><App /></ThemeProvider>);
+const CI_PAGE = "/insights/retrospectives/1/ci"; // #1571 part 4: the per-check CI detail has its own page
 const region = async (name: string) => within(await screen.findByRole("region", { name }));
 const side = (items: number, median: number | null = items ? 3600 : null) =>
   ({ items, median_seconds: median, small_sample: items > 0 && items < 5 });
@@ -53,7 +54,7 @@ afterEach(() => {
 });
 
 describe("before and after each change (#1565 item 8)", () => {
-  it("lists the v4.4 pauses as paused spans, not as changes, and marks them on the chart", async () => {
+  it("lists the v4.4 pauses as paused spans, not as changes, and marks them on the chart", async () => { // invariant
     open(page());
     mount();
     const flow = await region("Flow");
@@ -63,12 +64,15 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(paused[0]).toHaveTextContent("13 min");
     expect(paused[5]).toHaveTextContent("still paused at the snapshot");
     expect(flow.getByText(/Shaded spans mark when the team was paused/)).toBeInTheDocument();
-    // The eleven remaining markers are changes, each with enough items on both sides to be listed.
+    // The eleven remaining markers are changes, each with enough items on both sides to be listed. The list shows three
+    // of them until Show all opens it (#1848).
+    expect(within(flow.getByRole("list", { name: "Changes" })).getAllByRole("listitem")).toHaveLength(3);
+    fireEvent.click(flow.getByRole("button", { name: "Show all 11 changes" }));
     expect(within(flow.getByRole("list", { name: "Changes" })).getAllByRole("listitem")).toHaveLength(11);
     expect(flow.queryByText(/autonomy enabled/)).not.toBeInTheDocument();
   });
 
-  it("shows each change's recorded before and after values in plain words", async () => {
+  it("shows each change's recorded before and after values in plain words", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [
         marker("2026-11-26T01:32:31", { fields: ["max_concurrent_dispatched", "review_hold_label", "wake_followup_enabled"],
@@ -89,7 +93,7 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(changes[1]).toHaveTextContent("Build command hint: value not recorded");
   });
 
-  it("says no item was dispatched since a change instead of an unknown after with n = 0", async () => {
+  it("says no item was dispatched since a change instead of an unknown after with n = 0", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [marker("2026-11-29T08:53:00", { before: side(140), after: side(0) })];
     }));
@@ -102,7 +106,7 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(item).not.toHaveTextContent("Unknown");
   });
 
-  it("keeps the list short: a change with a small sample on either side is behind Show all", async () => {
+  it("keeps the list short: a change with a small sample on either side is behind Show all", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [
         marker("2026-11-26T01:00:00"),
@@ -120,9 +124,33 @@ describe("before and after each change (#1565 item 8)", () => {
     expect(listed()).toHaveLength(4);
     expect(flow.getByRole("button", { name: "Show fewer" })).toBeInTheDocument();
   });
+
+  it("shows three changes by default, names what is hidden, and keeps focus on the button when Show all opens the list", async () => { // invariant
+    open(page((snapshot) => {
+      (snapshot.flow as Json).markers = [
+        ...[1, 2, 3, 4, 5, 6].map((hour) => marker(`2026-11-26T0${hour}:00:00`)),
+        marker("2026-11-26T07:00:00", { before: side(4) }),
+        marker("2026-11-26T08:00:00", { after: side(0) }),
+      ];
+    }));
+    mount();
+    const flow = await region("Flow");
+    const listed = () => within(flow.getByRole("list", { name: "Changes" })).getAllByRole("listitem");
+    expect(listed()).toHaveLength(3);
+    expect(flow.getByText("5 changes are hidden, 2 of them with fewer than 5 items on a side.")).toBeInTheDocument();
+    const button = flow.getByRole("button", { name: "Show all 8 changes" });
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    button.focus();
+    fireEvent.click(button);
+    expect(listed()).toHaveLength(8);
+    expect(button).toHaveFocus();
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(flow.getByRole("button", { name: "Show fewer" }));
+    expect(listed()).toHaveLength(3);
+  });
 });
 
-describe("throughput by the campaign's length (#1565 item 9)", () => {
+describe("throughput by the campaign's length (#1565 item 9)", () => { // invariant
   const days = [["2026-11-25", 3, true], ["2026-11-26", 40, false], ["2026-11-27", 38, false], ["2026-11-28", 41, false],
     ["2026-11-29", 22, true]].map(([day, merges, partial]) => ({ day, merges, partial }));
 
@@ -161,7 +189,7 @@ describe("reviewer and actor names (#1565 item 11)", () => {
   const labels = { "member:57": "V1 GPT-6.2 Astra reviewer", "member:58": "V2 Claude Opus 5.5 reviewer",
     "member:60": "B4 Claude Sonnet 5.5 builder (UI)" };
 
-  it("names member actors by their slot in the stages, the bottlenecks and the copied evidence", async () => {
+  it("names member actors by their slot in the stages, the bottlenecks and the copied evidence", async () => { // invariant
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     open(page((snapshot) => { snapshot.actor_labels = labels; }));
@@ -178,7 +206,7 @@ describe("reviewer and actor names (#1565 item 11)", () => {
     expect(writeText.mock.calls[0][0]).not.toMatch(/member:\d/);
   });
 
-  it("falls back to the member number, never the raw actor key, for a snapshot without names", async () => {
+  it("falls back to the member number, never the raw actor key, for a snapshot without names", async () => { // invariant
     open(page());
     mount();
     const went = await region("Where the time went");
@@ -188,7 +216,7 @@ describe("reviewer and actor names (#1565 item 11)", () => {
   });
 });
 
-describe("the cost tile (#1565 item 13)", () => {
+describe("the cost tile (#1565 item 13)", () => { // invariant
   const tile = async () => {
     const tiles = within(await screen.findByRole("group", { name: "Headline" }));
     return tiles.getByText("Cost so far (API-equivalent)").closest("div")!;
@@ -217,6 +245,20 @@ describe("the cost tile (#1565 item 13)", () => {
     expect(cost).toHaveTextContent("current session only");
   });
 
+  // #1509: the unattributed usage stays in view on the tile, with its amount or its unknown reason; it is not behind the disclosure.
+  it.each([
+    ["unknown", (cost: Json) => { void cost }, "Unattributed: unknown cost · native log unreadable, another team shares the workspace"],
+    ["available", (cost: Json) => { cost.unattributed = { value_usd: 12.5, events: 40, reasons: [] } }, "Unattributed: ≈ $12.50 · 40 usage records"],
+  ] as [string, (cost: Json) => void, string][])("shows the %s unattributed usage in view, not behind Per-member details", async (_name, change, line) => {
+    open(page((snapshot) => change(snapshot.cost as Json)))
+    mount()
+    const cost = await tile()
+    const note = within(cost).getByText(line)
+    expect(note.closest("details")).toBeNull()
+    // The unknown members stay behind the disclosure.
+    expect(within(cost).getByText(/L1 GPT-6.1 Terra Leader unknown/).closest("details")).not.toBeNull()
+  })
+
   it("counts the priced members when the snapshot does not, and says nothing of a session that was not read", async () => {
     open(page((snapshot) => {
       Object.assign(snapshot.cost as Json, { members_known: null, current_session_only: false });
@@ -242,8 +284,8 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
     }
   };
 
-  it("shows one row per workflow with its jobs' runner time, expandable to the jobs", async () => {
-    open(page(withPaths));
+  it("shows one row per workflow with its jobs' runner time, expandable to the jobs", async () => { // invariant
+    open(page(withPaths), CI_PAGE);
     mount();
     const ci = await region("CI");
     const rows = within(ci.getByRole("list", { name: "Non-required checks" })).getAllByRole("listitem")
@@ -259,14 +301,14 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
     expect(rows.find((row) => row.textContent?.includes("Hosted real-sudo attach"))).toHaveTextContent("1 h 53 min");
   });
 
-  it("reads a workflow total as unknown when one of its jobs' runner time is unknown, never as a smaller sum", async () => {
+  it("reads a workflow total as unknown when one of its jobs' runner time is unknown, never as a smaller sum", async () => { // invariant
     open(page((snapshot) => {
       withPaths(snapshot);
       const shard = (snapshot.ci as { non_required_checks: Json[] }).non_required_checks
         .find((row) => row.check_name === "Backend shard 2 of 4")!;
       shard.runner_seconds = { ...(shard.runner_seconds as Json), value: null, coverage: "unavailable", unknown_count: 238,
         unknown_reasons: ["runtime_not_recorded"] };
-    }));
+    }), CI_PAGE);
     mount();
     const backend = within((await region("CI")).getByRole("list", { name: "Non-required checks" })).getAllByRole("listitem")
       .find((row) => row.textContent?.includes(".github/workflows/ci.yml"))!;
@@ -276,12 +318,12 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
     expect(total.textContent!.match(/before recording/g)).toHaveLength(1); // each reason once
   });
 
-  it("never shows an unexpanded workflow expression in a check name", async () => {
+  it("never shows an unexpanded workflow expression in a check name", async () => { // invariant
     open(page((snapshot) => {
       const ci = snapshot.ci as { non_required_checks: Json[]; check_outcomes: Json[] };
       ci.non_required_checks[0].check_name = "E2E shard ${{ matrix.shard }} of ${{ strategy.job-total }}";
       ci.check_outcomes[0].check_name = "E2E shard ${{ matrix.shard }} of ${{ strategy.job-total }}";
-    }));
+    }), CI_PAGE);
     mount();
     const ci = await region("CI");
     expect(ci.getAllByText("E2E shard … of …").length).toBeGreaterThan(0);
@@ -289,7 +331,7 @@ describe("non-required checks by workflow (#1565 item 15)", () => {
   });
 });
 
-describe("plain notes and friction (#1565 item 15)", () => {
+describe("plain notes and friction (#1565 item 15)", () => { // invariant
   it("names each unknown reason once, also from a snapshot that repeats one", async () => {
     open(page()); // hand merges: before_recording twice (two recorders), delivery_history_missing
     mount();
@@ -302,7 +344,7 @@ describe("plain notes and friction (#1565 item 15)", () => {
   });
 });
 
-describe("the recording notice (#1565 item 15)", () => {
+describe("the recording notice (#1565 item 15)", () => { // invariant
   it("says in one sentence when each recorder began and which measures it affects", async () => {
     open(page());
     mount();
@@ -316,7 +358,7 @@ describe("the recording notice (#1565 item 15)", () => {
   });
 });
 
-describe("the recording notice for a recorder that began after the snapshot (V2 review, PR #1566)", () => {
+describe("the recording notice for a recorder that began after the snapshot (V2 review, PR #1566)", () => { // invariant
   it("says the measure is not recorded instead of 'began during this campaign'", async () => {
     open(page((snapshot) => {
       const coverage = snapshot.recorded_coverage as Json[];
@@ -332,7 +374,7 @@ describe("waits on a decision (#1565 item 15)", () => {
   const wait = (name: string, value: number | null) => ({ name, counting_unit: "second", value, sample_count: value === null ? 0 : 666,
     unknown_count: 0, unknown_reasons: ["before_recording", "wait_attribution_incomplete"], coverage: value === null ? "unavailable" : "partial" });
 
-  it("adds the median and the longest wait to the tile and to Friction", async () => {
+  it("adds the median and the longest wait to the tile and to Friction", async () => { // invariant
     open(page((snapshot) => Object.assign(snapshot.friction as Json, {
       decision_wait_median_seconds: wait("decision_wait_median_seconds", 540),
       decision_wait_longest_seconds: wait("decision_wait_longest_seconds", 6480),
@@ -348,14 +390,14 @@ describe("waits on a decision (#1565 item 15)", () => {
     expect(friction.getByText("Longest decision wait").closest("div")).toHaveTextContent("n = 666 · partial coverage");
   });
 
-  it("says nothing of a median or a longest wait that the snapshot does not have", async () => {
+  it("says nothing of a median or a longest wait that the snapshot does not have", async () => { // invariant
     open(page());
     mount();
     const tiles = within(await screen.findByRole("group", { name: "Headline" }));
     expect(tiles.getByText("Waits on a decision").closest("div")).not.toHaveTextContent(/median|longest/);
   });
 
-  it("reads an unknown median as unknown, never as zero", async () => {
+  it("reads an unknown median as unknown, never as zero", async () => { // invariant
     open(page((snapshot) => Object.assign(snapshot.friction as Json, {
       decision_wait_median_seconds: wait("decision_wait_median_seconds", null),
       decision_wait_longest_seconds: wait("decision_wait_longest_seconds", null),
@@ -367,21 +409,21 @@ describe("waits on a decision (#1565 item 15)", () => {
 });
 
 describe("changes required where review is shown (#1565 item 15)", () => {
-  it("says how often review asked for changes in the v4.4 attempts", async () => {
+  it("says how often review asked for changes in the v4.4 attempts", async () => { // invariant
     open(page());
     mount();
     expect((await region("Where the time went")).getByText("Review asked for changes 181 times in 148 attempts."))
       .toBeInTheDocument();
   });
 
-  it("says a counted zero as zero", async () => {
+  it("says a counted zero as zero", async () => { // invariant
     open(page((snapshot) => { (snapshot.time_went as Json).changes_required = 0; }));
     mount();
     expect((await region("Where the time went")).getByText("Review asked for changes 0 times in 148 attempts."))
       .toBeInTheDocument();
   });
 
-  it("reads a snapshot that did not count them as unknown, never zero", async () => {
+  it("reads a snapshot that did not count them as unknown, never zero", async () => { // invariant
     open(page((snapshot) => { delete (snapshot.time_went as Json).changes_required; }));
     mount();
     expect((await region("Where the time went")).getByText("Changes required in review: unknown, not counted in this snapshot."))

@@ -21,6 +21,7 @@ async function open(page: Page, route: string, heading: string): Promise<void> {
 for (const { name, route } of PAGES) {
   test(`@active ${name} filters by team name`, async ({ page }) => {
     await open(page, route, name)
+    await page.getByRole('button', { name: 'Filter', exact: true }).click()
     const team = page.getByRole('combobox', { name: /^Team$/ })
     await expect(team).toBeVisible()
     await expect(page.getByLabel(/Team ID/)).toHaveCount(0)
@@ -32,6 +33,7 @@ for (const { name, route } of PAGES) {
 
   test(`@active ${name} filters by repository name`, async ({ page }) => {
     await open(page, route, name)
+    await page.getByRole('button', { name: 'Filter', exact: true }).click()
     const repository = page.getByRole('combobox', { name: /^Repository$/ })
     await expect(repository).toBeVisible()
     await expect(page.getByLabel(/Repository scope ID/)).toHaveCount(0)
@@ -63,6 +65,7 @@ for (const { name, route } of PAGES) {
       releaseNames()
       const reset = page.getByRole('link', { name: /reset/i })
       await expect(reset).toHaveCount(1)
+      await page.getByRole('button', { name: 'Filter', exact: true }).click()
       await expect(page.getByRole('combobox', { name: /^Team$/ })).toBeVisible()
       await reset.click()
       await expect(page).not.toHaveURL(new RegExp(param))

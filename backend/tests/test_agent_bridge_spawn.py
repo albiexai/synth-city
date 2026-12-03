@@ -36,12 +36,13 @@ def test_claude_worktree_uses_generated_session_name_when_blank(monkeypatch, tmp
         str(tmp_path),
         "-P",
         "-F",
-        "#{pane_pid}",
+        spawn._PANE_IDENTITY_FORMAT,
     ]
     assert "--worktree repo-abcd" in calls[0][-1]
     assert spawn.get_spawned_sessions()["repo-abcd"]["worktree_name"] == "repo-abcd"
 
 
+@pytest.mark.invariant
 def test_claude_resume_resolves_directory_from_transcript_cwd(monkeypatch, tmp_path):
     from app.services.agent_bridge import spawn
     from app.services.cc_bridge import spawn as claude_spawn
@@ -88,11 +89,12 @@ def test_claude_resume_resolves_directory_from_transcript_cwd(monkeypatch, tmp_p
         str(project_dir),
         "-P",
         "-F",
-        "#{pane_pid}",
+        spawn._PANE_IDENTITY_FORMAT,
     ]
     assert "--resume session-123" in calls[0][-1]
 
 
+@pytest.mark.invariant
 def test_claude_resume_requires_a_transcript_for_directory_inference(monkeypatch, tmp_path):
     from app.services.cc_bridge import spawn as claude_spawn
 
@@ -101,6 +103,7 @@ def test_claude_resume_requires_a_transcript_for_directory_inference(monkeypatch
         claude_spawn._resolve_project_directory("-tmp", "session-123")
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize(
     ("project_folder", "session_id"),
     [
@@ -117,6 +120,7 @@ def test_claude_resume_rejects_path_segments(monkeypatch, tmp_path, project_fold
         claude_spawn._resolve_project_directory(project_folder, session_id)
 
 
+@pytest.mark.invariant
 def test_claude_resume_rejects_symlink_escapes(monkeypatch, tmp_path):
     from app.services.cc_bridge import spawn as claude_spawn
 
@@ -146,7 +150,7 @@ def test_legacy_claude_bridge_uses_provider_spawn_and_kill(monkeypatch, tmp_path
 
     def fake_run(args, capture_output=True, text=True, timeout=10):
         calls.append(args)
-        return SimpleNamespace(returncode=0, stdout="4321\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="4321|%9|0.0\n", stderr="")
 
     monkeypatch.setattr(provider_spawn, "_session_name_for", lambda directory: "repo-abcd")
     monkeypatch.setattr(provider_spawn.subprocess, "run", fake_run)
@@ -158,7 +162,7 @@ def test_legacy_claude_bridge_uses_provider_spawn_and_kill(monkeypatch, tmp_path
 
     assert result == {"tmux_target": "repo-abcd:0.0", "session_name": "repo-abcd"}
     assert calls[0][:10] == [
-        "tmux", "new-session", "-d", "-s", "repo-abcd", "-c", str(tmp_path), "-P", "-F", "#{pane_pid}"
+        "tmux", "new-session", "-d", "-s", "repo-abcd", "-c", str(tmp_path), "-P", "-F", provider_spawn._PANE_IDENTITY_FORMAT
     ]
     assert "--worktree feature-x" in calls[0][-1]
     assert claude_spawn.get_spawned_sessions()["repo-abcd"]["worktree_name"] == "feature-x"
@@ -171,6 +175,7 @@ def test_legacy_claude_bridge_uses_provider_spawn_and_kill(monkeypatch, tmp_path
     assert "repo-abcd" not in provider_spawn.get_spawned_sessions()
 
 
+@pytest.mark.invariant
 def test_legacy_claude_bridge_rejects_traversal_in_directory(tmp_path):
     from app.services.cc_bridge import spawn as claude_spawn
 
@@ -211,7 +216,7 @@ def test_bedrock_platform_injects_env_flags(monkeypatch, tmp_path):
     assert "CLAUDE_CODE_USE_BEDROCK=1" in argv
     assert "AWS_REGION=us-east-1" in argv
     assert "AWS_PROFILE=bedrock-prod" in argv
-    assert spawn.get_spawned_sessions()["repo-abcd"]["platform"] == "bedrock"
+    assert spawn.get_spawned_sessions()["repo-abcd"]["launch_metadata"] == {"platform": "bedrock"}
 
 
 def test_codex_bedrock_platform_sets_config_override_and_aws_env(monkeypatch, tmp_path):
@@ -236,6 +241,7 @@ def test_codex_bedrock_platform_sets_config_override_and_aws_env(monkeypatch, tm
             platform="bedrock",
             aws_region="us-east-2",
             aws_profile="codex-bedrock",
+            model="gpt-5.5",
             bedrock_model="openai.gpt-5.5",
         ),
     )
@@ -251,7 +257,9 @@ def test_codex_bedrock_platform_sets_config_override_and_aws_env(monkeypatch, tm
     assert command_parts[:3] == ["codex", "--cd", str(tmp_path)]
     assert command_parts[command_parts.index("--config") + 1] == 'model_provider="amazon-bedrock"'
     assert command_parts[command_parts.index("--model") + 1] == "openai.gpt-5.5"
-    assert spawn.get_spawned_sessions()["repo-abcd"]["platform"] == "bedrock"
+    assert spawn.get_spawned_sessions()["repo-abcd"]["launch_metadata"] == {
+        "platform": "bedrock", "model": "openai.gpt-5.5",
+    }
 
 
 def test_codex_spawn_sets_reasoning_effort(monkeypatch, tmp_path):
@@ -375,6 +383,7 @@ def _tmux_env(args):
     return env
 
 
+@pytest.mark.invariant
 def test_opencode_spawn_builds_the_v2_member_command_and_env(monkeypatch, tmp_path):
     import json
 
@@ -410,8 +419,12 @@ def test_opencode_spawn_builds_the_v2_member_command_and_env(monkeypatch, tmp_pa
         "permissions": [{"action": "question", "resource": "*", "effect": "deny"}],
     }
     assert result["session_id"] == "ses_e2e111c0dffe5XAqhRWBFFBZDf"
+    assert spawn.get_spawned_sessions()["repo-abcd"]["launch_metadata"] == {
+        "model": "anthropic/claude-sonnet-4.6#high",
+    }
 
 
+@pytest.mark.invariant
 def test_opencode_plain_spawn_chooses_an_exact_session_id(monkeypatch, tmp_path):
     import json
     import re
@@ -432,6 +445,7 @@ def test_opencode_plain_spawn_chooses_an_exact_session_id(monkeypatch, tmp_path)
     }
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("options,code", [
     ({"reasoning_effort": "high"}, "reasoning_effort_unsupported"),
     ({"mode": "resume", "use_last": True}, "opencode_continue_unsupported"),
@@ -446,6 +460,7 @@ def test_opencode_spawn_refuses_unsupported_options_with_a_block_code(tmp_path, 
     assert raised.value.block_code == code
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("options,message", [
     ({"dangerously_bypass_approvals_and_sandbox": True}, "does not support permission bypass"),
     ({"mode": "resume"}, "session_id is required"),
@@ -519,10 +534,10 @@ def test_anthropic_platform_adds_no_env_flags(monkeypatch, tmp_path):
         str(tmp_path),
         "-P",
         "-F",
-        "#{pane_pid}",
+        spawn._PANE_IDENTITY_FORMAT,
     ]
     assert len(argv) == 11
-    assert spawn.get_spawned_sessions()["repo-abcd"]["platform"] == "anthropic"
+    assert spawn.get_spawned_sessions()["repo-abcd"]["launch_metadata"] == {"platform": "anthropic"}
 
 
 def test_spawn_session_returns_the_pane_pid(monkeypatch, tmp_path):
@@ -531,7 +546,7 @@ def test_spawn_session_returns_the_pane_pid(monkeypatch, tmp_path):
     from app.services.providers.base import SpawnCommandOptions
 
     def fake_run(args, capture_output=True, text=True, timeout=10):
-        return SimpleNamespace(returncode=0, stdout="49769\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="49769|%9|1.1\n", stderr="")
 
     monkeypatch.setattr(spawn, "_session_name_for", lambda directory: "repo-abcd")
     monkeypatch.setattr(spawn.subprocess, "run", fake_run)
@@ -542,6 +557,7 @@ def test_spawn_session_returns_the_pane_pid(monkeypatch, tmp_path):
         SpawnCommandOptions(directory=str(tmp_path), mode="plain"),
     )
     assert result["pane_pid"] == 49769
+    assert result["tmux_target"] == "repo-abcd:1.1"
     assert "tools_on_launch_path" not in result
 
 
@@ -558,9 +574,9 @@ def test_team_launch_reads_the_wrapper_check_without_changing_path(monkeypatch, 
     from app.services.providers.base import SpawnCommandOptions
 
     def fake_run(args, **kwargs):
-        assert args[args.index("-F") + 1] == "#{pane_pid}"
+        assert args[args.index("-F") + 1] == spawn._PANE_IDENTITY_FORMAT
         assert not any(arg.startswith("PATH=") for arg in args)
-        return SimpleNamespace(returncode=0, stdout="49769\n", stderr=stderr)
+        return SimpleNamespace(returncode=0, stdout="49769|%9|0.0\n", stderr=stderr)
 
     monkeypatch.setattr(spawn.subprocess, "run", fake_run)
     result = spawn.spawn_session(
@@ -591,6 +607,7 @@ def test_spawn_session_pane_pid_is_none_when_tmux_prints_nothing(monkeypatch, tm
     assert result["pane_pid"] is None
 
 
+@pytest.mark.invariant
 def test_spawn_session_accepts_controlled_extra_env(monkeypatch, tmp_path):
     from app.services.agent_bridge import spawn
     from app.services.providers.base import SpawnCommandOptions
@@ -615,6 +632,7 @@ def test_spawn_session_accepts_controlled_extra_env(monkeypatch, tmp_path):
     assert "SYNTH_CITY_TEAM_SLOT_ID=7" in calls[0]
 
 
+@pytest.mark.invariant
 def test_claude_spawn_session_accepts_controlled_extra_env(monkeypatch, tmp_path):
     from app.services.agent_bridge import spawn
     from app.services.providers.base import SpawnCommandOptions
@@ -639,6 +657,7 @@ def test_claude_spawn_session_accepts_controlled_extra_env(monkeypatch, tmp_path
     assert "SYNTH_CITY_TEAM_SLOT_ID=7" in calls[0]
 
 
+@pytest.mark.invariant
 def test_spawn_session_rejects_invalid_extra_env_names(monkeypatch, tmp_path):
     from app.services.agent_bridge import spawn
     from app.services.providers.base import SpawnCommandOptions
@@ -657,6 +676,7 @@ def test_spawn_session_rejects_invalid_extra_env_names(monkeypatch, tmp_path):
         raise AssertionError("Expected invalid env name to be rejected")
 
 
+@pytest.mark.invariant
 def test_team_trust_is_prepared_before_tmux_spawn(monkeypatch, tmp_path):
     from app.services.agent_bridge import spawn
     from app.services.providers.base import SpawnCommandOptions
@@ -676,6 +696,7 @@ def test_team_trust_is_prepared_before_tmux_spawn(monkeypatch, tmp_path):
     assert result["workspace_trust_changed"] is True
 
 
+@pytest.mark.invariant
 def test_trust_refusal_stops_team_spawn(monkeypatch, tmp_path):
     from app.services.agent_bridge import spawn
     from app.services.providers.base import SpawnCommandOptions
@@ -690,6 +711,7 @@ def test_trust_refusal_stops_team_spawn(monkeypatch, tmp_path):
     assert calls == []
 
 
+@pytest.mark.invariant
 def test_non_team_spawn_does_not_change_workspace_trust(monkeypatch, tmp_path):
     from app.services.agent_bridge import spawn
     from app.services.providers.base import SpawnCommandOptions
@@ -700,6 +722,7 @@ def test_non_team_spawn_does_not_change_workspace_trust(monkeypatch, tmp_path):
     assert result["workspace_trust_changed"] is False
 
 
+@pytest.mark.invariant
 def test_failed_spawn_reports_completed_trust_change(monkeypatch, tmp_path):
     from app.services.agent_bridge import spawn
     from app.services.providers.base import SpawnCommandOptions
@@ -712,6 +735,7 @@ def test_failed_spawn_reports_completed_trust_change(monkeypatch, tmp_path):
     assert error.value.workspace_trust_changed is True
 
 
+@pytest.mark.invariant
 @pytest.mark.parametrize("state", ["unsupported", "unknown"])
 def test_opencode_spawn_refuses_below_2_before_tmux(monkeypatch, tmp_path, state):
     from app.services import opencode_version
@@ -749,6 +773,7 @@ def test_bridge_new_session_returns_the_opencode_block_code(monkeypatch, tmp_pat
     assert raised.value.detail["block_code"] == opencode_version.BLOCK_CODE
 
 
+@pytest.mark.invariant
 def test_bridge_new_session_returns_the_opencode_continue_block_code(tmp_path):
     from fastapi import HTTPException
 

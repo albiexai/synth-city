@@ -102,13 +102,23 @@ const ChartTooltip = RechartsPrimitive.Tooltip
 
 const ChartTooltipContent = React.forwardRef<
   HTMLDivElement,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  Record<string, any> & {
+  React.ComponentProps<"div"> &
+    Partial<Pick<
+      RechartsPrimitive.TooltipContentProps,
+      "active" | "label" | "labelClassName" | "labelFormatter" | "payload"
+    >> & {
       hideLabel?: boolean
       hideIndicator?: boolean
       indicator?: "line" | "dot" | "dashed"
       nameKey?: string
       labelKey?: string
+      formatter?: (
+        value: RechartsPrimitive.TooltipValueType,
+        name: string | number,
+        item: RechartsPrimitive.TooltipPayloadEntry,
+        index: number,
+        datum: unknown
+      ) => React.ReactNode
     }
 >(
   (
@@ -184,22 +194,23 @@ const ChartTooltipContent = React.forwardRef<
         {!nestLabel ? tooltipLabel : null}
         <div className="grid gap-1.5">
           {payload
-            .filter((item: any) => item.type !== "none")
-            .map((item: any, index: any) => {
+            .filter((item) => item.type !== "none")
+            .map((item, index) => {
               const key = `${nameKey || item.name || item.dataKey || "value"}`
               const itemConfig = getPayloadConfigFromPayload(config, item, key)
-              const indicatorColor = color || item.payload.fill || item.color
+              const datum = item.payload as { fill?: string }
+              const indicatorColor = color || datum.fill || item.color
 
               return (
                 <div
-                  key={item.dataKey}
+                  key={item.dataKey as React.Key | undefined}
                   className={cn(
                     "flex w-full flex-wrap items-stretch gap-2 [&>svg]:h-2.5 [&>svg]:w-2.5 [&>svg]:text-muted-foreground",
                     indicator === "dot" && "items-center"
                   )}
                 >
                   {formatter && item?.value !== undefined && item.name ? (
-                    formatter(item.value, item.name, item, index, item.payload)
+                    formatter(item.value, item.name, item, index, datum)
                   ) : (
                     <>
                       {itemConfig?.icon ? (
@@ -260,8 +271,8 @@ const ChartLegend = RechartsPrimitive.Legend
 
 const ChartLegendContent = React.forwardRef<
   HTMLDivElement,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  React.ComponentProps<"div"> & Record<string, any> & {
+  React.ComponentProps<"div"> &
+    Pick<RechartsPrimitive.DefaultLegendContentProps, "payload" | "verticalAlign"> & {
       hideIcon?: boolean
       nameKey?: string
     }
@@ -286,8 +297,8 @@ const ChartLegendContent = React.forwardRef<
         )}
       >
         {payload
-          .filter((item: any) => item.type !== "none")
-          .map((item: any) => {
+          .filter((item) => item.type !== "none")
+          .map((item) => {
             const key = `${nameKey || item.dataKey || "value"}`
             const itemConfig = getPayloadConfigFromPayload(config, item, key)
 

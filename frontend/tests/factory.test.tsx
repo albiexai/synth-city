@@ -68,7 +68,7 @@ function standard(path: string) {
 }
 
 describe("delivery read authority and filters", () => {
-  it("shares observations under StrictMode and pauses hidden polling", async () => {
+  it("shares observations under StrictMode and pauses hidden polling", async () => { // invariant
     vi.useFakeTimers();
     function Observer() {
       const state = useObservation<{ generated_at: string }>(
@@ -87,14 +87,14 @@ describe("delivery read authority and filters", () => {
     );
     await settle();
     expect(requests).toHaveLength(1);
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     expect(requests).toHaveLength(2);
     await visibility("hidden");
-    await act(async () => vi.advanceTimersByTimeAsync(10000));
+    await act(async () => vi.advanceTimersByTimeAsync(60000));
     expect(requests).toHaveLength(2);
   });
 
-  it("does not inherit native preferences and links complete-set counts with URL filters", async () => {
+  it("does not inherit native preferences and links complete-set counts with URL filters", async () => { // invariant
     localStorage.setItem("albiex-synth-city:selected-provider", "pi-cli");
     localStorage.setItem("claude-deck:active-project", "/native/project");
     const { requests } = fixtureFetch((path) => standard(path));
@@ -123,7 +123,7 @@ describe("delivery read authority and filters", () => {
       ),
     ).toBe(false);
   });
-  it("ignores an old filter response after a filter change", async () => {
+  it("ignores an old filter response after a filter change", async () => { // invariant
     let release!: (response: Response) => void;
     fixtureFetch((path, q) =>
       path === "factory/repositories"
@@ -136,6 +136,7 @@ describe("delivery read authority and filters", () => {
     );
     renderRoute(<WorkPage />, "/work?team_id=1");
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     fireEvent.change(screen.getByLabelText("Team"), {
       target: { value: "2" },
     });
@@ -147,7 +148,7 @@ describe("delivery read authority and filters", () => {
       screen.queryByText(first.items[0].item.issue_title, { exact: false }),
     ).not.toBeInTheDocument();
   });
-  it("preserves last good observations after failure instead of showing an empty factory", async () => {
+  it("preserves last good observations after failure instead of showing an empty factory", async () => { // invariant
     vi.useFakeTimers();
     let fail = false;
     fixtureFetch((path) =>
@@ -168,13 +169,13 @@ describe("delivery read authority and filters", () => {
     renderRoute(<WorkPage />);
     await settle();
     fail = true;
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     expect(screen.getByRole("alert")).toHaveTextContent("Data may be out of date");
     expect(screen.getAllByText(/Fixture issue/)).toHaveLength(
       first.items.length,
     );
   });
-  it("shows recovery-only/stopped observations without treating configuration as intake", async () => {
+  it("shows recovery-only/stopped observations without treating configuration as intake", async () => { // invariant
     fixtureFetch((path) =>
       path === "factory/overview"
         ? jsonResponse(overview.recovery_only.response)
@@ -189,7 +190,7 @@ describe("delivery read authority and filters", () => {
       screen.getByText(/Intake: 0 ready · 3 blocked/),
     ).toBeInTheDocument();
   });
-  it("keeps configuration-only empty factories useful", async () => {
+  it("keeps configuration-only empty factories useful", async () => { // invariant
     const empty = structuredClone(overview.normal.response);
     Object.keys(empty.counts).forEach((k) => {
       empty.counts[k as keyof typeof empty.counts] = 0;
@@ -228,7 +229,7 @@ describe("delivery read authority and filters", () => {
 });
 
 describe("cursor browsing V26/V27", () => {
-  it("clears older-page browsing on a filter change, including return to a previous URL", async () => {
+  it("clears older-page browsing on a filter change, including return to a previous URL", async () => { // invariant
     fixtureFetch((path, query) =>
       path === "factory/repositories"
         ? jsonResponse(repositories.normal.response)
@@ -239,6 +240,7 @@ describe("cursor browsing V26/V27", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     await settle();
     expect(screen.getByText(/Updates are paused while you browse older results/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     fireEvent.change(screen.getByLabelText("Team"), {
       target: { value: "2" },
     });
@@ -250,7 +252,7 @@ describe("cursor browsing V26/V27", () => {
     expect(screen.queryByText(/Updates are paused while you browse older results/)).not.toBeInTheDocument();
     expect(screen.getAllByText(/Fixture issue/)).toHaveLength(2);
   });
-  it("retains >100 paused rows, dirty state, return focus/scroll through real list/detail/action/Back routes", async () => {
+  it("retains >100 paused rows, dirty state, return focus/scroll through real list/detail/action/Back routes", async () => { // invariant
     vi.useFakeTimers();
     const eligible = detail.operator_stop_retry_eligible.response;
     const rows = Array.from({ length: 132 }, (_, i) => ({
@@ -342,13 +344,13 @@ describe("cursor browsing V26/V27", () => {
     await settle();
     expect(screen.getAllByText(/Navigation issue/)).toHaveLength(50);
     expect(screen.queryByText(/Updates are paused while you browse older results/)).not.toBeInTheDocument();
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     expect(
       requests.filter((r) => r.path === "factory/work-items").length,
     ).toBeGreaterThan(listReads);
   });
 
-  it("preserves >100 derived rows, focus and scroll after old responses, polling, final page, visibility and detail actions", async () => {
+  it("preserves >100 derived rows, focus and scroll after old responses, polling, final page, visibility and detail actions", async () => { // invariant
     vi.useFakeTimers();
     // Explicit P02 derivation: duplicate accepted row structure with distinct safe IDs/titles.
     const rows = Array.from({ length: 132 }, (_, i) => ({
@@ -382,7 +384,7 @@ describe("cursor browsing V26/V27", () => {
     });
     const { container } = renderRoute(<WorkPage />);
     await settle();
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     const load = screen.getByRole("button", { name: "Load more" });
     load.focus();
     container.scrollTop = 91;
@@ -412,13 +414,13 @@ describe("cursor browsing V26/V27", () => {
     await settle();
     expect(screen.getAllByText(/Derived issue/)).toHaveLength(50);
     expect(screen.queryByText(/Updates are paused while you browse older results/)).not.toBeInTheDocument();
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await act(async () => vi.advanceTimersByTimeAsync(30000));
     expect(requests.length).toBeGreaterThan(reads);
   });
 });
 
 describe("work details and protected controls", () => {
-  it.each([
+  it.each([ // invariant
     ["supervisor", "external_actor:6", "external_actor:6"],
     ["github", null, "GitHub · author not recorded"],
   ])("shows difficulty and the %s source", async (source, actor_reference, attribution) => {
@@ -438,7 +440,7 @@ describe("work details and protected controls", () => {
     expect(screen.getByText(attribution, { exact: false })).toBeInTheDocument();
   });
 
-  it("shows the compared files and outside-scope note only when the comparison is present", async () => {
+  it("shows the compared files and outside-scope note only when the comparison is present", async () => { // invariant
     const comparison = {
       head_sha: "a".repeat(40),
       base_sha: "b".repeat(40),
@@ -465,7 +467,7 @@ describe("work details and protected controls", () => {
     expect(screen.queryByRole("region", { name: "First-plan path comparison" })).not.toBeInTheDocument();
   });
 
-  it("does not prompt for safe detail, distinguishes completed and preserves offline actor slot links", async () => {
+  it("does not prompt for safe detail, distinguishes completed and preserves offline actor slot links", async () => { // invariant
     const record = detail.completed.response.work_item.item;
     const { requests } = fixtureFetch((path) =>
       path === `agent-teams/presets/${detail.completed.response.work_item.team.id}/github-work-items`
@@ -505,7 +507,7 @@ describe("work details and protected controls", () => {
       "GET agent-teams/github-work-items/9/progress",
     ]);
   });
-  it("uses the existing operator header, preserves denial and refreshes detail without browser agent approval", async () => {
+  it("uses the existing operator header, preserves denial and refreshes detail without browser agent approval", async () => { // invariant
     const eligible = structuredClone(detail.escalated.response);
     eligible.work_item.actions[0].state = "eligible";
     const { requests } = fixtureFetch((path, _query, options) =>
@@ -551,7 +553,7 @@ describe("work details and protected controls", () => {
       2,
     );
   });
-  it.each([false, true])("cancel leaves retry untouched with cached credential=%s", async (cached) => {
+  it.each([false, true])("cancel leaves retry untouched with cached credential=%s", async (cached) => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     const { requests } = fixtureFetch(() => jsonResponse(eligible));
     if (cached) setOperatorToken("synthetic-operator");
@@ -570,7 +572,7 @@ describe("work details and protected controls", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it.each(["deferred", "pending", "retained"])("confirms cached retry once and reports %s without claiming dispatch", async (status) => {
+  it.each(["deferred", "pending", "retained"])("confirms cached retry once and reports %s without claiming dispatch", async (status) => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     // Explicit P02 derivation of the legacy retry response, not a new P01 fixture.
     const response = { ...eligible.work_item.item,
@@ -602,7 +604,7 @@ describe("work details and protected controls", () => {
     expect(screen.queryByLabelText("Director key")).not.toBeInTheDocument();
   });
 
-  it("requires a fresh confirmation after 401 before using a replacement credential", async () => {
+  it("requires a fresh confirmation after 401 before using a replacement credential", async () => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     let posts = 0;
     const credentials: (string | null)[] = [];
@@ -635,7 +637,7 @@ describe("work details and protected controls", () => {
     expect(credentials).toEqual(["synthetic-expired", "synthetic-replacement"]);
   });
 
-  it("drops pending retry authorization when navigating to another work item", async () => {
+  it("drops pending retry authorization when navigating to another work item", async () => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     const { requests } = fixtureFetch((path) => jsonResponse(path.endsWith("/9") ? detail.completed.response : eligible));
     let navigateAway!: () => void;
@@ -660,7 +662,7 @@ describe("work details and protected controls", () => {
     expect(requests.filter((r) => r.method === "POST")).toHaveLength(0);
   });
 
-  it("ignores an old retry 401 after navigating and preserves the new context credential", async () => {
+  it("ignores an old retry 401 after navigating and preserves the new context credential", async () => { // invariant
     const eligible = detail.operator_stop_retry_eligible.response;
     let finish!: (value: Response) => void;
     const { requests } = fixtureFetch((path) => path.endsWith("/retry")
@@ -692,7 +694,7 @@ describe("work details and protected controls", () => {
 
 });
 
-describe("polling after errors", () => {
+describe("polling after errors", () => { // invariant
   const unprocessable = () =>
     jsonResponse({ detail: { code: "invalid_id", message: "Bad ID." } }, 422);
   const steps = async (ms: number) =>
@@ -759,11 +761,11 @@ describe("polling after errors", () => {
     await settle();
     const reads = requests.length;
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    await steps(5000);
+    await steps(30000);
     expect(requests.length).toBeGreaterThan(reads);
   });
 
-  it("backs off 5, 10, 30 and 60 seconds after a transient error, then resets", async () => {
+  it("keeps the 30 s poll as the floor of a retry, backs off to 60 s after a transient error, then resets", async () => {
     vi.useFakeTimers();
     let broken = true;
     const { requests } = fixtureFetch((path) =>
@@ -777,8 +779,8 @@ describe("polling after errors", () => {
     await settle();
     expect(screen.getByText("Retrying…")).toBeInTheDocument();
     for (const [wait, total] of [
-      [5000, 2],
-      [10000, 3],
+      [30000, 2],
+      [30000, 3],
       [30000, 4],
       [60000, 5],
       [60000, 6],
@@ -792,7 +794,7 @@ describe("polling after errors", () => {
     await steps(60000);
     expect(requests).toHaveLength(7);
     expect(screen.queryByText("Retrying…")).not.toBeInTheDocument();
-    await steps(5000);
+    await steps(30000);
     expect(requests).toHaveLength(8);
   });
 });
@@ -807,10 +809,11 @@ describe("name filters", () => {
   const sent = (requests: { query: URLSearchParams }[], key: string) =>
     requests.map((r) => r.query.get(key)).filter((v) => v !== null);
 
-  it("filters by team and repository name, with no ID inputs", async () => {
+  it("filters by team and repository name, with no ID inputs", async () => { // invariant
     const { requests } = fixtureFetch(withNames);
     renderRoute(<WorkPage />, "/work");
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     expect(screen.queryByLabelText(/ID/)).not.toBeInTheDocument();
     const team = screen.getByLabelText("Team") as HTMLSelectElement;
     expect([...team.options].map((o) => o.text)).toEqual([
@@ -834,7 +837,7 @@ describe("name filters", () => {
     expect(sent(requests, "scope_id")).toContain("3");
   });
 
-  it("hides a select that has one option, and shows Reset only while a filter is active", async () => {
+  it("hides a select that has one option, and shows Reset only while a filter is active", async () => { // invariant
     fixtureFetch((path, query) =>
       path === "factory/repositories" && query.get("limit") === "100"
         ? jsonResponse(repositories.last_page.response)
@@ -842,6 +845,8 @@ describe("name filters", () => {
     );
     renderRoute(<WorkPage />, "/work");
     await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    expect(screen.getByLabelText("Assigned harness")).toBeInTheDocument();
     expect(screen.queryByLabelText("Team")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Repository")).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Reset filters" })).not.toBeInTheDocument();
@@ -853,7 +858,7 @@ describe("name filters", () => {
 
   for (const value of ["abc", "999", "0", "1e3"]) {
     for (const key of ["team_id", "scope_id"]) {
-      it(`keeps the page and sends nothing for an unknown ${key}=${value}`, async () => {
+      it(`keeps the page and sends nothing for an unknown ${key}=${value}`, async () => { // invariant
         const { requests } = fixtureFetch(withNames);
         renderRoute(<WorkPage />, `/work?${key}=${value}`);
         await settle();
@@ -873,7 +878,7 @@ describe("name filters", () => {
     }
   }
 
-  it("holds a numeric filter until the names are known", async () => {
+  it("holds a numeric filter until the names are known", async () => { // invariant
     let release!: (response: Response) => void;
     const { requests } = fixtureFetch((path, query) =>
       path === "factory/repositories" && query.get("limit") === "100"
@@ -891,7 +896,7 @@ describe("name filters", () => {
     expect(requests.length).toBeGreaterThan(0);
   });
 
-  it("reads no team summary while the scope value is unconfirmed", async () => {
+  it("reads no team summary while the scope value is unconfirmed", async () => { // invariant
     let release!: (response: Response) => void;
     const presetList = {
       presets: [{ id: 1, name: "Release crew", autonomy_enabled: false, slots: [] }],
@@ -917,7 +922,7 @@ describe("name filters", () => {
     expect(sent(requests, "scope_id")).toEqual([]);
   });
 
-  it("sends a valid-looking value when the names cannot be read, and still drops text", async () => {
+  it("sends a valid-looking value when the names cannot be read, and still drops text", async () => { // invariant
     const { requests } = fixtureFetch((path, query) =>
       path === "factory/repositories" && query.get("limit") === "100"
         ? jsonResponse({ detail: "Unavailable" }, 500)
@@ -933,50 +938,50 @@ describe("name filters", () => {
 describe("work item page", () => {
   const itemFor = (response: unknown) => fixtureFetch(() => jsonResponse(response));
 
-  it("shows the default effort limit on Work", async () => {
+  it("shows the default effort limit on Work and on the work detail", async () => { // invariant
     const response = structuredClone(first);
     Object.assign(response.items[0].item, { scope_default_effort_limit_minutes: 75 });
     fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
     renderRoute(<WorkPage />);
     await settle();
     expect(screen.getAllByText("Limit: scope ceiling (no estimate) · 75 min")).toHaveLength(1);
-  });
+    cleanup();
+    resetFactoryReads();
 
-  it("shows the default effort limit on the work detail", async () => {
-    const response = structuredClone(detail.completed.response);
-    Object.assign(response.work_item.item, { scope_default_effort_limit_minutes: 75 });
-    itemFor(response);
+    const detailResponse = structuredClone(detail.completed.response);
+    Object.assign(detailResponse.work_item.item, { scope_default_effort_limit_minutes: 75 });
+    itemFor(detailResponse);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
     await settle();
     expect(screen.getByText("Limit: scope ceiling (no estimate) · 75 min")).toBeInTheDocument();
   });
 
-  it("shows the accepted estimate and the plan limit on Work", async () => {
+  it("shows the accepted estimate and the plan limit on Work and on the work detail", async () => { // invariant
     const response = structuredClone(first);
     Object.assign(response.items[0].item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
     fixtureFetch((path) => path === "factory/work-items" ? jsonResponse(response) : standard(path));
     renderRoute(<WorkPage />);
     await settle();
     expect(screen.getAllByText("Plan estimate: 40 min · plan limit: 45 min")).toHaveLength(1);
-  });
+    cleanup();
+    resetFactoryReads();
 
-  it("shows the accepted estimate and the plan limit on the work detail", async () => {
-    const response = structuredClone(detail.completed.response);
-    Object.assign(response.work_item.item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
-    itemFor(response);
+    const detailResponse = structuredClone(detail.completed.response);
+    Object.assign(detailResponse.work_item.item, { plan_estimate_minutes: 40, plan_limit_minutes: 45 });
+    itemFor(detailResponse);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
     await settle();
     expect(screen.getByText("Plan estimate: 40 min · plan limit: 45 min")).toBeInTheDocument();
   });
 
-  it("shows no plan line without an accepted estimate", async () => {
+  it("shows no plan line without an accepted estimate", async () => { // invariant
     itemFor(detail.completed.response);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
     await settle();
     expect(screen.queryByText(/Plan estimate/)).not.toBeInTheDocument();
   });
 
-  it.each(["list", "detail"])("shows the plan-limit refusal on Work %s", async (view) => {
+  it.each(["list", "detail"])("shows the plan-limit refusal on Work %s", async (view) => { // invariant
     const refusal = {
       code: "plan_estimate_exceeds_limit",
       estimate_minutes: 60.5,
@@ -1000,7 +1005,7 @@ describe("work item page", () => {
     expect(screen.getByText(refusal.split_suggestion)).toBeInTheDocument();
   });
 
-  it("shows a plan at or under its limit, and an older plan over it, with no warning", async () => {
+  it("shows a plan at or under its limit, and an older plan over it, with no warning", async () => { // invariant
     for (const [estimate, limit] of [[45, 45], [30, 45], [80, 60]]) {
       const response = structuredClone(detail.completed.response);
       Object.assign(response.work_item.item, { plan_estimate_minutes: estimate, plan_limit_minutes: limit });
@@ -1015,7 +1020,7 @@ describe("work item page", () => {
     }
   });
 
-  it("links back to Work from a breadcrumb and titles the page with the issue", async () => {
+  it("links back to Work from a breadcrumb, titles the page with the issue, shows the two update times as separate labels and uses one style for every context link", async () => { // invariant
     itemFor(detail.completed.response);
     renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
     await settle();
@@ -1025,9 +1030,21 @@ describe("work item page", () => {
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(title);
     expect(within(crumbs).getByText(title)).toBeInTheDocument();
     expect(screen.queryByText(/scope ceiling \(no estimate\)/)).not.toBeInTheDocument();
+
+    // The two update times are separate labels.
+    const record = screen.getByText(/Synth City record updated:/);
+    const observed = screen.getByText(/Details updated:/);
+    expect(record).not.toBe(observed);
+    expect(record.textContent).not.toMatch(/Details updated/);
+
+    // One style for every context link.
+    const links = within(screen.getByRole("navigation", { name: "Work context" })).getAllByRole("link");
+    expect(links.length).toBeGreaterThan(3);
+    for (const link of links) expect(link.className).toContain("underline");
+    expect(screen.queryByRole("link", { name: /Back to Work/ })).not.toBeInTheDocument();
   });
 
-  it("shows a merged item with an outcome, no recovery, and unknowns only in Technical details", async () => {
+  it("shows a merged item with an outcome, no recovery, and unknowns only in Technical details", async () => { // invariant
     itemFor(detail.merged.response);
     const { container } = renderRoute(<WorkDetailPage />, "/work/4", "/work/:workItemId");
     await settle();
@@ -1043,7 +1060,7 @@ describe("work item page", () => {
     expect(details.textContent).toContain("Status merged");
   });
 
-  it("keeps recovery for work that is not merged, with no doubled full stop", async () => {
+  it("keeps recovery for work that is not merged, with no doubled full stop", async () => { // invariant
     const retryable = structuredClone(detail.escalated.response);
     retryable.work_item.actions[0].reason = "Only escalated work can be retried.";
     itemFor(retryable);
@@ -1054,31 +1071,11 @@ describe("work item page", () => {
     expect(document.body.textContent).not.toContain("..");
   });
 
-  it("shows the two update times as separate labels", async () => {
-    itemFor(detail.completed.response);
-    renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
-    await settle();
-    const record = screen.getByText(/Synth City record updated:/);
-    const observed = screen.getByText(/Details updated:/);
-    expect(record).not.toBe(observed);
-    expect(record.textContent).not.toMatch(/Details updated/);
-  });
-
-  it("uses one style for every context link", async () => {
-    itemFor(detail.completed.response);
-    renderRoute(<WorkDetailPage />, "/work/9", "/work/:workItemId");
-    await settle();
-    const links = within(screen.getByRole("navigation", { name: "Work context" })).getAllByRole("link");
-    expect(links.length).toBeGreaterThan(3);
-    for (const link of links) expect(link.className).toContain("underline");
-    expect(screen.queryByRole("link", { name: /Back to Work/ })).not.toBeInTheDocument();
-  });
-
   for (const [id, status, code] of [
     ["abc", 422, "invalid_filter"],
     ["99999", 404, "resource_not_found"],
   ] as const) {
-    it(`/work/${id} shows one plain message and a link back, with no ID in the heading`, async () => {
+    it(`/work/${id} shows one plain message and a link back, with no ID in the heading`, async () => { // invariant
       fixtureFetch(() => jsonResponse({ detail: { code, message: "Select valid compatible filters." } }, status));
       renderRoute(<WorkDetailPage />, `/work/${id}`, "/work/:workItemId");
       await settle();
@@ -1088,7 +1085,7 @@ describe("work item page", () => {
       expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(/^Work item$/);
     });
 
-    it(`/repositories/${id} shows one plain message and a link back, with no ID in the heading`, async () => {
+    it(`/repositories/${id} shows one plain message and a link back, with no ID in the heading`, async () => { // invariant
       fixtureFetch(() => jsonResponse({ detail: { code, message: "Select valid compatible filters." } }, status));
       renderRoute(<RepositoryPage />, `/repositories/${id}`, "/repositories/:scopeId");
       await settle();

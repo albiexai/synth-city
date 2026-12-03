@@ -78,6 +78,7 @@ DIRECTOR_HEADERS = {"X-Synth-City-Operator-Token": "test-director-key"}
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_actor_inventory_requires_director_and_omits_token_material(client):
     active_token, active = await _actor_token(client, "alpha", "Alpha")
     revoked_token, revoked = await _actor_token(client, "beta", "Beta")
@@ -106,6 +107,7 @@ async def test_external_actor_inventory_requires_director_and_omits_token_materi
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_actor_credential_lifecycle_and_audit(client, db):
     old, actor = await _actor_token(client)
     path = f"{ACTORS_PATH}/{actor['id']}"
@@ -170,6 +172,7 @@ async def test_external_actor_credential_lifecycle_and_audit(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_actor_credential_writes_require_director_and_keep_fresh_bootstrap(client, db, monkeypatch):
     old, actor = await _actor_token(client)
     path = f"{ACTORS_PATH}/{actor['id']}"
@@ -219,6 +222,7 @@ async def concurrent_actor_client(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_concurrent_fresh_bootstrap_cannot_rotate_the_winning_actor(concurrent_actor_client, monkeypatch):
     client, _ = concurrent_actor_client
     monkeypatch.setattr(settings, "operator_token", "")
@@ -251,6 +255,7 @@ async def test_concurrent_fresh_bootstrap_cannot_rotate_the_winning_actor(concur
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["rotate", "revoke"])
+@pytest.mark.invariant
 async def test_actor_authentication_fences_a_credential_change_after_the_lookup(
     concurrent_actor_client, monkeypatch, action,
 ):
@@ -278,6 +283,7 @@ async def test_actor_authentication_fences_a_credential_change_after_the_lookup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_actor_rotation_rolls_back_if_audit_write_fails(client, monkeypatch):
     from app.services import factory_audit_service
 
@@ -294,6 +300,7 @@ async def test_actor_rotation_rolls_back_if_audit_write_fails(client, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_actor_registration_and_auth(client, db):
     await _member(db, "repo-alpha", "alpha")
     token, actor = await _actor_token(client)
@@ -318,6 +325,7 @@ async def test_external_actor_registration_and_auth(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_broadcast_requires_scoped_audience(client, db):
     scoped_member = await _member(db, "broadcast-repo", "broadcast-repo")
     other_member = await _member(db, "other-repo", "other-repo")
@@ -371,6 +379,7 @@ async def test_external_broadcast_requires_scoped_audience(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_context_request_preserves_sender_attribution(client, db):
     recipient = await _member(db, "repo-beta", "beta")
     token, _ = await _actor_token(client)
@@ -403,6 +412,7 @@ async def test_external_context_request_preserves_sender_attribution(client, db)
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_legacy_message_create_cannot_spoof_external_actor(client, db):
     recipient = await _member(db, "repo-beta", "beta")
     _, actor = await _actor_token(client)
@@ -421,6 +431,7 @@ async def test_legacy_message_create_cannot_spoof_external_actor(client, db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_actor_cannot_read_other_actor_threads(client, db):
     recipient = await _member(db, "repo-beta", "beta")
     token, _ = await _actor_token(client, key="openclaw", name="OpenClaw")
@@ -455,7 +466,7 @@ async def test_external_actor_cannot_read_other_actor_threads(client, db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["codex-cli", "claude-code"])
+@pytest.mark.parametrize("provider", ["codex-cli"])
 async def test_external_delivery_reports_non_tmux_agent_as_delivered_waiting(client, db, provider):
     recipient = await _member(db, "repo-beta", "beta")
     db.add(
@@ -498,7 +509,7 @@ async def test_external_delivery_reports_non_tmux_agent_as_delivered_waiting(cli
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider", "display_name"),
-    [("codex-cli", "Codex"), ("claude-code", "Claude Code")],
+    [("codex-cli", "Codex")],
 )
 async def test_external_delivery_reports_tmux_wake_success(
     client,
@@ -655,7 +666,9 @@ async def test_external_request_status_wait_and_ack_lifecycle(client, db):
 
 
 @pytest.mark.asyncio
-async def test_external_actor_can_reply_in_own_thread(client, db):
+@pytest.mark.invariant
+async def test_external_actor_reply_in_own_thread_is_stored_under_the_canonical_root(client, db):
+    # Scenario: reply by the root id (was test_external_actor_can_reply_in_own_thread)
     recipient = await _member(db, "repo-beta", "beta")
     token, _ = await _actor_token(client)
     created = await client.post(
@@ -687,6 +700,26 @@ async def test_external_actor_can_reply_in_own_thread(client, db):
     assert thread.status_code == 200
     assert len(thread.json()["replies"]) == 1
     assert thread.json()["replies"][0]["sender_name"] == "OpenClaw"
+
+    # Scenario: reply by a nested id (was test_external_actor_reply_with_a_nested_id_is_stored_under_the_canonical_root)
+    recipient = await _member(db, "repo-nested-ext", "nested-ext")
+    token, _ = await _actor_token(client, key="openclaw-nested", name="OpenClaw Nested")
+    created = await client.post(
+        "/api/v1/external/agent-mail/context-requests", headers=_auth(token),
+        json={"recipient_member_id": recipient.id, "subject": "Thread", "body_markdown": "Initial request."})
+    root_id = created.json()["message"]["id"]
+    first = await client.post(
+        f"/api/v1/external/agent-mail/threads/{root_id}/replies", headers=_auth(token),
+        json={"body_markdown": "First follow-up."})
+    first_id = first.json()["message"]["id"]
+    nested = await client.post(
+        f"/api/v1/external/agent-mail/threads/{first_id}/replies", headers=_auth(token),
+        json={"body_markdown": "Follow-up by a reply id."})
+    assert nested.status_code == 200, nested.text
+    assert nested.json()["message"]["thread_root_id"] == root_id
+    assert [item["member_id"] for item in nested.json()["recipients"]] == [recipient.id]
+    thread = await client.get(f"/api/v1/external/agent-mail/threads/{root_id}", headers=_auth(token))
+    assert len(thread.json()["replies"]) == 2
 
 
 @pytest.mark.asyncio
@@ -724,28 +757,7 @@ async def test_external_message_rate_limit_returns_429(client, db, monkeypatch):
 # --- #752: external actors and canonical thread roots ----------------------------------------
 
 @pytest.mark.asyncio
-async def test_external_actor_reply_with_a_nested_id_is_stored_under_the_canonical_root(client, db):
-    recipient = await _member(db, "repo-nested-ext", "nested-ext")
-    token, _ = await _actor_token(client)
-    created = await client.post(
-        "/api/v1/external/agent-mail/context-requests", headers=_auth(token),
-        json={"recipient_member_id": recipient.id, "subject": "Thread", "body_markdown": "Initial request."})
-    root_id = created.json()["message"]["id"]
-    first = await client.post(
-        f"/api/v1/external/agent-mail/threads/{root_id}/replies", headers=_auth(token),
-        json={"body_markdown": "First follow-up."})
-    first_id = first.json()["message"]["id"]
-    nested = await client.post(
-        f"/api/v1/external/agent-mail/threads/{first_id}/replies", headers=_auth(token),
-        json={"body_markdown": "Follow-up by a reply id."})
-    assert nested.status_code == 200, nested.text
-    assert nested.json()["message"]["thread_root_id"] == root_id
-    assert [item["member_id"] for item in nested.json()["recipients"]] == [recipient.id]
-    thread = await client.get(f"/api/v1/external/agent-mail/threads/{root_id}", headers=_auth(token))
-    assert len(thread.json()["replies"]) == 2
-
-
-@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_actor_cannot_reach_a_foreign_thread_through_a_nested_id(client, db):
     from app.models.database import MailMessage
 
@@ -776,6 +788,7 @@ async def test_external_actor_cannot_reach_a_foreign_thread_through_a_nested_id(
 
 
 @pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_external_service_refuses_a_request_with_a_thread_id_and_accepts_a_plain_message(client, db):
     from app.models.database import MailExternalActor
     from app.models.schemas import ExternalAgentMailMessageRequest

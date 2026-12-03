@@ -33,6 +33,7 @@ const OPENCODE: ProviderLaunchOptionsResponse = {
 afterEach(cleanup)
 
 describe('OpenCode 2 launch options', () => {
+  // invariant
   it('asks for a provider/model with an optional variant and a default agent', () => {
     const onChange = vi.fn()
     render(<ProviderLaunchOptionsFields provider="opencode-cli" value={{}} onChange={onChange} descriptor={OPENCODE} />)
@@ -43,6 +44,7 @@ describe('OpenCode 2 launch options', () => {
     expect(screen.queryByLabelText('Custom agent')).not.toBeInTheDocument()
   })
 
+  // invariant
   it('maps "Auto-approve permissions" to skip_permissions, off by default', () => {
     const onChange = vi.fn()
     render(<ProviderLaunchOptionsFields provider="opencode-cli" value={{}} onChange={onChange} descriptor={OPENCODE} />)
@@ -60,6 +62,7 @@ describe('OpenCode 2 launch options', () => {
     expect(screen.getByText('On Bedrock, use an amazon-bedrock/ model.')).toBeInTheDocument()
   })
 
+  // invariant
   it('keeps the Copilot agent field as a custom agent', () => {
     render(<ProviderLaunchOptionsFields provider="copilot-cli" value={{}} onChange={vi.fn()} descriptor={{ ...OPENCODE, provider: 'copilot-cli' }} />)
 
@@ -108,7 +111,8 @@ function selectWithOption(text: string) {
 }
 
 describe('Claude Code model and effort (#869)', () => {
-  it('offers a model select with the default, the concrete examples and a custom entry on the default platform', () => {
+  // invariant
+  it("offers default-platform model choices without Bedrock inference profiles", () => {
     render(<ProviderLaunchOptionsFields provider="claude-code" value={{}} onChange={vi.fn()} descriptor={CLAUDE} />)
 
     const model = selectWithOption('Claude Opus 5.5')
@@ -116,14 +120,10 @@ describe('Claude Code model and effort (#869)', () => {
     expect(within(model).getByText('Claude Sonnet 5.5')).toBeInTheDocument()
     expect(within(model).getByText('Custom model')).toBeInTheDocument()
     expect(model).toHaveValue('__default__')
-  })
-
-  it('does not offer the Bedrock inference profile example as a model on the default platform', () => {
-    render(<ProviderLaunchOptionsFields provider="claude-code" value={{}} onChange={vi.fn()} descriptor={CLAUDE} />)
-
     expect(screen.queryByText('Amazon Bedrock inference profile ARN', { exact: false })).not.toBeInTheDocument()
   })
 
+  // invariant
   it('stores the chosen example as model and clears it again with Default', () => {
     const onChange = vi.fn()
     const { rerender } = render(<ProviderLaunchOptionsFields provider="claude-code" value={{ reasoning_effort: 'low' }} onChange={onChange} descriptor={CLAUDE} />)
@@ -137,6 +137,7 @@ describe('Claude Code model and effort (#869)', () => {
     expect(onChange).toHaveBeenLastCalledWith({ reasoning_effort: 'low' })
   })
 
+  // invariant
   it('takes a custom concrete model id and shows an unlisted stored model as custom', () => {
     const onChange = vi.fn()
     const { rerender } = render(<ProviderLaunchOptionsFields provider="claude-code" value={{}} onChange={onChange} descriptor={CLAUDE} />)
@@ -150,6 +151,7 @@ describe('Claude Code model and effort (#869)', () => {
     expect(onChange).toHaveBeenLastCalledWith({ model: 'claude-fable-5-1' })
   })
 
+  // invariant
   it('stores the reasoning effort and clears it with Default', () => {
     const onChange = vi.fn()
     const { rerender } = render(<ProviderLaunchOptionsFields provider="claude-code" value={{ model: OPUS }} onChange={onChange} descriptor={CLAUDE} />)
@@ -164,6 +166,7 @@ describe('Claude Code model and effort (#869)', () => {
     expect(onChange).toHaveBeenLastCalledWith({ model: OPUS })
   })
 
+  // invariant
   it('keeps the Bedrock model id as bedrock_model and shows no model select on Bedrock', () => {
     const onChange = vi.fn()
     render(<ProviderLaunchOptionsFields provider="claude-code" value={{ platform: 'bedrock' }} onChange={onChange} descriptor={CLAUDE} />)
@@ -175,6 +178,7 @@ describe('Claude Code model and effort (#869)', () => {
     expect(onChange).toHaveBeenLastCalledWith({ platform: 'bedrock', bedrock_model: ARN })
   })
 
+  // invariant
   it('drops the model when the platform changes to Bedrock, so no conflict is stored', () => {
     const onChange = vi.fn()
     render(<ProviderLaunchOptionsFields provider="claude-code" value={{ model: OPUS, reasoning_effort: 'high' }} onChange={onChange} descriptor={CLAUDE} />)
@@ -183,6 +187,7 @@ describe('Claude Code model and effort (#869)', () => {
     expect(onChange).toHaveBeenLastCalledWith({ reasoning_effort: 'high', platform: 'bedrock' })
   })
 
+  // invariant
   it('drops the Bedrock model id when the platform changes back, and keeps the other Bedrock fields', () => {
     const onChange = vi.fn()
     render(
@@ -198,27 +203,26 @@ describe('Claude Code model and effort (#869)', () => {
     expect(onChange).toHaveBeenLastCalledWith({ aws_region: 'us-east-1', aws_profile: 'prod', reasoning_effort: 'low' })
   })
 
-  it('says so when a stored Bedrock slot sets both model and the Bedrock model id', () => {
-    render(<ProviderLaunchOptionsFields provider="claude-code" value={{ platform: 'bedrock', model: OPUS, bedrock_model: ARN }} onChange={vi.fn()} descriptor={CLAUDE} />)
+  // invariant
+  it("shows a stored Bedrock model conflict and lets the user clear the stale model", () => {
+    const onChange = vi.fn()
+    render(<ProviderLaunchOptionsFields provider="claude-code" value={{ platform: 'bedrock', model: OPUS, bedrock_model: ARN }} onChange={onChange} descriptor={CLAUDE} />)
 
     expect(screen.getByRole('alert')).toHaveTextContent('Model and Bedrock model ID cannot both be set on Bedrock')
     expect(screen.getByLabelText('Bedrock model ID')).toHaveValue(ARN)
-  })
-
-  it('lets the user clear the stale model from the conflict message', () => {
-    const onChange = vi.fn()
-    render(<ProviderLaunchOptionsFields provider="claude-code" value={{ platform: 'bedrock', model: OPUS, bedrock_model: ARN }} onChange={onChange} descriptor={CLAUDE} />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear model' }))
     expect(onChange).toHaveBeenLastCalledWith({ platform: 'bedrock', bedrock_model: ARN })
   })
 
+  // invariant
   it('shows no conflict message for a Bedrock slot with only the Bedrock model id', () => {
     render(<ProviderLaunchOptionsFields provider="claude-code" value={{ platform: 'bedrock', bedrock_model: ARN }} onChange={vi.fn()} descriptor={CLAUDE} />)
 
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
+  // invariant
   it('leaves Codex unchanged: its model select stays and a platform change keeps the model', () => {
     const onChange = vi.fn()
     render(<ProviderLaunchOptionsFields provider="codex-cli" value={{ model: 'gpt-5.5' }} onChange={onChange} descriptor={CODEX} />)
@@ -245,6 +249,7 @@ const customInput = () => screen.queryByPlaceholderText('model name')
 const modelSelect = () => selectWithOption('Custom model')
 
 describe('Claude custom model entry', () => {
+  // invariant
   it('opens an empty editable input when Custom model is chosen from Default, and stores what is typed', () => {
     render(<Stateful />)
     expect(customInput()).not.toBeInTheDocument()
@@ -259,6 +264,7 @@ describe('Claude custom model entry', () => {
     expect(modelSelect()).toHaveValue('__custom__')
   })
 
+  // invariant
   it('opens the input from a listed model, keeping that value to edit, and stores the replacement', () => {
     render(<Stateful initial={{ model: OPUS }} />)
     expect(modelSelect()).toHaveValue(OPUS)
@@ -271,7 +277,8 @@ describe('Claude custom model entry', () => {
     expect(stored()).toEqual({ model: 'claude-fable-5-1' })
   })
 
-  it('keeps the input while it is cleared and typed again', () => {
+  // invariant
+  it("keeps the custom model field open while clearing and retyping new or stored values", () => {
     render(<Stateful />)
     fireEvent.change(modelSelect(), { target: { value: '__custom__' } })
     fireEvent.change(customInput()!, { target: { value: 'claude-fable-5-1' } })
@@ -283,9 +290,8 @@ describe('Claude custom model entry', () => {
 
     fireEvent.change(customInput()!, { target: { value: 'claude-sonnet-5-5' } })
     expect(stored()).toEqual({ model: 'claude-sonnet-5-5' })
-  })
 
-  it('keeps the input open while a stored custom model is cleared, then retyped', () => {
+    cleanup()
     render(<Stateful initial={{ model: 'claude-haiku-4-5-20251001' }} />)
     expect(modelSelect()).toHaveValue('__custom__')
 
@@ -296,17 +302,23 @@ describe('Claude custom model entry', () => {
     expect(stored()).toEqual({ model: OPUS })
   })
 
-  it('closes the input and clears the model when Default is chosen again', () => {
-    render(<Stateful />)
-    fireEvent.change(modelSelect(), { target: { value: '__custom__' } })
-    fireEvent.change(customInput()!, { target: { value: 'claude-fable-5-1' } })
+  // invariant
+  it("returns from Custom to Default for unlisted and listed model IDs", () => {
+    for (const model of ['claude-fable-5-1', OPUS]) {
+      render(<Stateful />)
+      fireEvent.change(modelSelect(), { target: { value: '__custom__' } })
+      fireEvent.change(customInput()!, { target: { value: model } })
+      expect(customInput(), model).toBeInTheDocument()
 
-    fireEvent.change(modelSelect(), { target: { value: '__default__' } })
-    expect(customInput()).not.toBeInTheDocument()
-    expect(modelSelect()).toHaveValue('__default__')
-    expect(stored()).toEqual({})
+      fireEvent.change(modelSelect(), { target: { value: '__default__' } })
+      expect(customInput(), model).not.toBeInTheDocument()
+      expect(modelSelect(), model).toHaveValue('__default__')
+      expect(stored(), model).toEqual({})
+      cleanup()
+    }
   })
 
+  // invariant
   it('closes the input and stores the listed model when one is chosen after Custom', () => {
     render(<Stateful />)
     fireEvent.change(modelSelect(), { target: { value: '__custom__' } })
@@ -318,17 +330,7 @@ describe('Claude custom model entry', () => {
     expect(stored()).toEqual({ model: SONNET })
   })
 
-  it('does not reopen the custom input when a typed id equals a listed model and Default is chosen', () => {
-    render(<Stateful />)
-    fireEvent.change(modelSelect(), { target: { value: '__custom__' } })
-    fireEvent.change(customInput()!, { target: { value: OPUS } })
-    expect(customInput()).toBeInTheDocument()
-
-    fireEvent.change(modelSelect(), { target: { value: '__default__' } })
-    expect(customInput()).not.toBeInTheDocument()
-    expect(stored()).toEqual({})
-  })
-
+  // invariant
   it('resets the custom entry across platform switches and keeps the Bedrock rules', () => {
     render(<Stateful initial={{ reasoning_effort: 'high' }} />)
     fireEvent.change(modelSelect(), { target: { value: '__custom__' } })
@@ -347,6 +349,7 @@ describe('Claude custom model entry', () => {
 
   // Characterization, not a wish: Codex is not changed by this PR. Its Custom model choice from Default does not open the
   // input (a defect that predates #869, to be handled on its own), and the Claude correction must not leak into it.
+  // invariant
   it('leaves the Codex Custom model choice as it was before this change', () => {
     render(<Stateful provider="codex-cli" descriptor={CODEX} />)
 
@@ -356,6 +359,7 @@ describe('Claude custom model entry', () => {
     expect(stored()).toEqual({})
   })
 
+  // invariant
   it('leaves a Codex stored custom model unchanged', () => {
     render(<Stateful provider="codex-cli" initial={{ model: 'gpt-6-preview' }} descriptor={CODEX} />)
     expect(selectWithOption('Custom model')).toHaveValue('__custom__')

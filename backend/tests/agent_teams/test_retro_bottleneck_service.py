@@ -3,6 +3,7 @@ from fractions import Fraction
 
 import pytest
 
+from app.services.campaign_snapshot_service import QueuePiece
 from app.services.retro_bottleneck_service import RankingAttempt, build_bottlenecks
 from app.services.retro_stage_engine import AttemptWindow, StageInterval, WaitFacts
 
@@ -166,3 +167,60 @@ def test_wait_classes_sum_per_stage_with_the_items_that_carry_them():
     assert stage.class_exact == {"small": 3 * Fraction(30 * 60), "other": 2 * Fraction(30 * 60) + 5 * Fraction(60 * 60)}
     assert stage.class_items == {"small": 3, "other": 5}
     assert "class" not in rankings(source).model_dump_json()
+
+
+# #1853: the queue's below-the-limit time ranks as "waiting for dispatch (a builder was free)"
+def piece(number, left, right, kind="below_limit"):
+    return QueuePiece(("albiexai/repo", number), at(left), at(right), kind)
+
+
+def queued(attempts, queue):
+    return build_bottlenecks(attempts, start=START, as_of=AS_OF, group_coverage=FULL, unknown_reasons=[], queue=queue)
+
+
+def reviewed(issues):
+    return [attempt(issue, ("waiting", "decision", "leader", 90, 150), ("process", "review", "V1", 150, 180),
+                    start=90, end=180) for issue in issues]
+
+
+def test_below_the_limit_queue_ranks_as_its_own_stage_inside_the_denominator():
+    before = rankings(reviewed(range(5))).whole_campaign
+    after = queued(reviewed(range(5)), [piece(issue, 0, 90) for issue in range(5)]).whole_campaign
+    assert [(row.group, row.stage, row.actor, row.items, row.credited_seconds) for row in after.stages] == [
+        ("waiting", "dispatch_builder_free", "dispatch", 5, 5 * 90 * 60),
+        ("waiting", "decision", "leader", 5, 5 * 60 * 60), ("process", "review", "V1", 5, 5 * 30 * 60)]
+    assert after.credited_seconds == before.credited_seconds + 5 * 90 * 60
+    # Supervisor 42910: the other stages keep their relative ranks; only their shares fall
+    assert [row.key for row in after.stages[1:]] == [row.key for row in before.stages]
+    assert (before.stages[0].share, after.stages[1].share) == (pytest.approx(60 / 90), pytest.approx(60 / 180))
+
+
+@pytest.mark.parametrize("kind", ["at_limit", "paused", "unknown"])
+def test_queue_time_at_the_limit_paused_or_unknown_adds_nothing_to_the_ranking(kind):
+    plain = rankings(reviewed(range(5)))
+    assert queued(reviewed(range(5)), [piece(issue, 0, 90, kind) for issue in range(6)]) == plain
+
+
+# #1906: queue time with an unknown limit or occupancy is never credited, and it leaves the free-builder wait partial
+def test_unknown_queue_time_leaves_the_free_builder_wait_partial_with_its_share_of_the_queue():
+    pieces = [piece(issue, 0, 90) for issue in range(5)] + [piece(0, 90, 120, "unknown")]
+    whole = queued(reviewed(range(5)), pieces).whole_campaign
+    rows = {row.stage: row for row in whole.stages}
+    builder_free = rows["dispatch_builder_free"]
+    assert (builder_free.credited_seconds, builder_free.coverage) == (5 * 90 * 60, "partial")
+    assert builder_free.queue_unknown_share == pytest.approx(30 / (5 * 90 + 30))
+    assert all((row.coverage, row.queue_unknown_share) == ("full", None)
+               for row in whole.stages if row.stage != "dispatch_builder_free")
+    known = queued(reviewed(range(5)), pieces[:-1]).whole_campaign.stages[0]
+    assert (known.coverage, known.queue_unknown_share) == ("full", None)
+
+
+def test_the_recent_window_clips_queue_time_to_its_start():
+    # the last four hours start at minute 360: a piece across it counts from there, one before it only in the whole
+    result = queued([], [piece(issue, 300, 420) for issue in range(5)] + [piece(5, 0, 100)])
+    whole, recent = result.whole_campaign, result.last_four_hours
+    assert [(row.stage, row.items, row.credited_seconds) for row in whole.stages] == [
+        ("dispatch_builder_free", 6, (5 * 120 + 100) * 60)]
+    assert [(row.stage, row.items, row.credited_seconds) for row in recent.stages] == [
+        ("dispatch_builder_free", 5, 5 * 60 * 60)]
+    assert (whole.items, recent.items) == (6, 5)
