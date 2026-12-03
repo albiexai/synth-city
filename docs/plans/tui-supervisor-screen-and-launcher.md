@@ -33,7 +33,7 @@ Store the served team context keys and binding versions, resolved checkout, harn
 | Launch field | Operator contract |
 | --- | --- |
 | Host, teams and identity | Show the actual execution host, actor, and **all** team contexts it serves, even through a localhost tunnel. Send the reviewed binding version and team context with the request. Launch does not replace a binding. |
-| Working directory | Select a configured checkout on that host. Display the resolved path and branch, then revalidate on launch. |
+| Working directory | Select a configured checkout on that host. Display the resolved path and branch, then revalidate on launch. Tell the Director the checkout is read-only and the private home has no preconfigured harness login; do not promise writable notes or reuse of the controller's login. |
 | Harness, model and effort | Start with installed Claude Code and Codex. Reuse controller provider launch contracts. Offer **Harness default**; explicit choices are **requested at launch**, not runtime observations. |
 | New or resume | For **New**, preview team context, charter, and check-in expectations. For **Resume**, require the exact verified native session for the host, harness, and checkout. No “latest” fallback and no silent fresh start. |
 
@@ -68,6 +68,7 @@ PR 1 has its own read-only exit criterion above. Before enabling managed launch,
 5. Inspect the harness environment and accessible runner/API process environments using disposable credentials. No operator token, API secret, or other actor credential is readable. Confirm the agent cannot read the controller database.
 6. With a recent external check-in, launch fails without typed acknowledgement. After acknowledgement, a later untagged check-in raises the overlap finding. A known interactive prompt raises **Waiting for input** without waiting for a missed check-in; ordinary output does not.
 7. Exercise each pinned harness: missing or mismatched session, another checkout or account, ambiguous Codex nonce, changed provider configuration, expired login, missing checkout and unsupported effort. Reject invalid identity or launch options before spawn; a harness-reported login failure must leave no active run and must not trigger a fresh launch.
+8. Crash the launcher after reservation but before unit creation. The actor stays reserved on uncertain evidence. Only a Director may release a stranded reservation, after recording independent evidence of no unit start, no associated live Mail session, and the actor's last untagged check-in. A missing collected unit alone is not evidence that it never ran. Refuse ambiguous evidence and non-Director requests; audit who released which run and why. Release never signals a process or launches a replacement.
 
 **Release blockers from review:** R1, R2, R3, L1 and L2. Passing these gates permits consideration of live launch only within the observation-and-reporting scope; it does not grant recovery authority. Failure of a release gate keeps managed launch disabled and does not block the read-only screen.
 
