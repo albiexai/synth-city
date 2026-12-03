@@ -1,49 +1,74 @@
 # TUI Supervisor screen and managed launcher
 
-**Status: proposed for factory Supervisor review.** This is a design review, not authorization to dispatch work, start a Supervisor, change a binding, or deploy a runner. The Go client is proposed in [PR #1919](https://github.com/albiexai/synth-city/pull/1919); keep this plan and its implementation separate from that PR.
+**Status: revised after the [factory Supervisor’s review of `a8cd4fb`](https://github.com/albiexai/synth-city/pull/1943#issuecomment-7359365985) (approve with changes).** The read-only screen can ship independently. The runner and launcher must pass the release gates below before live enablement. This plan does not authorize dispatch, launch, rebinding, or deployment. The Go client is a separate change in [PR #1919](https://github.com/albiexai/synth-city/pull/1919).
 
 ## Goal and ownership
 
 An operator should be able to answer two different questions: **what did our Supervisor last report?** and **can I watch this particular process?** An external Supervisor can report on time without a visible console; a managed process can keep running after its check-in is overdue. Never infer one state from the other.
 
-The controller owns team identity and authorization. A persistent Linux runner on the controller host owns the managed process and its pseudo-terminal (PTY). The TUI owns neither: closing Kitty, detaching, or losing an SSH tunnel must not terminate the campaign. No tmux dependency. V1 excludes laptop-hosted launches, adopting external processes, automatic restarts, changing Supervisor bindings from the launcher, and permanent console transcripts.
+The controller owns team identity and authorization. On the controller host, a persistent runner service manages a separate systemd unit for each run. A per-run console process in that unit owns the pseudo-terminal (PTY) and its bounded output tail; the API, runner service, and TUI can all disconnect without closing the PTY. V1 excludes tmux, laptop-hosted launches, adopting external processes, automatic restarts, changing bindings from the launcher, and permanent console transcripts.
 
 ## PR 1 — Observe the bound Supervisor
 
 - Add `S` on the workboard. Use the selected team, or ask which team when viewing **All teams**. Open the same screen from an overdue Supervisor row in **Needs you**. `Esc` returns to the originating selection.
-- Read the existing operator-protected `GET /api/v1/agent-teams/presets/{id}/supervisor`. Show the bound actor, last check-in, next promised check in local time, grace period, and last note. Label the note **Last report**, not *Currently doing*. Show **No managed console** for external runs; do not imply that the actor is offline.
+- **O1 — Check-in age.** Use the existing operator-protected `GET /api/v1/agent-teams/presets/{id}/supervisor`. Pair local timestamps with relative times: “last check-in 7 min ago”, “next check due in 13 min” or “due 5 min ago”. Show the grace period and use the controller’s status for the overdue warning; a passed deadline within grace is not a new controller finding.
+- **O2 — Binding identity.** Display the actor and the observation’s `binding_version` together. If the controller does not report a version, show “not reported”; do not invent one for a launch. Label the note **Last report**, not *Currently doing*. Show **No managed console** for external runs; do not imply that the actor is offline.
 - Poll only while visible. On failure retain and timestamp the last successful observation. Distinguish no binding, check-in absent, authentication required, and disconnected. Do not fetch a private transcript, register an actor, or perform a check-in on the Supervisor's behalf.
 - **Exit criterion:** inspect an existing external Supervisor without tmux; demonstrate healthy, overdue, unbound, and disconnected views. No new backend endpoint or write is required.
 
 ## PR 2 — Own a run on the controller host
 
-- Provide an opt-in host service under the intended harness account. The API requests launches over a local, access-controlled connection; the runner starts an allowlisted harness with structured arguments, not a shell command. Resolve the configured checkout and executable on the launch host. Refuse an unavailable directory or harness before spawn.
-- Persist an opaque `run_id`, host, team context key, Supervisor actor and binding version, directory, harness, requested settings, lifecycle timestamps, and a verified native session ID when available. Reserve the run before spawning. A retry of an identical launch request returns its run; conflicting requests cannot create a second active managed run for the same Supervisor. Revalidate the binding at launch and when granting control.
-- Separate authorization to launch, watch, send input, and stop. Provision the bound Supervisor credential separately from the operator credential. Do not inherit the controller environment, put secrets in arguments or prompts, or store them in run records. Keep only a bounded in-memory tail for reconnects. Record lifecycle events, not console contents, in audit history.
-- On API restart, reconnect to the runner. On uncertain runner/process identity, report **Ownership unknown** and refuse automatic replacement or signals. A fresh external check-in warrants a warning before launch; a missed one is never evidence that replacement is safe.
-- **Exit criterion:** two simultaneous launches and a retry after a lost response leave one process. Restart FastAPI and reconnect to the same `run_id`. Exercise stale binding, runner failure, and PID reuse without signaling an unrelated process.
+| Requirement | Implementation contract |
+| --- | --- |
+| **R1 — Survive restarts** | Do not reuse the Agent Bridge relay’s parent-death signal or startup orphan cleanup. Give each run its own unit, private local console endpoint, PTY owner and bounded in-memory tail. Restarting the broker must not stop that unit. On recovery, reconnect to the existing endpoint and verify both prior output and new output; a surviving PID alone is not success. |
+| **R2 — Prove ownership before signaling** | Persist host boot ID, harness PID, kernel process start time, and unit name against the opaque `run_id`. Use a verified pidfd when available; otherwise require all four identifiers to match before signaling. A missing or mismatched identity means **Ownership unknown**: refuse stop, do not release the active reservation on that evidence alone, and do not spawn a replacement. |
+| **R3 — Reserve atomically** | Before spawn, use one conditional database insert comparing the team lifetime and current binding version, with a unique partial index for active runs per actor credential across teams. Use a stable credential identifier, never the secret. Store a client-generated request key. Replaying the same key and payload returns the original `run_id`; reusing it for different settings is rejected. A distinct request for an occupied actor returns `409 run_active` with the existing run ID; a stale binding returns `409 binding_changed`. Only the reservation winner may spawn. After an uncertain spawn outcome, reconcile the reserved unit rather than launching again. |
+| **R4 — Isolate credentials** | Run the harness under the agent account, separate from the controller account. Build an explicit environment allowlist. Provision only the bound actor’s credential through a run-private file or stdin; keep secrets out of argv, prompts, shared environments, run records, and audit events. Verify the child cannot read controller secrets or another run’s credentials, including via process inspection. Account separation from the controller alone does not isolate runs sharing the agent account: prove that boundary before enabling launch. |
+| **R5 — Preserve one Mail identity** | Reconnect the existing run after an API restart; do not register a second live Mail session. Extend managed check-ins to carry `run_id` and verify the actor/run association. Keep existing untagged external check-ins readable. A run ID is a correlation identifier, not a credential. |
+
+Store the served team context keys and binding versions, resolved checkout, harness, requested settings, lifecycle timestamps, and verified native session ID when available. Start an allowlisted executable with structured arguments, never a shell command. Audit lifecycle and authorization events, not console contents.
 
 ## PR 3 — Launch, watch, reconnect, resume
 
 | Launch field | Operator contract |
 | --- | --- |
-| Host, team and identity | Show the actual execution host, even through a localhost tunnel. Show the existing binding; launch does not replace it. |
+| Host, teams and identity | Show the actual execution host, actor, and **all** team contexts it serves, even through a localhost tunnel. Send the reviewed binding version and team context with the request. Launch does not replace a binding. |
 | Working directory | Select a configured checkout on that host. Display the resolved path and branch, then revalidate on launch. |
 | Harness, model and effort | Start with installed Claude Code and Codex. Reuse controller provider launch contracts. Offer **Harness default**; explicit choices are **requested at launch**, not runtime observations. |
 | New or resume | For **New**, preview team context, charter, and check-in expectations. For **Resume**, require the exact verified native session for the host, harness, and checkout. No “latest” fallback and no silent fresh start. |
 
-Open the console read-only. Reuse the Agent Bridge pattern of short-lived, purpose-bound terminal grants, addressed to a **run ID**, not a pane. Require an explicit action to type and allow one writer. `Ctrl-]` detaches to the Supervisor screen. **Stop run** confirms the host and exact run. On controllers without runner support, leave observation functional and explain why launch is unavailable.
+**L1 — External overlap.** One actor credential represents one Supervisor, even if it serves several teams. If the external actor has checked in recently, refuse launch unless the Director types “I have stopped the external Supervisor for actor X” with the actual actor identifier. Record who acknowledged and when. A missed check-in is not proof of a stop. A subsequent untagged check-in for an actor with a managed run raises a **two Supervisors** finding; it does not kill either process.
+
+**L2 — Resume proof.** These are candidate proofs, not verified harness capabilities. Test them with the pinned versions under the intended account before offering resume:
+
+- **Claude Code:** generate and record a UUID before a new launch and pass it as `--session-id`. Verify that the exact account-owned session record under the harness home’s `projects/<encoded checkout>/` exists for that UUID and records the resolved checkout as its `cwd`. Do not use `--continue`.
+- **Codex:** include the non-secret `run_id` in the first prompt of a new run. Bind the native ID only if exactly one newly created session under that account’s Codex home matches the resolved checkout and the nonce in its first user message. Never use `resume --last`. Zero or several candidates disables resume.
+- For either harness, require agreement with the recorded host, account, checkout, actor/run and native ID. Reject a different session or incompatible provider configuration; report expired harness login distinctly. Do not silently start fresh. If a pinned version cannot supply trustworthy evidence, leave resume disabled for that harness; reconnect remains available.
+
+**L3 — Console and control.** Open read-only using a short-lived, operator-authorized watch grant bound to the run. Launch, interactive grants/input and stop require Director authority (`require_director_action()` on the write/grant routes); reject Mail-tool requests with `403 director_action_not_via_mail`. Recheck binding before granting control. Allow one writer, make typing explicit, and confirm the exact run and host before Stop. `Ctrl-]` detaches to the Supervisor screen. Controllers without runner support still offer observation.
+
+**L4 — Waiting for input.** Disable the unattended harness’s interactive question tool where supported. Recognize verified prompt signatures in the bounded tail and show **Waiting for input** separately from check-in health. Unknown output is not evidence of a prompt; do not send an automatic answer.
 
 **Reconnect** attaches to the same running process, even without a native provider session ID. **Resume** starts a new process and new `run_id` from a saved provider conversation. If the run is still active, offer Reconnect instead.
 
-**Release test:** launch on the controller, close Kitty, reopen the TUI, reconnect, resize, and detach. Confirm one harness process throughout. Then stop that run and resume its exact conversation as a new run. Verify invalid session, unsupported effort, missing checkout, expired grant, competing writer, and changed binding are refused without unintended process starts or input.
+## Director decision before PR 3: recovery authority (L5)
 
-## Decisions requested from the factory Supervisor
+The deployed external Supervisor uses operator-only recovery actions as well as Agent Mail. A managed run under the agent account must have **neither direct database access nor the full operator credential**. Inventory its required reads and expose missing observations via read-only API routes. Limit working directories to approved checkout roots under the agent account.
 
-1. Is one active managed run per bound Supervisor the right rule if an actor serves multiple teams? What evidence or operator acknowledgement should permit a launch while an external actor is still checking in?
-2. Which host account, approved checkout roots, and actor-credential provisioning mechanism fit the deployed factory? Who may stop a run, and what recovery evidence is required after runner loss?
-3. For each initial harness, what evidence ties a native session to a host and checkout strongly enough to allow resume? Where evidence is missing, is disabling resume the right operator experience?
+**Recommendation, not an authorization:** ship managed runs for observation and reporting first. Label that limitation in the launch form; do not present one as a replacement for a Supervisor responsible for live recoveries. Before PR 3, the Director must choose that restricted scope or explicitly enumerate delegated recoveries and approve a separate scoped Supervisor grant, distinct from both Mail and operator credentials. Until decided, no managed recovery writes.
 
-Please reply with **approve**, **approve with changes**, or **revise**, identifying the affected PR and any release-blocking acceptance test. Review does not authorize implementation.
+## Release gates
+
+PR 1 has its own read-only exit criterion above. Before enabling managed launch, demonstrate the following on a **non-production controller**, with normal startup orphan cleanup enabled:
+
+1. Send 20 simultaneous identical launches with one request key: one reservation, unit, process and run ID. Drop the launch response and retry: same run. Two distinct requests for the same actor across teams produce one run and one `409 run_active`. A stale binding returns `409 binding_changed` and starts nothing.
+2. Restart FastAPI and then the runner. Verify unchanged harness PID, start time, boot ID, unit and run ID; exactly one live Mail session; and check-ins tagged with the same run ID. Recover the pre-restart tail **and** observe later output from the same PTY.
+3. Break the SSH tunnel, close Kitty, reopen, reconnect, resize, and detach. No second process or lost terminal. Stop the run, then resume its verified conversation: **new** run ID.
+4. Prove a watch grant cannot type, an expired grant cannot attach, a second writer is refused, and Mail-tool contexts cannot launch, obtain interactive control, or stop. Force PID reuse: Stop refuses and the unrelated process survives.
+5. Inspect the harness environment and accessible runner/API process environments using disposable credentials. No operator token, API secret, or other actor credential is readable. Confirm the agent cannot read the controller database.
+6. With a recent external check-in, launch fails without typed acknowledgement. After acknowledgement, a later untagged check-in raises the overlap finding. A known interactive prompt raises **Waiting for input** without waiting for a missed check-in; ordinary output does not.
+7. Exercise each pinned harness: missing or mismatched session, another checkout or account, ambiguous Codex nonce, changed provider configuration, expired login, missing checkout and unsupported effort. Reject invalid identity or launch options before spawn; a harness-reported login failure must leave no active run and must not trigger a fresh launch.
+
+**Release blockers from review:** R1, R2, R3, L1 and L2. L5 is a Director decision, not a permission granted by this review. Failure of a release gate keeps managed launch disabled; it does not block the observation screen.
 
 References: [Supervisor guide](../guide/supervisor-guide.md), [supervised factory playbook](../guide/supervised-factory-playbook.md), [Agent Bridge API](../api/agent-bridge.md).
