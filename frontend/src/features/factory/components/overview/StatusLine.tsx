@@ -3,7 +3,7 @@ import { buttonVariants } from "@/components/ui/button";
 import type { OverviewResponse } from "@/types/factory";
 import { statusSentence } from "./statusSentence";
 
-const DOT = { on: "bg-primary", off: "bg-muted-foreground", warn: "bg-amber-500" } as const;
+const DOT = { on: "bg-success", off: "bg-muted-foreground", warn: "bg-amber-500" } as const;
 
 /** `onDetails` opens the Automation details: a warning says what is wrong, and the details say why. */
 export function StatusLine({ data, teams, onDetails, detailsOpen = false }: {

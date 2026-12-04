@@ -39,7 +39,7 @@ export function TeamRow({ preset, read, health }: {
     <li className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 py-3 first:pt-0 last:pb-0">
       <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
         <Link className={`${anchor} font-semibold wrap-anywhere`} to={`/teams/${preset.id}`}>{preset.name}</Link>
-        <span className={`rounded border px-2 text-xs font-medium ${preset.autonomy_enabled ? "border-primary/60 text-primary" : "text-muted-foreground"}`}>
+        <span className={`rounded border px-2 text-xs font-medium ${preset.autonomy_enabled ? "border-success/60 text-success" : "text-muted-foreground"}`}>
           {preset.autonomy_enabled ? "Running" : "Paused"}
         </span>
       </div>

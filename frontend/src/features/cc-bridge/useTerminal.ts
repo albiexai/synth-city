@@ -9,10 +9,10 @@ import type { TeamSlotTerminalTheme } from '@/lib/agentTeamColors'
 import type { LeaderNavigationDirection } from './types'
 
 const DEFAULT_TERMINAL_THEME: TeamSlotTerminalTheme = {
-  background: '#1e1e2e',
-  foreground: '#cdd6f4',
-  cursor: '#f5e0dc',
-  selectionBackground: '#585b7066',
+  background: '#0c1521',
+  foreground: '#f7f5f0',
+  cursor: '#f06d46',
+  selectionBackground: '#3d5a8066',
 }
 
 const LEADER_TIMEOUT_MS = 2000

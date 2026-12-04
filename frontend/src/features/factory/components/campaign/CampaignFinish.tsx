@@ -46,7 +46,7 @@ function acceptanceTarget(campaignId: number, { repo, finding, delivery }: Campa
 // the prompt (``children``), next to the words that ask for it.
 export function FinishPrompt({ children }: { children?: ReactNode }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-primary/60 p-3 text-sm">
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-success/60 p-3 text-sm">
       <p role="status" aria-label="Ready to finish" className="min-w-0 wrap-anywhere">
         <strong>Every member issue is merged, closed, deferred or superseded.</strong> Finish the campaign to freeze its
         retrospective.

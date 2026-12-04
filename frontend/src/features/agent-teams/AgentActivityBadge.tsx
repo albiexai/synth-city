@@ -36,9 +36,9 @@ export function AgentActivityBadge({ activity }: { activity?: AgentActivityObser
   return (
     <Badge variant="outline" title={reason + observed} aria-label={`Agent activity: ${label}. ${reason}`} className={cn(
       'gap-1.5 whitespace-nowrap',
-      state === 'working' ? 'agent-working-pulse border-primary/50 bg-primary/10 text-primary' : 'text-muted-foreground',
+      state === 'working' ? 'agent-working-pulse border-success/50 bg-success/10 text-success' : 'text-muted-foreground',
     )}>
-      <span aria-hidden="true" className={cn('h-1.5 w-1.5 rounded-full', state === 'working' ? 'bg-primary' : 'bg-muted-foreground/60')} />
+      <span aria-hidden="true" className={cn('h-1.5 w-1.5 rounded-full', state === 'working' ? 'bg-success' : 'bg-muted-foreground/60')} />
       {label}
     </Badge>
   )

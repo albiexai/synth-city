@@ -10,7 +10,7 @@ import { RepositoryBranch } from "./RepositoryBranch";
 import { anchor } from "./styles";
 
 const STATE_STYLE = {
-  On: "border-primary/60 text-primary",
+  On: "border-success/60 text-success",
   Off: "border-border text-muted-foreground",
   "Needs attention": "border-amber-500/60 text-amber-800 dark:text-amber-300",
 } as const;

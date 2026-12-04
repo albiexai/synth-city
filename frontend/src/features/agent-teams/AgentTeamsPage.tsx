@@ -1431,7 +1431,7 @@ export function AgentTeamsPage() {
             >
               {preset.name}
               <Badge variant="secondary">{preset.slots.length}</Badge>
-              {preset.autonomy_enabled && <span className="text-xs text-primary">⚡ Autonomy</span>}
+              {preset.autonomy_enabled && <span className="text-xs text-success">⚡ Autonomy</span>}
             </button>
           ))}
         </nav>

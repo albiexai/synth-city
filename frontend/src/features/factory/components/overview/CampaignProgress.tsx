@@ -87,7 +87,7 @@ function CampaignCard({ preset, summary }: { preset: AgentTeamPreset; summary: A
       )}
       <div className="grid gap-4 md:grid-cols-3">
         <div className="space-y-2">
-          <Count label="Done" value={c.done_count} dot="bg-primary" />
+          <Count label="Done" value={c.done_count} dot="bg-success" />
           {c.latest_done.length === 0 && <p className="text-sm text-muted-foreground">Nothing is done yet.</p>}
           {c.latest_done.map((item) => (
             <p key={item.title} className="text-sm">

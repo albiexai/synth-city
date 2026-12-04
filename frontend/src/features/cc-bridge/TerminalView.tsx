@@ -307,7 +307,7 @@ export function TerminalView({
                 className={cn(
                   'px-2 py-0.5 rounded text-xs font-medium transition-colors',
                   readOnly
-                    ? 'bg-primary text-primary-foreground'
+                    ? 'bg-success text-success-foreground'
                     : 'text-foreground/80 hover:bg-muted hover:text-foreground'
                 )}
                 onClick={handleReadOnly}
@@ -329,7 +329,7 @@ export function TerminalView({
             </div>
             <span className={cn(
               'text-xs shrink-0',
-              connected ? 'text-green-700 dark:text-green-400' : 'text-muted-foreground'
+              connected ? 'text-success' : 'text-muted-foreground'
             )}>
               {connected ? 'Connected' : 'Disconnected'}
             </span>

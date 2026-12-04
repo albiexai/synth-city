@@ -56,6 +56,9 @@ const pairs: [string, string][] = [
   ['primary', 'background'],
   ['primary', 'card'],
   ['primary', 'accent'],
+  ['success', 'background'],
+  ['success', 'card'],
+  ['success', 'accent'],
   ['destructive', 'background'],
   ['destructive', 'card'],
   ['destructive', 'accent'],
@@ -91,11 +94,22 @@ describe('theme contrast', () => { // invariant
     })
   }
 
-  it('keeps the accent surface neutral so hover and selected states are not green', () => {
+  it('keeps the accent surface calm and distinct from primary and success accents', () => {
     for (const selector of [':root', '\\.dark']) {
       const t = tokens(selector)
-      expect(t.accent[1]).toBe(0)
+      // Accent is a subtle raised surface matching its ground (warm stone / Blue-Hour navy),
+      // never a saturated brand or status highlight.
+      expect(t.accent[1]).toBeLessThanOrEqual(35)
       expect(t.accent).not.toEqual(t.primary)
+      expect(t.accent).not.toEqual(t.success)
+    }
+  })
+
+  it('decouples brand primary (Signal Orange) from semantic success (AI Teal)', () => {
+    for (const selector of [':root', '\\.dark']) {
+      const t = tokens(selector)
+      expect(t.primary).not.toEqual(t.success)
+      expect(Math.abs(t.primary[0] - t.success[0])).toBeGreaterThanOrEqual(60)
     }
   })
 })
