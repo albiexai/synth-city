@@ -21,10 +21,56 @@ String? _optionalLabel(Object? reference, String field) => reference == null
     ? null
     : _expect<String>(_expect<_Json>(reference)[field]);
 
+final _githubOrigin = Uri.https('github.com');
+final _githubOwner = RegExp(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}');
+final _githubName = RegExp(r'[A-Za-z0-9._-]{1,100}');
+
+bool _matchesWhole(RegExp pattern, String value) =>
+    pattern.matchAsPrefix(value)?.end == value.length;
+
+({String owner, String name})? _githubRepository(Object? value) {
+  if (value case {'owner': String owner, 'name': String name}) {
+    if (_matchesWhole(_githubOwner, owner) &&
+        _matchesWhole(_githubName, name) &&
+        name != '.' &&
+        name != '..') {
+      return (owner: owner, name: name);
+    }
+  }
+  return null;
+}
+
+final class GitHubReference {
+  const GitHubReference._(this.number, this.url);
+
+  // Keep the reported number for display, but never coerce it to make a URL.
+  final String? number;
+  final Uri? url;
+
+  static GitHubReference _decode(
+    Object? number,
+    ({String owner, String name})? repository,
+    String resource,
+  ) {
+    final text = switch (number) {
+      num n => n.toString(),
+      String s when s.isNotEmpty => s,
+      _ => null,
+    };
+    final url = number is int && number > 0 && repository != null
+        ? _githubOrigin.replace(
+            pathSegments: [repository.owner, repository.name, resource, text!],
+          )
+        : null;
+    return GitHubReference._(text, url);
+  }
+}
+
 final class WorkItem {
   const WorkItem._({
     required this.id,
-    required this.issueNumber,
+    required this.issue,
+    required this.pullRequest,
     required this.title,
     required this.state,
     required this.category,
@@ -36,23 +82,32 @@ final class WorkItem {
   });
 
   final int id;
-  final int issueNumber;
+  final GitHubReference issue;
+  final GitHubReference? pullRequest;
   final String title;
   final String state;
   final String category;
   final String? owner;
   final int teamId;
   final String teamName;
-  final String repository;
+  final String? repository;
   final String? waitingSummary;
 
   static WorkItem _decode(Object? value) {
     final row = _expect<_Json>(value);
     final item = _expect<_Json>(row['item']);
     final team = _expect<_Json>(row['team']);
+    final repository = row['repository'];
+    final github = _githubRepository(
+      repository is _Json ? repository['github'] : null,
+    );
+    final pr = item['pr_number'];
     return WorkItem._(
       id: _positiveId(item['id']),
-      issueNumber: _positiveId(item['issue_number']),
+      issue: GitHubReference._decode(item['issue_number'], github, 'issues'),
+      pullRequest: pr == null
+          ? null
+          : GitHubReference._decode(pr, github, 'pull'),
       title: _expect<String>(item['issue_title']),
       // A reported disposition supersedes the raw tracking status. Older
       // factories have no display_state; never infer one from category.
@@ -63,9 +118,10 @@ final class WorkItem {
       owner: _optionalLabel(row['owner'], 'name'),
       teamId: _positiveId(team['id']),
       teamName: _expect<String>(team['name']),
-      repository: _expect<String>(
-        _expect<_Json>(row['repository'])['display_name'],
-      ),
+      repository: switch (repository) {
+        {'display_name': String name} when name.isNotEmpty => name,
+        _ => null,
+      },
       waitingSummary: _optionalLabel(row['waiting'], 'summary'),
     );
   }

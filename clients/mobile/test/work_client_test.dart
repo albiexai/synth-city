@@ -56,7 +56,7 @@ void main() {
         expect(page.total, 132);
         expect(page.items.map((row) => row.id), [132, 131]);
         expect(page.items.first.title, 'Fixture issue 132');
-        expect(page.items.first.issueNumber, 132);
+        expect(page.items.first.issue.number, '132');
         expect(page.items.first.teamId, 1);
         expect(page.items.first.teamName, 'Fixture team 1');
         expect(page.items.first.repository, 'fixture/paused');
@@ -171,7 +171,7 @@ void main() {
       addTearDown(client.close);
       final item = await client.workItem(origin, 1);
       expect(item.id, 1);
-      expect(item.issueNumber, 9999);
+      expect(item.issue.number, '9999');
       expect(item.state, 'waiting');
       expect(item.category, 'waiting');
       expect(item.owner, isNull);
@@ -185,6 +185,138 @@ void main() {
       expect(page.nextCursor, isNull);
     },
   );
+
+  group('GitHub references', () {
+    final fixture = _case('work-item', 'pending')['response'] as Json;
+    final row = fixture['work_item'] as Json;
+    late _Transport transport;
+    late FactoryClient client;
+    setUp(() {
+      transport = _Transport(_json(fixture));
+      client = FactoryClient(transport: transport);
+      addTearDown(client.close);
+    });
+
+    Future<WorkItem> read({
+      Object? repository = const {
+        'github': {'owner': 'a', 'name': 'b'},
+      },
+      Object? issue = 1,
+      Object? pr = 2,
+    }) {
+      transport.response = _json({
+        ...fixture,
+        'work_item': {
+          ...row,
+          'repository': repository,
+          'item': {
+            ...row['item'] as Json,
+            'issue_number': issue,
+            'pr_number': pr,
+          },
+        },
+      });
+      return client.workItem(origin, 1);
+    }
+
+    test(
+      'only validated repository segments determine the destination',
+      () async {
+        final owner = '9${'A-' * 19}';
+        final name = '.r_-${'N' * 96}';
+        final item = await read(
+          repository: {
+            'display_name': 'another/repository',
+            'github': {'owner': owner, 'name': name},
+          },
+          issue: 1234,
+          pr: 1240,
+        );
+        expect(
+          item.issue.url.toString(),
+          'https://github.com/$owner/$name/issues/1234',
+        );
+        expect(
+          item.pullRequest!.url.toString(),
+          'https://github.com/$owner/$name/pull/1240',
+        );
+        final noPr = await read(pr: null);
+        expect(noPr.issue.url.toString(), 'https://github.com/a/b/issues/1');
+        expect(noPr.pullRequest, isNull);
+      },
+    );
+
+    test(
+      'malformed repositories leave both numbers readable without links',
+      () async {
+        for (final repository in [
+          null,
+          'owner/repo',
+          {'display_name': 'display/only'},
+          {'github': 'owner/repo'},
+          for (final owner in [
+            null,
+            7,
+            '',
+            '-a',
+            'a_b',
+            'ü',
+            'a\n',
+            'a/b',
+            'A' * 40,
+          ])
+            {
+              'github': {'owner': owner, 'name': 'ok'},
+            },
+          for (final name in [
+            null,
+            7,
+            '',
+            '.',
+            '..',
+            'a/b',
+            'a\\b',
+            'a%2fb',
+            'a?b',
+            'a#b',
+            ' a',
+            'é',
+            'a\n',
+            'a' * 101,
+          ])
+            {
+              'github': {'owner': 'ok', 'name': name},
+            },
+        ]) {
+          final item = await read(repository: repository);
+          expect(item.issue.number, '1');
+          expect(item.pullRequest!.number, '2');
+          expect(item.issue.url, isNull, reason: '$repository');
+          expect(item.pullRequest!.url, isNull, reason: '$repository');
+        }
+      },
+    );
+
+    test('each number must independently be a positive JSON integer', () async {
+      for (final bad in [0, -1, 1.0, 2.5, '3', '4/5', true, {}]) {
+        final expectedText = bad is num || bad is String ? '$bad' : null;
+        final badIssue = await read(issue: bad);
+        expect(badIssue.issue.number, expectedText);
+        expect(badIssue.issue.url, isNull);
+        expect(
+          badIssue.pullRequest!.url.toString(),
+          'https://github.com/a/b/pull/2',
+        );
+        final badPr = await read(pr: bad);
+        expect(badPr.pullRequest!.number, expectedText);
+        expect(badPr.pullRequest!.url, isNull);
+        expect(badPr.issue.url.toString(), 'https://github.com/a/b/issues/1');
+      }
+      final noIssue = await read(issue: null);
+      expect(noIssue.issue.number, isNull);
+      expect(noIssue.issue.url, isNull);
+    });
+  });
 
   test(
     'refuses cleartext credentials for both work reads before transport',
@@ -294,9 +426,6 @@ void main() {
         for (final bad in [
           {
             'item': {...item, 'id': 2, 'issue_number': 1},
-          },
-          {
-            'item': {...item, 'issue_number': 0},
           },
           {
             'item': {...item}..remove('issue_title'),

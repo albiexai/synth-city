@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
@@ -98,6 +99,100 @@ Future<void> openWork(
 }
 
 void main() {
+  testWidgets(
+    'row and detail expose separate, externally opened GitHub chips',
+    (t) async {
+      final listing = fixture('work-items', 'first_page');
+      final row = listing['items'][0] as Map<String, dynamic>;
+      row['item']['issue_number'] = 1234;
+      row['item']['pr_number'] = 1240;
+      final detail = fixture('work-item', 'pending')..['work_item'] = row;
+      final wire = _Queue()
+        ..replies.addAll([(_) => ok(listing), (_) => ok(detail)]);
+      const channel = MethodChannel('synth_mobile/github');
+      final messenger = t.binding.defaultBinaryMessenger;
+      final opened = <String>[];
+      var appAvailable = true;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'openExternal');
+        opened.add(call.arguments as String);
+        return appAvailable;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await openWork(t, wire, category: 'all');
+
+      Future<void> tapLinks() async {
+        for (final (label, action, path) in [
+          ('#1234', 'Open issue #1234 on GitHub', 'issues/1234'),
+          ('PR #1240', 'Open pull request #1240 on GitHub', 'pull/1240'),
+        ]) {
+          final chip = find.widgetWithText(ActionChip, label);
+          await t.ensureVisible(chip);
+          final bounds = t.getSize(chip);
+          expect(bounds.width, greaterThanOrEqualTo(48));
+          expect(bounds.height, greaterThanOrEqualTo(48));
+          final accessible = find.semantics.byLabel(action);
+          expect(accessible, findsOne);
+          if (label == '#1234') {
+            await t.tap(chip);
+          } else {
+            t.semantics.tap(accessible);
+          }
+          await t.pumpAndSettle();
+          expect(opened.last, 'https://github.com/fixture/paused/$path');
+        }
+      }
+
+      await tapLinks();
+      expect(wire.visits.length, 2); // No detail read or GitHub fetch.
+      final tile = key('work-item-${row['item']['id']}');
+      await t.ensureVisible(tile);
+      await t.tap(tile);
+      await t.pumpAndSettle();
+      expect(find.text('Work item'), findsOneWidget);
+      await tapLinks();
+      expect(opened.length, 4);
+      appAvailable = false;
+      await t.tap(find.text('#1234'));
+      await t.pumpAndSettle();
+      expect(
+        find.text('No app available to open this GitHub link.'),
+        findsOneWidget,
+      );
+      expect(wire.visits.length, 3);
+    },
+  );
+
+  testWidgets(
+    'invalid links leave the row navigable and numbers as plain text',
+    (t) async {
+      final listing = fixture('work-items', 'first_page');
+      final row = listing['items'][0] as Map<String, dynamic>;
+      row['repository'] = null;
+      row['item']['issue_number'] = 0;
+      row['item']['pr_number'] = '12';
+      final detail = fixture('work-item', 'pending')..['work_item'] = row;
+      final wire = _Queue()
+        ..replies.addAll([(_) => ok(listing), (_) => ok(detail)]);
+      await openWork(t, wire, category: 'all');
+      void expectPlainNumbers() {
+        for (final text in ['#0', 'PR #12']) {
+          expect(find.text(text), findsOneWidget);
+          expect(find.widgetWithText(ActionChip, text), findsNothing);
+        }
+      }
+
+      expectPlainNumbers();
+      await t.tap(find.text('#0'));
+      await t.pumpAndSettle();
+      expect(wire.visits.length, 2);
+      await t.tap(key('work-item-${row['item']['id']}'));
+      await t.pumpAndSettle();
+      expect(find.text('Repository not reported'), findsOneWidget);
+      expectPlainNumbers();
+    },
+  );
+
   for (final brightness in Brightness.values) {
     testWidgets('Work shows each reported category in $brightness', (t) async {
       const categories = {
@@ -189,7 +284,7 @@ void main() {
           .descendant(of: key('work-list'), matching: find.byType(Scrollable))
           .first;
       await t.scrollUntilVisible(
-        key('work-load-more'),
+        key('work-load-more').hitTestable(),
         450,
         scrollable: scroll,
       );
@@ -323,7 +418,11 @@ void main() {
     final scroll = find
         .descendant(of: key('work-list'), matching: find.byType(Scrollable))
         .first;
-    await t.scrollUntilVisible(key('work-load-more'), 450, scrollable: scroll);
+    await t.scrollUntilVisible(
+      key('work-load-more').hitTestable(),
+      450,
+      scrollable: scroll,
+    );
     await t.tap(key('work-load-more'));
     await t.pumpAndSettle();
     await t.ensureVisible(key('work-item-16'));
@@ -438,7 +537,7 @@ void main() {
         scrollable: scroll,
       );
       expect(
-        find.bySemanticsLabel(RegExp(r'Issue 1001\. State: .*\. Owner: ')),
+        find.bySemanticsLabel(RegExp(r'State: .*\. Owner: ')),
         findsOneWidget,
       );
       await t.tap(key('work-item-1'));

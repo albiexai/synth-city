@@ -85,7 +85,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Work item'), findsOneWidget);
     expect(find.textContaining(item['title'] as String), findsOneWidget);
-    expect(find.textContaining('#${item['issue']}'), findsWidgets);
+    expect(find.text('#${item['issue']}'), findsOneWidget);
+    if (item['pr'] case final pr?) {
+      expect(find.text('PR #$pr'), findsOneWidget);
+    } else {
+      expect(find.textContaining('PR #'), findsNothing);
+    }
     expect(find.textContaining(item['owner'] as String), findsWidgets);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();

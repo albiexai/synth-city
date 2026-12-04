@@ -33,6 +33,8 @@ Counts and controller observation age are separate from the local time of the la
 
 Tap an Overview count for the matching **Work items** list. Filter by category or pick a team by name; **All teams** clears the team filter. The picker reads the roster, not the teams’ summaries. If a team disappeared after the roster was read, the list says **No team with that ID**. Back from an item preserves the list’s filter and scroll position.
 
+In the work list or an item’s details, tap **#1234** to open its issue or **PR #1240** to open its pull request. Android opens the link in the GitHub app or browser. Synth City does not fetch GitHub data or pass controller credentials to the other app. An invalid number or repository leaves the number as plain text; an item with no PR has no PR chip. Tap the work title to open its details without leaving Synth City.
+
 Open **Teams** from the Overview toolbar, then select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint. Refreshing does not force the controller to recompute the summary. Status and check-in times come from the controller; times are displayed in the device’s local timezone. A missing observation is not the same as an explicit unbound Supervisor. If a refresh fails, the last observation for that team is marked stale, not missed.
 
 A `429` pauses reads across **all** screens for that factory, including manual refresh. The app waits for `Retry-After` (one minute if missing or invalid), up to one hour per refusal. Only the visible screen retries. Other factories have independent waits.
