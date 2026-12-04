@@ -410,7 +410,7 @@ void main() {
             isA<FactoryReadException>().having(
               (e) => e.toString(),
               'message',
-              'Factory overview unavailable.',
+              'Factory read unavailable.',
             ),
           ),
         );

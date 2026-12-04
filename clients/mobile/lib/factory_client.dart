@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 
+part 'work_items.dart';
+
 const _maxResponseBytes = 1024 * 1024;
 const _readTimeout = Duration(seconds: 15);
 
@@ -28,7 +30,7 @@ class FactoryReadException implements Exception {
   const FactoryReadException();
 
   @override
-  String toString() => 'Factory overview unavailable.';
+  String toString() => 'Factory read unavailable.';
 }
 
 final class SignInRequired extends FactoryReadException {
@@ -37,6 +39,9 @@ final class SignInRequired extends FactoryReadException {
   @override
   String toString() => 'Sign-in required.';
 }
+
+typedef _Json = Map<String, Object?>;
+typedef _Envelope = ({_Json data, DateTime generatedAt});
 
 final class Overview {
   Overview._(this.generatedAt, Map<String, int> counts)
@@ -57,16 +62,8 @@ final class Overview {
     'unknown',
   ];
 
-  static Overview _decode(List<int> bytes) {
-    if (bytes.length > _maxResponseBytes) throw const FactoryReadException();
-    final Object? data = jsonDecode(utf8.decode(bytes));
-    if (data is! Map<String, dynamic> ||
-        data['schema_version'] is! int ||
-        data['schema_version'] != 1) {
-      throw const FactoryReadException();
-    }
-    final generatedAt = _parseInstant(data['generated_at']);
-    final Object? raw = data['counts'];
+  static Overview _decode(_Envelope envelope) {
+    final raw = envelope.data['counts'];
     if (raw is! Map<String, dynamic>) throw const FactoryReadException();
     final counts = <String, int>{};
     for (final category in _categories) {
@@ -80,28 +77,28 @@ final class Overview {
       if (value is! int || value < 0) throw const FactoryReadException();
       counts[category] = value;
     }
-    return Overview._(generatedAt, counts);
+    return Overview._(envelope.generatedAt, counts);
   }
+}
 
-  // DateTime.parse alone interprets missing offsets using the device's time
-  // zone and silently carries overflowing months, days and times forward.
-  static final _instant = RegExp(
-    r'^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d'
-    r'(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$',
-  );
+// DateTime.parse alone interprets missing offsets using the device's time
+// zone and silently carries overflowing months, days and times forward.
+final _instant = RegExp(
+  r'^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d'
+  r'(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$',
+);
 
-  static DateTime _parseInstant(Object? value) {
-    if (value is! String) throw const FactoryReadException();
-    final match = _instant.firstMatch(value);
-    if (match == null) throw const FactoryReadException();
-    final month = int.parse(match[2]!);
-    final day = int.parse(match[3]!);
-    final date = DateTime.utc(int.parse(match[1]!), month, day);
-    if (date.month != month || date.day != day) {
-      throw const FactoryReadException();
-    }
-    return DateTime.parse(value);
+DateTime _parseInstant(Object? value) {
+  if (value is! String) throw const FactoryReadException();
+  final match = _instant.firstMatch(value);
+  if (match == null) throw const FactoryReadException();
+  final month = int.parse(match[2]!);
+  final day = int.parse(match[3]!);
+  final date = DateTime.utc(int.parse(match[1]!), month, day);
+  if (date.month != month || date.day != day) {
+    throw const FactoryReadException();
   }
+  return DateTime.parse(value);
 }
 
 final class FactoryClient {
@@ -143,7 +140,44 @@ final class FactoryClient {
 
   static final _invalidHeader = RegExp(r'[^\x20-\x7e]');
 
-  Future<Overview> overview(Uri origin) async {
+  Future<Overview> overview(Uri origin) async =>
+      Overview._decode(await _read(origin, '/api/v1/factory/overview'));
+
+  static const _workPath = '/api/v1/factory/work-items';
+
+  Future<WorkPage> workItems(
+    Uri origin, {
+    required String category,
+    int? teamId,
+    String? cursor,
+  }) async {
+    if (teamId != null && teamId <= 0) throw const FactoryReadException();
+    final envelope = await _read(
+      origin,
+      _workPath,
+      query: {
+        'category': category,
+        if (teamId != null) 'team_id': '$teamId',
+        if (cursor != null) 'cursor': cursor,
+      },
+    );
+    return WorkPage._decode(envelope.data, category, teamId);
+  }
+
+  Future<WorkItem> workItem(Uri origin, int id) async {
+    if (id <= 0) throw const FactoryReadException();
+    final envelope = await _read(origin, '$_workPath/$id', itemDetail: true);
+    final item = WorkItem._decode(envelope.data['work_item']);
+    if (item.id != id) throw const FactoryReadException();
+    return item;
+  }
+
+  Future<_Envelope> _read(
+    Uri origin,
+    String path, {
+    Map<String, String>? query,
+    bool itemDetail = false,
+  }) async {
     if (_closed) throw const FactoryReadException();
     try {
       final base = parseOrigin(origin.toString());
@@ -161,16 +195,27 @@ final class FactoryClient {
         throw const FactoryReadException();
       }
       final response = await _transport.get(
-        base.replace(path: '/api/v1/factory/overview'),
+        base.replace(path: path, queryParameters: query),
         authorization: authorization,
       );
       if (_closed) throw const FactoryReadException();
       if (response.statusCode == HttpStatus.unauthorized) {
         throw const SignInRequired();
       }
-      if (response.statusCode != HttpStatus.ok)
+      if (itemDetail && response.statusCode == HttpStatus.notFound) {
+        throw const WorkItemGone();
+      }
+      if (response.statusCode != HttpStatus.ok ||
+          response.body.length > _maxResponseBytes) {
         throw const FactoryReadException();
-      return Overview._decode(response.body);
+      }
+      final Object? data = jsonDecode(utf8.decode(response.body));
+      if (data is! _Json ||
+          data['schema_version'] is! int ||
+          data['schema_version'] != 1) {
+        throw const FactoryReadException();
+      }
+      return (data: data, generatedAt: _parseInstant(data['generated_at']));
     } on FactoryReadException {
       rethrow;
     } on Exception {

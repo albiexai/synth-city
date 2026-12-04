@@ -1,0 +1,320 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:synth_mobile/factory_client.dart';
+
+typedef Json = Map<String, dynamic>;
+
+Json _case(String route, String name, {String version = 'v1-p04'}) {
+  final file = File(
+    '../../backend/tests/factory/fixtures/$version/$route.json',
+  );
+  return (jsonDecode(file.readAsStringSync()) as Json)[name] as Json;
+}
+
+FactoryResponse _json(Object? value, [int status = 200]) =>
+    FactoryResponse(status, utf8.encode(jsonEncode(value)));
+
+final class _Transport implements FactoryTransport {
+  _Transport(this.response);
+
+  FactoryResponse response;
+  final requests = <({Uri uri, String? auth})>[];
+
+  @override
+  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+    requests.add((uri: uri, auth: authorization));
+    return response;
+  }
+
+  @override
+  void close() {}
+}
+
+void main() {
+  final origin = Uri.parse('https://factory.example:8443');
+  final work = origin.resolve('/api/v1/factory/work-items');
+  final unavailable = throwsA(
+    isA<FactoryReadException>().having(
+      (e) => e.toString(),
+      'redacted error',
+      'Factory read unavailable.',
+    ),
+  );
+
+  for (final version in ['v1-p04', 'v1']) {
+    test(
+      'pages through $version and reads a work detail anonymously',
+      () async {
+        final first = _case('work-items', 'first_page', version: version);
+        final transport = _Transport(_json(first['response']));
+        final client = FactoryClient(transport: transport);
+        addTearDown(client.close);
+
+        final page = await client.workItems(origin, category: 'all');
+        expect(page.total, 132);
+        expect(page.items.map((row) => row.id), [132, 131]);
+        expect(page.items.first.title, 'Fixture issue 132');
+        expect(page.items.first.issueNumber, 132);
+        expect(page.items.first.teamId, 1);
+        expect(page.items.first.teamName, 'Fixture team 1');
+        expect(page.items.first.repository, 'fixture/paused');
+        expect(page.items.first.owner, 'Owner');
+        expect(page.nextCursor, first['response']['next_cursor']);
+
+        transport.response = _json(
+          _case('work-items', 'next_page', version: version)['response'],
+        );
+        final next = await client.workItems(
+          origin,
+          category: 'all',
+          cursor: page.nextCursor,
+        );
+        expect(next.items.map((row) => row.id), [130, 129]);
+
+        final detail = _case('work-item', 'future_status', version: version);
+        transport.response = _json(detail['response']);
+        final id = version == 'v1-p04' ? 11 : 10;
+        final item = await client.workItem(origin, id);
+        expect(item.id, id);
+        expect(item.state, 'future_status');
+        expect(item.category, 'unknown');
+        expect(item.waitingSummary, 'State needs inspection.');
+        expect(transport.requests, [
+          (uri: work.replace(queryParameters: {'category': 'all'}), auth: null),
+          (
+            uri: work.replace(
+              queryParameters: {'category': 'all', 'cursor': page.nextCursor!},
+            ),
+            auth: null,
+          ),
+          (uri: Uri.parse('$work/$id'), auth: null),
+        ]);
+      },
+    );
+  }
+
+  test('preserves opaque cursors, filters and per-read credentials', () async {
+    final fixture = _case('work-items', 'attention')['response'] as Json;
+    final row = fixture['items'][0] as Json;
+    const cursor = ' not/base64+%23?team_id=7&category=all#雪 ';
+    fixture['filters']['team_id'] = row['team']['id'];
+    fixture['next_cursor'] = cursor;
+    fixture['has_more'] = true;
+    final transport = _Transport(_json(fixture));
+    final consulted = <Uri>[];
+    final client = FactoryClient(
+      transport: transport,
+      credentialSource: (origin) {
+        consulted.add(origin);
+        return 'Bearer synthetic-${consulted.length}';
+      },
+    );
+    addTearDown(client.close);
+    final first = await client.workItems(
+      origin,
+      category: 'attention',
+      teamId: 2,
+    );
+    transport.response = _json({
+      ...fixture,
+      'has_more': false,
+      'next_cursor': null,
+    });
+    final last = await client.workItems(
+      origin,
+      category: 'attention',
+      teamId: 2,
+      cursor: first.nextCursor,
+    );
+    expect(last.nextCursor, isNull);
+    transport.response = _json({...fixture, 'work_item': row});
+    final item = await client.workItem(origin, last.items.single.id);
+    expect(consulted, [origin, origin, origin]);
+    final requests = transport.requests;
+    expect(requests.map((r) => r.auth), [
+      'Bearer synthetic-1',
+      'Bearer synthetic-2',
+      'Bearer synthetic-3',
+    ]);
+    expect(requests[0].uri.queryParameters, {
+      'category': 'attention',
+      'team_id': '2',
+    });
+    expect(requests[1].uri.origin, origin.origin);
+    expect(requests[1].uri.path, work.path);
+    expect(requests[1].uri.fragment, isEmpty);
+    expect(requests[1].uri.queryParameters, {
+      'category': 'attention',
+      'team_id': '2',
+      'cursor': cursor,
+    });
+    expect(requests[2].uri, Uri.parse('$work/${item.id}'));
+  });
+
+  test(
+    'uses reported disposition and does not invent optional observations',
+    () async {
+      final fixture = _case('work-item', 'pending')['response'] as Json;
+      final row = fixture['work_item'] as Json;
+      row.remove('owner');
+      row.remove('waiting');
+      row['display_state'] = {'kind': 'waiting', 'dependency_issue_number': 12};
+      row['category'] = 'waiting';
+      row['item']['issue_number'] =
+          9999; // Repository-local, not the Factory ID.
+      row['future_observation'] = {'new': true};
+      fixture['future_data'] = [false];
+      final transport = _Transport(_json(fixture));
+      final client = FactoryClient(transport: transport);
+      addTearDown(client.close);
+      final item = await client.workItem(origin, 1);
+      expect(item.id, 1);
+      expect(item.issueNumber, 9999);
+      expect(item.state, 'waiting');
+      expect(item.category, 'waiting');
+      expect(item.owner, isNull);
+      expect(item.waitingSummary, isNull);
+
+      final empty = _case('work-items', 'empty')['response'] as Json;
+      transport.response = _json(empty);
+      final page = await client.workItems(origin, category: 'review');
+      expect(page.items, isEmpty);
+      expect(page.total, 0);
+      expect(page.nextCursor, isNull);
+    },
+  );
+
+  test(
+    'refuses cleartext credentials for both work reads before transport',
+    () async {
+      final transport = _Transport(const FactoryResponse(401, []));
+      final client = FactoryClient(
+        transport: transport,
+        credentialSource: (_) => 'Bearer synthetic',
+      );
+      addTearDown(client.close);
+      final remote = Uri.parse('http://factory.example');
+      await expectLater(client.workItems(remote, category: 'all'), unavailable);
+      await expectLater(client.workItem(remote, 1), unavailable);
+      expect(transport.requests, isEmpty);
+    },
+  );
+
+  test(
+    '401 requires sign-in; only a detail 404 means the item is gone',
+    () async {
+      final missing = _case('errors', 'missing_work_item');
+      final invalid = _case('errors', 'invalid_cursor');
+      final transport = _Transport(_json('private', 401));
+      final client = FactoryClient(transport: transport);
+      addTearDown(client.close);
+      Future<WorkPage> list() => client.workItems(origin, category: 'all');
+      Future<WorkItem> item() => client.workItem(origin, 9999);
+      await expectLater(list(), throwsA(isA<SignInRequired>()));
+      await expectLater(item(), throwsA(isA<SignInRequired>()));
+      transport.response = _json(
+        missing['response'],
+        missing['http_status'] as int,
+      );
+      await expectLater(list(), unavailable);
+      await expectLater(item(), throwsA(isA<WorkItemGone>()));
+      transport.response = _json(
+        invalid['response'],
+        invalid['http_status'] as int,
+      );
+      await expectLater(list(), unavailable);
+      transport.response = _json('private', 503);
+      await expectLater(item(), unavailable);
+    },
+  );
+
+  test(
+    'rejects incompatible lists, cursors and mismatched filter identity',
+    () async {
+      final fixture = _case('work-items', 'queued')['response'] as Json;
+      final row = fixture['items'][0] as Json;
+      final filters = {...fixture['filters'] as Json, 'team_id': 2};
+      final valid = {...fixture, 'filters': filters};
+      final transport = _Transport(_json(valid));
+      final client = FactoryClient(transport: transport);
+      addTearDown(client.close);
+      for (final change in [
+        {'schema_version': 2},
+        {'generated_at': 'invalid'},
+        {'items': null},
+        {'total': -1},
+        {'has_more': true, 'next_cursor': null},
+        {'has_more': true, 'next_cursor': ''},
+        {'has_more': false, 'next_cursor': 'unexpected'},
+        {
+          'filters': {...filters, 'category': 'all'},
+        },
+        {
+          'filters': {...filters, 'team_id': 1},
+        },
+        {
+          'items': [
+            row,
+            {
+              ...row,
+              'team': {'id': 1, 'name': 'Other'},
+            },
+          ],
+        },
+        {
+          'items': [
+            row,
+            {...row, 'category': 'finished'},
+          ],
+        },
+      ]) {
+        transport.response = _json({...valid, ...change});
+        await expectLater(
+          client.workItems(origin, category: 'queued', teamId: 2),
+          unavailable,
+        );
+      }
+    },
+  );
+
+  test(
+    'rejects incompatible details instead of displaying the wrong item',
+    () async {
+      final fixture = _case('work-item', 'pending')['response'] as Json;
+      final row = fixture['work_item'] as Json;
+      final item = row['item'] as Json;
+      final transport = _Transport(_json(fixture));
+      final client = FactoryClient(transport: transport);
+      addTearDown(client.close);
+      for (final response in [
+        _json({...fixture, 'schema_version': '1'}),
+        _json({...fixture}..remove('work_item')),
+        for (final bad in [
+          {
+            'item': {...item, 'id': 2, 'issue_number': 1},
+          },
+          {
+            'item': {...item, 'issue_number': 0},
+          },
+          {
+            'item': {...item}..remove('issue_title'),
+          },
+          {
+            'display_state': {'kind': false},
+          },
+          {'owner': 'secret'},
+        ])
+          _json({
+            ...fixture,
+            'work_item': {...row, ...bad},
+          }),
+        const FactoryResponse(200, [0xff]),
+      ]) {
+        transport.response = response;
+        await expectLater(client.workItem(origin, 1), unavailable);
+      }
+    },
+  );
+}
