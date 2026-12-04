@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 
+part 'campaign_models.dart';
 part 'team_models.dart';
 part 'work_items.dart';
 
@@ -179,6 +180,26 @@ final class FactoryClient {
     );
   }
 
+  Future<CampaignPage> campaigns(
+    Uri origin, {
+    required CampaignFilter status,
+    String? cursor,
+    int limit = 25,
+  }) async {
+    if (limit < 1 || limit > 100) throw const FactoryReadException();
+    final envelope = await _read(
+      origin,
+      '/api/v1/factory/campaigns',
+      allowNaiveUtc: true,
+      query: {
+        'status': status.name,
+        'limit': '$limit',
+        if (cursor != null) 'cursor': cursor,
+      },
+    );
+    return CampaignPage._decode(envelope.data, status);
+  }
+
   static const _workPath = '/api/v1/factory/work-items';
 
   Future<WorkPage> workItems(
@@ -218,12 +239,19 @@ final class FactoryClient {
     String path, {
     Map<String, String>? query,
     FactoryReadException? notFound,
+    bool allowNaiveUtc = false,
   }) async {
     final data = await _getJson(origin, path, query: query, notFound: notFound);
     if (data['schema_version'] is! int || data['schema_version'] != 1) {
       throw const FactoryReadException();
     }
-    return (data: data, generatedAt: _parseInstant(data['generated_at']));
+    return (
+      data: data,
+      generatedAt: _parseInstant(
+        data['generated_at'],
+        allowNaiveUtc: allowNaiveUtc,
+      ),
+    );
   }
 
   /// Time remaining on this factory's shared read cooldown.

@@ -7,7 +7,11 @@ if [[ ! "$EMULATOR" =~ ^emulator-[0-9]+$ ]]; then
   echo 'Refusing a non-emulator device.' >&2
   exit 2
 fi
-origin=http://127.0.0.1:18765
+# Keep the app's origin fixed on device; a second disposable instance may
+# occupy another loopback port on the host.
+port=${E2E_PORT:-18765}
+[[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 ]] || exit 2
+origin=http://127.0.0.1:$port
 read_local() { curl --fail --silent --show-error --noproxy '*' "$origin$1"; }
 read_local /health | jq -e '(.test_instance | type) == "object"' >/dev/null || {
   echo 'Refusing a controller that does not report a test instance.' >&2
@@ -23,8 +27,14 @@ bound=$(jq -er '.[] | select(.name == "Release crew") | .id' <<<"$roster")
 unbound=$(jq -er '.[] | select(.name == "Quiet team") | .id' <<<"$roster")
 supervisor=$(read_local "$teams/$bound/summary" | jq -ce '.supervisor_observation | select(.actor_id != null) | {status,actor_id,name:.address.display_name,checked_at,next_check_at,note}')
 read_local "$teams/$unbound/summary" | jq -e '.supervisor_observation.status == "none"' >/dev/null
-adb -s "$EMULATOR" reverse tcp:18765 tcp:18765
+campaign=$(read_local "$factory/campaigns?status=live&limit=1" | jq -c '.campaigns[0]')
+if [[ "$campaign" == null ]]; then
+  campaign=$(read_local "$factory/campaigns?status=finished&limit=1" | jq -c '.campaigns[0]')
+fi
+campaign=$(jq -c 'if . == null then null else {id,selector,team:.team.name,merged:.merged.value,scope:.in_scope.value,source:.source.kind} end' <<<"$campaign")
+adb -s "$EMULATOR" reverse tcp:18765 tcp:"$port"
 flutter test integration_test/overview_test.dart -d "$EMULATOR" \
   --dart-define="EXPECTED_COUNTS=$counts" --dart-define="EXPECTED_ITEM=$item" \
   --dart-define="EXPECTED_TEAMS=$roster" --dart-define="BOUND_TEAM=$bound" \
+  --dart-define="EXPECTED_CAMPAIGN=$campaign" \
   --dart-define="UNBOUND_TEAM=$unbound" --dart-define="EXPECTED_SUPERVISOR=$supervisor"

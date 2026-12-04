@@ -1,9 +1,8 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
 import 'factory_client.dart';
+import 'read_scaffold.dart';
 import 'teams_screen.dart';
 import 'visible_refresh.dart';
 import 'work_list_controller.dart';
@@ -114,7 +113,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
       retryIn: () => widget.client.retryIn(widget.origin),
       onRefresh: () => work.refresh(isVisible: _isVisible),
       enabled: work.eligible,
-      child: _WorkScaffold(
+      child: ReadScaffold(
         title: 'Work items',
         refreshTooltip: 'Refresh work items',
         refreshKey: 'work-refresh',
@@ -296,7 +295,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
             onRetry: refresh,
           ),
         if (work.lastRead case final time?)
-          Text('Last successful read: ${_localStamp(time)}'),
+          Text('Last successful read: ${localStamp(time)}'),
         if (total != null && work.items.isEmpty && !work.hasMore)
           const _Notice(
             'No matching work items',
@@ -382,7 +381,7 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
     retryIn: () => widget.client.retryIn(widget.origin),
     onRefresh: refresh,
     enabled: eligible,
-    child: _WorkScaffold(
+    child: ReadScaffold(
       title: 'Work item',
       refreshTooltip: 'Refresh work item',
       refreshKey: 'work-detail-refresh',
@@ -422,7 +421,7 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
           ),
         if (current != null) ...[
           if (lastRead case final time?)
-            Text('Last successful read: ${_localStamp(time)}'),
+            Text('Last successful read: ${localStamp(time)}'),
           Semantics(
             header: true,
             child: Text(
@@ -517,90 +516,4 @@ class _Notice extends StatelessWidget {
       ),
     ),
   );
-}
-
-String _localStamp(DateTime time) =>
-    time.toLocal().toIso8601String().split('.').first.replaceFirst('T', ' ');
-
-class _WorkScaffold extends StatefulWidget {
-  const _WorkScaffold({
-    required this.title,
-    required this.refreshTooltip,
-    required this.refreshKey,
-    required this.client,
-    required this.origin,
-    required this.canRead,
-    required this.body,
-  });
-
-  final String title;
-  final String refreshTooltip;
-  final String refreshKey;
-  final FactoryClient client;
-  final Uri origin;
-  final bool canRead;
-  final Widget Function(BuildContext, VoidCallback?, String?) body;
-
-  @override
-  State<_WorkScaffold> createState() => _WorkScaffoldState();
-}
-
-class _WorkScaffoldState extends State<_WorkScaffold> {
-  Timer? retryTimer;
-
-  @override
-  void dispose() {
-    retryTimer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final current = ModalRoute.isCurrentOf(context) ?? true;
-    final remaining = widget.client.retryIn(widget.origin);
-    final limited = remaining > Duration.zero;
-    if (current && limited) {
-      // Re-enable manual actions at expiry; only VisibleRefresh schedules reads.
-      retryTimer ??= Timer(remaining, () => setState(() => retryTimer = null));
-    }
-    final canRefresh = current && widget.canRead && !limited;
-    Future<void> refresh() => VisibleRefresh.manual(context);
-    final rateLimit = limited
-        ? 'Rate limited. Try again at ${_localStamp(widget.client.now().add(remaining))}.'
-        : null;
-    return Scaffold(
-      resizeToAvoidBottomInset: false,
-      appBar: AppBar(
-        title: Text(widget.title),
-        actions: [
-          IconButton(
-            key: ValueKey(widget.refreshKey),
-            tooltip: widget.refreshTooltip,
-            icon: const Icon(Icons.refresh),
-            onPressed: canRefresh ? refresh : null,
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: Align(
-          alignment: Alignment.topCenter,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 640),
-            child: RefreshIndicator(
-              onRefresh: refresh,
-              semanticsLabel: widget.refreshTooltip,
-              notificationPredicate: (notification) =>
-                  canRefresh &&
-                  defaultScrollNotificationPredicate(notification),
-              child: widget.body(
-                context,
-                canRefresh ? refresh : null,
-                rateLimit,
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }

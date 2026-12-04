@@ -73,7 +73,10 @@ void main() {
         for (final size in [const Size(400, 800), const Size(800, 400)]) {
           t.view.physicalSize = size;
           await t.pumpAndSettle();
-          await t.ensureVisible(find.byKey(const ValueKey('count-attention')));
+          await t.scrollUntilVisible(
+            find.byKey(const ValueKey('count-attention')),
+            180,
+          );
           await t.pumpAndSettle();
           expect(t.takeException(), isNull);
           expect(
