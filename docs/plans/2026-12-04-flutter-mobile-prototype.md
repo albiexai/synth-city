@@ -22,6 +22,10 @@ Implement a typed `FactoryClient` with an injectable transport; its public inter
 
 **Acceptance:** Install the debug app on an Android emulator and display actual counts from the disposable controller. After a successful load, test both a disconnect and a `503` during an upgrade: keep the previous counts and last successful refresh time, marked stale. With no successful load, show “unavailable,” not zero items. A recording transport confirms the default source sends no credential. In a separate test, inject a source returning a synthetic credential and select a plain-HTTP non-loopback origin: the client must refuse and the transport must observe **zero requests**.
 
+**Sign-in boundary (R1):** The prototype targets disposable factories without sign-in configured. A factory with sign-in configured requires authentication even for reads. From PR 1, a `401` on **any read** shows the **“Sign-in required”** screen instead of an unavailable, empty or stale view. Suspend automatic retries and polling for that origin while sign-in is required. Switching controller origins clears the previous origin's observations; sign-in itself remains deferred.
+
+**Transport test:** Load counts successfully from one disposable origin, then switch to a second origin whose read returns `401`. Assert that the screen state is “Sign-in required,” with neither zero counts nor data from the first origin. Advance the refresh clock and verify that the transport received exactly one request to the second origin.
+
 ### 2. Work list and item detail
 
 Tapping an Overview count opens the matching team/category filter. Use `GET /api/v1/factory/work-items` and `GET /api/v1/factory/work-items/{item_id}`. Treat pagination cursors as opaque and discard them when filters change. Use controller-provided issue number, title, owner and state where reported; do not derive workflow state on the phone.
