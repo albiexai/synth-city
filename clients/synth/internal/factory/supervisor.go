@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"time"
 )
 
@@ -26,14 +25,10 @@ func (c *Client) Supervisor(ctx context.Context, teamID int64) (SupervisorObserv
 	if teamID <= 0 {
 		return o, errors.New("select a team to observe its Supervisor")
 	}
-	token := os.Getenv("SYNTH_CITY_OPERATOR_TOKEN")
-	if token == "" {
-		return o, ErrSupervisorAuth
-	}
-	raw, err := c.getWithOperatorToken(ctx, fmt.Sprintf("/api/v1/agent-teams/presets/%d/supervisor", teamID), nil, token)
+	raw, err := c.getJSON(ctx, fmt.Sprintf("/api/v1/agent-teams/presets/%d/supervisor", teamID), nil, true)
 	if err != nil {
 		var he *HTTPError
-		if errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden) {
+		if errors.Is(err, errNoCredential) || errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden) {
 			return o, ErrSupervisorAuth
 		}
 		return o, err
