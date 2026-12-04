@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'blue_hour.dart';
 import 'factory_client.dart';
 import 'visible_refresh.dart';
 
@@ -75,6 +76,8 @@ class TeamsScreen extends StatelessWidget {
               key: const ValueKey('team-all'),
               title: const Text('All teams'),
               selected: selectedTeamId == null,
+              selectedTileColor: BlueHourRoles.of(context).accent,
+              selectedColor: BlueHourRoles.of(context).onAccent,
               trailing: selectedTeamId == null ? const Icon(Icons.check) : null,
               onTap: () => Navigator.pop(context, const TeamSelection(null)),
             ),
@@ -86,7 +89,7 @@ class TeamsScreen extends StatelessWidget {
         if (teams != null)
           SliverList.builder(
             itemCount: teams.length,
-            itemBuilder: (_, index) {
+            itemBuilder: (context, index) {
               final team = teams[index];
               final selected = pickTeam && selectedTeamId == team.id;
               return ListTile(
@@ -95,6 +98,8 @@ class TeamsScreen extends StatelessWidget {
                 title: Text(team.name),
                 subtitle: Text('Team #${team.id}'),
                 selected: selected,
+                selectedTileColor: BlueHourRoles.of(context).accent,
+                selectedColor: BlueHourRoles.of(context).onAccent,
                 trailing: !pickTeam
                     ? const Icon(Icons.chevron_right)
                     : selected
@@ -358,6 +363,16 @@ class _SupervisorDetails extends StatelessWidget {
       'absent' => 'Missed check-in',
       _ => 'Unknown Supervisor state',
     };
+    final theme = Theme.of(context);
+    final roles = BlueHourRoles.of(context);
+    final (fill, ink) = switch (o.status) {
+      'healthy' => (roles.success, roles.onSuccess),
+      'late' || 'absent' => (roles.warning, roles.onWarning),
+      _ => (
+        theme.colorScheme.surfaceContainerHighest,
+        theme.colorScheme.onSurfaceVariant,
+      ),
+    };
     return _Inset(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -374,7 +389,16 @@ class _SupervisorDetails extends StatelessWidget {
                   'Supervisor health',
                   style: Theme.of(context).textTheme.labelLarge,
                 ),
-                Text(status, style: Theme.of(context).textTheme.titleLarge),
+                Badge(
+                  backgroundColor: fill,
+                  textColor: ink,
+                  textStyle: theme.textTheme.titleMedium,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  label: Text(status),
+                ),
                 if (o.overdue) const Text('Supervisor check-in overdue'),
               ],
             ),

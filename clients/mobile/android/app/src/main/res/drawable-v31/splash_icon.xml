@@ -1,0 +1,8 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Android scales an icon without a plate into a 288dp canvas. -->
+    <item>
+        <shape><size android:width="288dp" android:height="288dp" /><solid android:color="@android:color/transparent" /></shape>
+    </item>
+    <item android:width="96dp" android:height="96dp" android:gravity="center"
+        android:drawable="@drawable/synth_city_mark" />
+</layer-list>

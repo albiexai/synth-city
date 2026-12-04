@@ -65,27 +65,33 @@ void main() {
       addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
       final transport = _Transport()..replies.add(() => counts(5));
       await open(t, transport);
-      for (final size in [const Size(400, 800), const Size(800, 400)]) {
-        t.view.physicalSize = size;
+      addTearDown(t.platformDispatcher.clearPlatformBrightnessTestValue);
+      for (final mode in Brightness.values) {
+        t.platformDispatcher.platformBrightnessTestValue = mode;
         await t.pumpAndSettle();
-        await t.ensureVisible(find.byKey(const ValueKey('count-attention')));
-        await t.pumpAndSettle();
-        expect(t.takeException(), isNull);
-        expect(
-          find.bySemanticsLabel(RegExp(r'Needs attention[\s\S]*5')),
-          findsOneWidget,
-        );
-        await expectLater(t, meetsGuideline(labeledTapTargetGuideline));
-        // A scrolled viewport clips partial rows at its edges. Measure the
-        // complete targets, not the visible sliver of a neighbouring row.
-        for (final target in [
-          ...t.widgetList<ListTile>(find.byType(ListTile)),
-          ...t.widgetList<IconButton>(find.byType(IconButton)),
-        ]) {
-          final box = t.getSize(find.byWidget(target));
-          expect(box.shortestSide, greaterThanOrEqualTo(48));
+        expect(Theme.of(t.element(find.byType(Scaffold))).brightness, mode);
+        for (final size in [const Size(400, 800), const Size(800, 400)]) {
+          t.view.physicalSize = size;
+          await t.pumpAndSettle();
+          await t.ensureVisible(find.byKey(const ValueKey('count-attention')));
+          await t.pumpAndSettle();
+          expect(t.takeException(), isNull);
+          expect(
+            find.bySemanticsLabel(RegExp(r'Needs attention[\s\S]*5')),
+            findsOneWidget,
+          );
+          await expectLater(t, meetsGuideline(labeledTapTargetGuideline));
+          // A scrolled viewport clips partial rows at its edges. Measure the
+          // complete targets, not the visible sliver of a neighbouring row.
+          for (final target in [
+            ...t.widgetList<ListTile>(find.byType(ListTile)),
+            ...t.widgetList<IconButton>(find.byType(IconButton)),
+          ]) {
+            final box = t.getSize(find.byWidget(target));
+            expect(box.shortestSide, greaterThanOrEqualTo(48));
+          }
+          await expectLater(t, meetsGuideline(textContrastGuideline));
         }
-        await expectLater(t, meetsGuideline(textContrastGuideline));
       }
       expect(transport.visits, hasLength(1));
     },

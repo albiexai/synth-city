@@ -4,6 +4,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/teams_screen.dart';
 
@@ -70,10 +71,12 @@ Future<void> _open(
   ValueChanged<TeamSelection?>? onPicked,
   VoidCallback? onAuth,
   double textScale = 1,
+  ThemeData? theme,
 }) async {
   final client = FactoryClient(transport: wire, now: t.binding.clock.now);
   await t.pumpWidget(
     MaterialApp(
+      theme: theme,
       builder: (context, child) => MediaQuery(
         data: MediaQuery.of(
           context,
@@ -137,6 +140,56 @@ String _expectedLocal(String instant) {
 }
 
 void main() {
+  for (final brightness in Brightness.values) {
+    testWidgets('Supervisor health stays explicit in $brightness', (t) async {
+      final wire = _Wire()
+        ..replies.addAll([
+          _roster,
+          _summary(1, _observation()),
+          _summary(1, _observation(status: 'late')),
+          _summary(
+            1,
+            _observation(
+              status: 'absent',
+              attention: 'Supervisor check-in overdue',
+            ),
+          ),
+          _summary(1, _observation(status: 'unrecognised')),
+          _summary(1, {'status': 'none'}),
+        ]);
+      final theme = blueHourTheme(brightness);
+      await _open(t, wire, theme: theme);
+      await _detail(t, 1);
+      final roles = BlueHourRoles.of(t.element(_key('team-detail')));
+      final neutral = theme.colorScheme.surfaceContainerHighest;
+      final onNeutral = theme.colorScheme.onSurfaceVariant;
+      for (final (label, fill, ink) in [
+        ('Check-in: Healthy', roles.success, roles.onSuccess),
+        ('Check-in: Late', roles.warning, roles.onWarning),
+        ('Missed check-in', roles.warning, roles.onWarning),
+        ('Unknown Supervisor state', neutral, onNeutral),
+        ('No Supervisor bound', neutral, onNeutral),
+      ]) {
+        if (label != 'Check-in: Healthy') {
+          await _refresh(t, 'team-detail-refresh');
+        }
+        final badge = t.widget<Badge>(find.widgetWithText(Badge, label));
+        expect((badge.backgroundColor, badge.textColor), (fill, ink));
+        final overdue = label == 'Missed check-in';
+        expect(
+          find.text('Supervisor check-in overdue'),
+          overdue ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.semantics.byLabel(
+            'Supervisor health: $label${overdue ? '\nSupervisor check-in overdue' : ''}',
+          ),
+          findsOne,
+        );
+      }
+    });
+  }
+
   testWidgets(
     'a picker distinguishes all teams, one team and cancellation without reading summaries',
     (t) async {
@@ -149,7 +202,18 @@ void main() {
         selectedTeamId: 2,
         onPicked: choices.add,
       );
-      expect(t.widget<ListTile>(_key('team-2')).selected, isTrue);
+      final selected = _key('team-2');
+      final tile = t.widget<ListTile>(selected);
+      final roles = BlueHourRoles.of(t.element(selected));
+      expect(tile.selected, isTrue);
+      expect(
+        (tile.selectedTileColor, tile.selectedColor),
+        (roles.accent, roles.onAccent),
+      );
+      expect(
+        find.descendant(of: selected, matching: find.byIcon(Icons.check)),
+        findsOneWidget,
+      );
       await t.tap(_key('team-all'));
       await t.pumpAndSettle();
       expect(choices.single, isNotNull);

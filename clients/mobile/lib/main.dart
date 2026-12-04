@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'blue_hour.dart';
 import 'factory_client.dart';
 import 'overview_controller.dart';
 import 'teams_screen.dart';
@@ -68,20 +69,14 @@ class _SynthMobileState extends State<SynthMobile> {
     super.dispose();
   }
 
-  ThemeData theme(Brightness brightness) => ThemeData(
-    colorScheme: ColorScheme.fromSeed(
-      seedColor: const Color(0xff208549),
-      brightness: brightness,
-    ),
-  );
-
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Synth City',
     navigatorKey: navigator,
     debugShowCheckedModeBanner: false,
-    theme: theme(Brightness.light),
-    darkTheme: theme(Brightness.dark),
+    theme: blueHourTheme(Brightness.light),
+    darkTheme: blueHourTheme(Brightness.dark),
+    themeMode: ThemeMode.system,
     home: _OverviewScreen(
       controller: controller,
       openWork: _openWork,
@@ -251,6 +246,7 @@ class _ReadStatus extends StatelessWidget {
     final stale = controller.status == OverviewStatus.stale;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final roles = BlueHourRoles.of(context);
     final observed = controller.observation!.generatedAt;
     final age = controller.now().difference(observed);
     final String ageLabel;
@@ -267,16 +263,14 @@ class _ReadStatus extends StatelessWidget {
     }
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: stale ? colors.errorContainer : colors.secondaryContainer,
+        color: stale ? colors.errorContainer : roles.accent,
         borderRadius: BorderRadius.circular(12),
       ),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: DefaultTextStyle(
           style: theme.textTheme.bodyMedium!.copyWith(
-            color: stale
-                ? colors.onErrorContainer
-                : colors.onSecondaryContainer,
+            color: stale ? colors.onErrorContainer : roles.onAccent,
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -309,7 +303,7 @@ class _Counts extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final type = Theme.of(context).textTheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -317,7 +311,7 @@ class _Counts extends StatelessWidget {
           contentPadding: EdgeInsets.zero,
           title: Text(
             'Work items · ${counts['total']}',
-            style: theme.textTheme.titleLarge,
+            style: type.titleLarge,
           ),
           trailing: const Icon(Icons.chevron_right),
           onTap: () => openWork('all'),
@@ -333,16 +327,7 @@ class _Counts extends StatelessWidget {
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  '${counts[entry.key]}',
-                  key: ValueKey('count-${entry.key}'),
-                  style: theme.textTheme.titleMedium!.copyWith(
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: entry.key == 'attention' && counts[entry.key]! > 0
-                        ? theme.colorScheme.error
-                        : null,
-                  ),
-                ),
+                _CategoryCount(category: entry.key, count: counts[entry.key]!),
                 const SizedBox(width: 8),
                 const Icon(Icons.chevron_right),
               ],
@@ -351,6 +336,36 @@ class _Counts extends StatelessWidget {
           ),
         ],
       ],
+    );
+  }
+}
+
+class _CategoryCount extends StatelessWidget {
+  const _CategoryCount({required this.category, required this.count});
+
+  final String category;
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final roles = BlueHourRoles.of(context);
+    final status = count > 0 ? roles.workCategory(category) : null;
+    return Container(
+      constraints: const BoxConstraints(minWidth: 32),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: status?.fill ?? roles.accent,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        '$count',
+        key: ValueKey('count-$category'),
+        textAlign: TextAlign.center,
+        style: Theme.of(context).textTheme.titleMedium!.copyWith(
+          fontFeatures: const [FontFeature.tabularFigures()],
+          color: status?.ink ?? roles.onAccent,
+        ),
+      ),
     );
   }
 }
