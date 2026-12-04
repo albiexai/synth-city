@@ -1,0 +1,355 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import 'factory_client.dart';
+import 'overview_controller.dart';
+
+void main() => runApp(const SynthMobile());
+
+class SynthMobile extends StatefulWidget {
+  const SynthMobile({super.key, this.client});
+
+  final FactoryClient? client;
+
+  @override
+  State<SynthMobile> createState() => _SynthMobileState();
+}
+
+class _SynthMobileState extends State<SynthMobile> {
+  late final OverviewController controller;
+
+  @override
+  void initState() {
+    super.initState();
+    controller = OverviewController(
+      widget.client ?? FactoryClient(),
+      Uri.parse('http://127.0.0.1:18765'),
+    );
+    unawaited(controller.refresh());
+  }
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  ThemeData theme(Brightness brightness) => ThemeData(
+    colorScheme: ColorScheme.fromSeed(
+      seedColor: const Color(0xff208549),
+      brightness: brightness,
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    title: 'Synth City',
+    debugShowCheckedModeBanner: false,
+    theme: theme(Brightness.light),
+    darkTheme: theme(Brightness.dark),
+    home: _OverviewScreen(controller: controller),
+  );
+}
+
+class _OverviewScreen extends StatelessWidget {
+  const _OverviewScreen({required this.controller});
+
+  final OverviewController controller;
+
+  Future<void> changeController(BuildContext context) async {
+    final origin = await showDialog<Uri>(
+      context: context,
+      builder: (_) => _OriginDialog(current: controller.origin),
+    );
+    if (origin != null && context.mounted)
+      await controller.selectOrigin(origin);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final type = Theme.of(context).textTheme;
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final observation = controller.observation;
+        return Scaffold(
+          appBar: AppBar(
+            title: const Text('Synth City'),
+            actions: [
+              IconButton(
+                tooltip: 'Change controller',
+                icon: const Icon(Icons.dns_outlined),
+                onPressed: () => changeController(context),
+              ),
+              IconButton(
+                tooltip: 'Refresh overview',
+                icon: const Icon(Icons.refresh),
+                onPressed: controller.canRefresh ? controller.refresh : null,
+              ),
+            ],
+          ),
+          body: SafeArea(
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 640),
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+                  children: [
+                    Text('Factory overview', style: type.headlineMedium),
+                    const SizedBox(height: 4),
+                    Text(controller.origin.toString(), style: type.bodyMedium),
+                    const SizedBox(height: 24),
+                    if (observation != null) ...[
+                      _ReadStatus(controller: controller),
+                      const SizedBox(height: 24),
+                      _Counts(counts: observation.counts),
+                    ] else if (controller.status == OverviewStatus.loading)
+                      const LinearProgressIndicator(
+                        semanticsLabel: 'Reading overview',
+                      )
+                    else if (controller.status == OverviewStatus.signInRequired)
+                      const _Message(
+                        title: 'Sign-in required',
+                        message:
+                            'This controller requires authentication. Choose a disposable controller without sign-in to use this prototype.',
+                      )
+                    else
+                      const _Message(
+                        title: 'Overview unavailable',
+                        message:
+                            'No observation has been received. Check the controller address and connection, then refresh.',
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _Message extends StatelessWidget {
+  const _Message({required this.title, required this.message});
+  final String title;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: true,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(title, style: Theme.of(context).textTheme.titleLarge),
+        const SizedBox(height: 8),
+        Text(message, style: Theme.of(context).textTheme.bodyLarge),
+      ],
+    ),
+  );
+}
+
+String _localStamp(DateTime time) =>
+    time.toLocal().toIso8601String().split('.').first.replaceFirst('T', ' ');
+
+class _ReadStatus extends StatefulWidget {
+  const _ReadStatus({required this.controller});
+  final OverviewController controller;
+
+  @override
+  State<_ReadStatus> createState() => _ReadStatusState();
+}
+
+class _ReadStatusState extends State<_ReadStatus> {
+  // Update the age label locally, never the network observation.
+  late final Timer clock;
+  @override
+  void initState() {
+    super.initState();
+    clock = Timer.periodic(const Duration(minutes: 1), (_) => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    clock.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final stale = controller.status == OverviewStatus.stale;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final observed = controller.observation!.generatedAt;
+    final age = DateTime.now().difference(observed);
+    final String ageLabel;
+    if (age.inMinutes < 0) {
+      ageLabel = 'Controller time is ahead';
+    } else if (age.inMinutes == 0) {
+      ageLabel = 'Observed less than a minute ago';
+    } else if (age.inHours == 0) {
+      ageLabel = 'Observed ${age.inMinutes} min ago';
+    } else if (age.inDays == 0) {
+      ageLabel = 'Observed ${age.inHours} h ago';
+    } else {
+      ageLabel = 'Observed ${age.inDays} d ago';
+    }
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: stale ? colors.errorContainer : colors.secondaryContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: DefaultTextStyle(
+          style: theme.textTheme.bodyMedium!.copyWith(
+            color: stale
+                ? colors.onErrorContainer
+                : colors.onSecondaryContainer,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  stale ? 'Stale · refresh failed' : ageLabel,
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+              if (stale) Text(ageLabel),
+              const SizedBox(height: 4),
+              Text(
+                'Last successful read: ${_localStamp(controller.lastRead!)} (local)',
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Counts extends StatelessWidget {
+  const _Counts({required this.counts});
+  final Map<String, int> counts;
+
+  static const labels = {
+    'attention': 'Needs attention',
+    'queued': 'Queued',
+    'active': 'Active',
+    'review': 'In review',
+    'split': 'Split',
+    'waiting': 'Waiting',
+    'finished': 'Finished',
+    'unknown': 'Unknown',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          'Work items · ${counts['total']}',
+          style: theme.textTheme.titleLarge,
+        ),
+        const SizedBox(height: 10),
+        for (final entry in labels.entries) ...[
+          const Divider(height: 1),
+          MergeSemantics(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(entry.value, style: theme.textTheme.bodyLarge),
+                  ),
+                  const SizedBox(width: 12),
+                  Text(
+                    '${counts[entry.key]}',
+                    key: ValueKey('count-${entry.key}'),
+                    style: theme.textTheme.titleMedium!.copyWith(
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                      color: entry.key == 'attention' && counts[entry.key]! > 0
+                          ? theme.colorScheme.error
+                          : null,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _OriginDialog extends StatefulWidget {
+  const _OriginDialog({required this.current});
+  final Uri current;
+  @override
+  State<_OriginDialog> createState() => _OriginDialogState();
+}
+
+class _OriginDialogState extends State<_OriginDialog> {
+  late final input = TextEditingController(text: widget.current.toString());
+  String? error;
+
+  @override
+  void dispose() {
+    input.dispose();
+    super.dispose();
+  }
+
+  void submit() {
+    try {
+      final origin = FactoryClient.parseOrigin(input.text.trim());
+      Navigator.pop(context, origin);
+    } on FormatException {
+      setState(
+        () => error =
+            'Enter a controller origin only, without credentials, path, query or fragment.',
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
+    title: const Text('Change controller'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text(
+          'Use a disposable controller. HTTP is for the debug emulator loopback only.',
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: input,
+          keyboardType: TextInputType.url,
+          autocorrect: false,
+          enableSuggestions: false,
+          onSubmitted: (_) => submit(),
+          decoration: InputDecoration(
+            labelText: 'Controller origin',
+            errorText: error,
+            errorMaxLines: 5,
+          ),
+        ),
+      ],
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(onPressed: submit, child: const Text('Connect')),
+    ],
+  );
+}
