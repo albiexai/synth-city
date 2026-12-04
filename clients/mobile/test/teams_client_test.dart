@@ -208,7 +208,15 @@ void main() {
       for (final bad in [
         'Private',
         {},
-        {...bound, 'status': 'offline'},
+        {...bound, 'status': 12},
+        {...bound, 'attention': true},
+        {...bound, 'status': 'offline', 'actor_id': 7},
+        {
+          ...bound,
+          'status': 'healthy',
+          'attention': 'new alert',
+          'checked_at': null,
+        },
         {...bound, 'status': 'none'},
         {'status': 'none', 'note': 'Not associated with a binding'},
         {...bound, 'actor_id': 0},

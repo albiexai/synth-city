@@ -86,7 +86,6 @@ final class SupervisorObservation {
     final note = _expect<String?>(data['note']);
     final attention = _expect<String?>(data['attention']);
     final overdue = attention == 'Supervisor check-in overdue';
-    if (attention != null && !overdue) throw const FactoryReadException();
     // Never invent a binding, infer health from these times, or attach a
     // report to an actor the controller has not identified.
     final compatible = switch (status) {
@@ -102,17 +101,18 @@ final class SupervisorObservation {
             nextCheckAt != null &&
             (status != 'healthy' || !overdue),
       'absent' => actorId != null,
-      _ => false,
+      _ => null, // A new display state has no known status-specific invariants.
     };
-    if (!compatible) throw const FactoryReadException();
+    if (compatible == false) throw const FactoryReadException();
+    final unknown = compatible == null || (attention != null && !overdue);
     return SupervisorObservation._(
-      status: status,
+      status: unknown ? 'unknown' : status,
       actorId: actorId,
       actorName: _expect<String?>(address?['display_name']),
       checkedAt: checkedAt,
       nextCheckAt: nextCheckAt,
       note: note,
-      overdue: overdue,
+      overdue: !unknown && overdue,
     );
   }
 }

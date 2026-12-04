@@ -336,7 +336,7 @@ class _SupervisorDetails extends StatelessWidget {
       'absent' when o.checkedAt == null => 'No check-in recorded',
       'absent' when o.nextCheckAt == null => 'No next check-in reported',
       'absent' => 'Missed check-in',
-      final String other => 'Check-in: $other',
+      _ => 'Unknown Supervisor state',
     };
     return _Inset(
       child: Column(
@@ -344,16 +344,17 @@ class _SupervisorDetails extends StatelessWidget {
         children: [
           Text(status, style: Theme.of(context).textTheme.titleLarge),
           if (o.overdue) const Text('Supervisor check-in overdue'),
-          if (o.status != 'none') ...[
+          if (o.actorId != null) ...[
             _Field(
               'Bound actor',
               _reportedText(o.actorName, 'Name not reported'),
             ),
-            if (o.actorId != null) Text('Actor #${o.actorId}'),
+            Text('Actor #${o.actorId}'),
             _Field('Last check-in', _reportedTime(o.checkedAt)),
             _Field('Next check due', _reportedTime(o.nextCheckAt)),
-            _Field('Last report', _reportedText(o.note, 'No report provided')),
           ],
+          if (o.status != 'none')
+            _Field('Last report', _reportedText(o.note, 'No report provided')),
         ],
       ),
     );

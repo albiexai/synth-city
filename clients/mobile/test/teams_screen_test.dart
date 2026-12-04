@@ -254,6 +254,29 @@ void main() {
     },
   );
 
+  for (final (field, value) in [
+    ('status', 'delegated'),
+    ('attention', 'follow-up requested'),
+  ]) {
+    testWidgets('unknown $field keeps team details and the literal report', (
+      t,
+    ) async {
+      final wire = _Wire()
+        ..replies.addAll([
+          _roster,
+          _summary(1, {..._observation(), field: value}),
+        ]);
+      await _open(t, wire);
+      await _detail(t, 1);
+      expect(find.text('Unknown Supervisor state'), findsOneWidget);
+      expect(t.widget<Text>(_key('team-detail-name')).data, _teamName);
+      expect(find.text(_actor), findsOneWidget);
+      expect(t.widget<Text>(find.text(_report)).data, _report);
+      expect(find.text('Team summary unavailable'), findsNothing);
+      expect(find.text('Check-in: Healthy'), findsNothing);
+    });
+  }
+
   testWidgets(
     'missing, unbound, never checked, missing due time and missed are distinct',
     (t) async {
