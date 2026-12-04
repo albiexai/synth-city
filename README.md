@@ -92,7 +92,11 @@ Harness pages for each supported agent; the Claude Code and Codex settings edito
 
 ## What's new
 
-Version 4.2 makes the factory explain itself: it reports stuck work and automatic merges that didn't run, records effort limits, and gives the Leader standard recovery actions. See the [changelog](CHANGELOG.md).
+Version 4.4.2 makes the campaign retrospective much more complete, gives the Overview a summary-first layout, lowers server load from many clients, and cuts the backend test suite by a third. See the [changelog](CHANGELOG.md).
+
+## Roadmap
+
+Next is a factory that a small group of developers can share: users and roles, sign-in with GitHub, and team owners (4.5); one GitHub identity per team and Supervisors that act for their user (4.6); and an installer for a shared factory (5.0). See the [roadmap](ROADMAP.md).
 
 ## Screenshots
 
