@@ -25,11 +25,15 @@ flutter run -d "$EMULATOR"
 
 The default address is `http://127.0.0.1:18765`. The reverse mapping lets the app use its own loopback; **do not** expose the controller on your LAN or broaden Android's cleartext policy. Debug HTTP is limited to `127.0.0.1`. For any other host use HTTPS with a trusted certificate. Tap **Change controller** to switch origins for this session. Switching discards the previous observation immediately.
 
-Overview loads once, then **Refresh overview** reads again. Counts and controller observation age are separate from the local time of the last successful read. A failed refresh retains the last observation and labels it stale. With no observation, the app shows unavailable instead of zero. A `401` clears prior data and shows **Sign-in required**, with no further requests to that origin while this screen is in that state. There is no network polling in this milestone.
+Only the screen in front refreshes: on opening, then 30 seconds after its previous refresh completes. Pull down or use the labelled refresh control for an earlier read. A dialog, another screen, or putting the app in the background pauses automatic reads. Returning to a screen refreshes it once if it is due; missed intervals do not queue up.
+
+Counts and controller observation age are separate from the local time of the last successful read. A failed refresh retains the last observation and labels it stale. With no observation, the app shows unavailable instead of zero. A `401` clears prior data and shows **Sign-in required**, with no automatic or manual retries while sign-in is required.
 
 Tap an Overview count for the matching **Work items** list. Filter by category or pick a team by name; **All teams** clears the team filter. The picker reads the roster, not the teams’ summaries. If a team disappeared after the roster was read, the list says **No team with that ID**. Back from an item preserves the list’s filter and scroll position.
 
-Open **Teams** from the Overview toolbar, then select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint. Refreshing does not force the controller to recompute the summary. Status and check-in times come from the controller; times are displayed in the device’s local timezone. A missing observation is not the same as an explicit unbound Supervisor. If a refresh fails, the last observation for that team is marked stale, not missed. A `429` pauses requests to that origin until its retry deadline, including manual refreshes. A `401` on any read returns to **Sign-in required**.
+Open **Teams** from the Overview toolbar, then select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint. Refreshing does not force the controller to recompute the summary. Status and check-in times come from the controller; times are displayed in the device’s local timezone. A missing observation is not the same as an explicit unbound Supervisor. If a refresh fails, the last observation for that team is marked stale, not missed.
+
+A `429` pauses reads across **all** screens for that factory, including manual refresh. The app waits for `Retry-After` (one minute if missing or invalid), up to one hour per refusal. Only the visible screen retries. Other factories have independent waits.
 
 ## Verify
 

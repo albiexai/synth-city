@@ -1,10 +1,9 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import 'factory_client.dart';
 import 'overview_controller.dart';
 import 'teams_screen.dart';
+import 'visible_refresh.dart';
 import 'work_screens.dart';
 
 void main() => runApp(const SynthMobile());
@@ -29,7 +28,6 @@ class _SynthMobileState extends State<SynthMobile> {
     client = widget.client ?? FactoryClient();
     controller = OverviewController(client, Uri.parse('http://127.0.0.1:18765'))
       ..addListener(_onObservation);
-    unawaited(controller.refresh());
   }
 
   void _onObservation() {
@@ -108,8 +106,7 @@ class _OverviewScreen extends StatelessWidget {
       context: context,
       builder: (_) => _OriginDialog(current: controller.origin),
     );
-    if (origin != null && context.mounted)
-      await controller.selectOrigin(origin);
+    if (origin != null && context.mounted) controller.selectOrigin(origin);
   }
 
   @override
@@ -119,62 +116,100 @@ class _OverviewScreen extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         final observation = controller.observation;
-        return Scaffold(
-          appBar: AppBar(
-            title: const Text('Synth City'),
-            actions: [
-              IconButton(
-                tooltip: 'Teams',
-                icon: const Icon(Icons.groups_outlined),
-                onPressed: controller.status == OverviewStatus.signInRequired
-                    ? null
-                    : openTeams,
+        final signInRequired =
+            controller.status == OverviewStatus.signInRequired;
+        final wait = controller.retryIn();
+        return VisibleRefresh(
+          key: ValueKey(controller.origin),
+          scope: controller.refreshScope,
+          enabled: !signInRequired,
+          now: controller.now,
+          retryIn: controller.retryIn,
+          onRefresh: controller.refresh,
+          child: Builder(
+            builder: (context) => Scaffold(
+              appBar: AppBar(
+                title: const Text('Synth City'),
+                actions: [
+                  IconButton(
+                    tooltip: 'Teams',
+                    icon: const Icon(Icons.groups_outlined),
+                    onPressed:
+                        controller.status == OverviewStatus.signInRequired
+                        ? null
+                        : openTeams,
+                  ),
+                  IconButton(
+                    tooltip: 'Change controller',
+                    icon: const Icon(Icons.dns_outlined),
+                    onPressed: () => changeController(context),
+                  ),
+                  IconButton(
+                    tooltip: 'Refresh overview',
+                    icon: const Icon(Icons.refresh),
+                    onPressed: controller.canRefresh && wait == Duration.zero
+                        ? () => VisibleRefresh.manual(context)
+                        : null,
+                  ),
+                ],
               ),
-              IconButton(
-                tooltip: 'Change controller',
-                icon: const Icon(Icons.dns_outlined),
-                onPressed: () => changeController(context),
-              ),
-              IconButton(
-                tooltip: 'Refresh overview',
-                icon: const Icon(Icons.refresh),
-                onPressed: controller.canRefresh ? controller.refresh : null,
-              ),
-            ],
-          ),
-          body: SafeArea(
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 640),
-                child: ListView(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
-                  children: [
-                    Text('Factory overview', style: type.headlineMedium),
-                    const SizedBox(height: 4),
-                    Text(controller.origin.toString(), style: type.bodyMedium),
-                    const SizedBox(height: 24),
-                    if (observation != null) ...[
-                      _ReadStatus(controller: controller),
-                      const SizedBox(height: 24),
-                      _Counts(counts: observation.counts, openWork: openWork),
-                    ] else if (controller.status == OverviewStatus.loading)
-                      const LinearProgressIndicator(
-                        semanticsLabel: 'Reading overview',
-                      )
-                    else if (controller.status == OverviewStatus.signInRequired)
-                      const _Message(
-                        title: 'Sign-in required',
-                        message:
-                            'This controller requires authentication. Choose a disposable controller without sign-in to use this prototype.',
-                      )
-                    else
-                      const _Message(
-                        title: 'Overview unavailable',
-                        message:
-                            'No observation has been received. Check the controller address and connection, then refresh.',
+              body: SafeArea(
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 640),
+                    child: RefreshIndicator(
+                      onRefresh: () => VisibleRefresh.manual(context),
+                      child: ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+                        children: [
+                          Semantics(
+                            header: true,
+                            child: Text(
+                              'Factory overview',
+                              style: type.headlineMedium,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            controller.origin.toString(),
+                            style: type.bodyMedium,
+                          ),
+                          const SizedBox(height: 24),
+                          if (wait > Duration.zero && !signInRequired)
+                            Text(
+                              'Rate limited · retry after ${_localStamp(controller.now().add(wait))} (local)',
+                            ),
+                          if (observation != null) ...[
+                            _ReadStatus(controller: controller),
+                            const SizedBox(height: 24),
+                            _Counts(
+                              counts: observation.counts,
+                              openWork: openWork,
+                            ),
+                          ] else if (controller.status ==
+                              OverviewStatus.loading)
+                            const LinearProgressIndicator(
+                              semanticsLabel: 'Reading overview',
+                            )
+                          else if (controller.status ==
+                              OverviewStatus.signInRequired)
+                            const _Message(
+                              title: 'Sign-in required',
+                              message:
+                                  'This controller requires authentication. Choose a disposable controller without sign-in to use this prototype.',
+                            )
+                          else
+                            const _Message(
+                              title: 'Overview unavailable',
+                              message:
+                                  'No observation has been received. Check the controller address and connection, then refresh.',
+                            ),
+                        ],
                       ),
-                  ],
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -207,37 +242,17 @@ class _Message extends StatelessWidget {
 String _localStamp(DateTime time) =>
     time.toLocal().toIso8601String().split('.').first.replaceFirst('T', ' ');
 
-class _ReadStatus extends StatefulWidget {
+class _ReadStatus extends StatelessWidget {
   const _ReadStatus({required this.controller});
   final OverviewController controller;
 
   @override
-  State<_ReadStatus> createState() => _ReadStatusState();
-}
-
-class _ReadStatusState extends State<_ReadStatus> {
-  // Update the age label locally, never the network observation.
-  late final Timer clock;
-  @override
-  void initState() {
-    super.initState();
-    clock = Timer.periodic(const Duration(minutes: 1), (_) => setState(() {}));
-  }
-
-  @override
-  void dispose() {
-    clock.cancel();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final controller = widget.controller;
     final stale = controller.status == OverviewStatus.stale;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final observed = controller.observation!.generatedAt;
-    final age = DateTime.now().difference(observed);
+    final age = controller.now().difference(observed);
     final String ageLabel;
     if (age.inMinutes < 0) {
       ageLabel = 'Controller time is ahead';
@@ -267,7 +282,7 @@ class _ReadStatusState extends State<_ReadStatus> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Semantics(
-                liveRegion: true,
+                liveRegion: stale,
                 child: Text(
                   stale ? 'Stale · refresh failed' : ageLabel,
                   style: const TextStyle(fontWeight: FontWeight.bold),

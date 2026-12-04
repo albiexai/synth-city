@@ -62,10 +62,11 @@ void main() {
       await retry;
       expect(controller.lastRead, firstSuccess);
       expect(controller.observation, same(cached));
-      final switching = controller.selectOrigin(Uri.https('two.invalid'));
+      controller.selectOrigin(Uri.https('two.invalid'));
       expect(controller.status, OverviewStatus.loading);
       expect(controller.observation, isNull);
       expect(controller.lastRead, isNull);
+      final switching = controller.refresh();
       await reply(401);
       await switching;
       expect(controller.status, OverviewStatus.signInRequired);
