@@ -1,0 +1,15 @@
+.dart_tool/
+.flutter-plugins-dependencies
+.idea/
+*.iml
+build/
+coverage/
+android/.gradle/
+android/.kotlin/
+android/app/.cxx/
+android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+android/local.properties
+# Flutter recreates these launcher files from its pinned Gradle wrapper template.
+android/gradlew
+android/gradlew.bat
+android/gradle/wrapper/gradle-wrapper.jar
