@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'blue_hour.dart';
 import 'factory_client.dart';
 import 'teams_screen.dart';
 import 'visible_refresh.dart';
@@ -126,6 +127,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
   );
 
   Widget _filters() {
+    final roles = BlueHourRoles.of(context);
     final category = workCategoryLabels[work.category]!;
     final team = work.teamId == null
         ? 'All teams'
@@ -138,10 +140,22 @@ class _WorkListScreenState extends State<WorkListScreen> {
           MenuAnchor(
             menuChildren: [
               for (final entry in workCategoryLabels.entries)
-                MenuItemButton(
-                  key: ValueKey('work-category-${entry.key}'),
-                  onPressed: () => selectFilter(entry.key, work.teamId),
-                  child: Text(entry.value),
+                Semantics(
+                  selected: entry.key == work.category,
+                  child: MenuItemButton(
+                    key: ValueKey('work-category-${entry.key}'),
+                    style: entry.key == work.category
+                        ? MenuItemButton.styleFrom(
+                            backgroundColor: roles.accent,
+                            foregroundColor: roles.onAccent,
+                          )
+                        : null,
+                    trailingIcon: entry.key == work.category
+                        ? const Icon(Icons.check)
+                        : null,
+                    onPressed: () => selectFilter(entry.key, work.teamId),
+                    child: Text(entry.value),
+                  ),
                 ),
             ],
             builder: (context, menu, _) => OutlinedButton.icon(
@@ -181,7 +195,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
         ),
         SliverList.builder(
           itemCount: work.items.length,
-          itemBuilder: (_, index) {
+          itemBuilder: (context, index) {
             final item = work.items[index];
             final owner = item.owner ?? 'Not reported';
             return Column(
@@ -194,10 +208,19 @@ class _WorkListScreenState extends State<WorkListScreen> {
                     vertical: 4,
                   ),
                   title: Text(item.title),
-                  subtitle: Text(
-                    '#${item.issueNumber} · ${item.state}\nOwner: $owner',
-                    semanticsLabel:
-                        'Issue ${item.issueNumber}. State: ${item.state}. Owner: $owner',
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '#${item.issueNumber} · ${item.state}\nOwner: $owner',
+                        semanticsLabel:
+                            'Issue ${item.issueNumber}. State: ${item.state}. Owner: $owner',
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: _WorkCategory(item.category),
+                      ),
+                    ],
                   ),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => openItem(item.id),
@@ -418,6 +441,7 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
           _DetailField(
             'Category',
             workCategoryLabels[current.category] ?? current.category,
+            child: _WorkCategory(current.category),
           ),
           _DetailField('Owner', current.owner ?? 'Not reported'),
           _DetailField('Team', '${current.teamName} · ${current.teamId}'),
@@ -429,10 +453,31 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
   }
 }
 
+class _WorkCategory extends StatelessWidget {
+  const _WorkCategory(this.category);
+  final String category;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = BlueHourRoles.of(context).workCategory(category);
+    final label = workCategoryLabels[category] ?? category;
+    return Badge(
+      backgroundColor:
+          colors?.fill ?? theme.colorScheme.surfaceContainerHighest,
+      textColor: colors?.ink ?? theme.colorScheme.onSurfaceVariant,
+      textStyle: theme.textTheme.labelLarge,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      label: Text(label, semanticsLabel: 'Category: $label'),
+    );
+  }
+}
+
 class _DetailField extends StatelessWidget {
-  const _DetailField(this.label, this.value);
+  const _DetailField(this.label, this.value, {this.child});
   final String label;
   final String value;
+  final Widget? child;
 
   @override
   Widget build(BuildContext context) => Semantics(
@@ -443,7 +488,7 @@ class _DetailField extends StatelessWidget {
       children: [
         const Divider(),
         Text(label, style: Theme.of(context).textTheme.labelLarge),
-        Text(value, style: Theme.of(context).textTheme.bodyLarge),
+        child ?? Text(value, style: Theme.of(context).textTheme.bodyLarge),
         const SizedBox(height: 4),
       ],
     ),

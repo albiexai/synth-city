@@ -5,6 +5,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 import 'package:synth_mobile/work_screens.dart';
@@ -35,7 +36,13 @@ final class _Queue implements FactoryTransport {
   void close() {}
 }
 
-FactoryResponse page(Uri uri, List<int> ids, {String? next, int? total}) {
+FactoryResponse page(
+  Uri uri,
+  List<int> ids, {
+  String? next,
+  int? total,
+  Map<int, String> categories = const {},
+}) {
   final value = fixture('work-items', 'first_page');
   final template = value['items'][0] as Map<String, dynamic>;
   final team = int.tryParse(uri.queryParameters['team_id'] ?? '') ?? 1;
@@ -48,7 +55,7 @@ FactoryResponse page(Uri uri, List<int> ids, {String? next, int? total}) {
     for (final id in ids)
       {
         ...template,
-        'category': category == 'all' ? 'active' : category,
+        'category': categories[id] ?? (category == 'all' ? 'active' : category),
         'item': {
           ...template['item'] as Map,
           'id': id,
@@ -91,6 +98,77 @@ Future<void> openWork(
 }
 
 void main() {
+  for (final brightness in Brightness.values) {
+    testWidgets('Work shows each reported category in $brightness', (t) async {
+      const categories = {
+        1: 'active',
+        2: 'finished',
+        3: 'unknown',
+        4: 'attention',
+        5: 'review',
+      };
+      final detail = fixture('work-item', 'pending');
+      detail['work_item']['item']['id'] = 5;
+      detail['work_item']['category'] = 'review';
+      detail['work_item']['display_state'] = {'kind': 'waiting'};
+      final wire = _Queue()
+        ..replies.addAll([
+          (uri) => page(uri, categories.keys.toList(), categories: categories),
+          (_) => ok(detail),
+        ]);
+      final theme = blueHourTheme(brightness);
+      final client = FactoryClient(transport: wire, now: t.binding.clock.now);
+      addTearDown(client.close);
+      await t.pumpWidget(
+        MaterialApp(
+          theme: theme,
+          home: WorkListScreen(
+            client: client,
+            origin: Uri.https('controller.invalid'),
+            category: 'all',
+            onSignInRequired: () => fail('Unexpected 401'),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      final roles = BlueHourRoles.of(t.element(key('work-list')));
+      final scroll = find.descendant(
+        of: key('work-list'),
+        matching: find.byType(Scrollable),
+      );
+      for (final (id, label, fill, ink) in [
+        (1, 'Active', roles.success, roles.onSuccess),
+        (2, 'Finished', roles.success, roles.onSuccess),
+        (
+          3,
+          'Unknown',
+          theme.colorScheme.surfaceContainerHighest,
+          theme.colorScheme.onSurfaceVariant,
+        ),
+        (4, 'Needs attention', roles.warning, roles.onWarning),
+        (5, 'In review', roles.warning, roles.onWarning),
+      ]) {
+        final row = key('work-item-$id');
+        await t.scrollUntilVisible(row.hitTestable(), 100, scrollable: scroll);
+        final badge = t.widget<Badge>(
+          find.descendant(of: row, matching: find.widgetWithText(Badge, label)),
+        );
+        expect((badge.backgroundColor, badge.textColor), (fill, ink));
+        expect(find.semantics.byLabel(RegExp('Category: $label')), findsOne);
+      }
+
+      await t.tap(key('work-item-5'));
+      await t.pumpAndSettle();
+      expect(find.semantics.byLabel('State: waiting'), findsOne);
+      expect(find.semantics.byLabel('Category: In review'), findsOne);
+      final badge = t.widget<Badge>(find.widgetWithText(Badge, 'In review'));
+      expect(
+        (badge.backgroundColor, badge.textColor),
+        (roles.warning, roles.onWarning),
+      );
+    });
+  }
+
   testWidgets(
     'load more, open a disappeared item, Back preserves filter and scroll',
     (t) async {

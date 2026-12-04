@@ -2,6 +2,8 @@
 
 Android-first Flutter prototype for read-only factory work, teams and Supervisor status. Use a **disposable controller**. There is no operator key field, sign-in flow, credential storage, or write action. iOS is not configured.
 
+The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
+
 ## Run on an Android emulator
 
 Install Flutter **3.38.5**, JDK 17, the Android SDK and an Android emulator. Install the repository's backend and frontend prerequisites before starting the [isolated instance](../../frontend/e2e/README.md#the-isolated-instance).
@@ -48,3 +50,5 @@ adb -s "$EMULATOR" reverse --remove tcp:18765
 ```
 
 The runner checks that the controller reports a test instance and targets an emulator. Independent host reads provide expected counts, item details, team names and Supervisor observations for the device tests. It uses the repository’s seeded Release crew and Quiet team to exercise both bound and unbound states. Fixture and widget tests cover error paths, timing, authentication and navigation races. The path-scoped mobile workflow is independent of the product gates.
+
+If the [controller palette](../../frontend/src/index.css) changes, regenerate the mobile tokens from `clients/mobile` with `dart tool/generate_blue_hour.dart`. Run `flutter test test/blue_hour_test.dart` to check the app’s light and dark roles against the CSS; there is no runtime stylesheet or font download.

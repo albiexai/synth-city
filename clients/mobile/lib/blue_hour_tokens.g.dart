@@ -1,0 +1,53 @@
+// Generated from frontend/src/index.css. Do not edit by hand.
+// Regenerate from clients/mobile: dart tool/generate_blue_hour.dart
+part of 'blue_hour.dart';
+
+const _light = (
+  background: Color(0xfff6f4ef),
+  foreground: Color(0xff111b28),
+  card: Color(0xffffffff),
+  popover: Color(0xffffffff),
+  primary: Color(0xffb13a16),
+  primaryForeground: Color(0xffffffff),
+  secondary: Color(0xffeeebe3),
+  secondaryForeground: Color(0xff1b2737),
+  muted: Color(0xffefede6),
+  mutedForeground: Color(0xff4c5561),
+  accent: Color(0xffe7e3da),
+  accentForeground: Color(0xff111b28),
+  success: Color(0xff0a7166),
+  successForeground: Color(0xffffffff),
+  warning: Color(0xffdc8809),
+  warningForeground: Color(0xff111b28),
+  destructive: Color(0xffb81e1e),
+  destructiveForeground: Color(0xffffffff),
+  info: Color(0xff3d5a7f),
+  infoForeground: Color(0xffffffff),
+  border: Color(0xffdcd6cb),
+  ring: Color(0xffb13a16),
+);
+
+const _dark = (
+  background: Color(0xff0c1622),
+  foreground: Color(0xfff6f4ef),
+  card: Color(0xff111d2c),
+  popover: Color(0xff111d2c),
+  primary: Color(0xfff1724b),
+  primaryForeground: Color(0xff0c1622),
+  secondary: Color(0xff182535),
+  secondaryForeground: Color(0xffd1dbe5),
+  muted: Color(0xff182534),
+  mutedForeground: Color(0xff9aafc6),
+  accent: Color(0xff1e2c3e),
+  accentForeground: Color(0xfff6f4ef),
+  success: Color(0xff2bd4bd),
+  successForeground: Color(0xff0c1622),
+  warning: Color(0xfff4b434),
+  warningForeground: Color(0xff0c1622),
+  destructive: Color(0xffef6c6c),
+  destructiveForeground: Color(0xff0c1622),
+  info: Color(0xff7ba4d1),
+  infoForeground: Color(0xff0c1622),
+  border: Color(0xff243447),
+  ring: Color(0xfff1724b),
+);
