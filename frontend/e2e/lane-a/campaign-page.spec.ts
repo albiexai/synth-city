@@ -60,6 +60,15 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
 }
 const tabLink = (page: import('@playwright/test').Page, name: string) =>
   page.getByRole('navigation', { name: 'Campaign sections' }).getByRole('link', { name })
+const TAB_HEADING = { Overview: 'Size', Analysis: 'Where the time went', Details: 'Friction' } as const
+type CampaignTabName = keyof typeof TAB_HEADING
+const openTab = async (page: import('@playwright/test').Page, name: CampaignTabName) => {
+  const link = tabLink(page, name)
+  await link.click()
+  await expect(link).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('heading', { name: TAB_HEADING[name], exact: true })).toBeVisible()
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+}
 
 const EMPTY_REVIEW_STATS: SnapshotReviewStats = {
   items: 0, rounds: { '0': 0, '1': 0, '2': 0, '3+': 0 }, median_rounds: null,
@@ -662,8 +671,8 @@ for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [
   test(`@active the page fits ${width} px in the ${theme} theme, with a long selector and a long actor name`, async ({ page }) => {
     await open(page, width, theme)
     // #1571 part 5: each tab fits on its own.
-    for (const name of ['Overview', 'Analysis', 'Details']) {
-      if (name !== 'Overview') await tabLink(page, name).click()
+    for (const name of ['Overview', 'Analysis', 'Details'] as const) {
+      if (name !== 'Overview') await openTab(page, name)
       if (name === 'Analysis') await expect(page.getByRole('region', { name: 'Top bottlenecks' })).toBeVisible()
       const document_ = await page.evaluate(() => ({ s: document.documentElement.scrollWidth, c: document.documentElement.clientWidth }))
       expect(document_.s, `the document does not scroll sideways on ${name}`).toBeLessThanOrEqual(document_.c)
@@ -881,7 +890,7 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
       await page.setViewportSize({ width, height: 844 })
       await page.goto('/insights/retrospectives/41?tab=analysis')
     }
-    await tabLink(page, 'Analysis').click()
+    await openTab(page, 'Analysis')
     if (width === 1440) {
       const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
       expect(screens, 'Analysis is at most 4.1 screens').toBeLessThanOrEqual(4.1)
@@ -958,7 +967,7 @@ test('@active at 1440 px the Analysis tab is about four screens, and Show all op
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: width > 600 ? 900 : 844 })
     await page.goto('/insights/retrospectives/41?tab=analysis')
-    await tabLink(page, 'Analysis').click()
+    await openTab(page, 'Analysis')
     const summaries = page.getByText(/^Stage waits and CI share \(3\)$/)
     await expect(summaries).toHaveCount(3)
     if (width === 1440) {  // the default view: the stage waits wait behind their closed details controls
@@ -1022,11 +1031,11 @@ test('@active only the free-builder wait ranks, with at-limit time by configured
   const mainFits = () => page.locator('main').evaluate(el => el.scrollWidth <= el.clientWidth)
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 })
-    await tabLink(page, 'Overview').click()
+    await openTab(page, 'Overview')
     await expect(configuredSlots.getByText('7 · includes disabled slots')).toBeVisible()
     await expect(configuredSlots.getByText('Recorded queue time at the dispatch limit · 2 d 12 h')).toBeVisible()
     expect(await mainFits()).toBe(true)
-    await tabLink(page, 'Analysis').click()
+    await openTab(page, 'Analysis')
     const ranked = top.getByRole('article')
     await expect(ranked).toHaveCount(1)
     await expect(ranked.first().getByRole('heading')).toContainText('Waiting for dispatch (a builder was free)')
@@ -1075,9 +1084,7 @@ test('@active at 1440 px the tiles and Size are in the first screen, and the Rec
 // 1440x900 the whole Size heading fits within 900 px and Analysis is at most 4.1 screens (#1848). At 390 px the Size heading moves
 // down by at most the tile's height (80 px) compared with the same snapshot without suite growth, Analysis is not longer, and the
 // page does not scroll sideways.
-// #1975: returned to @pending. The measurement can run before the Analysis tab renders, so the gate fails (and can pass)
-// by chance. Move it back to @active with the fix in #1975.
-test('@pending the Tests tile keeps the geometry gates at 1440 px and at 390 px', async ({ page }) => {
+test('@active the Tests tile keeps the geometry gates at 1440 px and at 390 px', async ({ page }) => {
   const without = { ...v44, snapshot: { ...v44.snapshot, reviews: REVIEWS } }
   const withTile = { ...without, snapshot: { ...without.snapshot, ci: { ...v44.snapshot.ci, suite_growth: growth.synth_city } } }
   const measure = async (body: object, width: number, height: number) => {
@@ -1086,7 +1093,7 @@ test('@pending the Tests tile keeps the geometry gates at 1440 px and at 390 px'
     await page.goto('/insights/retrospectives/41')
     await expect(page.getByRole('group', { name: 'Headline' })).toBeVisible()
     const heading = await page.getByRole('heading', { name: 'Size', exact: true }).boundingBox()
-    await tabLink(page, 'Analysis').click()
+    await openTab(page, 'Analysis')
     const screens = await page.locator('main').evaluate(element => element.scrollHeight / element.clientHeight)
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
     return { sizeBottom: heading!.y + heading!.height, screens, overflow }
