@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'blue_hour.dart';
 import 'factory_client.dart';
@@ -198,6 +199,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
             final item = work.items[index];
             final owner = item.owner ?? 'Not reported';
             return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 const Divider(height: 1, indent: 20, endIndent: 20),
                 ListTile(
@@ -211,9 +213,8 @@ class _WorkListScreenState extends State<WorkListScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '#${item.issueNumber} · ${item.state}\nOwner: $owner',
-                        semanticsLabel:
-                            'Issue ${item.issueNumber}. State: ${item.state}. Owner: $owner',
+                        '${item.state}\nOwner: $owner',
+                        semanticsLabel: 'State: ${item.state}. Owner: $owner',
                       ),
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
@@ -223,6 +224,10 @@ class _WorkListScreenState extends State<WorkListScreen> {
                   ),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => openItem(item.id),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                  child: _WorkLinks(item),
                 ),
               ],
             );
@@ -431,10 +436,11 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
           ),
           const SizedBox(height: 4),
           Text(
-            '${current.repository} · #${current.issueNumber}',
+            current.repository ?? 'Repository not reported',
             semanticsLabel:
-                'Repository: ${current.repository}. Issue ${current.issueNumber}',
+                'Repository: ${current.repository ?? 'Not reported'}',
           ),
+          _WorkLinks(current),
           const SizedBox(height: 20),
           _DetailField('State', current.state),
           _DetailField(
@@ -450,6 +456,59 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
       ],
     );
   }
+}
+
+class _WorkLinks extends StatelessWidget {
+  const _WorkLinks(this.item);
+  final WorkItem item;
+
+  static const _platform = MethodChannel('synth_mobile/github');
+
+  Future<void> _open(BuildContext context, Uri url) async {
+    final opened = await _platform.invokeMethod<bool>('openExternal', '$url');
+    if (opened != true && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No app available to open this GitHub link.'),
+        ),
+      );
+    }
+  }
+
+  Widget _reference(
+    BuildContext context,
+    GitHubReference ref, {
+    bool isPullRequest = false,
+  }) {
+    final number = ref.number;
+    final kind = isPullRequest ? 'pull request' : 'issue';
+    if (number == null) {
+      return Text(
+        isPullRequest ? 'PR number unavailable' : 'Issue number unavailable',
+      );
+    }
+    final label = isPullRequest ? 'PR #$number' : '#$number';
+    final url = ref.url;
+    if (url == null) return Text(label, semanticsLabel: '$kind #$number');
+    return ActionChip(
+      avatar: const Icon(Icons.open_in_new, size: 16),
+      label: Text(label, semanticsLabel: 'Open $kind #$number on GitHub'),
+      materialTapTargetSize: MaterialTapTargetSize.padded,
+      visualDensity: VisualDensity.standard,
+      onPressed: () => _open(context, url),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    spacing: 8,
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      _reference(context, item.issue),
+      if (item.pullRequest case final pr?)
+        _reference(context, pr, isPullRequest: true),
+    ],
+  );
 }
 
 class _WorkCategory extends StatelessWidget {

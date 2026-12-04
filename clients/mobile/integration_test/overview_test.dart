@@ -1,12 +1,37 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:synth_mobile/main.dart' as app;
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('Android refuses unsafe external links at the channel boundary', (
+    tester,
+  ) async {
+    const channel = MethodChannel('synth_mobile/github');
+    for (final argument in <Object?>[
+      'http://github.com/example-org/sample-app/issues/102',
+      'https://github.com.evil.example/example-org/sample-app/issues/102',
+      'https://user@github.com/example-org/sample-app/issues/102',
+      'https://github.com:443/example-org/sample-app/issues/102',
+      'https://github.com:/example-org/sample-app/issues/102',
+      'intent://github.com/example-org/sample-app/issues/102',
+      'file:///example',
+      'content://github.com/example',
+      102,
+      null,
+    ]) {
+      expect(
+        await channel.invokeMethod<bool>('openExternal', argument),
+        isFalse,
+        reason: 'Rejected argument: $argument',
+      );
+    }
+  });
+
   testWidgets('renders the disposable controller counts over adb reverse', (
     tester,
   ) async {
@@ -85,7 +110,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Work item'), findsOneWidget);
     expect(find.textContaining(item['title'] as String), findsOneWidget);
-    expect(find.textContaining('#${item['issue']}'), findsWidgets);
+    expect(find.text('#${item['issue']}'), findsOneWidget);
+    if (item['pr'] case final pr?) {
+      expect(find.text('PR #$pr'), findsOneWidget);
+    } else {
+      expect(find.textContaining('PR #'), findsNothing);
+    }
     expect(find.textContaining(item['owner'] as String), findsWidgets);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();

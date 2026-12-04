@@ -21,7 +21,7 @@ factory=/api/v1/factory
 teams=/api/v1/agent-teams/presets
 counts=$(read_local "$factory/overview" | jq -ce .counts)
 id=$(read_local "$factory/work-items?category=attention" | jq -er '.items[0].item.id')
-item=$(read_local "$factory/work-items/$id" | jq -ce '.work_item | {category,id:.item.id,title:.item.issue_title,issue:.item.issue_number,owner:.owner.name,teamId:.team.id,teamName:.team.name}')
+item=$(read_local "$factory/work-items/$id" | jq -ce '.work_item | {category,id:.item.id,title:.item.issue_title,issue:.item.issue_number,pr:.item.pr_number,owner:.owner.name,teamId:.team.id,teamName:.team.name}')
 roster=$(read_local "$teams" | jq -ce '[.presets[] | {id,name}]')
 bound=$(jq -er '.[] | select(.name == "Release crew") | .id' <<<"$roster")
 unbound=$(jq -er '.[] | select(.name == "Quiet team") | .id' <<<"$roster")
