@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"regexp"
 	"time"
 
@@ -31,17 +30,16 @@ func (c *Client) OpenAgentTerminal(ctx context.Context, pane AgentPane, interact
 	if target == "" {
 		target = pane.Pane
 	}
-	mode, operator := "readonly", ""
+	mode := "readonly"
 	if interactive {
-		operator = os.Getenv("SYNTH_CITY_OPERATOR_TOKEN")
-		if operator == "" {
-			return nil, errors.New("set SYNTH_CITY_OPERATOR_TOKEN for an interactive terminal")
-		}
 		mode = "interactive"
 	}
 	setup, cancel := context.WithTimeout(ctx, c.http.Timeout)
 	defer cancel()
-	raw, err := c.getWithOperatorToken(setup, "/api/v1/agent-bridge/token", url.Values{"target": {target}, "purpose": {mode}}, operator)
+	raw, err := c.getJSON(setup, "/api/v1/agent-bridge/token", url.Values{"target": {target}, "purpose": {mode}}, interactive)
+	if errors.Is(err, errNoCredential) {
+		return nil, errors.New("set SYNTH_CITY_OPERATOR_TOKEN for an interactive terminal")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("Agent Bridge terminal grant: %w", err)
 	}

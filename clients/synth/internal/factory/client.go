@@ -28,8 +28,9 @@ var (
 )
 
 type Client struct {
-	base url.URL
-	http *http.Client
+	base       url.URL
+	http       *http.Client
+	credential credentialSource
 }
 
 // Hostname identifies the configured endpoint, without a port or DNS lookup.
@@ -105,7 +106,11 @@ func New(server string) (*Client, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
 		return nil, errors.New("server must be an HTTP(S) origin without credentials, path, query, or fragment")
 	}
-	return &Client{base: *u, http: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &Client{
+		base:       *u,
+		http:       &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		credential: environmentCredential,
+	}, nil
 }
 
 // HTTPError exposes only the public Factory error vocabulary. Neither arbitrary
@@ -130,16 +135,10 @@ func (e *HTTPError) Error() string {
 }
 
 func (c *Client) get(ctx context.Context, path string, params url.Values) (json.RawMessage, error) {
-	return c.getWithOperatorToken(ctx, path, params, "")
+	return c.getJSON(ctx, path, params, false)
 }
 
-func (c *Client) getWithOperatorToken(ctx context.Context, path string, params url.Values, operatorToken string) (json.RawMessage, error) {
-	if operatorToken != "" {
-		host := c.base.Hostname()
-		if c.base.Scheme != "https" && !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
-			return nil, errors.New("operator credentials require HTTPS or a loopback controller")
-		}
-	}
+func (c *Client) getJSON(ctx context.Context, path string, params url.Values, authenticated bool) (json.RawMessage, error) {
 	u := c.base
 	u.Path = path
 	u.RawQuery = params.Encode()
@@ -148,8 +147,16 @@ func (c *Client) getWithOperatorToken(ctx context.Context, path string, params u
 		return nil, errors.New("invalid Factory request")
 	}
 	req.Header.Set("Accept", "application/json")
-	if operatorToken != "" {
-		req.Header.Set("X-Synth-City-Operator-Token", operatorToken)
+	if authenticated {
+		header, value := c.credential()
+		if value == "" {
+			return nil, errNoCredential
+		}
+		host := c.base.Hostname()
+		if c.base.Scheme != "https" && !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+			return nil, errors.New("operator credentials require HTTPS or a loopback controller")
+		}
+		req.Header.Set(header, value)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
