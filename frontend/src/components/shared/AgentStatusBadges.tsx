@@ -60,10 +60,10 @@ export function AgentStatusBadges({ status, compact, showToolCatalog, now, class
         title={view.activity.title}
         className={cn(
           'gap-1.5 whitespace-nowrap',
-          view.activity.state === 'working' ? 'agent-working-pulse border-primary/50 bg-primary/10 text-primary' : 'text-muted-foreground',
+          view.activity.state === 'working' ? 'agent-working-pulse border-success/50 bg-success/10 text-success' : 'text-muted-foreground',
         )}
       >
-        <span aria-hidden="true" className={cn('h-1.5 w-1.5 rounded-full', view.activity.state === 'working' ? 'bg-primary' : 'bg-muted-foreground/60')} />
+        <span aria-hidden="true" className={cn('h-1.5 w-1.5 rounded-full', view.activity.state === 'working' ? 'bg-success' : 'bg-muted-foreground/60')} />
         {view.activity.label}
       </Badge>
       {' '}

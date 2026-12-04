@@ -1,105 +1,167 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap');
+/* Albiex Synth City documentation theme — Blue-Hour Control Room + Transit Enamel.
+   Aligned with albiex.org and the Synth City controller dark theme.
+   Self-hosted SIL OFL 1.1 fonts (zero external font requests). */
 
-/* Force dark mode — no light mode toggle */
+@font-face {
+  font-family: 'Newsreader';
+  src: url('/fonts/newsreader-latin-400-normal.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Newsreader';
+  src: url('/fonts/newsreader-latin-500-normal.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Hanken Grotesk';
+  src: url('/fonts/hanken-grotesk-latin-400-normal.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Hanken Grotesk';
+  src: url('/fonts/hanken-grotesk-latin-500-normal.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Hanken Grotesk';
+  src: url('/fonts/hanken-grotesk-latin-600-normal.woff2') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Force dark mode — matches albiex.org Blue-Hour top bar */
 :root {
   color-scheme: dark;
-}
-
-.dark {
-  /* Backgrounds — match claudedeck.org */
-  --vp-c-bg: #0c0c0c;
-  --vp-c-bg-alt: #161616;
-  --vp-c-bg-soft: #1c1c1c;
-  --vp-c-bg-elv: #242424;
-
-  /* Text */
-  --vp-c-text-1: #f0f0f0;
-  --vp-c-text-2: #a0a0a0;
-  --vp-c-text-3: #707070;
-
-  /* Brand (green accent) */
-  --vp-c-brand-1: #4ade80;
-  --vp-c-brand-2: #22c55e;
-  --vp-c-brand-3: #16a34a;
-  --vp-c-brand-soft: rgba(74, 222, 128, 0.14);
-
-  /* Borders */
-  --vp-c-divider: #2a2a2a;
-  --vp-c-gutter: #2a2a2a;
-  --vp-c-border: #2a2a2a;
-
-  /* Code blocks */
-  --vp-code-block-bg: #161616;
-  --vp-code-tab-divider: #2a2a2a;
-  --vp-code-copy-code-border-color: #2a2a2a;
-  --vp-code-copy-code-bg: #242424;
-  --vp-code-copy-code-hover-border-color: #404040;
-  --vp-code-copy-code-hover-bg: #2a2a2a;
-
-  /* Buttons */
-  --vp-button-brand-border: transparent;
-  --vp-button-brand-text: #0c0c0c;
-  --vp-button-brand-bg: #4ade80;
-  --vp-button-brand-hover-border: transparent;
-  --vp-button-brand-hover-text: #0c0c0c;
-  --vp-button-brand-hover-bg: #22c55e;
-  --vp-button-brand-active-border: transparent;
-  --vp-button-brand-active-text: #0c0c0c;
-  --vp-button-brand-active-bg: #16a34a;
-
-  --vp-button-alt-border: #2a2a2a;
-  --vp-button-alt-text: #f0f0f0;
-  --vp-button-alt-bg: #1c1c1c;
-  --vp-button-alt-hover-border: #404040;
-  --vp-button-alt-hover-text: #f0f0f0;
-  --vp-button-alt-hover-bg: #242424;
-
-  /* Home hero */
-  --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(135deg, #4ade80, #22d3ee);
-  --vp-home-hero-image-background-image: radial-gradient(circle, rgba(74, 222, 128, 0.15) 0%, transparent 70%);
-  --vp-home-hero-image-filter: blur(44px);
-
-  /* Sidebar */
-  --vp-sidebar-bg-color: #0c0c0c;
-}
-
-/* Typography */
-:root {
-  --vp-font-family-base: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --vp-font-family-base: 'Hanken Grotesk', ui-sans-serif, system-ui, sans-serif;
   --vp-font-family-mono: 'JetBrains Mono', ui-monospace, monospace;
 }
 
-/* Selection highlight — green tint */
-::selection {
-  background: rgba(74, 222, 128, 0.3);
+.dark {
+  /* Backgrounds — Blue-Hour Control Room Navy */
+  --vp-c-bg: #0c1521;
+  --vp-c-bg-alt: #101a26;
+  --vp-c-bg-soft: #142131;
+  --vp-c-bg-elv: #1a293b;
+
+  /* Text — warm off-white & cool slate muted */
+  --vp-c-text-1: #f7f5f0;
+  --vp-c-text-2: #b7c6d8;
+  --vp-c-text-3: #869bb2;
+
+  /* Brand — Transit Enamel Signal Orange (AA on Blue-Hour surfaces) */
+  --vp-c-brand-1: #f06d46;
+  --vp-c-brand-2: #e4572e;
+  --vp-c-brand-3: #c4431d;
+  --vp-c-brand-soft: rgba(228, 87, 46, 0.16);
+
+  /* Semantic callouts — AI Teal (tip), Director Amber (warning), Skyline Steel (info) */
+  --vp-c-tip-1: #2cd4be;
+  --vp-c-tip-2: #14b8a6;
+  --vp-c-tip-3: #0d9488;
+  --vp-c-tip-soft: rgba(44, 212, 190, 0.13);
+
+  --vp-c-warning-1: #f5b83d;
+  --vp-c-warning-2: #d97706;
+  --vp-c-warning-3: #b45309;
+  --vp-c-warning-soft: rgba(245, 184, 61, 0.14);
+
+  /* Borders */
+  --vp-c-divider: #223245;
+  --vp-c-gutter: #1b2a3c;
+  --vp-c-border: #243549;
+
+  /* Code blocks */
+  --vp-code-block-bg: #101a26;
+  --vp-code-tab-divider: #223245;
+  --vp-code-copy-code-border-color: #243549;
+  --vp-code-copy-code-bg: #162436;
+  --vp-code-copy-code-hover-border-color: #3d5a80;
+  --vp-code-copy-code-hover-bg: #1e2f44;
+
+  /* Buttons */
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: #0c1521;
+  --vp-button-brand-bg: #f06d46;
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: #0c1521;
+  --vp-button-brand-hover-bg: #e4572e;
+  --vp-button-brand-active-border: transparent;
+  --vp-button-brand-active-text: #0c1521;
+  --vp-button-brand-active-bg: #c4431d;
+
+  --vp-button-alt-border: #2a3c52;
+  --vp-button-alt-text: #f7f5f0;
+  --vp-button-alt-bg: #152232;
+  --vp-button-alt-hover-border: #5b7896;
+  --vp-button-alt-hover-text: #f7f5f0;
+  --vp-button-alt-hover-bg: #1c2d42;
+
+  /* Home hero — crisp Signal Orange title without legacy green/cyan gradient */
+  --vp-home-hero-name-color: #f06d46;
+  --vp-home-hero-name-background: none;
+  --vp-home-hero-image-background-image: radial-gradient(circle, rgba(61, 90, 128, 0.28) 0%, transparent 70%);
+  --vp-home-hero-image-filter: blur(44px);
+
+  /* Sidebar */
+  --vp-sidebar-bg-color: #0a121d;
 }
 
-/* Scrollbar — dark style */
+/* Editorial serif headings matching albiex.org */
+.VPHero .name,
+.VPHero .text,
+.vp-doc h1,
+.vp-doc h2 {
+  font-family: 'Newsreader', Georgia, serif;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+}
+
+/* Selection highlight — Signal Orange tint */
+::selection {
+  background: rgba(228, 87, 46, 0.28);
+}
+
+/* Scrollbar — Blue-Hour slate style */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #161616;
+  background: #0c1521;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #404040;
+  background: #2b3e54;
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #505050;
+  background: #3d5a80;
 }
 
-/* Sidebar active item — green left border */
+/* Sidebar active item — Signal Orange left border */
 .VPSidebarItem.is-active > .item > .indicator {
-  background-color: #4ade80;
+  background-color: #e4572e;
 }
 
-/* Hide light/dark mode toggle — we're dark-only */
+/* Hide light/dark mode toggle — docs match albiex.org dark Blue-Hour shell */
 .VPSwitchAppearance {
   display: none !important;
 }

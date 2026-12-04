@@ -20,7 +20,7 @@ export function CampaignBar({ campaign: c }: { campaign: TeamCampaignSummary }) 
       aria-label={campaignBarLabel(c)}
       className="flex h-2 overflow-hidden rounded bg-muted"
     >
-      <span className="bg-primary" style={{ width: width(c.done_count) }} />
+      <span className="bg-success" style={{ width: width(c.done_count) }} />
       <span className="bg-violet-500" style={{ width: width(c.under_way_count) }} />
       <span className="bg-amber-500" style={{ width: width(attention) }} />
       <span data-testid="campaign-bar-todo" className="bg-muted-foreground/50" style={{ width: width(todo) }} />

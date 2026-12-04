@@ -46,7 +46,7 @@ export function TeamHeader({
           <h2 className="text-2xl font-semibold">{preset.name}</h2>
           <span
             className={`rounded border px-2 text-xs font-medium ${preset.autonomy_enabled
-              ? 'border-primary/60 text-primary'
+              ? 'border-success/60 text-success'
               : 'border-border text-muted-foreground'}`}
           >
             {preset.autonomy_enabled ? 'Running' : 'Paused'}

@@ -10,7 +10,7 @@ import { waitingActorLabel } from "../waitingActor";
 const STATE_STYLE: Record<WorkProjection["category"], string> = {
   attention: "border-destructive/60 text-destructive",
   review: "border-amber-500/60 text-amber-800 dark:text-amber-300",
-  active: "border-primary/60 text-primary",
+  active: "border-success/60 text-success",
   queued: "border-border text-muted-foreground",
   split: "border-border text-muted-foreground",
   waiting: "border-border text-muted-foreground",

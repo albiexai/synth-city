@@ -28,10 +28,47 @@ function describeFailures(failures: Awaited<ReturnType<typeof contrastFailures>>
   return failures.map(f => `"${f.text}" ${f.ratio}:1 < ${f.required}:1 (${f.color} on ${f.background})`).join('\n')
 }
 
-/** True when an rgb()/rgba() colour has no hue: the neutral accent surface. */
-function isNeutral(css: string): boolean {
-  const [r, g, b] = (css.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number)
-  return Math.max(r, g, b) - Math.min(r, g, b) <= 6
+/** Convert an rgb()/rgba() CSS colour string to [hue (0-360), saturation (0-100), lightness (0-100)]. */
+function rgbToHsl(css: string): [number, number, number] {
+  const [r, g, b] = (css.match(/[\d.]+/g) ?? []).slice(0, 3).map(v => Number(v) / 255)
+  const max = Math.max(r, g, b)
+  const min = Math.min(r, g, b)
+  const delta = max - min
+  const l = (max + min) / 2
+  if (delta === 0) return [0, 0, l * 100]
+  const s = delta / (1 - Math.abs(2 * l - 1))
+  let h: number
+  if (max === r) h = ((g - b) / delta) % 6
+  else if (max === g) h = (b - r) / delta + 2
+  else h = (r - g) / delta + 4
+  h *= 60
+  if (h < 0) h += 360
+  return [h, s * 100, l * 100]
+}
+
+function hueDistance(a: number, b: number): number {
+  const diff = Math.abs(a - b) % 360
+  return Math.min(diff, 360 - diff)
+}
+
+/**
+ * True when an rgb()/rgba() colour is a quiet raised surface (low saturation
+ * and not matching the brand `--primary` or status `--success` hue).
+ */
+function isQuietSurface(css: string, accentHues: number[]): boolean {
+  const [h, s] = rgbToHsl(css)
+  if (s > 40) return false
+  if (s <= 5) return true
+  return accentHues.every(accentHue => hueDistance(h, accentHue) >= 20)
+}
+
+async function themeAccentHues(page: Page): Promise<number[]> {
+  return page.evaluate(() => {
+    const styles = getComputedStyle(document.documentElement)
+    return ['--primary', '--success']
+      .map(name => Number.parseFloat(styles.getPropertyValue(name).trim()))
+      .filter(Number.isFinite)
+  })
 }
 
 async function backgroundOf(locator: Locator): Promise<string> {
@@ -68,23 +105,25 @@ for (const theme of THEMES) {
     })
   }
 
-  test(`@active selected states use the neutral surface, not green, in the ${theme} theme`, async ({ page }) => {
+  test(`@active selected states use a quiet raised surface, not the primary or success colour, in the ${theme} theme`, async ({ page }) => {
     await useTheme(page, theme)
     await open(page, '/teams/1?tab=roster', 'Teams')
+    const accentHues = await themeAccentHues(page)
+    expect(accentHues).toHaveLength(2)
 
-    // The selected team card: a neutral raised surface with a green left bar.
+    // The selected team card: a quiet tinted raised surface (warm stone / navy) with a Signal Orange border.
     const card = page.getByRole('button', { name: /Release crew/ }).first()
     await expect(card).toBeVisible()
     const cardBackground = await backgroundOf(card)
-    expect(isNeutral(cardBackground), `selected team card background ${cardBackground}`).toBe(true)
+    expect(isQuietSurface(cardBackground, accentHues), `selected team card background ${cardBackground}`).toBe(true)
     const cardFailures = await contrastFailures(card)
     expect(cardFailures, describeFailures(cardFailures)).toEqual([])
 
-    // The active navigation entry uses the same neutral surface.
+    // The active navigation entry uses the same quiet raised surface.
     const activeNav = page.getByRole('navigation', { name: 'Main navigation' }).locator('[aria-current="page"]')
     await expect(activeNav).toHaveCount(1)
     const navBackground = await backgroundOf(activeNav)
-    expect(isNeutral(navBackground), `active navigation background ${navBackground}`).toBe(true)
+    expect(isQuietSurface(navBackground, accentHues), `active navigation background ${navBackground}`).toBe(true)
   })
 
   test(`@active the full Teams page meets AA contrast in the ${theme} theme`, async ({ page }) => {

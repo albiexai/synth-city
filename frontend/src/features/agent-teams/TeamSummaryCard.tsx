@@ -91,7 +91,7 @@ export function TeamSummaryCard({ presetId, name, running, compact = false, slot
           {running !== undefined && (
             <span
               className={`rounded border px-2 text-xs font-medium ${running
-                ? 'border-primary/60 text-primary'
+                ? 'border-success/60 text-success'
                 : 'border-border text-muted-foreground'}`}
             >
               {running ? 'Running' : 'Paused'}

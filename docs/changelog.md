@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The controller UI and documentation adopt the Blue-Hour Control Room and Transit Enamel theme**, replacing the legacy near-black and green palette with Blue-Hour navy dark surfaces, warm fog light surfaces, and Signal Orange interactive accents (#1974).
+
+- **Healthy, running, active and completed states now use `--success` (AI Teal)** instead of sharing `--primary` with buttons, links and active navigation, reserving Signal Orange for user actions and armed Interactive terminals (#1974).
+
+- **Documentation typography uses self-hosted SIL OFL 1.1 fonts (`Newsreader`, `Hanken Grotesk`, `JetBrains Mono`)** bundled with their licence, removing the external Google Fonts request for private-network factories (#1974).
+
 ## [4.4.2] - 2026-12-03
 
 Albiex Synth City 4.4.2 covers four themes: a substantially richer campaign retrospective, a summary-first Overview, reduced server load, and test-suite reform. The retrospective gains three tabs with a dedicated CI detail page, CI suite-size tracking with per-repository growth and daily trend, review rounds with blocking-cause data by size band, queue-split analysis at the dispatch limit, unaccounted time by reason, change-marker before-and-after evidence, a design-review gate, and finish lesson requests from each role. The Director can now start a second campaign and adjust an active campaign's start date. The Overview is redesigned to answer the morning questions in about two screens; split items and holds no longer raise false attention alerts. Polling cadence drops, identical heavy reads are shared and budget-capped, write-lock contention is reduced, and the most expensive queries are eliminated. The backend test suite falls from 11,220 to 7,506 collected cases, and end-to-end flows for every major UI feature are enforced by a feature map in CI.

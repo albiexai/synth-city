@@ -114,7 +114,7 @@ function CampaignLine({ row, scopeId, onChanged }: { row: CampaignRow; scopeId: 
         )}
       </th>
       <td className={CELL} data-l="Status">
-        <span className={`rounded border px-2 text-xs font-medium ${live ? 'border-primary/60 text-primary' : 'border-border text-muted-foreground'}`}>
+        <span className={`rounded border px-2 text-xs font-medium ${live ? 'border-success/60 text-success' : 'border-border text-muted-foreground'}`}>
           {CAMPAIGN_STATUS[row.status]}
         </span>
       </td>

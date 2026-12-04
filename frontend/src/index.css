@@ -64,17 +64,17 @@
 @utility bg-gradient-brand {
   background: linear-gradient(
     135deg,
-    hsl(0 0% 98%) 0%,
-    hsl(0 0% 99%) 50%,
-    hsl(0 0% 97%) 100%
+    hsl(43 27% 95%) 0%,
+    hsl(44 26% 97%) 50%,
+    hsl(44 24% 92%) 100%
   );
 
   .dark & {
     background: linear-gradient(
       135deg,
-      hsl(0 0% 7%) 0%,
-      hsl(0 0% 6%) 50%,
-      hsl(0 0% 8%) 100%
+      hsl(214 47% 9%) 0%,
+      hsl(213 44% 11%) 50%,
+      hsl(213 42% 8%) 100%
     );
   }
 }
@@ -84,10 +84,10 @@
   @keyframes agent-working-halo {
     0%,
     100% {
-      box-shadow: 0 0 0 0 hsl(var(--primary) / 0.05);
+      box-shadow: 0 0 0 0 hsl(var(--success) / 0.05);
     }
     50% {
-      box-shadow: 0 0 0 3px hsl(var(--primary) / 0.16);
+      box-shadow: 0 0 0 3px hsl(var(--success) / 0.16);
     }
   }
 
@@ -100,109 +100,109 @@
 
 @layer base {
   :root {
-    /* Backgrounds - Clean white */
-    --background: 0 0% 99%;
-    --foreground: 0 0% 9%;
+    /* Backgrounds - Transit Enamel Warm Fog & Paper */
+    --background: 43 27% 95%;
+    --foreground: 213 41% 11%;
 
     /* Cards & Surfaces */
     --card: 0 0% 100%;
-    --card-foreground: 0 0% 9%;
+    --card-foreground: 213 41% 11%;
     --popover: 0 0% 100%;
-    --popover-foreground: 0 0% 9%;
+    --popover-foreground: 213 41% 11%;
 
-    /* Primary - Matrix green (deeper for light mode contrast, AA on white) */
-    --primary: 142 60% 29%;
+    /* Primary - Transit Enamel Signal Orange (deepened for AA on light surfaces) */
+    --primary: 14 78% 39%;
     --primary-foreground: 0 0% 100%;
 
-    /* Secondary - Neutral gray */
-    --secondary: 0 0% 94%;
-    --secondary-foreground: 0 0% 20%;
+    /* Secondary - Warm stone */
+    --secondary: 44 24% 91%;
+    --secondary-foreground: 213 35% 16%;
 
-    /* Muted */
-    --muted: 0 0% 96%;
-    --muted-foreground: 0 0% 40%;
+    /* Muted - Architectural stone */
+    --muted: 44 24% 92%;
+    --muted-foreground: 214 12% 34%;
 
-    /* Accent - Neutral raised surface for hover and selected states */
-    --accent: 0 0% 92%;
-    --accent-foreground: 0 0% 9%;
+    /* Accent - Calm warm stone raised surface for hover and selected states */
+    --accent: 41 22% 88%;
+    --accent-foreground: 213 41% 11%;
 
     /* Destructive */
-    --destructive: 0 70% 45%;
+    --destructive: 0 72% 42%;
     --destructive-foreground: 0 0% 100%;
 
-    /* Status Colors */
-    --success: 142 60% 29%;
+    /* Status Colors - AI Teal (success/live), Director Amber (warning), Skyline Steel (info) */
+    --success: 174 84% 24%;
     --success-foreground: 0 0% 100%;
-    --warning: 45 80% 45%;
-    --warning-foreground: 0 0% 9%;
-    --info: 200 80% 32%;
+    --warning: 36 92% 45%;
+    --warning-foreground: 213 41% 11%;
+    --info: 214 35% 37%;
     --info-foreground: 0 0% 100%;
 
-    /* Borders & Inputs */
-    --border: 0 0% 88%;
-    --input: 0 0% 88%;
-    --ring: 142 60% 29%;
+    /* Borders & Inputs - Warm hairline rules */
+    --border: 40 19% 83%;
+    --input: 40 19% 83%;
+    --ring: 14 78% 39%;
 
     --radius: 0.5rem;
 
-    /* Chart Colors - distinguishable palette */
-    --chart-1: 142 60% 40%;
-    --chart-2: 180 50% 40%;
-    --chart-3: 45 70% 45%;
-    --chart-4: 200 50% 45%;
-    --chart-5: 0 55% 45%;
+    /* Chart Colors - Transit Enamel palette */
+    --chart-1: 14 78% 45%;
+    --chart-2: 174 80% 28%;
+    --chart-3: 36 88% 46%;
+    --chart-4: 214 35% 42%;
+    --chart-5: 215 18% 52%;
   }
 
   .dark {
-    /* Backgrounds - Near-black terminal */
-    --background: 0 0% 6%;
-    --foreground: 0 0% 90%;
+    /* Backgrounds - Blue-Hour Control Room Navy */
+    --background: 214 47% 9%;
+    --foreground: 43 27% 95%;
 
     /* Cards & Surfaces */
-    --card: 0 0% 9%;
-    --card-foreground: 0 0% 90%;
-    --popover: 0 0% 9%;
-    --popover-foreground: 0 0% 90%;
+    --card: 213 44% 12%;
+    --card-foreground: 43 27% 95%;
+    --popover: 213 44% 12%;
+    --popover-foreground: 43 27% 95%;
 
-    /* Primary - Matrix green (bright for dark mode) */
-    --primary: 142 70% 45%;
-    --primary-foreground: 0 0% 6%;
+    /* Primary - Transit Enamel Signal Orange (brightened for AA on dark surfaces) */
+    --primary: 14 86% 62%;
+    --primary-foreground: 214 47% 9%;
 
     /* Secondary */
-    --secondary: 0 0% 12%;
-    --secondary-foreground: 0 0% 85%;
+    --secondary: 213 38% 15%;
+    --secondary-foreground: 212 28% 86%;
 
     /* Muted */
-    --muted: 0 0% 14%;
-    --muted-foreground: 0 0% 60%;
+    --muted: 213 36% 15%;
+    --muted-foreground: 211 28% 69%;
 
-    /* Accent - Neutral raised surface for hover and selected states */
-    --accent: 0 0% 16%;
-    --accent-foreground: 0 0% 90%;
+    /* Accent - Raised Blue-Hour slate surface for hover and selected states */
+    --accent: 213 35% 18%;
+    --accent-foreground: 43 27% 95%;
 
-    /* Destructive (light enough for text on the dark surfaces) */
-    --destructive: 0 72% 66%;
-    --destructive-foreground: 0 0% 6%;
+    /* Destructive (light enough for text on dark surfaces) */
+    --destructive: 0 80% 68%;
+    --destructive-foreground: 214 47% 9%;
 
-    /* Status Colors */
-    --success: 142 70% 45%;
-    --success-foreground: 0 0% 6%;
-    --warning: 45 90% 50%;
-    --warning-foreground: 0 0% 6%;
-    --info: 200 70% 50%;
-    --info-foreground: 0 0% 6%;
+    /* Status Colors - AI Teal (success/live), Director Amber (warning), Skyline Steel (info) */
+    --success: 172 66% 50%;
+    --success-foreground: 214 47% 9%;
+    --warning: 40 90% 58%;
+    --warning-foreground: 214 47% 9%;
+    --info: 211 48% 65%;
+    --info-foreground: 214 47% 9%;
 
     /* Borders & Inputs */
-    --border: 0 0% 18%;
-    --input: 0 0% 18%;
-    --ring: 142 70% 45%;
+    --border: 212 33% 21%;
+    --input: 212 33% 21%;
+    --ring: 14 86% 62%;
 
-    /* Chart Colors - brighter for dark mode */
-    --chart-1: 142 70% 50%;
-    --chart-2: 180 50% 50%;
-    --chart-3: 45 80% 55%;
-    --chart-4: 200 60% 55%;
-    --chart-5: 0 60% 55%;
+    /* Chart Colors - Transit Enamel palette for dark mode */
+    --chart-1: 14 86% 62%;
+    --chart-2: 172 66% 50%;
+    --chart-3: 40 90% 58%;
+    --chart-4: 211 48% 65%;
+    --chart-5: 213 24% 62%;
   }
 }
 

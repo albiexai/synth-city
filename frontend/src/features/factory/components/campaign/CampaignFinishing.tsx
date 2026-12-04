@@ -31,7 +31,7 @@ export function FinishingStatus({ finishing }: { finishing: CampaignFinishingSta
   const received = finishing.views.filter((view) => requestStatus(view) === "answered").length;
   const deadline = formatServerTime(finishing.deadline_at, TIME);
   return (
-    <div role="status" aria-label="Finishing" className="space-y-2 rounded border border-primary/60 p-3 text-sm wrap-anywhere">
+    <div role="status" aria-label="Finishing" className="space-y-2 rounded border border-success/60 p-3 text-sm wrap-anywhere">
       {/* V1 review 559: the issued deadline stays shown until the freeze; nothing promises an earlier one. */}
       <p>
         <strong>Final snapshot taken {formatServerTime(finishing.snapshot_taken_at, TIME)}.</strong>{" "}
