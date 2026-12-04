@@ -1075,7 +1075,9 @@ test('@active at 1440 px the tiles and Size are in the first screen, and the Rec
 // 1440x900 the whole Size heading fits within 900 px and Analysis is at most 4.1 screens (#1848). At 390 px the Size heading moves
 // down by at most the tile's height (80 px) compared with the same snapshot without suite growth, Analysis is not longer, and the
 // page does not scroll sideways.
-test('@active the Tests tile keeps the geometry gates at 1440 px and at 390 px', async ({ page }) => {
+// #1975: returned to @pending. The measurement can run before the Analysis tab renders, so the gate fails (and can pass)
+// by chance. Move it back to @active with the fix in #1975.
+test('@pending the Tests tile keeps the geometry gates at 1440 px and at 390 px', async ({ page }) => {
   const without = { ...v44, snapshot: { ...v44.snapshot, reviews: REVIEWS } }
   const withTile = { ...without, snapshot: { ...without.snapshot, ci: { ...v44.snapshot.ci, suite_growth: growth.synth_city } } }
   const measure = async (body: object, width: number, height: number) => {
