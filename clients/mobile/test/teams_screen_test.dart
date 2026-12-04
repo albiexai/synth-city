@@ -69,11 +69,17 @@ Future<void> _open(
   int? selectedTeamId,
   ValueChanged<TeamSelection?>? onPicked,
   VoidCallback? onAuth,
-  DateTime Function()? now,
+  double textScale = 1,
 }) async {
-  final client = FactoryClient(transport: wire, now: now ?? DateTime.now);
+  final client = FactoryClient(transport: wire, now: t.binding.clock.now);
   await t.pumpWidget(
     MaterialApp(
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(
+          context,
+        ).copyWith(textScaler: TextScaler.linear(textScale)),
+        child: child!,
+      ),
       home: Scaffold(
         body: Builder(
           builder: (context) => TextButton(
@@ -188,6 +194,7 @@ void main() {
     await _detail(t, 2);
     expect(t.widget<Text>(_key('team-detail-name')).data, 'Quiet team');
     expect(find.text('First report'), findsNothing);
+    expect(wire.visits.where((u) => u.path == '$_path/2/summary'), isEmpty);
     slow.complete(_summary(1, _observation()));
     await t.pump();
     expect(find.text(_report), findsNothing);
@@ -245,6 +252,9 @@ void main() {
       expect(find.text('Team no longer available'), findsOneWidget);
       expect(find.text('Check-in: Late'), findsNothing);
       expect(detailStamp, findsNothing);
+      final reads = wire.visits.length;
+      await t.pump(const Duration(minutes: 2));
+      expect(wire.visits.length, reads);
       expect(
         wire.visits
             .skip(1)
@@ -352,6 +362,96 @@ void main() {
     },
   );
 
+  testWidgets(
+    'only current team route polls and stale roster catches up on pop',
+    (t) async {
+      final wire = _Wire()
+        ..replies.addAll([
+          _roster,
+          _summary(1, _observation(note: 'Original')),
+          _summary(1, _observation(note: 'Changed')),
+          _ok({'presets': []}),
+        ]);
+      await _open(t, wire);
+      await _detail(t, 1);
+      await t.pump(const Duration(seconds: 30));
+      await t.pumpAndSettle();
+      expect(find.text('Changed'), findsOneWidget);
+      expect(wire.visits.map((u) => u.path), [
+        _path,
+        '$_path/1/summary',
+        '$_path/1/summary',
+      ]);
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect(find.text('No saved teams'), findsOneWidget);
+      expect(wire.visits.last.path, _path);
+      expect(wire.visits.length, 4);
+    },
+  );
+
+  testWidgets(
+    'team picker pauses in background and resumes once with current rows',
+    (t) async {
+      final wire = _Wire()
+        ..replies.addAll([
+          _roster,
+          _ok({'presets': []}),
+        ]);
+      await _open(t, wire, pickTeam: true);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await t.pump(const Duration(minutes: 2));
+      expect(wire.visits.length, 1);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      expect(find.text('No saved teams'), findsOneWidget);
+      expect(wire.visits.map((u) => u.path), [_path, _path]);
+      await t.tap(_key('team-all'));
+      await t.pumpAndSettle();
+      await t.pump(const Duration(minutes: 2));
+      expect(wire.visits.length, 2);
+    },
+  );
+
+  testWidgets(
+    'team and Supervisor fields remain grouped and reachable in landscape at 200%',
+    (t) async {
+      await t.binding.setSurfaceSize(const Size(740, 360));
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      final semantics = t.ensureSemantics();
+      try {
+        final wire = _Wire()
+          ..replies.addAll([_roster, _summary(1, _observation())]);
+        await _open(t, wire, textScale: 2);
+        await t.scrollUntilVisible(_key('team-1').hitTestable(), 100);
+        expect(find.semantics.byLabel('$_teamName\nTeam #1'), findsOne);
+        await _detail(t, 1);
+        await t.pumpAndSettle();
+        expect(_key('team-detail'), findsOneWidget);
+        expect(find.semantics.byLabel('$_teamName\nTeam #1'), findsOne);
+        for (final (text, label) in [
+          ('Check-in: Healthy', 'Supervisor health: Check-in: Healthy'),
+          (_actor, 'Bound actor\n$_actor\nActor #3'),
+          (_report, 'Last report\n$_report'),
+        ]) {
+          await t.scrollUntilVisible(
+            find.text(text),
+            100,
+            scrollable: find.descendant(
+              of: _key('team-detail'),
+              matching: find.byType(Scrollable),
+            ),
+          );
+          await t.pumpAndSettle();
+          expect(find.semantics.byLabel(label), findsOne);
+        }
+        expect(t.takeException(), isNull);
+      } finally {
+        semantics.dispose();
+      }
+    },
+  );
+
   for (final detail in [false, true]) {
     for (final popped in [false, true]) {
       testWidgets(
@@ -382,16 +482,17 @@ void main() {
             expect(find.text(_teamName), findsNothing);
             expect(t.widget<IconButton>(_key(refreshKey)).onPressed, isNull);
           }
-          await t.pump(const Duration(minutes: 5));
-          expect(wire.visits.length, detail ? 3 : 2);
+          if (!popped || !detail) {
+            await t.pump(const Duration(minutes: 5));
+            expect(wire.visits.length, detail ? 3 : 2);
+          }
         },
       );
     }
 
     testWidgets(
-      '${detail ? 'detail' : 'roster'} backoff blocks manual and pull reads; expiry only enables retry',
+      '${detail ? 'detail' : 'roster'} suppresses reads during backoff and refreshes once at expiry',
       (t) async {
-        var now = DateTime.now().toUtc();
         final success = detail ? _summary(1, _observation()) : _roster;
         final wire = _Wire()
           ..replies.addAll([
@@ -400,10 +501,11 @@ void main() {
             const FactoryResponse(429, [], retryAfter: '60'),
             success,
           ]);
-        await _open(t, wire, now: () => now);
+        await _open(t, wire);
         if (detail) await _detail(t, 1);
         final refreshKey = detail ? 'team-detail-refresh' : 'teams-refresh';
         final listKey = detail ? 'team-detail' : 'teams-roster';
+        final deadline = t.binding.clock.now().add(const Duration(minutes: 1));
         await _refresh(t, refreshKey);
         final count = wire.visits.length;
         expect(
@@ -415,11 +517,13 @@ void main() {
         await t.tap(_key(refreshKey));
         await _pull(t, listKey);
         expect(wire.visits.length, count);
-        now = now.add(const Duration(minutes: 2));
-        await t.pump(const Duration(minutes: 2));
+        await t.pump(
+          deadline.difference(t.binding.clock.now()) -
+              const Duration(seconds: 1),
+        );
         expect(wire.visits.length, count);
-        expect(t.widget<IconButton>(_key(refreshKey)).onPressed, isNotNull);
-        await _refresh(t, refreshKey);
+        await t.pump(const Duration(seconds: 2));
+        await t.pumpAndSettle();
         expect(wire.visits.length, count + 1);
         expect(find.text('Stale · refresh failed'), findsNothing);
       },

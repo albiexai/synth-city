@@ -121,11 +121,13 @@ final class FactoryClient {
     DateTime Function()? now,
   }) : _transport = transport ?? _IoTransport(),
        _credentialSource = credentialSource ?? _noCredential,
-       _now = now ?? DateTime.now;
+       now = now ?? DateTime.now;
 
   final FactoryTransport _transport;
   final CredentialSource _credentialSource;
-  final DateTime Function() _now;
+
+  /// The clock for this client's read deadlines and screen refresh decisions.
+  final DateTime Function() now;
   final _retryAt = <Uri, DateTime>{};
   bool _closed = false;
 
@@ -224,11 +226,24 @@ final class FactoryClient {
     return (data: data, generatedAt: _parseInstant(data['generated_at']));
   }
 
-  void _respectBackoff(Uri base) {
+  /// Time remaining on this factory's shared read cooldown.
+  Duration retryIn(Uri origin) => _retryAt.isEmpty
+      ? Duration.zero
+      : _remainingBackoff(parseOrigin(origin.toString()));
+
+  Duration _remainingBackoff(Uri base) {
     final deadline = _retryAt[base];
-    if (deadline == null) return;
-    if (_now().isBefore(deadline)) throw FactoryRateLimited(deadline);
+    if (deadline == null) return Duration.zero;
+    final remaining = deadline.difference(now());
+    if (remaining > Duration.zero) return remaining;
     _retryAt.remove(base);
+    return Duration.zero;
+  }
+
+  void _respectBackoff(Uri base) {
+    if (_remainingBackoff(base) > Duration.zero) {
+      throw FactoryRateLimited(_retryAt[base]!);
+    }
   }
 
   Future<_Json> _getJson(
@@ -265,7 +280,7 @@ final class FactoryClient {
         throw const SignInRequired();
       }
       if (response.statusCode == HttpStatus.tooManyRequests) {
-        final next = _retryDeadline(response.retryAfter, _now().toUtc());
+        final next = _retryDeadline(response.retryAfter, now().toUtc());
         final current = _retryAt[base];
         final deadline = current != null && current.isAfter(next)
             ? current
@@ -298,22 +313,25 @@ final class FactoryClient {
 }
 
 final _seconds = RegExp(r'^[0-9]+$');
-final _lastHttpDate = DateTime.utc(9999, 12, 31, 23, 59, 59);
+const _maxRetry = Duration(hours: 1);
 
 DateTime _retryDeadline(String? header, DateTime now) {
   final value = header?.trim();
-  // A malformed or absent header must not turn a 429 into a retry loop.
-  var seconds = 60;
   if (value != null && _seconds.hasMatch(value)) {
-    seconds = int.tryParse(value) ?? 0x7fffffffffffffff;
-  } else if (value != null) {
-    final date = _httpDate(value, now);
-    if (date != null) return date.isBefore(now) ? now : date;
+    // Clamp before multiplying seconds into Duration's microseconds.
+    final seconds = int.tryParse(value);
+    return now.add(
+      seconds == null || seconds >= _maxRetry.inSeconds
+          ? _maxRetry
+          : Duration(seconds: seconds),
+    );
   }
-  // Saturate before constructing Duration: the multiply to microseconds
-  // can overflow even when the header fits into a machine integer.
-  if (seconds > _lastHttpDate.difference(now).inSeconds) return _lastHttpDate;
-  return now.add(Duration(seconds: seconds));
+  final date = value == null ? null : _httpDate(value, now);
+  // A malformed or absent header must not turn a 429 into a retry loop.
+  if (date == null) return now.add(const Duration(minutes: 1));
+  if (!date.isAfter(now)) return now;
+  final cap = now.add(_maxRetry);
+  return date.isAfter(cap) ? cap : date;
 }
 
 // HTTP senders use IMF-fixdate; recipients can also receive these two

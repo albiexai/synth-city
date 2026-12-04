@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
+import 'package:synth_mobile/work_screens.dart';
 
 // Keep the wire shape in the versioned contract, vary only the observations
 // and timing needed to exercise navigation failures across real routes.
@@ -76,7 +77,11 @@ Future<void> openWork(
   String category = 'attention',
 }) async {
   wire.replies.addFirst((_) => ok(fixture('overview', 'normal')));
-  await t.pumpWidget(SynthMobile(client: FactoryClient(transport: wire)));
+  await t.pumpWidget(
+    SynthMobile(
+      client: FactoryClient(transport: wire, now: t.binding.clock.now),
+    ),
+  );
   await t.pumpAndSettle();
   await t.tap(
     category == 'all' ? find.text('Work items · 132') : key('count-$category'),
@@ -151,13 +156,14 @@ void main() {
   });
 
   testWidgets(
-    'changing teams resets the cursor; late old-team page cannot append',
+    'the team picker waits for a page load and only its roster polls while open',
     (t) async {
       final slow = Completer<FactoryResponse>();
       final wire = _Queue()
         ..replies.addAll([
           (uri) => page(uri, [1], next: 'old-page', total: 2),
           (_) => slow.future,
+          (_) => roster(),
           (_) => roster(),
           (uri) => page(uri, [42]),
         ]);
@@ -168,6 +174,15 @@ void main() {
       await t.tap(key('work-team'));
       await t.pump();
       await t.pump(const Duration(milliseconds: 350));
+      expect(wire.visits.last, oldRequest);
+      slow.complete(page(oldRequest, [99]));
+      await t.pumpAndSettle();
+      await t.pump(const Duration(seconds: 31));
+      await t.pumpAndSettle();
+      expect(wire.visits.sublist(3).map((u) => u.path), [
+        '/api/v1/agent-teams/presets',
+        '/api/v1/agent-teams/presets',
+      ]);
       await t.tap(key('team-2'));
       await t.pumpAndSettle();
       expect(wire.visits.last.queryParameters['team_id'], '2');
@@ -175,11 +190,184 @@ void main() {
       expect(find.text('Item 42'), findsOneWidget);
       expect(find.text('Second team'), findsOneWidget);
       expect(wire.visits.where((u) => u.path.endsWith('/summary')), isEmpty);
-      slow.complete(page(oldRequest, [99]));
-      await t.pumpAndSettle();
       expect(find.text('Item 99'), findsNothing);
       expect(find.text('Item 1'), findsNothing);
       expect(find.text('Item 42'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a rate-limited work detail keeps the shared deadline without polling the covered list',
+    (t) async {
+      final wire = _Queue()
+        ..replies.addAll([
+          (uri) => page(uri, [1]),
+          (_) => const FactoryResponse(429, [], retryAfter: '90'),
+          (_) => ok(fixture('work-item', 'pending')),
+        ]);
+      await openWork(t, wire);
+      await t.tap(key('work-item-1'));
+      await t.pumpAndSettle();
+      expect(find.text('Work item unavailable'), findsOneWidget);
+      expect(
+        find.textContaining('Rate limited. Try again at '),
+        findsOneWidget,
+      );
+      expect(
+        t.widget<IconButton>(key('work-detail-refresh')).onPressed,
+        isNull,
+      );
+      await t.pump(const Duration(seconds: 60));
+      await t.drag(find.byType(ListView), const Offset(0, 450));
+      await t.pumpAndSettle();
+      expect(wire.visits.length, 3);
+      await t.pump(const Duration(seconds: 31));
+      await t.pumpAndSettle();
+      expect(wire.visits.length, 4);
+      expect(wire.visits.last.path, '/api/v1/factory/work-items/1');
+      expect(find.textContaining('Last successful read:'), findsOneWidget);
+    },
+  );
+
+  testWidgets('a visible poll keeps the loaded window, cursor and scroll', (
+    t,
+  ) async {
+    final ids = List.generate(15, (i) => i + 1);
+    final wire = _Queue()
+      ..replies.addAll([
+        (uri) => page(uri, ids, next: 'before', total: 17),
+        (uri) => page(uri, [16], next: 'old tail', total: 17),
+        (uri) => page(uri, ids, next: 'after', total: 17),
+        (uri) => page(uri, [42], next: 'new tail', total: 17),
+        (uri) => page(uri, [43], total: 17),
+      ]);
+    await openWork(t, wire);
+    final scroll = find
+        .descendant(of: key('work-list'), matching: find.byType(Scrollable))
+        .first;
+    await t.scrollUntilVisible(key('work-load-more'), 450, scrollable: scroll);
+    await t.tap(key('work-load-more'));
+    await t.pumpAndSettle();
+    await t.ensureVisible(key('work-item-16'));
+    final offset = t.state<ScrollableState>(scroll).position.pixels;
+    await t.pump(const Duration(seconds: 31));
+    await t.pumpAndSettle();
+    expect(key('work-item-42'), findsOneWidget);
+    expect(key('work-item-16'), findsNothing);
+    expect(t.state<ScrollableState>(scroll).position.pixels, offset);
+    await t.ensureVisible(key('work-load-more'));
+    await t.tap(key('work-load-more'));
+    await t.pumpAndSettle();
+    expect(wire.visits.skip(1).map((u) => u.queryParameters['cursor']), [
+      null,
+      'before',
+      null,
+      'after',
+      'new tail',
+    ]);
+    expect(
+      wire.visits
+          .skip(1)
+          .every((u) => u.queryParameters['category'] == 'attention'),
+      isTrue,
+    );
+  });
+
+  testWidgets(
+    'pull retries an initially unavailable list and detail; stale detail survives a poll',
+    (t) async {
+      final detail = fixture('work-item', 'pending');
+      detail['work_item']['item']['issue_title'] = 'Last observed title';
+      final wire = _Queue()
+        ..replies.addAll([
+          (_) => const FactoryResponse(503, []),
+          (uri) => page(uri, [1]),
+          (_) => const FactoryResponse(503, []),
+          (_) => ok(detail),
+          (_) => const FactoryResponse(503, []),
+          (_) => const FactoryResponse(404, []),
+        ]);
+      await openWork(t, wire);
+      expect(find.text('Work items unavailable'), findsOneWidget);
+      await t.drag(key('work-list'), const Offset(0, 450));
+      await t.pumpAndSettle();
+      await t.tap(key('work-item-1'));
+      await t.pumpAndSettle();
+      expect(find.text('Work item unavailable'), findsOneWidget);
+      await t.drag(find.byType(ListView), const Offset(0, 450));
+      await t.pumpAndSettle();
+      final stamp = t
+          .widget<Text>(find.textContaining('Last successful read:'))
+          .data!;
+      await t.pump(const Duration(seconds: 31));
+      await t.pumpAndSettle();
+      expect(find.text('Stale · refresh failed'), findsOneWidget);
+      expect(find.text('Last observed title'), findsOneWidget);
+      expect(find.text(stamp), findsOneWidget);
+      await t.tap(find.text('Retry'));
+      await t.pumpAndSettle();
+      expect(find.text('Work item no longer available'), findsOneWidget);
+      expect(find.text('Last observed title'), findsNothing);
+      await t.pump(const Duration(hours: 1));
+      expect(
+        wire.visits.skip(3).map((u) => u.path),
+        List.filled(4, '/api/v1/factory/work-items/1'),
+      );
+    },
+  );
+
+  testWidgets(
+    'work filters, rows and detail fields are readable at 200% in landscape',
+    (t) async {
+      await t.binding.setSurfaceSize(const Size(620, 280));
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      final detail = fixture('work-item', 'pending');
+      detail['work_item']['display_state'] = {'kind': 'waiting'};
+      final wire = _Queue()
+        ..replies.addAll([
+          (uri) => page(uri, [1]),
+          (_) => ok(detail),
+        ]);
+      final client = FactoryClient(transport: wire, now: t.binding.clock.now);
+      addTearDown(client.close);
+      await t.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(2)),
+            child: child!,
+          ),
+          home: WorkListScreen(
+            client: client,
+            origin: Uri.https('controller.invalid'),
+            category: 'all',
+            onSignInRequired: () => fail('Unexpected 401'),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(
+        find.bySemanticsLabel('Filter by team: All teams'),
+        findsOneWidget,
+      );
+      final scroll = find
+          .descendant(of: key('work-list'), matching: find.byType(Scrollable))
+          .first;
+      await t.scrollUntilVisible(
+        key('work-item-1').hitTestable(),
+        100,
+        scrollable: scroll,
+      );
+      expect(
+        find.bySemanticsLabel(RegExp(r'Issue 1001\. State: .*\. Owner: ')),
+        findsOneWidget,
+      );
+      await t.tap(key('work-item-1'));
+      await t.pumpAndSettle();
+      await t.scrollUntilVisible(find.text('State'), 120);
+      expect(find.bySemanticsLabel('State: waiting'), findsOneWidget);
+      expect(t.takeException(), isNull);
     },
   );
 

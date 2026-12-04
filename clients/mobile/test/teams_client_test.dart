@@ -294,9 +294,12 @@ void main() {
       final client = FactoryClient(transport: transport, now: () => now);
       addTearDown(client.close);
       await expectLater(client.teamSummary(alias, 42), _limited(deadline));
+      expect(client.retryIn(origin), const Duration(seconds: 45));
+      expect(client.retryIn(other), Duration.zero);
       response = _json({'presets': []});
       expect(await client.teams(other), isEmpty);
       now = deadline.subtract(const Duration(microseconds: 1));
+      expect(client.retryIn(alias), const Duration(microseconds: 1));
       for (final read in [
         () => client.teams(origin),
         () => client.overview(origin),
@@ -311,16 +314,17 @@ void main() {
         other.resolve(path),
       ]);
       now = deadline;
+      expect(client.retryIn(alias), Duration.zero);
       expect(await client.teams(alias), isEmpty);
       expect(transport.calls.last.uri, origin.resolve(path));
     },
   );
 
   test(
-    'dates, fallback and huge delays cannot trigger premature reads',
+    'honors dates and fallback, capping all valid delays at one hour',
     () async {
       final minute = epoch.add(const Duration(minutes: 1));
-      final far = DateTime.utc(9999, 12, 31, 23, 59, 59);
+      final hour = epoch.add(const Duration(hours: 1));
       for (final (header, expected) in <(String?, DateTime)>[
         (null, minute),
         ('', minute),
@@ -339,8 +343,11 @@ void main() {
           epoch.add(const Duration(minutes: 2)),
         ),
         ('Fri Dec  4 08:02:00 2026', epoch.add(const Duration(minutes: 2))),
-        ('9223372036854775807', far),
-        ('9' * 100, far),
+        ('3599', epoch.add(const Duration(seconds: 3599))),
+        ('3601', hour),
+        ('9223372036854775807', hour),
+        ('9' * 100, hour),
+        ('Fri, 31 Dec 9999 23:59:59 GMT', hour),
       ]) {
         var now = epoch;
         var response = FactoryResponse(429, const [], retryAfter: header);
@@ -348,6 +355,7 @@ void main() {
         final client = FactoryClient(transport: transport, now: () => now);
         addTearDown(client.close);
         await expectLater(client.teams(origin), _limited(expected));
+        expect(client.retryIn(origin), expected.difference(epoch));
         response = _json({'presets': []});
         if (expected.isAfter(epoch)) {
           now = expected.subtract(const Duration(microseconds: 1));

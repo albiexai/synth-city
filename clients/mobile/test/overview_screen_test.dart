@@ -55,6 +55,73 @@ Future<void> switchTo(WidgetTester t, String origin) async {
 }
 
 void main() {
+  testWidgets(
+    'overview actions and counts stay accessible at large scale after rotation',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(400, 800);
+      t.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(t.view.reset);
+      addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+      final transport = _Transport()..replies.add(() => counts(5));
+      await open(t, transport);
+      for (final size in [const Size(400, 800), const Size(800, 400)]) {
+        t.view.physicalSize = size;
+        await t.pumpAndSettle();
+        await t.ensureVisible(find.byKey(const ValueKey('count-attention')));
+        await t.pumpAndSettle();
+        expect(t.takeException(), isNull);
+        expect(
+          find.bySemanticsLabel(RegExp(r'Needs attention[\s\S]*5')),
+          findsOneWidget,
+        );
+        await expectLater(t, meetsGuideline(labeledTapTargetGuideline));
+        // A scrolled viewport clips partial rows at its edges. Measure the
+        // complete targets, not the visible sliver of a neighbouring row.
+        for (final target in [
+          ...t.widgetList<ListTile>(find.byType(ListTile)),
+          ...t.widgetList<IconButton>(find.byType(IconButton)),
+        ]) {
+          final box = t.getSize(find.byWidget(target));
+          expect(box.shortestSide, greaterThanOrEqualTo(48));
+        }
+        await expectLater(t, meetsGuideline(textContrastGuideline));
+      }
+      expect(transport.visits, hasLength(1));
+    },
+  );
+
+  testWidgets('pull, then automatic retry respect the factory deadline', (
+    t,
+  ) async {
+    final transport = _Transport()
+      ..replies.addAll([
+        () => counts(5),
+        () => const FactoryResponse(429, [], retryAfter: '7200'),
+        () => counts(7),
+      ]);
+    await t.pumpWidget(
+      SynthMobile(
+        client: FactoryClient(transport: transport, now: t.binding.clock.now),
+      ),
+    );
+    await t.pumpAndSettle();
+    await t.drag(find.byType(ListView), const Offset(0, 360));
+    await t.pumpAndSettle();
+    expect(find.text('Stale · refresh failed'), findsOneWidget);
+    expect(find.textContaining('Rate limited'), findsOneWidget);
+    expect(find.text('Work items · 5'), findsOneWidget);
+    await t.drag(find.byType(ListView), const Offset(0, 360));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(minutes: 59));
+    expect(transport.visits, hasLength(2));
+    await t.pump(const Duration(minutes: 1));
+    await t.pumpAndSettle();
+    expect(transport.visits, hasLength(3));
+    expect(find.text('Work items · 7'), findsOneWidget);
+    expect(find.textContaining('Rate limited'), findsNothing);
+  });
+
   testWidgets('a zero observation is data; an unsuccessful first read is not', (
     t,
   ) async {

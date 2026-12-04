@@ -13,6 +13,9 @@ class OverviewController extends ChangeNotifier {
   final DateTime Function() _clock;
   Uri _origin;
   Uri get origin => _origin;
+  Object get refreshScope => (_client, _origin);
+  DateTime now() => _client.now();
+  Duration retryIn() => _client.retryIn(_origin);
   Overview? _observation;
   Overview? get observation => _observation;
   DateTime? _lastRead;
@@ -40,7 +43,7 @@ class OverviewController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> selectOrigin(Uri origin) async {
+  void selectOrigin(Uri origin) {
     if (origin == _origin) return;
     _generation++;
     _origin = origin;
@@ -48,7 +51,7 @@ class OverviewController extends ChangeNotifier {
     _lastRead = null;
     _busy = false;
     _status = OverviewStatus.loading;
-    await refresh();
+    notifyListeners(); // The newly visible origin owns its initial read.
   }
 
   Future<void> refresh() async {

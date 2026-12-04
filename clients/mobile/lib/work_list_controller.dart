@@ -34,23 +34,27 @@ class WorkListController extends ChangeNotifier {
   WorkRead? get pending => _pending;
   WorkRead? _failed;
   WorkRead? get failed => _failed;
+  int _loadedPages = 0;
+  DateTime? _lastRead;
+  DateTime? get lastRead => _lastRead;
   bool _unknownTeam = false;
   bool get unknownTeam => _unknownTeam;
   bool _signInRequired = false;
   bool get signInRequired => _signInRequired;
-  bool get canRefresh => _pending == null && !_signInRequired;
+  bool get eligible => !_unknownTeam && !_signInRequired;
+  bool get canRefresh => _pending == null && eligible;
   bool get hasMore => _nextCursor != null;
 
   int _generation = 0;
   bool _disposed = false;
 
-  Future<void> selectFilter({required String category, int? teamId}) async {
+  void selectFilter({required String category, int? teamId}) {
     if (_signInRequired || (_category == category && _teamId == teamId)) return;
     _generation++;
     _category = category;
     _teamId = teamId;
     _clearResults();
-    await _read(WorkRead.firstPage);
+    notifyListeners();
   }
 
   void _clearResults() {
@@ -59,10 +63,14 @@ class WorkListController extends ChangeNotifier {
     _total = null;
     _unknownTeam = false;
     _failed = null;
+    _loadedPages = 0;
+    _lastRead = null;
   }
 
-  Future<void> refresh() async {
-    if (canRefresh) await _read(WorkRead.firstPage);
+  Future<void> refresh({bool Function()? isVisible}) async {
+    if (canRefresh && (isVisible?.call() ?? true)) {
+      await _read(WorkRead.firstPage, isVisible: isVisible);
+    }
   }
 
   Future<void> loadMore() async {
@@ -71,22 +79,46 @@ class WorkListController extends ChangeNotifier {
     }
   }
 
-  Future<void> _read(WorkRead mode) async {
+  Future<void> _read(WorkRead mode, {bool Function()? isVisible}) async {
     final generation = _generation;
     _pending = mode;
     notifyListeners();
     try {
-      final page = await _client.workItems(
+      var page = await _client.workItems(
         _origin,
         category: _category,
         teamId: _teamId,
         cursor: mode == WorkRead.firstPage ? null : _nextCursor,
       );
       if (generation != _generation) return;
-      if (mode == WorkRead.firstPage) _items.clear();
+      if (mode == WorkRead.firstPage) {
+        // Cursors are opaque and can change between snapshots. Reconcile
+        // the loaded window along the new chain, publishing it atomically.
+        // A failed or interrupted later page leaves the old window intact.
+        List<WorkItem>? earlier;
+        var pages = 1;
+        while (pages < _loadedPages && page.nextCursor != null) {
+          if (!(isVisible?.call() ?? true)) return;
+          (earlier ??= []).addAll(page.items);
+          page = await _client.workItems(
+            _origin,
+            category: _category,
+            teamId: _teamId,
+            cursor: page.nextCursor,
+          );
+          if (generation != _generation) return;
+          pages++;
+        }
+        _items.clear();
+        if (earlier != null) _items.addAll(earlier);
+        _loadedPages = pages;
+      } else {
+        _loadedPages++;
+      }
       _items.addAll(page.items);
       _total = page.total;
       _nextCursor = page.nextCursor;
+      _lastRead = _client.now();
       _unknownTeam = false;
       _failed = null;
     } on SignInRequired {
@@ -109,7 +141,7 @@ class WorkListController extends ChangeNotifier {
         _failed = mode;
       }
     } finally {
-      if (generation == _generation) {
+      if (!_disposed) {
         _pending = null;
         notifyListeners();
       }

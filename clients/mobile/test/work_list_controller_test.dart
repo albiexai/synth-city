@@ -33,9 +33,11 @@ final class _Read {
 final class _Transport implements FactoryTransport {
   final requests = StreamController<_Read>();
   late final _calls = StreamIterator(requests.stream);
+  int reads = 0;
 
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) {
+    reads++;
     final call = _Read(uri);
     requests.add(call);
     return call.response.future;
@@ -82,17 +84,20 @@ void main() {
     await initial;
     final oldPage = work.loadMore();
     final lateReply = await transport.next();
-    final switched = work.selectFilter(category: 'active', teamId: 7);
+    work.selectFilter(category: 'active', teamId: 7);
+    await work.refresh();
     expect(work.items, isEmpty);
     expect(work.total, isNull);
     expect(work.hasMore, isFalse);
+    expect(transport.reads, 2, reason: 'Finish the previous read first.');
+    lateReply.page(2);
+    await oldPage;
+    final switched = work.refresh();
     final firstOfTeam = await transport.next();
     expect(firstOfTeam.uri.queryParameters['team_id'], '7');
     expect(firstOfTeam.uri.queryParameters.containsKey('cursor'), isFalse);
     firstOfTeam.page(8, next: 'new cursor');
     await switched;
-    lateReply.page(2);
-    await oldPage;
     expect(work.items.map((item) => item.id), [8]);
     final more = work.loadMore();
     final nextOfTeam = await transport.next();
@@ -139,20 +144,53 @@ void main() {
     },
   );
 
-  test('401 from an older filter clears even a newer observation', () async {
+  test('401 from an older filter revokes the newly selected filter', () async {
     final old = work.refresh();
     final refused = await transport.next();
-    final selected = work.selectFilter(category: 'active', teamId: 1);
-    (await transport.next()).page(12);
-    await selected;
-    expect(work.items.single.id, 12);
+    work.selectFilter(category: 'active', teamId: 1);
+    await work.refresh();
     refused.fail(401);
     await old;
+    await work.refresh();
+    expect(transport.reads, 1);
     expect(signInRequests, 1);
     expect(work.items, isEmpty);
     expect(work.total, isNull);
     expect(work.canRefresh, isFalse);
   });
+
+  test(
+    'failed or hidden window refresh keeps the last complete pages',
+    () async {
+      final first = work.refresh();
+      (await transport.next()).page(1, next: 'old cursor');
+      await first;
+      final more = work.loadMore();
+      (await transport.next()).page(2, next: 'further');
+      await more;
+      final lastRead = work.lastRead;
+
+      final failed = work.refresh();
+      (await transport.next()).page(3, next: 'new cursor');
+      final second = await transport.next();
+      expect(second.uri.queryParameters['cursor'], 'new cursor');
+      second.fail(503);
+      await failed;
+      expect(work.items.map((row) => row.id), [1, 2]);
+      expect(work.lastRead, lastRead);
+      expect(work.failed, WorkRead.firstPage);
+
+      var visible = true;
+      final interrupted = work.refresh(isVisible: () => visible);
+      final head = await transport.next();
+      visible = false;
+      head.page(4, next: 'hidden');
+      await interrupted;
+      expect(transport.reads, 5);
+      expect(work.items.map((row) => row.id), [1, 2]);
+      expect(work.lastRead, lastRead);
+    },
+  );
 
   test('401 from a popped route still revokes the owning session', () async {
     final pending = work.refresh();
