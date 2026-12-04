@@ -1,12 +1,37 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:synth_mobile/main.dart' as app;
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('Android refuses unsafe external links at the channel boundary', (
+    tester,
+  ) async {
+    const channel = MethodChannel('synth_mobile/github');
+    for (final argument in <Object?>[
+      'http://github.com/example-org/sample-app/issues/102',
+      'https://github.com.evil.example/example-org/sample-app/issues/102',
+      'https://user@github.com/example-org/sample-app/issues/102',
+      'https://github.com:443/example-org/sample-app/issues/102',
+      'https://github.com:/example-org/sample-app/issues/102',
+      'intent://github.com/example-org/sample-app/issues/102',
+      'file:///example',
+      'content://github.com/example',
+      102,
+      null,
+    ]) {
+      expect(
+        await channel.invokeMethod<bool>('openExternal', argument),
+        isFalse,
+        reason: 'Rejected argument: $argument',
+      );
+    }
+  });
+
   testWidgets('renders the disposable controller counts over adb reverse', (
     tester,
   ) async {

@@ -16,18 +16,25 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                     return@setMethodCallHandler
                 }
-                // Dart supplies a validated GitHub URL, never controller headers.
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(call.arguments as String))
-                    .addCategory(Intent.CATEGORY_BROWSABLE)
-                val opened = try {
-                    startActivity(intent)
-                    true
-                } catch (_: ActivityNotFoundException) {
-                    false
-                } catch (_: SecurityException) {
-                    false
-                }
-                result.success(opened)
+                result.success(openExternal(call.arguments))
             }
+    }
+
+    private fun openExternal(argument: Any?): Boolean {
+        val url = argument as? String ?: return false
+        val uri = Uri.parse(url)
+        // Match the entire encoded authority: no user info, escapes or port,
+        // including an empty port that Android would otherwise report as -1.
+        if (uri.scheme != "https" || uri.encodedAuthority != "github.com") return false
+
+        val intent = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
     }
 }
