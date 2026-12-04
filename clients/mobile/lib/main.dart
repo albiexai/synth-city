@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
+import 'campaigns_screen.dart';
 import 'factory_client.dart';
 import 'overview_controller.dart';
+import 'read_scaffold.dart' show localStamp;
 import 'teams_screen.dart';
 import 'visible_refresh.dart';
 import 'work_screens.dart';
@@ -63,6 +65,17 @@ class _SynthMobileState extends State<SynthMobile> {
     );
   }
 
+  void _openCampaigns() {
+    final screen = CampaignsScreen(
+      client: client,
+      origin: controller.origin,
+      onSignInRequired: controller.onSignInRequired,
+    );
+    navigator.currentState!.push<void>(
+      MaterialPageRoute(builder: (_) => screen),
+    );
+  }
+
   @override
   void dispose() {
     controller.dispose();
@@ -81,6 +94,7 @@ class _SynthMobileState extends State<SynthMobile> {
       controller: controller,
       openWork: _openWork,
       openTeams: _openTeams,
+      openCampaigns: _openCampaigns,
     ),
   );
 }
@@ -90,11 +104,13 @@ class _OverviewScreen extends StatelessWidget {
     required this.controller,
     required this.openWork,
     required this.openTeams,
+    required this.openCampaigns,
   });
 
   final OverviewController controller;
   final ValueChanged<String> openWork;
   final VoidCallback openTeams;
+  final VoidCallback openCampaigns;
 
   Future<void> changeController(BuildContext context) async {
     final origin = await showDialog<Uri>(
@@ -171,10 +187,19 @@ class _OverviewScreen extends StatelessWidget {
                             controller.origin.toString(),
                             style: type.bodyMedium,
                           ),
+                          const SizedBox(height: 12),
+                          Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: OutlinedButton.icon(
+                              onPressed: signInRequired ? null : openCampaigns,
+                              icon: const Icon(Icons.flag_outlined),
+                              label: const Text('Campaigns'),
+                            ),
+                          ),
                           const SizedBox(height: 24),
                           if (wait > Duration.zero && !signInRequired)
                             Text(
-                              'Rate limited · retry after ${_localStamp(controller.now().add(wait))} (local)',
+                              'Rate limited · retry after ${localStamp(controller.now().add(wait))} (local)',
                             ),
                           if (observation != null) ...[
                             _ReadStatus(controller: controller),
@@ -234,9 +259,6 @@ class _Message extends StatelessWidget {
   );
 }
 
-String _localStamp(DateTime time) =>
-    time.toLocal().toIso8601String().split('.').first.replaceFirst('T', ' ');
-
 class _ReadStatus extends StatelessWidget {
   const _ReadStatus({required this.controller});
   final OverviewController controller;
@@ -285,7 +307,7 @@ class _ReadStatus extends StatelessWidget {
               if (stale) Text(ageLabel),
               const SizedBox(height: 4),
               Text(
-                'Last successful read: ${_localStamp(controller.lastRead!)} (local)',
+                'Last successful read: ${localStamp(controller.lastRead!)} (local)',
               ),
             ],
           ),

@@ -161,4 +161,38 @@ void main() {
       expect(find.text(supervisor['name'] as String), findsNothing);
     },
   );
+
+  testWidgets('campaign list agrees with the disposable controller', (t) async {
+    final first =
+        jsonDecode(const String.fromEnvironment('EXPECTED_CAMPAIGN'))
+            as Map<String, dynamic>?;
+    app.main();
+    await t.pumpAndSettle();
+    final open = find.text('Campaigns');
+    await t.ensureVisible(open);
+    await t.tap(open);
+    await t.pumpAndSettle();
+    if (first == null) {
+      expect(find.text('No campaigns'), findsOneWidget);
+      return;
+    }
+    final card = find.byKey(ValueKey(first['id'] as int));
+    Finder inCard(Finder match) => find.descendant(of: card, matching: match);
+    expect(inCard(find.text('Selector: ${first['selector']}')), findsOneWidget);
+    expect(inCard(find.text(first['team'] ?? 'Retired team')), findsOneWidget);
+    if (first['source'] == null) {
+      expect(inCard(find.text('No snapshot yet')), findsOneWidget);
+    } else {
+      final label = first['source'] == 'live' ? 'Live counts' : 'Frozen counts';
+      expect(inCard(find.textContaining(label)), findsOneWidget);
+    }
+    if (first['merged'] == null || first['scope'] == null) {
+      expect(inCard(find.byType(LinearProgressIndicator)), findsNothing);
+    } else {
+      expect(
+        inCard(find.text('${first['merged']} of ${first['scope']} merged')),
+        findsOneWidget,
+      );
+    }
+  });
 }

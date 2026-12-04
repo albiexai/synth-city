@@ -1,6 +1,6 @@
-# Synth City mobile · Factory overview, work and teams
+# Synth City mobile · Factory overview, work, teams and campaigns
 
-Android-first Flutter prototype for read-only factory work, teams and Supervisor status. Use a **disposable controller**. There is no operator key field, sign-in flow, credential storage, or write action. iOS is not configured.
+Android-first Flutter prototype for read-only factory work, teams, campaign progress and Supervisor status. Use a **disposable controller**. There is no operator key field, sign-in flow, credential storage, or write action. iOS is not configured.
 
 The app follows the phone’s light/dark setting. Its Blue-Hour colours match the controller: orange for actions, teal for healthy or completed work, amber for attention, and a quiet surface for selection. Status text and check marks remain usable without colour. The launcher and splash use the repository’s Synth City mark; text uses system fonts.
 
@@ -34,6 +34,8 @@ Counts and controller observation age are separate from the local time of the la
 Tap an Overview count for the matching **Work items** list. Filter by category or pick a team by name; **All teams** clears the team filter. The picker reads the roster, not the teams’ summaries. If a team disappeared after the roster was read, the list says **No team with that ID**. Back from an item preserves the list’s filter and scroll position.
 
 Open **Teams** from the Overview toolbar, then select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint. Refreshing does not force the controller to recompute the summary. Status and check-in times come from the controller; times are displayed in the device’s local timezone. A missing observation is not the same as an explicit unbound Supervisor. If a refresh fails, the last observation for that team is marked stale, not missed.
+
+Open **Campaigns** from the Overview to see live campaigns first. **Load more** continues the list. Each card shows merged issues out of those in scope, any unknown counts, and whether the figures are live or frozen. The snapshot time is local and is separate from the time the phone refreshed. If a count is missing, the card explains why instead of drawing a zero-percent bar. The app reads only the campaign list; it does not fetch GitHub data or request a new snapshot.
 
 A `429` pauses reads across **all** screens for that factory, including manual refresh. The app waits for `Retry-After` (one minute if missing or invalid), up to one hour per refusal. Only the visible screen retries. Other factories have independent waits.
 
