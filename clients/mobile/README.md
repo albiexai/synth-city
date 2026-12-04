@@ -1,6 +1,6 @@
-# Synth City mobile · Factory overview and work items
+# Synth City mobile · Factory overview, work and teams
 
-Android-first Flutter prototype. Reads only the factory Overview, work list and individual work items. Use a **disposable controller**. There is no operator key field, sign-in flow, credential storage, or write action. iOS is not configured.
+Android-first Flutter prototype for read-only factory work, teams and Supervisor status. Use a **disposable controller**. There is no operator key field, sign-in flow, credential storage, or write action. iOS is not configured.
 
 ## Run on an Android emulator
 
@@ -27,7 +27,9 @@ The default address is `http://127.0.0.1:18765`. The reverse mapping lets the ap
 
 Overview loads once, then **Refresh overview** reads again. Counts and controller observation age are separate from the local time of the last successful read. A failed refresh retains the last observation and labels it stale. With no observation, the app shows unavailable instead of zero. A `401` clears prior data and shows **Sign-in required**, with no further requests to that origin while this screen is in that state. There is no network polling in this milestone.
 
-Tap the total for all work or a category count for the matching list. In **Work items**, filter by category or team ID (leave the ID blank for all teams). Load the next page when needed. Tap a row to read the controller’s issue, owner and state; Back returns to the same filter and scroll position. A missing item does not discard the list. A `401` on either work read returns to **Sign-in required**, not the previous cached view.
+Tap an Overview count for the matching **Work items** list. Filter by category or pick a team by name; **All teams** clears the team filter. The picker reads the roster, not the teams’ summaries. If a team disappeared after the roster was read, the list says **No team with that ID**. Back from an item preserves the list’s filter and scroll position.
+
+Open **Teams** from the Overview toolbar, then select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint. Refreshing does not force the controller to recompute the summary. Status and check-in times come from the controller; times are displayed in the device’s local timezone. A missing observation is not the same as an explicit unbound Supervisor. If a refresh fails, the last observation for that team is marked stale, not missed. A `429` pauses requests to that origin until its retry deadline, including manual refreshes. A `401` on any read returns to **Sign-in required**.
 
 ## Verify
 
@@ -37,12 +39,8 @@ From `clients/mobile`:
 flutter analyze
 flutter test
 # With the disposable instance and reverse mapping above still running:
-counts=$(curl -fsS http://127.0.0.1:18765/api/v1/factory/overview | jq -ce .counts)
-api=http://127.0.0.1:18765/api/v1/factory
-id=$(curl -fsS "$api/work-items?category=attention" | jq -er '.items[0].item.id')
-item=$(curl -fsS "$api/work-items/$id" | jq -ce '.work_item | {category,id:.item.id,title:.item.issue_title,issue:.item.issue_number,owner:.owner.name}')
-flutter test integration_test/overview_test.dart -d "$EMULATOR" --dart-define="EXPECTED_COUNTS=$counts" --dart-define="EXPECTED_ITEM=$item"
+EMULATOR="$EMULATOR" bash tool/test_disposable.sh
 adb -s "$EMULATOR" reverse --remove tcp:18765
 ```
 
-The integration test compares the rendered counts and item details with independent host reads, then goes Back through the list. The fixture and widget tests exercise the versioned API contract, opaque cursors, navigation races, redirects, refusal before credential transmission, failed refreshes, and sign-in-required responses. The path-scoped mobile workflow is independent of the product gates.
+The runner checks that the controller reports a test instance and targets an emulator. Independent host reads provide expected counts, item details, team names and Supervisor observations for the device tests. It uses the repository’s seeded Release crew and Quiet team to exercise both bound and unbound states. Fixture and widget tests cover error paths, timing, authentication and navigation races. The path-scoped mobile workflow is independent of the product gates.

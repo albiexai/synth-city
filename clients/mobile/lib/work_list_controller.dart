@@ -34,6 +34,8 @@ class WorkListController extends ChangeNotifier {
   WorkRead? get pending => _pending;
   WorkRead? _failed;
   WorkRead? get failed => _failed;
+  bool _unknownTeam = false;
+  bool get unknownTeam => _unknownTeam;
   bool _signInRequired = false;
   bool get signInRequired => _signInRequired;
   bool get canRefresh => _pending == null && !_signInRequired;
@@ -55,6 +57,7 @@ class WorkListController extends ChangeNotifier {
     _items.clear();
     _nextCursor = null;
     _total = null;
+    _unknownTeam = false;
     _failed = null;
   }
 
@@ -84,6 +87,7 @@ class WorkListController extends ChangeNotifier {
       _items.addAll(page.items);
       _total = page.total;
       _nextCursor = page.nextCursor;
+      _unknownTeam = false;
       _failed = null;
     } on SignInRequired {
       // A 401 is about the controller session, not this filter or route.
@@ -95,8 +99,15 @@ class WorkListController extends ChangeNotifier {
         notifyListeners();
       }
       onSignInRequired();
+    } on UnknownTeam {
+      if (generation != _generation) return;
+      _clearResults();
+      _unknownTeam = true;
     } on FactoryReadException {
-      if (generation == _generation) _failed = mode;
+      if (generation == _generation) {
+        _unknownTeam = false;
+        _failed = mode;
+      }
     } finally {
       if (generation == _generation) {
         _pending = null;

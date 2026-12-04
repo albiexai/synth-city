@@ -54,6 +54,25 @@ void main() {
     await tester.ensureVisible(count);
     await tester.tap(count);
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('work-team')));
+    await tester.pumpAndSettle();
+    final team = find.byKey(ValueKey('team-${item['teamId']}'));
+    expect(
+      find.descendant(
+        of: team,
+        matching: find.text(item['teamName'] as String),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(team);
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('work-team')),
+        matching: find.text(item['teamName'] as String),
+      ),
+      findsOneWidget,
+    );
     final row = find.byKey(ValueKey('work-item-${item['id']}'));
     expect(
       find.descendant(
@@ -80,4 +99,66 @@ void main() {
     expect(ModalRoute.of(tester.element(count))!.isFirst, isTrue);
     expect(ModalRoute.of(tester.element(count))!.isCurrent, isTrue);
   });
+
+  testWidgets(
+    'roster and selected Supervisor agree with independent host reads',
+    (tester) async {
+      final teams =
+          jsonDecode(const String.fromEnvironment('EXPECTED_TEAMS')) as List;
+      final supervisor =
+          jsonDecode(const String.fromEnvironment('EXPECTED_SUPERVISOR'))
+              as Map;
+      const bound = int.fromEnvironment('BOUND_TEAM');
+      const unbound = int.fromEnvironment('UNBOUND_TEAM');
+      app.main();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Teams'));
+      await tester.pumpAndSettle();
+      Finder row(int id) => find.byKey(ValueKey('team-$id'));
+      for (final team in teams) {
+        expect(
+          find.descendant(
+            of: row(team['id'] as int),
+            matching: find.text(team['name'] as String),
+          ),
+          findsOneWidget,
+        );
+      }
+      await tester.tap(row(bound));
+      await tester.pumpAndSettle();
+      expect(find.text(supervisor['name'] as String), findsOneWidget);
+      expect(
+        find.textContaining('Actor #${supervisor['actor_id']}'),
+        findsOneWidget,
+      );
+      final expectedStatus = switch (supervisor['status']) {
+        'healthy' => 'Check-in: Healthy',
+        'late' => 'Check-in: Late',
+        'absent' => 'Missed check-in',
+        _ => fail(
+          'Unexpected bound Supervisor status from the disposable seed',
+        ),
+      };
+      expect(find.text(expectedStatus), findsOneWidget);
+      for (final field in ['checked_at', 'next_check_at']) {
+        final instant = DateTime.parse(supervisor[field] as String).toLocal();
+        final local = instant
+            .toIso8601String()
+            .split('.')
+            .first
+            .replaceFirst('T', ' ');
+        expect(find.textContaining(local), findsOneWidget);
+      }
+      expect(
+        find.text(supervisor['note'] as String? ?? 'No report provided'),
+        findsOneWidget,
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.tap(row(unbound));
+      await tester.pumpAndSettle();
+      expect(find.text('No Supervisor bound'), findsOneWidget);
+      expect(find.text(supervisor['name'] as String), findsNothing);
+    },
+  );
 }

@@ -63,6 +63,12 @@ FactoryResponse page(Uri uri, List<int> ids, {String? next, int? total}) {
   return ok(value);
 }
 
+FactoryResponse roster() => ok({
+  'presets': [
+    {'id': 2, 'name': 'Second team'},
+  ],
+});
+
 Finder key(String name) => find.byKey(ValueKey(name));
 Future<void> openWork(
   WidgetTester t,
@@ -152,6 +158,7 @@ void main() {
         ..replies.addAll([
           (uri) => page(uri, [1], next: 'old-page', total: 2),
           (_) => slow.future,
+          (_) => roster(),
           (uri) => page(uri, [42]),
         ]);
       await openWork(t, wire, category: 'all');
@@ -161,12 +168,13 @@ void main() {
       await t.tap(key('work-team'));
       await t.pump();
       await t.pump(const Duration(milliseconds: 350));
-      await t.enterText(key('work-team-id'), '2');
-      await t.tap(key('work-team-apply'));
+      await t.tap(key('team-2'));
       await t.pumpAndSettle();
       expect(wire.visits.last.queryParameters['team_id'], '2');
       expect(wire.visits.last.queryParameters.containsKey('cursor'), isFalse);
       expect(find.text('Item 42'), findsOneWidget);
+      expect(find.text('Second team'), findsOneWidget);
+      expect(wire.visits.where((u) => u.path.endsWith('/summary')), isEmpty);
       slow.complete(page(oldRequest, [99]));
       await t.pumpAndSettle();
       expect(find.text('Item 99'), findsNothing);
@@ -175,10 +183,73 @@ void main() {
     },
   );
 
+  testWidgets('a removed team is distinct from an unavailable work list', (
+    t,
+  ) async {
+    final wire = _Queue()
+      ..replies.addAll([
+        (uri) => page(uri, [1]),
+        (_) => roster(),
+        (uri) => page(uri, [2]),
+        (_) => const FactoryResponse(404, []),
+        (_) => roster(),
+        (uri) => page(uri, [3]),
+      ]);
+    await openWork(t, wire);
+    await t.tap(key('work-team'));
+    await t.pumpAndSettle();
+    await t.tap(key('team-2'));
+    await t.pumpAndSettle();
+    expect(find.text('Item 2'), findsOneWidget);
+    await t.tap(key('work-refresh'));
+    await t.pumpAndSettle();
+    expect(find.text('No team with that ID'), findsOneWidget);
+    expect(find.text('Item 2'), findsNothing);
+    expect(find.text('Work items unavailable'), findsNothing);
+    await t.tap(key('work-team'));
+    await t.pumpAndSettle();
+    await t.tap(key('team-all'));
+    await t.pumpAndSettle();
+    expect(find.text('Item 3'), findsOneWidget);
+    expect(wire.visits.last.queryParameters.containsKey('team_id'), isFalse);
+    expect(wire.visits.where((u) => u.path.endsWith('/summary')), isEmpty);
+  });
+
+  for (final refused in ['roster', 'summary']) {
+    testWidgets(
+      '401 on $refused returns to sign-in required, not the cached Overview',
+      (t) async {
+        final wire = _Queue()
+          ..replies.addAll([
+            (_) => ok(fixture('overview', 'normal')),
+            (_) =>
+                refused == 'roster' ? const FactoryResponse(401, []) : roster(),
+            if (refused == 'summary') (_) => const FactoryResponse(401, []),
+          ]);
+        await t.pumpWidget(SynthMobile(client: FactoryClient(transport: wire)));
+        await t.pumpAndSettle();
+        await t.tap(find.byTooltip('Teams'));
+        await t.pumpAndSettle();
+        if (refused == 'summary') {
+          await t.tap(key('team-2'));
+          await t.pumpAndSettle();
+        }
+        expect(find.text('Sign-in required'), findsOneWidget);
+        expect(find.text('Work items · 132'), findsNothing);
+        expect(
+          t
+              .widget<IconButton>(
+                find.widgetWithIcon(IconButton, Icons.groups_outlined),
+              )
+              .onPressed,
+          isNull,
+        );
+      },
+    );
+  }
+
   for (final from in ['list', 'detail', 'popped detail']) {
-    testWidgets('401 from $from clears every observation route', (
-      t,
-    ) async {
+    testWidgets('401 from $from clears every observation route', (t) async {
       final slow = Completer<FactoryResponse>();
       final wire = _Queue()
         ..replies.addAll([
