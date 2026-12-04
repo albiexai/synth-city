@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
 
+part 'team_models.dart';
 part 'work_items.dart';
 
 const _maxResponseBytes = 1024 * 1024;
@@ -20,10 +21,11 @@ abstract interface class FactoryTransport {
 }
 
 final class FactoryResponse {
-  const FactoryResponse(this.statusCode, this.body);
+  const FactoryResponse(this.statusCode, this.body, {this.retryAfter});
 
   final int statusCode;
   final List<int> body;
+  final String? retryAfter;
 }
 
 class FactoryReadException implements Exception {
@@ -38,6 +40,15 @@ final class SignInRequired extends FactoryReadException {
 
   @override
   String toString() => 'Sign-in required.';
+}
+
+final class FactoryRateLimited extends FactoryReadException {
+  const FactoryRateLimited(this.retryAt);
+
+  final DateTime retryAt;
+
+  @override
+  String toString() => 'Factory read rate limited.';
 }
 
 typedef _Json = Map<String, Object?>;
@@ -85,31 +96,37 @@ final class Overview {
 // zone and silently carries overflowing months, days and times forward.
 final _instant = RegExp(
   r'^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d'
-  r'(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$',
+  r'(?:\.\d+)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$',
 );
 
-DateTime _parseInstant(Object? value) {
+DateTime _parseInstant(Object? value, {bool allowNaiveUtc = false}) {
   if (value is! String) throw const FactoryReadException();
   final match = _instant.firstMatch(value);
-  if (match == null) throw const FactoryReadException();
+  if (match == null || (match[4] == null && !allowNaiveUtc)) {
+    throw const FactoryReadException();
+  }
   final month = int.parse(match[2]!);
   final day = int.parse(match[3]!);
   final date = DateTime.utc(int.parse(match[1]!), month, day);
   if (date.month != month || date.day != day) {
     throw const FactoryReadException();
   }
-  return DateTime.parse(value);
+  return DateTime.parse(match[4] == null ? '${value}Z' : value);
 }
 
 final class FactoryClient {
   FactoryClient({
     FactoryTransport? transport,
     CredentialSource? credentialSource,
+    DateTime Function()? now,
   }) : _transport = transport ?? _IoTransport(),
-       _credentialSource = credentialSource ?? _noCredential;
+       _credentialSource = credentialSource ?? _noCredential,
+       _now = now ?? DateTime.now;
 
   final FactoryTransport _transport;
   final CredentialSource _credentialSource;
+  final DateTime Function() _now;
+  final _retryAt = <Uri, DateTime>{};
   bool _closed = false;
 
   static String? _noCredential(Uri _) => null;
@@ -143,6 +160,23 @@ final class FactoryClient {
   Future<Overview> overview(Uri origin) async =>
       Overview._decode(await _read(origin, '/api/v1/factory/overview'));
 
+  static const _teamsPath = '/api/v1/agent-teams/presets';
+
+  Future<List<TeamPreset>> teams(Uri origin) async =>
+      TeamPreset._roster(await _getJson(origin, _teamsPath));
+
+  Future<TeamSummary> teamSummary(Uri origin, int id) async {
+    if (id <= 0) throw const FactoryReadException();
+    return TeamSummary._decode(
+      await _getJson(
+        origin,
+        '$_teamsPath/$id/summary',
+        notFound: const UnknownTeam(),
+      ),
+      id,
+    );
+  }
+
   static const _workPath = '/api/v1/factory/work-items';
 
   Future<WorkPage> workItems(
@@ -155,6 +189,7 @@ final class FactoryClient {
     final envelope = await _read(
       origin,
       _workPath,
+      notFound: teamId == null ? null : const UnknownTeam(),
       query: {
         'category': category,
         if (teamId != null) 'team_id': '$teamId',
@@ -166,7 +201,11 @@ final class FactoryClient {
 
   Future<WorkItem> workItem(Uri origin, int id) async {
     if (id <= 0) throw const FactoryReadException();
-    final envelope = await _read(origin, '$_workPath/$id', itemDetail: true);
+    final envelope = await _read(
+      origin,
+      '$_workPath/$id',
+      notFound: const WorkItemGone(),
+    );
     final item = WorkItem._decode(envelope.data['work_item']);
     if (item.id != id) throw const FactoryReadException();
     return item;
@@ -176,11 +215,32 @@ final class FactoryClient {
     Uri origin,
     String path, {
     Map<String, String>? query,
-    bool itemDetail = false,
+    FactoryReadException? notFound,
+  }) async {
+    final data = await _getJson(origin, path, query: query, notFound: notFound);
+    if (data['schema_version'] is! int || data['schema_version'] != 1) {
+      throw const FactoryReadException();
+    }
+    return (data: data, generatedAt: _parseInstant(data['generated_at']));
+  }
+
+  void _respectBackoff(Uri base) {
+    final deadline = _retryAt[base];
+    if (deadline == null) return;
+    if (_now().isBefore(deadline)) throw FactoryRateLimited(deadline);
+    _retryAt.remove(base);
+  }
+
+  Future<_Json> _getJson(
+    Uri origin,
+    String path, {
+    Map<String, String>? query,
+    FactoryReadException? notFound,
   }) async {
     if (_closed) throw const FactoryReadException();
     try {
       final base = parseOrigin(origin.toString());
+      _respectBackoff(base);
       final authorization = await Future<String?>.sync(
         () => _credentialSource(base),
       ).timeout(_readTimeout);
@@ -194,6 +254,8 @@ final class FactoryClient {
                   _invalidHeader.hasMatch(authorization)))) {
         throw const FactoryReadException();
       }
+      // Another read may have received a 429 while credentials were pending.
+      _respectBackoff(base);
       final response = await _transport.get(
         base.replace(path: path, queryParameters: query),
         authorization: authorization,
@@ -202,20 +264,23 @@ final class FactoryClient {
       if (response.statusCode == HttpStatus.unauthorized) {
         throw const SignInRequired();
       }
-      if (itemDetail && response.statusCode == HttpStatus.notFound) {
-        throw const WorkItemGone();
+      if (response.statusCode == HttpStatus.tooManyRequests) {
+        final next = _retryDeadline(response.retryAfter, _now().toUtc());
+        final current = _retryAt[base];
+        final deadline = current != null && current.isAfter(next)
+            ? current
+            : next;
+        _retryAt[base] = deadline;
+        throw FactoryRateLimited(deadline);
+      }
+      if (notFound != null && response.statusCode == HttpStatus.notFound) {
+        throw notFound;
       }
       if (response.statusCode != HttpStatus.ok ||
           response.body.length > _maxResponseBytes) {
         throw const FactoryReadException();
       }
-      final Object? data = jsonDecode(utf8.decode(response.body));
-      if (data is! _Json ||
-          data['schema_version'] is! int ||
-          data['schema_version'] != 1) {
-        throw const FactoryReadException();
-      }
-      return (data: data, generatedAt: _parseInstant(data['generated_at']));
+      return _expect<_Json>(jsonDecode(utf8.decode(response.body)));
     } on FactoryReadException {
       rethrow;
     } on Exception {
@@ -229,6 +294,59 @@ final class FactoryClient {
     if (_closed) return;
     _closed = true;
     _transport.close();
+  }
+}
+
+final _seconds = RegExp(r'^[0-9]+$');
+final _lastHttpDate = DateTime.utc(9999, 12, 31, 23, 59, 59);
+
+DateTime _retryDeadline(String? header, DateTime now) {
+  final value = header?.trim();
+  // A malformed or absent header must not turn a 429 into a retry loop.
+  var seconds = 60;
+  if (value != null && _seconds.hasMatch(value)) {
+    seconds = int.tryParse(value) ?? 0x7fffffffffffffff;
+  } else if (value != null) {
+    final date = _httpDate(value, now);
+    if (date != null) return date.isBefore(now) ? now : date;
+  }
+  // Saturate before constructing Duration: the multiply to microseconds
+  // can overflow even when the header fits into a machine integer.
+  if (seconds > _lastHttpDate.difference(now).inSeconds) return _lastHttpDate;
+  return now.add(Duration(seconds: seconds));
+}
+
+// HTTP senders use IMF-fixdate; recipients can also receive these two
+// obsolete wire forms. Normalize them before validating the calendar date.
+final _rfc850 = RegExp(
+  r'^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), '
+  r'(\d\d)-([A-Za-z]{3})-(\d\d) (\d\d:\d\d:\d\d) GMT$',
+);
+final _asctime = RegExp(
+  r'^([A-Za-z]{3}) ([A-Za-z]{3}) ([ \d]\d) (\d\d:\d\d:\d\d) (\d{4})$',
+);
+
+DateTime? _httpDate(String value, DateTime now) {
+  var standard = value;
+  final legacy = _rfc850.firstMatch(value);
+  if (legacy != null) {
+    final yy = int.parse(legacy[4]!);
+    final year = now.year + 50 - ((now.year + 50 - yy) % 100);
+    standard =
+        '${value.substring(0, 3)}, ${legacy[2]} ${legacy[3]} '
+        '$year ${legacy[5]} GMT';
+  } else if (_asctime.firstMatch(value) case final match?) {
+    final day = match[3]!.replaceFirst(' ', '0');
+    standard = '${match[1]}, $day ${match[2]} ${match[5]} ${match[4]} GMT';
+  }
+  // HttpDate.parse (like DateTime.utc) carries out-of-range days forward.
+  // Round-trip so e.g. 31 February cannot choose the client's retry time.
+  if (standard.length != 29) return null;
+  try {
+    final date = HttpDate.parse(standard);
+    return HttpDate.format(date) == standard ? date : null;
+  } on HttpException {
+    return null;
   }
 }
 
@@ -266,6 +384,14 @@ final class _IoTransport implements FactoryTransport {
       request.headers.set(HttpHeaders.authorizationHeader, authorization);
     }
     final response = await request.close();
+    if (response.statusCode == HttpStatus.tooManyRequests) {
+      final values = response.headers[HttpHeaders.retryAfterHeader];
+      return FactoryResponse(
+        response.statusCode,
+        const [],
+        retryAfter: values?.length == 1 ? values!.single : null,
+      );
+    }
     if (response.statusCode != HttpStatus.ok) {
       return FactoryResponse(response.statusCode, const []);
     }

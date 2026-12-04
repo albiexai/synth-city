@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'factory_client.dart';
+import 'teams_screen.dart';
 import 'work_list_controller.dart';
 
 const workCategoryLabels = {
@@ -40,6 +41,7 @@ class WorkListScreen extends StatefulWidget {
 class _WorkListScreenState extends State<WorkListScreen> {
   late final WorkListController work;
   final scroll = ScrollController();
+  String? selectedTeamName;
 
   @override
   void initState() {
@@ -68,13 +70,19 @@ class _WorkListScreenState extends State<WorkListScreen> {
   }
 
   Future<void> chooseTeam() async {
-    // Null cancels the dialog. An empty field explicitly selects all teams.
-    final choice = await showDialog<String>(
-      context: context,
-      builder: (_) => _TeamDialog(teamId: work.teamId),
+    final picker = TeamsScreen(
+      client: widget.client,
+      origin: widget.origin,
+      onSignInRequired: widget.onSignInRequired,
+      pickTeam: true,
+      selectedTeamId: work.teamId,
     );
+    final choice = await Navigator.of(
+      context,
+    ).push<TeamSelection>(MaterialPageRoute(builder: (_) => picker));
     if (choice != null && mounted) {
-      selectFilter(work.category, int.tryParse(choice, radix: 10));
+      setState(() => selectedTeamName = choice.team?.name);
+      selectFilter(work.category, choice.team?.id);
     }
   }
 
@@ -131,7 +139,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
                         label: Text(
                           work.teamId == null
                               ? 'All teams'
-                              : 'Team ${work.teamId}',
+                              : selectedTeamName ?? 'Team ${work.teamId}',
                         ),
                       ),
                     ],
@@ -220,7 +228,12 @@ class _WorkListScreenState extends State<WorkListScreen> {
       children: [
         if (busy)
           const LinearProgressIndicator(semanticsLabel: 'Reading work items'),
-        if (work.failed == WorkRead.firstPage && (total != null || !busy))
+        if (work.unknownTeam)
+          const _Notice(
+            'No team with that ID',
+            message: 'Choose another team to see its work.',
+          )
+        else if (work.failed == WorkRead.firstPage && (total != null || !busy))
           _Notice(
             total == null ? 'Work items unavailable' : 'Stale · refresh failed',
             message: total == null
@@ -244,62 +257,6 @@ class _WorkListScreenState extends State<WorkListScreen> {
       ],
     );
   }
-}
-
-class _TeamDialog extends StatefulWidget {
-  const _TeamDialog({required this.teamId});
-  final int? teamId;
-
-  @override
-  State<_TeamDialog> createState() => _TeamDialogState();
-}
-
-class _TeamDialogState extends State<_TeamDialog> {
-  late String input = widget.teamId?.toString() ?? '';
-  String? error;
-
-  void apply() {
-    final text = input.trim();
-    final id = int.tryParse(text, radix: 10);
-    if (text.isNotEmpty && (id == null || id < 1)) {
-      setState(() => error = 'Enter a positive team ID.');
-      return;
-    }
-    Navigator.of(context).pop(text);
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Filter by team'),
-    scrollable: true,
-    content: TextFormField(
-      key: const ValueKey('work-team-id'),
-      initialValue: input,
-      keyboardType: TextInputType.number,
-      textInputAction: TextInputAction.done,
-      decoration: InputDecoration(
-        labelText: 'Team ID',
-        helperText: 'Leave blank for all teams.',
-        errorText: error,
-      ),
-      onChanged: (value) {
-        input = value;
-        if (error != null) setState(() => error = null);
-      },
-      onFieldSubmitted: (_) => apply(),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Cancel'),
-      ),
-      FilledButton(
-        key: const ValueKey('work-team-apply'),
-        onPressed: apply,
-        child: const Text('Apply'),
-      ),
-    ],
-  );
 }
 
 class _WorkDetailScreen extends StatefulWidget {

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'factory_client.dart';
 import 'overview_controller.dart';
+import 'teams_screen.dart';
 import 'work_screens.dart';
 
 void main() => runApp(const SynthMobile());
@@ -52,6 +53,17 @@ class _SynthMobileState extends State<SynthMobile> {
     );
   }
 
+  void _openTeams() {
+    final screen = TeamsScreen(
+      client: client,
+      origin: controller.origin,
+      onSignInRequired: controller.onSignInRequired,
+    );
+    navigator.currentState!.push<void>(
+      MaterialPageRoute(builder: (_) => screen),
+    );
+  }
+
   @override
   void dispose() {
     controller.dispose();
@@ -72,15 +84,24 @@ class _SynthMobileState extends State<SynthMobile> {
     debugShowCheckedModeBanner: false,
     theme: theme(Brightness.light),
     darkTheme: theme(Brightness.dark),
-    home: _OverviewScreen(controller: controller, openWork: _openWork),
+    home: _OverviewScreen(
+      controller: controller,
+      openWork: _openWork,
+      openTeams: _openTeams,
+    ),
   );
 }
 
 class _OverviewScreen extends StatelessWidget {
-  const _OverviewScreen({required this.controller, required this.openWork});
+  const _OverviewScreen({
+    required this.controller,
+    required this.openWork,
+    required this.openTeams,
+  });
 
   final OverviewController controller;
   final ValueChanged<String> openWork;
+  final VoidCallback openTeams;
 
   Future<void> changeController(BuildContext context) async {
     final origin = await showDialog<Uri>(
@@ -102,6 +123,13 @@ class _OverviewScreen extends StatelessWidget {
           appBar: AppBar(
             title: const Text('Synth City'),
             actions: [
+              IconButton(
+                tooltip: 'Teams',
+                icon: const Icon(Icons.groups_outlined),
+                onPressed: controller.status == OverviewStatus.signInRequired
+                    ? null
+                    : openTeams,
+              ),
               IconButton(
                 tooltip: 'Change controller',
                 icon: const Icon(Icons.dns_outlined),
