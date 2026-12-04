@@ -18,7 +18,7 @@ Synth City today serves one human. A small group of developers should be able to
 ## Goals
 
 1. Several humans use one factory, each identified, with roles.
-2. Each team has an owner and optional maintainers, who are **that team's Directors**. Only they, or an admin, act on the team. Everyone can see every team.
+2. Each team has an owner and optional maintainers, who are **that team's Directors**. Only they, or an admin, act on the team. Every signed-in user can see every team.
 3. Each team has exactly one GitHub identity.
 4. Every Supervisor is the **delegate of a user** and can act only where that user can.
 5. A **factory Supervisor** always exists for unattended work, so team Supervisors can be truly optional.
@@ -46,13 +46,14 @@ Synth City today serves one human. A small group of developers should be able to
 - **Sign-in with GitHub** is the primary way in: the OAuth web flow in the browser, and the **device flow** in the TUI. The callback is a browser redirect, so a factory on a private network works with outbound access to GitHub only. Each factory registers its own OAuth app (or uses a GitHub App's user sign-in), once, as an admin task.
 - **Admission:** a GitHub login can sign in only if the admin has added it, or its GitHub organisation, to the factory's allowlist. Unknown users get nothing.
 - **Roles:** each user is an **admin** or a **member**. There may be several admins.
+- **Reading requires sign-in.** Once sign-in is configured, every read (teams, work, campaigns, Supervisor status, retrospectives) needs a signed-in user or the emergency key. Nobody who merely reaches the factory's address can see its teams, issues or Supervisor notes. The liveness check stays open.
 - **Emergency key:** `OPERATOR_TOKEN` remains as an admin key that works without GitHub. It is used to set up the first admin, and when GitHub or sign-in is unavailable. Its use is audited as "emergency key".
 
 ### Teams and Directors
 - Each team has one **owner** (the user who provisioned it) and zero or more **maintainers**.
 - **The owner and maintainers are that team's Directors.** Maintainers can do everything the owner can, except transfer ownership or delete the team.
 - The owner adds and removes maintainers. **The admin** can add a maintainer to any team or transfer its ownership, for example when an owner is away. Every role change is audited.
-- All users can see all teams. Only a team's Directors act on it.
+- All signed-in users can see all teams. Only a team's Directors act on it.
 
 ### Who holds today's Director actions
 | Today | New holder |
@@ -86,7 +87,7 @@ The rule that a Director action never arrives through an agent's Mail session st
 ## Steps
 
 1. **Users and roles.** Users, admin and member roles, team owner and maintainers. On upgrade, the operator token maps to the first admin user, who owns every existing team. Every `require_director_action()` check becomes "is a Director of this team, or an admin" (factory-wide actions: admin). The audit log records the user. The single-user behaviour is unchanged.
-2. **GitHub sign-in:** the OAuth web flow, the TUI device flow, the admin allowlist, sessions. The operator token is demoted to the emergency key.
+2. **GitHub sign-in:** the OAuth web flow, the TUI device flow, the admin allowlist, sessions. Reads require sign-in once it is configured. The operator token is demoted to the emergency key.
 3. **Team ownership in the UI and TUI:** showing owners and maintainers, adding and removing maintainers, admin handover and transfer, all audited.
 4. **One GitHub identity per team,** for the controller's calls and the agents' `git` and `gh`, building on the scope's auth mode.
 5. **Supervisors as user delegates and the required factory Supervisor:** #1953 rewritten around users, the factory Supervisor fallback and handover, the autonomy requirement and escalation routing.
@@ -106,6 +107,7 @@ These answer the reviewer's questions. Each follows from the approved model; fla
 3. **The emergency key is an admin, everywhere an admin is allowed.** That includes team-Director routes, because an admin may act on any team in a recorded emergency. Every use of the emergency key is audited as "emergency key", and a team action taken with it is also recorded on the team. Clients that use the token today keep working.
 4. **The factory Supervisor is a separate, factory-level binding.** Store it as its own setting, not by writing its actor into teams. `supervisor_actor_id IS NULL` keeps meaning "this team has no Supervisor of its own", and the factory Supervisor covers those teams by rule, without a migration rewriting them. A handover is a separate, recorded marker on the team ("handed to the factory Supervisor" with who and when), so handing back restores the team's own Supervisor exactly.
 5. **A team's GitHub credential is never an environment variable.** No `export`, and no tmux global or per-session environment, because tmux exposes those (`show-environment`) to any pane on the server. Provision it as a per-team `gh` configuration directory and git credential helper, readable only by the agent account, that the team's sessions point at. The shared agent account is trusted (see Non-goals), so per-team files are enough. This keeps secrets out of tmux.
+6. **Reads require sign-in, but only once sign-in is configured.** (Director decision, 2026-12-04: "require sign-in for reads".) Today every read route answers without a credential. A shared factory must not show its teams, issues and Supervisor notes to anyone who can reach it. To keep goal 7, the rule switches on with sign-in: a factory with no OAuth app configured keeps today's open reads, and a factory with sign-in configured refuses anonymous reads (401) on every route except the liveness check. Agents keep reading through their own credentials (Mail sessions, the Supervisor's actor credential), and the emergency key reads everything. Clients, including the TUI and the mobile prototype (#1967), send their credential on reads as well as on actions.
 
 ## Left to the builder
 
