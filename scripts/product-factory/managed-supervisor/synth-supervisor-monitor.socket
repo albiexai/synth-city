@@ -1,0 +1,11 @@
+[Unit]
+Description=Private Supervisor reconciliation socket for the controller account
+
+[Socket]
+ListenSequentialPacket=/run/synth-supervisor-monitor.sock
+Accept=yes
+SocketUser=root
+SocketGroup=deckproductctl
+SocketMode=0660
+MaxConnections=8
+RemoveOnStop=yes

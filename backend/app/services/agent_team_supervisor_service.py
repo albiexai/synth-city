@@ -76,6 +76,13 @@ def supervisor_observation(team, *, now: datetime | None = None, actor=None, qui
             "attention": "Supervisor check-in overdue" if status in {"late", "absent"} and not quiet else None}
 
 
+def _report_observation(team, **options) -> dict:
+    observation = supervisor_observation(team, **options)
+    if observation["actor_id"] is not None and team.supervisor_last_run_id is not None:
+        observation["run_id"] = team.supervisor_last_run_id
+    return observation
+
+
 async def team_needs_no_supervision(db, team) -> bool:
     """A paused team with no unfinished work item in any of its scopes, whatever filter a reader applies (#1132)."""
     if team.autonomy_enabled:
@@ -136,7 +143,7 @@ async def observe_supervisor(db, preset_id: int, *, now: datetime | None = None)
     if team is None:
         return None
     actor = await db.get(MailExternalActor, team.supervisor_actor_id) if team.supervisor_actor_id else None
-    observation = supervisor_observation(team, now=current, actor=actor, quiet=await team_needs_no_supervision(db, team),
+    observation = _report_observation(team, now=current, actor=actor, quiet=await team_needs_no_supervision(db, team),
                                          team_context_key=team_key)
     old_status, new_status = team.supervisor_observed_status, observation["status"]
     if old_status == new_status or (old_status is None and new_status == "none"):
@@ -180,6 +187,7 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
         raise ValueError("supervisor_actor_missing")
     old_actor, old_grace = team.supervisor_actor_id, team.supervisor_grace_seconds
     values = {"supervisor_actor_id": actor_id, "updated_at": current.replace(tzinfo=None),
+              "supervisor_last_run_id": None,
               "supervisor_binding_version": AgentTeamPreset.supervisor_binding_version + 1}
     if actor_id != old_actor:
         values.update(supervisor_checked_at=None, supervisor_next_check_at=None, supervisor_note=None,
@@ -205,7 +213,8 @@ async def bind_supervisor(db, preset_id: int, *, actor_id: int | None,
 
 
 async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
-                             note: str | None = None, *, now: datetime | None = None) -> dict:
+                             note: str | None = None, *, now: datetime | None = None,
+                             managed: tuple[str, str] | None = None) -> dict:
     """Accept a promise only from the currently bound external actor."""
     current = utc_datetime(now or datetime.now(timezone.utc))
     promise = validate_promise(next_check_at, now=current)
@@ -217,13 +226,21 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
     if team is None or team.supervisor_actor_id != actor.id:
         raise PermissionError("supervisor_actor_not_bound")
     previous_status = team.supervisor_observed_status
-    result = await db.execute(update(AgentTeamPreset).where(*_current_binding(team))
+    guards = list(_current_binding(team))
+    if managed is not None:
+        from app.services.supervisor_runner.store import report_authority
+        guards.append(report_authority(*managed, preset_id).scalar_subquery() == actor.id)
+    result = await db.execute(update(AgentTeamPreset).where(*guards)
         .values(supervisor_checked_at=current.replace(tzinfo=None),
+                supervisor_last_run_id=managed[0] if managed else None,
                 supervisor_next_check_at=promise.replace(tzinfo=None), supervisor_note=clean_note(note),
                 supervisor_observed_status="healthy").execution_options(synchronize_session=False))
     if result.rowcount != 1:
         await db.rollback()
         raise PermissionError("supervisor_actor_not_bound")
+    if managed is not None:
+        from app.models.database import SupervisorRunEvent
+        db.add(SupervisorRunEvent(run_id=managed[0], event="report_authorized"))
     if previous_status != "healthy":
         await _commit_event(db, event_kind="policy_change", source="agent_team_supervisor.clock",
             occurred_at=current, actor=audit.derive_actor(actor_kind="system"), team_preset_id=preset_id,
@@ -235,7 +252,7 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
     if team is None:
         # The check-in is committed, and the team was deleted before the response. The caller refreshes (HTTP 409).
         raise ValueError("supervisor_binding_changed")
-    result = supervisor_observation(team, now=current, actor=actor, quiet=await team_needs_no_supervision(db, team),
+    result = _report_observation(team, now=current, actor=actor, quiet=await team_needs_no_supervision(db, team),
                                     team_context_key=team_key)
     from app.services.github_team_idle_service import github_team_idle_service
     from sqlalchemy.ext.asyncio import async_sessionmaker

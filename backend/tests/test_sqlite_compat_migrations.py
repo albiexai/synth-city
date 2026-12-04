@@ -2183,14 +2183,15 @@ async def test_supervisor_binding_version_column_migrates_existing_teams_and_rep
         async with engine.connect() as conn:
             await conn.run_sync(Base.metadata.create_all)
             await conn.execute(text("ALTER TABLE agent_team_presets DROP COLUMN supervisor_binding_version"))
+            await conn.execute(text("ALTER TABLE agent_team_presets DROP COLUMN supervisor_last_run_id"))
             await conn.execute(text("INSERT INTO agent_team_presets (name, description, created_at, updated_at, autonomy_enabled) "
                                     "VALUES ('Existing', 'Keep this team.', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0)"))
             for _ in range(2):
                 await _run_sqlite_compat_migrations(conn)
                 columns = {row[1] for row in (await conn.execute(text("PRAGMA table_info(agent_team_presets)"))).all()}
                 assert "supervisor_binding_version" in columns
-                row = (await conn.execute(text("SELECT description, supervisor_binding_version FROM agent_team_presets"))).one()
-                assert tuple(row) == ("Keep this team.", 0)
+                row = (await conn.execute(text("SELECT description, supervisor_binding_version, supervisor_last_run_id FROM agent_team_presets"))).one()
+                assert tuple(row) == ("Keep this team.", 0, None)
             info = {row[1]: row for row in (await conn.execute(text("PRAGMA table_info(agent_team_presets)"))).all()}
             assert info["supervisor_binding_version"][3] == 1 and info["supervisor_binding_version"][4] == "0"  # NOT NULL, DEFAULT 0
             await conn.execute(text("UPDATE agent_team_presets SET supervisor_binding_version = 4"))

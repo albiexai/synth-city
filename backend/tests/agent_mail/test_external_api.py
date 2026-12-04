@@ -120,6 +120,8 @@ async def test_external_actor_credential_lifecycle_and_audit(client, db):
     assert rotated.json()["actor"]["id"] == actor["id"]
     assert (await client.get(me, headers=_auth(old))).status_code == 401
     assert (await client.get(me, headers=_auth(rotated_token))).status_code == 200
+    assert (await client.post("/api/v1/external/agent-mail/supervisor-checkin",
+                              headers=_auth(rotated_token), json={"preset_id": 1})).status_code == 422
 
     revoked = await client.post(f"{path}/revoke", headers=DIRECTOR_HEADERS)
     assert revoked.status_code == 200

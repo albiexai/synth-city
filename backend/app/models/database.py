@@ -19,7 +19,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.database import Base
+from app.models.base import Base
 
 
 class Project(Base):
@@ -182,6 +182,7 @@ class AgentTeamPreset(Base):
     supervisor_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     supervisor_next_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     supervisor_note: Mapped[str | None] = mapped_column(String, nullable=True)
+    supervisor_last_run_id: Mapped[str | None] = mapped_column(String, nullable=True)
     supervisor_grace_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Counts the binding writes of this team. A write that carries the version it reviewed cannot change a newer binding.
     supervisor_binding_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
@@ -997,6 +998,49 @@ class MailExternalActor(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_by: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class ManagedSupervisorRun(Base):
+    """Reservation survives process loss. Only a proven exit clears ended_at's unique slot."""
+
+    __tablename__ = "managed_supervisor_runs"
+    __table_args__ = (
+        Index("uix_managed_supervisor_active_actor", "actor_id", unique=True,
+              sqlite_where=text("ended_at IS NULL"), postgresql_where=text("ended_at IS NULL")),
+    )
+    run_id: Mapped[str] = mapped_column(String, primary_key=True)
+    request_key: Mapped[str] = mapped_column(String, unique=True)
+    actor_id: Mapped[int] = mapped_column(Integer)
+    # Reviewed team lifetimes and launch settings, never command lines or credentials.
+    specification: Mapped[dict] = mapped_column(JSON)
+    unit: Mapped[str] = mapped_column(String, unique=True)
+    state: Mapped[str] = mapped_column(String)
+    boot_id: Mapped[str | None] = mapped_column(String)
+    pid: Mapped[int | None] = mapped_column(Integer)
+    start_ticks: Mapped[int | None] = mapped_column(BigInteger)
+    native_session_id: Mapped[str | None] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime)
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+
+
+class SupervisorReportGrant(Base):
+    """Only a verifier; never an operator, session-slot or external Mail credential."""
+
+    __tablename__ = "supervisor_report_grants"
+    run_id: Mapped[str] = mapped_column(ForeignKey("managed_supervisor_runs.run_id"), primary_key=True)
+    digest: Mapped[str] = mapped_column(String, unique=True)
+    # Actor verifier at issuance; compare during the check-in write to fence rotation.
+    actor_generation: Mapped[str] = mapped_column(String)
+
+
+class SupervisorRunEvent(Base):
+    __tablename__ = "supervisor_run_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("managed_supervisor_runs.run_id"), index=True)
+    event: Mapped[str] = mapped_column(String)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class MailMessage(Base):
