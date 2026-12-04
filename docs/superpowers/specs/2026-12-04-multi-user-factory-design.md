@@ -1,6 +1,6 @@
-# Multi-user factory: users, team Directors, per-team GitHub identity, and Supervisors as delegates
+# Multi-user factory: users, team Directors, sign-in, and Supervisors as delegates
 
-**Status:** design approved in conversation on 2026-12-04. To be planned and built in five steps (below).
+**Status:** design approved in conversation on 2026-12-04, revised the same day after a correctness review and a simplification review (decision 7). To be planned and built in five steps (below).
 
 ## Intent
 
@@ -21,11 +21,11 @@ Synth City today serves one human. A small group of developers should be able to
 ## Goals
 
 1. Several humans use one factory, each identified, with roles.
-2. Each team has an owner and optional maintainers, who are **that team's Directors**. Only they, or an admin, act on the team. Every signed-in user can see every team.
-3. Each team has exactly one GitHub identity.
+2. Each team has a set of **Directors**. Only they, or an admin, act on the team. Every signed-in user can see every team.
+3. Each team has exactly one GitHub identity: the factory's, unless the team replaces it with its own GitHub App installation.
 4. Every Supervisor is the **delegate of a user** and can act only where that user can.
-5. A **factory Supervisor** always exists for unattended work, so team Supervisors can be truly optional.
-6. Sign-in works the same in the web UI and the TUI, and across several factories, without a separate key per factory.
+5. A **factory Supervisor** covers teams that have no Supervisor of their own, so team Supervisors can be truly optional.
+6. Sign-in works the same in the web UI, the TUI and the mobile app, and across several factories, without a separate key per factory.
 7. A single-user factory behaves exactly as today after every step.
 
 ## Non-goals
@@ -33,12 +33,13 @@ Synth City today serves one human. A small group of developers should be able to
 - **Isolation between teams or users within one factory.** Users and teams in one factory trust each other like colleagues on one machine. Anyone needing stronger isolation runs a separate factory. The shared agent account stays.
 - **Assigning or restricting model subscriptions per user.** Deferred. The subscription pool and harness logins stay an admin resource, shared by all users.
 - **More than one GitHub identity inside one team.**
+- **Organisation-based admission.** The allowlist names GitHub logins. Admitting a whole GitHub organisation is in the Backlog.
 - **Hosted multi-tenant SaaS.**
 
 ## Anti-goals (a failure even if it works)
 
 - Any Supervisor or other agent gaining a power its human does not have, or performing a Director action through Mail.
-- A user acting on a team where they are not a Director, other than an admin in a recorded emergency.
+- A user acting on a team where they are not a Director. (An admin who needs to act on a team first adds themselves as a Director, which is recorded.)
 - Escalations that reach no one.
 - A sleeping laptop, meaning an overdue Supervisor, stopping the whole factory.
 - An upgrade that changes behaviour for an existing single-user factory.
@@ -46,50 +47,52 @@ Synth City today serves one human. A small group of developers should be able to
 ## The model
 
 ### Users and roles
-- **Sign-in with GitHub** is the primary way in: the OAuth web flow in the browser, and the **device flow** in the TUI. The callback is a browser redirect, so a factory on a private network works with outbound access to GitHub only. Each factory registers its own OAuth app (or uses a GitHub App's user sign-in), once, as an admin task.
-- **Admission:** a GitHub login can sign in only if the admin has added it, or its GitHub organisation, to the factory's allowlist. Unknown users get nothing.
-- **Roles:** each user is an **admin** or a **member**. There may be several admins.
-- **Reading requires sign-in.** Once sign-in is configured, every read (teams, work, campaigns, Supervisor status, retrospectives) needs a signed-in user or the emergency key. Nobody who merely reaches the factory's address can see its teams, issues or Supervisor notes. The liveness check stays open and exposes nothing beyond liveness (see decision 6).
-- **Emergency key:** `OPERATOR_TOKEN` remains as an admin key that works without GitHub. It is used to set up the first admin, and when GitHub or sign-in is unavailable. Its use is audited as "emergency key".
-- **Sessions.** The browser holds its session in a secure, HttpOnly, SameSite cookie, because the terminal WebSocket cannot send a header, and every cookie-authenticated write also carries an anti-CSRF token. The TUI and the mobile app send a session token in a header. Removing a user or revoking their access ends their sessions and disables their Supervisors at once. The factory never lets its last admin be removed or demoted.
+- **Sign-in with GitHub** is the primary way in: the OAuth web flow in the browser, and the **device flow** in the TUI and the mobile app. The callback is a browser redirect, so a factory on a private network works with outbound access to GitHub only. Each factory registers its own OAuth app (or uses a GitHub App's user sign-in), once, as an admin task.
+- **Admission:** a GitHub login can sign in only if an admin has added it to the factory's allowlist. Unknown users get nothing.
+- **Roles:** each user is an **admin** or a **member**. There may be several admins. The factory never lets its last admin be removed or demoted.
+- **Emergency key:** `OPERATOR_TOKEN` remains as an admin key that works without GitHub. It is used to set up the first admin, and when GitHub or sign-in is unavailable. Its use is audited as "emergency key". **Sign-in can only be configured on a factory that has an operator key**, so there is always an emergency key once sign-in is on.
+- **Sessions.** Every client (browser, TUI, mobile) sends a session token in a header. The browser keeps it in sessionStorage, as it keeps the operator key today. Terminal WebSockets keep using today's short-lived, single-use terminal ticket, which is issued over an ordinary authenticated request; no cookie, so no CSRF protection is needed. Accepted risk: script injected into the web UI could read the session token, exactly as it can read the operator key today. Removing a user ends their sessions and disables their Supervisors at once.
+- **Reading requires sign-in, once sign-in is configured.** One check covers every read: any signed-in user (or the emergency key) may read; reads that are operator-only today become admin-only. Nobody who merely reaches the factory's address can see its teams, issues or Supervisor notes. The liveness check stays open and answers only up or down (decision 6).
 
 ### Teams and Directors
-- Each team has one **owner** (the user who provisioned it) and zero or more **maintainers**.
-- **The owner and maintainers are that team's Directors.** Maintainers can do everything the owner can, except transfer ownership or delete the team.
-- **Teams made by duplication or by an agent** (`duplicate`, `from-agent-mail`, `from-agent-bridge`) are owned by the user on whose behalf the request was made: the signed-in user, or the user whose Supervisor or session made it.
-- The owner adds and removes maintainers. **The admin** can add a maintainer to any team or transfer its ownership, for example when an owner is away. Every role change is audited.
-- All signed-in users can see all teams. Only a team's Directors act on it.
-- **Admins acting on a team they do not direct** must give a reason. The action, the reason and the admin are recorded on the team and in the audit log. This is what "a recorded emergency" means everywhere in this document.
+- Each team has a set of one or more **Directors**. The user who creates a team becomes its first Director, and the team shows who created it.
+- Any Director of a team can add or remove its Directors. The last Director cannot be removed. Every change is audited.
+- **An admin can add themselves (or anyone) as a Director of any team**, for example when its Directors are away. That recorded role change is the emergency record; there is no separate "emergency" mode.
+- Teams made by duplication or by an agent (`duplicate`, `from-agent-mail`, `from-agent-bridge`) get as first Director the user on whose behalf the request was made: the signed-in user, or the user whose Supervisor or session made it.
+- Deleting a team is an admin action.
 
 ### Who holds today's Director actions
 | Today | New holder |
 |---|---|
-| Factory settings, upgrades, the factory-wide dispatch pause, external actors and credentials, deleting teams, the subscription pool and harness logins, the sign-in allowlist and roles | **Admin** |
-| A team's dispatch pause and autonomy, scope settings, binding its Supervisor, campaign start, finish, asks and lessons, recompute, approvals and dispositions | **That team's Directors**, and an admin in a recorded emergency |
+| Factory settings, upgrades, the factory-wide dispatch pause, external actors and credentials, deleting teams, the subscription pool and harness logins, the sign-in allowlist and roles, the factory Supervisor binding | **Admin** |
+| A team's dispatch pause and autonomy, scope settings, binding its Supervisor, campaign start, finish, asks and lessons, recompute, approvals and dispositions, work-item recovery | **That team's Directors** |
 | Typing into, pasting into or killing an agent's terminal pane | **A Director of that pane's team** (admin for panes that belong to no team) |
 | Spawning or killing a cc-bridge shell | **Admin** |
-| Issuing a read-only or attachment terminal token, pane preview | Any signed-in user (the read rule) |
+| Issuing a read-only or attachment terminal ticket, pane preview | Any signed-in user (the read rule) |
+
+The emergency key is an admin. An admin acts on a team's routes only by being one of its Directors; the emergency key is the exception, because it must work when sign-in does not.
 
 The rule that a Director action never arrives through an agent's Mail session stays, and now applies to **every** user-authority route: the single "who is acting" resolver refuses a Mail session as a source of user authority, so routes guarded by plain `require_operator` today gain the refusal too.
 
 ### GitHub identity per team
-- A team chooses one GitHub identity when it is provisioned (a bot account for the team, or a GitHub App installation, **never a person's own login or sign-in token**). The controller uses it for that team's GitHub calls, and that team's agents use it for `git` and `gh`.
-- The existing per-scope `github_auth_mode` and `github_app_installation_id` are the starting point. The credential is held by the factory and provisioned to the team's agent sessions, never shown in the UI or in Mail.
-- **Accepted risk.** Every team's agents run as the one shared agent account, so a team's credential files are readable by other teams' agents. Under the trust model (Non-goals) this is accepted, and it is the reason the identity must be a bot or an App installation rather than a person. Prefer short-lived installation tokens issued per lease (the existing `POST /git-credential` path) over long-lived tokens where the auth mode allows it.
+- By default a team uses the factory's GitHub identity, as today.
+- A team's Directors can replace it with **the team's own GitHub App installation**. The controller then uses that installation for the team's GitHub calls, and the team's agents get short-lived installation tokens per lease through the existing `POST /git-credential` path. No long-lived per-team token, and never a person's own login or sign-in token.
+- The existing per-scope `github_auth_mode` and `github_app_installation_id` are the starting point.
+- **Accepted risk.** All teams' agents run as one shared agent account, so a team's credential is reachable by other teams' agents for the token's short life. This is accepted under the trust model.
+- **To check before step 4:** that agents' `gh` can work from installation tokens without an environment variable (decision 5).
 
 ### Supervisors
 - **Team Supervisors are delegates of a user.** A Supervisor belongs to one user, and it can act only on teams where that user is a Director, and only through the allowlisted actions of the scoped Supervisor grant (#1953, re-based on users). Losing a Director role on a team removes that team from the user's Supervisors at once. A Supervisor may serve several teams of its user. Team Supervisors are **optional**.
-- **Supervisor Mail is limited to the user's teams.** In step 5, an external actor's Mail writes (messages, broadcasts, handoffs, context requests) are refused for teams where its user is not a Director, except for the factory Supervisor on teams it covers. Reading its own threads is unchanged.
-- **The factory Supervisor is the admin's delegate.** It runs factory matters: checkpoints and upgrades, the factory-wide pause, load and quota, incidents and cleanup. **It acts on a team only if that team has no Supervisor bound.** On a team with its own Supervisor, it observes and raises issues with that Supervisor and the team's Directors.
-- **Handover:** for a team whose Supervisor is overdue, the admin or one of the team's Directors can hand the team to the factory Supervisor in one recorded action, and hand it back later. The factory Supervisor never takes over by itself. This avoids two Supervisors acting on one team.
-- **The factory Supervisor is required for unattended work.** Once the factory has a second user, no team can enable autonomy unless a factory Supervisor is bound. A single-user factory is not held to this (goal 7). Without one, the factory still runs for hands-on use. If its check-ins become overdue, running teams continue, admins get an overdue finding, and no new team can enable autonomy until it is back.
-- **Upgrade:** if exactly one external actor is bound as a Supervisor across the factory's teams, step 5's migration makes it the factory Supervisor; with several, the admin chooses; with none, nothing changes until a second user is added. The factory Supervisor has its own factory-level check-in, separate from team check-ins, so "factory Supervisor overdue" can be detected.
-- **Escalation routing:** a team's own Supervisor if it has one, otherwise the factory Supervisor. Nothing goes nowhere.
-- **Single user:** that person is the admin and the only Director, and their Supervisor is the factory Supervisor. That is today's setup.
-- **Before step 5:** from step 2 until step 5, only the admin's Supervisor writes. It keeps using the admin authority it has today, audited as the admin's Supervisor rather than as "emergency key". Other users' Supervisors may observe and use Mail, but make no Director writes until step 5 gives them a scoped grant.
+- **Supervisor Mail is limited to the user's teams.** In step 5, one check on the Mail send path refuses an external actor's messages, broadcasts, handoffs and context requests to teams where its user is not a Director (the factory Supervisor may write to the teams it covers). Reading its own threads is unchanged.
+- **The factory Supervisor is the admin's delegate,** bound once at factory level by an admin. It runs factory matters: checkpoints and upgrades, the factory-wide pause, load and quota, incidents and cleanup. **It acts on a team only if that team has no Supervisor bound.** On a team with its own Supervisor, it observes and raises issues with that Supervisor and the team's Directors.
+- **Handover is a rebind.** For a team whose Supervisor is overdue, a Director unbinds it (or binds the factory Supervisor's actor directly) with the existing bind route, which bumps `supervisor_binding_version` and is audited; handing back is binding the team's Supervisor again. The factory Supervisor never takes over by itself.
+- **Escalations always reach someone:** the team's own Supervisor, else the factory Supervisor, else an operations finding for admins and the team's Directors.
+- **No hard requirement.** Enabling autonomy on a team with no Supervisor of its own while no factory Supervisor is bound shows a warning, not a refusal. An overdue Supervisor stops nothing.
+- **Single user:** that person is the admin and the only Director, and their Supervisor is bound to their teams as today. Nothing changes until they choose to bind a factory Supervisor.
+- **Before step 5:** members' Supervisors hold only their Mail credential, and Mail sessions are refused Director actions, so only the admin's Supervisor (which uses the operator key, as today) writes. No extra mechanism; its writes are audited as "emergency key" until step 5.
 
-### TUI and web
-- Both sign in with GitHub (the TUI uses the device flow) and send a per-user session, not the shared token. The TUI's Supervisor screen (#1954) and the launcher plan (#1943) take their authority from the signed-in user's roles: watch any team, but launch, type into or stop only a Supervisor that is the user's own delegate, on teams where the user is a Director.
+### TUI, web and mobile
+- All sign in with GitHub (the TUI and mobile use the device flow) and send a per-user session, not the shared token. The TUI's Supervisor screen (#1954) and the launcher plan (#1943) take their authority from the signed-in user's roles: watch any team, but launch, type into or stop only a Supervisor that is the user's own delegate, on teams where the user is a Director.
 
 ## Approaches considered
 
@@ -99,31 +102,28 @@ The rule that a Director action never arrives through an agent's Mail session st
 
 ## Steps
 
-1. **Users and roles.** Users, admin and member roles, team owner and maintainers. On upgrade, the operator token maps to the first admin user, who owns every existing team. Every `require_director_action()` check becomes "is a Director of this team, or an admin" (factory-wide actions: admin). The audit log records the user. The single-user behaviour is unchanged.
-2. **GitHub sign-in:** the OAuth web flow, the TUI device flow, the admin allowlist, sessions. Reads require sign-in once it is configured. Browser cookie sessions with CSRF protection; header tokens for the TUI and mobile. Until step 5, only the admin's Supervisor writes. The operator token is demoted to the emergency key.
-3. **Team ownership in the UI and TUI:** showing owners and maintainers, adding and removing maintainers, admin handover and transfer, all audited.
-4. **One GitHub identity per team,** for the controller's calls and the agents' `git` and `gh`, building on the scope's auth mode. A bot account or App installation, never a person's own login.
-5. **Supervisors as user delegates and the required factory Supervisor:** #1953 rewritten around users, the factory Supervisor fallback and handover, the autonomy requirement and escalation routing, one "effective Supervisor" resolver, a factory-level check-in, Supervisor Mail limited to the user's teams, and promotion of the existing single Supervisor on upgrade.
+1. **Users, roles and team Directors (backend).** Users, admin and member roles, each team's set of Directors, and the API to manage them (add and remove Directors, last-Director and last-admin guards). One "who is acting" resolver; every guard asks it. On upgrade, the operator key maps to the first admin user, who becomes a Director of every existing team. The audit log records the user. The single-user behaviour is unchanged.
+2. **GitHub sign-in:** the OAuth web flow, the device flow, the login allowlist, header-token sessions, terminal tickets issued to signed-in users. Reads require sign-in once it is configured. Sign-in needs an operator key. The operator key becomes the emergency key.
+3. **Teams and Directors in the UI and TUI:** showing a team's Directors and creator, adding and removing Directors, admins adding themselves, enabling actions by role. Client work only, on step 1's API.
+4. **A team's own GitHub App installation (optional),** for the controller's calls and the agents' `git` and `gh`, through per-lease installation tokens.
+5. **Supervisors as user delegates and the factory Supervisor:** #1953 rewritten around users, the factory-level binding, escalation fallback, Supervisor Mail limited to the user's teams.
 
 ## Effect on work in flight
 
-- **#1958 (managed runner, PR 2 of #1943):** finish the required fix D1 (the root worker must not open the controller's SQLite database). The runner reserves per external actor today, and in step 5 that actor becomes a user's Supervisor.
+- **#1958 (managed runner, PR 2 of #1943):** merged. The runner reserves per external actor today, and in step 5 that actor becomes a user's Supervisor.
 - **PR 3 of #1943 (the launcher) is on hold until steps 1 and 5.** Launching means "a user starts their own delegate", which needs users and delegation.
 - **#1953 (scoped Supervisor grant)** becomes step 5. Its allowlist and refusals stay, and its subject changes from "the Supervisor" to "a user's Supervisor, limited to that user's teams".
 
-## Decisions made while writing this (author's calls, from the model above)
+## Decisions
 
-These answer the reviewer's questions. Each follows from the approved model; flag any you disagree with.
-
-1. **Step 1 is not dead code.** Step 1 adds a single "who is acting" resolver. In step 1 it knows one source, the operator token, which resolves to the first admin user. Every check is rewritten in step 1 to ask the resolver for the user and then check roles. Step 2 only adds more sources (sign-in sessions, the device flow). So step 1 changes enforcement, and a single-user factory behaves the same because its one user is the admin and the owner of everything.
-2. **Actions on a team's work items belong to that team's Directors.** The roughly 20 work-item recovery routes guarded by `require_operator` today (cancelling a stranded approval, releasing a recovery checkpoint, cancelling or acknowledging a scope revision, and the rest) become "a Director of the item's team, or an admin". Factory-level reads and settings stay admin. The builder produces the full route-by-route table as the first task of step 1.
-3. **The emergency key is an admin, everywhere an admin is allowed.** That includes team-Director routes, because an admin may act on any team in a recorded emergency. Every use of the emergency key is audited as "emergency key", and a team action taken with it is also recorded on the team. Clients that use the token today keep working.
-4. **The factory Supervisor is a separate, factory-level binding.** Store it as its own setting, not by writing its actor into teams. `supervisor_actor_id IS NULL` keeps meaning "this team has no Supervisor of its own", and the factory Supervisor covers those teams by rule, without a migration rewriting them. A handover is a separate, recorded marker on the team ("handed to the factory Supervisor" with who and when), so handing back restores the team's own Supervisor exactly. Every place that reads `preset.supervisor_actor_id` directly today (dispatch, wake follow-ups, provider-refusal notices, the watcher, Leader recovery, Mail; about seven call sites) goes through one **effective Supervisor** resolver: the team's own Supervisor unless handed over, else the factory Supervisor. A handover or hand-back bumps `supervisor_binding_version`, so stale bindings are refused.
-5. **A team's GitHub credential is never an environment variable.** No `export`, and no tmux global or per-session environment, because tmux exposes those (`show-environment`) to any pane on the server. Provision it as a per-team `gh` configuration directory and git credential helper, readable only by the agent account, that the team's sessions point at. The shared agent account is trusted (see Non-goals), so per-team files are enough. This keeps secrets out of tmux.
-6. **Reads require sign-in, but only once sign-in is configured.** (Director decision, 2026-12-04: "require sign-in for reads".) Today most read routes (about 115 of 160) answer without a credential, and some are already operator-only. A shared factory must not show its teams, issues and Supervisor notes to anyone who can reach it. To keep goal 7, the rule switches on with sign-in: a factory with no OAuth app configured keeps today's open reads, and a factory with sign-in configured refuses anonymous reads (401) on every route except the liveness check. Agents keep reading through their own credentials (Mail sessions, the Supervisor's actor credential), and the emergency key reads everything. Clients, including the TUI and the mobile prototype (#1967), send their credential on reads as well as on actions. The step 1 route table classifies every read as any signed-in user, a team's Directors, or admin; a signed-in member sees every team's work and Supervisor status, while factory audit events, external-actor details and settings stay admin. The liveness check answers only up or down; operations findings move behind sign-in. The agent Mail shim gets terminal tokens with its own session credential. An organisation allowlist needs the organisation-read OAuth scope.
-7. **Review decisions (Director, 2026-12-04, after an independent review of this design).** (a) The factory Supervisor requirement applies only once a second user exists, and the single bound Supervisor is promoted on upgrade. (b) Only the admin's Supervisor writes between steps 2 and 5. (c) A team's GitHub identity is a bot or App installation, never a person's login; shared-account exposure is an accepted risk. (d) Supervisor Mail writes are limited to the user's teams in step 5. (e) Browser sessions are cookies with CSRF protection; the TUI and mobile use header tokens.
-8. **No operator key configured.** The resolver then has no emergency source. Before sign-in is configured, such a factory keeps today's behaviour, including the guards that are open without a key. Configuring sign-in requires an admin, so a factory with sign-in and no key simply has no emergency key; the guards that are open without a key close once sign-in is configured, and settings writes (which run commands as the controller) become admin-only.
+1. **Step 1 is not dead code.** Step 1 adds a single "who is acting" resolver. In step 1 it knows one source, the operator key, which resolves to the first admin user. Every check is rewritten in step 1 to ask the resolver for the user and then check roles. Step 2 only adds a source (sign-in sessions). So step 1 changes enforcement, and a single-user factory behaves the same because its one user is the admin and a Director of everything.
+2. **Actions on a team's work items belong to that team's Directors.** The roughly 20 work-item recovery routes guarded by `require_operator` today become "a Director of the item's team". Factory-level settings stay admin. Step 1 starts with a table of every **write** route (team Directors or admin) and how each route's target (work item, scope, campaign, finding, workspace, slot, tmux pane) resolves to a team. Reads need no table (decision 6).
+3. **The emergency key is an admin, and counts as a Director of every team.** It must work when sign-in does not, and clients that use the key today keep working. Every use is audited as "emergency key".
+4. **The factory Supervisor is a separate, factory-level binding.** Store it as its own setting, not by writing its actor into teams. `supervisor_actor_id IS NULL` keeps meaning "this team has no Supervisor of its own". Only the places that send a notice to a team's Supervisor (provider-refusal notices, wake follow-ups, operations health, dispatch, the watcher) use one small helper, "the team's Supervisor, else the factory Supervisor, else a finding". Authority is one rule: a Supervisor acts on a team bound to it, or on an unbound team if it is the factory Supervisor. Handover is the existing rebind, so no marker, no extra resolver and no separate check-in.
+5. **A team's GitHub credential is never an environment variable.** No `export`, and no tmux global or per-session environment, because tmux exposes those (`show-environment`) to any pane on the server. Agents get it through a git credential helper and `gh` configuration that fetch a per-lease installation token.
+6. **Reads require sign-in, but only once sign-in is configured.** (Director decision, 2026-12-04.) A factory with no sign-in configured keeps today's reads, open and operator-only alike (goal 7). With sign-in configured, one global dependency refuses an anonymous read (401) everywhere except the liveness check; any signed-in user reads; reads that are operator-only today become admin-only. `factory_read_visibility` gains a "user" branch. A test enumerates the registered read routes so a new route cannot slip through open. Agents keep reading through their own credentials (Mail sessions, the Supervisor's actor credential), and the agent Mail shim gets terminal tickets with its own session credential. The liveness check answers only up or down; operations findings move behind sign-in.
+7. **Review decisions (Director, 2026-12-04).** After a correctness review and a simplification review: one set of Directors per team (no owner/maintainer split); admins act on a team by adding themselves as a Director (no per-action reason); header-token sessions everywhere, no cookie or CSRF; logins only, no organisation allowlist; sign-in requires an operator key; no interim "admin's Supervisor only" rule beyond what already holds; the factory Supervisor is a fallback recipient and rebind target, with no hard autonomy requirement, handover marker, effective-Supervisor resolver or factory check-in; a team's own identity is an optional GitHub App installation, never a person's login; Supervisor Mail is limited to the user's teams.
 
 ## Left to the builder
 
-The schema for users, sessions and team roles; resolving each route's target (work item, scope, campaign, finding, workspace, slot, tmux pane) to its team; session lifetime and storage; how the TUI stores its session; the exact mapping of every existing Director route to "team Director" or "admin"; how a team's GitHub credential is stored and provisioned; migration details beyond "the token becomes the first admin and owns everything"; the UI for the allowlist and roles.
+The schema for users, sessions and Directors; session lifetime and storage; how the TUI and mobile store their session; the write-route table and target-to-team resolution (decision 2); revoking a removed user's sessions and Supervisors; migration details beyond "the key becomes the first admin and a Director of every team"; the UI for the allowlist and roles.
