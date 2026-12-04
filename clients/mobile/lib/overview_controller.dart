@@ -23,6 +23,23 @@ class OverviewController extends ChangeNotifier {
   bool get canRefresh => !_busy && _status != OverviewStatus.signInRequired;
   int _generation = 0;
 
+  // A read from a popped route still belongs to this session. A response
+  // from a previous selection of the same URL does not.
+  VoidCallback get onSignInRequired {
+    final generation = _generation;
+    return () => _requireSignIn(generation);
+  }
+
+  void _requireSignIn(int generation) {
+    if (generation != _generation) return;
+    _generation++;
+    _busy = false;
+    _observation = null;
+    _lastRead = null;
+    _status = OverviewStatus.signInRequired;
+    notifyListeners();
+  }
+
   Future<void> selectOrigin(Uri origin) async {
     if (origin == _origin) return;
     _generation++;
@@ -47,10 +64,7 @@ class OverviewController extends ChangeNotifier {
       _lastRead = _clock();
       _status = OverviewStatus.current;
     } on SignInRequired {
-      if (generation != _generation) return;
-      _observation = null;
-      _lastRead = null;
-      _status = OverviewStatus.signInRequired;
+      _requireSignIn(generation);
     } on FactoryReadException {
       if (generation != _generation) return;
       _status = _observation == null

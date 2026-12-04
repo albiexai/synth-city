@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'factory_client.dart';
 import 'overview_controller.dart';
+import 'work_screens.dart';
 
 void main() => runApp(const SynthMobile());
 
@@ -18,15 +19,37 @@ class SynthMobile extends StatefulWidget {
 
 class _SynthMobileState extends State<SynthMobile> {
   late final OverviewController controller;
+  late final FactoryClient client;
+  final navigator = GlobalKey<NavigatorState>();
 
   @override
   void initState() {
     super.initState();
-    controller = OverviewController(
-      widget.client ?? FactoryClient(),
-      Uri.parse('http://127.0.0.1:18765'),
-    );
+    client = widget.client ?? FactoryClient();
+    controller = OverviewController(client, Uri.parse('http://127.0.0.1:18765'))
+      ..addListener(_onObservation);
     unawaited(controller.refresh());
+  }
+
+  void _onObservation() {
+    if (controller.status == OverviewStatus.signInRequired) {
+      navigator.currentState?.popUntil((route) => route.isFirst);
+    }
+  }
+
+  void _openWork(String category) {
+    final origin = controller.origin;
+    final onSignInRequired = controller.onSignInRequired;
+    navigator.currentState!.push<void>(
+      MaterialPageRoute(
+        builder: (_) => WorkListScreen(
+          client: client,
+          origin: origin,
+          category: category,
+          onSignInRequired: onSignInRequired,
+        ),
+      ),
+    );
   }
 
   @override
@@ -45,17 +68,19 @@ class _SynthMobileState extends State<SynthMobile> {
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Synth City',
+    navigatorKey: navigator,
     debugShowCheckedModeBanner: false,
     theme: theme(Brightness.light),
     darkTheme: theme(Brightness.dark),
-    home: _OverviewScreen(controller: controller),
+    home: _OverviewScreen(controller: controller, openWork: _openWork),
   );
 }
 
 class _OverviewScreen extends StatelessWidget {
-  const _OverviewScreen({required this.controller});
+  const _OverviewScreen({required this.controller, required this.openWork});
 
   final OverviewController controller;
+  final ValueChanged<String> openWork;
 
   Future<void> changeController(BuildContext context) async {
     final origin = await showDialog<Uri>(
@@ -104,7 +129,7 @@ class _OverviewScreen extends StatelessWidget {
                     if (observation != null) ...[
                       _ReadStatus(controller: controller),
                       const SizedBox(height: 24),
-                      _Counts(counts: observation.counts),
+                      _Counts(counts: observation.counts, openWork: openWork),
                     ] else if (controller.status == OverviewStatus.loading)
                       const LinearProgressIndicator(
                         semanticsLabel: 'Reading overview',
@@ -234,19 +259,10 @@ class _ReadStatusState extends State<_ReadStatus> {
 }
 
 class _Counts extends StatelessWidget {
-  const _Counts({required this.counts});
+  const _Counts({required this.counts, required this.openWork});
   final Map<String, int> counts;
 
-  static const labels = {
-    'attention': 'Needs attention',
-    'queued': 'Queued',
-    'active': 'Active',
-    'review': 'In review',
-    'split': 'Split',
-    'waiting': 'Waiting',
-    'finished': 'Finished',
-    'unknown': 'Unknown',
-  };
+  final ValueChanged<String> openWork;
 
   @override
   Widget build(BuildContext context) {
@@ -254,35 +270,41 @@ class _Counts extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          'Work items · ${counts['total']}',
-          style: theme.textTheme.titleLarge,
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text(
+            'Work items · ${counts['total']}',
+            style: theme.textTheme.titleLarge,
+          ),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => openWork('all'),
         ),
         const SizedBox(height: 10),
-        for (final entry in labels.entries) ...[
+        for (final entry in workCategoryLabels.entries.where(
+          (e) => counts.containsKey(e.key),
+        )) ...[
           const Divider(height: 1),
-          MergeSemantics(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(entry.value, style: theme.textTheme.bodyLarge),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(entry.value),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '${counts[entry.key]}',
+                  key: ValueKey('count-${entry.key}'),
+                  style: theme.textTheme.titleMedium!.copyWith(
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: entry.key == 'attention' && counts[entry.key]! > 0
+                        ? theme.colorScheme.error
+                        : null,
                   ),
-                  const SizedBox(width: 12),
-                  Text(
-                    '${counts[entry.key]}',
-                    key: ValueKey('count-${entry.key}'),
-                    style: theme.textTheme.titleMedium!.copyWith(
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                      color: entry.key == 'attention' && counts[entry.key]! > 0
-                          ? theme.colorScheme.error
-                          : null,
-                    ),
-                  ),
-                ],
-              ),
+                ),
+                const SizedBox(width: 8),
+                const Icon(Icons.chevron_right),
+              ],
             ),
+            onTap: () => openWork(entry.key),
           ),
         ],
       ],
