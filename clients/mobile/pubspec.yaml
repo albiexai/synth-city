@@ -19,3 +19,6 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/brand/albiex-logo-compact.png
+    - assets/brand/albiex-logo-compact-dark.png

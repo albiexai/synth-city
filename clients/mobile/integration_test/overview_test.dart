@@ -45,25 +45,28 @@ void main() {
     final counts = jsonDecode(expected) as Map<String, dynamic>;
     app.main();
     await tester.pumpAndSettle(const Duration(milliseconds: 100));
-    expect(find.text('Work items · ${counts['total']}'), findsOneWidget);
+    expect(find.text('Needs you'), findsOneWidget);
+    final lastRead = find.byWidgetPredicate(
+      (w) =>
+          w is Tooltip && (w.message ?? '').startsWith('Last successful read:'),
+    );
+    expect(lastRead, findsOneWidget);
     for (final category in [
       'attention',
-      'queued',
-      'active',
       'review',
+      'total',
+      'active',
+      'queued',
       'split',
       'waiting',
       'finished',
       'unknown',
     ]) {
       final value = find.byKey(ValueKey('count-$category'));
-      await tester.ensureVisible(value);
+      await tester.scrollUntilVisible(value, 180);
       expect(tester.widget<Text>(value).data, '${counts[category] ?? 0}');
     }
-    expect(
-      find.textContaining('Last successful read:', skipOffstage: false),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('nav-overview')), findsOneWidget);
   });
 
   testWidgets('open a counted category, read its live item and return to it', (
@@ -117,6 +120,13 @@ void main() {
       expect(find.textContaining('PR #'), findsNothing);
     }
     expect(find.textContaining(item['owner'] as String), findsWidgets);
+    // Explore a second destination, then return to the same work detail.
+    await tester.tap(find.byKey(const ValueKey('nav-teams')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey('team-${item['teamId']}')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('nav-work')));
+    await tester.pumpAndSettle();
+    expect(find.text(item['title'] as String), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(row, findsOneWidget);
@@ -142,7 +152,7 @@ void main() {
       const unbound = int.fromEnvironment('UNBOUND_TEAM');
       app.main();
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Teams'));
+      await tester.tap(find.byKey(const ValueKey('nav-teams')));
       await tester.pumpAndSettle();
       Finder row(int id) => find.byKey(ValueKey('team-$id'));
       for (final team in teams) {
@@ -198,7 +208,7 @@ void main() {
             as Map<String, dynamic>?;
     app.main();
     await t.pumpAndSettle();
-    final open = find.text('Campaigns');
+    final open = find.byKey(const ValueKey('nav-campaigns'));
     await t.ensureVisible(open);
     await t.tap(open);
     await t.pumpAndSettle();

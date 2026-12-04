@@ -29,11 +29,11 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
     onSignInRequired: widget.onSignInRequired,
   );
 
+  bool interrupted = false;
+
   bool _isVisible() {
-    final lifecycle = WidgetsBinding.instance.lifecycleState;
-    return mounted &&
-        (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
-        (ModalRoute.of(context)?.isCurrent ?? true);
+    interrupted = !mounted || !VisibleRefresh.isVisible(context);
+    return !interrupted;
   }
 
   @override
@@ -51,6 +51,7 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
       retryIn: () => widget.client.retryIn(widget.origin),
       enabled: campaigns.eligible,
       onRefresh: () => campaigns.refresh(isVisible: _isVisible),
+      interrupted: () => interrupted,
       child: ReadScaffold(
         title: 'Campaigns',
         refreshTooltip: 'Refresh campaigns',

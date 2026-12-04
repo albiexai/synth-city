@@ -8,6 +8,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 
+import 'overflow_actions.dart';
+
 class _Transport implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse> Function()>();
   final visits = <Uri>[];
@@ -41,13 +43,31 @@ FactoryResponse counts(int attention) => FactoryResponse(
   ),
 );
 
+Finder _tile(String category) => find.byKey(ValueKey('tile-$category'));
+
+void _expectAttention(int count) {
+  expect(
+    find.descendant(of: _tile('attention'), matching: find.text('$count')),
+    findsOneWidget,
+  );
+}
+
 Future<void> open(WidgetTester t, _Transport transport) async {
-  await t.pumpWidget(SynthMobile(client: FactoryClient(transport: transport)));
+  final start = t.binding.clock.now();
+  final observed = DateTime.utc(2026, 1, 1, 10);
+  await t.pumpWidget(
+    SynthMobile(
+      client: FactoryClient(
+        transport: transport,
+        now: () => observed.add(t.binding.clock.now().difference(start)),
+      ),
+    ),
+  );
   await t.pumpAndSettle();
 }
 
 Future<void> switchTo(WidgetTester t, String origin) async {
-  await t.tap(find.byTooltip('Change controller'));
+  await chooseOverflow(t, 'Change controller');
   await t.pumpAndSettle();
   await t.enterText(find.byType(TextField), origin);
   await t.tap(find.text('Connect'));
@@ -59,7 +79,7 @@ void main() {
     'overview actions and counts stay accessible at large scale after rotation',
     (t) async {
       t.view.devicePixelRatio = 1;
-      t.view.physicalSize = const Size(400, 800);
+      t.view.physicalSize = const Size(390, 844);
       t.platformDispatcher.textScaleFactorTestValue = 2;
       addTearDown(t.view.reset);
       addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
@@ -69,29 +89,33 @@ void main() {
       for (final mode in Brightness.values) {
         t.platformDispatcher.platformBrightnessTestValue = mode;
         await t.pumpAndSettle();
-        expect(Theme.of(t.element(find.byType(Scaffold))).brightness, mode);
-        for (final size in [const Size(400, 800), const Size(800, 400)]) {
+        final overview = find.byKey(const ValueKey('nav-overview'));
+        expect(Theme.of(t.element(overview)).brightness, mode);
+        for (final size in [const Size(390, 844), const Size(844, 390)]) {
           t.view.physicalSize = size;
           await t.pumpAndSettle();
-          await t.scrollUntilVisible(
-            find.byKey(const ValueKey('count-attention')),
-            180,
-          );
+          await t.ensureVisible(_tile('attention'));
           await t.pumpAndSettle();
           expect(t.takeException(), isNull);
           expect(
-            find.bySemanticsLabel(RegExp(r'Needs attention[\s\S]*5')),
+            find.bySemanticsLabel('Needs attention, 5, open work items'),
             findsOneWidget,
           );
           await expectLater(t, meetsGuideline(labeledTapTargetGuideline));
           // A scrolled viewport clips partial rows at its edges. Measure the
           // complete targets, not the visible sliver of a neighbouring row.
           for (final target in [
-            ...t.widgetList<ListTile>(find.byType(ListTile)),
-            ...t.widgetList<IconButton>(find.byType(IconButton)),
+            _tile('attention'),
+            find.byTooltip('More options'),
+            for (final tab in ['overview', 'work', 'teams', 'campaigns'])
+              find.byKey(ValueKey('nav-$tab')),
           ]) {
-            final box = t.getSize(find.byWidget(target));
-            expect(box.shortestSide, greaterThanOrEqualTo(48));
+            final box = t.getSize(target);
+            expect(
+              box.shortestSide,
+              greaterThanOrEqualTo(48),
+              reason: '$target',
+            );
           }
           await expectLater(t, meetsGuideline(textContrastGuideline));
         }
@@ -109,25 +133,20 @@ void main() {
         () => const FactoryResponse(429, [], retryAfter: '7200'),
         () => counts(7),
       ]);
-    await t.pumpWidget(
-      SynthMobile(
-        client: FactoryClient(transport: transport, now: t.binding.clock.now),
-      ),
-    );
+    await open(t, transport);
+    await t.drag(find.byType(RefreshIndicator), const Offset(0, 360));
     await t.pumpAndSettle();
-    await t.drag(find.byType(ListView), const Offset(0, 360));
-    await t.pumpAndSettle();
-    expect(find.text('Stale · refresh failed'), findsOneWidget);
+    expect(find.text('Stale'), findsOneWidget);
     expect(find.textContaining('Rate limited'), findsOneWidget);
-    expect(find.text('Work items · 5'), findsOneWidget);
-    await t.drag(find.byType(ListView), const Offset(0, 360));
+    _expectAttention(5);
+    await t.drag(find.byType(RefreshIndicator), const Offset(0, 360));
     await t.pumpAndSettle();
     await t.pump(const Duration(minutes: 59));
     expect(transport.visits, hasLength(2));
     await t.pump(const Duration(minutes: 1));
     await t.pumpAndSettle();
     expect(transport.visits, hasLength(3));
-    expect(find.text('Work items · 7'), findsOneWidget);
+    _expectAttention(7);
     expect(find.textContaining('Rate limited'), findsNothing);
   });
 
@@ -138,10 +157,9 @@ void main() {
       ..replies.addAll([() => FactoryResponse(503, []), () => counts(0)]);
     await open(t, transport);
     expect(find.text('Overview unavailable'), findsOneWidget);
-    expect(find.textContaining('Work items'), findsNothing);
-    await t.tap(find.byTooltip('Refresh overview'));
-    await t.pumpAndSettle();
-    expect(find.text('Work items · 0'), findsOneWidget);
+    expect(_tile('attention'), findsNothing);
+    await refreshVisible(t);
+    _expectAttention(0);
     expect(find.text('Overview unavailable'), findsNothing);
   });
 
@@ -158,17 +176,20 @@ void main() {
             () => counts(9),
           ]);
         await open(t, transport);
-        final read = find.textContaining('Last successful read:');
-        final stamp = t.widget<Text>(read).data!;
-        await t.tap(find.byTooltip('Refresh overview'));
-        await t.pumpAndSettle();
-        expect(find.text('Work items · 12'), findsOneWidget);
-        expect(find.text('Stale · refresh failed'), findsOneWidget);
-        expect(find.text(stamp), findsOneWidget);
-        await t.tap(find.byTooltip('Refresh overview'));
-        await t.pumpAndSettle();
-        expect(find.text('Work items · 9'), findsOneWidget);
-        expect(find.text('Stale · refresh failed'), findsNothing);
+        final read = find.byWidgetPredicate(
+          (w) =>
+              w is Tooltip &&
+              (w.message ?? '').startsWith('Last successful read:'),
+        );
+        final stamp = t.widget<Tooltip>(read).message!;
+        await t.pump(const Duration(seconds: 5));
+        await refreshVisible(t);
+        _expectAttention(12);
+        expect(find.text('Stale'), findsOneWidget);
+        expect(find.byTooltip(stamp), findsOneWidget);
+        await refreshVisible(t);
+        _expectAttention(9);
+        expect(find.text('Live'), findsOneWidget);
       },
     );
   }
@@ -179,22 +200,14 @@ void main() {
       final transport = _Transport()
         ..replies.addAll([() => counts(12), () => FactoryResponse(401, [])]);
       await open(t, transport);
-      expect(find.text('Work items · 12'), findsOneWidget);
+      _expectAttention(12);
       await switchTo(t, 'https://second.invalid');
       await t.pump(const Duration(hours: 2));
-      await t.pumpWidget(
-        SynthMobile(client: FactoryClient(transport: transport)),
-      );
       expect(find.text('Sign-in required'), findsOneWidget);
-      expect(find.textContaining('Work items'), findsNothing);
-      expect(find.textContaining('Last successful read'), findsNothing);
+      expect(_tile('attention'), findsNothing);
+      expect(find.byTooltip(RegExp('Last successful read')), findsNothing);
       expect(find.text('Overview unavailable'), findsNothing);
-      expect(
-        t
-            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.refresh))
-            .onPressed,
-        isNull,
-      );
+      await expectRefreshDisabled(t);
       expect(transport.visits.map((uri) => uri.host), [
         '127.0.0.1',
         'second.invalid',
@@ -208,10 +221,9 @@ void main() {
     final transport = _Transport()
       ..replies.addAll([() => counts(2), () => FactoryResponse(401, [])]);
     await open(t, transport);
-    await t.tap(find.byTooltip('Refresh overview'));
-    await t.pumpAndSettle();
+    await refreshVisible(t);
     expect(find.text('Sign-in required'), findsOneWidget);
-    expect(find.textContaining('Work items'), findsNothing);
+    expect(_tile('attention'), findsNothing);
     expect(find.textContaining('Stale'), findsNothing);
   });
 
@@ -226,19 +238,13 @@ void main() {
         () => counts(3),
       ]);
     await open(t, transport);
-    await t.tap(find.byTooltip('Refresh overview'));
-    await t.pump();
-    expect(
-      t
-          .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.refresh))
-          .onPressed,
-      isNull,
-    );
+    await chooseOverflow(t, 'Refresh');
+    await expectRefreshDisabled(t);
     await switchTo(t, 'https://next.invalid');
     delayed.complete(counts(99));
     await t.pumpAndSettle();
-    expect(find.text('Work items · 3'), findsOneWidget);
-    expect(find.text('Work items · 99'), findsNothing);
+    _expectAttention(3);
+    expect(find.text('99'), findsNothing);
     expect(transport.visits, hasLength(3));
   });
 }
