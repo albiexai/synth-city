@@ -18,7 +18,11 @@ checks every pull request. Nothing merges until the reviewer has accepted that
 exact commit and CI is green. You watch the whole factory in one web UI and
 step in when you want to.
 
-![Synth City Overview: a running team's v4.2 campaign at 37 of 39 items done, with the items that need the Director](screenshots/overview.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/overview.png">
+  <source media="(prefers-color-scheme: light)" srcset="screenshots/overview-light.png">
+  <img alt="Albiex Synth City Overview with example data: factory running across two repositories, one item needing Director review (#142), and Release crew at 4 of 10 done" src="screenshots/overview.png">
+</picture>
 
 ## What you get
 
@@ -102,7 +106,11 @@ Next is a factory that a small group of developers can share: users and roles, s
 
 **Work**: every item across your teams, with its state, owner and pull request.
 
-![Synth City Work page: the v4.2 team's items, most merged, each with its owner and PR](screenshots/work.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/work.png">
+  <source media="(prefers-color-scheme: light)" srcset="screenshots/work-light.png">
+  <img alt="Albiex Synth City Work view with example data for example/sample-app: active items for Release crew with states, owners, and pull requests" src="screenshots/work.png">
+</picture>
 
 ## Tech stack
 
