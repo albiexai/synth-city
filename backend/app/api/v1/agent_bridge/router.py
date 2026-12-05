@@ -546,7 +546,7 @@ def spawn_session_endpoint(
     except ValueError as exc:
         if isinstance(exc, ProviderLaunchError) and (
             request.provider == "pi-cli"
-            or (request.provider == "opencode-cli" and exc.block_code)
+            or (request.provider in {"opencode-cli", "omp-cli"} and exc.block_code)
         ):
             raise HTTPException(status_code=400, detail={"message": str(exc), "block_code": exc.block_code}) from exc
         raise HTTPException(status_code=400, detail=str(exc))

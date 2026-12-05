@@ -27,8 +27,8 @@ describe('Harnesses page while it loads', () => { // invariant
   it('shows a skeleton card for every harness and no unknown or unavailable text while the registry loads', () => {
     renderPage()
 
-    // One card per harness, Antigravity CLI included (#738).
-    expect(screen.getAllByRole('article')).toHaveLength(7)
+    expect(screen.getAllByRole('article')).toHaveLength(8)
+    expect(screen.getByRole('heading', { name: 'oh-my-pi', exact: true })).toBeVisible()
     for (const card of screen.getAllByRole('article')) expect(card).toHaveAttribute('aria-busy', 'true')
     expect(document.body.textContent).not.toMatch(NOT_LOADED)
     expect(screen.queryByRole('button', { name: 'Refresh observations' })).not.toBeInTheDocument()

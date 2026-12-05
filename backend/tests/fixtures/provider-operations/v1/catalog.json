@@ -3044,6 +3044,377 @@
         "request_wait_seconds": 2,
         "aggregate_probe_seconds": 90
       }
+    },
+    "omp-cli": {
+      "schema_version": 1,
+      "provider": "omp-cli",
+      "provider_display_name": "oh-my-pi",
+      "operations": {
+        "launch": {
+          "state": "conditional",
+          "reason": "Only the isolated oh-my-pi stub has a launch contract.",
+          "conditions": [
+            "Private loopback-only test instance",
+            "Pinned oh-my-pi and Bun versions"
+          ],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py",
+            "backend/tests/test_provider_operations.py::test_contract_matrix"
+          ]
+        },
+        "observe_session": {
+          "state": "conditional",
+          "reason": "Albiex Synth City can associate native sessions under identity checks.",
+          "conditions": [
+            "Current bound pane and exact session header",
+            "Recognized pane title"
+          ],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py",
+            "backend/tests/test_provider_operations.py::test_contract_matrix"
+          ]
+        },
+        "mail_identity": {
+          "state": "unknown",
+          "reason": "This oh-my-pi operation has no verified contract.",
+          "conditions": [],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py"
+          ]
+        },
+        "receive_work": {
+          "state": "unknown",
+          "reason": "This oh-my-pi operation has no verified contract.",
+          "conditions": [],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py"
+          ]
+        },
+        "report_work_status": {
+          "state": "unknown",
+          "reason": "This oh-my-pi operation has no verified contract.",
+          "conditions": [],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py"
+          ]
+        },
+        "approval_participation": {
+          "state": "unknown",
+          "reason": "This oh-my-pi operation has no verified contract.",
+          "conditions": [],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py"
+          ]
+        },
+        "workspace_association": {
+          "state": "unknown",
+          "reason": "This oh-my-pi operation has no verified contract.",
+          "conditions": [],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py"
+          ]
+        },
+        "resume_exact": {
+          "state": "conditional",
+          "reason": "Exact resume requires an identified native session and matching project.",
+          "conditions": [
+            "One full UUIDv7 or exact file in the pinned session directory",
+            "Session header matches the working directory and ID"
+          ],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py",
+            "backend/tests/test_provider_operations.py::test_contract_matrix"
+          ]
+        },
+        "interactive_terminal": {
+          "state": "unknown",
+          "reason": "This oh-my-pi operation has no verified contract.",
+          "conditions": [],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py"
+          ]
+        },
+        "execution_controls": {
+          "state": "unknown",
+          "reason": "This oh-my-pi operation has no verified contract.",
+          "conditions": [],
+          "evidence": [
+            "backend/app/services/providers/omp_cli.py",
+            "backend/app/services/agent_team_service.py"
+          ]
+        }
+      },
+      "native_capabilities": {
+        "spawn": {
+          "state": "write_capable",
+          "label": "Spawn Sessions",
+          "reason": "Launch the pinned oh-my-pi stub in an isolated test instance."
+        },
+        "resume": {
+          "state": "write_capable",
+          "label": "Resume Sessions",
+          "reason": "Resume the exact oh-my-pi UUIDv7 session in the isolated stub runtime."
+        },
+        "sessions": {
+          "state": "read_only",
+          "label": "Agent Bridge Sessions",
+          "reason": "Observe the bound oh-my-pi pane title for the isolated stub."
+        },
+        "config": {
+          "state": "unknown",
+          "label": "Config",
+          "reason": "Capability has not been classified."
+        },
+        "fork": {
+          "state": "unknown",
+          "label": "Fork",
+          "reason": "Capability has not been classified."
+        },
+        "mcp": {
+          "state": "unknown",
+          "label": "Mcp",
+          "reason": "Capability has not been classified."
+        },
+        "plugins": {
+          "state": "unknown",
+          "label": "Plugins",
+          "reason": "Capability has not been classified."
+        },
+        "permissions": {
+          "state": "unknown",
+          "label": "Permissions",
+          "reason": "Capability has not been classified."
+        },
+        "commands": {
+          "state": "unknown",
+          "label": "Commands",
+          "reason": "Capability has not been classified."
+        },
+        "agents": {
+          "state": "unknown",
+          "label": "Agents",
+          "reason": "Capability has not been classified."
+        },
+        "skills": {
+          "state": "unknown",
+          "label": "Skills",
+          "reason": "Capability has not been classified."
+        },
+        "hooks": {
+          "state": "unknown",
+          "label": "Hooks",
+          "reason": "Capability has not been classified."
+        },
+        "memory": {
+          "state": "unknown",
+          "label": "Memory",
+          "reason": "Capability has not been classified."
+        },
+        "output_styles": {
+          "state": "unknown",
+          "label": "Output Styles",
+          "reason": "Capability has not been classified."
+        },
+        "statusline": {
+          "state": "unknown",
+          "label": "Statusline",
+          "reason": "Capability has not been classified."
+        },
+        "usage": {
+          "state": "unknown",
+          "label": "Usage",
+          "reason": "Capability has not been classified."
+        },
+        "context": {
+          "state": "unknown",
+          "label": "Context",
+          "reason": "Capability has not been classified."
+        },
+        "doctor": {
+          "state": "unknown",
+          "label": "Doctor",
+          "reason": "Capability has not been classified."
+        },
+        "backup": {
+          "state": "unknown",
+          "label": "Backup",
+          "reason": "Capability has not been classified."
+        },
+        "restore": {
+          "state": "unknown",
+          "label": "Restore",
+          "reason": "Capability has not been classified."
+        },
+        "plans": {
+          "state": "unknown",
+          "label": "Plans",
+          "reason": "Capability has not been classified."
+        }
+      },
+      "native_surfaces": {
+        "summary": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "config": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "mcp": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "plugins": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "commands": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "hooks": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "permissions": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "agents": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "skills": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "memory": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "backup": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "output-styles": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "statusline": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "sessions": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "plans": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "context": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        },
+        "usage": {
+          "state": "unavailable",
+          "adapter_id": null,
+          "access": "none",
+          "reason": "No available implemented provider-specific native adapter.",
+          "conditions": []
+        }
+      },
+      "readiness": {
+        "configuration": {
+          "state": "blocked",
+          "checks": [
+            {
+              "state": "blocked",
+              "code": "omp_real_provider_unavailable",
+              "reason": "oh-my-pi launches require the isolated stub until the real-provider credential and terms gates are met",
+              "source": "providers/omp_cli.py"
+            }
+          ]
+        },
+        "credentials": {
+          "state": "unknown",
+          "reason": "Credentials not checked; configuration does not prove model access.",
+          "source": null,
+          "observed_at": null
+        },
+        "session": {
+          "state": "unknown",
+          "reason": "No team slot selected; a generic provider card cannot establish a worker binding.",
+          "team_id": null,
+          "slot_id": null,
+          "member_id": null,
+          "session_id": null,
+          "observed_provider": null
+        },
+        "observed_at": "2026-10-04T12:00:00Z",
+        "observation_started_at": "2026-10-04T12:00:00Z",
+        "probe_state": "observed",
+        "cache_ttl_seconds": 60,
+        "request_wait_seconds": 2,
+        "aggregate_probe_seconds": 90
+      }
     }
   },
   "scenarios": {

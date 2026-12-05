@@ -495,6 +495,7 @@ function SlotDialog({
               onValueChange={(provider) => {
                 update({ provider, launch_mode: normalizeModeForProvider(provider, form.launch_mode, launchOptionsByProvider) })
                 if (provider === 'pi-cli') updateLaunchOptions({ platform: 'openrouter' })
+                if (provider === 'omp-cli' && form.provider !== provider) updateLaunchOptions({})
               }}
             >
               <SelectTrigger>
@@ -508,6 +509,7 @@ function SlotDialog({
                 <SelectItem value="pi-cli">Pi (OpenRouter)</SelectItem>
                 <SelectItem value="muse-cli">Muse Code (Meta)</SelectItem>
                 <SelectItem value="antigravity-cli">Antigravity CLI (Google)</SelectItem>
+                <SelectItem value="omp-cli">oh-my-pi (isolated stub)</SelectItem>
               </SelectContent>
             </Select>
           </div>

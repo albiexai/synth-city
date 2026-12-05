@@ -1,6 +1,7 @@
+import type { AgentProviderId } from './providers'
 import type { AgentStatus } from './agentStatus'
 
-export type AgentTeamProvider = 'claude-code' | 'codex-cli' | 'copilot-cli' | 'opencode-cli' | 'pi-cli' | 'muse-cli' | 'antigravity-cli'
+export type AgentTeamProvider = AgentProviderId
 export type AgentTeamLaunchAction = 'reuse' | 'adopt' | 'spawn' | 'skip' | 'blocked'
 export type AgentTeamLaunchStatus =
   | 'ready'

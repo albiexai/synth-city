@@ -88,6 +88,7 @@ export function ProviderLaunchOptionsFields({
   const isOpenCode = provider === 'opencode-cli'
   const isMuse = provider === 'muse-cli'
   const isAntigravity = provider === 'antigravity-cli'
+  const isOmp = provider === 'omp-cli'
   const usesSimpleModelInput = isCopilot || isOpenCode || isMuse || isAntigravity || provider === 'pi-cli' || ((isCodex || isClaude) && isBedrock)
   const simpleModelKey: keyof SlotLaunchOptions = (isCodex || isClaude) && isBedrock ? 'bedrock_model' : 'model'
   const simpleModelValue = (isCodex || isClaude) && isBedrock ? bedrockModel : model
@@ -137,6 +138,13 @@ export function ProviderLaunchOptionsFields({
       )}
       {isAntigravity && (
         <p className="text-sm text-muted-foreground">Google · runs through Antigravity CLI. Team launch stays blocked until a Mail tool call through agy is proven and the agent user has completed agy onboarding.</p>
+      )}
+      {isOmp && (
+        <div className="grid gap-2">
+          <Label htmlFor="provider-omp-model">Model</Label>
+          <Input id="provider-omp-model" value={model || descriptor?.default_model || 'kitstub/stub'} readOnly />
+          <p className="text-xs text-muted-foreground">Requires the isolated test instance. Real-provider launches are blocked.</p>
+        </div>
       )}
       {provider === 'pi-cli' && (
         <p className="text-sm text-muted-foreground">OpenRouter · default moonshotai/kimi-k3. Agent Mail requires the Synth City extension; Pi tools are not sandboxed by Synth City.</p>

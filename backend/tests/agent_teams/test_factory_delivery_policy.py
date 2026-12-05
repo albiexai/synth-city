@@ -257,9 +257,16 @@ async def test_fresh_work_updates_contact_only_and_does_not_expire_acked_revisio
 
 @pytest.mark.invariant
 @pytest.mark.parametrize("initial", [True, False])
+@pytest.mark.parametrize("provider", ["claude-code", "omp-cli"])
 @pytest.mark.asyncio
-async def test_native_contact_renews_from_slot_path_with_dispatch_lease(db, monkeypatch, tmp_path, initial):
-    scope, item, workspace, revision, _slot, _member, session, observed = await native_fixture(db, monkeypatch, tmp_path)
+async def test_native_contact_renews_from_slot_path_with_dispatch_lease(db, monkeypatch, tmp_path, initial, provider):
+    from app.services import omp_activity_service, owner_observation_pause
+    from app.services.providers.omp_cli import new_omp_session_id
+
+    scope, item, workspace, revision, slot, _member, session, observed = await native_fixture(db, monkeypatch, tmp_path)
+    slot.provider = session.provider = provider
+    if provider == "omp-cli":
+        slot.launch_options = {"session_id": new_omp_session_id()}
     session.cwd = str(tmp_path / "slot")
     workspace.path = str(tmp_path / "dispatch-1")
     observed.binding_identity = native.activity.private_binding_identity(
@@ -277,7 +284,29 @@ async def test_native_contact_renews_from_slot_path_with_dispatch_lease(db, monk
                                      if column.name != "lease_last_owner_contact_at"}
                  for row in (item, workspace, revision)}
     before = workspace.lease_last_owner_contact_at
-    assert await native.renew_native_owner_contact(db, scope, item, workspace, None if initial else revision)
+    revision_for_contact = None if initial else revision
+    if provider == "omp-cli":
+        expected_proof_args = (workspace.leased_owner_pid, workspace.leased_owner_proc_start,
+                               slot.id, slot.launch_options["session_id"], session.cwd)
+
+        def bind(value):
+            def proof(*args):
+                assert args == expected_proof_args
+                return value
+            monkeypatch.setattr(omp_activity_service, "bound_omp_process", proof)
+
+        for unproved in (None, SimpleNamespace(pid=session.pid + 1, start="1000"),
+                         SimpleNamespace(pid=session.pid, start="reused")):
+            bind(unproved)
+            assert not await native.renew_native_owner_contact(db, scope, item, workspace, revision_for_contact)
+            assert workspace.lease_last_owner_contact_at == before
+            with pytest.raises(ValueError, match="owner_native_identity_changed"):
+                owner_observation_pause._process_identity(slot, session, workspace)
+
+        bind(SimpleNamespace(pid=session.pid, start="1000"))
+        assert owner_observation_pause._process_identity(slot, session, workspace) == "1000"
+
+    assert await native.renew_native_owner_contact(db, scope, item, workspace, revision_for_contact)
     assert workspace.lease_last_owner_contact_at > before
     for wait in waits:
         await db.refresh(wait)
