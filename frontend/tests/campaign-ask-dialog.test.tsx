@@ -71,6 +71,9 @@ function serve(opts: { asks?: () => unknown; post?: (body: Record<string, unknow
       return (opts.post ?? (() => jsonResponse(ask(20, "member:1", "L1", "leader", { status: "open", reply: null }), 201)))(body);
     }
     if (ASKS_OF.test(path)) return jsonResponse((opts.asks ?? (() => []))());
+    if (path === "agent-teams/campaigns/41/pace-summary") {
+      return jsonResponse({ status: "not_requested", author_role: null, pace_summary: null });
+    }
     if (path === "agent-mail/team") return (opts.roster ?? rosterOf)();
     if (/^agent-teams\/presets\/\d+\/github-scopes$/.test(path)) return (opts.scopes ?? scopesOf)();
     if (PRESET_OF.test(path)) return (opts.preset ?? presetOf)();
@@ -110,12 +113,15 @@ describe("where Ask shows", () => { // invariant
     expect(await screen.findByRole("button", { name: "Ask the Leader" })).toBeInTheDocument();
   });
 
-  it("shows no Ask control on a frozen campaign, although the key is stored, and keeps its cards read-only", async () => {
+  it("keeps the frozen Agents' views read-only even with a Director key", async () => {
     const frozen = { ...live, source: "frozen", frozen_at: "2026-11-27T10:00:00", campaign: { ...campaign, status: "finished", finished_at: "2026-11-27T09:00:00" } };
     serve({ page: frozen, asks: () => [LEADER] });
     mount();
-    expect(await screen.findByRole("article", { name: "Leader's view" })).toHaveTextContent("L1 replied.");
-    expect(screen.queryByRole("button", { name: /^Ask/ })).not.toBeInTheDocument();
+    const views = within(await section());
+    expect(await views.findByRole("article", { name: "Leader's view" })).toHaveTextContent("L1 replied.");
+    expect(views.queryByRole("button", { name: /^Ask/ })).not.toBeInTheDocument();
+    const pace = within(await screen.findByRole("region", { name: "Pace at a glance" }));
+    expect(await pace.findByRole("button", { name: "Ask", exact: true })).toBeVisible();
   });
 
   it("shows a Leader row and a Supervisor row with Ask, for roles not asked yet", async () => {

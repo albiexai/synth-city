@@ -173,7 +173,9 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
       <Panel name="analysis" show={tab}>
         {diagnosis}
         {snapshot.reviews && <div id="review-rounds" className="min-w-0"><CampaignReviews reviews={snapshot.reviews} /></div>}
-        {snapshot.time_went && <div id="where-the-time-went" className="min-w-0"><CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} /></div>}
+        <div id="where-the-time-went" className="min-w-0">
+          <CampaignTimeWent time={snapshot.time_went} labels={snapshot.actor_labels} />
+        </div>
         <CampaignFlow snapshot={snapshot} teamId={teamId} />
         {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
       </Panel>

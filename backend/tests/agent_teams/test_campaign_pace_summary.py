@@ -12,13 +12,16 @@ from app.services import campaign_pace_service as pace
 from app.services import campaign_snapshot_service as snapshots
 from app.services.agent_team_supervisor_service import supervisor_inbox
 from app.services.campaign_pace_catalog import Finding, Submission, figure_failures, quotable_figures
-from tests.agent_teams.test_campaign_asks import OPERATOR, T0, db, fresh_cache, team, world  # noqa: F401
+from tests.agent_teams.test_campaign_asks import OPERATOR, T0, db, fresh_cache, team, world
 from tests.agent_teams.test_campaign_record import FakeGithub
+
+__all__ = ["db", "fresh_cache", "team", "world"]
 
 pytestmark = pytest.mark.asyncio
 NOW = T0 + timedelta(days=2)
 QUEUE = "flow.queued.median_seconds"
 UNKNOWN = "flow.queued.p85_seconds"
+UNAVAILABLE = "item_time.bands[band=over-400].median_seconds"
 RATE = "reviews.overall.first_pass_rate"
 
 
@@ -36,8 +39,12 @@ def _payload(campaign):
                                 "first_pass_rate": 0.6, "causes": []},
                     "by_size": [], "coverage": "full", "unknown_reasons": []},
         "item_time": {"items": 1, "timed": 1, "coverage": "partial", "unknown_reasons": [],
-                      "bands": [{"band": "101-400", "items": 1, "timed": 1, "median_seconds": 550,
-                                 "p85_seconds": None, "small_sample": True, "coverage": "partial", "unknown_reasons": []}]},
+                      "bands": [
+                          {"band": "101-400", "items": 1, "timed": 1, "median_seconds": 550,
+                           "p85_seconds": None, "small_sample": True, "coverage": "partial", "unknown_reasons": []},
+                          {"band": "over-400", "items": 1, "timed": 1, "median_seconds": 800,
+                           "p85_seconds": None, "small_sample": True, "coverage": "unavailable", "unknown_reasons": []},
+                      ]},
         "untrusted": {"arbitrary_id": 123},
     }
 
@@ -58,6 +65,8 @@ async def test_catalog_addresses_figures_by_key_and_uses_written_precision(db, t
     assert figures["flow.days[day=2026-11-21].merges"].value == 3
     assert figures["item_time.bands[band=101-400].median_seconds"].coverage == "partial"
     assert figures[UNKNOWN].value is None and figures[QUEUE].sample_count == 5
+    assert figures[UNAVAILABLE].coverage == "unavailable"
+    assert figures[UNAVAILABLE].value is None
     assert "untrusted.arbitrary_id" not in figures
     good = _submission(_quote(), _quote(RATE, "60.0", "percent"))
     assert figure_failures(good.findings, figures) == []
@@ -98,10 +107,13 @@ async def test_bad_figures_never_store_and_only_the_pinned_author_can_submit(db,
     await refused("campaign_summary_version_mismatch", _submission(version=2))
     await refused("campaign_summary_path_unknown", _submission(_quote("flow.days[0].merges", 3, "count")))
     await refused("campaign_summary_figure_unknown", _submission(_quote(UNKNOWN, 0, "seconds")))
-    rejection = await refused("campaign_summary_figure_mismatch",
-                              _submission(_quote(QUEUE, "9.00"), _quote(RATE, "61", "percent")))
+    await refused("campaign_summary_figure_unknown", _submission(_quote(UNAVAILABLE, 800, "seconds")))
+    rejection = await refused(
+        "campaign_summary_figure_mismatch",
+        _submission(_quote(QUEUE, "9.00"), _quote(QUEUE, 600, "seconds"), _quote(RATE, "61", "percent")),
+    )
     assert [(row["path"], row["given"], row["recorded"]) for row in rejection.failures] == [
-        (QUEUE, "9.00", 542), (RATE, "61", 0.6),
+        (QUEUE, "9.00", 542), (QUEUE, 600, 542), (RATE, "61", 0.6),
     ]
     assert (await pace.read(db, campaign_id))["pace_summary"] is None
     await refused("campaign_summary_size_invalid", _submission(title="x" * 81))
@@ -124,6 +136,16 @@ async def test_freeze_delivery_retries_and_ask_again_keeps_pinned_history(db, te
         preset.leader_slot_id = None
     await db.commit()
     client = FakeGithub()
+    build_snapshot = snapshots.build_snapshot
+    daily_merges = 3
+
+    async def build_with_daily_merges(*args, **kwargs):
+        snapshot = await build_snapshot(*args, **kwargs)
+        assert snapshot.flow is not None
+        snapshot.flow.days = [snapshots.DayRow(day=T0.date(), merges=daily_merges, partial=True)]
+        return snapshot
+
+    monkeypatch.setattr(snapshots, "build_snapshot", build_with_daily_merges)
     await finish.start(db, campaign_id, client, actor=OPERATOR, expected_open_issues=[])
     await finish.freeze(db, campaign_id, actor=OPERATOR)
     await finish.freeze(db, campaign_id, actor=OPERATOR)
@@ -159,11 +181,23 @@ async def test_freeze_delivery_retries_and_ask_again_keeps_pinned_history(db, te
         author = {"session": SimpleNamespace(team_preset_id=team.world.team, team_slot_id=team.leader_slot.id,
                                              member_id=team.leader.id)}
 
+    root_id = root.id
+    path = f"flow.days[day={T0.date()}].merges"
     version = await db.get(CampaignSnapshot, snapshot_id)
-    path, figure = next((path, fig) for path, fig in quotable_figures(version.payload).items() if fig.value is not None)
-    submission = _submission(_quote(path, figure.value, figure.unit))
-    await pace.submit(db, root.id, submission, now=NOW, **author)
-    await snapshots.recompute(db, await db.get(Campaign, campaign_id), client, actor=OPERATOR)
+    assert quotable_figures(version.payload)[path].value == 3
+
+    # Recompute while the request is still open, then try the newly recorded value against version 1.
+    daily_merges = 4
+    recomputed = await snapshots.recompute(db, await db.get(Campaign, campaign_id), client, actor=OPERATOR)
+    assert quotable_figures(recomputed.model_dump(mode="json"))[path].value == 4
+    with pytest.raises(pace.PaceError, match="^campaign_summary_figure_mismatch$") as rejection:
+        await pace.submit(db, root_id, _submission(_quote(path, 4, "count")), now=NOW, **author)
+    assert [(row["path"], row["recorded"]) for row in rejection.value.failures] == [(path, 3)]
+    await db.rollback()
+
+    submission = _submission(_quote(path, 3, "count"))
+    result = await pace.submit(db, root_id, submission, now=NOW, **author)
+    assert result["snapshot_version"] == 1
     assert (await pace.read(db, campaign_id))["pace_summary"]["stale"] is True
     assert (await pace.ask_again(db, campaign_id, now=NOW))["status"] == "open"
     old = await db.scalar(select(CampaignPaceRequest).where(CampaignPaceRequest.status == "open"))

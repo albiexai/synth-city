@@ -104,7 +104,8 @@ def test_actual_mcp_tool_list_keeps_close_private_to_pi(monkeypatch, provider):
     names = {tool.name for tool in asyncio.run(module.mcp.list_tools())}
     assert ("__synth_city_mail_close_generation" in names) == (provider == "pi-cli")
     assert "synth_city_decide_continuation" in names
-    assert len({name for name in names if name.startswith("synth_city_")}) == 55
+    assert len({name for name in names if name.startswith("synth_city_")}) == 56
+    assert "synth_city_submit_campaign_summary" in names
     assert {"synth_city_list_campaign_design_reviews", "synth_city_record_campaign_design_verdict"} <= names
     assert "synth_city_supervisor_checkin" in names
     assert "synth_city_set_issue_difficulty" in names
