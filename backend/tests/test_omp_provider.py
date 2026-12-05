@@ -115,9 +115,26 @@ def test_omp_launch_and_exact_resume(isolated_model, monkeypatch):
 
     # Build and prepare are separate stages. A collision, moved session-dir or
     # changed header after planning must fail before returning an executable command.
-    monkeypatch.setattr(omp_mail_readiness, "omp_mail_runtime", lambda **_kwargs: ("/fixture/omp", "/fixture/bun"))
+    readiness_calls = []
+
+    def mail_runtime(*, fresh=False):
+        readiness_calls.append(fresh)
+        return "/fixture/omp", "/fixture/bun"
+
+    monkeypatch.setattr(omp_mail_readiness, "omp_mail_runtime", mail_runtime)
     prepared = omp.prepare_omp_launch(resume, resume_command, team_preset_id="1")
     assert prepared[-3:] == ["--resume", str(path), "--"]
+    assert readiness_calls == [True]
+    no_mail = resume_command.copy()
+    trusted_extension = no_mail.index("--trusted-extension")
+    del no_mail[trusted_extension:trusted_extension+2]
+    rejected(resume, prepared=no_mail)
+    with pytest.raises(ProviderLaunchError) as missing_preset:
+        omp.prepare_omp_launch(resume, resume_command)
+    assert missing_preset.value.block_code == omp.OMP_ISOLATION_CODE
+    with pytest.raises(ProviderLaunchError) as invalid_preset:
+        omp.prepare_omp_launch(resume, resume_command, team_preset_id="invalid")
+    assert invalid_preset.value.block_code == omp.OMP_ISOLATION_CODE
     assert prepared[2] == 'umask 077; exec /usr/bin/env -i "TMUX_PANE=$TMUX_PANE" "$@"'
     assert f"SYNTH_CITY_OMP_TMUX_SOCKET={Path(options.directory).parent / 't/s'}" in prepared
     assert "SYNTH_CITY_TEAM_SLOT_ID=15" in prepared
@@ -198,10 +215,34 @@ def test_omp_argv_and_bound_pane_identity(isolated_model, monkeypatch, tmp_path)
     peer = activity.peer_process.PeerPane(pane, "100", "isolated:0.0", 22)
     identities[peer.peer_pid] = (member, "110")
     assert activity.omp_registration_matches(peer, member, options.directory, options.omp_slot_id)
+    # A textual alias of the right path and a different canonical path cannot claim this process.
+    cwd_alias = options.directory + "/../" + Path(options.directory).name
+    assert not activity.omp_registration_matches(peer, member, cwd_alias, options.omp_slot_id)
+    assert not activity.omp_registration_matches(peer, member, str(tmp_path), options.omp_slot_id)
     assert not activity.omp_registration_matches(peer, pane, options.directory, options.omp_slot_id)
     assert not activity.omp_registration_matches(peer, member, options.directory, options.omp_slot_id + 1)
     identities[peer.peer_pid] = (pane, "110")
     assert not activity.omp_registration_matches(peer, member, options.directory, options.omp_slot_id)
+    identities[peer.peer_pid] = (member, "110")
+
+    def registered():
+        return activity.omp_registration_matches(peer, member, options.directory, options.omp_slot_id)
+
+    without_mail = replace(match, argv=replace(match.argv, trusted_mail=False))
+    with monkeypatch.context() as untrusted:
+        untrusted.setattr(activity, "_matches", lambda *_: [without_mail])
+        assert not registered()
+    with monkeypatch.context() as ambiguous:
+        ambiguous.setattr(activity, "_matches", lambda *_: [match, match])
+        assert not registered()
+    with monkeypatch.context() as reused_pid:
+        reused_pid.setattr(activity, "_matches", lambda *_: [match])
+        reused_pid.setitem(identities, member, (pane, "999"))
+        assert not registered()
+    with monkeypatch.context() as vanished_pane:
+        vanished_pane.setattr(activity.peer_process, "pane_is_alive", lambda *_: False)
+        assert not registered()
+    assert registered()
 
     now = datetime.now(timezone.utc)
     marker = session_path.with_name(f".deck-native-{pane}-100.json")
@@ -216,16 +257,36 @@ def test_omp_argv_and_bound_pane_identity(isolated_model, monkeypatch, tmp_path)
 
     marker.touch(mode=0o600)
 
-    def extension(**overrides):
+    def extension(*, authenticated_pid=member, observed=now, **overrides):
         marker.write_text(json.dumps({**record, **overrides}))
         return activity.observe_omp_extension(pane, "100", options.omp_slot_id, parsed.selector,
-                                              options.directory, member, now, now - timedelta(seconds=3))
+                                              options.directory, authenticated_pid, observed,
+                                              now - timedelta(seconds=3))
 
     assert extension()[0] == "waiting_input"
+    assert extension(authenticated_pid=second_member) is None
+    assert extension(pane={"pid": pane, "start": "0"}) is None
     assert extension(native={"pid": member, "start": "0"}) is None
     assert extension(session_file=str(session_path.with_name("other.jsonl"))) is None
-    assert extension(observed_at=(now - timedelta(minutes=80)).isoformat()) is None
+    assert extension(cwd=str(tmp_path)) is None
+    assert extension(session_header={**record["session_header"], "id": omp.new_omp_session_id()}) is None
+    assert extension(session_header={**record["session_header"], "cwd": str(tmp_path)}) is None
+    assert extension(event_id=record["event_id"].upper()) is None
+    assert extension(observed_at=(now - timedelta(seconds=4)).isoformat()) is None
+    assert extension(observed=now + timedelta(seconds=31)) is None
+    assert extension(attested_at=(now + timedelta(seconds=6)).isoformat()) is None
     assert extension(state="working") is None
+    with monkeypatch.context() as untrusted:
+        untrusted.setattr(activity, "bound_omp_process", lambda *_: without_mail)
+        assert extension() is None
+    with monkeypatch.context() as rewritten:
+        versions = iter((json.dumps(record).encode(), b"changed"))
+        rewritten.setattr(activity, "_read_marker", lambda _: next(versions))
+        assert extension() is None
+    with monkeypatch.context() as rebound:
+        processes = iter((match, replace(match, start="102")))
+        rebound.setattr(activity, "bound_omp_process", lambda *_: next(processes))
+        assert extension() is None
     marker.chmod(0o666)
     assert extension() is None
 
@@ -391,6 +452,9 @@ def test_omp_mail_readiness_requires_fixed_versions_and_dependencies(isolated_mo
     version = b"omp/19.4.3"
     omp_mail_readiness._cached_probe.cache_clear()
     assert "19.4.4" in omp_mail_readiness.omp_mail_readiness()[1]
+    version, dependency = b"omp/19.4.4", b"ready"
+    omp_mail_readiness._cached_probe.cache_clear()
+    assert omp_mail_readiness.omp_mail_readiness() == (True, None)
     monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    assert omp_mail_readiness.omp_mail_readiness()[0] is False
+    assert omp_mail_readiness.omp_mail_readiness() == (False, "oh-my-pi Agent Mail requires capability tokens")
     omp_mail_readiness._cached_probe.cache_clear()

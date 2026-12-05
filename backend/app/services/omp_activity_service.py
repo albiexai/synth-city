@@ -109,17 +109,21 @@ def omp_registration_matches(pane: peer_process.PeerPane, claimed_pid: int | Non
                              cwd: str, slot_id: int | None) -> bool:
     """The authenticated request's shim must be a child of the exact trusted OMP member."""
     try:
-        session_dir = omp_session_directory(cwd, slot_id)
         matches = _matches(pane.pane_pid, pane.pane_proc_start)
         if len(matches) != 1:
             return False
         member = matches[0]
         peer = peer_process.read_proc_stat(pane.peer_pid)
+        if peer is None or peer[0] != member.pid or claimed_pid != member.pid or not member.argv.trusted_mail:
+            return False
+        # The request value is compared as text. Only the verified process directory is used for filesystem access.
+        native_cwd = (_PROC / str(member.pid) / "cwd").resolve(strict=True)
+        if cwd != str(native_cwd):
+            return False
+        session_dir = omp_session_directory(str(native_cwd), slot_id)
         native = peer_process.read_proc_stat(member.pid)
         return bool(
-            peer and peer[0] == member.pid and claimed_pid == member.pid and member.argv.trusted_mail
-            and member.argv.session_dir == session_dir
-            and (_PROC / str(member.pid) / "cwd").resolve(strict=True) == Path(cwd).resolve(strict=True)
+            member.argv.session_dir == session_dir
             and native and native[1] == member.start
             and peer_process.pane_is_alive(pane.pane_pid, pane.pane_proc_start)
         )

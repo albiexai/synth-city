@@ -1,4 +1,5 @@
 """Isolated oh-my-pi belongs to the slot without granting Agent Mail authority."""
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
@@ -104,6 +105,29 @@ async def test_omp_team_uses_saved_identity_and_separates_display_from_mail(db, 
         refused = activity._observe(slot.id, slot.provider, session_id, inputs[0][3], duplicate, now)
         assert (refused.state, refused.reason, refused.waiting_input) == ("unknown", "native_identity_mismatch", None)
     assert not activity._private_activities(inputs, [snapshot], [metadata], now)[slot.id].settlement_id
+
+    binding = replace(inputs[0][3][0], native_pid=54, registered_at=now)
+    monkeypatch.setattr(activity, "observe_omp_pane", lambda *_: ("working", "native_pane_title"))
+    monkeypatch.setattr(activity, "observe_omp_extension",
+                        lambda *_: ("idle", "native_turn_completed", now, "synthetic-event", "session_stop"))
+    note = {}
+    contradicted = activity._observe(slot.id, slot.provider, inputs[0][2], [binding], False, now, provenance=note)
+    assert (contradicted.state, contradicted.reason, note["input_wait_reason"]) == (
+        "working", "native_pane_title", "clear",
+    )
+    assert "event_id" not in note
+
+    incomplete = activity._observe(slot.id, slot.provider, inputs[0][2],
+                                   [binding, replace(binding, tmux_target="other:0.0")], False, now)
+    assert (incomplete.state, incomplete.reason) == ("unknown", "observation_unavailable")
+
+    monkeypatch.setattr(activity, "observe_omp_pane", lambda *_: ("idle", "native_pane_title"))
+    corroborated = activity._observe(slot.id, slot.provider, inputs[0][2], [binding], False, now)
+    assert (corroborated.state, corroborated.reason) == ("idle", "native_turn_completed")
+    ambiguous = activity._observe(slot.id, slot.provider, inputs[0][2],
+                                  [binding, replace(binding, binding_id=1234)], False, now)
+    assert (ambiguous.state, ambiguous.reason) == ("idle", "native_pane_title")
+
     plan = await teams.agent_team_service.plan_launch(db, preset.id, request, synchronize=False)
     assert plan.items[0].block_code == "omp_session_invalid"
     assert [omp_activity.omp_title_state(title) for title in (

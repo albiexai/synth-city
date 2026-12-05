@@ -306,6 +306,9 @@ def test_real_launch_plan_configuration_agrees_for_same_snapshot(monkeypatch):
                     assert launch.block_code == "provider_unavailable"
                 elif not mail:
                     assert launch.block_code == "agent_mail_not_configured"
+                    if provider == "omp-cli":
+                        assert readiness.state == "blocked"
+                        assert readiness.checks[0].code == "agent_mail_not_configured"
 
 
 @pytest.mark.invariant
