@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from app.config import settings
 from app.services.providers.base import AgentProvider, ProviderLaunchError, SpawnCommandOptions, cli_search_path
 from app.services.providers.launch_contract import OMP_THINKING_LEVELS, PROVIDER_OMP_CLI as OMP_PROVIDER
 
@@ -74,6 +73,9 @@ def _isolation_error() -> ProviderLaunchError:
 
 
 def isolated_omp_root() -> Path:
+    # Provider discovery also runs in workers that never load controller settings.
+    from app.config import settings
+
     if not settings.test_instance:
         raise ProviderLaunchError(OMP_REAL_PROVIDER_REASON, OMP_REAL_PROVIDER_CODE)
     try:

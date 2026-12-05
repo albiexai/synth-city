@@ -2315,21 +2315,49 @@ async def test_v28_active_team_third_scope_save_preserves_authority_and_intake(
 
 
 @pytest.mark.invariant
+@pytest.mark.parametrize("provider", ["codex-cli", "omp-cli"])
 @pytest.mark.asyncio
-async def test_readiness_positive_ready_with_full_bindings(client, db, monkeypatch, tmp_path):
-    """F3: a fully bound team is ready with no blockers."""
-    preset, scope, _repo = await _readiness_team(db, monkeypatch, tmp_path, "ReadyTeam", 1)
+async def test_readiness_positive_ready_with_full_bindings(client, db, monkeypatch, tmp_path, provider):
+    """A fully bound team is ready only when the authenticated process matches the pane proof."""
+    from app.models.database import AgentTeamSlot, MailAgentSession
+    from app.services import omp_activity_service
+    from app.services.providers.omp_cli import new_omp_session_id
+
+    preset, scope, repo = await _readiness_team(db, monkeypatch, tmp_path, "ReadyTeam", 1)
     now = datetime.utcnow()
     await db.execute(text("UPDATE agent_team_presets SET leader_slot_id = :slot WHERE id = :preset"),
                      {"slot": preset.slots[0].id, "preset": preset.id})
     _bind_owner(db, preset, preset.slots[1].id, 920, 820, last_seen=now)
     _bind_owner(db, preset, preset.slots[0].id, 921, 821, last_seen=now)
+    await db.flush()
+    if provider == "omp-cli":
+        slot = await db.get(AgentTeamSlot, preset.slots[1].id)
+        session = await db.get(MailAgentSession, 820)
+        slot.provider = session.provider = provider
+        session.cwd = str(repo)
+        slot.launch_options = {"session_id": new_omp_session_id()}
+        identity = SimpleNamespace(pid=session.pid, start=session.bound_pane_proc_start)
+
+        def bound_omp_process(pid, start, slot_id, selected, cwd):
+            assert (pid, start, slot_id, selected, cwd) == (
+                session.bound_pane_pid, session.bound_pane_proc_start, slot.id,
+                slot.launch_options["session_id"], session.cwd,
+            )
+            return identity
+
+        monkeypatch.setattr(omp_activity_service, "bound_omp_process", bound_omp_process)
     await db.commit()
-    readiness = await client.get(f"/api/v1/agent-teams/github-scopes/{scope.id}/activation-readiness")
+    url = f"/api/v1/agent-teams/github-scopes/{scope.id}/activation-readiness"
+    readiness = await client.get(url)
     body = readiness.json()
     assert body["status"] == "ready"
     assert body["blockers"] == []
     assert body["observed_at"]
+    if provider == "omp-cli":
+        identity.pid = session.pid + 1
+        refused = (await client.get(url)).json()
+        assert refused["status"] == "blocked"
+        assert "owner_binding_native_identity" in {blocker["code"] for blocker in refused["blockers"]}
 
 
 @pytest.mark.invariant

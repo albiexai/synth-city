@@ -9,7 +9,7 @@ from app.models.database import AgentPaneBinding, AgentTeamSlot, MailAgentSessio
 from app.models.schemas import AgentTeamLaunchRequest, AgentTeamPresetCreate, AgentTeamSlotCreate
 from app.services import agent_activity_service as activity
 from app.services import agent_team_service as teams
-from app.services.omp_activity_service import omp_title_state
+from app.services import omp_activity_service as omp_activity
 from app.services.providers import omp_cli as omp
 
 
@@ -53,6 +53,34 @@ async def test_omp_team_uses_saved_identity_and_separates_display_from_mail(db, 
     assert (await db.scalars(select(MailAgentSession))).all() == []
     db_binding = (await db.scalars(select(AgentPaneBinding))).one()
     assert inputs[0][3][0].pane_pid == db_binding.pane_pid
+    with monkeypatch.context() as outside_fixture:
+        outside_fixture.setattr(settings, "test_instance", False)
+        assert (await activity._team_inputs(db, preset.id))[0][3] == []
+
+    foreign = tmp_path / "other-checkout"
+    foreign.mkdir()
+    with pytest.raises(omp.ProviderLaunchError) as override:
+        teams.agent_team_service._spawn_options_for_slot(slot, prompt=None, repo_path_override=str(foreign))
+    assert override.value.block_code == omp.OMP_SESSION_CODE
+
+    detected = {"provider": slot.provider, "pid": db_binding.pane_pid, "cwd": str(repo),
+                "tmux_target": db_binding.tmux_target}
+    other_binding = AgentPaneBinding(preset_id=preset.id, slot_id=slot.id,
+                                     pane_pid=53, pane_proc_start="17", tmux_target="isolated-other:0.0")
+
+    async def matching(sessions, bindings):
+        return await teams.agent_team_service._matching_session(
+            db, slot, sessions, set(), requires_disambiguation=False,
+            attached_sessions=[], pane_bindings=bindings,
+        )
+
+    monkeypatch.setattr(omp_activity, "bound_omp_process", lambda *args: None)
+    assert await matching([detected], [db_binding]) == {"binding_status": "ambiguous"}
+    monkeypatch.setattr(omp_activity, "bound_omp_process", lambda *args: object())
+    assert (await matching([detected], [db_binding]))["binding_status"] == "bound"
+    assert await matching([
+        detected, {**detected, "pid": other_binding.pane_pid, "tmux_target": other_binding.tmux_target},
+    ], [db_binding, other_binding]) == {"binding_status": "ambiguous"}
 
     def observe(pid, start, slot_id, session_id, cwd, target):
         assert (pid, start, slot_id, session_id, cwd, target) == (
@@ -66,10 +94,13 @@ async def test_omp_team_uses_saved_identity_and_separates_display_from_mail(db, 
     metadata = {}
     snapshot = activity._observe(*inputs[0], now, provenance=metadata)
     assert snapshot.waiting_input.reason == "question"
+    for session_id, duplicate in ((inputs[0][2], True), (None, False)):
+        refused = activity._observe(slot.id, slot.provider, session_id, inputs[0][3], duplicate, now)
+        assert (refused.state, refused.reason, refused.waiting_input) == ("unknown", "native_identity_mismatch", None)
     assert not activity._private_activities(inputs, [snapshot], [metadata], now)[slot.id].settlement_id
     plan = await teams.agent_team_service.plan_launch(db, preset.id, request, synchronize=False)
     assert plan.items[0].block_code == "omp_session_invalid"
-    assert [omp_title_state(title) for title in (
+    assert [omp_activity.omp_title_state(title) for title in (
         "π > example", "π ! example", "π : example", "π ⠙ example", "transport idle", "π X example",
     )] == ["idle", "waiting_input", "working", "working", None, None]
     assert activity.recognize_native_input_wait("omp-cli", "╭─ Ask ─╮") == "question"

@@ -4,12 +4,12 @@ import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
 
-// #523: all 5 harnesses fit in one viewport at 1440 × 900, and no card shows
+// #523: all harnesses fit in one viewport at 1440 × 900, and no card shows
 // "unknown", "adapter", "binding" or an access code outside "Technical details".
 // Design reference: screen 18 (harness list).
 // @active since #523 merged.
 
-const HARNESSES = ['claude-code', 'codex-cli', 'copilot-cli', 'opencode-cli', 'pi-cli', 'muse-cli', 'antigravity-cli']
+const HARNESSES = ['claude-code', 'codex-cli', 'copilot-cli', 'opencode-cli', 'pi-cli', 'muse-cli', 'antigravity-cli', 'omp-cli']
 // Words and codes that belong only inside "Technical details".
 const TECHNICAL = /\bunknown\b|\badapter\b|\bbinding\b|\b[a-z]+(?:_[a-z]+)+\b|write capable|read only/i
 
@@ -32,7 +32,7 @@ function card(page: import('@playwright/test').Page, harness: string): Locator {
 
 test.use({ viewport: { width: 1440, height: 900 } })
 
-test('@active all 7 harness cards fit in one 1440 × 900 viewport', async ({ page }) => {
+test('@active all 8 harness cards fit in one 1440 × 900 viewport', async ({ page }) => {
   await page.goto('/harnesses')
   await expect(page.getByRole('heading', { name: 'Harnesses', exact: true })).toBeVisible()
   for (const harness of HARNESSES) {
@@ -155,10 +155,10 @@ for (const width of [1280, 390]) {
     })
     await page.goto('/harnesses')
     const main = page.getByRole('main')
-    await expect(main.getByText('4 installed · 7 supported', { exact: true })).toBeVisible()
+    await expect(main.getByText('4 installed · 8 supported', { exact: true })).toBeVisible()
     const headerLink = page.locator('header a[href="/harnesses"]')
     await expect(headerLink).toHaveText('4 installed')
-    await expect(headerLink).toHaveAttribute('title', /4 of 7 supported harnesses installed for this factory/)
+    await expect(headerLink).toHaveAttribute('title', /4 of 8 supported harnesses installed for this factory/)
     await expect(card(page, 'claude-code').getByText('Installed', { exact: true })).toBeVisible()
     await expect(card(page, 'opencode-cli').getByRole('heading', { name: /OpenCode.*Not found/ })).toBeVisible()
     await expect(card(page, 'copilot-cli').getByRole('heading', { name: /Copilot CLI.*Found a launcher, CLI missing/ })).toBeVisible()

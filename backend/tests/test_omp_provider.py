@@ -4,11 +4,15 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
+import subprocess
+import sys
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
+from app.config import settings
 from app.services import omp_activity_service as activity
 from app.services.factory_audit_service import classify_agent_argv
 from app.services.providers import omp_cli as omp
@@ -35,7 +39,7 @@ def write_session(path, workspace, identity):
 
 
 @pytest.mark.invariant
-def test_omp_launch_and_exact_resume(isolated_model):
+def test_omp_launch_and_exact_resume(isolated_model, monkeypatch):
     options = isolated_model
     provider = omp.OmpCliProvider()
     launch = provider.build_spawn_command(replace(options, prompt="login as plain text", reasoning_effort="low"))
@@ -56,12 +60,16 @@ def test_omp_launch_and_exact_resume(isolated_model):
     path = member.session_dir / f"2026-12-05_{member.selector}.jsonl"
     resume = replace(options, mode="resume", session_id=member.selector)
 
-    def rejected():
+    def rejected(launch_options=resume, prepared=None):
         with pytest.raises(ProviderLaunchError) as error:
-            provider.build_spawn_command(resume)
+            if prepared is None:
+                provider.build_spawn_command(launch_options)
+            else:
+                omp.prepare_omp_launch(launch_options, prepared)
         assert error.value.block_code == omp.OMP_SESSION_CODE
 
     rejected()  # absent
+    rejected(replace(options, session_id=member.selector))
     foreign_repo = Path(options.directory).with_name("foreign")
     foreign_repo.mkdir()
     write_session(path, str(foreign_repo), member.selector)
@@ -76,8 +84,56 @@ def test_omp_launch_and_exact_resume(isolated_model):
                               options.directory, member.selector)
     rejected()
     duplicate.unlink()
-    assert provider.build_spawn_command(resume)[-3:] == ["--resume", str(path), "--"]
+    resume_command = provider.build_spawn_command(resume)
+    assert resume_command[-3:] == ["--resume", str(path), "--"]
     assert provider.build_spawn_command(replace(resume, session_id=str(path)))[-3:] == ["--resume", str(path), "--"]
+
+    # Every title slot must identify the pinned record format before reading the session header.
+    heading, header = path.read_text().splitlines()
+    for malformed in ('[]', '{"type": "wrong", "v": 1}', '{"type": "title", "v": 2}'):
+        path.write_text(f"{malformed}\n{header}\n")
+        rejected()
+    path.write_text(f"{heading}\n{header}\n")
+
+    path.chmod(0o660)
+    rejected()
+    path.chmod(0o600)
+    real_fstat = os.fstat
+
+    def record_fstat(descriptor, *, wrong_type=False, wrong_owner=False):
+        info = real_fstat(descriptor)
+        return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700 if wrong_type else info.st_mode,
+                               st_uid=info.st_uid + wrong_owner, st_dev=info.st_dev, st_ino=info.st_ino)
+
+    with monkeypatch.context() as mounted:
+        mounted.setattr(omp.os, "fstat", lambda descriptor: record_fstat(descriptor, wrong_owner=True))
+        rejected()
+        mounted.setattr(omp.os, "fstat", lambda descriptor: record_fstat(descriptor, wrong_type=True))
+        rejected()
+
+    # Build and prepare are separate stages. A collision, moved session-dir or
+    # changed header after planning must fail before returning an executable command.
+    monkeypatch.setattr(omp.shutil, "which", lambda program, *, path: f"/fixture/{program}")
+
+    def installed_version(argv, **kwargs):
+        assert argv[1] == "--version"
+        version = omp.OMP_BUN_VERSION if argv[0].endswith("/bun") else f"omp/{omp.OMP_VERSION}"
+        return SimpleNamespace(returncode=0, stdout=version)
+
+    monkeypatch.setattr(omp.subprocess, "run", installed_version)
+    assert omp.prepare_omp_launch(resume, resume_command)[-3:] == ["--resume", str(path), "--"]
+    minted = replace(options, omp_plain_session_id=member.selector)
+    rejected(minted)
+    rejected(minted, prepared=launch)
+
+    elsewhere = str(member.session_dir.parent.with_name("slot-16") / "sessions")
+    other_dir = [elsewhere if arg == str(member.session_dir) else arg for arg in launch]
+    fresh = omp.new_omp_session_id()
+    other_dir = [fresh if arg == member.selector else arg for arg in other_dir]
+    rejected(replace(options, omp_plain_session_id=fresh), prepared=other_dir)
+    write_session(path, str(foreign_repo), member.selector)
+    rejected(resume, prepared=resume_command)
+    write_session(path, options.directory, member.selector)
     path.rename(foreign_repo / path.name)
     path.symlink_to(foreign_repo / path.name)
     rejected()
@@ -91,33 +147,41 @@ def test_omp_argv_and_bound_pane_identity(isolated_model, monkeypatch, tmp_path)
     assert parsed is not None
     assert classify_agent_argv(command) == "omp-cli"
     assert omp.omp_member_argv(["/fake/bin/bun", "/p/node_modules/.bin/omp", *command[1:]]) == parsed
-    assert omp.omp_member_argv(["bun", "/p/unrelated.js", *command[1:]]) is None
+    unrelated_bun = ["bun", "/p/unrelated.js", *command[1:]]
+    assert omp.omp_member_argv(unrelated_bun) is None
+    assert classify_agent_argv(unrelated_bun) is None
     for subcommand in (["auth-broker", "serve"], ["login"], ["ps"], ["acp"], ["__omp_worker_daemon"]):
-        assert omp.omp_member_argv(["omp", *subcommand, *command[1:]]) is None
+        invocation = ["omp", *subcommand, *command[1:]]
+        assert omp.omp_member_argv(invocation) is None
+        assert classify_agent_argv(invocation) is None
     assert omp.omp_member_argv(command[:-1]) is None
     assert omp.omp_member_argv([*command[:1], "--session-id", parsed.selector, *command[1:]]) is None
 
     parsed.session_dir.mkdir(mode=0o700, parents=True)
     for folder in (parsed.session_dir.parent, parsed.session_dir.parent.parent):
         folder.chmod(0o700)
-    write_session(parsed.session_dir / f"2026-12-05_{parsed.selector}.jsonl",
-                  options.directory, parsed.selector)
+    session_path = parsed.session_dir / f"2026-12-05_{parsed.selector}.jsonl"
+    write_session(session_path, options.directory, parsed.selector)
+    assert omp.omp_member_argv([*command[:-1], "--resume", str(session_path), "--"]) is None
     proc = tmp_path / "proc"
     proc.mkdir()
-    pane, member = 11, 12
-    for pid in (pane, member):
+    trusted, foreign = tmp_path / "trusted-bun", tmp_path / "foreign-bun"
+    for executable in (trusted, foreign):
+        executable.touch(mode=0o700)
+    pane, member, second_member = 11, 12, 13
+    for pid in (pane, member, second_member):
         directory = proc / str(pid)
         task = directory / "task" / str(pid)
         task.mkdir(parents=True)
         (task / "children").write_text(str(member) if pid == pane else "")
-        (directory / "comm").write_text("omp" if pid == member else "sh")
-        (directory / "exe").symlink_to("/usr/bin/true")
+        (directory / "comm").write_text("sh" if pid == pane else "omp")
+        (directory / "exe").symlink_to(trusted)
         (directory / "cwd").symlink_to(options.directory)
 
-    identities = {pane: (1, "100"), member: (pane, "101")}
-    argv = {pane: ["sh"], member: command.copy()}
+    identities = {pane: (1, "100"), member: (pane, "101"), second_member: (pane, "102")}
+    argv = {pane: ["sh"], member: command.copy(), second_member: command.copy()}
     monkeypatch.setattr(activity, "_PROC", proc)
-    monkeypatch.setattr(activity, "_known_executables", lambda: {Path("/usr/bin/true")})
+    monkeypatch.setattr(activity, "_known_executables", lambda: {trusted.resolve()})
     monkeypatch.setattr(activity.peer_process, "read_proc_stat", identities.get)
     monkeypatch.setattr(activity.peer_process, "pane_agent_argv", lambda pid, start: argv.get(pid))
     monkeypatch.setattr(activity.peer_process, "pane_is_alive", lambda pid, start: identities[pid][1] == start)
@@ -125,13 +189,52 @@ def test_omp_argv_and_bound_pane_identity(isolated_model, monkeypatch, tmp_path)
     def bound(start="100"):
         return activity.bound_omp_process(pane, start, options.omp_slot_id, parsed.selector, options.directory)
 
-    assert bound().pid == member
+    match = bound()
+    assert match is not None and match.pid == member
+    children = proc / str(pane) / "task" / str(pane) / "children"
+    children.write_text(f"{member} {second_member}")
+    assert bound() is None
+    children.write_text(str(member))
+
+    with monkeypatch.context() as lifetime:
+        lifetime.setattr(activity.peer_process, "pane_is_alive", lambda *args: False)
+        assert bound() is None
+
+    write_session(session_path, options.directory, omp.new_omp_session_id())
+    assert bound() is None
+    write_session(session_path, options.directory, parsed.selector)
+
     proc_member = proc / str(member)
+    (proc_member / "comm").write_text("omp daemon")
+    assert bound() is None
+    (proc_member / "comm").write_text("omp")
     (proc_member / "exe").unlink()
-    (proc_member / "exe").symlink_to("/usr/bin/false")
+    (proc_member / "exe").symlink_to(foreign)
     assert bound() is None
     (proc_member / "exe").unlink()
-    (proc_member / "exe").symlink_to("/usr/bin/true")
+    (proc_member / "exe").symlink_to(trusted)
+
+    monkeypatch.setattr(activity, "verified_omp_tmux_command", lambda: ["private-tmux"])
+    title = SimpleNamespace(returncode=0, stdout=f"{pane}\tπ > fixture\n")
+    monkeypatch.setattr(activity.subprocess, "run", lambda *args, **kwargs: title)
+
+    def observe():
+        return activity.observe_omp_pane(pane, "100", options.omp_slot_id,
+                                         parsed.selector, options.directory, "isolated:0.0")
+
+    assert observe() == ("idle", "native_pane_title")
+    title.stdout = f"{second_member}\tπ > fixture\n"
+    assert observe() == (None, "observation_unavailable")
+    title.stdout = f"{pane}\tπ > fixture\n"
+
+    def read_replaced_pane(*args, **kwargs):
+        identities[member] = (1, "101")
+        return title
+
+    with monkeypatch.context() as rebound:
+        rebound.setattr(activity.subprocess, "run", read_replaced_pane)
+        assert observe() == (None, "binding_changed")
+    identities[member] = (pane, "101")
     assert bound("wrong-start") is None
     identities[member] = (1, "101")  # changed parent, even though children still lists it
     assert bound() is None
@@ -153,18 +256,31 @@ def test_omp_argv_and_bound_pane_identity(isolated_model, monkeypatch, tmp_path)
 def test_omp_runtime_rejects_unproven_isolation(monkeypatch, tmp_path):
     from app.api.v1.agent_bridge import router as bridge
 
+    # These workers import the registry without loading controller settings.
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    (worker / ".env").write_text("DEBUG=invalid\n")
+    backend = Path(omp.__file__).resolve().parents[3]
+    imported = subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import sys; sys.path.insert(0, sys.argv[1]); from app.services.providers import get_providers; "
+         "assert any(provider.id == 'omp-cli' for provider in get_providers())", str(backend)],
+        cwd=worker, env={"HOME": str(worker)}, capture_output=True, text=True, timeout=10,
+    )
+    assert imported.returncode == 0, imported.stderr
+
     repo = tmp_path / "repo"
     repo.mkdir()
     options = SpawnCommandOptions(directory=str(repo), omp_slot_id=2)
     provider = omp.OmpCliProvider()
-    monkeypatch.setattr(omp.settings, "test_instance", False)
+    monkeypatch.setattr(settings, "test_instance", False)
     request = bridge.SpawnRequest(provider="omp-cli", directory=str(repo))
     with pytest.raises(bridge.HTTPException) as production:
         bridge.spawn_session_endpoint(request, principal=None)
     assert production.value.detail["block_code"] == omp.OMP_REAL_PROVIDER_CODE
 
-    monkeypatch.setattr(omp.settings, "test_instance", True)
-    monkeypatch.setattr(omp.settings, "test_instance_root", str(tmp_path))
+    monkeypatch.setattr(settings, "test_instance", True)
+    monkeypatch.setattr(settings, "test_instance_root", str(tmp_path))
     tmp_path.chmod(0o700)
     original_read = Path.read_text
     interface_rows = ["lo", "eth0"]
@@ -179,6 +295,9 @@ def test_omp_runtime_rejects_unproven_isolation(monkeypatch, tmp_path):
         provider.build_spawn_command(options)
     assert network.value.block_code == omp.OMP_ISOLATION_CODE
     interface_rows.remove("eth0")
+    with pytest.raises(ProviderLaunchError) as outside_root:
+        provider.build_spawn_command(replace(options, directory=str(tmp_path.parent)))
+    assert outside_root.value.block_code == omp.OMP_ISOLATION_CODE
     with pytest.raises(ProviderLaunchError) as real_provider:
         provider.build_spawn_command(replace(options, model="provider/model"))
     assert real_provider.value.block_code == omp.OMP_REAL_PROVIDER_CODE
