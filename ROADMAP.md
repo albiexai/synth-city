@@ -6,7 +6,17 @@ Where Albiex Synth City is heading, release by release. Plans change as we learn
 
 A richer campaign retrospective (tabs, a CI section with test-suite growth, review rounds and their causes), a summary-first Overview, lower server load from many clients, and a backend test suite cut by a third. The Go TUI client and its read-only Supervisor screen are on `master`.
 
-## Next: 4.5, a shared factory's foundation
+## Next: 4.4.3, cleanup
+
+A short release that finishes what the earlier campaigns left open, so 4.5 can stay focused on sharing a factory.
+
+- **An easier retrospective to read:** the Details tab splits into Quality and Lessons, agents' replies render as Markdown and appear once (#1992), and the CI section reads end sizes too (#1952).
+- **Less supervision needed:** auto-merge no longer stalls on a pending optional check (#1955), and the remaining amendment, handoff and lease dead ends are closed.
+- **Work view fixes:** deferred, split and waiting items are shown like other categories, and filters survive navigation.
+- **Operations:** idle memory growth is fixed (#1576), the release script pins the version test and syncs the changelog (#1957), and mobile-only or TUI-only pull requests skip the product suites.
+- **The rest of the test-suite cut** (#1577): backend at most 5,600 cases.
+
+## Then: 4.5, a shared factory's foundation
 
 Today a factory serves one person: one shared key, no users. 4.5 starts making it a factory that a small group of developers can share, each running their own agent teams.
 
@@ -14,10 +24,9 @@ Today a factory serves one person: one shared key, no users. 4.5 starts making i
 - **Sign in with GitHub,** in the browser and in the TUI (device flow). The admin decides who may sign in, and once sign-in is on, reading the factory requires it. One emergency admin key remains for when GitHub is unavailable.
 - **Team Directors in the UI and TUI:** see every team, act on yours, and add another Director when you are away.
 - **Installation health** (#978): one place that says whether a factory is set up correctly.
-- **Less supervision needed:** auto-merge no longer stalls on a pending optional check (#1955), accepted work can merge after its budget is spent (#1956), and other recovery dead ends are closed.
-- **The rest of the test-suite cut** (#1577): backend at most 5,600 cases.
+- **Merging accepted work after its budget is spent** (#1956), through a route that checks the evidence.
 
-## Then: 4.6, teams of humans
+## After that: 4.6, teams of humans
 
 - **A team's own GitHub identity (optional),** through its own GitHub App installation, so its pull requests come from that identity.
 - **Supervisors as delegates of their user:** a Supervisor can act only on teams its human runs. A **factory Supervisor** handles factory matters and covers teams without a Supervisor of their own, so team Supervisors are truly optional and escalations always reach someone.
