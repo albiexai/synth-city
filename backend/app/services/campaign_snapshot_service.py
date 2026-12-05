@@ -594,8 +594,8 @@ def _restrict(membership, repository: str):
         departures=[d for d in membership.departures if d.repo.lower() == wanted],
         repositories=coverage, unavailable=membership.unavailable,
         state_reasons={key: reason for key, reason in membership.state_reasons.items() if key[0] == wanted},
-        open_departures_matching_selector={key: member for key, member in
-                                           membership.open_departures_matching_selector.items() if key[0] == wanted})
+        departures_matching_selector={key: member for key, member in
+                                      membership.departures_matching_selector.items() if key[0] == wanted})
 
 
 def clear_cache() -> None:
@@ -1005,9 +1005,9 @@ def _campaign_readmissions(membership, collected, as_of, observed):
             continue
         if departure.work_item_id is None or observed > as_of or issue[0] not in readable:
             unverified.add(issue)
-        elif issue in membership.open_departures_matching_selector:
+        elif issue in membership.departures_matching_selector:
             readmitted.add(issue)
-    restored = [membership.open_departures_matching_selector[key] for key in sorted(readmitted)]
+    restored = [membership.departures_matching_selector[key] for key in sorted(readmitted)]
     return replace(membership, members=[*membership.members, *restored]), readmitted, unverified
 
 
@@ -3176,7 +3176,8 @@ def _membership_part(membership) -> tuple:
             tuple(sorted((r.repo.lower(), r.complete, r.reason or "") for r in membership.repositories)),
             tuple(sorted((_identity(m.repo, m.issue_number), m.state) for m in membership.members)),
             tuple(sorted(membership.state_reasons.items())),
-            tuple((key, member.title) for key, member in sorted(membership.open_departures_matching_selector.items())),
+            tuple((key, member.title, member.state) for key, member in
+                  sorted(membership.departures_matching_selector.items())),
             tuple(sorted((_identity(d.repo, d.issue_number), d.outcome, d.destination, d.reason or "",
                           _naive_utc(d.at).isoformat(), d.work_item_id or 0) for d in membership.departures)))
 

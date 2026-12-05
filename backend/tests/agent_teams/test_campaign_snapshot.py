@@ -203,7 +203,7 @@ async def test_a_campaign_without_a_recording_marker_is_unknown_not_zero(db, wor
 
 @pytest.mark.invariant
 @pytest.mark.parametrize("later_disposition", [
-    "deferred", "superseded", "merged", "closed", "active", "other_selector", "before_return", "unreadable",
+    "deferred", "superseded", "merged", "merged_closed", "closed", "active", "other_selector", "before_return", "unreadable",
     "unreadable_mixed", "after_cutoff_read", "same_item",
 ])
 async def test_the_latest_departure_counts_once_per_issue(db, world, later_disposition):
@@ -226,7 +226,7 @@ async def test_the_latest_departure_counts_once_per_issue(db, world, later_dispo
         await _stopped(db, returned.id, "deferred", later, target_milestone="v4.6")
     elif later_disposition == "superseded":
         await _stopped(db, returned.id, "superseded", later, superseding_pr_number=77)
-    elif later_disposition == "merged":
+    elif later_disposition in {"merged", "merged_closed"}:
         await _deliver(db, returned.id, later)
     elif later_disposition == "closed":
         await _close_undelivered(db, returned.id, later)
@@ -235,6 +235,11 @@ async def test_the_latest_departure_counts_once_per_issue(db, world, later_dispo
     client = _client(broken={"a1"}) if later_disposition.startswith("unreadable") else _client()
     if later_disposition == "other_selector":
         client.labelled["a1"] = [issue for issue in client.labelled["a1"] if issue["number"] != 1]
+    elif later_disposition in {"merged_closed", "closed"}:
+        returned_issue = next(issue for issue in client.labelled["a1"] if issue["number"] == 1)
+        returned_issue["state"] = "closed"
+        if later_disposition == "closed":
+            returned_issue["state_reason"] = "not_planned"
     cutoff = T0 + timedelta(hours=36) if later_disposition == "before_return" else AS_OF
     observed = AS_OF + timedelta(days=1) if later_disposition == "after_cutoff_read" else cutoff
     snapshot = await snapshots.build_snapshot(db, campaign, client, as_of=cutoff, observed_at=observed, cached=False)
@@ -252,6 +257,10 @@ async def test_the_latest_departure_counts_once_per_issue(db, world, later_dispo
         assert (deferred.value, deferred.sample_count, deferred.coverage) == (expected, expected, "full")
     if later_disposition == "active":
         assert (by_name["issues_in_scope"].value, by_name["merged"].value) == (2, 1)
+    if later_disposition in {"merged", "merged_closed"}:
+        assert (by_name["issues_in_scope"].value, by_name["merged"].value) == (2, 2)
+    if later_disposition == "closed":
+        assert (by_name["issues_in_scope"].value, by_name["closed_without_delivery"].value) == (1, 2)
 
 
 # The cache
