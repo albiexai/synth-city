@@ -44,7 +44,10 @@ void main() {
     );
     final counts = jsonDecode(expected) as Map<String, dynamic>;
     app.main();
-    await tester.pumpAndSettle(const Duration(milliseconds: 100));
+    // A settled skeleton is not proof that the real controller has replied.
+    for (var i = 0; i < 80 && find.text('Needs you').evaluate().isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(find.text('Needs you'), findsOneWidget);
     final lastRead = find.byWidgetPredicate(
       (w) =>

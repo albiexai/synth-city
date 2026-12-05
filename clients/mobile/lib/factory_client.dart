@@ -433,6 +433,12 @@ final class _IoTransport implements FactoryTransport {
     Uri uri,
     String? authorization,
   ) async {
+    // Both the preset list and its detail can contain private launch settings.
+    // DevTools' HTTP profiler retains the raw body before our field projection.
+    if (HttpClient.enableTimelineLogging &&
+        uri.path.startsWith(FactoryClient._teamsPath)) {
+      throw const FactoryReadException();
+    }
     final request = await client.getUrl(uri);
     request.followRedirects = false;
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');

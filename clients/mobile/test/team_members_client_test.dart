@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
@@ -29,6 +30,25 @@ void main() {
       'Factory read unavailable.',
     ),
   );
+
+  test('never fetches raw presets into an active HTTP profiler', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    var requests = 0;
+    server.listen((request) {
+      requests++;
+      request.response.close();
+    });
+    final local = Uri.http('127.0.0.1:${server.port}');
+    final previous = HttpClient.enableTimelineLogging;
+    addTearDown(() => HttpClient.enableTimelineLogging = previous);
+    HttpClient.enableTimelineLogging = true;
+    final client = FactoryClient();
+    addTearDown(client.close);
+    await expectLater(client.teams(local), unavailable);
+    await expectLater(client.teamMembers(local, 1), unavailable);
+    expect(requests, 0);
+  });
 
   test(
     'projects only member display data on one anonymous preset read',
