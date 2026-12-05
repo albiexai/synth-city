@@ -2555,12 +2555,29 @@ async def test_amendment_after_a_handoff_to_a_new_owner_needs_the_new_owners_fre
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_post_review_handoff_reaches_a_fresh_amendment_for_the_new_owner(db, submitted_attempt, monkeypatch):
+@pytest.mark.parametrize("handoff_case", ["reviewed", "no-review", "at-cap", "no-accepted-handoff"])
+async def test_post_review_handoff_reaches_a_fresh_amendment_for_the_new_owner(
+    db, submitted_attempt, monkeypatch, handoff_case,
+):
     a = submitted_attempt
-    await record_changes(db, a)
     old_owner = a.owner
     old_revision = a.revision
     slot, new_owner, _ = await new_amendment_owner(db, a)
+    if handoff_case == "no-accepted-handoff":
+        a.item.owner_slot_id = slot.id
+        a.item.dispatch_status = "dispatched"
+        a.item.ack_received_at = None
+        old_revision.status = "superseded"
+        await db.commit()
+        a.owner = new_owner
+        with pytest.raises(GithubApprovalError, match="amendment_prior_revision_unsettled"):
+            await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+        return
+
+    if handoff_case != "no-review":
+        await record_changes(db, a)
+    if handoff_case == "at-cap":
+        a.scope.max_scope_amendments = 1
     monkeypatch.setattr("app.services.github_workspace_service.github_workspace_service.revoke_push_token",
                         AsyncMock(return_value=True))
     a.workspace.kind = "primary"
@@ -2574,6 +2591,12 @@ async def test_post_review_handoff_reaches_a_fresh_amendment_for_the_new_owner(d
     assert a.item.ack_received_at is None
     former_proposal = amendment(a) | {"authenticated_owner_slot_id": old_owner.team_slot_id}
     a.owner = new_owner
+    if handoff_case != "reviewed":
+        assert a.item.dispatch_status == "escalated"
+        with pytest.raises(GithubApprovalError, match="amendment_context_unavailable"):
+            await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
+        return
+
     revision, approval, created = await github_approval_service.create_scope_amendment_request(
         db, a.item, a.scope, **amendment(a))
     assert created and approval.status == "pending" and revision.owner_member_id == new_owner.id
@@ -2635,16 +2658,28 @@ async def test_settled_base_conflict_at_amendment_cap_reaches_fresh_exact_head_r
     await db.commit()
     settled = await settle_accepted(db, a, await record_accepted(db, a))
     previous_head = a.head
+    a.pull.update(mergeable=False, mergeable_state="dirty")
+    a.scope.max_scope_amendments = 4
+    await db.commit()
+    await github_verification_service.process_scope(db, a.scope, client=github_client)
+    await db.refresh(a.item)
+    assert (a.item.dispatch_status, a.item.escalation_reason) == ("verifying", None)
+
+    a.scope.max_scope_amendments = 3
+    await db.commit()
     with pytest.raises(GithubApprovalError, match="amendment_count_limit"):
         await github_approval_service.create_scope_amendment_request(db, a.item, a.scope, **amendment(a))
-    a.pull.update(mergeable=False, mergeable_state="dirty")
     await github_verification_service.process_scope(db, a.scope, client=github_client)
     await db.refresh(a.item)
     assert (a.item.dispatch_status, a.item.escalation_reason) == ("escalated", "integration_update_conflict")
     monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
-    with pytest.raises(GithubApprovalError, match="integration_conflict_scope_expansion"):
+    with pytest.raises(GithubApprovalError, match="allowed_paths_invalid"):
         await github_approval_service.create_continuation_request(db, a.item, a.scope,
             **amendment(a, [*settled.allowed_paths, "src/unapproved.py"]))
+    a.pull["head"]["sha"] = "f" * 40
+    with pytest.raises(GithubApprovalError, match="stale_continuation_context"):
+        await github_approval_service.create_continuation_request(db, a.item, a.scope, **amendment(a))
+    a.pull["head"]["sha"] = previous_head
     revision, approval, created = await github_approval_service.create_continuation_request(
         db, a.item, a.scope, **amendment(a))
     assert created and revision.origin_kind != "scope_amendment" and revision.revision == 4

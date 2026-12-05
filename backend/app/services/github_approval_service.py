@@ -1114,7 +1114,7 @@ class GithubApprovalService:
         conflict_guards = []
         if item.escalation_reason == "integration_update_conflict":
             if phase != "implementation":
-                raise GithubApprovalError("integration_conflict_implementation_required")
+                raise GithubApprovalError("continuation_phase_invalid", status_code=400)
             conflict_baseline = await db.scalar(select(GithubAttemptScopeRevision).where(
                 GithubAttemptScopeRevision.work_item_id == item.id,
                 GithubAttemptScopeRevision.dispatch_nonce == dispatch_nonce,
@@ -1124,9 +1124,9 @@ class GithubApprovalService:
                 GithubAttemptScopeRevision.completed_at.is_not(None),
             ))
             if not conflict_baseline or not conflict_baseline.submitted_head_sha:
-                raise GithubApprovalError("integration_conflict_baseline_unavailable")
+                raise GithubApprovalError("amendment_baseline_unverifiable")
             if not all(self.path_is_allowed(path, conflict_baseline.allowed_paths) for path in canonical_paths):
-                raise GithubApprovalError("integration_conflict_scope_expansion")
+                raise GithubApprovalError("allowed_paths_invalid", status_code=400)
             conflict_guards = [GithubWorkItem.active_scope_revision == conflict_baseline.revision,
                 exists(select(GithubAttemptScopeRevision.id).where(
                     GithubAttemptScopeRevision.id == conflict_baseline.id,
@@ -1160,7 +1160,7 @@ class GithubApprovalService:
         head = pull.get("head")
         head_sha = head.get("sha") if isinstance(head, dict) else None
         if conflict_baseline is not None and head_sha != conflict_baseline.submitted_head_sha:
-            raise GithubApprovalError("integration_conflict_head_changed")
+            raise GithubApprovalError("stale_continuation_context")
         snapshot = await github_client.get_commit_snapshot(
             scope.repo_owner,
             scope.repo_name,
