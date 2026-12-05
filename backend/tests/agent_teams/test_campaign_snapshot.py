@@ -202,7 +202,7 @@ async def test_a_campaign_without_a_recording_marker_is_unknown_not_zero(db, wor
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("later_disposition", ["deferred", "superseded", "merged", "closed"])
+@pytest.mark.parametrize("later_disposition", ["deferred", "superseded", "merged", "closed", "active", "other_selector"])
 async def test_the_latest_departure_counts_once_per_issue(db, world, later_disposition):
     campaign = await _campaign(db, world)
     await _stopped(db, world.items[("a1", 1)], "deferred", T0 + timedelta(days=1), target_milestone="v4.5")
@@ -221,10 +221,13 @@ async def test_the_latest_departure_counts_once_per_issue(db, world, later_dispo
         await _stopped(db, returned.id, "superseded", later, superseding_pr_number=77)
     elif later_disposition == "merged":
         await _deliver(db, returned.id, later)
-    else:
+    elif later_disposition == "closed":
         await _close_undelivered(db, returned.id, later)
-    by_name = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False))
-    expected = int(later_disposition == "deferred")
+    client = _client()
+    if later_disposition == "other_selector":
+        client.labelled["a1"] = [issue for issue in client.labelled["a1"] if issue["number"] != 1]
+    by_name = _measures(await snapshots.build_snapshot(db, campaign, client, as_of=AS_OF, cached=False))
+    expected = int(later_disposition in {"deferred", "other_selector"})
     assert (by_name["deferred"].value, by_name["deferred"].sample_count) == (expected, expected)
 
 

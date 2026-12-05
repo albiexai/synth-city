@@ -593,7 +593,9 @@ def _restrict(membership, repository: str):
         members=[m for m in membership.members if m.repo.lower() == wanted],
         departures=[d for d in membership.departures if d.repo.lower() == wanted],
         repositories=coverage, unavailable=membership.unavailable,
-        state_reasons={key: reason for key, reason in membership.state_reasons.items() if key[0] == wanted})
+        state_reasons={key: reason for key, reason in membership.state_reasons.items() if key[0] == wanted},
+        open_departures_matching_selector={key for key in membership.open_departures_matching_selector
+                                           if key[0] == wanted})
 
 
 def clear_cache() -> None:
@@ -687,6 +689,8 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
              .join(FactoryContextKey, _lifetime(campaign.team_context_key)))
     scopes = select(TeamGithubScope.id).join(FactoryContextKey, _lifetime(campaign.team_context_key))
     watches = select(GithubRequiredCheckWatch.id).where(GithubRequiredCheckWatch.work_item_id.in_(items))
+    reviewers = select(GithubHeadReview.reviewer_member_id).where(GithubHeadReview.work_item_id.in_(items)).union(
+        select(GithubRevisionReview.reviewer_member_id).where(GithubRevisionReview.work_item_id.in_(items)))
     repositories = [f"repo:{owner}/{name}".lower() for owner, name in (await db.execute(
         select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
         .join(FactoryContextKey, _lifetime(campaign.team_context_key)))).all()]
@@ -724,6 +728,9 @@ async def _retro_rows(db, campaign: Campaign) -> tuple:
                MailMessage.recipient_member_id, MailMessage.delivery_key, MailMessage.created_at)
         .outerjoin(MailMessage, MailMessage.id == GithubRequiredCheckRecipient.message_id)
         .where(GithubRequiredCheckRecipient.watch_id.in_(watches)).order_by(GithubRequiredCheckRecipient.id),
+        select(MailMessage.id, MailMessage.sender_member_id, MailMessage.recipient_member_id, MailMessage.created_at)
+        .where(MailMessage.recipient_member_id.in_(reviewers), *retro_attempt_collector.historical_review_handoff_filter())
+        .order_by(MailMessage.id),
         # #1497: the factory-caused spans rule 2 reads (V1 review 6100372271)
         select(GithubOwnerObservationPause.id, GithubOwnerObservationPause.status, GithubOwnerObservationPause.created_at,
                GithubOwnerObservationPause.paused_at, GithubOwnerObservationPause.resumed_at,
@@ -1031,8 +1038,17 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
         for departure in sorted(membership.departures, key=lambda entry: _naive_utc(entry.at))
         if _naive_utc(departure.at) <= as_of
     }
+    readmitted: set[tuple[str, int]] = set()
+    for item_id, issue in collected.item_identity.items():
+        if (issue not in membership.open_departures_matching_selector or item_id in collected.unstable_items
+                or issue not in latest_departures):
+            continue
+        admitted_at = collected.item_created[item_id]
+        if _naive_utc(latest_departures[issue].at) < admitted_at <= as_of:
+            readmitted.add(issue)
     deferred = sum(
         departure.outcome == "deferred"
+        and issue not in readmitted
         and not any(_naive_utc(departure.at) <= closed_at <= as_of
                     for closed_at in (*facts.delivered.get(issue, ()), *facts.undelivered.get(issue, ())))
         for issue, departure in latest_departures.items()
@@ -1545,6 +1561,12 @@ async def _time_went(db, campaign: Campaign, members: list[tuple[str, int]], cov
         if group_coverage[group] == "full":
             group_coverage[group] = "partial"
         reasons.add(f"{group}: unattributed_evidence")
+    review_timing_gaps = {reason for item, missing in collected.review_timing_gaps.items()
+                          if member_items.get(item) in wanted for reason in missing}
+    if review_timing_gaps:
+        reasons.update(review_timing_gaps)
+        if group_coverage["process"] == "full":
+            group_coverage["process"] = "partial"
     known = bool(attempts)
     recorded = dict(group_coverage)  # #1853: what the recorders cover, whether or not an attempt was seen
     if not known:
@@ -2035,6 +2057,8 @@ def _stage_side(stage: str, side: _MarkerSideItems, empty: str, recorders: dict,
     if any(start < recording < end for start, end, _ in side.rows):
         reasons.add(late)  # what was recorded is kept, as a lower bound
     reasons |= {why for why in section_reasons if why == f"{group}: unattributed_evidence"}
+    if stage == "review" and "review_start_not_recorded" in section_reasons:
+        reasons.add("review_start_not_recorded")
     return MarkerStageSide(items=len(values), median_seconds=median(values),
                            coverage="partial" if reasons else "full", unknown_reasons=sorted(reasons))
 
@@ -3128,6 +3152,7 @@ def _membership_part(membership) -> tuple:
             tuple(sorted((r.repo.lower(), r.complete, r.reason or "") for r in membership.repositories)),
             tuple(sorted((_identity(m.repo, m.issue_number), m.state) for m in membership.members)),
             tuple(sorted(membership.state_reasons.items())),
+            tuple(sorted(membership.open_departures_matching_selector)),
             tuple(sorted((_identity(d.repo, d.issue_number), d.outcome, d.destination, d.reason or "",
                           _naive_utc(d.at).isoformat()) for d in membership.departures)))
 

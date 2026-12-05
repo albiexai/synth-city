@@ -25,11 +25,12 @@ The rules are the Supervisor's design answers on #1245 and the approved plan (20
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, or_, select
 from sqlalchemy.orm import aliased
 
 from app.models.database import (
@@ -118,6 +119,7 @@ class TeamAttempts:
     item_scope: dict[int, int] = field(default_factory=dict)  # #1852: each item's scope, for its dispatch limit
     first_dispatched: dict[int, datetime] = field(default_factory=dict)
     review_gaps: dict[int, set[str]] = field(default_factory=dict)
+    review_timing_gaps: dict[int, set[str]] = field(default_factory=dict)
 
 
 def _naive(value: datetime | None) -> datetime | None:
@@ -311,6 +313,7 @@ async def collect_team_attempts(db, preset_id: int, *, campaign_start: datetime,
         every = [a for a in every if a.item_id not in out.unstable_items]
         for item_id in out.unstable_items:
             out.review_gaps.pop(item_id, None)
+            out.review_timing_gaps.pop(item_id, None)
     team_key = team_context_key or await audit.current_context_key(db, "team", preset_id)
     events = (await db.execute(_columns(FactoryAuditEvent).where(
         FactoryAuditEvent.team_context_key == team_key, FactoryAuditEvent.team_context_key.is_not(None),
@@ -457,7 +460,6 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
             attempt, reason = None, "attempt_unproven"
         elif attempt is not None and (revision.dispatch_nonce != verdict.dispatch_nonce
                                       or watch.dispatch_nonce != verdict.dispatch_nonce
-                                      or watch.scope_revision != revision.revision
                                       or watch.head_sha != verdict.head_sha):
             attempt, reason = None, "attempt_conflict"
         if attempt is None:
@@ -532,8 +534,8 @@ async def _collect_item(db, item: _ItemRow, out: TeamAttempts, period, item_key:
                     and status.started_at is not None and status.completed_at is not None):
                 _place_required_run(out, period, attempt, status_actor(status.repository, status.check_name),
                                     status.started_at, status.completed_at, status.key)
-        await _place_reviews(db, out, period, attempt, mine["check_watch"], bound_reviews,
-                             revisions, events)
+        await _place_reviews(db, out, period, item, attempt, mine["check_watch"], bound_reviews,
+                             revisions, events, heads, {r.leader_member_id for r in mine["approval_request"]})
 
     # Waiting on someone, by who had to answer
     by_request = {r.id: r for r in requests}
@@ -733,10 +735,62 @@ def required_check_start(run, workflow_starts: dict[tuple, datetime]) -> datetim
     return workflow_starts.get(_workflow_run(run), _naive(run.job_created_at or run.started_at))
 
 
-async def _place_reviews(db, out, period, attempt, watches, reviews, revisions, events):
+_OWNER_HANDOFF = re.compile(
+    r"\ADraft PR ([0-9]{1,15}) \(item ([0-9]{1,15}), #([0-9]{1,15})\) targets \S+\. Exact head: ([0-9a-f]{40})\."
+)
+_LEADER_HANDOFF = re.compile(
+    r"\AReview PR #([0-9]{1,15}) for #([0-9]{1,15}) at ([0-9a-f]{40})\. "
+    r"Work item ([0-9]{1,15}) is revision ([0-9]{1,9})\."
+)
+
+
+def historical_review_handoff_filter():
+    """Direct review handoffs can predate durable binding events."""
+    return (
+        MailMessage.kind == "message", MailMessage.thread_root_id.is_(None), MailMessage.sender_type == "member",
+        or_(MailMessage.body_markdown.startswith("Draft PR "), MailMessage.body_markdown.startswith("Review PR #")),
+    )
+
+
+async def _historical_review_starts(db, item, attempt, verdicts, leaders):
+    senders = (leaders | {attempt.owner_member_id}) - {None}
+    if not senders or not verdicts:
+        return []
+    messages = (await db.execute(
+        select(MailMessage.sender_member_id, MailMessage.recipient_member_id, MailMessage.subject, MailMessage.body_markdown,
+               MailMessage.created_at).where(
+            *historical_review_handoff_filter(), MailMessage.sender_member_id.in_(senders),
+            MailMessage.recipient_member_id.in_({key[3] for key in verdicts}),
+            MailMessage.created_at >= attempt.dispatched_at, MailMessage.created_at <= attempt.window.end,
+        ))).all()
+    starts = []
+    for sender, recipient, subject, body, at in messages:
+        if sender == attempt.owner_member_id and (match := _OWNER_HANDOFF.match(body)):
+            pr, item_id, number, head = match.groups()
+            prefix = f"#{pr} ready for review at "
+            short_head = (subject or "").removeprefix(prefix)
+            if not (subject or "").startswith(prefix) or not 7 <= len(short_head) <= 40 or not head.startswith(short_head):
+                continue
+            revision = None
+        elif sender in leaders and (match := _LEADER_HANDOFF.match(body)):
+            pr, number, head, item_id, revision = match.groups()
+        else:
+            continue
+        if int(item_id) != item.id or int(number) != item.issue_number:
+            continue
+        keys = [key for key, ends in verdicts.items()
+                if key[:2] == (int(pr), head) and key[3] == recipient
+                and (revision is None or key[2] == int(revision)) and _naive(at) <= max(ends)]
+        if len(keys) == 1:  # an owner handoff without a revision cannot disambiguate a reused head
+            starts.append((keys[0], _naive(at)))
+    return starts
+
+
+async def _place_reviews(db, out, period, item, attempt, watches, reviews, revisions, events, observed_heads, leaders):
     """Reconcile start and verdict evidence on the same attempt, PR, head, revision and verifier."""
     watch_by_id = {watch.id: watch for watch in watches}
     starts: dict[tuple, datetime] = {}
+    notice_starts: dict[tuple, datetime] = {}
     verdicts: dict[tuple, list[datetime]] = defaultdict(list)
     open_reviews: set[tuple] = set()
 
@@ -763,6 +817,9 @@ async def _place_reviews(db, out, period, attempt, watches, reviews, revisions, 
         if context in watch_contexts:
             record_start(key, submissions.get((review.dispatch_nonce, revision, review.head_sha)))
 
+    for key, at in await _historical_review_starts(db, item, attempt, verdicts, leaders):
+        record_start(key, at)
+
     # Older bindings may only have their checks-passed notice. Validate the message's recorded delivery identity.
     if watch_by_id:
         notices = (await db.execute(
@@ -774,20 +831,36 @@ async def _place_reviews(db, out, period, attempt, watches, reviews, revisions, 
             watch = watch_by_id[watch_id]
             if (watch.completion_kind == "success" and member == recipient
                     and key == f"required-checks:{watch_id}:member:{member}"):
-                record_start((watch.pr_number, watch.head_sha, watch.scope_revision, member), _naive(at))
+                at = _naive(at)
+                if attempt.dispatched_at <= at <= period[1]:
+                    notice_starts[(watch.pr_number, watch.head_sha, watch.scope_revision, member)] = at
     for watch in watches:
         if watch.reviewer_member_id is not None:
             open_reviews.add((watch.pr_number, watch.head_sha, watch.scope_revision, watch.reviewer_member_id))
 
-    for key in sorted(starts.keys() | verdicts.keys(), key=str):
-        start = starts.get(key)
+    head_starts = dict(observed_heads)
+    for key, at in (*starts.items(), *notice_starts.items()):
+        pair = key[:2]
+        head_starts[pair] = min(head_starts.get(pair, at), at)
+    for key, ends in verdicts.items():
+        pair, first_verdict = key[:2], min(ends)
+        head_starts[pair] = min(head_starts.get(pair, first_verdict), first_verdict)
+    for key in sorted(starts.keys() | notice_starts.keys() | verdicts.keys(), key=str):
+        start = starts.get(key, notice_starts.get(key))
         ends = sorted(verdicts.get(key, ()))
         first = next((end for end in ends if start is not None and end >= start), None)
         if any(period[0] <= end <= period[1] and (start is None or end < start) for end in ends):
-            # A verdict proves missing coverage, but cannot tell us which unaccounted seconds belonged to review.
-            out.unattributed.append(Unattributed("review", attempt.item_id, None, None, "review_start_not_recorded"))
+            out.review_timing_gaps.setdefault(item.id, set()).add("review_start_not_recorded")
         if start is not None and (first is not None or not ends and key in open_reviews):
-            _place(out, period, attempt, "process", "review", f"member:{key[3]}", start, first)
+            pr, head = key[:2]
+            head_started = head_starts[pr, head]
+            replaced_at = min((at for (other_pr, other_head), at in head_starts.items()
+                               if other_pr == pr and other_head != head and head_started < at <= period[1]),
+                              default=None)
+            end = min(first, replaced_at) if first is not None and replaced_at is not None else first or replaced_at
+            if key not in starts and (end is None or end > max(start, period[0])):
+                out.review_timing_gaps.setdefault(item.id, set()).add("review_start_not_recorded")
+            _place(out, period, attempt, "process", "review", f"member:{key[3]}", start, end)
 
 
 def _head_times(runs: list, pairs: set[tuple[int, str]]) -> dict[tuple[int, str], datetime]:

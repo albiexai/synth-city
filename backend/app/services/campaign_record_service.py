@@ -69,6 +69,7 @@ class CampaignMembership:
     # Why no repository could be read at all, e.g. "team_retired": the campaign's team lifetime has ended.
     unavailable: str | None = None
     state_reasons: dict[tuple[str, int], str] = field(default_factory=dict)
+    open_departures_matching_selector: set[tuple[str, int]] = field(default_factory=set)
 
     @property
     def complete(self) -> bool:
@@ -302,7 +303,11 @@ async def members(db, campaign: Campaign, client) -> CampaignMembership:
         for issue in sorted(issues, key=lambda issue: issue["number"]):
             number = issue["number"]
             key = (normalized_repo, number)
-            if "pull_request" in issue or number == parent_number or key in departed:
+            if "pull_request" in issue or number == parent_number:
+                continue
+            if key in departed:
+                if issue["state"] == "open":
+                    membership.open_departures_matching_selector.add(key)
                 continue
             membership.members.append(CampaignMember(repo, number, issue["title"], issue["state"]))
             if isinstance(reason := issue.get("state_reason"), str):

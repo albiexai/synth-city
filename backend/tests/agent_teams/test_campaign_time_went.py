@@ -8,7 +8,7 @@ never zero time.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from itertools import count
 
 import pytest
@@ -51,6 +51,7 @@ from tests.agent_teams.test_campaign_record import (  # noqa: F401  (fixtures)
     world,
 )
 from tests.agent_teams.test_campaign_snapshot import OPERATOR, T0
+from tests.agent_teams.test_head_acceptance import FakeSession
 
 pytestmark = pytest.mark.asyncio
 RUNS = count(50_000)
@@ -1053,9 +1054,14 @@ async def _three_reads(db, world, stage):
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("start_evidence", ["legacy_notice", "early_binding", "missing", "other_head"])
-async def test_a_watch_completed_elsewhere_counts_its_review_for_every_reader(db, world, start_evidence):
+@pytest.mark.parametrize("start_evidence", [
+    "legacy_notice", "early_binding", "missing", "other_head", "historical_early", "historical_late",
+    "replacement", "replacement_verdict",
+])
+async def test_a_watch_completed_elsewhere_counts_its_review_for_every_reader(db, world, monkeypatch, start_evidence):
     """The reader holds a pending watch while another connection records a verdict and its available evidence."""
+    from app.api.v1 import agent_teams
+
     await _recording(db)
     item = await _item(db, world, 10, nonce="nonce-a", launch=True)
     item.pr_number = 5
@@ -1068,28 +1074,68 @@ async def test_a_watch_completed_elsewhere_counts_its_review_for_every_reader(db
     try:
         await writer.execute(text("UPDATE github_required_check_watches SET completion_kind = 'success', "
                                   "completed_at = :t WHERE id = :i"), {"t": _m(80), "i": watch.id})
-        if start_evidence in {"early_binding", "other_head"}:
-            await record_review_start(writer, item, head if start_evidence == "early_binding" else "b" * 40,
-                                      57, actor_member_id=57,
-                                      source="agent_teams.get_github_review_binding", occurred_at=_m(60))
-        await _review(writer, item, "nonce-a", watch, 85, 95 if start_evidence == "legacy_notice" else 75)
-        if start_evidence == "early_binding":
-            reviewer = await writer.get(MailTeamMember, 57)
+        if start_evidence in {"early_binding", "other_head", "replacement", "replacement_verdict"}:
             slot = AgentTeamSlot(preset_id=world.team, display_name="V1 Codex", provider="codex-cli",
                                  repo_id="r", repo_path="/r", repo_name="r", role="verifier")
             writer.add(slot)
             await writer.flush()
-            reviewer.team_preset_id, reviewer.team_slot_id = world.team, slot.id
+            reviewer = MailTeamMember(id=57, identity_key="v1", repo_id="r", repo_path="/r", repo_name="r",
+                                      display_name="V1", team_preset_id=world.team, team_slot_id=slot.id)
+            writer.add(reviewer)
+
+            async def bind(candidate, minute):
+                class BindingClock(datetime):
+                    @classmethod
+                    def utcnow(cls):
+                        return _m(minute)
+
+                bound = await writer.get(GithubWorkItem, item.id)
+                bound.verification_head_sha = candidate
+                await writer.flush()
+                with monkeypatch.context() as patch:
+                    patch.setattr(agent_teams, "datetime", BindingClock)
+                    await agent_teams.get_github_review_binding(item.id, session=FakeSession(reviewer), db=writer)
+
+            await bind("b" * 40 if start_evidence == "other_head" else head,
+                       10 if start_evidence.startswith("replacement") else 60)
+        if start_evidence.startswith("replacement"):
+            new_head = "b" * 40
+            next_watch = await _watch(writer, item, "nonce-a", new_head, reviewer=57)
+            if start_evidence == "replacement":
+                await _run(writer, world, new_head, "e2e", 20, 25)
+                await bind(new_head, 20)
+            await _review(writer, item, "nonce-a", next_watch, 25, 30)
+            await _merged(writer, item, 50, launch=item.launch_id)
+        else:
+            verdict = {"legacy_notice": 95, "historical_late": 90}.get(start_evidence, 75)
+            await _review(writer, item, "nonce-a", watch, 85, verdict)
+        if start_evidence.startswith("historical"):
+            for member, name in ((56, "owner"), (60, "leader")):
+                writer.add(MailTeamMember(id=member, identity_key=name, display_name=name,
+                                          repo_id="r", repo_path="/r", repo_name="r"))
+            await writer.flush()
+            writer.add(GithubApprovalRequest(
+                work_item_id=item.id, request_kind="initial_plan", dispatch_nonce="nonce-a", approval_round=1,
+                owner_member_id=56, leader_member_id=60, created_at=_m(1), status="approved", decided_at=_m(2),
+                request_fingerprint="historical-review-test-plan",
+            ))
+            writer.add(MailMessage(
+                sender_type="member", sender_member_id=56, recipient_member_id=57, created_at=_m(60),
+                subject=f"#5 ready for review at {head[:8]}",
+                body_markdown=f"Draft PR 5 (item {item.id}, #10) targets release/v4.4. Exact head: {head}. Please review.",
+            ))
         await writer.commit()
     finally:
         await writer.close()
-    expected = {"legacy_notice": 10, "early_binding": 15, "missing": 0, "other_head": 0}
+    expected = {"legacy_notice": 10, "early_binding": 15, "missing": 0, "other_head": 0,
+                "historical_early": 15, "historical_late": 30, "replacement": 20, "replacement_verdict": 20}
     assert await _three_reads(db, world, "review") == [expected[start_evidence] * MIN] * 3
     time_went = (await _build(db, world, [10])).time_went
-    assert time_went.group_coverage["process"] == ("full" if expected[start_evidence] else "partial")
+    partial = start_evidence in {"legacy_notice", "missing", "other_head", "replacement_verdict"}
+    assert time_went.group_coverage["process"] == ("partial" if partial else "full")
     if start_evidence == "early_binding":
         assert any(row.actor == "member:57" and row.stage == "review" for row in time_went.stages)
-    if not expected[start_evidence]:
+    if partial:
         assert "review_start_not_recorded" in time_went.unknown_reasons
     assert (watch.completion_kind, watch in db.dirty) == (None, False)  # the held entity is not refreshed
 
@@ -1228,12 +1274,15 @@ async def test_a_stored_snapshot_without_actor_labels_reads_back_with_none(db, w
 # #1570: stage waits and the CI share on each side of a change marker, over the item-time comparison's items
 async def _reviewed(db, world, number, dispatched, review):
     """A member dispatched at ``dispatched``: a 10-minute required check, a ``review``-minute review, merged 5 later."""
-    nonce, head = f"nonce-{number}", f"h{number}"
+    nonce, head = f"nonce-{number}", f"{number:040x}"
     item = await _item(db, world, number, nonce=nonce, launch=True)
+    item.pr_number = 5
     await _dispatch(db, item.id, dispatched, launch=item.launch_id)
     watch = await _watch(db, item, nonce, head, completion="success", reviewer=57)
     await _run(db, world, head, "e2e", dispatched + 5, dispatched + 15, app_slug="github-actions")
     await _review(db, item, nonce, watch, dispatched + 20, dispatched + 20 + review)
+    await record_review_start(db, item, head, 57, actor_member_id=57,
+                              source="agent_teams.get_github_review_binding", occurred_at=_m(dispatched + 20))
     await _merged(db, item, dispatched + 25 + review, launch=item.launch_id)
     return item
 
