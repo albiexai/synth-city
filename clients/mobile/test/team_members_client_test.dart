@@ -111,6 +111,36 @@ void main() {
     },
   );
 
+  test('shows the model without exposing its Bedrock provider path', () async {
+    const cases = <(String?, String, String?)>[
+      (null, 'us.anthropic.claude-opus-5-5', 'claude-opus-5-5'),
+      (null, 'openai.gpt-6.2-sol', 'gpt-6.2-sol'),
+      ('gpt-6.2-sol', 'eu.anthropic.claude-opus-5-5', 'gpt-6.2-sol'),
+      ('openai.gpt-6.2-sol', 'ignored', 'openai.gpt-6.2-sol'),
+      (' ', 'apac.meta.llama3.2-v1:0', 'llama3.2-v1:0'),
+      (null, 'gpt-6.2-sol', 'gpt-6.2-sol'),
+      (null, 'us.anthropic', null),
+      (null, 'us.anthropic.', null),
+      (null, 'us.anthropic.extra.claude', null),
+      (null, 'arn:aws:bedrock:region:account:inference-profile/private', null),
+      (null, 'vendor/model', null),
+    ];
+    final client = FactoryClient(
+      transport: _Transport(200, {
+        'id': 42,
+        'slots': [
+          for (final (model, fallback, _) in cases)
+            {
+              'launch_options': {'model': model, 'bedrock_model': fallback},
+            },
+        ],
+      }),
+    );
+    addTearDown(client.close);
+    final members = await client.teamMembers(origin, 42);
+    expect(members.map((member) => member.model), cases.map((c) => c.$3));
+  });
+
   test('recognizes each supported harness without guessing aliases', () async {
     const labels = {
       'claude-code': 'Claude Code',
