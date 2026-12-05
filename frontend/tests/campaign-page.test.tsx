@@ -4,6 +4,7 @@ import { ThemeProvider } from "../src/contexts/ThemeContext";
 import { clearOperatorToken, getOperatorToken, setOperatorToken } from "../src/features/agent-teams/operatorAuth";
 import { resetFactoryReads } from "../src/features/factory/reads";
 import { fixtureFetch, jsonResponse } from "./helpers/factory";
+import askListRoute from "./fixtures/factory/campaign-asks-route.json";
 import { formatServerTime } from "../src/lib/serverTime";
 
 vi.mock("../src/features/factory/AuditMetricsPanel", () => ({ AuditMetricsPage: () => <h2>Audit page stub</h2> }));
@@ -917,10 +918,10 @@ describe("CI and friction", () => {
 
   // #1571 part 4: a pinned snapshot has no CI page of its own, so its recorded per-check detail follows the summary, from
   // the pinned snapshot, and it offers no link to the live page.
-  it("shows the recorded per-check CI detail of a pinned snapshot in place", async () => {
+  it("shows the recorded per-check CI detail of a pinned snapshot in place, on its own tabs that keep the pin", async () => {
     cleanup();
     resetFactoryReads();
-    window.history.replaceState({}, "", "/insights/retrospectives/41?version=7");
+    window.history.replaceState({}, "", "/insights/retrospectives/41?version=7&tab=quality");
     const pinnedCi = {
       observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
       required_checks: [check({ check_name: "Pinned gate" })], non_required_checks: [], slowest_required_check: null,
@@ -936,8 +937,26 @@ describe("CI and friction", () => {
     expect(within(within(detail).getByRole("list", { name: "Required checks" })).getByText("Pinned gate")).toBeInTheDocument();
     expect(within(detail).getByRole("list", { name: "Check outcomes" })).toBeInTheDocument();
     expect(within(screen.getByRole("region", { name: "CI" })).queryByRole("link", { name: /All CI checks/ })).not.toBeInTheDocument();
-    // #1839: the pinned page has no Overview tab, so its Overview heading stays visible.
-    expect(screen.getByRole("heading", { level: 3, name: "Overview" })).not.toHaveClass("sr-only");
+    // #1992: the pinned page has the campaign tabs. The CI detail is on Quality, and every tab link keeps the pin.
+    expect(detail.closest("[data-tab]")).toHaveAttribute("data-tab", "quality");
+    const strip = screen.getByRole("navigation", { name: "Campaign sections" });
+    const link = (name: string) => within(strip).getByRole("link", { name: new RegExp(`^${name}`) });
+    expect(link("Quality")).toHaveAttribute("aria-current", "page");
+    expect(link("Overview")).toHaveAttribute("href", "/insights/retrospectives/41?version=7");
+    expect(link("Lessons")).toHaveAttribute("href", "/insights/retrospectives/41?version=7&tab=lessons");
+    fireEvent.click(link("Lessons"));
+    expect(window.location.search).toBe("?version=7&tab=lessons");
+    expect(link("Lessons")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("region", { name: "CI" }).closest("[data-tab]")).toHaveClass("hidden");
+    // #1839 then #1992: the tab names the section, so the Overview heading is for screen readers, as on the live page.
+    expect(screen.getByRole("heading", { level: 3, name: "Overview" })).toHaveClass("sr-only");
+    // The former ?tab=details opens Quality on a pinned snapshot too.
+    cleanup();
+    resetFactoryReads();
+    window.history.replaceState({}, "", "/insights/retrospectives/41?version=7&tab=details");
+    mount();
+    expect(within(await screen.findByRole("navigation", { name: "Campaign sections" })).getByRole("link", { name: /^Quality/ }))
+      .toHaveAttribute("aria-current", "page");
   });
 
   it("labels CI and friction unknown on a snapshot that lacks the sections", async () => { // invariant
@@ -955,7 +974,7 @@ describe("the frozen campaign page", () => {
       snapshot: snapshot({ calculation_version: "campaign-snapshot-v13", ...over }) });
   }
 
-  it("puts stored lessons at the start of Details and shows both versions", async () => { // invariant
+  it("puts stored lessons on the Lessons tab, counts the frozen views and shows both versions", async () => { // invariant
     open(frozen(7, { lessons: {
       change_coverage: "full", timing_coverage: "partial", timing_unknown_reasons: ["merge_time_not_recorded"],
       changes: [{ at: AS_OF, source: "policy_change", fields: ["effort_limit"],
@@ -973,12 +992,16 @@ describe("the frozen campaign page", () => {
     expect(lessons).toHaveTextContent("30 min · n = 2");
     expect(lessons).toHaveTextContent("AfterNo item dispatched and merged since"); // #1565: not "Unknown · n = 0"
     expect(lessons).toHaveTextContent("Timing coverage partial · merge time not recorded");
-    expect(within(lessons).getByText("<b>Review the queue</b>")).toBeInTheDocument();
-    expect(within(lessons).getByText("A recorded view.")).toBeInTheDocument();
-    expect(within(lessons).getByText("Not received")).toBeInTheDocument();
-    // #1571 part 5: the lessons are the first section of the Details tab, before the CI summary.
-    expect(lessons.compareDocumentPosition(screen.getByRole("region", { name: "CI" }))
-      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(lessons).getByText("<b>Review the queue</b>")).toBeInTheDocument(); // Markdown, never markup
+    // #1992: the frozen views belong to the one list of the agents' views; Lessons counts them and links there.
+    expect(within(lessons).getByRole("link", { name: "1 of 2 finish views received before the freeze" })).toHaveAttribute("href", "#agents-views");
+    const views = screen.getByRole("region", { name: "Agents' views" });
+    expect(await within(views).findByText("A recorded view.")).toBeInTheDocument();
+    expect(within(views).getByText("Not received")).toBeInTheDocument();
+    expect(lessons.closest("[data-tab]")).toHaveAttribute("data-tab", "lessons");
+    expect(views.closest("[data-tab]")).toHaveAttribute("data-tab", "lessons");
+    expect(screen.getByRole("region", { name: "CI" }).closest("[data-tab]")).toHaveAttribute("data-tab", "quality");
+    expect(views.compareDocumentPosition(lessons) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("reports old frozen lessons as unknown", async () => { // invariant
@@ -1382,9 +1405,10 @@ describe("the finishing campaign", () => {
   })
 })
 
-// #1571 part 5: the page has three tabs, chosen by ?tab= in the URL. Overview is the default, and a value that is not a tab
-// opens it. A tab link keeps the other query values. A tab label carries a dot only when the snapshot's own field says
-// that something needs a look; an unknown field gives no dot.
+// #1571 part 5: the page has tabs, chosen by ?tab= in the URL. Overview is the default, and a value that is not a tab
+// opens it. A tab link keeps the other query values. A tab label carries a dot only when the snapshot's or the asks' own
+// field says that something needs a look; an unknown field gives no dot. #1992: Details became Quality and Lessons, and
+// the former ?tab=details opens Quality.
 describe("the campaign tabs", () => {
   const stageRow = { key: "waiting:decision:the Leader", group: "waiting", stage: "decision", actor: "the Leader", credited_seconds: 15120,
     share: 0.27, items: 14, median_seconds: 540, small_sample: false, coverage: "full" }
@@ -1399,29 +1423,45 @@ describe("the campaign tabs", () => {
     queue_under_load: { quiet_queue_seconds: metric("quiet", 0), loaded_queue_seconds: metric("loaded", 0) } })
 
   const BASE = "/insights/retrospectives/41"
-  type Case = [name: string, path: string, current: string, over: Record<string, unknown>, analysis: boolean, details: boolean, pageOver?: Record<string, unknown>]
+  const ASKS = askListRoute.path.replace("/api/v1/", "").replace("{campaign_id}", "41")
+  const ask = (status: string, lesson: unknown = null) => ({ id: 5, campaign_id: 41, role: "leader", agent_key: "member:1", agent_label: "L1",
+    status, kind: "director", director_question: "Why?", created_at: AS_OF, referenced_version_id: 7, referenced_version: 1,
+    page_link: `${BASE}?version=7`, calculation_version: "v13", version_changed: false, stale: false, metrics_unchanged: true,
+    state: "known", unknown_reason: null, reply: status === "open" ? null : { id: 6, body: "The queue.", created_at: AS_OF, snapshot_version_id: 7 }, lesson })
+  type Case = [name: string, path: string, current: string, over: Record<string, unknown>, marked: string[], pageOver?: Record<string, unknown>, asks?: unknown[]]
   it.each([
-    ["no tab opens Overview", BASE, "Overview", {}, false, false],
-    ["the analysis tab", `${BASE}?tab=analysis`, "Analysis", {}, false, false],
-    ["a value that is not a tab opens Overview", `${BASE}?tab=nothing`, "Overview", {}, false, false],
-    ["the details tab keeps the repository in every link", `${BASE}?tab=details&repository=o%2Fa1`, "Details", {}, false, false],
-    ["a ranked bottleneck marks Analysis", BASE, "Overview", { bottlenecks: bottlenecks("ranked", [stageRow]) }, true, false],
-    ["a ranked bottleneck on a frozen page marks nothing, as the page omits the diagnosis", BASE, "Overview", { bottlenecks: bottlenecks("ranked", [stageRow]) }, false, false,
+    ["no tab opens Overview", BASE, "Overview", {}, []],
+    ["the analysis tab", `${BASE}?tab=analysis`, "Analysis", {}, []],
+    ["a value that is not a tab opens Overview", `${BASE}?tab=nothing`, "Overview", {}, []],
+    ["the quality tab keeps the repository in every link", `${BASE}?tab=quality&repository=o%2Fa1`, "Quality", {}, []],
+    ["the former details tab opens Quality", `${BASE}?tab=details`, "Quality", {}, []],
+    ["the lessons tab", `${BASE}?tab=lessons`, "Lessons", {}, []],
+    ["a ranked bottleneck marks Analysis", BASE, "Overview", { bottlenecks: bottlenecks("ranked", [stageRow]) }, ["Analysis"]],
+    ["a ranked bottleneck on a frozen page marks nothing, as the page omits the diagnosis", BASE, "Overview", { bottlenecks: bottlenecks("ranked", [stageRow]) }, [],
       { source: "frozen", frozen_at: AS_OF }],
-    ["the Finish prompt is a section of Overview", BASE, "Overview", {}, false, false, { ready_to_finish: true }],
-    ["an unknown ranking marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("unknown", []) }, false, false],
-    ["no stage above the thresholds marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("none", []) }, false, false],
-    ["a flaky check marks Details", BASE, "Overview", { ci: ci(2) }, false, true],
-    ["a check with no flaky head marks nothing", BASE, "Overview", { ci: ci(0) }, false, false],
-    ["a flaky count that is not recorded marks nothing", BASE, "Overview", { ci: ci(null) }, false, false],
-  ] as Case[])("chooses the tab from the URL and marks a tab only when the snapshot says so: %s", async (_name, path, current, over, analysis, details, pageOver) => {
+    ["the Finish prompt is a section of Overview", BASE, "Overview", {}, [], { ready_to_finish: true }],
+    ["an unknown ranking marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("unknown", []) }, []],
+    ["no stage above the thresholds marks nothing", BASE, "Overview", { bottlenecks: bottlenecks("none", []) }, []],
+    ["a flaky check marks Quality", BASE, "Overview", { ci: ci(2) }, ["Quality"]],
+    ["a check with no flaky head marks nothing", BASE, "Overview", { ci: ci(0) }, []],
+    ["a flaky count that is not recorded marks nothing", BASE, "Overview", { ci: ci(null) }, []],
+    ["an ask that waits for its reply marks Lessons", BASE, "Overview", {}, ["Lessons"], {}, [ask("open")]],
+    ["an answered ask without a lesson marks Lessons", BASE, "Overview", {}, ["Lessons"], {}, [ask("answered")]],
+    ["an answered ask with its lesson marks nothing", BASE, "Overview", {}, [], {},
+      [ask("answered", { id: 8, text: "Shorten the queue.", created_at: AS_OF, snapshot_version_id: 7 })]],
+  ] as Case[])("chooses the tab from the URL and marks a tab only when the snapshot or the asks say so: %s", async (_name, path, current, over, marked, pageOver, asks) => {
     cleanup()
     resetFactoryReads()
-    open(page({ ...pageOver, snapshot: snapshot({ bottlenecks: null, ci: null, ...over }) }), path)
+    const body = page({ ...pageOver, snapshot: snapshot({ bottlenecks: null, ci: null, ...over }) })
+    if (asks) {
+      globalThis.history.replaceState({}, "", path) // ``window`` is this block's bottleneck window
+      fixtureFetch((requested) => requested === "factory/campaigns/41/snapshot" ? jsonResponse(body)
+        : requested === ASKS ? jsonResponse(asks) : jsonResponse({ projects: [], rows: [], items: [], repositories: [], presets: [], providers: [] }))
+    } else open(body, path)
     mount()
     const strip = await screen.findByRole("navigation", { name: "Campaign sections" })
     const link = (name: string) => within(strip).getByRole("link", { name: new RegExp(`^${name}`) })
-    for (const name of ["Overview", "Analysis", "Details"]) {
+    for (const name of ["Overview", "Analysis", "Quality", "Lessons"]) {
       if (name === current) expect(link(name)).toHaveAttribute("aria-current", "page")
       else expect(link(name)).not.toHaveAttribute("aria-current")
     }
@@ -1429,8 +1469,9 @@ describe("the campaign tabs", () => {
     if (pageOver?.ready_to_finish) {
       expect(screen.getByRole("status", { name: "Ready to finish" }).closest("[data-tab]")).toHaveAttribute("data-tab", "overview")
     }
-    const marked = (name: string) => /needs a look/.test(link(name).textContent ?? "")
-    expect([marked("Analysis"), marked("Details"), marked("Overview")]).toEqual([analysis, details, false])
+    const marks = (name: string) => /needs a look/.test(link(name).textContent ?? "")
+    if (asks) await screen.findByRole("article", { name: "Leader's view" }) // the asks are read before a mark is judged
+    expect(["Overview", "Analysis", "Quality", "Lessons"].filter(marks)).toEqual(marked)
     if (path.includes("repository")) {
       // The other query values stay, and the default tab has no tab value.
       expect(link("Overview")).toHaveAttribute("href", `${BASE}?repository=o%2Fa1`)

@@ -1,34 +1,40 @@
 import { Link, useSearchParams } from "react-router-dom";
 import { cn } from "@/lib/utils";
-import type { CampaignSnapshot } from "@/types/factory";
+import type { CampaignAsk, CampaignSnapshot } from "@/types/factory";
 
-// #1571 part 5: the campaign page has three tabs, chosen by ?tab= in the URL. A link opens the right tab, and Back returns
-// to the earlier one. Overview is the default and has no tab value in the URL.
-export type CampaignTab = "overview" | "analysis" | "details";
-const TABS: [CampaignTab, string][] = [["overview", "Overview"], ["analysis", "Analysis"], ["details", "Details"]];
+// #1571 part 5: the campaign page has tabs, chosen by ?tab= in the URL. A link opens the right tab, and Back returns
+// to the earlier one. Overview is the default and has no tab value in the URL. #1992: the former Details tab is split
+// into Quality (checks and reviews) and Lessons (the agents' views and what changed as a result).
+export type CampaignTab = "overview" | "analysis" | "quality" | "lessons";
+const TABS: [CampaignTab, string][] = [["overview", "Overview"], ["analysis", "Analysis"], ["quality", "Quality"], ["lessons", "Lessons"]];
 
-/** A value that is not a tab opens Overview. */
+/** A value that is not a tab opens Overview. The former ``details`` opens Quality, so older links keep working. */
 // eslint-disable-next-line react-refresh/only-export-components
-export const tabFromValue = (value: string | null): CampaignTab => (value === "analysis" || value === "details" ? value : "overview");
+export const tabFromValue = (value: string | null): CampaignTab =>
+  value === "details" ? "quality" : value === "analysis" || value === "quality" || value === "lessons" ? value : "overview";
 
 /**
- * Which tabs have something to look at, from the snapshot's own fields and no new calculation. Analysis: a bottleneck is
- * ranked above the thresholds and the page shows that diagnosis (a frozen page omits it, so it never marks Analysis).
- * Details: a check has flaky heads. A field that is unknown marks nothing.
+ * Which tabs have something to look at, from the snapshot's and the asks' own fields and no new calculation. Analysis: a
+ * bottleneck is ranked above the thresholds and the page shows that diagnosis (a frozen page omits it, so it never marks
+ * Analysis). Quality: a check has flaky heads. Lessons: an ask waits for its reply, or an answered ask has no lesson yet.
+ * A field that is unknown, or asks that were not read, mark nothing.
  */
 // eslint-disable-next-line react-refresh/only-export-components
-export function needsALook(snapshot: CampaignSnapshot, showsDiagnosis = true): Record<CampaignTab, boolean> {
+export function needsALook(snapshot: CampaignSnapshot, showsDiagnosis = true, asks: CampaignAsk[] = []): Record<CampaignTab, boolean> {
   const window = snapshot.bottlenecks?.whole_campaign;
   return {
     overview: false,
     analysis: showsDiagnosis && window?.state === "ranked" && window.stages.length > 0,
-    details: (snapshot.ci?.check_outcomes ?? []).some((outcome) => (outcome.flaky_heads.value ?? 0) > 0),
+    quality: (snapshot.ci?.check_outcomes ?? []).some((outcome) => (outcome.flaky_heads.value ?? 0) > 0),
+    lessons: asks.some((ask) => ask.status === "open" || (ask.status === "answered" && !ask.lesson)),
   };
 }
 
-export function CampaignTabs({ tab, snapshot, showsDiagnosis = true }: { tab: CampaignTab; snapshot: CampaignSnapshot; showsDiagnosis?: boolean }) {
+export function CampaignTabs({ tab, snapshot, showsDiagnosis = true, asks }: {
+  tab: CampaignTab; snapshot: CampaignSnapshot; showsDiagnosis?: boolean; asks?: CampaignAsk[];
+}) {
   const [params] = useSearchParams();
-  const marks = needsALook(snapshot, showsDiagnosis);
+  const marks = needsALook(snapshot, showsDiagnosis, asks);
   const search = (value: CampaignTab) => {
     const next = new URLSearchParams(params);
     next.delete("tab");
