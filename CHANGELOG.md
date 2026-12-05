@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.4] - 2026-12-05
+
+Albiex Synth City 4.4.4 is a short release that ran alongside planning for 4.5. It makes the campaign retrospectives' numbers right, adds a way to deliver accepted work after its budget runs out, and brings oh-my-pi (omp) in as a harness for isolated trials.
+
+- **Retrospective numbers are corrected** for CI share, review time and deferrals, and the pace summary reads more clearly.
+- **Accepted work can be delivered after its budget is spent,** through an evidence-checked route instead of a hand merge.
+- **oh-my-pi (omp)** is a new harness for isolated trials, with Agent Mail and unattended-question safety. Using it with a real provider waits for a credential boundary and a separate terms decision.
+- **An opt-in memory diagnostic** for the controller's idle memory growth (#1576). It is off by default; the live diagnosis follows this release.
+- **The Android preview** gains a member's read-only terminal, clearer navigation and a rebuilt Overview.
+
+### Added
+
+- **Delivering accepted work after the continuation budget is exhausted.** A maintenance API action, `POST /api/v1/agent-teams/presets/{preset_id}/work-items/{item_id}/merge-accepted-delivery`, takes the full expected head SHA. It verifies the tracked pull request, a current independent acceptance, the required checks and the delivery policy at that exact head. It records an operator audit event and settles the work item through the normal merge and issue-closure path (#1956).
+
+- **oh-my-pi (`omp-cli`) as a harness for isolated trials.** It appears in Teams, Live sessions, Harnesses and the CLI. It launches plain or resumes an exact session, and reads team activity from its bound tmux pane. Agent Mail works through a trusted shared extension, with authenticated startup, heartbeat and shutdown, and the harness page shows launch readiness. Unattended sessions cannot stop on a question: `ask` is disabled and denied, answerable tool approvals are denied, and a verified host-only wait is escalated. The design is in `docs/superpowers/specs/2026-12-05-omp-harness-design.md`. Real-provider use is not enabled: it waits for an OAuth-only credential boundary and the Director's terms decision (#2021, #2022, #2023).
+
+- **An opt-in controller memory diagnostic.** With `memory_diagnostics_enabled` (off by default; `memory_diagnostics_interval_seconds` defaults to 600), the controller samples its 20 fastest-growing allocation sites, its resident memory and the readable cgroup v2 memory. It keeps the samples in private rotating JSON lines, readable only through an operator-authenticated route (#1576).
+
+- **The team summary names its active campaign.** It now includes the active campaign's ID, so clients can link a team's progress to the exact campaign (#2034).
+
+- **Android preview:**
+  - campaign headlines from the controller's counts, and Work scoped to the team's live campaign, with a This campaign / All time choice (#2030, #2033);
+  - a team member's live terminal, read-only, fitted to 80 columns, with full screen in landscape (#2045);
+  - the Work count says how many issues are in scope, apart from the tracked Work rows shown (#2035);
+  - navigation and factory identity: no Up arrow on the root tabs, a square mark with the factory name and origin, a visible Refresh, and orange kept for real actions (#2054, #2060);
+  - a rebuilt Overview: observation age first, scheduler state apart from repository intake, "Needs you" first, one card per active campaign, and counts that open exactly the items they counted (#2055, #2061).
+
+### Fixed
+
+- **Retrospective CI and review numbers.** The slowest required check now counts the time until the required job completes, including its shard jobs, not the gate job's own short runtime. V1's review time is counted. Deferrals count issues, not attempts (#2036).
+
+- **CI share of item time** shows a partial value with its coverage, instead of Unknown, when at least five items are measured (#2038).
+
+- **Pace summary readability.** The figure labels are readable, applied changes show their default values, dates use one format, and there is no zero-size chart (#2037).
+
+### Documentation
+
+- The v4.5 plans: the campaign design, installation health, multi-user steps 1 to 3, and screen mockups for the builders (`docs/superpowers/`; #978, #2041, #2048, #2051, #2052, #2053).
+
 ## [4.4.3] - 2026-12-05
 
 Albiex Synth City 4.4.3 is a short cleanup release. It finishes work left open by earlier campaigns, so that 4.5 can focus on sharing a factory.

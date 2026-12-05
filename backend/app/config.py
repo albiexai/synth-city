@@ -16,7 +16,7 @@ class Settings(BaseSettings):
 
     # Application settings
     app_name: str = "Albiex Synth City"
-    app_version: str = "4.4.3"
+    app_version: str = "4.4.4"
     debug: bool = False
 
     # API settings
