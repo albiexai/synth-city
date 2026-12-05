@@ -4,6 +4,12 @@ Agent Teams are saved rosters of local Claude Code, Codex CLI, GitHub Copilot CL
 
 For the complete operator and supervisor workflow, use the [Supervised factory playbook](../guide/supervised-factory-playbook.md). It covers roster preparation, goals, external review, maintenance and recovery.
 
+## oh-my-pi team slots
+
+In an [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup), select **oh-my-pi (isolated stub)** and start in **New session** mode. Synth City saves the minted session ID for the slot. The next launch resumes that same session after verifying the file and its workspace. If the file is absent, ambiguous or belongs to a different workspace, the plan reports `omp_session_invalid`.
+
+A bound pane reports Working, Idle or Waiting for input from its terminal title. Unknown or unbound evidence gives an Unknown state. Standalone stub activity is available before Agent Mail integration and grants no dispatch or lease authority.
+
 ## Teams inside the work flow
 
 Teams retains saved rosters and manual launch planning alongside factory work. Overview/Work span teams; here configure a roster and its repositories. The preset's `leader_slot_id` supplies Leader authority. Slot order and descriptive Role text do not select the Leader.

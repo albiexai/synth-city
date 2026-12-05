@@ -36,6 +36,7 @@ export const harnesses = {
   "pi-cli": "Pi",
   "muse-cli": "Muse Code",
   "antigravity-cli": "Antigravity CLI",
+  "omp-cli": "oh-my-pi",
 };
 export const isCampaignId = (value: string | null): value is string =>
   value !== null && /^[1-9]\d{0,15}$/.test(value);

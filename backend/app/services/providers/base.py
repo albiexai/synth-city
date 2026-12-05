@@ -59,6 +59,8 @@ class SpawnCommandOptions:
     remote: bool | None = None
     allow_all: bool = False
     no_ask_user: bool = False
+    omp_slot_id: int | None = None
+    omp_plain_session_id: str | None = None
 
 
 class ProviderLaunchError(ValueError):

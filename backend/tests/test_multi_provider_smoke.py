@@ -8,8 +8,8 @@ def test_provider_registry_smoke_exposes_provider_statuses():
     response = providers_api.list_providers()
 
     provider_ids = {provider["id"] for provider in response["providers"]}
-    assert response["count"] == 7
-    assert provider_ids == {"claude-code", "codex-cli", "copilot-cli", "opencode-cli", "pi-cli", "muse-cli", "antigravity-cli"}
+    assert response["count"] == 8
+    assert provider_ids == {"claude-code", "codex-cli", "copilot-cli", "opencode-cli", "pi-cli", "muse-cli", "antigravity-cli", "omp-cli"}
 
     claude_status = providers_api.get_provider_status("claude-code")
     codex_status = providers_api.get_provider_status("codex-cli")
@@ -21,6 +21,10 @@ def test_provider_registry_smoke_exposes_provider_statuses():
     agy_status = providers_api.get_provider_status("antigravity-cli")
     assert agy_status["capabilities"]["spawn"] is True and agy_status["capabilities"]["resume"] is True
     assert agy_status["capabilities"]["mcp"] is False and agy_status["capabilities"]["hooks"] is False
+
+    omp_status = providers_api.get_provider_status("omp-cli")
+    assert {key for key, available in omp_status["capabilities"].items() if available} == {"spawn", "resume", "sessions"}
+    assert omp_status["capability_matrix"]["mcp"]["state"] == "unknown"
 
     assert claude_status["capabilities"]["sessions"] is True
     assert claude_status["capabilities"]["usage"] is True

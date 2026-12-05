@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
-import { formatServerTime } from "@/lib/serverTime";
+import { formatCampaignTime } from "./campaignFormat";
 import type { CampaignAsk, CampaignLessons } from "@/types/factory";
 import type { ReadState } from "../../reads";
 import { anchor } from "../styles";
@@ -75,7 +75,7 @@ function AskBlock({ ask, frozen = false }: { ask: CampaignAsk; frozen?: boolean 
         {frozen && <Badge>{FROZEN}</Badge>}
       </div>
       <p className="text-muted-foreground wrap-anywhere">
-        Asked {formatServerTime(ask.created_at)} · pinned to{" "}
+        Asked {formatCampaignTime(ask.created_at)} · pinned to{" "}
         <Link className={anchor} to={ask.page_link}>snapshot version {ask.referenced_version}</Link>
       </p>
       {evidence !== null && (
@@ -94,12 +94,12 @@ function AskBlock({ ask, frozen = false }: { ask: CampaignAsk; frozen?: boolean 
       {ask.reply && (
         <div className="space-y-1">
           <CampaignText text={ask.reply.body} />
-          <p className="text-xs text-muted-foreground">Replied {formatServerTime(ask.reply.created_at)}</p>
+          <p className="text-xs text-muted-foreground">Replied {formatCampaignTime(ask.reply.created_at)}</p>
         </div>
       )}
       {ask.lesson && (
         <div className="space-y-1 rounded border-l-2 pl-2">
-          <p><strong>Lesson recorded</strong> <span className="text-xs text-muted-foreground">{formatServerTime(ask.lesson.created_at)}</span></p>
+          <p><strong>Lesson recorded</strong> <span className="text-xs text-muted-foreground">{formatCampaignTime(ask.lesson.created_at)}</span></p>
           <CampaignText text={ask.lesson.text} />
         </div>
       )}

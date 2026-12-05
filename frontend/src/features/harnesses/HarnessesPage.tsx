@@ -302,6 +302,6 @@ export function HarnessesPage() {
     {error && <p role="alert">{error}</p>}
     {!ids.length && <p>Unknown harness. <Link to="/harnesses">Show all harnesses</Link></p>}
     {!error && single && <HarnessPage id={single} metadata={providers.find(p => p.id === single)} registryLoading={loading} installationSearch={installationSearch} />}
-    {!error && !single && <div className="grid gap-4 lg:grid-cols-2">{ids.map(id => <HarnessCard key={id} id={id} metadata={providers.find(p => p.id === id)} registryLoading={loading} teamCount={teamCounts?.[id] ?? null} />)}</div>}
+    {!error && !single && <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">{ids.map(id => <HarnessCard key={id} id={id} metadata={providers.find(p => p.id === id)} registryLoading={loading} teamCount={teamCounts?.[id] ?? null} />)}</div>}
   </section>;
 }

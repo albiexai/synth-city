@@ -1,6 +1,7 @@
+import type { AgentProviderId } from './providers'
 import type { AgentStatus } from './agentStatus'
 
-export type AgentTeamProvider = 'claude-code' | 'codex-cli' | 'copilot-cli' | 'opencode-cli' | 'pi-cli' | 'muse-cli' | 'antigravity-cli'
+export type AgentTeamProvider = AgentProviderId
 export type AgentTeamLaunchAction = 'reuse' | 'adopt' | 'spawn' | 'skip' | 'blocked'
 export type AgentTeamLaunchStatus =
   | 'ready'
@@ -162,6 +163,9 @@ export interface CampaignDecision { text: string; state: 'later' | 'now' | 'done
 
 // The progress of one team's campaign (#548, #587). Counts come from the server.
 export interface TeamCampaignSummary {
+  /** The open campaign's ID and selector. Older responses omit these fields. */
+  campaign_id?: number | null
+  selector?: string | null
   backlog_state: 'available' | 'backlog unavailable'
   backlog_observed_at?: string | null
   backlog_stale?: boolean

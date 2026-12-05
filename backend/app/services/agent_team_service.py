@@ -58,6 +58,7 @@ from app.services.github_terminal_revision_service import TERMINAL_ITEMS, TERMIN
 from app.services.providers import get_provider, get_providers
 from app.services.providers.base import ProviderLaunchError, SpawnCommandOptions
 from app.services.opencode_process_identity import new_session_id as new_opencode_session_id
+from app.services.providers.omp_cli import OMP_PROVIDER, OMP_SESSION_CODE, isolated_omp_root, new_omp_session_id
 from app.services.providers.opencode_cli import OpenCodeCliProvider
 from app.services.providers.launch_contract import (
     PROVIDER_CODEX_CLI,
@@ -105,7 +106,7 @@ class TeamDeletionConflictError(ValueError):
 
 _UNSET = object()
 TEAM_WORK_SETTINGS_AUDIT_SOURCE = "agent_team_service.update_work_settings"
-_OPTION_FIELDS = {field.name for field in fields(SpawnCommandOptions)}
+_OPTION_FIELDS = {field.name for field in fields(SpawnCommandOptions)} - {"omp_slot_id", "omp_plain_session_id"}
 _PROVIDER_IDS = {provider.id for provider in get_providers()}
 _MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}$")
 _CONCRETE_MODEL_MARKERS = (".", "/", ":")
@@ -1263,6 +1264,8 @@ class AgentTeamService:
             elif slot.provider == PROVIDER_OPENCODE_CLI and options.mode != "resume":
                 # Synth City chooses the OpenCode session id so that resume is exact (#731).
                 options = SpawnCommandOptions(**{**options.__dict__, "session_id": new_opencode_session_id()})
+            elif slot.provider == OMP_PROVIDER and options.mode == "plain":
+                options = SpawnCommandOptions(**{**options.__dict__, "omp_plain_session_id": new_omp_session_id()})
             if uses_agent_config(slot.provider):
                 prepared_trust = await self._prepare_launch_workspace_trust(db, slot, options.directory)
             spawned = spawn_session(
@@ -1281,13 +1284,17 @@ class AgentTeamService:
             if slot.provider in {"claude-code", PROVIDER_OPENCODE_CLI} and options.session_id:
                 slot.launch_options = {**(slot.launch_options or {}), "session_id": options.session_id}
                 slot.launch_mode = "resume"
+            elif slot.provider == OMP_PROVIDER and spawned.get("session_id"):
+                slot.launch_options = {**(slot.launch_options or {}), "session_id": spawned["session_id"]}
+                slot.launch_mode = "resume"
             elif slot.provider == "codex-cli" and options.mode != "resume":
                 slot.launch_options = {key: value for key, value in (slot.launch_options or {}).items()
                                        if key not in {"session_id", "use_last"}}
                 slot.launch_mode = "plain"
             trust_changed = bool(prepared_trust or spawned.get("workspace_trust_changed"))
             messages = ["Workspace trust prepared."] if trust_changed else []
-            messages.append("Session spawned. Waiting for Agent Mail registration.")
+            messages.append("Isolated oh-my-pi session spawned." if slot.provider == OMP_PROVIDER
+                            else "Session spawned. Waiting for Agent Mail registration.")
             if slot.provider == "codex-cli":
                 if options.mode == "plain":
                     messages.append("Codex activity will appear after its session is identified.")
@@ -1303,7 +1310,7 @@ class AgentTeamService:
                 slot_id=slot.id,
                 slot_name=slot.display_name,
                 action="spawn",
-                status="pending_registration",
+                status="spawned" if slot.provider == OMP_PROVIDER else "pending_registration",
                 provider=slot.provider,
                 repo_path=repo_path_override or slot.repo_path,
                 session_name=spawned.get("session_name"),
@@ -1328,7 +1335,8 @@ class AgentTeamService:
                 status="failed",
                 provider=slot.provider,
                 repo_path=repo_path_override or slot.repo_path,
-                block_code=exc.code if isinstance(exc, AgentConfigError) else None,
+                block_code=(exc.code if isinstance(exc, AgentConfigError) else
+                            exc.block_code if slot.provider == OMP_PROVIDER and isinstance(exc, ProviderLaunchError) else None),
                 error=str(exc),
                 workspace_trust_changed=bool(prepared_trust or getattr(exc, "workspace_trust_changed", False)),
                 message=("Workspace trust prepared. Session spawn failed."
@@ -1456,10 +1464,15 @@ class AgentTeamService:
         reasons: list[str] = []
         block_code: str | None = None
         try:
+            if slot.provider == OMP_PROVIDER:
+                isolated_omp_root()
             provider = get_provider(slot.provider)
             if not provider.get_status().get("installed"):
                 reasons.append(f"{provider.display_name} is not available on this machine")
                 block_code = "provider_unavailable"
+        except ProviderLaunchError as exc:
+            reasons.append(str(exc))
+            block_code = exc.block_code
         except ValueError:
             reasons.append(f"Unknown provider: {slot.provider}")
             block_code = "provider_unknown"
@@ -1722,6 +1735,30 @@ class AgentTeamService:
                 pane_bindings,
             )
         ]
+        if slot.provider == OMP_PROVIDER:
+            from app.services.omp_activity_service import bound_omp_process
+
+            matches = []
+            bound = {(row.pane_pid, row.pane_proc_start) for row in pane_bindings
+                     if row.slot_id == slot.id and row.preset_id == slot.preset_id}
+            for session in eligible:
+                try:
+                    pid = int(str(session.get("pid")))
+                except (TypeError, ValueError):
+                    continue
+                identity = read_proc_stat(pid)
+                if identity is None or (pid, identity[1]) not in bound:
+                    continue
+                if not bound_omp_process(pid, identity[1], slot.id, (slot.launch_options or {}).get("session_id"),
+                                         slot.repo_path):
+                    return {"binding_status": "ambiguous"}
+                matches.append(session)
+            if len(matches) > 1:
+                return {"binding_status": "ambiguous"}
+            if matches:
+                used_matching_sessions.add(self._matching_session_key(matches[0]))
+                return {**self._matching_session_payload(matches[0]), "binding_status": "bound"}
+            return None
         attached = await self._matching_attached_session(
             db, slot, eligible, used_matching_sessions, pane_bindings
         )
@@ -2017,6 +2054,10 @@ class AgentTeamService:
                 values[key] = value
         if slot.provider == "pi-cli":
             values["platform"] = self._clean_optional(raw_options.get("platform")) or "openrouter"
+        if slot.provider == OMP_PROVIDER:
+            if repo_path_override is not None and os.path.realpath(repo_path_override) != slot.repo_path:
+                raise ProviderLaunchError("oh-my-pi requires the configured slot workspace", OMP_SESSION_CODE)
+            values["omp_slot_id"] = slot.id
         if slot.provider == "muse-cli" and values["mode"] == "resume":
             values["prompt"] = None  # `muse resume <uuid>` takes no prompt; the session keeps its context.
         return SpawnCommandOptions(**values)
@@ -2029,6 +2070,8 @@ class AgentTeamService:
         *,
         prompt_override: str | None = None,
     ) -> str:
+        if slot.provider == OMP_PROVIDER:
+            return prompt_override or slot.bootstrap_prompt or "Initialize the isolated oh-my-pi test session."
         is_leader = await self._slot_is_leader(db, preset, slot)
         if prompt_override:
             base = prompt_override

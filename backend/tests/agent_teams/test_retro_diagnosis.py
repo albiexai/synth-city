@@ -549,10 +549,9 @@ def test_a_frozen_v8_stage_without_a_diagnosis_reads_back_as_none():
     assert all(stage.diagnosis is None for stage in restored.whole_campaign.stages)
 
 
-def test_the_calculation_version_is_v21():
-    # v21 (#2019): progress excludes closed issues without delivery from the in-scope total.
-    # v20 (#1853): the ranking credits the free-builder queue wait.
-    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v21"
+def test_the_calculation_version_is_v24():
+    # #2036 and #2038: corrected retrospective figures and partial CI share use the combined calculation.
+    assert snapshots.CALCULATION_VERSION == "campaign-snapshot-v24"
 
 
 from tests.agent_teams.test_campaign_record import _issue, db, world  # noqa: F401  (fixtures)

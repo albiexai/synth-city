@@ -165,6 +165,11 @@ async def renew_native_owner_contact(db: AsyncSession, scope: TeamGithubScope,
         process_state, process_start = activity._process(lease[3])
         if process_start != lease[4] or process_state in activity._STOPPED_STATES:
             return False
+        if provider == "omp-cli":
+            from app.services.omp_activity_service import bound_omp_process
+            member = bound_omp_process(lease[3], lease[4], slot.id, slot_options.get("session_id"), cwd)
+            if member is None or (member.pid, member.start) != (auxiliary_pid, auxiliary_start):
+                return False
         auxiliary_state, current_auxiliary_start = activity._process(auxiliary_pid)
         if auxiliary_state in activity._STOPPED_STATES or current_auxiliary_start != auxiliary_start:
             return False

@@ -28,6 +28,7 @@ from sqlalchemy import JSON, and_, exists, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
+from app.config import settings
 from app.models.database import (
     AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, MailAgentSession, MailMessage, MailReceipt, MailPaneLifecycle, MailTeamMember,
 )
@@ -36,6 +37,7 @@ from app.models.schemas import (
     NativeInputWait,
 )
 from app.services import decision_wait_service as decision_waits
+from app.services.omp_activity_service import observe_omp_extension, observe_omp_pane
 from app.services.pi_activity_service import observe_pi
 from app.services.provider_refusal_notice_service import send_provider_refusal_notices
 from app.services.team_observation_flight import TeamObservationFlights
@@ -59,7 +61,7 @@ _PROC = Path("/proc")
 
 def recognize_native_input_wait(provider: str, screen: str) -> str | None:
     """Recognize captured active prompts. None means the screen is unknown."""
-    if provider not in {"claude-code", "codex-cli", "muse-cli"} or len(screen) > 65536:
+    if provider not in {"claude-code", "codex-cli", "muse-cli", "omp-cli"} or len(screen) > 65536:
         return None
     plain = re.sub(r"\x1b\][^\x07]*(?:\x07|\x1b\\)", "", screen)
     plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", plain)
@@ -68,7 +70,12 @@ def recognize_native_input_wait(provider: str, screen: str) -> str | None:
         lines.pop()
     active = "\n".join(lines[-40:])
     footer = " ".join(lines[-3:])
-    if provider == "claude-code":
+    if provider == "omp-cli":
+        if re.search(r"(?m)^[─╭│ ]*─ Ask ─", active):
+            return "question"
+        if re.search(r"(?m)^[─╭│ ]*Allow tool:", active):
+            return "question"
+    elif provider == "claude-code":
         if (re.search(r"Enter to select\s*·\s*(?:↑/↓|Tab/Arrow keys) to navigate\s*·\s*Esc to\s+cancel$", footer)
                 and re.search(r"(?m)^❯\s*\d+\.", active) and "☐" in active):
             return "question"
@@ -514,6 +521,35 @@ def _observe(slot_id: int, provider: str, session_id: str | None,
         (pid, start, cwd, native_pid, native_start), process_state = next(iter(live.items()))
         if process_state in _STOPPED_STATES:
             return result("stopped", "process_stopped")
+        if provider == "omp-cli":
+            if duplicate_identity or not session_id:
+                return result("unknown", "native_identity_mismatch")
+            matching = [candidate for candidate in candidates if candidate.pane_pid == pid
+                        and candidate.pane_start == start and candidate.cwd == cwd]
+            targets = {candidate.tmux_target for candidate in matching if candidate.tmux_target}
+            if len(targets) != 1:
+                return result("unknown", "observation_unavailable")
+            binding = next(candidate for candidate in matching if candidate.tmux_target in targets)
+            state, reason = observe_omp_pane(pid, start, slot_id, session_id, cwd, binding.tmux_target)
+            observed_at = now
+            if reason not in {"binding_changed", "native_identity_mismatch"} and len(matching) == 1:
+                extension = observe_omp_extension(pid, start, slot_id, session_id, cwd, binding.native_pid,
+                                                  now, binding.registered_at)
+                # The live pane title wins any disagreement, including a prompt the extension never saw.
+                if extension is not None and (state is None or extension[0] == state):
+                    state, reason, observed_at, event_id, source = extension
+                    if provenance is not None:
+                        provenance.update(event_id=event_id, event_source=source)
+            if state is None:
+                return result("unknown", reason)
+            if provenance is not None:
+                provenance.update(session_id=session_id, pane_pid=pid, pane_start=start, provider=provider)
+                if len(matching) == 1 and binding.native_pid:
+                    provenance.update(input_wait_known=True, input_wait_binding_id=binding.binding_id,
+                                      input_wait_reason="question" if state == "waiting_input" else "clear")
+            if state == "waiting_input":
+                waiting_input = NativeInputWait(reason="question", observed_at=now)
+            return result(state, reason, observed_at)
         if provider == "pi-cli":
             options = {"provenance": provenance} if provenance is not None else {}
             state, reason, observed_at = observe_pi(
@@ -653,7 +689,7 @@ def _observe(slot_id: int, provider: str, session_id: str | None,
 
 # Providers whose slots keep a native session id in their launch options. Every place that counts or compares those
 # ids reads this one list, so the factory snapshot and the team read cannot drift apart (#982).
-SESSION_ID_PROVIDERS = ("claude-code", "codex-cli", "muse-cli", "antigravity-cli")
+SESSION_ID_PROVIDERS = ("claude-code", "codex-cli", "muse-cli", "antigravity-cli", "omp-cli")
 
 
 async def _team_inputs(db: AsyncSession, preset_id: int, max_rows: int | None = None, identity: dict | None = None):
@@ -687,10 +723,19 @@ async def _team_inputs(db: AsyncSession, preset_id: int, max_rows: int | None = 
             MailAgentSession.mailbox_status == "connected",
             MailAgentSession.capability_token_hash.is_not(None),
             MailPaneLifecycle.retired_at.is_(None)).execution_options(populate_existing=True))
-    return _inputs_from_rows(slots, options, members, bound_rows, identity)
+    omp_slots = {slot.id: slot.repo_path for slot in slots if slot.provider == "omp-cli"}
+    standalone = []
+    if settings.test_instance and omp_slots:
+        standalone = await rows(select(AgentPaneBinding).outerjoin(MailPaneLifecycle,
+            (MailPaneLifecycle.pane_pid == AgentPaneBinding.pane_pid)
+            & (MailPaneLifecycle.pane_proc_start == AgentPaneBinding.pane_proc_start),
+        ).where(AgentPaneBinding.preset_id == preset_id, AgentPaneBinding.slot_id.in_(omp_slots),
+                MailPaneLifecycle.retired_at.is_(None)).execution_options(populate_existing=True))
+    return _inputs_from_rows(slots, options, members, bound_rows, identity,
+                             omp_bindings=[(binding, omp_slots[binding.slot_id]) for (binding,) in standalone])
 
 
-def _inputs_from_rows(slots, options, members, bound_rows, identity: dict | None = None):
+def _inputs_from_rows(slots, options, members, bound_rows, identity: dict | None = None, *, omp_bindings=()):
     """Build the same native inputs from an existing read snapshot.
 
     A caller may pass a dict as ``identity``; it is filled, from the rows this function already holds,
@@ -715,10 +760,19 @@ def _inputs_from_rows(slots, options, members, bound_rows, identity: dict | None
             contributing.setdefault(binding.slot_id, []).append(session.id)
             bindings.setdefault(binding.slot_id, set()).add((session.provider, ActivityBinding(
                 binding.pane_pid, binding.pane_proc_start, session.cwd,
-                session.pid if session.provider == "pi-cli" else None,
-                session.created_at if session.provider == "pi-cli" else None,
+                session.pid if session.provider in {"pi-cli", "omp-cli"} else None,
+                session.created_at if session.provider in {"pi-cli", "omp-cli"} else None,
                 getattr(binding, "tmux_target", None) or getattr(session, "pane_id", None),
                 getattr(binding, "id", None))))
+    # A launcher-owned isolated pane can be displayed when the extension has not registered. It
+    # supplies no authenticated session to the scheduler or owner authority.
+    for binding, cwd in omp_bindings:
+        if cwd and not any(provider == "omp-cli" and candidate.pane_pid == binding.pane_pid
+                           and candidate.pane_start == binding.pane_proc_start
+                           for provider, candidate in bindings.get(binding.slot_id, ())):
+            bindings.setdefault(binding.slot_id, set()).add(("omp-cli", ActivityBinding(
+                binding.pane_pid, binding.pane_proc_start, cwd, tmux_target=binding.tmux_target,
+                binding_id=binding.id)))
     if identity is not None:
         for slot in slots:
             identity[slot.id] = (current_member.get(slot.id), tuple(sorted(contributing.get(slot.id, ()))))

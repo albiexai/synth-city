@@ -52,9 +52,13 @@ func (c *Client) AgentPanes(ctx context.Context, team int64) ([]AgentPane, error
 			continue
 		}
 		seen[s.Pane] = true
+		provider := paneLabel(s.ProviderName, s.Provider)
+		if s.ProviderName == "" && s.Provider == "omp-cli" {
+			provider = "oh-my-pi"
+		}
 		p := AgentPane{Pane: s.Pane, TeamID: s.TeamID, SlotID: s.SlotID,
 			Name: paneLabel(s.Slot, s.Role, s.Session, s.Pane), Team: paneLabel(s.Team),
-			Provider: paneLabel(s.ProviderName, s.Provider), Target: s.Target, Activity: s.Activity}
+			Provider: provider, Target: s.Target, Activity: s.Activity}
 		if p.Team == "" && s.TeamID > 0 {
 			p.Team = fmt.Sprintf("Team %d", s.TeamID)
 		}

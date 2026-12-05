@@ -16,7 +16,7 @@ class Settings(BaseSettings):
 
     # Application settings
     app_name: str = "Albiex Synth City"
-    app_version: str = "4.4.3"
+    app_version: str = "4.4.4"
     debug: bool = False
 
     # API settings
@@ -96,6 +96,8 @@ class Settings(BaseSettings):
     # Server settings
     host: str = "127.0.0.1"
     port: int = 8000
+    memory_diagnostics_enabled: bool = False
+    memory_diagnostics_interval_seconds: int = Field(default=600, ge=1)
 
     # Test instance (scripts/e2e-instance.sh). No dispatch scheduler, no
     # start-up relay cleanup (it signals every tmux client on the host) and no

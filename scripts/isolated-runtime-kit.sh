@@ -2,7 +2,7 @@
 # The isolated runtime kit (#902): start, prove and tear down one isolated
 # runtime for a provider live check.
 #
-#   isolated-runtime-kit.sh up     --root DIR --provider P --cli PATH
+#   isolated-runtime-kit.sh up     --root DIR --provider P --cli PATH [--bun PATH]
 #   isolated-runtime-kit.sh status --root DIR
 #   isolated-runtime-kit.sh exec   --root DIR [--timeout S] -- COMMAND...
 #   isolated-runtime-kit.sh down   --root DIR [--keep]
@@ -1335,13 +1335,14 @@ if [[ "$COMMAND" == _kitpy ]]; then  # the helper, for the kit's own tests
   exit $?
 fi
 
-ROOT_ARG="" PROVIDER="" CLI="" KEEP=0 EXEC_TIMEOUT="$EXEC_DEFAULT" STUB_SCRIPT="" ROLE=""
+ROOT_ARG="" PROVIDER="" CLI="" OMP_BUN="" KEEP=0 EXEC_TIMEOUT="$EXEC_DEFAULT" STUB_SCRIPT="" ROLE=""
 KIT_STUB_PORT=18781 KIT_STUB_URL="http://127.0.0.1:18781"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root) ROOT_ARG="$2"; shift 2 ;;
     --provider) PROVIDER="$2"; shift 2 ;;
     --cli) CLI="$2"; shift 2 ;;
+    --bun) OMP_BUN="$2"; shift 2 ;;
     --stub-script) STUB_SCRIPT="$2"; shift 2 ;;
     --role) ROLE="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
@@ -1351,6 +1352,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+[[ -z "$OMP_BUN" || "$PROVIDER" == omp-cli ]] || refuse "--bun is only for oh-my-pi"
 [[ -z "$STUB_SCRIPT" || "$COMMAND" == up || "$COMMAND" == _up ]] || refuse "--stub-script is only for up"
 [[ -z "$ROLE" || "$COMMAND" == crash || "$COMMAND" == _crash ]] || refuse "--role is only for crash"
 [[ -n "$ROOT_ARG" ]] || refuse "--root is required"
@@ -1366,6 +1368,7 @@ provider_binary() {
     copilot-cli) echo copilot ;;
     opencode-cli) echo opencode ;;
     pi-cli) echo pi ;;
+    omp-cli) echo omp ;;
     muse-cli) echo muse ;;
     *) return 1 ;;
   esac
@@ -1394,6 +1397,13 @@ up() {
   local binary
   binary="$(provider_binary "$PROVIDER")" || refuse "unknown provider '$PROVIDER'"
   [[ -n "$CLI" && -x "$CLI" ]] || refuse "--cli must be an executable"
+  local omp_cli_target="" omp_bun_target=""
+  if [[ "$PROVIDER" == omp-cli ]]; then
+    [[ -n "$OMP_BUN" && -x "$OMP_BUN" ]] || refuse "oh-my-pi needs --bun with an executable"
+    omp_cli_target="$(realpath -e -- "$CLI")" || refuse "cannot resolve the oh-my-pi CLI"
+    omp_bun_target="$(realpath -e -- "$OMP_BUN")" || refuse "cannot resolve Bun"
+    [[ -f "$omp_cli_target" && -f "$omp_bun_target" ]] || refuse "oh-my-pi and Bun must be executable files"
+  fi
   if [[ -n "$STUB_SCRIPT" ]]; then  # #912: checked before the root, its marker or its state exist
     kitpy stub-script-check-source "$STUB_SCRIPT" || refuse "the stub script was not accepted; nothing was created"
   fi
@@ -1420,7 +1430,15 @@ up() {
   done
   [[ -n "$tmux_bin" ]] || refuse "no tmux executable found (a launcher script is not accepted); set RUNTIME_KIT_TMUX"
 
-  mkdir -p "$ROOT"
+  if [[ "$PROVIDER" == omp-cli ]]; then
+    if [[ ! -e "$ROOT" && ! -L "$ROOT" ]]; then
+      mkdir -m 700 "$ROOT"
+    elif [[ ! -d "$ROOT" || -L "$ROOT" || ! -O "$ROOT" || "$(stat -c '%a' "$ROOT")" != 700 ]]; then
+      refuse "oh-my-pi needs a private root owned by the current user"
+    fi
+  else
+    mkdir -p "$ROOT"
+  fi
   touch "$ROOT/$MARKER"
   mkdir -p "$ROOT/state" "$ROOT/home/work" "$ROOT/bin" "$ROOT/run" "$ROOT/t" "$ROOT/evidence.d" "$ROOT/logs"
   chmod 700 "$ROOT/t" "$ROOT/state"
@@ -1445,10 +1463,17 @@ up() {
   # Binaries: the CLI under test under its provider name; every other harness name
   # resolves to a fake, so no host CLI can start; gh is disabled; tmux is pinned.
   local name
-  for name in claude codex copilot opencode pi muse; do
+  for name in claude codex copilot opencode pi muse omp; do
     install -m 755 "$REPO_ROOT/scripts/e2e/fake-harness.sh" "$ROOT/bin/$name"
   done
-  install -m 755 "$CLI" "$ROOT/bin/$binary"
+  if [[ "$PROVIDER" == omp-cli ]]; then
+    # Keep the CLI next to its packaged runtime assets.
+    rm -- "$ROOT/bin/omp"
+    ln -s -- "$omp_cli_target" "$ROOT/bin/omp"
+    ln -s -- "$omp_bun_target" "$ROOT/bin/bun"
+  else
+    install -m 755 "$CLI" "$ROOT/bin/$binary"
+  fi
   printf '#!/bin/sh\necho "gh is disabled in the isolated runtime kit" >&2\nexit 1\n' >"$ROOT/bin/gh"
   printf '#!/bin/sh\nexec "%s" -S "%s" "$@"\n' "$tmux_bin" "$ROOT/t/s" >"$ROOT/bin/tmux"
   chmod 755 "$ROOT/bin/gh" "$ROOT/bin/tmux"
@@ -2014,7 +2039,7 @@ case "$COMMAND" in
     set +e
     ROLE_ARGS=()
     [[ -z "$ROLE" ]] || ROLE_ARGS=(--role "$ROLE")
-    timeout -k 5 "$(deadline_for "$COMMAND")" "$SELF" "_$COMMAND" --root "$ROOT" --provider "$PROVIDER" --cli "$CLI" \
+    timeout -k 5 "$(deadline_for "$COMMAND")" "$SELF" "_$COMMAND" --root "$ROOT" --provider "$PROVIDER" --cli "$CLI" --bun "$OMP_BUN" \
       "${STUB_ARGS[@]}" "${ROLE_ARGS[@]}" $( ((KEEP)) && echo --keep )
     status=$?
     if [[ $status -eq 124 || $status -eq 137 ]]; then

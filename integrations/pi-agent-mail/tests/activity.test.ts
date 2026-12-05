@@ -3,11 +3,13 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
-import { registerNativeActivity } from '../activity.ts'
+import { type OmpAPI, registerNativeActivity } from '../activity.ts'
+import registerOmpMail from '../omp-entry.ts'
 
-function fixture() {
+function fixture(provider: 'pi-cli' | 'omp-cli' = 'pi-cli') {
   const root = mkdtempSync(join(tmpdir(), 'deck-pi-activity-'))
   const manager = SessionManager.create(root, join(root, 'sessions'))
   const fields = readFileSync(`/proc/${process.pid}/stat`, 'utf8').split(')').at(-1)!.trim().split(/\s+/)
@@ -18,8 +20,10 @@ function fixture() {
     return () => handlers.delete(name)
   } } as unknown as ExtensionAPI
   let idle = true
-  const ctx = { cwd: root, sessionManager: manager, isIdle: () => idle } as unknown as ExtensionContext
-  const recorder = registerNativeActivity(pi)
+  let pending = false
+  const ctx = { cwd: root, sessionManager: manager, isIdle: () => idle,
+    hasPendingMessages: () => pending } as unknown as ExtensionContext
+  const recorder = registerNativeActivity(pi, provider)
   let owned = true
   const emit = (name: string, event: Record<string, unknown> = {}) => {
     if (name === 'session_start') recorder.start(ctx, pane, () => owned)
@@ -31,6 +35,7 @@ function fixture() {
   return { root, manager, pane, handlers, ctx, emit, marker, read, recorder,
     setOwned: (value: boolean) => { owned = value },
     setIdle: (value: boolean) => { idle = value },
+    setPending: (value: boolean) => { pending = value },
     close: () => { recorder.stop(); rmSync(root, { recursive: true, force: true }) } }
 }
 
@@ -270,4 +275,70 @@ test('idle attestation reads SDK state and preserves the actual settlement ident
     f.setOwned(false)
     assert.doesNotThrow(() => f.recorder.attest())
   } finally { Date.now = oldNow; f.close() }
+})
+
+
+test('omp stays working through agent end and pending turns, and identifies the exact approval wait', async () => {
+  const f = fixture('omp-cli')
+  try {
+    f.emit('session_start')
+    f.emit('agent_start')
+    f.emit('agent_end')
+    assert.equal(f.read().state, 'working')
+    f.emit('tool_approval_requested', { approvalId: 'approved-tool' })
+    assert.equal(f.read().event_source, 'tool_approval_requested')
+    assert.equal(f.read().reason, 'native_input_requested')
+    f.emit('tool_approval_resolved', { approvalId: 'another-tool' })
+    assert.equal(f.read().reason, 'native_input_requested')
+    f.emit('tool_approval_resolved', { approvalId: 'approved-tool' })
+    assert.equal(f.read().state, 'working')
+    f.setPending(true)
+    f.emit('session_stop')
+    await delay(180)
+    assert.equal(f.read().state, 'working')
+    f.setPending(false)
+    for (let elapsed = 0; elapsed < 1000 && f.read().state === 'working'; elapsed += 40) await delay(40)
+    assert.equal(f.read().state, 'idle')
+    assert.equal(f.read().event_source, 'session_stop')
+    const settled = f.read().event_id
+    f.recorder.attest()
+    assert.equal(f.read().event_id, settled)
+    assert.equal(f.read().attestation_source, 'sdk_idle')
+    f.emit('session_shutdown')
+    assert.equal(f.read().state, 'unknown')
+  } finally { f.close() }
+})
+
+test('omp denies ask independently of Mail startup, and only denies answerable approvals', () => {
+  const saved = process.env.SYNTH_CITY_MAIL_OPT_IN
+  const handlers = new Map<string, Array<(event: never, ctx: never) => unknown>>()
+  const tools = new Set<string>()
+  const api = {
+    on(name: string, handler: (event: never, ctx: never) => unknown) {
+      handlers.set(name, [...(handlers.get(name) || []), handler])
+    },
+    registerTool(tool: { name: string }) { tools.add(tool.name) },
+  } as unknown as OmpAPI
+  try {
+    delete process.env.SYNTH_CITY_MAIL_OPT_IN
+    registerOmpMail(api)
+    assert.equal(handlers.size, 0)
+    process.env.SYNTH_CITY_MAIL_OPT_IN = '1'
+    registerOmpMail(api)
+    const guard = handlers.get('tool_call')![0]
+    assert.equal((guard({ toolName: 'ask' } as never, undefined as never) as { block: boolean }).block, true)
+    assert.equal(guard({ toolName: 'synth_city_whoami' } as never, undefined as never), undefined)
+    const answers: string[][] = []
+    const context = { resolveToolApproval: (...answer: string[]) => answers.push(answer) } as never
+    for (const handle of handlers.get('tool_approval_requested')!) {
+      handle({ approvalId: 'answerable', answerable: true } as never, context)
+      handle({ approvalId: 'host-only', answerable: false } as never, context)
+    }
+    assert.deepEqual(answers, [['answerable', 'deny']])
+    assert(tools.has('synth_city_whoami'))
+    assert(!tools.has('__synth_city_mail_close_generation'))
+  } finally {
+    if (saved === undefined) delete process.env.SYNTH_CITY_MAIL_OPT_IN
+    else process.env.SYNTH_CITY_MAIL_OPT_IN = saved
+  }
 })

@@ -9,6 +9,7 @@ from app.services.providers.launch_contract import (
     MODEL_EXAMPLES,
     PROVIDER_CODEX_CLI,
     PROVIDER_COPILOT_CLI,
+    PROVIDER_OMP_CLI,
     PLATFORM_ANTHROPIC,
     PLATFORM_BEDROCK,
     launch_modes_for,
@@ -64,6 +65,9 @@ def build_provider_launch_options(provider: Any) -> dict[str, Any]:
     if provider.id == "pi-cli":
         descriptor.update(platform_options=["openrouter"], default_platform="openrouter")
         descriptor["warnings"] = ["Agent Mail requires the Albiex Synth City Pi extension. Pi tools are not an Albiex Synth City sandbox."]
+
+    if provider.id == PROVIDER_OMP_CLI:
+        descriptor["warnings"] = ["oh-my-pi launches are limited to the stub in an isolated test instance."]
 
     return descriptor
 

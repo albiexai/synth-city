@@ -54,8 +54,9 @@ describe('compact harness list', () => {
   it('shows status, version, page count and the number of teams on one card per harness', async () => { // invariant
     open(); await settle()
 
-    // One card per harness, Antigravity CLI included (#738).
-    expect(screen.getAllByRole('article')).toHaveLength(7)
+    // One card per configured harness.
+    expect(screen.getAllByRole('article')).toHaveLength(8)
+    expect(within(card('oh-my-pi')).getByText('Needs setup')).toBeInTheDocument()
     const claude = card('Claude Code')
     expect(within(claude).getByText('Ready')).toBeInTheDocument()
     expect(within(claude).getByText('Installed', { exact: true })).toBeInTheDocument()
@@ -88,7 +89,7 @@ describe('compact harness list', () => {
     open({ 'copilot-cli': { installed: false, unavailable_code: 'launcher_cli_missing' },
       'opencode-cli': { installed: false } }); await settle()
 
-    expect(screen.getByText('5 installed · 7 supported')).toBeInTheDocument()
+    expect(screen.getByText('6 installed · 8 supported')).toBeInTheDocument()
     expect(within(card('Copilot CLI')).getByText('Found a launcher, CLI missing')).toBeInTheDocument()
     expect(within(card('Copilot CLI')).queryByText('Installed', { exact: true })).toBeNull()
     expect(within(card('OpenCode')).getByText('Not found')).toBeInTheDocument()

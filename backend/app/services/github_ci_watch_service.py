@@ -13,7 +13,7 @@ from app.models.database import (AgentTeamPreset, AgentTeamSlot, GithubAttemptSc
     GithubRequiredCheckRecipient, GithubRequiredCheckWatch, GithubWorkItem, GithubWorkspace,
     MailAgentSession, MailTeamMember, TeamGithubScope)
 from app.models.schemas import MailMessageCreate
-from app.services import required_ci_attention
+from app.services import factory_audit_service as audit, required_ci_attention
 from app.services.agent_mail_service import agent_mail_service, MailWakeError, MCP_HEARTBEAT_TTL_SECONDS
 from app.services.factory_delivery_policy import effective_policy, policy_context, policy_context_conditions
 from app.services.github_coordination_service import hold_code
@@ -22,6 +22,22 @@ from app.services.factory_audit_service import sanitize_text
 _SHA = re.compile(r'[0-9a-f]{40}')
 _ACTIVE = ('dispatched', 'verifying', 'ready_for_review', 'awaiting_human_review')
 _FAILURES = {'failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale', 'skipped', 'neutral'}
+
+
+async def record_review_start(db, item, head_sha, reviewer_member_id, *, actor_member_id, source, occurred_at):
+    """Keep the first binding per actor, reviewer and exact candidate for retrospective timing."""
+    if item.launch_id is None or item.pr_number is None or not _SHA.fullmatch(head_sha):
+        return
+    launch = audit.launch_attempt_key(item.id, item.launch_id)
+    revision = item.active_scope_revision or 0
+    await audit.record_event(
+        db, event_kind="review_start", source=source, occurred_at=occurred_at,
+        actor=audit.derive_actor(actor_kind="member", member_id=actor_member_id), item_id=item.id,
+        operation_id=f"{source}:{launch}:{item.pr_number}:{revision}:{head_sha}:{reviewer_member_id}:{actor_member_id}",
+        context_snapshot={"launch_attempt": launch, "pr_number": item.pr_number},
+        after_values={"active_scope_revision": revision, "head_sha": head_sha,
+                      "reviewer_member_id": reviewer_member_id},
+    )
 
 
 def _digest(policy):
@@ -215,15 +231,19 @@ class GithubCIWatchService:
             if settled_head and settled_head != head_sha:
                 await db.rollback()
                 raise ValueError("settled_head_amendment_required")
-        watch = await self._watch(db, context, head_sha, policy, datetime.utcnow())
+        now = datetime.utcnow()
+        watch = await self._watch(db, context, head_sha, policy, now)
         if watch is None:
             await db.rollback(); raise ValueError('check_watch_policy_changed')
         if item.verification_head_sha != head_sha:
             item.verification_head_sha = head_sha
-            item.verification_started_at = datetime.utcnow()
+            item.verification_started_at = now
             context['verification_head_sha'] = head_sha
         if required_ci_attention.stale_for_head(item, head_sha):
             required_ci_attention.note_readable(item)
+        if reviewer_member_id is not None and watch.reviewer_member_id != reviewer_member_id:
+            await record_review_start(db, item, head_sha, reviewer_member_id, actor_member_id=actor_member_id,
+                                      source="github_ci_watch_service.register", occurred_at=now)
         watch.reviewer_member_id = reviewer_member_id
         await db.flush()
         await self._deliver(db, context, watch)

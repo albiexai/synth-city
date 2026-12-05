@@ -34,6 +34,7 @@ export const HARNESS_NAMES: Record<AgentProviderId, string> = {
   'pi-cli': 'Pi',
   'muse-cli': 'Muse Code',
   'antigravity-cli': 'Antigravity CLI',
+  'omp-cli': 'oh-my-pi',
 }
 
 export function hasMailAction(providerId: AgentProviderId): providerId is MailActionHarness {
@@ -85,20 +86,24 @@ export function mailSetupState(providerId: AgentProviderId, status: AgentMailIns
       const some = status.opencode_mcp_installed || status.opencode_plugin_events.length > 0
       return whole ? 'connected' : some ? 'partial' : 'not_set_up'
     }
+    case 'omp-cli':
+      return status.omp_mail_ready ? 'automatic_ready' : 'automatic_unavailable'
     default:
       return status.pi_mail_ready ? 'automatic_ready' : 'automatic_unavailable'
   }
 }
 
 /** The one line of the harness page. It names no path and no code. */
-export function mailSetupLine(state: MailSetupState): string {
+export function mailSetupLine(state: MailSetupState, providerId: AgentProviderId = 'pi-cli'): string {
   switch (state) {
     case 'upgrade_incomplete': return 'Upgrade incomplete · Synth City will retry at the next start'
     case 'upgrade_needs_attention': return 'Upgrade needs attention · Review the existing setup before changing it'
     case 'connected': return '✓ Connected · Restart sessions to apply changes'
     case 'partial': return 'Needs repair · Some parts are missing'
     case 'needs_update': return 'Needs update · Set up replaces the older OpenCode setup'
-    case 'automatic_ready': return '✓ Ready · Synth City adds it when it launches Pi'
+    case 'automatic_ready': return providerId === 'omp-cli'
+      ? '✓ Ready · Synth City adds it to isolated oh-my-pi sessions'
+      : '✓ Ready · Synth City adds it when it launches Pi'
     case 'automatic_unavailable': return 'Not ready · See Technical details'
     default: return 'Not set up'
   }
@@ -115,7 +120,7 @@ export function mailSetupActions(state: MailSetupState): { setUp: boolean; remov
 /** The harnesses with a connected setup, for the line on the Agent Mail page. */
 export function connectedHarnessNames(status: AgentMailInstallStatus | null): string[] {
   if (!status) return []
-  const ids: AgentProviderId[] = ['claude-code', 'codex-cli', 'copilot-cli', 'opencode-cli', 'pi-cli', 'muse-cli', 'antigravity-cli']
+  const ids: AgentProviderId[] = ['claude-code', 'codex-cli', 'copilot-cli', 'opencode-cli', 'pi-cli', 'muse-cli', 'antigravity-cli', 'omp-cli']
   return ids
     .filter((id) => {
       const state = mailSetupState(id, status)
@@ -212,6 +217,12 @@ export function mailTechnicalLines(providerId: AgentProviderId, status: AgentMai
         ...common,
       ]
     }
+    case 'omp-cli':
+      return [
+        { label: 'Trusted extension', value: status.omp_mail_ready ? 'ready' : 'unavailable' },
+        ...(status.omp_mail_reason ? [{ label: 'Reason', value: status.omp_mail_reason }] : []),
+        { label: 'Scope', value: 'Pinned oh-my-pi on an isolated stub instance' },
+      ]
     default:
       return [
         { label: 'Pi CLI', value: status.pi_cli_available ? 'available' : 'missing' },

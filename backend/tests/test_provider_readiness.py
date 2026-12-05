@@ -22,7 +22,7 @@ def configured(**changes):
         copilot_cli_available=True, copilot_mcp_installed=True, copilot_hooks_missing=[],
         opencode_cli_available=True, opencode_mcp_installed=True, opencode_plugin_events_missing=[],
         opencode_version_ready=True,
-        pi_mail_ready=True, pi_mail_reason=None,
+        pi_mail_ready=True, pi_mail_reason=None, omp_mail_ready=True, omp_mail_reason=None,
         muse_cli_available=True, muse_mcp_installed=True, muse_hooks_missing=[],
         antigravity_cli_available=True, antigravity_mcp_installed=True, antigravity_hooks_missing=[],
     )
@@ -38,6 +38,10 @@ def test_binary_and_shared_mail_agreement():
             status = configured()
             readiness = configuration_readiness(provider.id, provider.display_name, installed, status)
             reason = agent_mail_ready_reason(provider.id, status)
+            if provider.id == "omp-cli":
+                assert readiness.state == "blocked"
+                assert readiness.checks[0].code == "omp_real_provider_unavailable"
+                continue
             assert (readiness.state == "ready") == (installed is True and reason is None)
             # Antigravity CLI keeps unproven gates after its Agent Mail install (#736), so a complete snapshot still blocks it.
             assert readiness.state == ("blocked" if installed is False or reason else "ready" if installed else "unknown")
@@ -75,7 +79,7 @@ def test_pi_private_wrapper_and_unknown_default_preserved():
 def test_failed_snapshot_is_unknown_not_credentials_or_ready():
     for provider in get_providers():
         report = ops.catalog(provider, ops.Snapshot({provider.id: True}, None, NOW, NOW, 0, True))
-        assert report.readiness.configuration.state == "unknown"
+        assert report.readiness.configuration.state == ("blocked" if provider.id == "omp-cli" else "unknown")
         assert report.readiness.credentials.state == "unknown"
         assert report.readiness.probe_state == "failed"
         assert report.readiness.session.state == "unknown"
@@ -270,6 +274,11 @@ async def test_observer_allowlist_never_returns_missing_hook_or_pi_diagnostic(mo
 
 @pytest.mark.invariant
 def test_real_launch_plan_configuration_agrees_for_same_snapshot(monkeypatch):
+    from app.services.providers import omp_cli
+    from app.services import agent_team_service as teams
+
+    monkeypatch.setattr(omp_cli, "isolated_omp_root", Path.cwd)
+    monkeypatch.setattr(teams, "isolated_omp_root", Path.cwd)
     installed_cases = [(True,True),(True,False),(False,True),(False,False)]
     provider_cases = [
         ("claude-code","claude_code_mcp_installed"),
@@ -277,6 +286,7 @@ def test_real_launch_plan_configuration_agrees_for_same_snapshot(monkeypatch):
         ("copilot-cli","copilot_mcp_installed"),
         ("opencode-cli","opencode_mcp_installed"),
         ("pi-cli","pi_mail_ready"),
+        ("omp-cli","omp_mail_ready"),
     ]
     for installed, mail in installed_cases:
         for provider, mail_key in provider_cases:
@@ -296,6 +306,9 @@ def test_real_launch_plan_configuration_agrees_for_same_snapshot(monkeypatch):
                     assert launch.block_code == "provider_unavailable"
                 elif not mail:
                     assert launch.block_code == "agent_mail_not_configured"
+                    if provider == "omp-cli":
+                        assert readiness.state == "blocked"
+                        assert readiness.checks[0].code == "agent_mail_not_configured"
 
 
 @pytest.mark.invariant

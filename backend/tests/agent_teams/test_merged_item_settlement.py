@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -544,6 +545,140 @@ async def _route(db, monkeypatch, client):
 
 
 OPERATOR = {"X-Synth-City-Operator-Token": "synthetic-operator"}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "code"), [
+    ("accepted", None),
+    ("no operator credential", "operator_token_required"),
+    ("head moved", "revision_review_head_changed"),
+    ("head moved during checks", "revision_review_head_changed"),
+    ("stale verifier", "current_accepted_review_required"),
+    ("review replaced during checks", "current_accepted_review_required"),
+    ("red", "required_checks_not_successful"),
+    ("missing", "required_checks_not_successful"),
+    ("wrong app", "required_checks_not_successful"),
+    ("wrong check head", "required_checks_not_successful"),
+    ("operator HOLD during checks", "operator_hold"),
+    ("draft", "accepted_delivery_pr_ineligible"),
+    ("review hold", "accepted_delivery_pr_ineligible"),
+    ("different base", "accepted_delivery_pr_ineligible"),
+    ("human merge policy", "accepted_delivery_policy_blocked"),
+    ("policy changed during checks", "accepted_delivery_context_changed"),
+    ("no current Leader approval", "accepted_delivery_approval_required"),
+    ("github declined", "accepted_delivery_merge_refused"),
+])
+async def test_operator_delivers_accepted_work_after_the_continuation_budget_is_spent(
+    db, tmp_path, monkeypatch, case, code,
+):
+    from app.api.v1 import factory_maintenance
+    from app.models.database import AgentTeamSlot, GithubMergeAttempt
+    from app.services import github_accepted_delivery_service as accepted_delivery
+    from app.services.github_ci_watch_service import github_ci_watch_service
+    from app.services.github_client import github_client
+    from app.services.github_head_acceptance_service import record_head_review
+    from tests.agent_teams.test_github_verification_service import _HoldClient
+    from tests.agent_teams.test_head_acceptance import slot_member
+    from tests.agent_teams.test_scope_amendments import (
+        _make_healthy_attempt, amendment, approve_and_activate_revision, green_runs, submit_revision,
+    )
+
+    a = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+    monkeypatch.setattr(github_ci_watch_service, "_wake", AsyncMock(return_value=True))
+    a.scope.merge_policy = "auto"
+    a.scope.review_hold_label = "independent-review"
+    a.scope.max_continuation_failed_heads = 1
+    a.item.dispatch_base_ref = "origin/release/v4.1"
+    a.item.delivery_policy = {"required_checks": [
+        {"name": "required", "app_slug": "github-actions"},
+    ]}
+    await db.commit()
+    monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
+    revision, approval, _ = await github_approval_service.create_scope_amendment_request(
+        db, a.item, a.scope, **amendment(a),
+    )
+    await approve_and_activate_revision(db, a, revision, approval)
+    await github_verification_service.report_pr_opened(db, a.item, a.scope, 5, github_client)
+    await submit_revision(db, a, revision)
+    service_client = _HoldClient(pull=a.pull, check_runs=green_runs(a.head, ["required"], conclusion="failure"))
+    service_client.issue["number"] = a.item.issue_number
+    await _tick(db, a.scope, service_client, a.item, revision)
+    assert a.item.escalation_reason == "continuation_budget_exhausted", (
+        a.item.dispatch_status, a.item.status_note, revision.status, revision.failed_head_count,
+    )
+    assert revision.status == "exhausted" and revision.failed_head_count == 1
+
+    reviewer_slot, reviewer = await slot_member(db, a.scope, role="verifier", name="Independent verifier")
+    review_args = dict(dispatch_nonce=a.item.dispatch_nonce, head_sha=a.head, reviewer_member_id=reviewer.id,
+                       summary="Independent exact head review", evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-11")
+    review = await record_head_review(db, a.item, verdict="accepted", **review_args)
+    service_client.check_runs = green_runs(a.head, ["required"])
+    moved = "f" * 40
+    if case == "head moved":
+        service_client.pull["head"] = dict(service_client.pull["head"], sha=moved)
+    elif case.endswith("during checks"):
+        async def change_during_checks(owner, repo, ref):
+            if case == "head moved during checks":
+                service_client.pull["head"] = dict(service_client.pull["head"], sha=moved)
+            elif case == "review replaced during checks":
+                await record_head_review(db, a.item, verdict="changes_required", **review_args)
+            elif case == "operator HOLD during checks":
+                monkeypatch.setattr(accepted_delivery, "hold_code", lambda: "hold")
+            else:
+                a.item.delivery_policy = {"required_checks": [{"name": "replacement", "app_slug": "github-actions"}]}
+                await db.commit()
+            return service_client.check_runs
+        service_client.list_check_runs_for_ref = change_during_checks
+    elif case == "stale verifier":
+        reviewer_slot.enabled = False
+    elif case in ("red", "missing", "wrong app", "wrong check head"):
+        overrides = {"red": {"conclusion": "failure"}, "wrong app": {"app": {"slug": "other"}},
+                     "wrong check head": {"head_sha": moved}, "missing": {}}
+        service_client.check_runs = green_runs(a.head, [] if case == "missing" else ["required"], **overrides[case])
+    elif case == "draft":
+        service_client.pull["draft"] = True
+    elif case == "review hold":
+        service_client.issue["labels"] = [{"name": "independent-review"}]
+    elif case == "different base":
+        service_client.pull["base"] = dict(service_client.pull["base"], ref="wrong-target")
+    elif case == "human merge policy":
+        a.scope.merge_policy = "human"
+    elif case == "no current Leader approval":
+        leader_slot = await db.get(AgentTeamSlot, a.leader.team_slot_id)
+        leader_slot.enabled = False
+    elif case == "github declined":
+        service_client.merge_result = {"merged": False}
+    await db.commit()
+
+    app, _ = await _route(db, monkeypatch, service_client)
+    monkeypatch.setattr(factory_maintenance, "github_client", service_client)
+    url = f"/api/v1/agent-teams/presets/{a.scope.preset_id}/work-items/{a.item.id}/merge-accepted-delivery"
+    body = {"expected_head_sha": a.head}
+    headers = {} if case == "no operator credential" else OPERATOR
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.post(url, headers=headers, json=body)
+        if code is None:
+            assert response.status_code == 200 and response.json() == {"status": "merged", "pr_number": 5, "head_sha": a.head}
+            repeated = await http.post(url, headers=OPERATOR, json=body)
+            assert repeated.status_code == 409  # a completed merge cannot be sent again
+        else:
+            assert response.status_code == (401 if not headers else 409)
+            assert response.json()["detail"] == code
+
+    await db.refresh(a.item)
+    await db.refresh(revision)
+    await db.refresh(a.workspace)
+    assert a.workspace.leased_item_id == a.item.id and revision.status == "exhausted" and revision.failed_head_count == 1
+    assert service_client.merge_head_shas == ([a.head] if case in ("accepted", "github declined") else [])
+    deliveries = (await db.scalars(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "accepted_delivery_merge"))).all()
+    if code is None:
+        assert a.item.dispatch_status == "merged" and a.item.auto_merged_at
+        assert len(deliveries) == 1 and deliveries[0].actor_kind == "operator"
+        assert deliveries[0].after_values["head_sha"] == a.head and deliveries[0].after_values["review_id"] == review.id
+        assert await db.scalar(select(GithubMergeAttempt.status)) == "merged"
+    else:
+        assert a.item.dispatch_status == "escalated" and not deliveries
 
 
 @pytest.mark.invariant

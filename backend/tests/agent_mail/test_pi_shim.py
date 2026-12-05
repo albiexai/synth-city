@@ -8,11 +8,11 @@ import httpx
 import pytest
 
 
-@pytest.fixture
-def shim(monkeypatch):
+@pytest.fixture(params=["pi-cli", "omp-cli"])
+def shim(monkeypatch, request):
     import mcp_shim.agent_mail_server as module
 
-    monkeypatch.setattr(module, "PROVIDER", "pi-cli")
+    monkeypatch.setattr(module, "PROVIDER", request.param)
     monkeypatch.setattr(module, "_state", {
         "member_id": None, "capability_token": None, "session_key": "mcp:fixture",
         "offline_until": 0.0, "last_error": None, "closing": False, "closed": False,
@@ -32,6 +32,7 @@ def test_pi_bind_pending_handshake_uses_one_key_and_one_heartbeat(shim, monkeypa
         {"ok": True, "data": {"member": {"id": 1}, "capability_token": "synthetic-token"}},
     ])
     def request(method, path, **kwargs):
+        assert kwargs["json"]["provider"] == shim.PROVIDER
         sent.append(kwargs["json"]["session_key"])
         return next(responses)
     monkeypatch.setattr(shim, "_request", request)
@@ -93,16 +94,16 @@ def test_post_transport_failure_preserves_outcome_uncertainty(shim, monkeypatch)
     assert "Do not repeat" in result["suggestion"]
 
 
-@pytest.mark.parametrize("provider", ["pi-cli", "codex-cli", "claude-code", "unknown"])
+@pytest.mark.parametrize("provider", ["pi-cli", "omp-cli", "codex-cli", "claude-code", "unknown"])
 @pytest.mark.invariant
-def test_actual_mcp_tool_list_keeps_close_private_to_pi(monkeypatch, provider):
+def test_actual_mcp_tool_list_keeps_close_private_to_extensions(monkeypatch, provider):
     monkeypatch.setenv("SYNTH_CITY_PROVIDER", provider)
     location = Path(__file__).resolve().parents[2] / "mcp_shim/agent_mail_server.py"
     spec = importlib.util.spec_from_file_location(f"fixture_shim_{provider}", location)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     names = {tool.name for tool in asyncio.run(module.mcp.list_tools())}
-    assert ("__synth_city_mail_close_generation" in names) == (provider == "pi-cli")
+    assert ("__synth_city_mail_close_generation" in names) == (provider in {"pi-cli", "omp-cli"})
     assert "synth_city_decide_continuation" in names
     assert len({name for name in names if name.startswith("synth_city_")}) == 56
     assert "synth_city_submit_campaign_summary" in names
@@ -177,3 +178,60 @@ def test_whoami_requests_share_the_registration_deadline(shim, monkeypatch):
     assert shim.synth_city_whoami()["ok"]
     assert len(calls) == 3 and all(deadline == 15.0 for _, deadline in calls)
     assert not hasattr(shim._request_budget, "deadline")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_omp_registration_route_requires_the_verified_mcp_pane(db, tmp_path, monkeypatch):
+    from fastapi import FastAPI
+
+    from app.api.v1 import agent_mail as routes
+    from app.config import settings
+    from app.database import get_db
+    from app.services import omp_activity_service
+    from app.utils.peer_process import PeerPane
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    pane = PeerPane(32000, "123", "omp-fixture:0.0", 32002)
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    monkeypatch.setattr(routes, "resolve_request_pane", lambda _: pane)
+    monkeypatch.setattr(omp_activity_service, "omp_registration_matches", lambda *_: True)
+
+    async def override_database():
+        yield db
+
+    app.dependency_overrides[get_db] = override_database
+    body = {"provider": "omp-cli", "source": "mcp", "session_key": "mcp:omp-fixture",
+            "cwd": str(tmp_path), "pid": 32001}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        url = "/agent/register"
+
+        async def refused(**overrides):
+            result = await client.post(url, json={**body, **overrides})
+            assert result.status_code == 409
+            assert result.json()["detail"] == "omp_mail_binding_unverified"
+
+        await refused(source="hook")
+        with monkeypatch.context() as missing_tokens:
+            missing_tokens.setattr(settings, "mail_capability_tokens_required", False)
+            await refused()
+        with monkeypatch.context() as missing_pane:
+            missing_pane.setattr(routes, "resolve_request_pane", lambda _: None)
+            await refused()
+        with monkeypatch.context() as wrong_process:
+            wrong_process.setattr(omp_activity_service, "omp_registration_matches", lambda *_: False)
+            await refused()
+
+        def matches(peer, pid, cwd, slot_id):
+            return (peer, pid, cwd, slot_id) == (pane, body["pid"], body["cwd"], None)
+
+        monkeypatch.setattr(omp_activity_service, "omp_registration_matches", matches)
+        response = await client.post(url, json=body)
+        assert response.status_code == 200
+        assert response.json()["capability_token"]
+        assert response.json()["session"]["provider"] == "omp-cli"
+        stored = await routes.agent_mail_service.peek_session_by_key(db, body["session_key"])
+        assert (stored.pid, stored.bound_pane_pid, stored.bound_pane_proc_start) == (
+            body["pid"], pane.pane_pid, pane.pane_proc_start,
+        )

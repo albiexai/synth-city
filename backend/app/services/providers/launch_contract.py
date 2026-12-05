@@ -11,9 +11,11 @@ from app.services.providers.platform_env import (
 PROVIDER_COPILOT_CLI = "copilot-cli"
 PROVIDER_OPENCODE_CLI = "opencode-cli"
 PROVIDER_PI_CLI = "pi-cli"
+PROVIDER_OMP_CLI = "omp-cli"
 PROVIDER_MUSE_CLI = "muse-cli"
 PROVIDER_ANTIGRAVITY_CLI = "antigravity-cli"
 
+OMP_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
 CODEX_REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
 CLAUDE_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MUSE_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -24,6 +26,7 @@ COPILOT_CONTEXT_TIERS = ("default", "long_context")
 
 PROVIDER_LAUNCH_MODES: dict[str, tuple[str, ...]] = {
     PROVIDER_PI_CLI: ("plain", "resume"),
+    PROVIDER_OMP_CLI: ("plain", "resume"),
     PROVIDER_CLAUDE_CODE: ("plain", "worktree", "resume"),
     PROVIDER_CODEX_CLI: ("plain", "resume", "fork"),
     PROVIDER_COPILOT_CLI: ("plain", "resume"),
@@ -34,6 +37,7 @@ PROVIDER_LAUNCH_MODES: dict[str, tuple[str, ...]] = {
 
 PROVIDER_REASONING_EFFORTS: dict[str, tuple[str, ...]] = {
     PROVIDER_PI_CLI: ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+    PROVIDER_OMP_CLI: OMP_THINKING_LEVELS,
     PROVIDER_CLAUDE_CODE: CLAUDE_REASONING_EFFORTS,
     PROVIDER_CODEX_CLI: CODEX_REASONING_EFFORTS,
     PROVIDER_COPILOT_CLI: COPILOT_REASONING_EFFORTS,
@@ -52,6 +56,7 @@ PROVIDER_BEDROCK_SUPPORT: dict[str, bool] = {
 
 PROVIDER_OPTION_KEYS: dict[str, tuple[str, ...]] = {
     PROVIDER_PI_CLI: ("model", "platform", "reasoning_effort", "prompt", "use_last", "session_id"),
+    PROVIDER_OMP_CLI: ("model", "reasoning_effort", "prompt", "session_id"),
     PROVIDER_MUSE_CLI: ("model", "reasoning_effort", "skip_permissions", "prompt", "session_id"),
     PROVIDER_ANTIGRAVITY_CLI: ("model", "reasoning_effort", "skip_permissions", "prompt", "session_id"),
     PROVIDER_CLAUDE_CODE: (
@@ -113,6 +118,7 @@ PROVIDER_OPTION_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 MODEL_EXAMPLES: dict[str, tuple[dict[str, str], ...]] = {
+    PROVIDER_OMP_CLI: ({"value": "kitstub/stub", "label": "Isolated stub", "source": "example"},),
     PROVIDER_PI_CLI: ({"value": "moonshotai/kimi-k3", "label": "Kimi K3 (OpenRouter)", "source": "example"},),
     PROVIDER_MUSE_CLI: (
         {"value": "muse-wonder-1.0", "label": "Muse Wonder", "source": "example"},
