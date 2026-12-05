@@ -35,10 +35,11 @@ def deferred_condition():
 
     A deferral is not a stored mark: the applied end-stopped audit event is the record, and it names the target."""
     item, later = GithubWorkItem, aliased(GithubWorkItem)
-    ended = select(FactoryAuditEvent.id).where(FactoryAuditEvent.item_id == item.id, *deferral_facts()).exists()
+    ended = select(FactoryAuditEvent.id).where(
+        FactoryAuditEvent.item_id == item.id, *deferral_facts()).correlate(item).exists()
     superseded = select(later.id).where(
         later.issue_number == item.issue_number,
-        func.lower(later.issue_url) == func.lower(item.issue_url), later.id > item.id).exists()
+        func.lower(later.issue_url) == func.lower(item.issue_url), later.id > item.id).correlate(item).exists()
     return and_(item.dispatch_status == "cancelled", ended, ~superseded)
 
 

@@ -588,9 +588,10 @@ async def test_sql_query_count_bounded_between_one_and_hundred_rows(factory_clie
         response = await get_ok(factory_client, "work-items", limit=limit)
         assert len(response["items"]) == limit
         measured.append(len(factory_store.statements))
-    # Only the hundred-row fixture page has pending items with owner queues.
-    assert measured[1] == measured[0] + 1
-    assert measured[1] <= 13
+    # Only the hundred-row fixture page has pending items with owner queues (one read) and cancelled items,
+    # whose deferral is read in one query (#1937). Neither read grows with the number of rows.
+    assert measured[1] == measured[0] + 2
+    assert measured[1] <= 14
     record_property("query_counts_one_hundred", measured)
 
 

@@ -103,6 +103,7 @@
             "display_state": {
               "discriminator": {
                 "mapping": {
+                  "deferred": "#/$defs/DeferredWorkItemDisplay",
                   "split": "#/$defs/SplitWorkItemDisplay",
                   "waiting": "#/$defs/WaitingWorkItemDisplay"
                 },
@@ -114,6 +115,9 @@
                 },
                 {
                   "$ref": "#/$defs/WaitingWorkItemDisplay"
+                },
+                {
+                  "$ref": "#/$defs/DeferredWorkItemDisplay"
                 }
               ],
               "title": "Display State"
@@ -223,6 +227,31 @@
             "state_phrase"
           ],
           "title": "CampaignUnderWayItem",
+          "type": "object"
+        },
+        "DeferredWorkItemDisplay": {
+          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.",
+          "properties": {
+            "kind": {
+              "const": "deferred",
+              "default": "deferred",
+              "title": "Kind",
+              "type": "string"
+            },
+            "target_milestone": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Milestone"
+            }
+          },
+          "title": "DeferredWorkItemDisplay",
           "type": "object"
         },
         "ReminderAttention": {
@@ -1788,6 +1817,11 @@
               "title": "Attention",
               "type": "integer"
             },
+            "deferred": {
+              "default": 0,
+              "title": "Deferred",
+              "type": "integer"
+            },
             "finished": {
               "default": 0,
               "title": "Finished",
@@ -2778,6 +2812,31 @@
           "title": "BridgeTarget",
           "type": "object"
         },
+        "DeferredWorkItemDisplay": {
+          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.",
+          "properties": {
+            "kind": {
+              "const": "deferred",
+              "default": "deferred",
+              "title": "Kind",
+              "type": "string"
+            },
+            "target_milestone": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Milestone"
+            }
+          },
+          "title": "DeferredWorkItemDisplay",
+          "type": "object"
+        },
         "FactoryAction": {
           "additionalProperties": false,
           "properties": {
@@ -3695,6 +3754,7 @@
                 "attention",
                 "split",
                 "waiting",
+                "deferred",
                 "finished",
                 "unknown"
               ],
@@ -3706,6 +3766,7 @@
                 {
                   "discriminator": {
                     "mapping": {
+                      "deferred": "#/$defs/DeferredWorkItemDisplay",
                       "split": "#/$defs/SplitWorkItemDisplay",
                       "waiting": "#/$defs/WaitingWorkItemDisplay"
                     },
@@ -3717,6 +3778,9 @@
                     },
                     {
                       "$ref": "#/$defs/WaitingWorkItemDisplay"
+                    },
+                    {
+                      "$ref": "#/$defs/DeferredWorkItemDisplay"
                     }
                   ]
                 },
@@ -4065,6 +4129,31 @@
           "title": "BridgeTarget",
           "type": "object"
         },
+        "DeferredWorkItemDisplay": {
+          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.",
+          "properties": {
+            "kind": {
+              "const": "deferred",
+              "default": "deferred",
+              "title": "Kind",
+              "type": "string"
+            },
+            "target_milestone": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Milestone"
+            }
+          },
+          "title": "DeferredWorkItemDisplay",
+          "type": "object"
+        },
         "FactoryAction": {
           "additionalProperties": false,
           "properties": {
@@ -4136,6 +4225,11 @@
             "attention": {
               "default": 0,
               "title": "Attention",
+              "type": "integer"
+            },
+            "deferred": {
+              "default": 0,
+              "title": "Deferred",
               "type": "integer"
             },
             "finished": {
@@ -4930,6 +5024,7 @@
                 "attention",
                 "split",
                 "waiting",
+                "deferred",
                 "finished",
                 "unknown"
               ],
@@ -5075,6 +5170,7 @@
                 "attention",
                 "split",
                 "waiting",
+                "deferred",
                 "finished",
                 "unknown"
               ],
@@ -5086,6 +5182,7 @@
                 {
                   "discriminator": {
                     "mapping": {
+                      "deferred": "#/$defs/DeferredWorkItemDisplay",
                       "split": "#/$defs/SplitWorkItemDisplay",
                       "waiting": "#/$defs/WaitingWorkItemDisplay"
                     },
@@ -5097,6 +5194,9 @@
                     },
                     {
                       "$ref": "#/$defs/WaitingWorkItemDisplay"
+                    },
+                    {
+                      "$ref": "#/$defs/DeferredWorkItemDisplay"
                     }
                   ]
                 },

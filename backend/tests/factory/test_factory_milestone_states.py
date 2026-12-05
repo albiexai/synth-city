@@ -148,9 +148,11 @@ async def test_a_deferred_item_is_its_own_work_category(factory_client, factory_
     assert ordered.index(deferred_id) < ordered.index(cancelled_id)
 
     # A new item for the same issue ends the deferral: the old item is history again.
-    await add_item(factory_store.maker, scope, 9020)
-    assert (await work(category="deferred"))["items"] == []
-    assert deferred_id in {r["item"]["id"] for r in (await work(category="finished"))["items"]}
+    await add_item(factory_store.maker, factory_store.ids.scopes[1], 9020,
+                   url="https://github.com/Fixture/Shared/issues/9020")
+    # The read cache serves an identical request, so these reads differ by limit.
+    assert (await work(category="deferred", limit=99))["items"] == []
+    assert deferred_id in {r["item"]["id"] for r in (await work(category="finished", limit=99))["items"]}
 
 
 async def test_team_and_scope_filters(factory_client, factory_store):
