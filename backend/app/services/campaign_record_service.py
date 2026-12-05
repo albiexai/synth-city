@@ -42,6 +42,7 @@ class CampaignMember:
     issue_number: int
     title: str
     state: str
+    state_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -264,12 +265,15 @@ async def adjust_start(db, preset_id: int, *, started_at: datetime, expected_sta
 
 async def members(db, campaign: Campaign, client) -> CampaignMembership:
     """The campaign's members in every repository its team watches, and the issues that left it."""
+    from app.services.agent_team_campaign_service import _parent
+
     kind, value = parse_selector(campaign.selector)
-    membership = CampaignMembership(departures=await _departures(db, campaign))
+    membership = CampaignMembership(departures=await departures(db, campaign))
     # Only the campaign's own team lifetime: a preset id reused by a new team never lends it its repositories. The
     # lifetime and its scopes come from one statement, one snapshot (V1 review 6073257579): a replacement landing
     # between two reads can't hand over its repositories.
-    scopes = (await db.scalars(select(TeamGithubScope).join(FactoryContextKey, and_(
+    scopes = (await db.execute(select(TeamGithubScope, AgentTeamPreset.parent_issue_url)
+        .join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id).join(FactoryContextKey, and_(
         FactoryContextKey.key_kind == "team", FactoryContextKey.numeric_id == TeamGithubScope.preset_id,
         FactoryContextKey.context_key == campaign.team_context_key, FactoryContextKey.retired_at.is_(None),
     )).where(TeamGithubScope.preset_id == campaign.preset_id)
@@ -277,9 +281,12 @@ async def members(db, campaign: Campaign, client) -> CampaignMembership:
     if not scopes and await audit.current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key:
         membership.unavailable = "team_retired"
         return membership
-    departed = {(d.repo, d.issue_number) for d in membership.departures}
-    for scope in scopes:
+    departed = {(d.repo.lower(), d.issue_number) for d in membership.departures}
+    for scope, parent_url in scopes:
         repo = f"{scope.repo_owner}/{scope.repo_name}"
+        normalized_repo = repo.lower()
+        parent = _parent(parent_url)
+        parent_number = parent[2] if parent and f"{parent[0]}/{parent[1]}".lower() == normalized_repo else None
         try:
             if kind == "label":
                 issues = await client.list_label_issues(scope.repo_owner, scope.repo_name, value)
@@ -293,13 +300,14 @@ async def members(db, campaign: Campaign, client) -> CampaignMembership:
             continue
         membership.repositories.append(RepositoryCoverage(repo, True))
         membership.members.extend(
-            CampaignMember(repo, issue["number"], issue["title"], issue["state"])
+            CampaignMember(repo, issue["number"], issue["title"], issue["state"], issue.get("state_reason"))
             for issue in sorted(issues, key=lambda issue: issue["number"])
-            if (repo, issue["number"]) not in departed)
+            if "pull_request" not in issue and issue["number"] != parent_number
+            and (normalized_repo, issue["number"]) not in departed)
     return membership
 
 
-async def _departures(db, campaign: Campaign) -> list[CampaignDeparture]:
+async def departures(db, campaign: Campaign) -> list[CampaignDeparture]:
     """#1219's deferrals and supersessions of the team's issues while the campaign ran.
 
     Read from each event's own record (V1 review 6072435444): the team lifetime key and the repository and issue it

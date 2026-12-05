@@ -1,0 +1,100 @@
+"""Issue progress and delivery evidence shared by campaign reads."""
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+
+from sqlalchemy import exists, or_, select
+
+from app.models.database import FactoryAuditEvent, FactoryContextKey, GithubWorkItem, TeamGithubScope
+from app.services.work_item_states import DONE_STATUSES
+
+IssueKey = tuple[str, int]
+
+
+@dataclass(frozen=True)
+class CampaignProgress:
+    done: set[IssueKey]
+    remaining: set[IssueKey]
+    closed_without_delivery: set[IssueKey]
+    uncertain: set[IssueKey]
+
+    @property
+    def in_scope(self) -> set[IssueKey]:
+        return self.done | self.remaining
+
+
+def classify_progress(
+    states: Mapping[IssueKey, str], delivered: Collection[IssueKey], *,
+    state_reasons: Mapping[IssueKey, str | None], unplaced_delivery: bool = False,
+) -> CampaignProgress:
+    """Keep selected open issues and selected issues with observed delivery."""
+    done = states.keys() & delivered
+    remaining = {key for key, state in states.items() if state == "open" and key not in done}
+    closed = {key for key, state in states.items() if state == "closed" and key not in done}
+    # Missing history alone does not create an unknown. A real delivery that cannot
+    # be attributed may still belong to a closed issue without a specific reason.
+    uncertain = {key for key in closed if state_reasons.get(key) not in ("not_planned", "duplicate")} if unplaced_delivery else set()
+    return CampaignProgress(done, remaining, closed - uncertain, uncertain)
+
+
+def team_lifetime(key: str):
+    """Restrict live scope references to the current lifetime of this team."""
+    return ((FactoryContextKey.key_kind == "team") & (FactoryContextKey.numeric_id == TeamGithubScope.preset_id)
+            & (FactoryContextKey.context_key == key) & FactoryContextKey.retired_at.is_(None))
+
+
+async def delivery_rows(db, key: str, *, outcomes: tuple[str, ...]) -> list:
+    """Read immutable delivery evidence with the legacy live-reference fallback."""
+    items = (select(GithubWorkItem.id).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+             .join(FactoryContextKey, team_lifetime(key)))
+    scopes = select(TeamGithubScope.id).join(FactoryContextKey, team_lifetime(key))
+    team = select(FactoryContextKey.numeric_id).where(
+        FactoryContextKey.key_kind == "team", FactoryContextKey.context_key == key, FactoryContextKey.retired_at.is_(None))
+    references = (FactoryAuditEvent.item_id.in_(items), FactoryAuditEvent.scope_id.in_(scopes),
+                  FactoryAuditEvent.team_preset_id.in_(team))
+    return (await db.execute(
+        select(FactoryAuditEvent.delivery_outcome, FactoryAuditEvent.fact_time, FactoryAuditEvent.occurred_at,
+               FactoryAuditEvent.context_snapshot, FactoryAuditEvent.fact_source, FactoryAuditEvent.item_context_key,
+               FactoryAuditEvent.scope_context_key, GithubWorkItem.issue_number,
+               TeamGithubScope.repo_owner, TeamGithubScope.repo_name)
+        .outerjoin(GithubWorkItem, GithubWorkItem.id == FactoryAuditEvent.item_id)
+        .outerjoin(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+        .where(FactoryAuditEvent.event_kind == "delivery_evidence", FactoryAuditEvent.delivery_outcome.in_(outcomes),
+               or_(FactoryAuditEvent.team_context_key == key,
+                   FactoryAuditEvent.team_context_key.is_(None) & or_(*references))))).all()
+
+
+def delivery_issue(row) -> IssueKey | None:
+    recorded = row.context_snapshot or {}
+    owner, name, number = (recorded.get("repo_owner"), recorded.get("repo_name"), recorded.get("issue_number"))
+    if not (owner and name and isinstance(number, int)):
+        owner, name, number = row.repo_owner, row.repo_name, row.issue_number
+    if owner and name and isinstance(number, int):
+        return f"{owner}/{name}".lower(), number
+    return None
+
+
+async def done_work_times(db, team_key: str) -> dict[IssueKey, datetime]:
+    """Read fallback timestamps for done work that has no recorded delivery fact."""
+    foreign_delivery = exists(select(FactoryAuditEvent.id).where(
+        FactoryAuditEvent.item_id == GithubWorkItem.id,
+        FactoryAuditEvent.event_kind == "delivery_evidence",
+        FactoryAuditEvent.delivery_outcome == "delivered",
+        FactoryAuditEvent.team_context_key != team_key,
+    ))
+    rows = (await db.execute(
+        select(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, GithubWorkItem.issue_number,
+               GithubWorkItem.auto_merged_at, GithubWorkItem.updated_at)
+        .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
+        .join(FactoryContextKey, team_lifetime(team_key))
+        .where(or_(GithubWorkItem.auto_merged_at.is_not(None),
+                   GithubWorkItem.dispatch_status.in_(DONE_STATUSES) & ~foreign_delivery)))).all()
+    result: dict[IssueKey, datetime] = {}
+    for row in rows:
+        key = (f"{row.repo_owner}/{row.repo_name}".lower(), row.issue_number)
+        at = row.auto_merged_at or row.updated_at
+        if key not in result or at < result[key]:
+            result[key] = at
+    return result

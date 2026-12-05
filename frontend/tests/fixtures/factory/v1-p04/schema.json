@@ -677,6 +677,19 @@
               "default": null,
               "title": "Campaign Status"
             },
+            "closed_without_delivery_count": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Closed Without Delivery Count"
+            },
             "decisions_ahead": {
               "items": {
                 "$ref": "#/$defs/CampaignDecision"
@@ -714,6 +727,19 @@
               "minimum": 0,
               "title": "Finished Campaign Count",
               "type": "integer"
+            },
+            "in_scope_count": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "In Scope Count"
             },
             "latest_done": {
               "items": {
