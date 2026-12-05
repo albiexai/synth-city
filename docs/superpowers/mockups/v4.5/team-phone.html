@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Team page on a phone, admin not a Director</title>
+</head>
+<body>
+<style>
+body{margin:0}
+a{color:var(--primary)}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--mfg:hsl(0 0% 40%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--infobg:hsl(200 80% 32% / .08);--infobd:hsl(200 80% 32%);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:15px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--mfg:hsl(0 0% 62%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--infobg:hsl(200 70% 50% / .12);--infobd:hsl(200 70% 50%)}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 14px;border-radius:8px;font:500 15px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-o{background:var(--card);color:var(--fg);border-color:var(--border)}
+.btn[aria-disabled=true]{opacity:.45;cursor:not-allowed}
+.badge{display:inline-flex;align-items:center;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600;border:1px solid var(--border)}
+.muted{color:var(--mfg)}
+</style>
+<div class="sc" style="width:390px;height:844px;box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden">
+  <header style="height:56px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 16px">
+    <strong>Albiex Synth City</strong>
+    <button class="btn btn-o" style="min-height:44px;width:44px;padding:0" aria-label="Open menu"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  </header>
+  <main style="padding:20px 16px;display:flex;flex-direction:column;gap:14px">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><h1 style="margin:0;font-size:22px;font-weight:600">Docs team</h1><span class="badge">Autonomy off</span></div>
+    <dl style="margin:0;display:flex;flex-direction:column;gap:4px;font-size:14px">
+      <div style="display:flex;gap:6px"><dt class="muted">Directors:</dt><dd style="margin:0">sokafor</dd></div>
+      <div style="display:flex;gap:6px"><dt class="muted">Created by:</dt><dd style="margin:0">sokafor · 2 Dec 2026</dd></div>
+    </dl>
+    <div id="ro2" role="note" style="border:1px solid var(--infobd);background:var(--infobg);border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;gap:10px">
+      <div><strong>You're an admin, not a Director of this team.</strong> Add yourself to act on it. The change is recorded in the audit log.</div>
+      <button class="btn btn-p" style="width:100%">Add yourself as a Director</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+      <button class="btn btn-o" aria-disabled="true" aria-describedby="ro2">Autonomy</button>
+      <button class="btn btn-o" aria-disabled="true" aria-describedby="ro2">Edit</button>
+      <button class="btn btn-p" aria-disabled="true" aria-describedby="ro2" style="grid-column:1 / -1">Plan launch</button>
+    </div>
+    <section style="border:1px solid var(--border);border-radius:8px;background:var(--card)">
+      <h2 style="margin:0;padding:12px 14px;font-size:15px">Members</h2>
+      <div style="padding:10px 14px;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:8px"><span><strong>L1</strong> <span class="muted">Leader</span></span><span class="badge">idle</span></div>
+      <div style="padding:10px 14px;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:8px"><span><strong>B1</strong> <span class="muted">builder</span></span><span class="badge" style="color:var(--primary);border-color:var(--primary)">working</span></div>
+    </section>
+  </main>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

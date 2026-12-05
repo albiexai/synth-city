@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Users</title>
+</head>
+<body>
+<style>
+body{margin:0}
+a{color:var(--primary)}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--muted:hsl(0 0% 96%);--mfg:hsl(0 0% 40%);--accent:hsl(0 0% 92%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--muted:hsl(0 0% 14%);--mfg:hsl(0 0% 62%);--accent:hsl(0 0% 16%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%)}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:8px;font:500 14px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;white-space:nowrap}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-o{background:var(--card);color:var(--fg);border-color:var(--border)}
+.btn-s{min-height:30px;padding:0 10px;font-size:13px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:8px}
+.badge{display:inline-flex;align-items:center;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600;border:1px solid var(--border);white-space:nowrap}
+.muted{color:var(--mfg)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.nav a{display:flex;align-items:center;min-height:40px;padding:0 10px;border-left:4px solid transparent;border-radius:4px;color:var(--mfg);text-decoration:none}
+.nav a.on{border-left-color:var(--primary);background:var(--accent);color:var(--fg);font-weight:600}
+.avatar{width:32px;height:32px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:hsl(0 0% 9%);flex:none}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-size:12px;font-weight:600;color:var(--mfg);padding:10px 16px;border-bottom:1px solid var(--border)}
+td{padding:10px 16px;border-top:1px solid var(--border);vertical-align:middle}
+input,select{height:36px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--fg);font:inherit}
+</style>
+<div class="sc" style="width:100%;min-height:900px;display:flex;flex-direction:column;position:relative">
+  <header style="height:56px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 20px">
+    <div style="display:flex;align-items:baseline;gap:10px"><strong style="font-size:16px">Albiex Synth City</strong><span class="muted" style="font-size:13px">Main factory</span></div>
+    <div style="display:flex;align-items:center;gap:10px"><span class="avatar" style="width:28px;height:28px;background:hsl(30 70% 78%)" aria-hidden="true">JD</span><span>jdirector <span class="muted">· admin</span></span></div>
+  </header>
+  <div style="display:flex;flex-wrap:wrap;flex:1">
+    <nav class="nav" aria-label="Main navigation" style="flex:0 0 200px;border-right:1px solid var(--border);padding:8px;display:flex;flex-direction:column;gap:2px">
+      <a href="#">Overview</a><a href="#">Work</a><a href="#">Repositories</a><a href="#">Teams</a><a href="#">Live sessions</a><a href="#">Harnesses</a><a href="#">Agent Mail</a><a href="#">Insights</a><a href="#">Installation</a><a class="on" href="#">Users</a>
+    </nav>
+    <main style="flex:999 1 560px;min-width:0;padding:24px 28px;display:flex;flex-direction:column;gap:18px">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:12px">
+        <div><h1 style="margin:0;font-size:24px;font-weight:600">Users</h1><p class="muted" style="margin:4px 0 0">Only the GitHub accounts listed here can sign in. Admins manage the factory; anyone can direct the teams they are added to.</p></div>
+        <button class="btn btn-p">Add user</button>
+      </div>
+      <div class="card" style="overflow-x:auto">
+        <table>
+          <thead><tr><th scope="col">User</th><th scope="col">Role</th><th scope="col">Directs</th><th scope="col">Last sign-in <span style="font-weight:400">(admins only)</span></th><th scope="col"><span style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Actions</span></th></tr></thead>
+          <tbody>
+            <tr><td><div style="display:flex;gap:10px;align-items:center"><span class="avatar" style="background:hsl(30 70% 78%)" aria-hidden="true">JD</span><div><strong>jdirector</strong><div class="muted" style="font-size:12px">First admin</div></div></div></td><td><span class="badge">admin</span></td><td>4 teams</td><td class="muted">Today 18:40</td><td class="muted" style="font-size:12px">Fixed</td></tr>
+            <tr><td><div style="display:flex;gap:10px;align-items:center"><span class="avatar" style="background:hsl(260 40% 80%)" aria-hidden="true">SO</span><strong>sokafor</strong></div></td><td><span class="badge">admin</span></td><td>Docs team</td><td class="muted">Yesterday</td><td style="text-align:right"><button class="btn btn-o btn-s">Edit</button></td></tr>
+            <tr><td><div style="display:flex;gap:10px;align-items:center"><span class="avatar" style="background:hsl(200 40% 75%)" aria-hidden="true">MP</span><strong>mpatel</strong></div></td><td><span class="badge">member</span></td><td>Synth City core team</td><td class="muted">Today 17:05</td><td style="text-align:right"><button class="btn btn-o btn-s">Edit</button></td></tr>
+            <tr><td><div style="display:flex;gap:10px;align-items:center"><span class="avatar" style="background:hsl(140 30% 80%)" aria-hidden="true">AR</span><strong>arivera</strong></div></td><td><span class="badge">member</span></td><td class="muted">None</td><td class="muted">Not signed in yet</td><td style="text-align:right"><button class="btn btn-o btn-s">Edit</button></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+  <div aria-hidden="true" style="position:absolute;inset:0;background:hsl(0 0% 0% / .45)"></div>
+  <div role="dialog" aria-modal="true" aria-labelledby="addt" class="card" style="position:absolute;left:50%;top:150px;transform:translateX(-50%);width:min(520px,calc(100% - 32px));box-sizing:border-box;padding:24px;display:flex;flex-direction:column;gap:16px;box-shadow:0 20px 50px hsl(0 0% 0% / .25)">
+    <h2 id="addt" style="margin:0;font-size:18px">Add user</h2>
+    <div style="display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:10px">
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:500">GitHub login<input type="text" value="kchen-dev"></label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:500">Role<select><option>member</option><option>admin</option></select></label>
+    </div>
+    <div style="display:flex;gap:12px;align-items:center;border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--muted)">
+      <span class="avatar" style="width:44px;height:44px;font-size:15px;background:hsl(10 60% 82%)" aria-hidden="true">KC</span>
+      <div><div style="font-weight:600">Kai Chen <span class="muted" style="font-weight:400">@kchen-dev</span></div><div class="muted mono">GitHub account 48213907 · joined 2019</div><div class="muted" style="font-size:12px;margin-top:2px">Saving uses this account number. If the login has changed hands since this preview, saving is refused. If it is renamed and taken by someone else later, they will not get in.</div></div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn btn-o">Cancel</button><button class="btn btn-p">Add kchen-dev</button></div>
+  </div>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

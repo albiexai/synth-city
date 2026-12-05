@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>First admin claims a GitHub login</title>
+</head>
+<body>
+<style>
+body{margin:0}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--muted:hsl(0 0% 96%);--mfg:hsl(0 0% 40%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--warnbg:hsl(45 80% 45% / .14);--warnbd:hsl(45 80% 45%);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--muted:hsl(0 0% 14%);--mfg:hsl(0 0% 62%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--warnbg:hsl(45 90% 50% / .16);--warnbd:hsl(45 90% 50%)}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:8px;font:500 14px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;white-space:nowrap}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-o{background:var(--card);color:var(--fg);border-color:var(--border)}
+.card{background:var(--card);border:1px solid var(--border);border-radius:8px}
+.badge{display:inline-flex;align-items:center;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600;border:1px solid var(--border)}
+.muted{color:var(--mfg)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+input{height:36px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--fg);font:inherit}
+.avatar{width:44px;height:44px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;color:hsl(0 0% 9%);flex:none}
+</style>
+<div class="sc" style="width:880px;height:600px;box-sizing:border-box;padding:28px;display:flex;flex-direction:column;gap:16px">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h1 style="margin:0;font-size:20px;font-weight:600">Users</h1><span class="badge" style="background:var(--warnbg);border-color:var(--warnbd)">Emergency key · actions audited as such</span></div>
+  <section class="card" aria-labelledby="claimt" style="padding:20px;display:flex;flex-direction:column;gap:14px">
+    <div><h2 id="claimt" style="margin:0;font-size:16px">Claim your GitHub login</h2><p class="muted" style="margin:4px 0 0">You are the first admin, signed in with the emergency key. Link your GitHub account so you can sign in normally. You keep admin and your current Director roles.</p></div>
+    <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:500;max-width:360px">Your GitHub login<input type="text" value="jdirector"></label>
+    <div style="display:flex;gap:12px;align-items:center;border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--muted)">
+      <span class="avatar" style="background:hsl(30 70% 78%)" aria-hidden="true">JD</span>
+      <div style="flex:1;min-width:0"><div style="font-weight:600">Is this you? <span style="font-weight:400">J. Director <span class="muted">@jdirector</span></span></div><div class="muted mono">GitHub account 1184022 · joined 2014</div><div class="muted" style="font-size:12px;margin-top:2px">This account becomes the first admin. If it isn't yours, cancel. Claiming the wrong account would give it admin.</div></div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn btn-o">Cancel</button><button class="btn btn-p">Yes, claim jdirector</button></div>
+  </section>
+  <section class="card" aria-label="After claiming" style="padding:16px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+    <div><strong>After claiming:</strong> <span class="muted">Claimed jdirector (account 1184022) on 5 Dec 2026.</span></div>
+    <button class="btn btn-o">Undo claim</button>
+  </section>
+  <p class="muted" style="margin:0;font-size:12.5px">Undoing the claim is emergency key only. It unlinks the account and signs it out everywhere.</p>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

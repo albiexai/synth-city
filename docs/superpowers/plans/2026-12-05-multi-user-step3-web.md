@@ -127,6 +127,46 @@ This follows design decision 6: everyone signed in sees every team. Campaign pre
 - **S3-b1** converts all credentials, adds the provider and the central 401/403 handling, with no gating.
 - **S3-b2** and **S3-b3** add the gating by folder.
 
+## Revision 2026-12-05b (mockup review, Director-approved). This section wins over the task text and R1–R10.
+
+**R11. The Directors panel is its own section** below the team header, with a stable `#directors` anchor. It is not in the settings area: Edit is disabled for non-Directors, and an admin must be able to reach "Add yourself as a Director".
+- With one Director, it collapses to one line with "Manage Directors". With sign-in off that line reads "Director".
+- A Director whose `added_by_user_id` is null shows "Added at upgrade to 4.5".
+- The remove and remove-yourself confirmations use `MODAL_SIZES.SM`.
+- When there is no one left to add, the picker shows "No one else to add".
+- A team with a null creator shows "Created by: before users existed".
+
+**R12. "Forget key"** (in S3-b2):
+- It appears only in `emergency_key` mode.
+- It clears the stored key and any copy in memory, moves to `signed_out` and redirects once.
+- It acts in the browser only, so nothing is audited; the guide says so.
+- Tests:
+  - `test_forget_key_sends_no_key_afterwards`;
+  - `test_forget_key_absent_when_signin_off`.
+
+**R13. The Users page** (S3-c):
+- A **Directs** column, from `directed_preset_ids` on `GET /users`; S3-b1 adds that field to the backend.
+- A **Last sign-in** column for admins only, from step 2 R13.
+- Add-user and claim use step 2 R13's preview, and send the previewed `github_user_id`; on 409 `github_identity_changed` they show "changed since you checked it".
+- R8's own preview route is dropped.
+- The first admin's role is fixed (`bootstrap_user_fixed`). `last_admin` cannot occur while the first admin stays an admin, so it gets no copy.
+
+**R14. Disabled actions:**
+- Rename `test_disabled_action_has_reason_tooltip` to `test_disabled_action_has_reason_notice`.
+- `whyNot()` returns the panel notice's text.
+- An `aria-disabled` control's handler does nothing (test `test_aria_disabled_action_does_nothing`).
+
+**R15. Mockups and palette.**
+- **Palette:** only `index.css` tokens. Tinted backgrounds use a token at low opacity (for example `bg-warning/15`, `bg-destructive/10`, `bg-info/10`), and links use `text-primary`.
+- **Mockups** (binding for layout and copy; the plan wins on a conflict, noted in the PR):
+
+| Item | Mockups |
+|---|---|
+| S3-a | `team-director.html`, `directors-states.html` |
+| S3-b2 | `team-member.html`, `team-phone.html`, `header-states.html` (Forget key) |
+| S3-b3 | the same notice pattern, on the factory and campaign pages |
+| S3-c | `users.html`, `users-states.html`, `users-phone.html`, `bootstrap-claim.html` |
+
 ## Review Focus
 
 1. **A stale permission view.** Someone removed as a Director in another tab still sees enabled buttons. The click must show the backend's 403 and refresh `/auth/me`. (S3-b `test_403_refreshes_permissions`.)

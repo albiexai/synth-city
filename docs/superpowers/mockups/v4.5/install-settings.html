@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings in force</title>
+</head>
+<body>
+<style>
+body{margin:0}
+a{color:var(--primary)}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--muted:hsl(0 0% 96%);--mfg:hsl(0 0% 40%);--accent:hsl(0 0% 92%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--destructive:hsl(0 70% 45%);--warnbg:hsl(45 80% 45% / .14);--warnbd:hsl(45 80% 45%);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--muted:hsl(0 0% 14%);--mfg:hsl(0 0% 62%);--accent:hsl(0 0% 16%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--destructive:hsl(0 72% 66%);--warnbg:hsl(45 90% 50% / .16);--warnbd:hsl(45 90% 50%)}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:8px;font:500 14px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;white-space:nowrap}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-o{background:var(--card);color:var(--fg);border-color:var(--border)}
+.card{background:var(--card);border:1px solid var(--border);border-radius:8px}
+.badge{display:inline-flex;align-items:center;gap:4px;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600;border:1px solid var(--border);white-space:nowrap}
+.b-warn{background:var(--warnbg);border-color:var(--warnbd)}
+.b-set{color:var(--primary);border-color:var(--primary)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.muted{color:var(--mfg)}
+.nav a{display:flex;align-items:center;gap:8px;min-height:40px;padding:0 10px;border-left:4px solid transparent;border-radius:4px;color:var(--mfg);text-decoration:none;font-size:14px}
+.nav a.on{border-left-color:var(--primary);background:var(--accent);color:var(--fg);font-weight:600}
+.tab{padding:8px 14px;border-bottom:2px solid transparent;color:var(--mfg);font-weight:500}
+.tab.on{border-bottom-color:var(--primary);color:var(--fg)}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-size:12px;font-weight:600;color:var(--mfg);padding:10px 16px;border-bottom:1px solid var(--border)}
+td{padding:10px 16px;border-top:1px solid var(--border);vertical-align:top}
+</style>
+<div class="sc" style="width:100%;min-height:900px;display:flex;flex-direction:column">
+  <header style="height:56px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 20px">
+    <div style="display:flex;align-items:baseline;gap:10px"><strong style="font-size:16px">Albiex Synth City</strong><span class="muted" style="font-size:13px">Main factory</span></div>
+  </header>
+  <div style="display:flex;flex-wrap:wrap;flex:1">
+    <nav class="nav" aria-label="Main navigation" style="flex:0 0 200px;border-right:1px solid var(--border);padding:8px;display:flex;flex-direction:column;gap:2px">
+      <a href="#">Overview</a><a href="#">Work</a><a href="#">Repositories</a><a href="#">Teams</a><a href="#">Live sessions</a><a href="#">Harnesses</a><a href="#">Agent Mail</a><a href="#">Insights</a><a class="on" href="#">Installation</a>
+    </nav>
+    <main style="flex:999 1 560px;min-width:0;padding:24px 28px;display:flex;flex-direction:column;gap:18px">
+      <div>
+        <h1 style="margin:0;font-size:24px;font-weight:600">Installation</h1>
+        <p class="muted" style="margin:4px 0 0">What the controller is running with right now. Read-only: change values in backend/.env, then restart.</p>
+      </div>
+      <div style="display:flex;gap:4px;border-bottom:1px solid var(--border)"><span class="tab">Checks</span><span class="tab on">Settings in force</span></div>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px" class="muted">Filter<input type="text" placeholder="Setting name" style="height:34px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--fg);min-width:240px"></label>
+        <span class="badge b-warn" style="align-self:flex-end;margin-bottom:6px">1 change needs a restart</span>
+      </div>
+      <div class="card" style="overflow-x:auto">
+        <table>
+          <thead><tr><th scope="col">Setting</th><th scope="col">Value</th><th scope="col">Source</th><th scope="col">Note</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">operator_token</td><td><span class="badge b-set">Set</span></td><td class="muted">backend/.env</td><td class="muted">Secret: only whether it is set</td></tr>
+            <tr><td class="mono">github_token</td><td><span class="badge b-set">Set</span></td><td class="muted">backend/.env</td><td class="muted">Secret</td></tr>
+            <tr><td class="mono">github_oauth_client_secret</td><td><span class="badge">Not set</span></td><td class="muted">default</td><td class="muted">Secret · sign-in is off</td></tr>
+            <tr><td class="mono">port</td><td class="mono">8000</td><td class="muted">backend/.env</td><td></td></tr>
+            <tr><td class="mono">harness_agent_user</td><td class="mono">factory-agent</td><td class="muted">backend/.env</td><td></td></tr>
+            <tr><td class="mono">mail_capability_tokens_required</td><td class="mono">true</td><td class="muted">backend/.env</td><td></td></tr>
+            <tr><td class="mono">github_min_available_memory_mb</td><td class="mono">1024</td><td class="muted">backend/.env</td><td><span class="badge b-warn">Restart needed: backend/.env now says 2048</span></td></tr>
+            <tr><td class="mono">installation_check_interval_seconds</td><td class="mono">600</td><td class="muted">default</td><td></td></tr>
+            <tr><td class="mono">team_workspace_trust_helper_enabled</td><td class="mono">false</td><td class="muted">default</td><td></td></tr>
+            <tr><td class="mono">database_url</td><td><span class="badge b-set">Set</span></td><td class="muted">default</td><td class="muted">Secret</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="muted" style="margin:0;font-size:13px">Showing 10 of 64 settings. Secrets are never displayed, only whether they are set.</p>
+    </main>
+  </div>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>
