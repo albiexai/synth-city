@@ -67,6 +67,7 @@ class CampaignRow(BaseModel):
     finished_at: datetime | None
     merged: CampaignMeasure
     in_scope: CampaignMeasure
+    closed_without_delivery: CampaignMeasure
     repositories: list[CampaignRepositoryCount]
     # Why the repositories are not known at all: ``no_snapshot`` (neutral), or ``before_recording`` only when the
     # campaign began before this version started recording.
@@ -100,12 +101,12 @@ def _metric_index(metrics: Iterable[FactoryMetricSample | dict]) -> dict[str, di
     indexed = {}
     for metric in metrics:
         name = metric.get("name") if isinstance(metric, dict) else metric.name
-        if name in ("merged", "issues_in_scope") and name not in indexed:
+        if name in ("merged", "issues_in_scope", "closed_without_delivery") and name not in indexed:
             indexed[name] = metric if isinstance(metric, dict) else {
                 "value": metric.value, "unknown_reasons": metric.unknown_reasons,
                 "coverage": metric.coverage, "unknown_count": metric.unknown_count,
             }
-            if len(indexed) == 2:
+            if len(indexed) == 3:
                 break
     return indexed
 
@@ -205,6 +206,7 @@ def _campaign_row(campaign, team, stored, watched, marker) -> CampaignRow:
         started_at=_naive_utc(campaign.started_at),
         finished_at=_naive_utc(campaign.finished_at) if campaign.finished_at is not None else None,
         merged=_measure(metrics.get("merged"), missing), in_scope=_measure(metrics.get("issues_in_scope"), missing),
+        closed_without_delivery=_measure(metrics.get("closed_without_delivery"), missing),
         repositories=repositories, repositories_unknown_reason=unknown, source=source)
 
 

@@ -9,15 +9,18 @@ from datetime import datetime, timezone
 import re
 import time
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 
 from app.config import settings
-from app.models.database import AgentTeamPreset, AgentTeamSlot, Campaign, GithubWorkItem, TeamGithubScope
+from app.models.database import AgentTeamPreset, AgentTeamSlot, Campaign, FactoryContextKey, GithubWorkItem, TeamGithubScope
 from app.models.factory_schemas import (
     CampaignAreaGroup, CampaignDecision, CampaignDispatchItem, CampaignDisposition, CampaignDoneItem, CampaignQueuedItem,
     CampaignUnderWayItem, TeamCampaignSummary,
 )
 from app.models.schemas import PlannedCampaignDecision
+from app.services import campaign_progress_service as progress
+from app.services import campaign_record_service as campaigns
+from app.services import factory_audit_service as audit
 from app.services.github_client import GithubCampaignPaginationError
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_work_item_disposition_service import load_display_states
@@ -45,10 +48,18 @@ _DECISION_TEXT = {
 
 
 @dataclass(frozen=True)
+class BacklogIssue:
+    state: str
+    title: str
+    labels: tuple[str, ...]
+    state_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class BacklogObservation:
     read_at: float
     # None means unavailable. An empty tuple means a complete, empty backlog.
-    issues: tuple[tuple[int, tuple[str, ...]], ...] | None
+    issues: tuple[tuple[int, BacklogIssue], ...] | None
     observed_at: datetime | None
 
 
@@ -77,8 +88,13 @@ class AgentTeamCampaignService:
     async def _scopes(self, db, preset_id=None, scope_id=None):
         query = select(TeamGithubScope.id, TeamGithubScope.preset_id, TeamGithubScope.created_at,
             TeamGithubScope.repo_owner, TeamGithubScope.repo_name, TeamGithubScope.base_ref,
-            AgentTeamPreset.parent_issue_url, AgentTeamPreset.backlog_milestone).join(
+            AgentTeamPreset.parent_issue_url, AgentTeamPreset.backlog_milestone,
+            Campaign.id.label("campaign_id"), Campaign.selector.label("campaign_selector")).join(
             AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
+        query = query.outerjoin(FactoryContextKey, and_(FactoryContextKey.key_kind == "team",
+            FactoryContextKey.numeric_id == AgentTeamPreset.id, FactoryContextKey.retired_at.is_(None)
+        )).outerjoin(Campaign, and_(Campaign.team_context_key == FactoryContextKey.context_key,
+            Campaign.status.in_(("active", "finishing"))))
         if preset_id is not None:
             query = query.where(TeamGithubScope.preset_id == preset_id)
         if scope_id is not None:
@@ -88,18 +104,52 @@ class AgentTeamCampaignService:
     @staticmethod
     def _key(scope):
         return (scope.id, scope.preset_id, scope.created_at, scope.repo_owner, scope.repo_name,
-                scope.parent_issue_url, scope.backlog_milestone)
+                scope.parent_issue_url, scope.backlog_milestone, scope.campaign_id, scope.campaign_selector)
 
     async def _read_backlog(self, scope, client):
         owner, repo = scope.repo_owner, scope.repo_name
         parent = _parent(scope.parent_issue_url)
-        if scope.backlog_milestone:
+        kind, selector = (campaigns.parse_selector(scope.campaign_selector) if scope.campaign_selector
+                          else ("milestone", scope.backlog_milestone))
+        if kind == "label":
+            issues = await client.list_label_issues(owner, repo, selector)
+        else:
+            issues = await self._milestone_backlog(scope, client, parent, selector)
+            if issues is None:
+                return None
+        observed = {}
+        parent_number = parent[2] if parent and (parent[0].lower(), parent[1].lower()) == (owner.lower(), repo.lower()) else None
+        for issue in issues:
+            if not isinstance(issue, dict):
+                return None
+            if "pull_request" in issue:
+                continue
+            number, labels, state = issue.get("number"), issue.get("labels"), issue.get("state")
+            if (type(number) is not int or number <= 0 or state not in ("open", "closed") or not isinstance(labels, list)
+                    or not all(isinstance(label, dict) and isinstance(label.get("name"), str) for label in labels)):
+                return None
+            if number == parent_number:
+                continue
+            title = issue.get("title")
+            state_reason = issue.get("state_reason")
+            value = BacklogIssue(state, title if isinstance(title, str) else f"#{number}",
+                                 tuple(sorted({label["name"] for label in labels})),
+                                 state_reason if isinstance(state_reason, str) else None)
+            if number in observed and observed[number] != value:
+                return None
+            observed[number] = value
+        return tuple(sorted(observed.items()))
+
+    @staticmethod
+    async def _milestone_backlog(scope, client, parent, selector):
+        owner, repo = scope.repo_owner, scope.repo_name
+        if selector:
             milestones = await client.list_milestones(owner, repo)
-            matches = [m for m in milestones if m.get("title") == scope.backlog_milestone]
+            matches = [m for m in milestones if m.get("title") == selector]
             if len(matches) != 1:
                 return None
             milestone = matches[0].get("number")
-        elif parent and parent[:2] == (owner, repo):
+        elif parent and (parent[0].lower(), parent[1].lower()) == (owner.lower(), repo.lower()):
             issue = await client.get_issue(owner, repo, parent[2])
             milestone_data = issue.get("milestone") if issue else None
             milestone = milestone_data.get("number") if isinstance(milestone_data, dict) else None
@@ -107,24 +157,7 @@ class AgentTeamCampaignService:
             return None
         if type(milestone) is not int or milestone <= 0:
             return None
-        issues = await client.list_milestone_issues(owner, repo, milestone)
-        observed = {}
-        for issue in issues:
-            if not isinstance(issue, dict):
-                return None
-            if "pull_request" in issue:
-                continue
-            number, labels = issue.get("number"), issue.get("labels")
-            if (type(number) is not int or number <= 0 or not isinstance(labels, list)
-                    or not all(isinstance(label, dict) and isinstance(label.get("name"), str) for label in labels)):
-                return None
-            if parent == (owner, repo, number):
-                continue
-            value = tuple(sorted({label["name"] for label in labels}))
-            if number in observed and observed[number] != value:
-                return None
-            observed[number] = value
-        return tuple(sorted(observed.items()))
+        return await client.list_milestone_issues(owner, repo, milestone)
 
     async def refresh_scope(self, db, scope, client):
         """Use the existing poll client. Keep this read outside dispatch decisions."""
@@ -197,11 +230,17 @@ class AgentTeamCampaignService:
         available = bool(scopes) and all(observation is not None and self._expires_at(observation) > now
             and observation.issues is not None for observation in observations.values())
         oldest_observation = min(observations.values(), key=lambda observation: observation.read_at) if available else None
-        backlog = {}
+        backlog: dict[progress.IssueKey, BacklogIssue] = {}
         if available:
             for scope in scopes:
-                for number, labels in observations[scope.id].issues:
-                    backlog[(scope.repo_owner, scope.repo_name, number)] = labels
+                repository = f"{scope.repo_owner}/{scope.repo_name}".lower()
+                for number, issue in observations[scope.id].issues:
+                    backlog[repository, number] = issue
+            if scopes[0].campaign_id is not None:
+                campaign = await db.get(Campaign, scopes[0].campaign_id)
+                if campaign is not None:
+                    for departure in await campaigns.departures(db, campaign):
+                        backlog.pop((departure.repo.lower(), departure.issue_number), None)
         rows = await self._work_rows(db, preset_id, scope_id, provider) if scopes else []
         # Dispatch watches the scope, while campaign counts may watch only a
         # milestone. Keep the complete pending queue independent of those counts.
@@ -219,24 +258,57 @@ class AgentTeamCampaignService:
         work = {}
         for row in rows:
             scope = by_scope[row.scope_id]
-            key = (scope.repo_owner, scope.repo_name, row.issue_number)
-            if _parent(scope.parent_issue_url) == key:
+            key = (f"{scope.repo_owner}/{scope.repo_name}".lower(), row.issue_number)
+            parent = _parent(scope.parent_issue_url)
+            if parent and (f"{parent[0]}/{parent[1]}".lower(), parent[2]) == key:
                 continue
             if not available or key in backlog:
                 work[key] = row
-        done, under_way, queued, dispositions = [], [], [], []
+        states = ({key: issue.state for key, issue in backlog.items() if provider is None or key in work}
+                  if available else dict.fromkeys(work, "open"))
+        recorded: dict[progress.IssueKey, datetime] = {}
+        done_work: dict[progress.IssueKey, datetime] = {}
+        unplaced_delivery = False
+        team_key = await audit.current_context_key(db, "team", preset_id) if scopes else None
+        if team_key is None:
+            known_done = {key for key, row in work.items() if is_done(row.dispatch_status)}
+        else:
+            done_work = await progress.done_work_times(db, team_key)
+            known_done = set(done_work)
+            repositories = {f"{scope.repo_owner}/{scope.repo_name}".lower() for scope in scopes}
+            for fact in await progress.delivery_rows(db, team_key, outcomes=("delivered",)):
+                key = progress.delivery_issue(fact)
+                if key is not None and key in states:
+                    at = fact.fact_time or fact.occurred_at
+                    recorded[key] = max(recorded.get(key, datetime.min), at)
+                elif available and key is None:
+                    evidence = fact.context_snapshot or {}
+                    owner = evidence.get("repo_owner") or fact.repo_owner
+                    name = evidence.get("repo_name") or fact.repo_name
+                    unplaced_delivery |= not (owner and name) or f"{owner}/{name}".lower() in repositories
+        delivered = recorded.keys() | known_done
+        counts = progress.classify_progress(states, delivered,
+            state_reasons={key: issue.state_reason for key, issue in backlog.items()},
+            unplaced_delivery=unplaced_delivery)
+        done: list[tuple[datetime | None, int, str]] = []
+        under_way, queued, dispositions = [], [], []
         other_branch = attention = 0
-        for row in work.values():
+        for key in counts.done:
+            row = work.get(key)
+            if row is None:
+                at = recorded.get(key) or done_work.get(key)
+                done.append((at, key[1], backlog[key].title))
+                continue
             scope = by_scope[row.scope_id]
-            if is_done(row.dispatch_status):
-                # One definition of done in every view (#1106). A merge into a branch other than the scope's is still
-                # done; it is disclosed rather than dropped from every bucket. Only a recorded base is evidence of
-                # another branch: rows from before dispatch_base_ref existed have none and are not claimed.
-                done.append(row)
-                merged_base = _branch(row.dispatch_base_ref)
-                if row.dispatch_status == "merged" and merged_base is not None and merged_base != _branch(scope.base_ref):
-                    other_branch += 1
-            elif row.id in displays:
+            done.append((row.auto_merged_at or recorded.get(key), row.id, row.issue_title))
+            merged_base = _branch(row.dispatch_base_ref)
+            if row.dispatch_status == "merged" and merged_base is not None and merged_base != _branch(scope.base_ref):
+                other_branch += 1
+        for key, row in work.items():
+            if key not in counts.remaining:
+                continue
+            scope = by_scope[row.scope_id]
+            if row.id in displays:
                 dispositions.append(CampaignDisposition(title=row.issue_title, scope_id=row.scope_id,
                     repository=f"{scope.repo_owner}/{scope.repo_name}", issue_number=row.issue_number,
                     display_state=displays[row.id]))
@@ -249,21 +321,22 @@ class AgentTeamCampaignService:
                     state_phrase=_STATE_PHRASES[row.dispatch_status]))
             elif row.dispatch_status == "pending":
                 queued.append(CampaignQueuedItem(title=row.issue_title))
-        done.sort(key=lambda row: (row.auto_merged_at or datetime.min, row.id), reverse=True)
+        done.sort(key=lambda row: (row[0] or datetime.min, row[1], row[2]), reverse=True)
         groups = Counter()
         if available and provider is None:
             slot_labels = (await db.scalars(select(AgentTeamSlot.area_labels).where(
                 AgentTeamSlot.preset_id == preset_id).order_by(AgentTeamSlot.position, AgentTeamSlot.id))).all()
             areas = list(dict.fromkeys(label for labels in slot_labels for label in (labels or []) if isinstance(label, str)))
-            for key, labels in backlog.items():
-                if key not in work:
-                    groups[next((area for area in areas if area in labels), "Other")] += 1
+            for key in counts.remaining - work.keys():
+                groups[next((area for area in areas if area in backlog[key].labels), "Other")] += 1
         decisions = await self._decisions(db, preset_id, human_actions, matches)
         return TeamCampaignSummary(backlog_state="available" if available else "backlog unavailable",
             backlog_observed_at=oldest_observation.observed_at if oldest_observation else None,
             backlog_stale=oldest_observation is not None and oldest_observation.read_at + self.interval_seconds < now,
-            done_count=len(done), done_on_other_branch_count=other_branch, latest_done=[CampaignDoneItem(title=row.issue_title,
-                merged_at=row.auto_merged_at) for row in done[:3]],
+            done_count=len(done), in_scope_count=len(counts.in_scope) if available and not counts.uncertain else None,
+            closed_without_delivery_count=len(counts.closed_without_delivery) if available else None,
+            done_on_other_branch_count=other_branch,
+            latest_done=[CampaignDoneItem(title=title, merged_at=at) for at, _, title in done[:3]],
             under_way_count=len(under_way), under_way=under_way, attention_count=attention, queued_count=len(queued), queued=queued,
             dispatch_order=dispatch_order, dispositions=dispositions,
             not_started_count=sum(groups.values()) if available else None,
