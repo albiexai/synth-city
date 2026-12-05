@@ -4,6 +4,10 @@
 # Usage: ./scripts/bump-version.sh [version]
 #   If version is provided, updates VERSION file and syncs to all files
 #   If no version provided, reads from VERSION file and syncs to all files
+#
+# Release order: add the "## [X.Y.Z]" section to CHANGELOG.md first, then run
+# this script. It then also regenerates docs/changelog.md. Without that section
+# it warns and leaves docs/changelog.md alone; add it and run the script again.
 
 set -e
 
@@ -16,6 +20,8 @@ PYPROJECT_TOML="$PROJECT_ROOT/backend/pyproject.toml"
 PACKAGE_LOCK="$PROJECT_ROOT/frontend/package-lock.json"
 UV_LOCK="$PROJECT_ROOT/backend/uv.lock"
 APP_CONFIG="$PROJECT_ROOT/backend/app/config.py"
+CHANGELOG="$PROJECT_ROOT/CHANGELOG.md"
+DOCS_CHANGELOG_SYNC="$PROJECT_ROOT/scripts/sync-docs-changelog.py"
 
 # Colors for output
 RED='\033[0;31m'
@@ -111,6 +117,21 @@ else
     log_warn "File not found: $APP_CONFIG"
 fi
 
+# Regenerate docs/changelog.md once CHANGELOG.md has the release section
+CHANGELOG_STATE="not synced"
+if [ -f "$CHANGELOG" ]; then
+    if awk -v heading="## [$VERSION]" 'index($0, heading) == 1 { found = 1 } END { exit !found }' "$CHANGELOG"; then
+        python3 "$DOCS_CHANGELOG_SYNC"
+        CHANGELOG_STATE="synced"
+        log_info "Synced docs/changelog.md from CHANGELOG.md"
+    else
+        log_warn "CHANGELOG.md has no [$VERSION] section, so docs/changelog.md was not synced."
+        log_warn "Add the section, then run ./scripts/bump-version.sh again."
+    fi
+else
+    log_warn "File not found: $CHANGELOG"
+fi
+
 # Display current versions for verification
 echo ""
 echo "Current versions:"
@@ -150,5 +171,6 @@ fi
 if [ -f "$APP_CONFIG" ]; then
     echo "  config.py:       $(sed -n 's/^    app_version: str = "\(.*\)"/\1/p' "$APP_CONFIG")"
 fi
+echo "  docs/changelog:  $CHANGELOG_STATE"
 
 log_info "Version sync complete: v$VERSION"

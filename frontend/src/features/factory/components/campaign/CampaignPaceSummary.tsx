@@ -8,6 +8,7 @@ import { ApiHttpError, apiClient } from "@/lib/api";
 import type { CampaignPaceFigure, CampaignPaceRead } from "@/types/factory";
 import { formatDuration } from "../../auditSummary";
 import { ASK_ROLE, formatPercent, STALE_NOTICE } from "./campaignFormat";
+import type { CampaignTab } from "./CampaignTabs";
 import { ROW, Section } from "./SectionShell";
 
 const DETAILS = {
@@ -16,10 +17,10 @@ const DETAILS = {
   "#campaign-bottlenecks": ["Top bottlenecks", "analysis"],
   "#review-rounds": ["Review rounds", "analysis"],
   "#where-the-time-went": ["Where the time went", "analysis"],
-  "#campaign-friction": ["Friction", "details"],
-  "#campaign-ci": ["CI", "details"],
-  "#agents-views": ["Agents’ views", "details"],
-} as const;
+  "#campaign-friction": ["Friction", "quality"],
+  "#campaign-ci": ["CI", "quality"],
+  "#agents-views": ["Agents’ views", "lessons"],
+} as const satisfies Record<string, readonly [string, CampaignTab]>;
 
 function figureValue(figure: CampaignPaceFigure) {
   const { unit, value } = figure;
@@ -115,13 +116,17 @@ export function CampaignPaceSummary({ campaignId, data, failed, onRefresh, canAs
                       <ul className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-sm">
                         {finding.links.map((link, position) => {
                           const detail = DETAILS[link as keyof typeof DETAILS];
+                          if (!detail) return null;
+                          const [label, tab] = detail;
                           const detailVersion = pinnedVersion ?? (summary.stale || link === "#campaign-bottlenecks"
                             ? summary.snapshot_version_id : undefined);
-                          const inPinnedView = link !== "#agents-views" && detailVersion !== undefined;
-                          return detail && (
+                          const params = new URLSearchParams();
+                          if (link !== "#agents-views" && detailVersion !== undefined) params.set("version", String(detailVersion));
+                          if (tab !== "overview") params.set("tab", tab);
+                          return (
                             <li key={position}>
-                              <Link className="underline" to={`${base}?${inPinnedView ? `version=${detailVersion}` : `tab=${detail[1]}`}${link}`}>
-                                {detail[0]}
+                              <Link className="underline" to={{ pathname: base, search: params.toString(), hash: link }}>
+                                {label}
                               </Link>
                             </li>
                           );

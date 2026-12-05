@@ -11,7 +11,7 @@ const result: PaceResult = {
   created_at: "2026-12-05T00:00:00Z", stale: true, findings: [{
     title: "Queue delay", reading: "Evidence was **partial**.",
     figures: [{ path: "flow.queued.median_seconds", value: 542, unit: "seconds", coverage: "partial", sample_count: 5 }],
-    links: ["#campaign-flow"],
+    links: ["#campaign-flow", "#campaign-friction", "#campaign-ci", "#agents-views"],
   }],
 };
 
@@ -41,6 +41,9 @@ it.each(cases)("shows the applicable pace summary evidence and action ($text)", 
     expect(card.getByText("partial", { selector: "strong" })).toBeInTheDocument();
     expect(card.getByText("The summary covers the whole campaign, not the chosen repository.")).toBeInTheDocument();
     expect(card.getByRole("link", { name: "Pinned to snapshot version 1" })).toHaveAttribute("href", "/insights/retrospectives/41?version=7");
-    expect(card.getByRole("link", { name: "Flow" })).toHaveAttribute("href", "/insights/retrospectives/41?version=7#campaign-flow");
+    expect(card.getByRole("link", { name: "Flow" })).toHaveAttribute("href", "/insights/retrospectives/41?version=7&tab=analysis#campaign-flow");
+    expect(card.getByRole("link", { name: "Friction" })).toHaveAttribute("href", "/insights/retrospectives/41?version=7&tab=quality#campaign-friction");
+    expect(card.getByRole("link", { name: "CI", exact: true })).toHaveAttribute("href", "/insights/retrospectives/41?version=7&tab=quality#campaign-ci");
+    expect(card.getByRole("link", { name: "Agents’ views" })).toHaveAttribute("href", "/insights/retrospectives/41?tab=lessons#agents-views");
   }
 });

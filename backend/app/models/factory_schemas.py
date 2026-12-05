@@ -16,7 +16,7 @@ def _utc(value: datetime) -> datetime:
 
 Timestamp = Annotated[datetime, AfterValidator(_utc)]
 PositiveId = Annotated[int, Field(gt=0)]
-Category = Literal["queued", "active", "review", "attention", "split", "waiting", "finished", "unknown"]
+Category = Literal["queued", "active", "review", "attention", "split", "waiting", "deferred", "finished", "unknown"]
 Eligibility = Literal["eligible", "blocked", "unknown"]
 
 
@@ -34,7 +34,7 @@ class WorkFilters(FactoryFilters):
     owner_slot_id: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
     issue_number: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = Field(
         default=None, exclude_if=lambda value: value is None)
-    category: Literal["all", "open", "queued", "active", "review", "attention", "split", "waiting", "finished", "unknown"] = "all"
+    category: Literal["all", "open", "queued", "active", "review", "attention", "split", "waiting", "deferred", "finished", "unknown"] = "all"
     sort: Literal["updated", "status", "priority"] = Field(default="updated", exclude_if=lambda value: value == "updated")
 
 
@@ -46,6 +46,7 @@ class FactoryCounts(FactoryModel):
     attention: int = 0
     split: int = Field(default=0, exclude_if=lambda value: value == 0)
     waiting: int = Field(default=0, exclude_if=lambda value: value == 0)
+    deferred: int = Field(default=0, exclude_if=lambda value: value == 0)
     finished: int = 0
     unknown: int = 0
 

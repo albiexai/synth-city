@@ -31,7 +31,7 @@ test('@active a frozen campaign shows the Supervisor’s checked pace summary at
       title: 'The queue shaped this campaign',
       figures: [{ path: 'flow.queued.median_seconds', value, unit: 'minutes' }],
       reading: 'The **recorded queue** had partial coverage.',
-      links: ['#campaign-flow'],
+      links: ['#campaign-flow', '#campaign-friction', '#campaign-ci', '#agents-views'],
     }] },
   })
   const refused = await submit('9.00')
@@ -50,7 +50,27 @@ test('@active a frozen campaign shows the Supervisor’s checked pace summary at
   await expect(card.locator('strong')).toHaveText('recorded queue')
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
 
+  const tabs = page.getByRole('navigation', { name: 'Campaign sections' })
+  await card.getByRole('link', { name: 'Agents’ views' }).click()
+  await expect(page).toHaveURL(/[?]tab=lessons#agents-views$/)
+  await expect(tabs.getByRole('link', { name: /^Lessons/ })).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('region', { name: "Agents' views" })).toBeVisible()
+  await page.goBack()
+
   await card.getByRole('link', { name: 'Pinned to snapshot version 1' }).click()
-  await expect(page.getByRole('heading', { name: 'Pinned campaign snapshot' })).toBeVisible()
+  const pin = page.getByRole('heading', { name: 'Pinned campaign snapshot' })
+  await expect(pin).toBeVisible()
   await expect(card).toContainText('The queue shaped this campaign')
+  await card.getByRole('link', { name: 'Flow' }).click()
+  await expect(page).toHaveURL(/[?]version=\d+&tab=analysis#campaign-flow$/)
+  await expect(tabs.getByRole('link', { name: /^Analysis/ })).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('region', { name: 'Flow' })).toBeVisible()
+  await expect(pin).toBeVisible()
+  await page.goBack()
+
+  await card.getByRole('link', { name: 'CI', exact: true }).click()
+  await expect(page).toHaveURL(/[?]version=\d+&tab=quality#campaign-ci$/)
+  await expect(tabs.getByRole('link', { name: /^Quality/ })).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('region', { name: 'CI', exact: true })).toBeVisible()
+  await expect(pin).toBeVisible()
 })

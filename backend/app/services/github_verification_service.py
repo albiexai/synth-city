@@ -36,6 +36,7 @@ from app.services.accepted_source_imports import matching_imported_paths, source
 from app.services.github_approval_service import (
     GithubApprovalError,
     IMPLEMENTATION_COMPLETION_ACTIONS,
+    continuation_reasons,
     github_approval_service,
 )
 from app.services.github_client import (
@@ -412,13 +413,14 @@ class GithubVerificationService:
             revision.expected_lease_token_hash,
         ):
             raise ContinuationCompletionError("workspace_lease_changed")
-        if item.pr_number is None:
+        pr_number = item.pr_number
+        if pr_number is None:
             raise ContinuationCompletionError("continuation_pr_required")
         token = await github_approval_service.github_read_token(scope)
         pull = await client.get_pull(
             scope.repo_owner,
             scope.repo_name,
-            item.pr_number,
+            pr_number,
             token=token,
         )
         head = pull.get("head")
@@ -494,7 +496,7 @@ class GithubVerificationService:
                 GithubWorkItem.dispatch_nonce == dispatch_nonce,
                 GithubWorkItem.owner_slot_id == authenticated_owner_slot_id,
                 GithubWorkItem.active_scope_revision == revision.revision,
-                GithubWorkItem.pr_number.is_not(None),
+                GithubWorkItem.pr_number == pr_number,
                 *import_conditions,
                 exists(
                     select(GithubWorkspace.id).where(
@@ -1184,6 +1186,13 @@ class GithubVerificationService:
     ) -> None:
         pr_number = self._pull_number(pull)
         head_sha = self._head_sha(pull)
+        awaiting_amendment_completion = False
+        if (verdict == "open" and item.issue_type != "design" and item.pr_number in (None, pr_number)
+                and item.dispatch_status == "dispatched" and item.ack_received_at is not None):
+            revision = await self._active_scope_revision(db, item)
+            awaiting_amendment_completion = (revision is not None and revision.status == "active"
+                and revision.phase == "implementation" and revision.origin_kind == "scope_amendment"
+                and revision.owner_slot_id == item.owner_slot_id)
         if (
             item.pr_number != pr_number
             or item.verification_head_sha != head_sha
@@ -1217,7 +1226,7 @@ class GithubVerificationService:
                     "pr_number": pr_number,
                 },
             )
-        else:
+        elif not awaiting_amendment_completion:
             item.dispatch_status = "verifying"
             item.status_note = None
         item.updated_at = datetime.utcnow()
@@ -2075,6 +2084,8 @@ class GithubVerificationService:
         head = self._head_sha(pull)
         if not isinstance(head, str) or not head:
             return
+        if await self._escalate_settled_base_conflict(db, scope, item, client, revision, pull):
+            return
         # A superseded revision (#972) is promoted on the exact-head acceptance alone: it records no submitted head to
         # compare with, and it grants no authority of its own. Its row must stay exactly as it was read.
         superseded = revision.status == "superseded"
@@ -2155,6 +2166,50 @@ class GithubVerificationService:
             await self._notify_code_pr_ready_for_review(db, item)
         await db.commit()
         await self._process_review_item(db, scope, item, client, pull=fresh, superseded_ok=superseded)
+
+    @staticmethod
+    def _has_base_conflict(pull: dict) -> bool:
+        return pull.get("mergeable") is False and pull.get("mergeable_state") == "dirty"
+
+    async def _escalate_settled_base_conflict(
+        self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, client: GithubClient,
+        revision: GithubAttemptScopeRevision, pull: dict,
+    ) -> bool:
+        """Offer a bounded recovery from a confirmed conflict on the completed head."""
+        reason = "integration_update_conflict"
+        head = self._head_sha(pull)
+        if (not self._has_base_conflict(pull) or revision.status != "completed"
+                or not head or head != revision.submitted_head_sha
+                or not scope.continuation_enabled or reason not in continuation_reasons(scope)
+                or not await github_approval_service.amendment_count_limits_reached(db, item, scope)):
+            return False
+        context = (
+            {name: getattr(item, name) for name in _SETTLEMENT_ITEM_IDENTITY},
+            {name: getattr(scope, name) for name in _SETTLEMENT_SCOPE_IDENTITY},
+            {column.name: getattr(revision, column.name) for column in revision.__table__.columns},
+        )
+        try:
+            attempt, owner, _, _ = await github_approval_service.healthy_scope_context(db, item, scope)
+            if owner.id != revision.owner_member_id or owner.team_slot_id != revision.owner_slot_id:
+                return True
+            fresh = await client.get_pull(scope.repo_owner, scope.repo_name, int(item.pr_number))
+            if (self._classify_pull(fresh) != "open" or self._head_sha(fresh) != head
+                    or not self._has_base_conflict(fresh)):
+                return True
+            await self._verify_settled_pull(scope, item, client, fresh)
+            await github_approval_service.claim_healthy_scope_context(db, attempt)
+        except GithubApprovalError:
+            return True
+        await self._fence_settled_context(db, scope, item, revision, context)
+        await db.refresh(scope, with_for_update=True)
+        if (not scope.continuation_enabled or reason not in continuation_reasons(scope)
+                or not await github_approval_service.amendment_count_limits_reached(db, item, scope)):
+            await db.rollback()
+            return True
+        await github_dispatch_service.escalate_without_notification(db, item, "integration_update_conflict",
+            "The settled PR conflicts with its base and the amendment limit is reached. Request a bounded "
+            "integration continuation within the approved paths, then obtain fresh exact-head review.")
+        return True
 
     async def _fence_settled_context(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem,
@@ -3206,11 +3261,14 @@ class GithubVerificationService:
         current_head = self._head_sha(pull)
         settled_snapshot = settled_began["row"] if settled_began is not None else None
         if (current_head and settled_snapshot and settled_snapshot["status"] == "completed"
-                and settled_snapshot["submitted_head_sha"] != current_head):
+                and (settled_snapshot["submitted_head_sha"] != current_head or self._has_base_conflict(pull))):
             settled = await self._settled_revision(db, item)
             if settled is not None:
-                await self._promote_settled_revision(db, scope, item, client, settled, pull)
-                return
+                if settled_snapshot["submitted_head_sha"] != current_head:
+                    await self._promote_settled_revision(db, scope, item, client, settled, pull)
+                    return
+                if await self._escalate_settled_base_conflict(db, scope, item, client, settled, pull):
+                    return
         if not await self._clear_stale_ci_signal(db, scope, item, current_head):
             return
         if item.issue_type == "code" and scope.merge_policy == "human":

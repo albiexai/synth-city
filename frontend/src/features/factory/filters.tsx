@@ -3,6 +3,7 @@ import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { categories, harnesses } from "./filterHelpers";
 import { useFactoryFilters, type FilterOption } from "./filterOptions";
+import { WORK_FILTER_CHANGE } from "./rememberedWorkFilters";
 
 const select = "h-9 rounded-md border bg-background px-2";
 
@@ -118,7 +119,7 @@ export function FactoryFilters({
     next.delete("cursor");
     if (value) next.set(name, value);
     else next.delete(name);
-    setParams(next);
+    setParams(next, { state: WORK_FILTER_CHANGE });
   };
   const active = ["team_id", "scope_id", "provider"].some((key) =>
     raw.has(key),
@@ -160,6 +161,7 @@ export function FactoryFilters({
           <Link
             className={buttonVariants({ variant: "outline" })}
             to={{ pathname: location.pathname }}
+            state={WORK_FILTER_CHANGE}
           >
             Reset filters
           </Link>

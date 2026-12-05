@@ -141,16 +141,16 @@ function recordingNote(snapshot: CampaignSnapshot): string | null {
 }
 
 /** One tab's sections. The other tabs stay mounted and hidden, so a disclosure, a selection or an open dialog keeps its
- * state when you change tab. ``all`` (a pinned snapshot) shows every panel. */
-const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab | "all"; children: ReactNode }) => (
-  <div className={show === "all" || show === name ? "flex min-w-0 flex-col gap-6" : "hidden"} data-tab={name}>{children}</div>
+ * state when you change tab. A pinned snapshot has the same tabs (#1992). */
+const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab; children: ReactNode }) => (
+  <div className={show === name ? "flex min-w-0 flex-col gap-6" : "hidden"} data-tab={name}>{children}</div>
 );
 
-function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, version, ciPage, tab = "all", asks, atTop, pace }: {
+function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, version, ciPage, tab, asks, atTop, pace }: {
   snapshot: CampaignSnapshot; diagnosis: ReactNode; lessons?: ReactNode; repositoryView?: boolean; teamId?: number;
   version?: number | null; // the snapshot version: 1 is the freeze, a later one a Director's recomputation (#1889)
   ciPage?: string; // where the per-check CI detail is (#1571 part 4); none for a pinned snapshot
-  tab?: CampaignTab | "all"; asks?: ReactNode;
+  tab: CampaignTab; asks?: ReactNode;
   atTop?: ReactNode; // the Finish prompt and the finishing status: the first section of Overview (#1571 section table)
   pace?: ReactNode;
 }) {
@@ -167,7 +167,7 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
         {atTop}
         <CoverageLine snapshot={snapshot} note={recordingNote(snapshot)} />
         {pace}
-        <CampaignTiles snapshot={snapshot} teamWide={repositoryView} hideTitle={tab !== "all"} />
+        <CampaignTiles snapshot={snapshot} teamWide={repositoryView} hideTitle />
         <CampaignSize size={snapshot.size} atLimitSeconds={snapshot.flow?.queued?.split?.at_limit_seconds} />
       </Panel>
       <Panel name="analysis" show={tab}>
@@ -179,14 +179,18 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
         <CampaignFlow snapshot={snapshot} teamId={teamId} />
         {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
       </Panel>
-      <Panel name="details" show={tab}>
-        {lessons}
-        {!repositoryView && <CampaignDesignReviews reviews={snapshot.design_reviews} notes={snapshot.design_review_notes} />}
+      {/* #1992: what the checks and reviews recorded. */}
+      <Panel name="quality" show={tab}>
         <CampaignCI ci={snapshot.ci} detail={ciPage} />
         {/* A pinned snapshot has no page of its own: its recorded detail follows the summary, from the pinned snapshot. */}
         {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline team={teamId ?? null} version={version ?? null} reviews={snapshot.reviews ?? null} />}
         <CampaignFriction friction={snapshot.friction} />
+        {!repositoryView && <CampaignDesignReviews reviews={snapshot.design_reviews} notes={snapshot.design_review_notes} />}
+      </Panel>
+      {/* #1992: what the team and the Director concluded (the one list of the agents' views), then what changed. */}
+      <Panel name="lessons" show={tab}>
         {asks}
+        {lessons}
       </Panel>
     </div>
   );
@@ -235,6 +239,8 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
     );
   }
   if (!data) return <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>;
+  // The frozen lessons are campaign-wide: a frozen whole-campaign page shows them, a repository view does not.
+  const frozenLessons = data.source === "frozen" && data.scope?.kind !== "repository";
   // The Finish prompt and the finishing status, under the same campaign, repository and Director guards as before.
   const finishing = (
     <>
@@ -267,12 +273,13 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
         </p>
       ) : (
         <>
-          <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"} />
+          <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"}
+            asks={Array.isArray(around.asks?.state.data) ? (around.asks.state.data as CampaignAsk[]) : undefined} />
           <SnapshotSections tab={tab} atTop={finishing} pace={around.pace} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id} version={data.snapshot_version}
             asks={around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
-            verifiers={around.ask?.verifiers} />}
+            verifiers={around.ask?.verifiers} frozen={frozenLessons ? data.snapshot.lessons?.views ?? [] : []} />}
             ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}
-            lessons={data.source === "frozen" && data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />}
+            lessons={frozenLessons && <CampaignLessons lessons={data.snapshot.lessons} listed={Boolean(around.asks)} />}
             diagnosis={data.source === "frozen" ? null
               : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
                   repository={data.scope?.kind === "repository" ? data.scope.repository : null}
@@ -298,6 +305,9 @@ const PIN_ERRORS = {
 const positiveId = /^[1-9]\d{0,18}$/;
 
 function PinnedCampaignPage({ campaignId, version }: { campaignId: string; version: string | null }) {
+  // #1992: a pinned snapshot has the same tabs. A tab link keeps ?version, so the pin stays while you switch.
+  const [tabParams] = useSearchParams();
+  const tab = tabFromValue(tabParams.get("tab"));
   const [read, setRead] = useState<PinnedSnapshot | keyof typeof PIN_ERRORS | null>(null);
   const [attempt, setAttempt] = useState(0);
   const valid = positiveId.test(campaignId) && version !== null;
@@ -345,11 +355,14 @@ function PinnedCampaignPage({ campaignId, version }: { campaignId: string; versi
             }}>Retry</Button>}
           </div>
         ) : (
-          <SnapshotSections snapshot={current.snapshot} version={current.snapshot_version}
-            pace={<CampaignPaceSummary campaignId={current.snapshot.campaign_id} data={pace.data} failed={Boolean(pace.error)}
-              pinnedVersion={current.snapshot_version_id} onRefresh={() => void pace.refresh()} />}
-            diagnosis={<Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />}
-            lessons={current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />} />
+          <>
+            <CampaignTabs tab={tab} snapshot={current.snapshot} />
+            <SnapshotSections tab={tab} snapshot={current.snapshot} version={current.snapshot_version}
+              pace={<CampaignPaceSummary campaignId={current.snapshot.campaign_id} data={pace.data} failed={Boolean(pace.error)}
+                pinnedVersion={current.snapshot_version_id} onRefresh={() => void pace.refresh()} />}
+              diagnosis={<Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />}
+              lessons={current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />} />
+          </>
         )}
     </section>
   );

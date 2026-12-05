@@ -402,7 +402,7 @@ def filters(
 
 def work_filters(
     selected: wire.FactoryFilters = Depends(filters),
-    category: str = Query("all", pattern="^(all|open|queued|active|review|attention|split|waiting|finished|unknown)$"),
+    category: str = Query("all", pattern="^(all|open|queued|active|review|attention|split|waiting|deferred|finished|unknown)$"),
     owner_slot_id: int | None = Query(None, ge=1, le=2**63 - 1),
     issue_number: int | None = Query(None, ge=1, le=2**63 - 1),
     sort: str = Query("updated", pattern="^(updated|status|priority)$"),

@@ -607,13 +607,18 @@ class GithubApprovalService:
                 GithubAttemptScopeRevision.work_item_id == item.id,
                 GithubAttemptScopeRevision.dispatch_nonce == item.dispatch_nonce,
                 GithubAttemptScopeRevision.revision == item.active_scope_revision))
-            if (not previous or previous.owner_slot_id != owner.team_slot_id
-                    or previous.owner_member_id != owner.id or previous.phase != "implementation"
+            if (not previous or previous.phase != "implementation"
                     or previous.status not in {"active", "completed", "superseded"}):
+                raise GithubApprovalError("amendment_prior_revision_unsettled")
+            same_owner = previous.owner_slot_id == owner.team_slot_id and previous.owner_member_id == owner.id
+            accepted_handoff = (item.handoff_state == "accepted" and item.routing_method == "reassigned"
+                and previous.status == "superseded" and previous.owner_slot_id != owner.team_slot_id)
+            if not (same_owner or accepted_handoff):
                 raise GithubApprovalError("amendment_prior_revision_unsettled")
             approved = await db.get(GithubApprovalRequest, previous.approval_request_id)
             if (not approved or approved.status != "approved" or approved.scope_revision_id != previous.id
-                    or approved.owner_member_id != owner.id or approved.leader_member_id != leader.id):
+                    or approved.work_item_id != item.id or approved.dispatch_nonce != item.dispatch_nonce
+                    or approved.owner_member_id != previous.owner_member_id or approved.leader_member_id != leader.id):
                 raise GithubApprovalError("amendment_baseline_unverifiable")
             paths = previous.allowed_paths
         else:
@@ -693,6 +698,17 @@ class GithubApprovalService:
             if await github_workspace_service.attest_head(workspace, item.dispatch_head_ref) != (head, tree):
                 raise GithubApprovalError("amendment_head_changed")
         return head, tree
+
+    async def amendment_count_limits_reached(self, db, item, scope):
+        approved_count, request_count = (await db.execute(select(
+            func.count(GithubAttemptScopeRevision.approved_at), func.count(),
+        ).where(
+            GithubAttemptScopeRevision.work_item_id == item.id,
+            GithubAttemptScopeRevision.dispatch_nonce == item.dispatch_nonce,
+            GithubAttemptScopeRevision.origin_kind == "scope_amendment",
+        ))).one()
+        return (approved_count >= scope.max_scope_amendments
+                or request_count >= scope.max_scope_amendment_requests)
 
     async def create_scope_amendment_request(self, db, item, scope, **proposal):
         """Create an explicit healthy amendment using normalized revision transport."""
@@ -1094,6 +1110,31 @@ class GithubApprovalService:
         canonical_prohibitions = normalized.prohibitions
         canonical_fallbacks = normalized.fallbacks
 
+        conflict_baseline = None
+        conflict_guards = []
+        if item.escalation_reason == "integration_update_conflict":
+            if phase != "implementation":
+                raise GithubApprovalError("continuation_phase_invalid", status_code=400)
+            conflict_baseline = await db.scalar(select(GithubAttemptScopeRevision).where(
+                GithubAttemptScopeRevision.work_item_id == item.id,
+                GithubAttemptScopeRevision.dispatch_nonce == dispatch_nonce,
+                GithubAttemptScopeRevision.revision == item.active_scope_revision,
+                GithubAttemptScopeRevision.phase == "implementation",
+                GithubAttemptScopeRevision.status == "completed",
+                GithubAttemptScopeRevision.completed_at.is_not(None),
+            ))
+            if not conflict_baseline or not conflict_baseline.submitted_head_sha:
+                raise GithubApprovalError("amendment_baseline_unverifiable")
+            if not all(self.path_is_allowed(path, conflict_baseline.allowed_paths) for path in canonical_paths):
+                raise GithubApprovalError("allowed_paths_invalid", status_code=400)
+            conflict_guards = [GithubWorkItem.active_scope_revision == conflict_baseline.revision,
+                exists(select(GithubAttemptScopeRevision.id).where(
+                    GithubAttemptScopeRevision.id == conflict_baseline.id,
+                    GithubAttemptScopeRevision.status == "completed",
+                    GithubAttemptScopeRevision.submitted_head_sha == conflict_baseline.submitted_head_sha,
+                    GithubAttemptScopeRevision.allowed_paths == conflict_baseline.allowed_paths,
+                ))]
+
         revision_count, failed_head_count = await self.continuation_budget_usage(
             db,
             item.id,
@@ -1118,6 +1159,8 @@ class GithubApprovalService:
             raise GithubApprovalError("continuation_pr_not_open")
         head = pull.get("head")
         head_sha = head.get("sha") if isinstance(head, dict) else None
+        if conflict_baseline is not None and head_sha != conflict_baseline.submitted_head_sha:
+            raise GithubApprovalError("stale_continuation_context")
         snapshot = await github_client.get_commit_snapshot(
             scope.repo_owner,
             scope.repo_name,
@@ -1243,6 +1286,7 @@ class GithubApprovalService:
                 GithubWorkItem.escalation_reason == item.escalation_reason,
                 policy_matches,
                 lease_exists,
+                *conflict_guards,
             )
             .values(updated_at=GithubWorkItem.updated_at)
             .execution_options(synchronize_session=False)
