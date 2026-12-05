@@ -61,7 +61,7 @@ The items are planned as **one PR each, under 1,500 changed lines**, following t
 
 | Part | Items (planned sizes) | Ready when |
 |---|---|---|
-| Installation health | 6 items, IH-1 to IH-4, IH-5a and IH-5b (§0 and §0.1 of `2026-11-24-installation-v45-design.md`) | IH-1 at launch; IH-2 after IH-1; IH-3 and IH-4 after IH-2; IH-5a after S1-d; IH-5b after step 2's flows-and-allowlist item. Step 2's reads item comes after IH-3. |
+| Installation health | 7 items: IH-1, IH-2a, IH-2b, IH-3, IH-4, IH-5a, IH-5b (plan `docs/superpowers/plans/2026-12-05-installation-health.md`) | IH-1 at launch; IH-2a and IH-2b after IH-1; IH-3 after both; IH-4 after IH-3; IH-5a after S1-d; IH-5b after step 2's flows-and-allowlist item. Step 2's reads item comes after IH-3. |
 | Step 1 | about 4 items, from the 9-task plan: **S1-a** route-authority table, lockstep test and baseline (no behaviour change); **S1-b** schema, migration, bootstrap and the resolver; **S1-c** target-to-team resolution and the guards on the resolver; **S1-d** the users and Directors API, audit user, terminal and bridge authority, upgrade proof and docs | S1-a at launch. Then in order: S1-b → S1-c → S1-d. |
 | Step 2 | about 3 items: sessions and the resolver's session source; the browser OAuth and device flows with the allowlist; reads behind sign-in with the route enumeration test | Each after S1-b, the resolver. Reads behind sign-in also need S1-c. |
 | Step 3, web | about 2 items: Directors on the team pages; enabling actions by role | After S1-d, the API. Enabling by role also needs step 2's sessions item. |
