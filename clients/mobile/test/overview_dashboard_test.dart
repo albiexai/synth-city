@@ -297,6 +297,9 @@ void main() {
     final controller = _controller(t, wire);
     await _open(t, controller);
     expect(find.text('Reading overview'), findsOneWidget);
+    expect(find.semantics.byLabel('Reading overview'), findsOne);
+    // A long first read must not leave the UI animating or invent a count.
+    await t.pumpAndSettle();
     expect(_tile('total'), findsNothing);
     await controller.refresh();
     await t.pump();

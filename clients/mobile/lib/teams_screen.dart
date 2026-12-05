@@ -1,10 +1,11 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
 import 'factory_client.dart';
 import 'navigation_controls.dart';
+import 'read_components.dart';
+import 'read_scaffold.dart';
+import 'relative_time.dart';
 import 'visible_refresh.dart';
 
 /// A null route result cancels; a selection with no team clears the filter.
@@ -39,7 +40,7 @@ class TeamsScreen extends StatelessWidget {
         context,
         (_) => _TeamReadPage<TeamSummary>(
           title: 'Supervisor',
-          refreshLabel: 'Refresh team summary',
+          resource: 'team summary',
           refreshKey: 'team-detail-refresh',
           listKey: 'team-detail',
           unavailable: 'Team summary unavailable',
@@ -48,7 +49,7 @@ class TeamsScreen extends StatelessWidget {
           origin: origin,
           read: () => client.teamSummary(origin, team.id),
           heading: _TeamHeading(team),
-          content: (value) => SliverToBoxAdapter(
+          content: (value, _) => SliverToBoxAdapter(
             child: value == null
                 ? null
                 : _SupervisorDetails(observation: value.supervisor),
@@ -62,7 +63,7 @@ class TeamsScreen extends StatelessWidget {
   Widget build(BuildContext context) => _TeamReadPage<List<TeamPreset>>(
     key: ValueKey((client, origin, pickTeam)),
     title: pickTeam ? 'Filter by team' : 'Teams',
-    refreshLabel: 'Refresh teams',
+    resource: 'teams',
     refreshKey: 'teams-refresh',
     listKey: 'teams-roster',
     unavailable: 'Team roster unavailable',
@@ -70,43 +71,38 @@ class TeamsScreen extends StatelessWidget {
     client: client,
     origin: origin,
     read: () => client.teams(origin),
-    content: (teams) => SliverMainAxisGroup(
+    content: (teams, refresh) => SliverMainAxisGroup(
       slivers: [
         if (pickTeam)
           SliverToBoxAdapter(
-            child: ListTile(
-              key: const ValueKey('team-all'),
-              title: const Text('All teams'),
+            child: _TeamRow(
+              rowKey: const ValueKey('team-all'),
+              title: 'All teams',
               selected: selectedTeamId == null,
-              selectedTileColor: BlueHourRoles.of(context).accent,
-              selectedColor: BlueHourRoles.of(context).onAccent,
-              trailing: selectedTeamId == null ? const Icon(Icons.check) : null,
               onTap: () => Navigator.pop(context, const TeamSelection(null)),
             ),
           ),
         if (teams != null && teams.isEmpty)
-          const SliverToBoxAdapter(
-            child: _Inset(child: Text('No saved teams')),
+          SliverToBoxAdapter(
+            child: ReadNotice(
+              icon: Icons.groups_outlined,
+              title: 'No saved teams',
+              message: 'No team presets were found on this controller.',
+              action: refresh == null ? null : 'Refresh',
+              onAction: refresh,
+            ),
           ),
         if (teams != null)
           SliverList.builder(
             itemCount: teams.length,
             itemBuilder: (context, index) {
               final team = teams[index];
-              final selected = pickTeam && selectedTeamId == team.id;
-              return ListTile(
-                key: ValueKey('team-${team.id}'),
-                contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-                title: Text(team.name),
-                subtitle: Text('Team #${team.id}'),
-                selected: selected,
-                selectedTileColor: BlueHourRoles.of(context).accent,
-                selectedColor: BlueHourRoles.of(context).onAccent,
-                trailing: !pickTeam
-                    ? const Icon(Icons.chevron_right)
-                    : selected
-                    ? const Icon(Icons.check)
-                    : null,
+              return _TeamRow(
+                rowKey: ValueKey('team-${team.id}'),
+                title: team.name,
+                detail: 'Team #${team.id}',
+                selected: pickTeam && selectedTeamId == team.id,
+                opensDetail: !pickTeam,
                 onTap: () => _select(context, team),
               );
             },
@@ -116,6 +112,70 @@ class TeamsScreen extends StatelessWidget {
   );
 }
 
+class _TeamRow extends StatelessWidget {
+  const _TeamRow({
+    required this.rowKey,
+    required this.title,
+    this.detail,
+    required this.selected,
+    this.opensDetail = false,
+    required this.onTap,
+  });
+
+  final Key rowKey;
+  final String title;
+  final String? detail;
+  final bool selected, opensDetail;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final selectedInk = selected ? BlueHourRoles.of(context).onAccent : null;
+    final supportingInk = selectedInk ?? theme.colorScheme.onSurfaceVariant;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: ReadCard(
+        key: rowKey,
+        selected: selected,
+        onTap: onTap,
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: theme.textTheme.titleMedium!.copyWith(
+                      color: selectedInk,
+                    ),
+                  ),
+                  if (detail case final text?)
+                    Text(
+                      text,
+                      style: theme.textTheme.bodyMedium!.copyWith(
+                        color: supportingInk,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (selected || opensDetail) ...[
+              const SizedBox(width: 8),
+              Icon(
+                selected ? Icons.check : Icons.chevron_right,
+                size: 20,
+                color: supportingInk,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 // Each detail route owns exactly one team's read and last successful value.
 // A popped route cannot deliver a summary to the next selection, while a 401
 // must still reach the origin-scoped sign-in callback after a pop.
@@ -123,7 +183,7 @@ class _TeamReadPage<T extends Object> extends StatefulWidget {
   const _TeamReadPage({
     super.key,
     required this.title,
-    required this.refreshLabel,
+    required this.resource,
     required this.refreshKey,
     required this.listKey,
     required this.unavailable,
@@ -135,12 +195,12 @@ class _TeamReadPage<T extends Object> extends StatefulWidget {
     this.heading,
   });
 
-  final String title, refreshLabel, refreshKey, listKey, unavailable;
+  final String title, resource, refreshKey, listKey, unavailable;
   final VoidCallback onSignInRequired;
   final FactoryClient client;
   final Uri origin;
   final Future<T> Function() read;
-  final Widget Function(T?) content;
+  final Widget Function(T?, VoidCallback?) content;
   final Widget? heading;
 
   @override
@@ -151,16 +211,9 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
   T? value;
   DateTime? lastRead;
   FactoryReadException? failure;
-  Timer? retryTimer;
   bool busy = false;
 
   bool get eligible => failure is! SignInRequired && failure is! UnknownTeam;
-
-  @override
-  void dispose() {
-    retryTimer?.cancel();
-    super.dispose();
-  }
 
   Future<void> refresh() async {
     if (busy || !eligible) return;
@@ -194,104 +247,70 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
   @override
   Widget build(BuildContext context) {
     final error = failure;
-    final remaining = widget.client.retryIn(widget.origin);
-    final limited = remaining > Duration.zero;
-    final current = VisibleRefresh.isCurrentOf(context);
-    if (eligible && current && limited) {
-      // Repaint the toolbar at expiry. Only VisibleRefresh initiates a read.
-      retryTimer ??= Timer(remaining, () => setState(() => retryTimer = null));
-    }
-    final canRefresh = eligible && current && !busy && !limited;
     return VisibleRefresh(
       scope: (widget.client, widget.origin),
       now: widget.client.now,
       retryIn: () => widget.client.retryIn(widget.origin),
       onRefresh: refresh,
       enabled: eligible,
-      child: Builder(
-        builder: (context) => Scaffold(
-          appBar: AppBar(
-            leading: ShellActions.leading(context),
-            title: Text(widget.title),
-            actions: [
-              ReadOverflow(
-                refreshKey: widget.refreshKey,
-                canRefresh: canRefresh,
-              ),
-            ],
-          ),
-          body: error is SignInRequired
-              ? const SizedBox.shrink()
-              : SafeArea(
-                  child: Align(
-                    alignment: Alignment.topCenter,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 640),
-                      child: RefreshIndicator(
-                        onRefresh: () => VisibleRefresh.manual(context),
-                        child: CustomScrollView(
-                          key: ValueKey(widget.listKey),
-                          physics: const AlwaysScrollableScrollPhysics(),
-                          slivers: [
-                            if (widget.heading case final heading?)
-                              SliverToBoxAdapter(child: heading),
-                            if (busy)
-                              SliverToBoxAdapter(
-                                child: LinearProgressIndicator(
-                                  semanticsLabel: widget.refreshLabel,
-                                ),
-                              ),
-                            if (error != null || lastRead != null)
-                              SliverToBoxAdapter(
-                                child: _Inset(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      if (error != null) ...[
-                                        Semantics(
-                                          liveRegion: true,
-                                          child: Text(
-                                            error is UnknownTeam
-                                                ? 'Team no longer available'
-                                                : value == null
-                                                ? widget.unavailable
-                                                : 'Stale · refresh failed',
-                                            style: Theme.of(
-                                              context,
-                                            ).textTheme.titleMedium,
-                                          ),
-                                        ),
-                                        Text(switch (error) {
-                                          UnknownTeam() =>
-                                            'Go back to Teams to choose another team.',
-                                          FactoryRateLimited() when limited =>
-                                            'Rate limited. Try again at ${_localTime(error.retryAt)}.',
-                                          FactoryRateLimited() =>
-                                            'Refresh to try again.',
-                                          _ =>
-                                            'Check the controller connection, then refresh.',
-                                        }),
-                                      ],
-                                      if (lastRead case final time?)
-                                        Text(
-                                          'Last successful read: ${_localTime(time)}',
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            widget.content(value),
-                            const SliverToBoxAdapter(
-                              child: SizedBox(height: 32),
-                            ),
-                          ],
+      child: ReadScaffold(
+        title: widget.title,
+        refreshTooltip: 'Refresh ${widget.resource}',
+        refreshKey: widget.refreshKey,
+        client: widget.client,
+        origin: widget.origin,
+        canRead: eligible && !busy,
+        body: (context, refresh, rateLimit) {
+          if (error is SignInRequired) return const SizedBox.shrink();
+          return CustomScrollView(
+            key: ValueKey(widget.listKey),
+            physics: const AlwaysScrollableScrollPhysics(),
+            slivers: [
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
+                sliver: SliverMainAxisGroup(
+                  slivers: [
+                    if (widget.heading case final heading?)
+                      SliverToBoxAdapter(child: heading),
+                    if (value == null && error == null)
+                      SliverToBoxAdapter(
+                        child: ReadSkeleton(
+                          label: 'Loading ${widget.resource}',
                         ),
                       ),
-                    ),
-                  ),
+                    if (error != null)
+                      SliverToBoxAdapter(
+                        child: ReadNotice(
+                          icon: error is UnknownTeam
+                              ? Icons.group_off_outlined
+                              : Icons.cloud_off_outlined,
+                          title: error is UnknownTeam
+                              ? 'Team no longer available'
+                              : value == null
+                              ? widget.unavailable
+                              : 'Stale · refresh failed',
+                          message: error is UnknownTeam
+                              ? 'Go back to Teams to choose another team.'
+                              : rateLimit ??
+                                    'Check the controller connection, then refresh.',
+                          action: refresh == null ? null : 'Retry',
+                          onAction: refresh,
+                        ),
+                      ),
+                    if (lastRead case final time?)
+                      SliverToBoxAdapter(
+                        child: RelativeReadTime(
+                          time: time,
+                          clock: widget.client.now,
+                        ),
+                      ),
+                    widget.content(value, error == null ? refresh : null),
+                  ],
                 ),
-        ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -306,23 +325,13 @@ String _localTime(DateTime time) {
       '${pad(minutes.abs() ~/ 60)}:${pad(minutes.abs() % 60)}';
 }
 
-class _Inset extends StatelessWidget {
-  const _Inset({required this.child});
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-    child: child,
-  );
-}
-
 class _TeamHeading extends StatelessWidget {
   const _TeamHeading(this.team);
   final TeamPreset team;
 
   @override
-  Widget build(BuildContext context) => _Inset(
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
     child: Semantics(
       header: true,
       container: true,
@@ -351,28 +360,42 @@ class _SupervisorDetails extends StatelessWidget {
   Widget build(BuildContext context) {
     final o = observation;
     if (o == null) {
-      return const _Inset(child: Text('No Supervisor observation reported'));
+      return const ReadNotice(
+        icon: Icons.info_outline,
+        title: 'No Supervisor observation reported',
+        message: 'The controller did not report this team’s Supervisor state.',
+      );
     }
-    final status = switch (o.status) {
-      'none' => 'No Supervisor bound',
-      'healthy' => 'Check-in: Healthy',
-      'late' => 'Check-in: Late',
-      'absent' when o.checkedAt == null => 'No check-in recorded',
-      'absent' when o.nextCheckAt == null => 'No next check-in reported',
-      'absent' => 'Missed check-in',
-      _ => 'Unknown Supervisor state',
-    };
-    final theme = Theme.of(context);
-    final roles = BlueHourRoles.of(context);
-    final (fill, ink) = switch (o.status) {
-      'healthy' => (roles.success, roles.onSuccess),
-      'late' || 'absent' => (roles.warning, roles.onWarning),
-      _ => (
-        theme.colorScheme.surfaceContainerHighest,
-        theme.colorScheme.onSurfaceVariant,
+    final (status, icon, tone) = switch (o.status) {
+      'none' => (
+        'No Supervisor bound',
+        Icons.person_off_outlined,
+        ChipTone.quiet,
       ),
+      'healthy' => (
+        'Check-in: Healthy',
+        Icons.check_circle_outline,
+        ChipTone.success,
+      ),
+      'late' => ('Check-in: Late', Icons.schedule_outlined, ChipTone.warning),
+      'absent' when o.checkedAt == null => (
+        'No check-in recorded',
+        Icons.event_note_outlined,
+        ChipTone.warning,
+      ),
+      'absent' when o.nextCheckAt == null => (
+        'No next check-in reported',
+        Icons.event_outlined,
+        ChipTone.warning,
+      ),
+      'absent' => (
+        'Missed check-in',
+        Icons.warning_amber_outlined,
+        ChipTone.warning,
+      ),
+      _ => ('Unknown Supervisor state', Icons.help_outline, ChipTone.quiet),
     };
-    return _Inset(
+    return ReadCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -388,16 +411,8 @@ class _SupervisorDetails extends StatelessWidget {
                   'Supervisor health',
                   style: Theme.of(context).textTheme.labelLarge,
                 ),
-                Badge(
-                  backgroundColor: fill,
-                  textColor: ink,
-                  textStyle: theme.textTheme.titleMedium,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2,
-                  ),
-                  label: Text(status),
-                ),
+                const SizedBox(height: 6),
+                StatusChip(label: status, icon: icon, tone: tone),
                 if (o.overdue) const Text('Supervisor check-in overdue'),
               ],
             ),

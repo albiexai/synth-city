@@ -3,7 +3,10 @@ import 'package:flutter/material.dart';
 import 'blue_hour.dart';
 import 'campaign_list_controller.dart';
 import 'factory_client.dart';
+import 'navigation_controls.dart';
+import 'read_components.dart';
 import 'read_scaffold.dart';
+import 'relative_time.dart';
 import 'visible_refresh.dart';
 
 class CampaignsScreen extends StatefulWidget {
@@ -65,55 +68,76 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
   );
 
   Widget _list(BuildContext context, VoidCallback? refresh, String? rateLimit) {
-    if (campaigns.signInRequired) return const Text('Sign-in required');
     final lastRead = campaigns.lastRead;
     final failed = campaigns.failed;
+    final unavailable =
+        failed == CampaignRead.firstPage ||
+        (lastRead == null && rateLimit != null);
+    final empty = campaigns.items.isEmpty && !campaigns.hasMore;
     final type = Theme.of(context).textTheme;
     return CustomScrollView(
       key: const ValueKey('campaigns-list'),
       physics: const AlwaysScrollableScrollPhysics(),
       slivers: [
         SliverPadding(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 10),
           sliver: SliverToBoxAdapter(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (campaigns.pending == CampaignRead.firstPage ||
-                    (lastRead == null && failed == null && rateLimit == null))
-                  const LinearProgressIndicator(
-                    semanticsLabel: 'Reading campaigns',
-                  ),
-                if (failed == CampaignRead.firstPage)
-                  Semantics(
-                    liveRegion: true,
-                    child: Text(
-                      lastRead == null
-                          ? 'Campaigns unavailable'
-                          : 'Stale · refresh failed',
-                      style: type.titleMedium,
-                    ),
-                  ),
-                if (rateLimit != null)
+                if (campaigns.signInRequired)
+                  ReadNotice(
+                    icon: Icons.lock_outline,
+                    title: 'Sign-in required',
+                    message:
+                        'This controller requires sign-in to read campaigns.',
+                    action: 'Change controller',
+                    onAction: ShellActions.of(context)?.changeController,
+                  )
+                else if (unavailable)
+                  ReadNotice(
+                    icon: lastRead == null
+                        ? Icons.cloud_off_outlined
+                        : Icons.history,
+                    title: lastRead == null
+                        ? 'Controller unavailable'
+                        : 'Stale · refresh failed',
+                    message:
+                        rateLimit ??
+                        (lastRead == null
+                            ? 'Check the controller address and connection.'
+                            : 'Showing the last successful read.'),
+                    action: rateLimit == null ? 'Retry' : null,
+                    onAction: refresh,
+                  )
+                else if (rateLimit != null)
                   Text(rateLimit)
-                else if (failed == CampaignRead.firstPage)
-                  Text(
-                    lastRead == null
-                        ? 'Check the controller connection, then refresh.'
-                        : 'Showing the last successful read.',
-                  ),
+                else if (lastRead == null)
+                  const ReadSkeleton(label: 'Reading campaigns'),
                 if (lastRead != null) ...[
-                  Text(
-                    'Last successful read: ${localStamp(lastRead)} (local)',
-                    style: type.bodySmall,
+                  Wrap(
+                    spacing: 16,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (!empty)
+                        Text(
+                          '${campaigns.items.length} loaded · ${campaigns.total} ${campaigns.total == 1 ? 'campaign' : 'campaigns'}',
+                          style: type.labelLarge,
+                        ),
+                      RelativeReadTime(
+                        time: lastRead,
+                        clock: widget.client.now,
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 8),
-                  if (campaigns.items.isEmpty && !campaigns.hasMore)
-                    const Text('No campaigns')
-                  else
-                    Text(
-                      '${campaigns.items.length} loaded · ${campaigns.total} campaigns',
-                      style: type.labelLarge,
+                  if (empty && !unavailable)
+                    ReadNotice(
+                      icon: Icons.flag_outlined,
+                      title: 'No campaigns',
+                      message:
+                          'The controller has no active or finished campaigns.',
+                      action: rateLimit == null ? 'Refresh' : null,
+                      onAction: refresh,
                     ),
                 ],
               ],
@@ -121,8 +145,9 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
           ),
         ),
         SliverPadding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          sliver: SliverList.builder(
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          sliver: SliverList.separated(
+            separatorBuilder: (_, _) => const SizedBox(height: 10),
             itemCount: campaigns.items.length,
             itemBuilder: (_, i) {
               final campaign = campaigns.items[i];
@@ -137,34 +162,41 @@ class _CampaignsScreenState extends State<CampaignsScreen> {
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
             sliver: SliverToBoxAdapter(
-              child: Column(
-                children: [
-                  if (failed == CampaignRead.nextPage)
-                    const Text('Could not load the next page.'),
-                  if (campaigns.pending == CampaignRead.nextPage)
-                    const LinearProgressIndicator(
-                      semanticsLabel: 'Reading next page',
-                    ),
-                  OutlinedButton(
-                    onPressed: refresh == null
-                        ? null
-                        : () => VisibleRefresh.manual(
-                            context,
-                            onRefresh: () =>
-                                campaigns.loadMore(isVisible: _isVisible),
-                          ),
-                    child: Text(
-                      failed == CampaignRead.nextPage
-                          ? 'Retry next page'
-                          : 'Load more',
-                    ),
-                  ),
-                ],
-              ),
+              child: _nextPage(context, refresh, rateLimit),
             ),
           ),
         const SliverToBoxAdapter(child: SizedBox(height: 32)),
       ],
+    );
+  }
+
+  Widget _nextPage(
+    BuildContext context,
+    VoidCallback? refresh,
+    String? rateLimit,
+  ) {
+    if (campaigns.pending == CampaignRead.nextPage) {
+      return const ReadSkeleton(label: 'Reading next page');
+    }
+    final load = refresh == null
+        ? null
+        : () => VisibleRefresh.manual(
+            context,
+            onRefresh: () => campaigns.loadMore(isVisible: _isVisible),
+          );
+    if (campaigns.failed == CampaignRead.nextPage) {
+      return ReadNotice(
+        icon: Icons.cloud_off_outlined,
+        title: 'Could not load the next page.',
+        message: 'Previously loaded campaigns are still shown.',
+        action: rateLimit == null ? 'Retry next page' : null,
+        onAction: load,
+      );
+    }
+    return OutlinedButton(
+      style: OutlinedButton.styleFrom(minimumSize: const Size(48, 48)),
+      onPressed: load,
+      child: const Text('Load more'),
     );
   }
 }
@@ -181,56 +213,89 @@ class _CampaignCard extends StatelessWidget {
       color: theme.colorScheme.onSurfaceVariant,
     );
     final status = switch (campaign.status) {
-      CampaignStatus.active => 'Active',
-      CampaignStatus.finishing => 'Finishing',
-      CampaignStatus.finished => 'Finished',
-      CampaignStatus.unknown => 'Unknown',
+      CampaignStatus.active => const StatusChip(
+        label: 'Active',
+        icon: Icons.play_circle_outline,
+        tone: ChipTone.success,
+      ),
+      CampaignStatus.finishing => const StatusChip(
+        label: 'Finishing',
+        icon: Icons.timelapse,
+      ),
+      CampaignStatus.finished => const StatusChip(
+        label: 'Finished',
+        icon: Icons.check_circle_outline,
+        tone: ChipTone.success,
+      ),
+      CampaignStatus.unknown => const StatusChip(
+        label: 'Unknown',
+        icon: Icons.help_outline,
+      ),
     };
     final source = campaign.source;
     final finished = campaign.finishedAt;
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Semantics(
-              header: true,
-              child: Text(
-                campaign.teamName ?? 'Retired team',
-                style: type.titleLarge,
-              ),
+    final local = MaterialLocalizations.of(context);
+    String date(DateTime instant) {
+      final time = instant.toLocal();
+      final clock = local.formatTimeOfDay(
+        TimeOfDay.fromDateTime(time),
+        alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+      );
+      return '${local.formatCompactDate(time)}, $clock';
+    }
+
+    return ReadCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            header: true,
+            child: Text(
+              campaign.selector,
+              semanticsLabel: 'Selector: ${campaign.selector}',
+              style: type.titleMedium?.copyWith(fontFamily: 'monospace'),
             ),
-            Text('Selector: ${campaign.selector}'),
-            Text('Status: $status', style: type.labelLarge),
-            const SizedBox(height: 12),
-            _Progress(merged: campaign.merged, inScope: campaign.inScope),
-            const SizedBox(height: 12),
-            Text(
-              'Started: ${localStamp(campaign.startedAt)} (local)',
-              style: meta,
-            ),
-            if (finished != null)
-              Text('Finished: ${localStamp(finished)} (local)', style: meta)
-            else if (campaign.status == CampaignStatus.finished)
-              Text('Finished: date not reported', style: meta),
-            Text(
-              source == null
-                  ? 'No snapshot yet'
-                  : '${source.kind == 'live' ? 'Live' : 'Frozen'} counts · as of ${localStamp(source.asOf)} (local)',
-              style: meta,
-            ),
-          ],
-        ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 10,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [status, Text(campaign.teamName ?? 'Retired team')],
+          ),
+          const SizedBox(height: 14),
+          _Progress(
+            merged: campaign.merged,
+            inScope: campaign.inScope,
+            hasSource: source != null,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            source == null
+                ? 'No snapshot yet'
+                : 'Counts from a ${source.kind} snapshot · as of ${localStamp(source.asOf)} (local)',
+            style: meta,
+          ),
+          const SizedBox(height: 12),
+          Text('Started: ${date(campaign.startedAt)}', style: meta),
+          if (finished != null)
+            Text('Finished: ${date(finished)}', style: meta)
+          else if (campaign.status == CampaignStatus.finished)
+            Text('Finished: date not reported', style: meta),
+        ],
       ),
     );
   }
 }
 
 class _Progress extends StatelessWidget {
-  const _Progress({required this.merged, required this.inScope});
+  const _Progress({
+    required this.merged,
+    required this.inScope,
+    required this.hasSource,
+  });
   final CampaignMeasure merged, inScope;
+  final bool hasSource;
 
   static const _explanations = {
     'not_read_yet':
@@ -239,13 +304,14 @@ class _Progress extends StatelessWidget {
     'before_recording': 'This campaign predates progress recording.',
   };
 
-  Iterable<Widget> _explainMissing(TextTheme type) sync* {
+  Iterable<Widget> _explanationsFor(TextTheme type) sync* {
     final reasons = <String?>{
-      for (final measure in [merged, inScope])
-        if (measure.value == null) ...[
-          if (measure.reason != null || measure.reasons.isEmpty) measure.reason,
-          ...measure.reasons,
-        ],
+      for (final measure in [merged, inScope]) ...[
+        if (measure.reason != null ||
+            (measure.value == null && measure.reasons.isEmpty))
+          measure.reason,
+        ...measure.reasons,
+      ],
     };
     for (final code in reasons) {
       if (_explanations[code] case final message?) {
@@ -253,7 +319,9 @@ class _Progress extends StatelessWidget {
       }
     }
     if (reasons.any((code) => !_explanations.containsKey(code))) {
-      yield Text('Progress unknown', style: type.titleMedium);
+      if (merged.value == null || inScope.value == null) {
+        yield Text('Progress unknown', style: type.titleMedium);
+      }
       for (final code in reasons) {
         if (code != null && !_explanations.containsKey(code)) {
           yield Text(code, style: type.bodySmall);
@@ -270,20 +338,35 @@ class _Progress extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (done != null && scope != null) ...[
-          Text('$done of $scope merged', style: theme.textTheme.titleMedium),
-          if (scope > 0) ...[
-            const SizedBox(height: 6),
-            ExcludeSemantics(
-              child: LinearProgressIndicator(
-                value: (done / scope).clamp(0, 1).toDouble(),
-                color: BlueHourRoles.of(context).success,
-                backgroundColor: BlueHourRoles.of(context).accent,
-              ),
+        if (done != null && scope != null)
+          Semantics(
+            container: true,
+            excludeSemantics: true,
+            label: 'Campaign progress',
+            value: '$done of $scope merged',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '$done of $scope merged',
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (scope > 0 && hasSource) ...[
+                  const SizedBox(height: 6),
+                  LinearProgressIndicator(
+                    value: (done / scope).clamp(0, 1).toDouble(),
+                    color: BlueHourRoles.of(context).success,
+                    backgroundColor: BlueHourRoles.of(context).accent,
+                  ),
+                ],
+              ],
             ),
-          ],
-        ] else ...[
-          ..._explainMissing(theme.textTheme),
+          ),
+        ..._explanationsFor(theme.textTheme),
+        if (done == null || scope == null) ...[
           if (done != null) Text('Merged: $done'),
           if (scope != null) Text('In scope: $scope'),
         ],

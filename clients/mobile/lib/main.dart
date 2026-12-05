@@ -65,6 +65,17 @@ class _SynthMobileState extends State<SynthMobile> {
     theme: blueHourTheme(Brightness.light),
     darkTheme: blueHourTheme(Brightness.dark),
     themeMode: ThemeMode.system,
+    themeAnimationStyle: MediaQuery.disableAnimationsOf(context)
+        ? AnimationStyle.noAnimation
+        : null,
+    builder: (context, child) => MediaQuery.disableAnimationsOf(context)
+        ? Theme(
+            data: Theme.of(
+              context,
+            ).copyWith(splashFactory: NoSplash.splashFactory),
+            child: child!,
+          )
+        : child!,
     home: _Shell(
       key: ValueKey((origin, denied)),
       controller: controller,

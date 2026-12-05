@@ -62,8 +62,16 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Read-only prototype'), findsOneWidget);
+      expect(
+        find.text(
+          'View work, teams and campaigns without changing controller data.',
+        ),
+        findsOneWidget,
+      );
       await tester.ensureVisible(find.text(origin.origin));
       expect(find.text(origin.origin).hitTestable(), findsOneWidget);
+      await expectLater(tester, meetsGuideline(textContrastGuideline));
+      await tester.ensureVisible(find.byType(CompactLogo));
 
       final logo = tester.widget<Image>(find.byType(Image));
       expect(logo.semanticLabel, 'Albiex Synth City');

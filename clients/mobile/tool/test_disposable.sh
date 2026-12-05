@@ -31,7 +31,7 @@ campaign=$(read_local "$factory/campaigns?status=live&limit=1" | jq -c '.campaig
 if [[ "$campaign" == null ]]; then
   campaign=$(read_local "$factory/campaigns?status=finished&limit=1" | jq -c '.campaigns[0]')
 fi
-campaign=$(jq -c 'if . == null then null else {id,selector,team:.team.name,merged:.merged.value,scope:.in_scope.value,source:.source.kind} end' <<<"$campaign")
+campaign=$(jq -c 'if . == null then null else {id,selector,team:.team.name,merged:.merged.value,scope:.in_scope.value,source:.source.kind,reason:(.merged.reason // .in_scope.reason)} end' <<<"$campaign")
 adb -s "$EMULATOR" reverse tcp:18765 tcp:"$port"
 flutter test integration_test/overview_test.dart -d "$EMULATOR" \
   --dart-define="EXPECTED_COUNTS=$counts" --dart-define="EXPECTED_ITEM=$item" \

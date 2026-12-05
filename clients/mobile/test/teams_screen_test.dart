@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/teams_screen.dart';
 
 import 'overflow_actions.dart';
@@ -157,21 +158,22 @@ void main() {
       final theme = blueHourTheme(brightness);
       await _open(t, wire, theme: theme);
       await _detail(t, 1);
-      final roles = BlueHourRoles.of(t.element(_key('team-detail')));
-      final neutral = theme.colorScheme.surfaceContainerHighest;
-      final onNeutral = theme.colorScheme.onSurfaceVariant;
-      for (final (label, fill, ink) in [
-        ('Check-in: Healthy', roles.success, roles.onSuccess),
-        ('Check-in: Late', roles.warning, roles.onWarning),
-        ('Missed check-in', roles.warning, roles.onWarning),
-        ('Unknown Supervisor state', neutral, onNeutral),
-        ('No Supervisor bound', neutral, onNeutral),
+      for (final (label, icon, tone) in [
+        ('Check-in: Healthy', Icons.check_circle_outline, ChipTone.success),
+        ('Check-in: Late', Icons.schedule_outlined, ChipTone.warning),
+        ('Missed check-in', Icons.warning_amber_outlined, ChipTone.warning),
+        ('Unknown Supervisor state', Icons.help_outline, ChipTone.quiet),
+        ('No Supervisor bound', Icons.person_off_outlined, ChipTone.quiet),
       ]) {
         if (label != 'Check-in: Healthy') {
           await refreshVisible(t);
         }
-        final badge = t.widget<Badge>(find.widgetWithText(Badge, label));
-        expect((badge.backgroundColor, badge.textColor), (fill, ink));
+        final chip = find.widgetWithText(StatusChip, label);
+        expect(t.widget<StatusChip>(chip).tone, tone);
+        expect(
+          find.descendant(of: chip, matching: find.byIcon(icon)),
+          findsOneWidget,
+        );
         final overdue = label == 'Missed check-in';
         expect(
           find.text('Supervisor check-in overdue'),
@@ -200,12 +202,27 @@ void main() {
         onPicked: choices.add,
       );
       final selected = _key('team-2');
-      final tile = t.widget<ListTile>(selected);
+      expect(t.getSize(selected).height, greaterThanOrEqualTo(48));
       final roles = BlueHourRoles.of(t.element(selected));
-      expect(tile.selected, isTrue);
       expect(
-        (tile.selectedTileColor, tile.selectedColor),
-        (roles.accent, roles.onAccent),
+        find.descendant(
+          of: selected,
+          matching: find.byWidgetPredicate(
+            (w) => w is Material && w.color == roles.accent,
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        t.widget<Text>(find.text('Quiet team')).style!.color,
+        roles.onAccent,
+      );
+      expect(
+        find.descendant(
+          of: _key('team-all'),
+          matching: find.byIcon(Icons.check),
+        ),
+        findsNothing,
       );
       expect(
         find.descendant(of: selected, matching: find.byIcon(Icons.check)),
@@ -296,21 +313,31 @@ void main() {
       expect(find.text('Supervisor check-in overdue'), findsNothing);
       final detailStamp = find.descendant(
         of: _key('team-detail'),
-        matching: find.textContaining('Last successful read:'),
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w is Tooltip &&
+              (w.message ?? '').startsWith('Last successful read:'),
+        ),
       );
-      final lastGood = t.widget<Text>(detailStamp).data;
+      expect(
+        find.descendant(of: detailStamp, matching: find.text('Read just now')),
+        findsOneWidget,
+      );
+      final lastGood = t.widget<Tooltip>(detailStamp).message;
       await _pull(t, 'team-detail');
       expect(find.text('Stale · refresh failed'), findsOneWidget);
       expect(find.text(_report), findsOneWidget);
       expect(find.text('Missed check-in'), findsNothing);
-      expect(t.widget<Text>(detailStamp).data, lastGood);
-      await refreshVisible(t);
+      expect(t.widget<Tooltip>(detailStamp).message, lastGood);
+      await t.tap(find.text('Retry'));
+      await t.pumpAndSettle();
       expect(find.text('Stale · refresh failed'), findsNothing);
       expect(find.text('Check-in: Late'), findsOneWidget);
       expect(find.text('Supervisor check-in overdue'), findsNothing);
       expect(find.text('No report provided'), findsOneWidget);
       await refreshVisible(t);
       expect(find.text('Team no longer available'), findsOneWidget);
+      expect(find.text('Retry'), findsNothing);
       expect(find.text('Check-in: Late'), findsNothing);
       expect(detailStamp, findsNothing);
       final reads = wire.visits.length;
@@ -407,11 +434,13 @@ void main() {
           _roster,
           const FactoryResponse(503, []),
           _ok({'presets': []}),
+          _roster,
         ]);
       await _open(t, wire);
       expect(find.text('Team roster unavailable'), findsOneWidget);
       expect(find.text('No saved teams'), findsNothing);
-      await _pull(t, 'teams-roster');
+      await t.tap(find.text('Retry'));
+      await t.pumpAndSettle();
       expect(find.text(_teamName), findsOneWidget);
       await refreshVisible(t);
       expect(find.text('Stale · refresh failed'), findsOneWidget);
@@ -420,8 +449,33 @@ void main() {
       expect(find.text('Stale · refresh failed'), findsNothing);
       expect(find.text(_teamName), findsNothing);
       expect(find.text('No saved teams'), findsOneWidget);
+      await t.tap(find.text('Refresh'));
+      await t.pumpAndSettle();
+      expect(find.text(_teamName), findsOneWidget);
+      expect(wire.visits.length, 5);
     },
   );
+
+  testWidgets('only the first read replaces roster rows with loading', (
+    t,
+  ) async {
+    final first = Completer<FactoryResponse>();
+    final next = Completer<FactoryResponse>();
+    final wire = _Wire()..replies.addAll([first.future, next.future]);
+    await _open(t, wire);
+    expect(find.semantics.byLabel('Loading teams'), findsOne);
+    expect(find.text('No saved teams'), findsNothing);
+    expect(find.text('Retry'), findsNothing);
+    first.complete(_roster);
+    await t.pumpAndSettle();
+    await chooseOverflow(t, 'Refresh');
+    expect(find.semantics.byLabel('Loading teams'), findsNothing);
+    expect(find.text(_teamName), findsOneWidget);
+    next.complete(_ok({'presets': []}));
+    await t.pumpAndSettle();
+    expect(find.text('No saved teams'), findsOneWidget);
+    expect(wire.visits.length, 2);
+  });
 
   testWidgets(
     'only current team route polls and stale roster catches up on pop',
@@ -474,10 +528,14 @@ void main() {
     },
   );
 
+  final viewport = ValueVariant<Size>({
+    const Size(320, 640),
+    const Size(740, 360),
+  });
   testWidgets(
-    'team and Supervisor fields remain grouped and reachable in landscape at 200%',
+    'team and Supervisor fields remain grouped and reachable at 200%',
     (t) async {
-      await t.binding.setSurfaceSize(const Size(740, 360));
+      await t.binding.setSurfaceSize(viewport.currentValue);
       addTearDown(() => t.binding.setSurfaceSize(null));
       final semantics = t.ensureSemantics();
       try {
@@ -511,6 +569,7 @@ void main() {
         semantics.dispose();
       }
     },
+    variant: viewport,
   );
 
   for (final detail in [false, true]) {
@@ -540,6 +599,7 @@ void main() {
           if (!popped) {
             expect(find.text(_report), findsNothing);
             expect(find.text(_teamName), findsNothing);
+            expect(find.text('Retry'), findsNothing);
             await expectRefreshDisabled(t);
           }
           if (!popped || !detail) {
@@ -572,6 +632,7 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('Stale · refresh failed'), findsOneWidget);
+        expect(find.text('Retry'), findsNothing);
         await expectRefreshDisabled(t);
         await _pull(t, listKey);
         expect(wire.visits.length, count);
