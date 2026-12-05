@@ -19,6 +19,7 @@ from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_rate_limit_history import GithubRateLimitHistory
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.heavy_read_admission import heavy_read_admission
+from app.services.memory_diagnostics import memory_diagnostics
 from app.services.operations_health_service import operations_health_service
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_snapshot_service import stop_live_snapshot_reads
@@ -33,6 +34,10 @@ async def lifespan(app: FastAPI):
     warn_legacy_environment()
     history = GithubRateLimitHistory(AsyncSessionLocal)
     async with AsyncExitStack() as cleanup:
+        await cleanup.enter_async_context(memory_diagnostics(
+            enabled=settings.memory_diagnostics_enabled,
+            interval_seconds=settings.memory_diagnostics_interval_seconds,
+        ))
         cleanup.push_async_callback(engine.dispose)
         cleanup.push_async_callback(stop_live_snapshot_reads)
         cleanup.push_async_callback(history.close)

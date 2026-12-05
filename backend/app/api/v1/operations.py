@@ -2,17 +2,28 @@
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.deps import require_operator
 from app.database import get_db
 from app.models.schemas import GithubRateLimitStatus
+from app.services.memory_diagnostics import read_diagnostic_samples
 from app.services.operations_health_service import operations_health_service
 
 # Under /health on purpose: it is the detail behind the health fields, and the factory pages keep "operations" out
 # of the paths they read.
 router = APIRouter(prefix="/health", tags=["Operations"])
+
+
+@router.get("/memory-diagnostics", dependencies=[Depends(require_operator)], response_class=Response)
+def memory_diagnostics_log() -> Response:
+    return Response(
+        read_diagnostic_samples(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 class OperationsFindingResponse(BaseModel):
