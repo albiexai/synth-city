@@ -99,10 +99,6 @@ _Json _row({
   'repositories_unknown_reason': null,
 };
 
-String _local(String iso) => DateTime.parse(
-  iso,
-).toLocal().toIso8601String().substring(0, 19).replaceFirst('T', ' ');
-
 String _cardDate(WidgetTester t, String iso) {
   final time = DateTime.parse(iso).toLocal();
   final local = MaterialLocalizations.of(
@@ -284,7 +280,7 @@ void main() {
           expect(find.text('Progress unknown'), findsNothing);
           expect(
             find.text(
-              'Counts from a live snapshot · as of ${_local(_asOf)} (local)',
+              'Counts from a live snapshot · as of ${_cardDate(t, _asOf)}',
             ),
             findsOneWidget,
           );
@@ -394,7 +390,7 @@ void main() {
       await t.ensureVisible(find.text('Retired backlog'));
       expect(
         find.text(
-          'Counts from a frozen snapshot · as of ${_local(_asOf)} (local)',
+          'Counts from a frozen snapshot · as of ${_cardDate(t, _asOf)}',
         ),
         findsOneWidget,
       );
