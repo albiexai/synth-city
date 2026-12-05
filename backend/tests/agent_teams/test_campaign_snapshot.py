@@ -202,17 +202,24 @@ async def test_a_campaign_without_a_recording_marker_is_unknown_not_zero(db, wor
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("later_disposition", ["deferred", "superseded", "merged", "closed", "active", "other_selector"])
+@pytest.mark.parametrize("later_disposition", [
+    "deferred", "superseded", "merged", "closed", "active", "other_selector", "before_return", "unreadable",
+    "unreadable_mixed", "after_cutoff_read", "same_item",
+])
 async def test_the_latest_departure_counts_once_per_issue(db, world, later_disposition):
     campaign = await _campaign(db, world)
     await _stopped(db, world.items[("a1", 1)], "deferred", T0 + timedelta(days=1), target_milestone="v4.5")
     original = await db.get(GithubWorkItem, world.items[("a1", 1)])
-    original.milestone_replaced_at = T0 + timedelta(days=2)
-    await db.flush()
-    returned = GithubWorkItem(scope_id=world.scopes["a1"], issue_number=1, issue_title="Issue 1",
-                              issue_url="https://x/a1/1", github_updated_at=T0 + timedelta(days=2),
-                              created_at=T0 + timedelta(days=2))
-    db.add(returned)
+    if later_disposition == "same_item":
+        original.created_at = T0 + timedelta(days=2)
+        returned = original
+    else:
+        original.milestone_replaced_at = T0 + timedelta(days=2)
+        await db.flush()
+        returned = GithubWorkItem(scope_id=world.scopes["a1"], issue_number=1, issue_title="Issue 1",
+                                  issue_url="https://x/a1/1", github_updated_at=T0 + timedelta(days=2),
+                                  created_at=T0 + timedelta(days=2))
+        db.add(returned)
     await db.flush()
     later = T0 + timedelta(days=3)
     if later_disposition == "deferred":
@@ -223,12 +230,28 @@ async def test_the_latest_departure_counts_once_per_issue(db, world, later_dispo
         await _deliver(db, returned.id, later)
     elif later_disposition == "closed":
         await _close_undelivered(db, returned.id, later)
-    client = _client()
+    elif later_disposition == "unreadable_mixed":
+        await _stopped(db, world.items[("a2", 3)], "deferred", later, target_milestone="v4.6")
+    client = _client(broken={"a1"}) if later_disposition.startswith("unreadable") else _client()
     if later_disposition == "other_selector":
         client.labelled["a1"] = [issue for issue in client.labelled["a1"] if issue["number"] != 1]
-    by_name = _measures(await snapshots.build_snapshot(db, campaign, client, as_of=AS_OF, cached=False))
-    expected = int(later_disposition in {"deferred", "other_selector"})
-    assert (by_name["deferred"].value, by_name["deferred"].sample_count) == (expected, expected)
+    cutoff = T0 + timedelta(hours=36) if later_disposition == "before_return" else AS_OF
+    observed = AS_OF + timedelta(days=1) if later_disposition == "after_cutoff_read" else cutoff
+    snapshot = await snapshots.build_snapshot(db, campaign, client, as_of=cutoff, observed_at=observed, cached=False)
+    by_name = _measures(snapshot)
+    deferred = by_name["deferred"]
+    if later_disposition in {"unreadable", "after_cutoff_read"}:
+        assert (deferred.value, deferred.sample_count, deferred.coverage, deferred.unknown_count) == (
+            None, 0, "unavailable", 1)
+        assert deferred.unknown_reasons == ["readmission_selector_unavailable"]
+    elif later_disposition == "unreadable_mixed":
+        assert (deferred.value, deferred.sample_count, deferred.coverage, deferred.unknown_count) == (1, 1, "partial", 1)
+        assert deferred.unknown_reasons == ["readmission_selector_unavailable"]
+    else:
+        expected = int(later_disposition in {"deferred", "other_selector", "before_return", "same_item"})
+        assert (deferred.value, deferred.sample_count, deferred.coverage) == (expected, expected, "full")
+    if later_disposition == "active":
+        assert (by_name["issues_in_scope"].value, by_name["merged"].value) == (2, 1)
 
 
 # The cache

@@ -874,7 +874,9 @@ async def test_stage_rows_carry_their_attempts_coverage_and_the_dispatch_basis(d
         1, 20 * MIN, "from the previous attempt's end to the next dispatch; time before the first dispatch is not item "
         "time", "full")
     assert (rows[("process", "required_check")].attempts, rows[("process", "review")].attempts) == (1, 1)
-    assert went.group_coverage == {"waiting": "full", "process": "full", "active": "full"}
+    assert went.group_coverage == {"waiting": "full", "process": "partial", "active": "full"}
+    assert rows[("process", "review")].coverage == "partial"
+    assert "review_start_not_recorded" in went.unknown_reasons
 
 
 # V1 review 121: a lifetime replaced after the item read and before the evidence read

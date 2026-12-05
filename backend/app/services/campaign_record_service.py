@@ -52,6 +52,7 @@ class CampaignDeparture:
     destination: str  # the target milestone, or the superseding PR
     reason: str | None
     at: datetime
+    work_item_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -69,7 +70,7 @@ class CampaignMembership:
     # Why no repository could be read at all, e.g. "team_retired": the campaign's team lifetime has ended.
     unavailable: str | None = None
     state_reasons: dict[tuple[str, int], str] = field(default_factory=dict)
-    open_departures_matching_selector: set[tuple[str, int]] = field(default_factory=set)
+    open_departures_matching_selector: dict[tuple[str, int], CampaignMember] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
@@ -307,7 +308,8 @@ async def members(db, campaign: Campaign, client) -> CampaignMembership:
                 continue
             if key in departed:
                 if issue["state"] == "open":
-                    membership.open_departures_matching_selector.add(key)
+                    membership.open_departures_matching_selector[key] = CampaignMember(
+                        repo, number, issue["title"], issue["state"])
                 continue
             membership.members.append(CampaignMember(repo, number, issue["title"], issue["state"]))
             if isinstance(reason := issue.get("state_reason"), str):
@@ -340,6 +342,7 @@ async def departures(db, campaign: Campaign) -> list[CampaignDeparture]:
             destination = f"PR #{values.get('superseding_pr_number')}"
         else:
             continue
+        item_id = snapshot.get("original_item_id", event.item_id)
         departures.append(CampaignDeparture(f"{owner}/{name}", number, outcome, destination, event.sanitized_reason,
-                                            event.occurred_at))
+                                            event.occurred_at, item_id if type(item_id) is int else None))
     return departures

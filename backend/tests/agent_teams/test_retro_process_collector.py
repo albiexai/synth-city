@@ -236,12 +236,12 @@ async def test_two_verifiers_on_two_heads_split_per_verifier(db):
                                         ("process", "review", "member:58", 40, 45)]
 
 
-async def test_a_verdict_on_another_head_does_not_end_this_heads_review(db):
+async def test_a_replacement_handoff_ends_the_previous_heads_open_review(db):
     team, item = await _one(db)
     await _notice(db, await _watched(db, item, "h1", _at(1)), V1, 20)
     await _notice(db, await _watched(db, item, "h2", _at(2)), V1, 25)
     await _verdict(db, item, "h2", V1, 30)
-    assert await _reviews(db, team) == [("process", "review", "member:57", 20, 60),
+    assert await _reviews(db, team) == [("process", "review", "member:57", 20, 25),
                                         ("process", "review", "member:57", 25, 30)]
 
 

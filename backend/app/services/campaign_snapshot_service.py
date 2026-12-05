@@ -37,7 +37,7 @@ import time
 import uuid
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 from itertools import groupby, pairwise
@@ -594,8 +594,8 @@ def _restrict(membership, repository: str):
         departures=[d for d in membership.departures if d.repo.lower() == wanted],
         repositories=coverage, unavailable=membership.unavailable,
         state_reasons={key: reason for key, reason in membership.state_reasons.items() if key[0] == wanted},
-        open_departures_matching_selector={key for key in membership.open_departures_matching_selector
-                                           if key[0] == wanted})
+        open_departures_matching_selector={key: member for key, member in
+                                           membership.open_departures_matching_selector.items() if key[0] == wanted})
 
 
 def clear_cache() -> None:
@@ -981,11 +981,42 @@ class _ScopeMeasures:
 _READ = object()  # #1685: a reader not given the build's coverage marker reads it itself
 
 
+def _latest_departures(membership, as_of):
+    return {
+        _identity(departure.repo, departure.issue_number): departure
+        for departure in sorted(membership.departures, key=lambda entry: _naive_utc(entry.at))
+        if _naive_utc(departure.at) <= as_of
+    }
+
+
+def _campaign_readmissions(membership, collected, as_of, observed):
+    """Resolve later admissions only against a readable selector at the cutoff."""
+    departures = _latest_departures(membership, as_of)
+    readable = {row.repo.lower() for row in membership.repositories if row.complete}
+    readmitted, unverified = set(), set()
+    for item_id, issue in collected.item_identity.items():
+        departure = departures.get(issue)
+        if departure is None or departure.outcome != "deferred" or item_id in collected.unstable_items:
+            continue
+        if departure.work_item_id == item_id:
+            continue
+        admitted_at = collected.item_created[item_id]
+        if not _naive_utc(departure.at) < admitted_at <= as_of:
+            continue
+        if departure.work_item_id is None or observed > as_of or issue[0] not in readable:
+            unverified.add(issue)
+        elif issue in membership.open_departures_matching_selector:
+            readmitted.add(issue)
+    restored = [membership.open_departures_matching_selector[key] for key in sorted(readmitted)]
+    return replace(membership, members=[*membership.members, *restored]), readmitted, unverified
+
+
 async def _measure_scope(db, campaign, membership, coverage, as_of, observed, collected,
                          only: str | None, pull_facts: dict[str, dict], *, facts: _Deliveries | None = None,
                          queue_pieces: list[QueuePiece] | None = None, marker=_READ,
                          merged_at: dict[str, datetime] | None = None,
-                         done_work: dict[progress.IssueKey, datetime] | None = None) -> _ScopeMeasures:
+                         done_work: dict[progress.IssueKey, datetime] | None = None,
+                         readmitted: set[tuple[str, int]], unverified_readmissions: set[tuple[str, int]]) -> _ScopeMeasures:
     """The counts and timings used by both a snapshot and a row in its repository table. ``queue_pieces`` are the
     snapshot's queue split (#1853); a repository row passes none (#1906). A build passes its coverage ``marker`` and
     its PRs' ``merged_at`` once for every scope (#1685); each one not given is read by its reader."""
@@ -1033,31 +1064,21 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
                        reasons=["delivery_identity_unknown"], coverage="unavailable" if unavailable else "partial",
                        unknown=len(campaign_progress.uncertain))
 
-    latest_departures = {
-        _identity(departure.repo, departure.issue_number): departure
-        for departure in sorted(membership.departures, key=lambda entry: _naive_utc(entry.at))
-        if _naive_utc(departure.at) <= as_of
-    }
-    readmitted: set[tuple[str, int]] = set()
-    for item_id, issue in collected.item_identity.items():
-        if (issue not in membership.open_departures_matching_selector or item_id in collected.unstable_items
-                or issue not in latest_departures):
-            continue
-        admitted_at = collected.item_created[item_id]
-        if _naive_utc(latest_departures[issue].at) < admitted_at <= as_of:
-            readmitted.add(issue)
-    deferred = sum(
-        departure.outcome == "deferred"
-        and issue not in readmitted
-        and not any(_naive_utc(departure.at) <= closed_at <= as_of
-                    for closed_at in (*facts.delivered.get(issue, ()), *facts.undelivered.get(issue, ())))
-        for issue, departure in latest_departures.items()
-    )
+    still_deferred = {issue for issue, departure in _latest_departures(membership, as_of).items()
+                      if departure.outcome == "deferred" and issue not in readmitted
+                      and not any(_naive_utc(departure.at) <= closed_at <= as_of
+                                  for closed_at in (*facts.delivered.get(issue, ()), *facts.undelivered.get(issue, ())))}
+    deferred_unknown = len(still_deferred & unverified_readmissions)
+    deferred = len(still_deferred) - deferred_unknown
     metrics = {sample.name: sample for sample in (
         progress_sample("issues_in_scope", len(campaign_progress.in_scope)),
         progress_sample("merged", len(campaign_progress.done)),
         progress_sample("closed_without_delivery", len(campaign_progress.closed_without_delivery)),
-        _sample("deferred", "issue", deferred, deferred, source="factory_audit_events"),
+        _sample("deferred", "issue", deferred if deferred or not deferred_unknown else None, deferred,
+                source="factory_audit_events", coverage=("partial" if deferred else "unavailable")
+                if deferred_unknown else "full",
+                reasons=["readmission_selector_unavailable"] if deferred_unknown else [],
+                unknown=deferred_unknown or None),
     )}
     # Timing and PR statistics still need historical evidence for delivery placement.
     closed_without_history = campaign_progress.closed_without_delivery
@@ -1185,6 +1206,9 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     if repository is not None:
         membership = _restrict(membership, repository)
     only = None if repository is None else repository.lower()
+    collected = await retro_attempt_collector.collect_team_attempts(
+        db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
+    membership, readmitted, unverified_readmissions = _campaign_readmissions(membership, collected, as_of, observed)
     coverage = await upgrade.recorded_coverage(db, campaign)
     # #1685: the team lifetime's PR facts are read once; the recorded facts, every merge time and friction share them
     pull_rows = await _pull_fact_rows(db, campaign.team_context_key)
@@ -1196,8 +1220,6 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     if historical_sizes:
         facts = await _deliveries(db, campaign, **({} if only is None else {"only": only}), merged_at=merged_at)
         pull_facts.update(await _historical_pull_sizes(db, campaign, client, members, facts, as_of, pull_facts))
-    collected = await retro_attempt_collector.collect_team_attempts(
-        db, campaign.preset_id, campaign_start=started, as_of=as_of, team_context_key=campaign.team_context_key)
     # #1853: the queue and its split come first, so the ranking can credit the below-the-limit time. #1685: the build's
     # one read of the coverage marker, which every reader below shares
     marker = await audit.instrumentation_start(db)
@@ -1213,7 +1235,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
             split = _queue_split(pieces)
     measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only,
                                     pull_facts, facts=facts, queue_pieces=pieces, marker=marker, merged_at=merged_at,
-                                    done_work=done_work)
+                                    done_work=done_work, readmitted=readmitted,
+                                    unverified_readmissions=unverified_readmissions)
     gap_reasons = measured.gaps + measured.delivery_gaps
     rate_limit = await _rate_limited(db, coverage, started, as_of)
     flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage,
@@ -1248,7 +1271,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         if row.issues is not None:
             evidence = measured if only is not None else await _measure_scope(
                 db, campaign, _restrict(membership, row.repo), coverage, as_of, observed, collected,
-                row.repo.lower(), pull_facts, marker=marker, merged_at=merged_at, done_work=done_work)
+                row.repo.lower(), pull_facts, marker=marker, merged_at=merged_at, done_work=done_work,
+                readmitted=readmitted, unverified_readmissions=unverified_readmissions)
         repositories.append(_repository_row(row, evidence))
     snapshot = Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
@@ -3152,9 +3176,9 @@ def _membership_part(membership) -> tuple:
             tuple(sorted((r.repo.lower(), r.complete, r.reason or "") for r in membership.repositories)),
             tuple(sorted((_identity(m.repo, m.issue_number), m.state) for m in membership.members)),
             tuple(sorted(membership.state_reasons.items())),
-            tuple(sorted(membership.open_departures_matching_selector)),
+            tuple((key, member.title) for key, member in sorted(membership.open_departures_matching_selector.items())),
             tuple(sorted((_identity(d.repo, d.issue_number), d.outcome, d.destination, d.reason or "",
-                          _naive_utc(d.at).isoformat()) for d in membership.departures)))
+                          _naive_utc(d.at).isoformat(), d.work_item_id or 0) for d in membership.departures)))
 
 
 def _rate_part(sample) -> tuple:
