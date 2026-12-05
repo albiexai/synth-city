@@ -91,7 +91,10 @@ class _ShellState extends State<_Shell> {
           enabled: !denied,
           now: controller.now,
           retryIn: controller.retryIn,
-          onRefresh: controller.refresh,
+          onRefresh: () => controller.refresh(
+            visible: () => context.mounted && VisibleRefresh.isVisible(context),
+          ),
+          interrupted: () => controller.interrupted,
           child: Scaffold(
             appBar: AppBar(
               toolbarHeight:

@@ -10,6 +10,7 @@ import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/teams_screen.dart';
 
 import 'overflow_actions.dart';
+import 'overview_campaign_fixture.dart';
 
 const _path = '/api/v1/agent-teams/presets';
 const _teamName = '[Crew](https://example.test/crew)';
@@ -138,6 +139,45 @@ String _expectedLocal(String instant) {
 }
 
 void main() {
+  testWidgets('one selected summary drives the campaign headline and Supervisor', (t) async {
+    FactoryResponse summary(Map<String, Object?> campaign) => _ok({
+      'preset_id': 1,
+      'supervisor_observation': _observation(),
+      'campaign': campaign,
+    });
+    final wire = _Wire()
+      ..replies.addAll([
+        _roster,
+        summary(teamCampaign()),
+        const FactoryResponse(503, []),
+        summary(teamCampaign(status: 'finishing', done: 0, scope: null, closed: 0)),
+        summary(teamCampaign(status: 'finished')),
+        _summary(1, _observation()),
+      ]);
+    await _open(t, wire);
+    await _detail(t, 1);
+    expect(find.text('12 of 18 done'), findsOneWidget);
+    expect(find.text('6 closed without delivery'), findsOneWidget);
+    expect(find.text('scope unknown'), findsNothing);
+    expect(find.text('Check-in: Healthy'), findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('Stale · refresh failed'), findsOneWidget);
+    expect(find.text('12 of 18 done'), findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('0 done'), findsOneWidget);
+    expect(find.text('scope unknown'), findsOneWidget);
+    expect(find.textContaining('closed without delivery'), findsNothing);
+    for (var i = 0; i < 2; i++) {
+      await refreshVisible(t);
+      expect(find.text('Active campaign'), findsNothing);
+      expect(find.text('scope unknown'), findsNothing);
+      expect(find.text('Check-in: Healthy'), findsOneWidget);
+    }
+    expect(wire.visits.skip(1).map((u) => u.toString()).toSet(), {
+      'https://factory.test$_path/1/summary',
+    });
+  });
+
   for (final brightness in Brightness.values) {
     testWidgets('Supervisor health stays explicit in $brightness', (t) async {
       final wire = _Wire()

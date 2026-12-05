@@ -8,6 +8,7 @@ import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
 import 'overflow_actions.dart';
+import 'overview_campaign_fixture.dart';
 
 const _origin = 'http://127.0.0.1:18765';
 
@@ -20,6 +21,7 @@ class _Transport implements FactoryTransport {
       switch (uri.path) {
         '/api/v1/status' => await status,
         '/api/v1/factory/overview' => ok(fixture('overview', 'normal')),
+        campaignListPath => liveCampaignPage(const []),
         _ => throw StateError('Unexpected read: $uri'),
       };
 

@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/overview_controller.dart';
 
+import 'overview_campaign_fixture.dart';
+
 FactoryResponse _json(Object? value) =>
     FactoryResponse(200, utf8.encode(jsonEncode(value)));
 
@@ -39,6 +41,8 @@ class _Wire implements FactoryTransport {
         return status();
       case '/api/v1/factory/overview':
         return _overview;
+      case campaignListPath:
+        return liveCampaignPage(const []);
       default:
         throw StateError('Unexpected read: $uri');
     }

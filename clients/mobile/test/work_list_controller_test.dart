@@ -6,6 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/work_list_controller.dart';
 
+import 'work_scope_fixture.dart';
+
 final class _Read {
   _Read(this.uri);
   final Uri uri;
@@ -13,7 +15,7 @@ final class _Read {
 
   void fail(int status) => response.complete(FactoryResponse(status, const []));
 
-  void page(int id, {String? next}) {
+  void page(int id, {String? next, int? campaign}) {
     final fixtures = jsonDecode(
       File(
         '../../backend/tests/factory/fixtures/v1-p04/work-items.json',
@@ -24,6 +26,10 @@ final class _Read {
     data['items'][0]['item']['id'] = id;
     if (team != null) data['items'][0]['team']['id'] = team;
     data['filters']['team_id'] = team;
+    if (campaign != null) {
+      data['filters']['campaign_id'] = campaign;
+      data['campaign'] = {'id': campaign, 'selector': 'milestone:release', 'done': 2, 'in_scope': 7};
+    }
     data['has_more'] = next != null;
     data['next_cursor'] = next;
     response.complete(FactoryResponse(200, utf8.encode(jsonEncode(data))));
@@ -34,9 +40,13 @@ final class _Transport implements FactoryTransport {
   final requests = StreamController<_Read>();
   late final _calls = StreamIterator(requests.stream);
   int reads = 0;
+  bool captureDiscovery = false;
 
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) {
+    if (uri.path.endsWith('/campaigns') && !captureDiscovery) {
+      return Future.value(liveCampaigns());
+    }
     reads++;
     final call = _Read(uri);
     requests.add(call);
@@ -76,6 +86,112 @@ void main() {
       if (!disposed) work.dispose();
       client.close();
     });
+  });
+
+  test('only an unambiguous active or finishing campaign for this team can scope its work', () async {
+    transport.captureDiscovery = true;
+    for (final (team, row, next, expected) in [
+      (null, liveCampaign(9), 'more-live', null),
+      (null, liveCampaign(8, status: 'finishing'), null, 8),
+      (2, liveCampaign(7, team: 3), null, null), // Old server ignored team_id.
+      (2, liveCampaign(7, team: null), null, null),
+      (2, liveCampaign(7, status: 'finished'), null, null),
+      (2, liveCampaign(7, status: 'new_status'), null, null),
+      (2, liveCampaign(7), null, 7),
+    ]) {
+      work.selectFilter(category: 'active', teamId: team);
+      final read = work.refresh();
+      final lookup = await transport.next();
+      expect(lookup.uri.path, '/api/v1/factory/campaigns');
+      expect(lookup.uri.queryParameters, {
+        'status': 'live', 'limit': '1', if (team != null) 'team_id': '$team',
+      });
+      lookup.response.complete(liveCampaigns(rows: [row], next: next));
+      final list = await transport.next();
+      expect(list.uri.queryParameters, {
+        'category': 'active',
+        if (team != null) 'team_id': '$team',
+        if (expected != null) 'campaign_id': '$expected',
+      });
+      list.page(1, next: 'more-work', campaign: expected);
+      await read;
+      expect(work.campaign?.id, expected);
+      expect(work.canChooseScope, expected != null);
+    }
+
+    final more = work.loadMore();
+    final tail = await transport.next();
+    expect(tail.uri.queryParameters, {
+      'category': 'active', 'team_id': '2', 'campaign_id': '7', 'cursor': 'more-work',
+    });
+    tail.page(2, campaign: 7);
+    await more;
+    expect(work.items.map((row) => row.id), [1, 2]);
+    expect(work.campaign!.id, 7);
+  });
+
+  test('a cursor cannot join a campaign head to an all-time tail', () async {
+    transport.captureDiscovery = true;
+    final initial = work.refresh();
+    (await transport.next()).response.complete(liveCampaigns(rows: [liveCampaign(7)]));
+    (await transport.next()).page(1, next: 'scoped', campaign: 7);
+    await initial;
+    final more = work.loadMore();
+    final tail = await transport.next();
+    expect(tail.uri.queryParameters['campaign_id'], '7');
+    tail.page(2);
+    final replacement = await transport.next();
+    expect(work.items, isEmpty);
+    expect(replacement.uri.queryParameters, {'category': 'active'});
+    replacement.page(3);
+    await more;
+    expect(work.items.single.id, 3);
+    expect(work.campaign, isNull);
+    expect(work.canChooseScope, isFalse);
+  });
+
+  test('a hidden or superseded discovery starts no work list', () async {
+    transport.captureDiscovery = true;
+    var visible = true;
+    final read = work.refresh(isVisible: () => visible);
+    final lookup = await transport.next();
+    visible = false;
+    lookup.response.complete(liveCampaigns(rows: [liveCampaign(7)]));
+    await read;
+    expect(transport.reads, 1);
+    expect(work.lastRead, isNull);
+
+    final old = work.refresh();
+    final stale = await transport.next();
+    work.selectFilter(category: 'active', teamId: 3);
+    stale.response.complete(liveCampaigns(rows: [liveCampaign(7)]));
+    await old;
+    expect(transport.reads, 2);
+    expect(work.campaign, isNull);
+  });
+
+  test('discovery and the Work list share the retry deadline', () async {
+    transport.captureDiscovery = true;
+    final read = work.refresh();
+    (await transport.next()).response.complete(const FactoryResponse(429, [], retryAfter: '90'));
+    await read;
+    await work.refresh();
+    expect(transport.reads, 1);
+    expect(work.failed, WorkRead.firstPage);
+    expect(work.items, isEmpty);
+  });
+
+  test('a 401 during campaign discovery revokes even a new team selection', () async {
+    transport.captureDiscovery = true;
+    final pending = work.refresh();
+    final lookup = await transport.next();
+    work.selectFilter(category: 'active', teamId: 3);
+    lookup.fail(401);
+    await pending;
+    expect(work.signInRequired, isTrue);
+    expect(work.canChooseScope, isFalse);
+    expect(signInRequests, 1);
+    expect(transport.reads, 1);
   });
 
   test('changing team discards loaded work and its late next page', () async {

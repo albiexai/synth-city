@@ -95,6 +95,45 @@ void main() {
     );
   }
 
+  test('reads confirmed Work scope independently of tracked rows and the request', () async {
+    final body = _case('work-items', 'first_page')['response'] as Json;
+    final transport = _Transport(_json(body));
+    final client = FactoryClient(transport: transport);
+    addTearDown(client.close);
+    Future<WorkPage> read() => client.workItems(origin, category: 'all', campaignId: 7);
+    expect((await read()).campaign, isNull); // Old server ignored the filter.
+    body['filters']['campaign_id'] = 7;
+    final campaign = <String, dynamic>{'id': 7, 'selector': 'milestone:release', 'done': 2, 'in_scope': 180};
+    transport.response = _json({...body, 'campaign': campaign});
+    final scoped = await read();
+    expect(transport.requests.last.uri.queryParameters['campaign_id'], '7');
+    expect(scoped.campaign!.id, 7);
+    expect(scoped.campaign!.selector, 'milestone:release');
+    expect(scoped.campaign!.inScope, 180);
+    expect(scoped.campaign!.done, 2);
+    expect(scoped.total, 132);
+    transport.response = _json({...body, 'campaign': {...campaign, 'in_scope': null}});
+    expect((await read()).campaign!.inScope, isNull);
+    for (final invalid in [
+      {...campaign, 'id': 8},
+      {...campaign, 'selector': '  '},
+      {...campaign, 'in_scope': -1},
+      {...campaign}..remove('in_scope'),
+      {...campaign, 'done': '2'},
+    ]) {
+      transport.response = _json({...body, 'campaign': invalid});
+      await expectLater(read(), unavailable);
+    }
+    transport.response = _json({...body, 'campaign': campaign});
+    await expectLater(client.workItems(origin, category: 'all'), unavailable);
+    body['filters']['campaign_id'] = 8;
+    transport.response = _json({...body, 'campaign': campaign});
+    await expectLater(read(), unavailable);
+    final sent = transport.requests.length;
+    await expectLater(client.workItems(origin, category: 'all', campaignId: 0), unavailable);
+    expect(transport.requests, hasLength(sent));
+  });
+
   test('preserves opaque cursors, filters and per-read credentials', () async {
     final fixture = _case('work-items', 'attention')['response'] as Json;
     final row = fixture['items'][0] as Json;

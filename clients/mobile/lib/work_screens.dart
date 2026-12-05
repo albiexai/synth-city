@@ -75,7 +75,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
   late final WorkListController work;
   final scroll = ScrollController();
   String? selectedTeamName;
-  bool categoryMenuOpen = false;
+  bool filterMenuOpen = false;
   bool interrupted = false;
 
   @override
@@ -111,6 +111,14 @@ class _WorkListScreenState extends State<WorkListScreen> {
 
   void clearFilters() => selectFilter('all', null);
 
+  void selectScope(String scope) {
+    if (widget.client.retryIn(widget.origin) > Duration.zero) return;
+    final allTime = scope == 'all';
+    if (work.allTime == allTime) return;
+    if (scroll.hasClients) scroll.jumpTo(0);
+    work.selectScope(allTime: allTime);
+  }
+
   Future<void> chooseTeam() async {
     final picker = TeamsScreen(
       client: widget.client,
@@ -139,7 +147,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
 
   bool _isVisible() {
     interrupted =
-        !mounted || categoryMenuOpen || !VisibleRefresh.isVisible(context);
+        !mounted || filterMenuOpen || !VisibleRefresh.isVisible(context);
     return !interrupted;
   }
 
@@ -147,13 +155,13 @@ class _WorkListScreenState extends State<WorkListScreen> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: work,
     builder: (context, _) => VisibleRefresh(
-      key: ValueKey((work.category, work.teamId)),
+      key: ValueKey((work.category, work.teamId, work.allTime)),
       scope: (widget.client, widget.origin),
       now: widget.client.now,
       retryIn: () => widget.client.retryIn(widget.origin),
       onRefresh: () => work.refresh(isVisible: _isVisible),
       interrupted: () => interrupted,
-      enabled: work.eligible && !categoryMenuOpen,
+      enabled: work.eligible && !filterMenuOpen,
       child: ReadScaffold(
         title: 'Work items',
         refreshTooltip: 'Refresh work items',
@@ -166,9 +174,47 @@ class _WorkListScreenState extends State<WorkListScreen> {
     ),
   );
 
-  Widget _filters({required bool limited}) {
+  Widget _filterMenu({
+    required String filter,
+    required IconData icon,
+    required String selected,
+    required Map<String, String> labels,
+    required ValueChanged<String> onSelect,
+    required bool limited,
+  }) {
     final roles = BlueHourRoles.of(context);
-    final category = workCategoryLabels[work.category]!;
+    final label = labels[selected]!;
+    return MenuAnchor(
+      onOpen: () => setState(() => filterMenuOpen = true),
+      onClose: () => setState(() => filterMenuOpen = false),
+      menuChildren: [
+        for (final entry in labels.entries)
+          Semantics(
+            selected: entry.key == selected,
+            child: MenuItemButton(
+              key: ValueKey('work-$filter-${entry.key}'),
+              style: entry.key == selected
+                  ? MenuItemButton.styleFrom(
+                      backgroundColor: roles.accent,
+                      foregroundColor: roles.onAccent,
+                    )
+                  : null,
+              trailingIcon: entry.key == selected ? const Icon(Icons.check) : null,
+              onPressed: () => onSelect(entry.key),
+              child: Text(entry.value),
+            ),
+          ),
+      ],
+      builder: (context, menu, _) => OutlinedButton.icon(
+        key: ValueKey('work-$filter'),
+        onPressed: limited ? null : () => menu.isOpen ? menu.close() : menu.open(),
+        icon: Icon(icon),
+        label: Text(label, semanticsLabel: 'Filter by $filter: $label'),
+      ),
+    );
+  }
+
+  Widget _filters({required bool limited}) {
     final team = work.teamId == null
         ? 'All teams'
         : selectedTeamName ?? 'Team ${work.teamId}';
@@ -177,40 +223,13 @@ class _WorkListScreenState extends State<WorkListScreen> {
       child: Wrap(
         spacing: 8,
         children: [
-          MenuAnchor(
-            onOpen: () => setState(() => categoryMenuOpen = true),
-            onClose: () => setState(() => categoryMenuOpen = false),
-            menuChildren: [
-              for (final entry in workCategoryLabels.entries)
-                Semantics(
-                  selected: entry.key == work.category,
-                  child: MenuItemButton(
-                    key: ValueKey('work-category-${entry.key}'),
-                    style: entry.key == work.category
-                        ? MenuItemButton.styleFrom(
-                            backgroundColor: roles.accent,
-                            foregroundColor: roles.onAccent,
-                          )
-                        : null,
-                    trailingIcon: entry.key == work.category
-                        ? const Icon(Icons.check)
-                        : null,
-                    onPressed: () => selectFilter(entry.key, work.teamId),
-                    child: Text(entry.value),
-                  ),
-                ),
-            ],
-            builder: (context, menu, _) => OutlinedButton.icon(
-              key: const ValueKey('work-category'),
-              onPressed: limited
-                  ? null
-                  : () => menu.isOpen ? menu.close() : menu.open(),
-              icon: const Icon(Icons.filter_list),
-              label: Text(
-                category,
-                semanticsLabel: 'Filter by category: $category',
-              ),
-            ),
+          _filterMenu(
+            filter: 'category',
+            icon: Icons.filter_list,
+            selected: work.category,
+            labels: workCategoryLabels,
+            onSelect: (category) => selectFilter(category, work.teamId),
+            limited: limited,
           ),
           OutlinedButton.icon(
             key: const ValueKey('work-team'),
@@ -218,6 +237,15 @@ class _WorkListScreenState extends State<WorkListScreen> {
             icon: const Icon(Icons.groups_outlined),
             label: Text(team, semanticsLabel: 'Filter by team: $team'),
           ),
+          if (work.canChooseScope)
+            _filterMenu(
+              filter: 'scope',
+              icon: Icons.timelapse_outlined,
+              selected: work.allTime ? 'all' : 'campaign',
+              labels: const {'campaign': 'This campaign', 'all': 'All time'},
+              onSelect: selectScope,
+              limited: limited,
+            ),
         ],
       ),
     );
@@ -270,7 +298,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
                           ? null
                           : () => VisibleRefresh.manual(
                               context,
-                              onRefresh: work.loadMore,
+                              onRefresh: () => work.loadMore(isVisible: _isVisible),
                             ),
                       child: Text(
                         work.failed == WorkRead.nextPage
@@ -292,6 +320,9 @@ class _WorkListScreenState extends State<WorkListScreen> {
     String? rateLimit,
   ) {
     final total = work.total;
+    final campaign = work.campaign;
+    final showScopeTotal = campaign != null && work.category == 'all';
+    final count = (showScopeTotal ? campaign.inScope : null) ?? total;
     final busy = work.pending == WorkRead.firstPage;
     final filtered = work.category != 'all' || work.teamId != null;
     return Column(
@@ -319,27 +350,39 @@ class _WorkListScreenState extends State<WorkListScreen> {
           ),
         if (work.lastRead case final time?)
           RelativeReadTime(time: time, clock: widget.client.now),
+        if (count != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              '$count ${count == 1 ? 'item' : 'items'}'
+              '${campaign == null ? ', all time' : ' in ${campaign.selector}'}',
+              key: const ValueKey('work-count'),
+              style: Theme.of(context).textTheme.labelLarge,
+            ),
+          ),
+        if (showScopeTotal && campaign.inScope == null)
+          const Text('Campaign total unavailable.')
+        else if (showScopeTotal && count != total)
+          Text('$total tracked ${total == 1 ? 'work item matches' : 'work items match'}.'),
+        if (work.hasMore) Text('${work.items.length} loaded'),
         if (total != null && work.items.isEmpty && !work.hasMore) ...[
           if (work.failed == null && rateLimit == null)
             ReadNotice(
               icon: Icons.inbox_outlined,
-              title: filtered ? 'No matching work items' : 'No work items',
-              message: filtered
-                  ? 'No work items match the selected category and team.'
-                  : 'The controller has not reported any work items.',
+              title: filtered
+                  ? 'No matching work items'
+                  : campaign != null ? 'No tracked work items' : 'No work items',
+              message: campaign != null
+                  ? 'There are no tracked work items matching this campaign and category.'
+                  : filtered
+                      ? 'No work items match the selected category and team.'
+                      : 'The controller has not reported any work items.',
               action: filtered ? 'Clear filters' : 'Refresh',
               onAction: refresh == null
                   ? null
                   : (filtered ? clearFilters : refresh),
             ),
-        ] else if (total != null)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Text(
-              '${work.items.length} loaded · $total matching',
-              style: Theme.of(context).textTheme.labelLarge,
-            ),
-          ),
+        ],
       ],
     );
   }

@@ -8,6 +8,7 @@ import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/work_screens.dart';
 
 import 'factory_fixture.dart';
+import 'work_scope_fixture.dart';
 
 class _Wire implements FactoryTransport {
   _Wire(this.reply);
@@ -15,7 +16,7 @@ class _Wire implements FactoryTransport {
 
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async =>
-      reply(uri);
+      uri.path.endsWith('/campaigns') ? liveCampaigns() : reply(uri);
 
   @override
   void close() {}
@@ -152,7 +153,7 @@ void main() {
       var reads = 0;
       await mount(t, (_) => (++reads == 1 ? first : refresh).future);
       expect(find.semantics.byLabel('Reading work items'), findsOne);
-      expect(find.textContaining('loaded ·'), findsNothing);
+      expect(find.byKey(const ValueKey('work-count')), findsNothing);
       first.complete(ok(fixture('work-items', 'first_page')));
       await t.pumpAndSettle();
       final observed = find.text('Fixture issue 132');

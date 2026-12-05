@@ -96,6 +96,7 @@ void main() {
   test('reads live values, their coverage, and naive UTC timestamps', () async {
     final campaign = await parse(_row(17, status: 'finishing'));
     expect(campaign.id, 17);
+    expect(campaign.teamId, 42);
     expect(campaign.teamName, 'Fixture team');
     expect(campaign.selector, 'label:mobile');
     expect(campaign.status, CampaignStatus.finishing);

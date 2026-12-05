@@ -99,11 +99,12 @@ final class TeamPreset {
 }
 
 final class TeamSummary {
-  const TeamSummary._(this.supervisor);
+  const TeamSummary._(this.supervisor, this.activeCampaign);
 
   // Null means that the controller supplied no observation, not that it
   // observed an unbound team. The legacy `supervisor: "none"` is not a report.
   final SupervisorObservation? supervisor;
+  final TeamCampaignProgress? activeCampaign;
 
   static TeamSummary _decode(_Json data, int requestedId) {
     if (_positiveId(data['preset_id']) != requestedId) {
@@ -112,6 +113,30 @@ final class TeamSummary {
     final value = data['supervisor_observation'];
     return TeamSummary._(
       value == null ? null : SupervisorObservation._decode(value),
+      TeamCampaignProgress._active(data['campaign']),
+    );
+  }
+}
+
+/// Team progress is reported by the summary, not inferred from list measures.
+final class TeamCampaignProgress {
+  const TeamCampaignProgress._(this.done, this.inScope, this.closed, this.stale);
+
+  final int? done, inScope, closed;
+  final bool stale;
+
+  static TeamCampaignProgress? _active(Object? value) {
+    if (value == null) return null;
+    final campaign = _expect<_Json>(value);
+    final status = campaign['campaign_status'];
+    if (status != 'active' && status != 'finishing') return null;
+    int? count(String key) =>
+        campaign[key] == null ? null : _count(campaign[key]);
+    return TeamCampaignProgress._(
+      count('done_count'),
+      count('in_scope_count'),
+      count('closed_without_delivery_count'),
+      campaign['backlog_stale'] == true,
     );
   }
 }

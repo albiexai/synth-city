@@ -35,7 +35,20 @@ final class _Seed implements FactoryTransport {
         'instance': {'name_configured': true, 'name': 'Atlas Factory'},
       },
       '/api/v1/factory/overview' => fixture('overview', 'normal'),
-      '/api/v1/factory/work-items' => fixture('work-items', 'first_page'),
+      '/api/v1/factory/work-items' => {
+        ...fixture('work-items', 'first_page'),
+        if (uri.queryParameters['campaign_id'] == '7') ...{
+          'total': 2,
+          'has_more': false,
+          'next_cursor': null,
+          'campaign': {
+            'id': 7,
+            'selector': 'milestone:Sample release',
+            'in_scope': 63,
+            'done': 34,
+          },
+        },
+      },
       '/api/v1/factory/work-items/132' => {
         'schema_version': 1,
         'work_item': fixture('work-items', 'first_page')['items'][0],
@@ -48,6 +61,12 @@ final class _Seed implements FactoryTransport {
       },
       '/api/v1/agent-teams/presets/1/summary' => {
         'preset_id': 1,
+        'campaign': {
+          'campaign_status': 'active',
+          'done_count': 34,
+          'in_scope_count': 63,
+          'closed_without_delivery_count': 2,
+        },
         'supervisor_observation': {
           'actor_id': 3,
           'address': {'actor_id': 3, 'display_name': 'Release Supervisor'},
@@ -83,7 +102,7 @@ final class _Seed implements FactoryTransport {
             'id': 7,
             'selector': 'milestone:Sample release',
             'status': 'active',
-            'team': {'name': 'Release crew'},
+            'team': {'id': 1, 'name': 'Release crew'},
             'started_at': stamp,
             'source': {'kind': 'live', 'as_of': stamp},
             'merged': {'value': 34},
@@ -195,6 +214,10 @@ void main() {
             await tap(find.byKey(const ValueKey('nav-work')));
             final row = find.text('Fixture issue 132');
             expect(row, findsOneWidget);
+            expect(
+              find.text('63 items in milestone:Sample release'),
+              findsOneWidget,
+            );
             if (screen == 'item') {
               await tap(row);
               expect(find.text('Work item'), findsOneWidget);
@@ -226,6 +249,10 @@ void main() {
           } else if (screen == 'overview') {
             expect(find.text('Live'), findsOneWidget);
             expect(t.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
+          }
+          if (screen == 'overview' || screen == 'supervisor') {
+            expect(find.text('34 of 63 done'), findsOneWidget);
+            expect(find.text('2 closed without delivery'), findsOneWidget);
           }
           await expectLater(
             find.byKey(frame),
