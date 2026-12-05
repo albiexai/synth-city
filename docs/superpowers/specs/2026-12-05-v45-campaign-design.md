@@ -61,10 +61,10 @@ The items are planned as **one PR each, under 1,500 changed lines**, following t
 
 | Part | Items (planned sizes) | Ready when |
 |---|---|---|
-| Installation health | 7 items: IH-1, IH-2a, IH-2b, IH-3, IH-4, IH-5a, IH-5b (plan `docs/superpowers/plans/2026-12-05-installation-health.md`) | IH-1 at launch; IH-2a and IH-2b after IH-1; IH-3 after both; IH-4 after IH-3; IH-5a after S1-d; IH-5b after S2-b1. Step 2's reads item comes after IH-3. |
+| Installation health | 8 items: IH-1, IH-2a, IH-2b, IH-3, IH-4a, IH-4b, IH-5a, IH-5b (plan `docs/superpowers/plans/2026-12-05-installation-health.md`) | IH-1 at launch; IH-2a and IH-2b after IH-1; IH-3 after both; IH-4a after IH-3; IH-4b after IH-4a; IH-5a after S1-d; IH-5b after S2-b1. Step 2's reads item comes after IH-3. |
 | Step 1 | 7 items, S1-a1, S1-a2, S1-b, S1-c1, S1-c2, S1-d, S1-e (Delivery section of `docs/superpowers/plans/2026-12-04-multi-user-step1-users-roles.md`) | S1-a1 at launch; S1-a2 and S1-b after S1-a1; then S1-c1 → S1-c2 → S1-d → S1-e. Step 2's sessions item after S1-b; IH-5a and step 3 (web) after S1-d. |
 | Step 2 | 6 items, S2-a, S2-b1, S2-b2, S2-c1, S2-c2, S2-d (Delivery section of `docs/superpowers/plans/2026-12-05-multi-user-step2-signin.md`) | S2-a after S1-e; S2-b1 and S2-c1 after S2-a; S2-b2 after S2-b1; S2-c2 after S2-c1, S2-b1 and IH-3; S2-d after S2-b1 and S2-c2. |
-| Step 3, web | about 2 items: Directors on the team pages; enabling actions by role | After S1-d, the API. Enabling by role also needs S2-d. |
+| Step 3, web | 6 items, S3-b1, S3-a, S3-b2, S3-b3, S3-c, S3-d (Delivery section of `docs/superpowers/plans/2026-12-05-multi-user-step3-web.md`) | S3-b1 after S2-d; S3-a after S3-b1 and S1-d; S3-b2 after S3-b1; S3-b3 after S3-b2; S3-c after S3-b1 and S2-b1; S3-d after S3-a, S3-b3 and S3-c. |
 | Step 3, TUI | outside agent | After S1-d and S2-b2 are on `master` |
 
 **Multi-user checks for installation health:**
@@ -100,8 +100,12 @@ The items are planned as **one PR each, under 1,500 changed lines**, following t
 2. The installation-health spec refreshed for the 4.5 cut and the multi-user checks (#978), then its plan.
 3. The step 1 plan resized into items S1-a1 to S1-e.
 4. The step 2 plan (`docs/superpowers/plans/2026-12-05-multi-user-step2-signin.md`).
-5. The step 3 (web) plan.
+5. The step 3 (web) plan (`docs/superpowers/plans/2026-12-05-multi-user-step3-web.md`).
 6. The v4.5 charters and launch plan.
+
+## 8.1 Mockups
+
+The screens for installation health and steps 2 and 3 are in `docs/superpowers/mockups/v4.5/` (HTML with `?theme=dark`, plus light and dark PNGs). Each plan maps its items to them.
 
 ## 9. Left to the builder
 

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sign in, not admitted</title>
+</head>
+<body>
+<style>
+body{margin:0}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--mfg:hsl(0 0% 40%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--destructive:hsl(0 70% 45%);--errbg:hsl(0 70% 45% / .07);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:15px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--mfg:hsl(0 0% 62%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--destructive:hsl(0 72% 66%);--errbg:hsl(0 72% 66% / .12)}
+.btn{display:flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:0 16px;border-radius:8px;font:500 15px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;text-decoration:none}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-g{background:transparent;color:var(--fg);border-color:var(--border)}
+.muted{color:var(--mfg)}
+</style>
+<div class="sc" style="width:390px;height:844px;box-sizing:border-box;display:flex;flex-direction:column">
+  <header style="height:56px;border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 16px"><strong>Albiex Synth City</strong></header>
+  <main style="padding:28px 16px;display:flex;flex-direction:column;gap:18px">
+    <h1 style="margin:0;font-size:22px;font-weight:600">Sign in to Albiex Synth City</h1>
+    <div role="alert" style="border:1px solid var(--destructive);background:var(--errbg);border-radius:8px;padding:12px 14px">
+      <strong style="color:var(--destructive)">This GitHub account is not admitted</strong>
+      <p style="margin:6px 0 0;font-size:14px">You signed in as <strong>kchen-dev</strong>, which hasn't been added here. Ask an admin to add you on the Users page, then sign in again.</p>
+    </div>
+    <a class="btn btn-p" href="#">Sign in with a different account</a>
+    <button class="btn btn-g">Use the emergency key</button>
+    <p class="muted" style="margin:0;font-size:13px">"Sign in with a different account" asks GitHub to let you pick another account.</p>
+  </main>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

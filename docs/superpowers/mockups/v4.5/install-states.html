@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Installation states</title>
+</head>
+<body>
+<style>
+body{margin:0}
+a{color:var(--primary)}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--muted:hsl(0 0% 96%);--mfg:hsl(0 0% 40%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--destructive:hsl(0 70% 45%);--errbg:hsl(0 70% 45% / .07);--warnbg:hsl(45 80% 45% / .14);--warnbd:hsl(45 80% 45%);--infobg:hsl(200 80% 32% / .08);--infobd:hsl(200 80% 32%);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--muted:hsl(0 0% 14%);--mfg:hsl(0 0% 62%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--destructive:hsl(0 72% 66%);--errbg:hsl(0 72% 66% / .12);--warnbg:hsl(45 90% 50% / .16);--warnbd:hsl(45 90% 50%);--infobg:hsl(200 70% 50% / .12);--infobd:hsl(200 70% 50%)}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:8px;font:500 14px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;white-space:nowrap}
+.btn-o{background:var(--card);color:var(--fg);border-color:var(--border)}
+.btn[aria-disabled=true]{opacity:.45;cursor:not-allowed}
+.muted{color:var(--mfg)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.lbl{font-size:12px;font-weight:600;color:var(--mfg);margin:0 0 6px}
+.ban{border-radius:8px;padding:12px 14px;display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+.info{border:1px solid var(--infobd);background:var(--infobg)}
+.warn{border:1px solid var(--warnbd);background:var(--warnbg)}
+.err{border:1px solid var(--destructive);background:var(--errbg)}
+</style>
+<div class="sc" style="width:1280px;height:980px;box-sizing:border-box;padding:28px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px;align-content:start">
+  <div><p class="lbl">Just started: checks warming up</p><div class="ban info" role="status"><span><strong>Checking the installation…</strong> First results in about a minute. Nothing is shown as passing until then.</span></div></div>
+  <div><p class="lbl">Results are stale (no successful run for 2 × the interval)</p><div class="ban warn" role="status"><span><strong>Results are 24 minutes old</strong>, so every check counts as unknown. The last run failed to finish.</span><button class="btn btn-o">Check now</button></div></div>
+  <div><p class="lbl">Never stored after the grace period</p><div class="ban err" role="alert"><span><strong>The checks have not run since the controller started.</strong> /health reports installation_checks_unknown.</span><button class="btn btn-o">Check now</button></div></div>
+  <div><p class="lbl">No layout file (dev, CI, Quick start without one)</p><div class="ban info" role="status"><span><strong>Using a derived layout.</strong> Checks run and show here, but they do not affect /health. Add a layout file to make them count.</span></div></div>
+  <div style="grid-column:1 / -1"><p class="lbl">Layout file has errors: checks that depend on those fields are unknown</p><div class="ban err" role="alert"><div><strong>/etc/synth-city/layout.toml has 2 errors</strong><ul style="margin:6px 0 0;padding-left:18px"><li class="mono">agent_user: required field missing</li><li class="mono">state_dir: not a directory (value hidden)</li></ul><div class="muted" style="margin-top:6px;font-size:13px">6 checks are unknown because of this. The other 28 ran.</div></div></div></div>
+  <div><p class="lbl">Keyless Quick start: fixes need a key</p><div class="ban info" role="status"><span>Set an operator key in backend/.env to enable one-click fixes. Printed commands still work.</span><button class="btn btn-o" aria-disabled="true">Re-run readiness</button></div></div>
+  <div><p class="lbl">Sign-in on, a member</p><div class="ban info" role="status"><span>Installation is for admins, so members don't see it in the menu. Opening its address shows: <strong>"Only admins can view the installation."</strong></span></div></div>
+  <div style="grid-column:1 / -1"><p class="lbl">Readiness panel for someone who is not a Director of the team</p><div class="ban info" role="note"><span><strong>You can view readiness but not acknowledge warnings.</strong> Only this team's Directors can. Admins: add yourself as a Director first.</span><button class="btn btn-o" aria-disabled="true">Acknowledge…</button></div></div>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

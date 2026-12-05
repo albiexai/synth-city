@@ -125,6 +125,28 @@ Test `test_open_and_agent_writes_refuse_anonymous_with_signin_on` walks every `o
   - The **Android app** does not work until its own sign-in milestone. It never holds the key.
 - The user guide states both.
 
+**R12. Amendments from the step 3 (web) plan review.**
+- **S2-a** adds the anonymous `GET /auth/status` → `{signin_enabled, device_flow_enabled}`, always 200 and classified `public`.
+- **S2-a** defines `GET /auth/me` as `{user_id, github_login, display_name, role, credential, directed_preset_ids, github_avatar_url}`; S3-b1 fills in `directed_preset_ids`.
+- **S2-b1:** `GET /users` returns `github_user_id`, `github_avatar_url` and `removed_at`, and `POST /users` returns the created user.
+- **S2-c1** classifies these reads as `user`: a team's audit events, scope limits, work-item revisions and `GET /users`. Design decision 6: everyone signed in sees every team.
+
+**R13. Mockup review (Director-approved, 2026-12-05).**
+- **`github_identity_mismatch` is gone** (R2 superseded it). The only admission refusal is `not_admitted`. In Task 4 and Review Focus 1, read `test_login_renamed_and_taken_over_not_admitted`.
+- **Preview before saving, owned by S2-b1:** `GET /users/github/{login}` (admin, or the emergency key) returns `{github_user_id, login, name, avatar_url, created_at}` without saving. Both `POST /users` and `POST /users/bootstrap/claim` take the previewed `github_user_id` and refuse 409 `github_identity_changed` when the login now resolves to another id. This replaces the step 3 plan's R8 route. Tests:
+  - `test_add_user_refuses_changed_identity`;
+  - `test_claim_refuses_changed_identity`.
+- **`factory_users.last_signed_in_at`** is set in `complete_signin` (S2-b1); key use does not set it. `GET /users` returns it **to admins only** (null for members). Tests:
+  - `test_last_signin_hidden_from_members`;
+  - `test_key_use_does_not_set_last_signin`.
+- **"Sign in with a different account":** `POST /auth/github/web/start {select_account: true}` adds `prompt=select_account` to the authorize URL.
+- **Naming:** `/auth/status` and the sign-in page name the product only, never the factory.
+- **Mockups** (binding for layout and copy; the plan wins on a conflict):
+
+| Item | Mockups |
+|---|---|
+| S2-d | `sign-in.html`, `sign-in-phone.html`, `sign-in-states.html`, `header-states.html` |
+
 **R11. Dependencies.** Every user-authority route is resolved by step 1's resolver after S1-c2. Ticket principals and `actor_user_id` arrive in S1-e. S2-a therefore needs S1-e, and S1-d's user removal calls `revoke_user_sessions`, which S2-a adds.
 
 ## Review Focus

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Header sign-in states</title>
+</head>
+<body>
+<style>
+body{margin:0}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--muted:hsl(0 0% 96%);--mfg:hsl(0 0% 40%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--warnbg:hsl(45 80% 45% / .14);--warnbd:hsl(45 80% 45%);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--muted:hsl(0 0% 14%);--mfg:hsl(0 0% 62%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--warnbg:hsl(45 90% 50% / .16);--warnbd:hsl(45 90% 50%)}
+.bar{height:56px;border:1px solid var(--border);border-radius:8px;background:var(--bg);display:flex;align-items:center;justify-content:space-between;padding:0 16px;gap:12px}
+.btn{display:inline-flex;align-items:center;min-height:34px;padding:0 12px;border-radius:8px;font:500 13px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid var(--border);background:var(--card);color:var(--fg);cursor:pointer}
+.badge{display:inline-flex;align-items:center;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600;border:1px solid var(--border)}
+.avatar{width:28px;height:28px;border-radius:50%;background:hsl(200 40% 75%);display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:hsl(0 0% 9%)}
+.muted{color:var(--mfg)}
+.lbl{font-size:12px;font-weight:600;color:var(--mfg);margin:0 0 6px}
+</style>
+<div class="sc" style="width:1280px;height:420px;box-sizing:border-box;padding:28px;display:flex;flex-direction:column;gap:18px">
+  <div><p class="lbl">Sign-in off (today, and the live factory at 4.5): unchanged</p>
+    <div class="bar"><div style="display:flex;align-items:baseline;gap:10px"><strong style="font-size:16px">Albiex Synth City</strong><span class="muted" style="font-size:13px">Main factory</span></div><span class="muted" style="font-size:13px">(today's header, nothing added)</span></div></div>
+  <div><p class="lbl">Signed in with GitHub</p>
+    <div class="bar"><div style="display:flex;align-items:baseline;gap:10px"><strong style="font-size:16px">Albiex Synth City</strong><span class="muted" style="font-size:13px">Main factory</span></div>
+      <div style="display:flex;align-items:center;gap:10px"><span class="avatar" aria-hidden="true">MP</span><span>mpatel <span class="muted">· member</span></span><button class="btn">Sign out</button></div></div></div>
+  <div><p class="lbl">Sign-in on, using the emergency key</p>
+    <div class="bar"><div style="display:flex;align-items:baseline;gap:10px"><strong style="font-size:16px">Albiex Synth City</strong><span class="muted" style="font-size:13px">Main factory</span></div>
+      <div style="display:flex;align-items:center;gap:10px"><span class="badge" style="background:var(--warnbg);border-color:var(--warnbd)">Emergency key · actions audited as such</span><button class="btn">Forget key</button></div></div></div>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

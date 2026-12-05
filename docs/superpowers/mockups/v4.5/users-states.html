@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Users dialogs and refusals</title>
+</head>
+<body>
+<style>
+body{margin:0}
+a{color:var(--primary)}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--muted:hsl(0 0% 96%);--mfg:hsl(0 0% 40%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--destructive:hsl(0 70% 45%);--dfg:#fff;--errbg:hsl(0 70% 45% / .07);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--muted:hsl(0 0% 14%);--mfg:hsl(0 0% 62%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--destructive:hsl(0 72% 66%);--dfg:hsl(0 0% 6%);--errbg:hsl(0 72% 66% / .12)}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:8px;font:500 14px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;white-space:nowrap}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-d{background:var(--destructive);color:var(--dfg)}
+.btn-o{background:var(--card);color:var(--fg);border-color:var(--border)}
+.btn-s{min-height:30px;padding:0 10px;font-size:13px}
+.muted{color:var(--mfg)}
+.lbl{font-size:12px;font-weight:600;color:var(--mfg);margin:0 0 6px}
+.dlg{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:22px;display:flex;flex-direction:column;gap:14px;box-shadow:0 16px 40px hsl(0 0% 0% / .18)}
+.err{border:1px solid var(--destructive);background:var(--errbg);border-radius:8px;padding:10px 12px}
+select,input{height:36px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--fg);font:inherit}
+</style>
+<div class="sc" style="width:1280px;height:900px;box-sizing:border-box;padding:28px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;align-content:start">
+  <div><p class="lbl">Edit the first admin (409 bootstrap_user_fixed)</p>
+    <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="e1"><h2 id="e1" style="margin:0;font-size:17px">Edit jdirector</h2>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:500">Display name<input type="text" value="J. Director"></label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:500">Role<select><option>member</option><option selected>admin</option></select></label>
+      <div class="err" role="alert"><strong style="color:var(--destructive)">The first admin's role can't be changed</strong><div>The first admin is tied to the emergency key and stays an admin. The display name can still change.</div></div>
+      <div style="display:flex;justify-content:space-between;gap:8px"><span></span><div style="display:flex;gap:8px"><button class="btn btn-o">Cancel</button><button class="btn btn-p">Save</button></div></div></div></div>
+  <div><p class="lbl">Remove user who is the last Director of some teams (409 last_team_director)</p>
+    <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="e2"><h2 id="e2" style="margin:0;font-size:17px">Remove mpatel?</h2>
+      <div class="err" role="alert"><strong style="color:var(--destructive)">mpatel is the only Director of 2 teams</strong><div style="margin-top:4px">Add another Director to each first:</div><ul style="margin:6px 0 0;padding-left:18px"><li><a href="#">Synth City core team › Directors</a></li><li><a href="#">Website team › Directors</a></li></ul></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn btn-o">Close</button></div></div></div>
+  <div><p class="lbl">Add user: already added (409 user_exists)</p>
+    <div class="dlg"><label style="display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:500">GitHub login<input type="text" value="mpatel" aria-describedby="ux" style="border-color:var(--destructive)"></label><span id="ux" style="color:var(--destructive)">mpatel is already a user. <a href="#">Open mpatel</a></span></div></div>
+  <div><p class="lbl">Add user: login not found (404 github_login_not_found) or changed hands since the preview (409 github_identity_changed)</p>
+    <div class="dlg"><div class="err" role="alert"><strong style="color:var(--destructive)">The account behind "kchen-dev" changed since you checked it</strong><div>Nothing was saved. Check the login again before adding.</div></div><div style="display:flex;justify-content:flex-end"><button class="btn btn-p">Check again</button></div></div></div>
+  <div style="grid-column:1 / -1"><p class="lbl">A removed user in the list (re-adding revives the same user)</p>
+    <div class="dlg" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;box-shadow:none"><span><strong style="color:var(--mfg)">arivera</strong> <span class="muted">· removed 3 Dec by jdirector · was a member</span></span><button class="btn btn-o btn-s">Add again…</button></div></div>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sign-in states</title>
+</head>
+<body>
+<style>
+body{margin:0}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--mfg:hsl(0 0% 40%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--destructive:hsl(0 70% 45%);--errbg:hsl(0 70% 45% / .07);--infobg:hsl(200 80% 32% / .08);--infobd:hsl(200 80% 32%);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--mfg:hsl(0 0% 62%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--destructive:hsl(0 72% 66%);--errbg:hsl(0 72% 66% / .12);--infobg:hsl(200 70% 50% / .12);--infobd:hsl(200 70% 50%)}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:22px;display:flex;flex-direction:column;gap:12px}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 16px;border-radius:8px;font:500 15px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-g{background:transparent;color:var(--fg);border-color:var(--border)}
+.muted{color:var(--mfg)}
+.lbl{font-size:12px;font-weight:600;color:var(--mfg);margin:0 0 6px}
+.alert{border-radius:8px;padding:12px 14px}
+</style>
+<div class="sc" style="width:1280px;height:640px;box-sizing:border-box;padding:28px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;align-content:start">
+  <div><p class="lbl">Callback: finishing sign-in</p><div class="card" role="status" aria-live="polite">
+    <div style="width:28px;height:28px;border-radius:50%;border:3px solid var(--border);border-top-color:var(--primary)" aria-hidden="true"></div>
+    <strong>Finishing sign-in…</strong><span class="muted">The code from GitHub has been removed from the address bar.</span></div></div>
+  <div><p class="lbl">GitHub unavailable (github_unavailable)</p><div class="card">
+    <div class="alert" role="alert" style="border:1px solid var(--destructive);background:var(--errbg)"><strong>GitHub didn't answer</strong><p style="margin:4px 0 0">Try again in a minute. If GitHub is down, use the emergency key.</p></div>
+    <button class="btn btn-p">Try again</button><button class="btn btn-g">Use the emergency key</button></div></div>
+  <div><p class="lbl">Sign-in set up wrong (signin_misconfigured)</p><div class="card">
+    <div class="alert" role="alert" style="border:1px solid var(--destructive);background:var(--errbg)"><strong>Sign-in isn't set up correctly</strong><p style="margin:4px 0 0">An admin needs to check the GitHub OAuth app settings. The Installation page shows what is wrong.</p></div>
+    <button class="btn btn-g">Use the emergency key</button></div></div>
+  <div><p class="lbl">Session expired or ended by an admin</p><div class="card">
+    <div class="alert" role="status" style="border:1px solid var(--infobd);background:var(--infobg)"><strong>You've been signed out</strong><p style="margin:4px 0 0">Your session ended. Sign in again to continue where you were.</p></div>
+    <button class="btn btn-p">Sign in with GitHub</button></div></div>
+  <div style="grid-column:1 / -1"><p class="lbl">Emergency key rejected (operator_token_invalid)</p><div class="card" style="max-width:420px">
+    <label style="display:flex;flex-direction:column;gap:4px;font-weight:500">Emergency key<input type="password" value="xxxxxxxxxxxxxxxx" aria-describedby="kerr" style="height:40px;padding:0 10px;border:1px solid var(--destructive);border-radius:8px;background:var(--card);color:var(--fg)"></label>
+    <span id="kerr" style="color:var(--destructive)">That key was rejected. Check it and try again.</span>
+    <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn btn-g">Cancel</button><button class="btn btn-p">Use key</button></div></div></div>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

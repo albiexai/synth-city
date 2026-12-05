@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Team page, member read-only</title>
+</head>
+<body>
+<style>
+body{margin:0}
+a{color:var(--primary)}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--muted:hsl(0 0% 96%);--mfg:hsl(0 0% 40%);--accent:hsl(0 0% 92%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--infobg:hsl(200 80% 32% / .08);--infobd:hsl(200 80% 32%);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--muted:hsl(0 0% 14%);--mfg:hsl(0 0% 62%);--accent:hsl(0 0% 16%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--infobg:hsl(200 70% 50% / .12);--infobd:hsl(200 70% 50%)}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:8px;font:500 14px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;white-space:nowrap}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-o{background:var(--card);color:var(--fg);border-color:var(--border)}
+.btn[aria-disabled=true]{opacity:.45;cursor:not-allowed}
+.card{background:var(--card);border:1px solid var(--border);border-radius:8px}
+.badge{display:inline-flex;align-items:center;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600;border:1px solid var(--border);white-space:nowrap}
+.muted{color:var(--mfg)}
+.nav a{display:flex;align-items:center;min-height:40px;padding:0 10px;border-left:4px solid transparent;border-radius:4px;color:var(--mfg);text-decoration:none}
+.nav a.on{border-left-color:var(--primary);background:var(--accent);color:var(--fg);font-weight:600}
+.avatar{border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-weight:700;color:hsl(0 0% 9%)}
+.notice{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--infobd);background:var(--infobg);border-radius:8px;padding:10px 14px}
+.mrow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:12px 16px;border-top:1px solid var(--border);align-items:center}
+</style>
+<div class="sc" style="width:100%;min-height:1000px;display:flex;flex-direction:column">
+  <header style="height:56px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 20px">
+    <div style="display:flex;align-items:baseline;gap:10px"><strong style="font-size:16px">Albiex Synth City</strong><span class="muted" style="font-size:13px">Main factory</span></div>
+    <div style="display:flex;align-items:center;gap:10px"><span class="avatar" style="width:28px;height:28px;font-size:12px;background:hsl(200 40% 75%)" aria-hidden="true">MP</span><span>mpatel <span class="muted">· member</span></span><button class="btn btn-o" style="min-height:30px;font-size:13px">Sign out</button></div>
+  </header>
+  <div style="display:flex;flex-wrap:wrap;flex:1">
+    <nav class="nav" aria-label="Main navigation" style="flex:0 0 200px;border-right:1px solid var(--border);padding:8px;display:flex;flex-direction:column;gap:2px">
+      <a href="#">Overview</a><a href="#">Work</a><a href="#">Repositories</a><a class="on" href="#">Teams</a><a href="#">Live sessions</a><a href="#">Harnesses</a><a href="#">Agent Mail</a><a href="#">Insights</a>
+    </nav>
+    <main style="flex:999 1 560px;min-width:0;padding:24px 28px;display:flex;flex-direction:column;gap:18px">
+      <header style="display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px">
+          <div style="display:flex;align-items:center;gap:12px"><h1 style="margin:0;font-size:24px;font-weight:600">Docs team</h1><span class="badge">Autonomy off</span></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-o" aria-disabled="true" aria-describedby="ro">Autonomy</button><button class="btn btn-p" aria-disabled="true" aria-describedby="ro">Plan launch</button><button class="btn btn-o" aria-disabled="true" aria-describedby="ro">Edit</button>
+          </div>
+        </div>
+        <dl style="margin:0;display:flex;flex-wrap:wrap;gap:6px 20px">
+          <div style="display:flex;gap:6px"><dt class="muted">Leader:</dt><dd style="margin:0">L1</dd></div>
+          <div style="display:flex;gap:6px"><dt class="muted">Repositories:</dt><dd style="margin:0">docs-site</dd></div>
+          <div style="display:flex;gap:6px"><dt class="muted">Directors:</dt><dd style="margin:0">sokafor</dd></div>
+          <div style="display:flex;gap:6px"><dt class="muted">Created by:</dt><dd style="margin:0">sokafor · 2 Dec 2026</dd></div>
+        </dl>
+      </header>
+      <div id="ro" class="notice" role="note">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="flex:none;margin-top:1px"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+        <div><strong>You can view this team but not act on it.</strong> Only its Directors can launch, pause or change it. Ask sokafor to add you as a Director.</div>
+      </div>
+      <section class="card" aria-label="Members">
+        <div style="padding:12px 16px;display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0;font-size:15px">Members</h2><button class="btn btn-o" style="min-height:30px;font-size:13px" aria-disabled="true" aria-describedby="ro">Add member</button></div>
+        <div class="mrow"><strong>L1 · Leader</strong><span class="muted">GPT-6.1 Terra</span><span><span class="badge">idle</span></span><span class="muted">Codex CLI</span></div>
+        <div class="mrow"><strong>B1 · builder</strong><span class="muted">Claude Sonnet 5.5</span><span><span class="badge" style="color:var(--primary);border-color:var(--primary)">working on #412</span></span><span class="muted">Claude Code</span></div>
+        <div class="mrow"><strong>V1 · reviewer</strong><span class="muted">GPT-6.2 Astra</span><span><span class="badge">idle</span></span><span class="muted">Codex CLI</span></div>
+      </section>
+      <section class="card" aria-label="Work">
+        <div style="padding:12px 16px;display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0;font-size:15px">Recent work</h2><a href="#">All work ›</a></div>
+        <div class="mrow" style="grid-template-columns:minmax(0,3fr) minmax(0,1fr) minmax(0,1fr)"><span>#412 Search results page shows stale index</span><span><span class="badge">verifying</span></span><span class="muted">PR #418</span></div>
+        <div class="mrow" style="grid-template-columns:minmax(0,3fr) minmax(0,1fr) minmax(0,1fr)"><span>#405 Broken links in the API guide</span><span><span class="badge" style="color:var(--primary);border-color:var(--primary)">merged</span></span><span class="muted">PR #409</span></div>
+      </section>
+    </main>
+  </div>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

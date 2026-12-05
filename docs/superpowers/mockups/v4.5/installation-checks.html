@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Installation checks</title>
+</head>
+<body>
+<style>
+body{margin:0}
+a{color:var(--primary)}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--muted:hsl(0 0% 96%);--mfg:hsl(0 0% 40%);--accent:hsl(0 0% 92%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--destructive:hsl(0 70% 45%);--warnbg:hsl(45 80% 45% / .14);--warnbd:hsl(45 80% 45%);--info:hsl(200 80% 32%);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--muted:hsl(0 0% 14%);--mfg:hsl(0 0% 62%);--accent:hsl(0 0% 16%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--destructive:hsl(0 72% 66%);--warnbg:hsl(45 90% 50% / .16);--warnbd:hsl(45 90% 50%);--info:hsl(200 70% 50%)}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:8px;font:500 14px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;white-space:nowrap}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-o{background:var(--card);color:var(--fg);border-color:var(--border)}
+.btn-s{min-height:30px;padding:0 10px;font-size:13px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:8px}
+.badge{display:inline-flex;align-items:center;gap:4px;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600;border:1px solid var(--border);white-space:nowrap}
+.b-fail{color:var(--destructive);border-color:var(--destructive)}
+.b-warn{background:var(--warnbg);border-color:var(--warnbd)}
+.b-pass{color:var(--primary);border-color:var(--primary)}
+.b-unk{background:var(--muted);color:var(--mfg)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.muted{color:var(--mfg)}
+.nav a{display:flex;align-items:center;gap:8px;min-height:40px;padding:0 10px;border-left:4px solid transparent;border-radius:4px;color:var(--mfg);text-decoration:none;font-size:14px}
+.nav a.on{border-left-color:var(--primary);background:var(--accent);color:var(--fg);font-weight:600}
+.row{display:flex;flex-wrap:wrap;gap:10px 16px;padding:14px 16px;border-top:1px solid var(--border);align-items:flex-start}.row>:nth-child(1){flex:0 0 110px}.row>:nth-child(2){flex:1 1 260px;min-width:0}.row>:nth-child(3){flex:1.3 1 300px;min-width:0}
+.cmd{display:flex;align-items:center;gap:8px;background:var(--muted);border:1px solid var(--border);border-radius:6px;padding:6px 8px}
+.cmd code{flex:1;min-width:0;overflow-wrap:anywhere}
+.tab{padding:8px 14px;border-bottom:2px solid transparent;color:var(--mfg);font-weight:500}
+.tab.on{border-bottom-color:var(--primary);color:var(--fg)}
+</style>
+<div class="sc" style="width:100%;min-height:1120px;display:flex;flex-direction:column">
+  <header style="height:56px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 20px;gap:12px">
+    <div style="display:flex;align-items:baseline;gap:10px"><strong style="font-size:16px">Albiex Synth City</strong><span class="muted" style="font-size:13px">Main factory</span></div>
+    
+  </header>
+  <div style="display:flex;flex-wrap:wrap;flex:1">
+    <nav class="nav" aria-label="Main navigation" style="flex:0 0 200px;border-right:1px solid var(--border);padding:8px;display:flex;flex-direction:column;gap:2px">
+      <a href="#">Overview</a><a href="#">Work</a><a href="#">Repositories</a><a href="#">Teams</a><a href="#">Live sessions</a><a href="#">Harnesses</a><a href="#">Agent Mail</a><a href="#">Insights</a><a class="on" href="#">Installation</a>
+    </nav>
+    <main style="flex:999 1 560px;min-width:0;padding:24px 28px;display:flex;flex-direction:column;gap:18px">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:12px">
+        <div>
+          <h1 style="margin:0;font-size:24px;font-weight:600">Installation</h1>
+          <p class="muted" style="margin:4px 0 0">Dedicated mode · layout file /etc/synth-city/layout.toml · checked 3 min ago</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-o">Copy doctor command</button><button class="btn btn-p">Check now</button></div>
+      </div>
+      <div style="display:flex;gap:4px;border-bottom:1px solid var(--border)"><span class="tab on">Checks</span><span class="tab">Settings in force</span></div>
+      <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px">
+        <div class="card" style="padding:12px 14px"><div class="muted" style="font-size:12px">Required failing</div><div style="font-size:22px;font-weight:600;color:var(--destructive)">2</div></div>
+        <div class="card" style="padding:12px 14px"><div class="muted" style="font-size:12px">Unknown</div><div style="font-size:22px;font-weight:600">1</div></div>
+        <div class="card" style="padding:12px 14px"><div class="muted" style="font-size:12px">Warnings</div><div style="font-size:22px;font-weight:600">2</div></div>
+        <div class="card" style="padding:12px 14px"><div class="muted" style="font-size:12px">Passing</div><div style="font-size:22px;font-weight:600;color:var(--primary)">31</div></div>
+      </div>
+      <section class="card" aria-label="Secrets">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px"><h2 style="margin:0;font-size:15px">Secrets</h2><span class="muted" style="font-size:12px">2 checks</span></div>
+        <div class="row">
+          <span class="badge b-fail">Fail · required</span>
+          <div><div style="font-weight:600">A credential is in a tmux environment</div><div class="muted mono">secrets.env_credentials · tmux:synth-team-9</div><div class="muted" style="font-size:13px;margin-top:4px">Variable OPERATOR_TOKEN holds the operator key. Any pane on this tmux server can read it. Values are never shown.</div></div>
+          <div style="display:flex;flex-direction:column;gap:6px"><span class="muted" style="font-size:12px">Fix, step 1: remove it from the session</span><div class="cmd"><code class="mono">agent-tmux set-environment -u -t synth-team-9 OPERATOR_TOKEN</code><button class="btn btn-o btn-s">Copy</button></div><span class="muted" style="font-size:12px">Step 2: the key was exposed, so rotate it: set a new OPERATOR_TOKEN in backend/.env and restart. Then Check now.</span></div>
+        </div>
+        <div class="row">
+          <span class="badge b-pass">Pass</span>
+          <div><div style="font-weight:600">Operator key file is private</div><div class="muted mono">secrets.operator_key_file</div></div>
+          <div class="muted" style="font-size:13px">backend/.env · owner controller · mode 600</div>
+        </div>
+      </section>
+      <section class="card" aria-label="Repositories and GitHub">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px"><h2 style="margin:0;font-size:15px">Repositories and GitHub</h2><span class="muted" style="font-size:12px">6 checks · 2 scopes</span></div>
+        <div class="row">
+          <span class="badge b-fail">Fail · required</span>
+          <div><div style="font-weight:600">CI does not run on the base branch</div><div class="muted mono">github.ci_on_base · scope:12 (docs-site, release/v2)</div><div class="muted" style="font-size:13px;margin-top:4px">No workflow triggers on pull requests into release/v2. Autonomy readiness shows this as "would block"; it is not enforced in 4.5.</div></div>
+          <div style="display:flex;flex-direction:column;gap:6px"><span class="muted" style="font-size:12px">Fix: add the branch to a workflow's triggers</span><div class="cmd" style="align-items:flex-start"><pre class="mono" style="margin:0;flex:1;min-width:0;white-space:pre-wrap">on:
+  pull_request:
+    branches: [main, release/v2]</pre><button class="btn btn-o btn-s">Copy</button></div></div>
+        </div>
+        <div class="row">
+          <span class="badge b-unk">Unknown</span>
+          <div><div style="font-weight:600">Agent token rights could not be read</div><div class="muted mono">github.agent_token_rights</div><div class="muted" style="font-size:13px;margin-top:4px">GitHub did not answer within 10 s. Unknown is never counted as passing.</div></div>
+          <div><button class="btn btn-o btn-s">Check again</button></div>
+        </div>
+      </section>
+      <section class="card" aria-label="Teams">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px"><h2 style="margin:0;font-size:15px">Teams</h2><span class="muted" style="font-size:12px">4 checks</span></div>
+        <div class="row">
+          <span class="badge b-warn">Warn</span>
+          <div><div style="font-weight:600">A member is not registered with Agent Mail</div><div class="muted mono">teams.members_registered · preset:9 · slot B4</div></div>
+          <div style="display:flex;flex-direction:column;gap:6px"><span class="muted" style="font-size:12px">Fix: restart the member so it registers again</span><div class="cmd"><code class="mono">Teams › Synth City core team › B4 › Restart</code></div><span class="muted" style="font-size:12px">A one-click fix appears here only where the controller already has a route for it.</span></div>
+        </div>
+        <div class="row">
+          <span class="badge b-pass">Pass</span>
+          <div><div style="font-weight:600">agent-config helper</div><div class="muted mono">permissions.agent_config_helper</div></div>
+          <div class="muted" style="font-size:13px">Not enabled. Extending it arrives with 5.0.</div>
+        </div>
+      </section>
+      <p class="muted" style="margin:0;font-size:13px">5 more areas pass: Layout, Permissions, Services, Resources, Harnesses. <a href="#">Show all</a></p>
+    </main>
+  </div>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>

@@ -45,6 +45,70 @@
 - **Not in 4.5:** `SYNTH_CITY_SETTINGS_FILE`, the user-service check, the `teams_agent_user` map, release folders, extending the `agent-config` helper, agent (Mail) access to health. A memory or disk shortfall is only ever `warn`.
 - Generic for any installation and repository.
 
+## Revision 2026-12-05b (mockup review, Director-approved). This section wins over the task text below.
+
+**H1. IH-4 is split into two items:**
+- **IH-4a:** the Installation page (Checks and Settings in force), the `GET /installation/checks` response shape (H2) and the navigation rules (H8).
+- **IH-4b:** fix previews and actions, acknowledgements (H3), and the readiness panel's frontend (H5).
+
+IH-4a comes after IH-3; IH-4b after IH-4a.
+
+**H2. `GET /installation/checks`** returns:
+`{mode, layout: {source, path, errors}, cache_state: "fresh"|"stale"|"warming_up"|"never_stored", checked_at, interval_seconds, counts: {required_failing, unknown, warn, pass}, results: [CheckResult]}`.
+
+The page shows a banner for each layout and cache state: `installation-states.html`.
+
+**H3. Acknowledgements need a reason and lapse.**
+- `installation_acknowledgements` gains:
+  - `actor_user_id` (nullable, FK `factory_users.id`, set from step 1's `current_principal` when present);
+  - `reason` (1–500 characters, stored and shown as plain text);
+  - `fingerprint`.
+- Each check may define `ack_fingerprint(result) -> str`. The default is the state plus a hash of the evidence; `services.backup_age` uses the latest backup's id.
+- An acknowledgement **lapses** when the current fingerprint differs.
+- Each `warnings[]` entry carries `{code, acknowledged, acknowledged_by, acknowledged_at, reason}`.
+- The audit event records the reason.
+- Tests:
+  - `test_ack_requires_reason` (422);
+  - `test_ack_by_non_director_403`;
+  - `test_ack_lapses_when_fingerprint_changes`;
+  - `test_ack_reason_rendered_as_text`.
+
+**H4. Unknown reaches readiness.** `would_block` and `warnings` also return entries in an `unknown` state when a mapped check is unknown, stale or never stored, and the response includes `cache_state`. Test `test_readiness_shows_unknown_when_cache_stale`.
+
+**H5. The readiness panel's frontend is in IH-4b.**
+- The Autonomy readiness view shows, in this order:
+  - the blockers, unchanged;
+  - "Installation checks that would block", **not enforced in 4.5**;
+  - unknown entries;
+  - warnings, with the acknowledge form (a reason is required).
+- A non-Director sees the warnings with the form disabled and a single notice.
+- Vitest covers each section and the non-Director view.
+
+**H6. Settings in force** gains:
+- `pending_value` for non-secrets whose `backend/.env` value differs from the value in force;
+- `pending_change: bool` for secrets, never a value.
+
+**H7. Printed fixes:**
+- **Credential in a tmux environment:** two steps. First unset it with the layout's new `tmux_command: list[str]` field (default `["tmux"]`; in Dedicated mode, the agent-tmux wrapper). Then rotate the key.
+- **YAML fixes** are multi-line blocks.
+- **"Re-register member"** is a printed navigation path unless a controller route already exists.
+- Fixes never contain a value.
+
+**H8. Navigation.**
+- With sign-in **off**, the Installation entry shows for everyone, like other pages.
+- With sign-in **on**, it shows to admins only. A non-admin opening the URL sees "Only admins can view the installation". Readiness hides "Open fix on Installation" from non-admins.
+
+**H9. Not in 4.5:** a health badge in the header.
+
+**H10. Mockups:**
+- The files are in `docs/superpowers/mockups/v4.5/`, with PNGs in `png/` (light and dark).
+- They are binding for layout and copy. Where a mockup and this plan disagree, the plan wins and the builder notes it in the PR.
+
+| Item | Mockups |
+|---|---|
+| IH-4a | `installation-checks.html`, `install-settings.html`, `install-states.html`, `install-phone.html` |
+| IH-4b | `readiness.html`, plus the readiness and keyless parts of `install-states.html` |
+
 ## Review Focus
 
 1. **A layout file that is absent, unreadable or partly invalid.** Checks depending on bad fields are `unknown` with the parse error (values redacted); the rest run. (IH-1 `test_partial_layout_marks_dependent_checks_unknown`.)

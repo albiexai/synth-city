@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Autonomy readiness</title>
+</head>
+<body>
+<style>
+body{margin:0}
+a{color:var(--primary)}
+.sc{--bg:hsl(0 0% 99%);--fg:hsl(0 0% 9%);--card:#fff;--muted:hsl(0 0% 96%);--mfg:hsl(0 0% 40%);--border:hsl(0 0% 88%);--primary:hsl(142 60% 29%);--pfg:#fff;--destructive:hsl(0 70% 45%);--warnbg:hsl(45 80% 45% / .14);--warnbd:hsl(45 80% 45%);font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+.sc.dark{--bg:hsl(0 0% 6%);--fg:hsl(0 0% 90%);--card:hsl(0 0% 9%);--muted:hsl(0 0% 14%);--mfg:hsl(0 0% 62%);--border:hsl(0 0% 18%);--primary:hsl(142 70% 45%);--pfg:hsl(0 0% 6%);--destructive:hsl(0 72% 66%);--warnbg:hsl(45 90% 50% / .16);--warnbd:hsl(45 90% 50%)}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:8px;font:500 14px/1 ui-sans-serif,system-ui,sans-serif;border:1px solid transparent;cursor:pointer;white-space:nowrap}
+.btn-p{background:var(--primary);color:var(--pfg)}
+.btn-o{background:var(--card);color:var(--fg);border-color:var(--border)}
+.btn-s{min-height:30px;padding:0 10px;font-size:13px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:8px}
+.badge{display:inline-flex;align-items:center;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600;border:1px solid var(--border);white-space:nowrap}
+.b-fail{color:var(--destructive);border-color:var(--destructive)}
+.b-warn{background:var(--warnbg);border-color:var(--warnbd)}
+.b-pass{color:var(--primary);border-color:var(--primary)}
+.muted{color:var(--mfg)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.item{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:12px 16px;border-top:1px solid var(--border);flex-wrap:wrap}
+</style>
+<div class="sc" style="width:880px;height:900px;box-sizing:border-box;padding:28px;display:flex;flex-direction:column;gap:16px">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+    <div><h1 style="margin:0;font-size:20px;font-weight:600">Autonomy · docs-site</h1><p class="muted" style="margin:2px 0 0">Scope 12 · base release/v2 · team Docs team</p></div>
+    <span class="badge b-pass">Readiness: ready</span>
+  </div>
+  <section class="card" aria-label="Blockers">
+    <div style="padding:12px 16px;display:flex;justify-content:space-between"><h2 style="margin:0;font-size:15px">Blockers</h2><span class="muted" style="font-size:12px">From the controller, unchanged</span></div>
+    <div class="item"><span class="muted">None. Autonomy can be turned on.</span></div>
+  </section>
+  <section class="card" aria-label="Would block">
+    <div style="padding:12px 16px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><h2 style="margin:0;font-size:15px">Installation checks that would block</h2><span class="muted" style="font-size:12px">Shown only; not enforced in 4.5</span></div>
+    <div class="item">
+      <div><span class="badge b-fail">Would block</span> <strong style="margin-left:6px">CI does not run on the base branch</strong><div class="muted mono" style="margin-top:4px">github.ci_on_base · checked 3 min ago</div></div>
+      <a class="btn btn-o btn-s" href="#">Open fix on Installation</a>
+    </div>
+    <div class="item">
+      <div><span class="badge" style="background:var(--muted)">Unknown</span> <strong style="margin-left:6px">Agent token rights</strong><div class="muted" style="margin-top:4px;font-size:13px">Not checked yet. Unknown is never shown as clear.</div></div>
+    </div>
+  </section>
+  <section class="card" aria-label="Warnings">
+    <div style="padding:12px 16px;display:flex;justify-content:space-between"><h2 style="margin:0;font-size:15px">Warnings</h2><span class="muted" style="font-size:12px">A Director can acknowledge each, with a reason kept in the audit log</span></div>
+    <div class="item">
+      <div><span class="badge b-warn">Warning</span> <strong style="margin-left:6px">First campaign on this scope</strong><div class="muted" style="margin-top:4px;font-size:13px">Start with a small selection and watch the first merges.</div></div>
+      <button class="btn btn-o btn-s">Acknowledge…</button>
+    </div>
+    <div class="item" style="background:var(--muted)">
+      <form style="display:flex;flex-direction:column;gap:8px;width:100%" aria-label="Acknowledge warning">
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:500">Why is this acceptable? (kept in the audit log, visible to everyone signed in)<textarea rows="2" style="font:inherit;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--fg)">We start with 3 small issues and watch the first merges.</textarea></label>
+        <div style="display:flex;justify-content:flex-end;gap:8px"><button type="button" class="btn btn-o btn-s">Cancel</button><button type="button" class="btn btn-p btn-s">Acknowledge</button></div>
+      </form>
+    </div>
+    <div class="item">
+      <div><span class="badge b-warn">Warning</span> <strong style="margin-left:6px">Last backup is 31 hours old</strong><div class="muted mono" style="margin-top:4px">services.backup_age</div></div>
+      <div class="muted" style="font-size:13px;max-width:320px">Acknowledged by jdirector · 18:02 UTC<br>"Nightly backup failed once; fixed, next run 02:00."<br>Lapses when a new backup is taken.</div>
+    </div>
+  </section>
+  <div style="margin-top:auto;display:flex;justify-content:flex-end;gap:8px"><button class="btn btn-o">Cancel</button><button class="btn btn-p">Turn on autonomy</button></div>
+</div>
+<script>if(new URLSearchParams(location.search).get("theme")==="dark")document.querySelector(".sc").classList.add("dark")</script>
+</body>
+</html>
