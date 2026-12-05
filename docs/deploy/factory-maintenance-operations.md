@@ -6,7 +6,9 @@ Set `MEMORY_DIAGNOSTICS_ENABLED=true` in the controller's environment and restar
 
 Each JSON line records `sampled_at` in UTC, `rss_bytes`, `cgroup_memory_current_bytes`, `cgroup_memory_peak_bytes`, and up to 20 `allocations` ordered by positive byte growth since the previous snapshot. Each site contains `filename` relative to a code root or `<unknown>`, `lineno`, `size_diff_bytes`, and `count_diff`. Unavailable process or cgroup measurements are `null`.
 
-The controller writes `~/.albiex-synth-city/memory-diagnostics.jsonl` with mode 0600. It keeps one rotated file and caps each file at 1 MiB. Read the bounded history from oldest to newest at `GET /api/v1/health/memory-diagnostics` with the configured `X-Synth-City-Operator-Token` header. The endpoint requires a configured operator key.
+The controller writes `~/.albiex-synth-city/memory-diagnostics.jsonl` with mode 0600. The state directory must be owned by the controller user and writable only by that user. Both log generations must be private, single-link regular files. The controller caps each file at 1 MiB, keeps one rotated file, and repairs an incomplete final line before appending.
+
+Read validated samples from oldest to newest at `GET /api/v1/health/memory-diagnostics` with the configured `X-Synth-City-Operator-Token` header. The endpoint requires a configured operator key.
 
 For the six-hour post-release trial, the Supervisor records the workload and reviews the RSS trend, cgroup peak and repeated allocation sites. Summarize the observed growth and the sites that account for it in the follow-up issue. Disable collection after the trial.
 
