@@ -61,7 +61,7 @@ The items are planned as **one PR each, under 1,500 changed lines**, following t
 
 | Part | Items (planned sizes) | Ready when |
 |---|---|---|
-| Installation health | 6 items, IH-1 to IH-4, IH-5a and IH-5b (§0 and §0.1 of `2026-11-24-installation-v45-design.md`) | IH-1 at launch; IH-2 after IH-1; IH-3 and IH-4 after IH-2; IH-5a after S1-d; IH-5b after step 2's flows-and-allowlist item. Step 2's reads item comes after IH-3. |
+| Installation health | 7 items: IH-1, IH-2a, IH-2b, IH-3, IH-4, IH-5a, IH-5b (plan `docs/superpowers/plans/2026-12-05-installation-health.md`) | IH-1 at launch; IH-2a and IH-2b after IH-1; IH-3 after both; IH-4 after IH-3; IH-5a after S1-d; IH-5b after step 2's flows-and-allowlist item. Step 2's reads item comes after IH-3. |
 | Step 1 | 7 items, S1-a1, S1-a2, S1-b, S1-c1, S1-c2, S1-d, S1-e (Delivery section of `docs/superpowers/plans/2026-12-04-multi-user-step1-users-roles.md`) | S1-a1 at launch; S1-a2 and S1-b after S1-a1; then S1-c1 → S1-c2 → S1-d → S1-e. Step 2's sessions item after S1-b; IH-5a and step 3 (web) after S1-d. |
 | Step 2 | about 3 items: sessions and the resolver's session source; the browser OAuth and device flows with the allowlist; reads behind sign-in with the route enumeration test | Each after S1-b, the resolver. Reads behind sign-in also need S1-c. |
 | Step 3, web | about 2 items: Directors on the team pages; enabling actions by role | After S1-d, the API. Enabling by role also needs step 2's sessions item. |
