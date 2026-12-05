@@ -25,6 +25,7 @@ Today a factory serves one person: one shared key, no users. 4.5 starts making i
 - **Team Directors in the UI and TUI:** see every team, act on yours, and add another Director when you are away.
 - **Installation health** (#978): one place that says whether a factory is set up correctly.
 - **Merging accepted work after its budget is spent** (#1956), through a route that checks the evidence.
+- **A new harness: oh-my-pi (`omp`)** (#2021, #2022, #2023). Team members can run on omp, a fork of Pi, with exact session resume, Agent Mail, and a guarantee that an unattended member never stops on a question nobody answers.
 
 ## After that: 4.6, teams of humans
 
