@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, PositiveInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,10 +24,12 @@ from app.models.schemas import (
 )
 from app.services import campaign_design_review_service as design_reviews
 from app.services import campaign_finish_service as finish
+from app.services import campaign_pace_service as pace
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
 from app.services.github_client import github_client
+from app.services.campaign_pace_catalog import Submission
 
 router = APIRouter()
 _STATUS = {"campaign_not_found": 404, "campaign_team_not_found": 404,
@@ -163,6 +165,38 @@ async def recompute_campaign_snapshot(campaign_id: int, context: dict = Depends(
     with _campaign_errors():
         await snapshots.recompute(db, campaign, github_client, actor=actor)
     return Response(status_code=204)
+
+
+@router.get("/campaigns/{campaign_id}/pace-summary")
+async def read_campaign_pace(campaign_id: Annotated[int, Path(gt=0, lt=2**63)],
+                             db: Annotated[AsyncSession, Depends(get_db)],
+                             version_id: Annotated[int | None, Query(gt=0, lt=2**63)] = None):
+    try:
+        return await pace.read(db, campaign_id, version_id=version_id)
+    except pace.PaceError as error:
+        raise HTTPException(error.status, error.detail()) from None
+
+
+@router.post("/campaigns/{campaign_id}/pace-summary", status_code=201,
+             dependencies=[Depends(require_director_action())])
+async def ask_campaign_pace(campaign_id: Annotated[int, Path(gt=0, lt=2**63)],
+                            db: Annotated[AsyncSession, Depends(get_db)]):
+    try:
+        return await pace.ask_again(db, campaign_id)
+    except pace.PaceError as error:
+        raise HTTPException(error.status, error.detail()) from None
+
+
+@router.post("/campaign-summaries/{request_id}")
+async def submit_campaign_pace(request_id: Annotated[int, Path(gt=0, lt=2**63)], request: Submission,
+                               session: Annotated[MailAgentSession, Depends(require_mail_session)],
+                               db: Annotated[AsyncSession, Depends(get_db)]):
+    require_session_slot(session)
+    try:
+        return await pace.submit(db, request_id, request, session=session)
+    except pace.PaceError as error:
+        await db.rollback()
+        raise HTTPException(error.status, error.detail()) from None
 
 
 @router.get("/campaign-design-reviews")

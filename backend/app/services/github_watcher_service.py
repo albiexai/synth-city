@@ -29,6 +29,7 @@ from app.services.github_design_reference import observe_design_references
 from app.services.github_dispatch_difficulty import difficulty_from_labels, observe_issue_difficulty
 from app.services.github_dispatch_priority import priority_from_labels
 from app.services.github_dispatch_service import github_dispatch_service
+from app.services.github_work_item_disposition_service import deferral_facts
 from app.services.agent_team_campaign_service import agent_team_campaign_service
 from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
@@ -325,12 +326,7 @@ async def _blocked_admission_numbers(db: AsyncSession, scope: TeamGithubScope, n
 
 
 def _milestone_deferral_facts():
-    return (
-        FactoryAuditEvent.event_kind == "stopped_work_item_ended",
-        FactoryAuditEvent.source == "github_end_stopped_item_service.end_stopped_item",
-        FactoryAuditEvent.action_outcome == "applied",
-        FactoryAuditEvent.after_values["outcome"].as_string() == "deferred",
-    )
+    return deferral_facts()
 
 
 def _milestone_deferral_rows(scope, *columns):

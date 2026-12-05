@@ -13,7 +13,10 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.mark.invariant
 def test_all_application_version_fields_match_the_release_version():
     version = (ROOT / "VERSION").read_text().strip()
-    assert version == "4.4.2"
+    # The release version is the newest released CHANGELOG.md section, so a bump
+    # without release notes, or notes without a bump, fails here.
+    released = re.findall(r"^## \[(\d[^\]]*)\]", (ROOT / "CHANGELOG.md").read_text(), re.M)
+    assert released and version == released[0]
     package = json.loads((ROOT / "frontend/package.json").read_text())
     lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
     assert package["version"] == lock["version"] == lock["packages"][""]["version"] == version

@@ -74,7 +74,7 @@ export function HarnessMailSetup({ providerId, harnessInstalled, setup }: Harnes
         {loading ? 'Checking the setup…' : 'The setup state is unavailable.'}
         {setup.recommendKey && <p>Set a Director key to protect Director actions.</p>}
         {!loading && setup.enterKey && (
-          <Button size="sm" variant="outline" onClick={() => void setup.enterKey()}>{setup.recommendKey ? 'Retry' : 'Enter the Director key'}</Button>
+          <>{' '}<Button size="sm" variant="outline" onClick={() => void setup.enterKey()}>{setup.recommendKey ? 'Retry' : 'Enter the Director key'}</Button></>
         )}
         {setup.tokenDialog}
       </section>

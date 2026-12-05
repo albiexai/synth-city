@@ -16,18 +16,22 @@ from sqlalchemy import delete, event, update
 from app.database import get_db
 from app.main import app
 from app.models.database import (
+    AgentTeamPreset,
     Campaign,
     CampaignSnapshot,
     CampaignUpgradeCoverage,
     FactoryContextKey,
+    GithubWorkItem,
     TeamGithubScope,
 )
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
+from app.services import factory_audit_service as audit
+from app.services.agent_team_campaign_service import AgentTeamCampaignService
 from app.services.factory_campaign_list_service import campaign_list
 from app.services.factory_projection_service import FactoryReadError
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue, db, world  # noqa: F401  (fixtures)
-from tests.agent_teams.test_campaign_snapshot import AS_OF, OPERATOR, T0, _campaign, _client
+from tests.agent_teams.test_campaign_snapshot import AS_OF, OPERATOR, T0, _campaign, _client, _deliver
 
 pytestmark = pytest.mark.asyncio
 
@@ -80,19 +84,75 @@ async def test_a_live_snapshot_gives_the_counts_with_its_source_and_age(db, worl
     await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     row = (await _list(db)).campaigns[0]
     assert (row.source.kind, row.source.as_of) == ("live", AS_OF)
+    assert _by_repo(row) == {"o/a1": (1, None), "o/a2": (0, None)}
+    assert (row.in_scope.value, row.closed_without_delivery.value) == (1, 2)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("done_status,closure_outcome", [
+    ("merged", "closed_without_delivery"),
+    ("completed", "unknown"),
+])
+async def test_milestone_progress_agrees_on_both_reads(db, world, done_status, closure_outcome):
+    team = await db.get(AgentTeamPreset, world.team)
+    team.backlog_milestone = "Different backlog"
+    team.parent_issue_url = "https://github.com/O/A1/issues/20"
+    tracked = await db.get(GithubWorkItem, world.items[("a1", 1)])
+    tracked.dispatch_status = done_status
+    tracked.updated_at = T0 + timedelta(days=1)
+    closed = await db.get(GithubWorkItem, world.items[("a2", 3)])
+    closed.dispatch_status = "completed"
+    closed.updated_at = T0 + timedelta(days=1)
+    await audit.record_delivery_fact(
+        db, item_id=closed.id, delivery_outcome=closure_outcome,
+        completion_kind="issue_closed_not_planned" if closure_outcome == "closed_without_delivery" else "closed_unproven",
+        fact_source="github_issue_closed", fact_time=closed.updated_at,
+    )
+    await _deliver(db, world.items[("a1", 2)], T0 + timedelta(days=2))
+    # The durable merged-PR fact outlives the row that originally recorded it.
+    await db.execute(delete(GithubWorkItem).where(GithubWorkItem.id == world.items[("a1", 2)]))
+    await db.commit()
+    campaign = await _start(db, world.team, "milestone:Shared release")
+    github = FakeGithub(
+        milestones={repo: [{"number": 7, "title": "Shared release"}] for repo in ("a1", "a2")},
+        milestone_issues={
+            ("a1", 7): [_issue("a1", 1, state="closed"), _issue("a1", 2, state="closed"), _issue("a1", 20)],
+            ("a2", 7): [
+                {**_issue("a2", 3, state="closed"), "state_reason": "not_planned"},
+                _issue("a2", 4),
+                {**_issue("a2", 5, state="closed"), "state_reason": "duplicate"},
+                _issue("a2", 6, state="closed"),
+            ],
+        },
+    )
+    overview = AgentTeamCampaignService()
+    for repo in ("a1", "a2"):
+        await overview.refresh_scope(db, await db.get(TeamGithubScope, world.scopes[repo]), github)
+    team_progress = await overview.summary(db, world.team)
+    snapshot = await snapshots.build_snapshot(db, campaign, github, as_of=AS_OF)
+    row = (await _list(db)).campaigns[0]
+
+    expected = (2, 3, 3)
+    assert (
+        (team_progress.done_count, team_progress.in_scope_count, team_progress.closed_without_delivery_count),
+        (row.merged.value, row.in_scope.value, row.closed_without_delivery.value),
+    ) == (expected, expected)
+    assert team_progress.not_started_count == 1
+    assert (row.merged.coverage, row.merged.unknown_count, row.merged.reasons) == ("full", 0, [])
     assert _by_repo(row) == {"o/a1": (2, None), "o/a2": (1, None)}
-    assert row.in_scope.value == 3
+    assert snapshot.calculation_version == snapshots.CALCULATION_VERSION
 
 
 async def test_a_frozen_snapshot_beats_a_live_one(db, world):
     campaign = await _start(db, world.team)
     await snapshots.freeze(db, campaign, _client(), actor=OPERATOR, as_of=AS_OF)
     snapshots.clear_cache()
-    changed = FakeGithub(labelled={"a1": [_issue("a1", 1)]})
+    changed = FakeGithub(labelled={"a1": [_issue("a1", 1), _issue("a1", 4)]})
     await snapshots.build_snapshot(db, campaign, changed, as_of=AS_OF + timedelta(days=1))  # a different live count
     row = (await _list(db)).campaigns[0]
     assert row.source.kind == "frozen"
-    assert _by_repo(row) == {"o/a1": (2, None), "o/a2": (1, None)}
+    assert _by_repo(row) == {"o/a1": (1, None), "o/a2": (0, None)}
+    assert (row.in_scope.value, row.closed_without_delivery.value) == (1, 2)
 
 
 async def test_the_list_transfers_only_the_latest_final_snapshot(db, world, client):
@@ -143,7 +203,7 @@ async def test_a_repository_that_could_not_be_read_has_no_count_and_its_reason(d
     campaign = await _start(db, world.team)
     await snapshots.build_snapshot(db, campaign, _client(broken=("a2",)), as_of=AS_OF)
     row = (await _list(db)).campaigns[0]
-    assert row.repositories[0].issues == 2 and row.repositories[0].reason is None
+    assert row.repositories[0].issues == 1 and row.repositories[0].reason is None
     assert row.repositories[1].issues is None and row.repositories[1].reason
 
 
@@ -152,7 +212,9 @@ async def test_a_snapshot_made_before_repository_counts_is_unknown_not_empty(db,
     snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
     payload = snapshot.model_dump(mode="json")
     del payload["repositories"]
-    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version=snapshot.calculation_version,
+    payload["calculation_version"] = "campaign-snapshot-v20"
+    next(metric for metric in payload["metrics"] if metric["name"] == "issues_in_scope")["value"] = 3
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version=payload["calculation_version"],
                             payload=payload, created_by="operator"))
     await db.commit()
     row = (await _list(db)).campaigns[0]
@@ -261,8 +323,15 @@ async def test_a_cutoff_gap_leaves_every_repository_count_unknown(db, world):
 
 
 async def test_a_partial_measure_keeps_its_value_coverage_unknown_count_and_reason(db, world):
-    campaign = await _campaign(db, world, undelivered=False)  # one proven merge and one closed issue with no outcome
-    await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
+    campaign = await _campaign(db, world, undelivered=False)
+    snapshot = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False)
+    payload = snapshot.model_dump(mode="json")
+    payload["calculation_version"] = "campaign-snapshot-v20"
+    next(metric for metric in payload["metrics"] if metric["name"] == "merged").update(
+        coverage="partial", unknown_count=1, unknown_reasons=["delivery_history_missing"])
+    db.add(CampaignSnapshot(campaign_id=campaign.id, version=1, calculation_version=payload["calculation_version"],
+                            payload=payload, created_by="operator"))
+    await db.commit()
     row = (await _list(db)).campaigns[0]
     assert (row.merged.value, row.merged.coverage, row.merged.unknown_count) == (1, "partial", 1)
     assert row.merged.reasons == ["delivery_history_missing"] and row.in_scope.coverage == "full"
@@ -294,7 +363,7 @@ async def test_a_live_campaign_stays_under_a_repository_added_after_its_snapshot
     kept = await _list(db, scope_id=added.id)
     assert [row.id for row in kept.campaigns] == [campaign.id]
     assert _by_repo(kept.campaigns[0])["o/a3"] == (None, "repository_added_after_snapshot")
-    assert _by_repo(kept.campaigns[0])["o/a1"] == (2, None)
+    assert _by_repo(kept.campaigns[0])["o/a1"] == (1, None)
 
 
 async def test_the_hidden_tally_counts_only_campaigns_that_the_status_filter_shows(db, world):
@@ -345,7 +414,7 @@ async def test_a_finishing_campaign_follows_its_current_scopes_too(db, world):
     await db.execute(delete(TeamGithubScope).where(TeamGithubScope.repo_name == "a2"))
     await db.commit()
     data = await _list(db)
-    assert _by_repo(data.campaigns[0]) == {"o/a1": (2, None)}
+    assert _by_repo(data.campaigns[0]) == {"o/a1": (1, None)}
     assert [team.id for team in data.startable_teams] == [world.other]
 
 
@@ -358,7 +427,7 @@ async def test_a_live_campaign_of_a_retired_team_keeps_its_recorded_repositories
     await db.execute(delete(TeamGithubScope).where(TeamGithubScope.preset_id == world.team))
     await db.commit()
     row = (await _list(db)).campaigns[0]
-    assert (row.team, _by_repo(row)) == (None, {"o/a1": (2, None), "o/a2": (1, None)})
+    assert (row.team, _by_repo(row)) == (None, {"o/a1": (1, None), "o/a2": (0, None)})
 
 
 # V1 review 120: a recorded empty list is known, an absent key is old

@@ -23,6 +23,8 @@ from app.models.database import (
     GithubWorkItem,
     GithubApprovalRequest,
     GithubAttemptScopeRevision,
+    GithubRequiredCheckWatch,
+    GithubRevisionReview,
     GithubWorkspace,
     MailReceipt,
     MailMessage,
@@ -497,8 +499,8 @@ class GithubDispatchService:
             old_result = await db.execute(update(GithubAttemptScopeRevision).where(
                 GithubAttemptScopeRevision.id == previous.id,
                 GithubAttemptScopeRevision.status == previous_status,
-                GithubAttemptScopeRevision.owner_member_id == owner_id,
-                GithubAttemptScopeRevision.owner_slot_id == owner_slot_id,
+                GithubAttemptScopeRevision.owner_member_id == previous.owner_member_id,
+                GithubAttemptScopeRevision.owner_slot_id == previous.owner_slot_id,
                 GithubAttemptScopeRevision.allowed_paths == revision.amendment_base_paths,
             ).values(status="superseded").execution_options(synchronize_session=False))
             if old_result.rowcount != 1:
@@ -1044,6 +1046,9 @@ class GithubDispatchService:
         issue_labels: list[str],
         classify=None,
         leader_slot_id: int | None = None,
+        *,
+        busy_slots: set[int] | None = None,
+        session_notes: dict[int, str | None] | None = None,
     ) -> tuple[int | None, str]:
         enabled = [
             slot for slot in preset_slots
@@ -1056,10 +1061,12 @@ class GithubDispatchService:
         issue_label_set = set(issue_labels)
         difficulty = difficulty_from_labels(issue_labels) if issue_labels else item.issue_difficulty
         eligible = [slot for slot in enabled if tier_allows_difficulty(slot.capability_tier, difficulty)]
-        for slot in eligible:
-            slot_areas = set(slot.area_labels or [])
-            if slot_areas & issue_label_set:
-                return slot.id, "label"
+        area_matches = [slot.id for slot in eligible if issue_label_set.intersection(slot.area_labels or [])]
+        if area_matches:
+            if len(area_matches) == 1:
+                return area_matches[0], "label"
+            chosen = await self._route_shared_area(db, item.id, area_matches, busy_slots, session_notes)
+            return chosen, "label"
 
         classifiable = [slot for slot in eligible if slot.expertise]
         if classifiable and classify is not None:
@@ -1077,6 +1084,29 @@ class GithubDispatchService:
         ):
             return None, "difficulty_above_tier"
         return None, "no_eligible_owner"
+
+    async def _route_shared_area(
+        self, db: AsyncSession, item_id: int, candidates: list[int], busy_slots: set[int] | None,
+        session_notes: dict[int, str | None] | None,
+    ) -> int:
+        # Reserve busy slots for higher-priority work until the next poll.
+        busy = busy_slots if busy_slots is not None else set()
+        nonbusy = []
+        for slot_id in candidates:
+            if slot_id in busy:
+                continue
+            if await self.slot_is_busy(db, slot_id, exclude_item_id=item_id):
+                busy.add(slot_id)
+            else:
+                nonbusy.append(slot_id)
+        if not nonbusy:
+            return candidates[0]
+
+        notes = session_notes if session_notes is not None else {}
+        unchecked = [slot_id for slot_id in nonbusy if slot_id not in notes]
+        notes.update(await self._session_ambiguity_notes(db, unchecked))
+        # Keep the existing queue reason for the best remaining label match.
+        return next((slot_id for slot_id in nonbusy if notes[slot_id] is None), nonbusy[0])
 
     async def slot_is_busy(
         self, db: AsyncSession, slot_id: int, *, exclude_item_id: int | None = None,
@@ -1409,7 +1439,11 @@ class GithubDispatchService:
         ):
             return
         busy_slots: set[int] = set()
+        session_notes: dict[int, str | None] = {}
         for item in pending:
+            # A discovery failure or lost pane stays unsafe for this poll.
+            # Recheck previously clear slots for each later item.
+            session_notes = {slot_id: note for slot_id, note in session_notes.items() if note is not None}
             pending_identity = _item_identity(item)
             issue_labels = issue_labels_by_number.get(item.issue_number, [])
             details = issue_details_by_number.get(item.issue_number)
@@ -1477,6 +1511,7 @@ class GithubDispatchService:
                 owner_slot_id, method = await self.route_item(
                     db, item, preset_slots, issue_labels, classify=classify,
                     leader_slot_id=preset.leader_slot_id if preset else None,
+                    busy_slots=busy_slots, session_notes=session_notes,
                 )
             if owner_slot_id is None:
                 if method == "difficulty_above_tier":
@@ -1500,7 +1535,9 @@ class GithubDispatchService:
                 await db.commit()
                 continue
             owner_slot = slots_by_id.get(owner_slot_id)
-            ambiguity_note = await self._session_ambiguity_note(db, owner_slot_id)
+            if owner_slot_id not in session_notes:
+                session_notes[owner_slot_id] = await self._session_ambiguity_note(db, owner_slot_id)
+            ambiguity_note = session_notes[owner_slot_id]
             if ambiguity_note is not None:
                 await self._update_current_item(
                     db, item, pending_identity, owner_slot_id=owner_slot_id, routing_method=method,
@@ -1676,6 +1713,11 @@ class GithubDispatchService:
                           dispatch_status="failed" if failed else "dispatched", pending_reason=None)
             if not failed:
                 values["dispatched_at"] = datetime.utcnow()
+                if state is AttemptState.UNPREPARED and method == "label":
+                    values["status_note"] = (
+                        f"Routed to {owner_slot.display_name} (slot {owner_slot_id}), "
+                        "the first available slot matching an area label."
+                    )
             if not await self._update_current_item(db, item, prepared_identity, **values):
                 # A launch can finish after an operator cancels its start.
                 # Keep that cancellation and its retained acquisition.
@@ -2303,40 +2345,51 @@ class GithubDispatchService:
         self, db: AsyncSession, owner_slot_id: int
     ) -> str | None:
         """Return why a slot cannot be safely briefed, if ambiguous."""
-        member = await self._slot_member(db, owner_slot_id)
-        if member is None:
-            return None
-        known_before = len(
-            await agent_mail_service.observed_sessions_for_slot(db, owner_slot_id)
-        )
+        return (await self._session_ambiguity_notes(db, [owner_slot_id]))[owner_slot_id]
+
+    async def _session_ambiguity_notes(
+        self, db: AsyncSession, slot_ids: list[int],
+    ) -> dict[int, str | None]:
+        notes: dict[int, str | None] = dict.fromkeys(slot_ids)
+        # Discovery can remove observations for any slot. Capture all
+        # candidate counts before refreshing so a lost pane stays visible.
+        known_before = {}
+        for slot_id in slot_ids:
+            if await self._slot_member(db, slot_id) is not None:
+                known_before[slot_id] = len(
+                    await agent_mail_service.observed_sessions_for_slot(db, slot_id)
+                )
+        if not known_before:
+            return notes
         try:
             await agent_mail_service.sync_observed_sessions(db, strict=True)
         except Exception as caught_error:
             await recover_session(db, caught_error)
             logger.exception(
-                "session discovery failed while checking slot %s for ambiguity",
-                owner_slot_id,
+                "session discovery failed while checking slots %s for ambiguity",
+                list(known_before),
             )
-            return (
+            reason = (
                 "Session discovery failed, so the owning pane could not be "
                 "confirmed. Holding rather than briefing an unknown session."
             )
-        candidates = await agent_mail_service.observed_sessions_for_slot(
-            db, owner_slot_id
-        )
-        if len(candidates) > 1:
-            targets = ", ".join(sorted(str(session.tmux_target) for session in candidates))
-            return (
-                f"{len(candidates)} observed sessions on this slot ({targets}). "
-                "Dispatch cannot safely choose an owner pane. Converge the "
-                "slot to a single session, then this item dispatches itself."
-            )
-        if not candidates and known_before:
-            return (
-                f"Discovery found no sessions for this slot, but {known_before} "
-                "was expected. Treating zero as unverified rather than empty."
-            )
-        return None
+            notes.update(dict.fromkeys(known_before, reason))
+            return notes
+        for slot_id, previous_count in known_before.items():
+            candidates = await agent_mail_service.observed_sessions_for_slot(db, slot_id)
+            if len(candidates) > 1:
+                targets = ", ".join(sorted(str(session.tmux_target) for session in candidates))
+                notes[slot_id] = (
+                    f"{len(candidates)} observed sessions on this slot ({targets}). "
+                    "Dispatch cannot safely choose an owner pane. Converge the "
+                    "slot to a single session, then this item dispatches itself."
+                )
+            elif not candidates and previous_count:
+                notes[slot_id] = (
+                    f"Discovery found no sessions for this slot, but {previous_count} "
+                    "was expected. Treating zero as unverified rather than empty."
+                )
+        return notes
 
     async def apply_approval_decision(
         self,
@@ -2967,6 +3020,44 @@ class GithubDispatchService:
                         "owner must propose and receive approval for a fresh revision."
                     ),
                 )
+                if (active_revision.status == "submitted" and active_revision.phase == "implementation"
+                        and active_revision.owner_slot_id == old_owner_slot_id and active_revision.submitted_head_sha
+                        and item.pr_number is not None and lease_token is not None
+                        and github_approval_service.lease_token_matches(
+                            lease_token, active_revision.expected_lease_token_hash)):
+                    negative_review = exists(select(GithubRevisionReview.id).join(
+                        GithubRequiredCheckWatch, GithubRequiredCheckWatch.id == GithubRevisionReview.watch_id,
+                    ).where(
+                        GithubRevisionReview.work_item_id == item.id,
+                        GithubRevisionReview.revision_id == active_revision.id,
+                        GithubRevisionReview.dispatch_nonce == item.dispatch_nonce,
+                        GithubRevisionReview.head_sha == active_revision.submitted_head_sha,
+                        GithubRevisionReview.status == "active",
+                        GithubRevisionReview.verdict == "changes_required",
+                        GithubRevisionReview.expected_lease_token_hash == active_revision.expected_lease_token_hash,
+                        GithubRequiredCheckWatch.dispatch_nonce == item.dispatch_nonce,
+                        GithubRequiredCheckWatch.scope_revision == active_revision.revision,
+                        GithubRequiredCheckWatch.pr_number == item.pr_number,
+                        GithubRequiredCheckWatch.owner_slot_id == old_owner_slot_id,
+                        GithubRequiredCheckWatch.head_sha == active_revision.submitted_head_sha,
+                        GithubRequiredCheckWatch.reviewer_member_id == GithubRevisionReview.reviewer_member_id,
+                    ))
+                    if (await db.scalar(select(negative_review))
+                            and not await github_approval_service.amendment_count_limits_reached(db, item, scope)):
+                        item_update = item_update.where(
+                            GithubWorkItem.dispatch_status == item.dispatch_status,
+                            GithubWorkItem.dispatch_nonce == item.dispatch_nonce,
+                            GithubWorkItem.active_scope_revision == active_revision.revision,
+                            GithubWorkItem.pr_number == item.pr_number,
+                            negative_review,
+                            exists(select(GithubAttemptScopeRevision.id).where(
+                                GithubAttemptScopeRevision.id == active_revision.id,
+                                GithubAttemptScopeRevision.status == "submitted",
+                                GithubAttemptScopeRevision.submitted_head_sha == active_revision.submitted_head_sha,
+                            )),
+                        ).values(dispatch_status="dispatched", escalation_reason=None,
+                            status_note="Handoff accepted after changes required. The new owner needs a fresh "
+                                        "approved amendment before editing.")
             item_result = await db.execute(item_update)
             if item_result.rowcount != 1:
                 current_tier = (await db.execute(

@@ -1607,6 +1607,8 @@ async def _auto_ready_item(
     last_verified_sha: str,
     current_head: str,
     head_checks: list[dict],
+    merge_state: str = "clean",
+    required_check: str | None = None,
 ):
     scope = await _scope(db, merge_policy="auto")
     item = await _item(
@@ -1616,6 +1618,7 @@ async def _auto_ready_item(
         issue_type="code",
         pr_number=1,
         last_verified_sha=last_verified_sha,
+        delivery_policy={"required_checks": [{"name": required_check}]} if required_check else None,
     )
     client = _Client(
         pull={
@@ -1623,7 +1626,7 @@ async def _auto_ready_item(
             "node_id": "node",
             "draft": False,
             "merged": False,
-            "mergeable_state": "clean",
+            "mergeable_state": merge_state,
             "head": {"sha": current_head},
         },
         check_runs=head_checks,
@@ -1648,31 +1651,54 @@ async def test_auto_merge_demotes_when_head_moved(db):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_auto_merge_demotes_when_head_red(db):
+@pytest.mark.parametrize("check_state", ["legacy-red", "required-red", "required-missing"])
+async def test_auto_merge_demotes_when_head_red(db, check_state):
+    checks = [{"status": "completed", "conclusion": "failure"}]
+    named = check_state != "legacy-red"
+    if named:
+        required = dict(checks[0], name="ci", head_sha="aaa111", app={"slug": "github-actions"})
+        checks = [dict(required, name="Advisory", conclusion="success")]
+        if check_state == "required-red":
+            checks.append(required)
     scope, item, client = await _auto_ready_item(
         db,
         last_verified_sha="aaa111",
         current_head="aaa111",
-        head_checks=[{"status": "completed", "conclusion": "failure"}],
+        head_checks=checks,
+        merge_state="unstable" if named else "clean",
+        required_check="ci" if named else None,
     )
     await github_verification_service._process_review_item(db, scope, item, client)
     await db.refresh(item)
     assert item.dispatch_status == "verifying"
+    assert item.retry_count == 0
     assert client.merge_calls == 0
 
 
 @pytest.mark.asyncio
-async def test_auto_merge_proceeds_when_head_unchanged_and_green(db):
+@pytest.mark.parametrize("optional_run", [
+    pytest.param(None, id="legacy-clean"),
+    pytest.param({"status": "queued", "conclusion": None}, id="unstable-optional-queued"),
+    pytest.param({"status": "completed", "conclusion": "failure"}, id="unstable-optional-failed"),
+])
+async def test_auto_merge_proceeds_when_head_unchanged_and_green(db, optional_run):
+    checks = [{"status": "completed", "conclusion": "success"}]
+    if optional_run is not None:
+        checks[0].update(name="ci", head_sha="aaa111", app={"slug": "github-actions"})
+        checks.append(dict(checks[0], name="Advisory", **optional_run))
     scope, item, client = await _auto_ready_item(
         db,
         last_verified_sha="aaa111",
         current_head="aaa111",
-        head_checks=[{"status": "completed", "conclusion": "success"}],
+        head_checks=checks,
+        merge_state="unstable" if optional_run is not None else "clean",
+        required_check="ci" if optional_run is not None else None,
     )
     await _owner(db, scope)
     await github_verification_service._process_review_item(db, scope, item, client)
     await db.refresh(item)
     assert item.dispatch_status == "merged"
+    assert item.retry_count == 0
     assert client.merge_calls == 1
     assert client.merge_head_shas == ["aaa111"]
     assert len(await _blocker_merged_messages(db)) == 1
@@ -4238,18 +4264,12 @@ async def _assert_pending_merge_checks_preserve_retries_and_merge_when_complete(
 
 
 @pytest.mark.asyncio
-async def test_completed_merge_checks_charge_only_after_waiting():
-    for merge_state in ["unstable", "blocked"]:
-        async with _database() as db:
-            await _assert_completed_merge_checks_charge_only_after_waiting(db, merge_state)
-
-
-async def _assert_completed_merge_checks_charge_only_after_waiting(db, merge_state):
+async def test_blocked_merge_charges_only_after_waiting_for_checks(db):
     scope = await _scope(db, merge_policy="auto", max_verification_retries=2)
     item = await _item(db, scope, dispatch_status="ready_for_review", pr_number=5,
                        last_verified_sha="sha")
     client = _Client(check_runs=[{"name": "optional", "status": "in_progress", "conclusion": None}])
-    client.pull.update(draft=False, mergeable_state=merge_state)
+    client.pull.update(draft=False, mergeable_state="blocked")
     await github_verification_service.process_scope(db, scope, client=client)
     assert item.retry_count == 0
     client.check_runs = [{"name": "ci", "status": "completed", "conclusion": "success"}]

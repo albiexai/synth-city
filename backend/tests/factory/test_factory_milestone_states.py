@@ -21,6 +21,13 @@ async def get_states(client, **params):
     return response.json()
 
 
+async def deferred_in_work(client, **extra):
+    """The deferred rows of the Work list by issue number, with the repository that their display state records (#1937)."""
+    response = await client.get("/api/v1/factory/work-items", params={"category": "deferred", "limit": 100, **extra})
+    assert response.status_code == 200, response.text
+    return {row["item"]["issue_number"]: row["display_state"]["repository"] for row in response.json()["items"]}
+
+
 async def add_wait(maker, scope_id, number, title, at=MOMENT, *, repository=...):
     async with maker() as db:
         if repository is ...:
@@ -122,6 +129,40 @@ async def test_a_new_item_for_the_same_issue_hides_the_deferral(factory_client, 
     assert {r["issue_number"] for r in states["deferred"]} == {9010, 9011}
 
 
+async def test_a_deferred_item_is_its_own_work_category(factory_client, factory_store):
+    """#1937: a deferral is counted and listed once as Deferred with its move, never as Finished."""
+    scope = factory_store.ids.scopes[0]
+    deferred_id = await add_item(factory_store.maker, scope, 9020)
+    await defer(factory_store.maker, scope, deferred_id, "v4.5")
+    cancelled_id = await add_item(factory_store.maker, scope, 9021, status="cancelled")
+
+    async def work(**params):
+        response = await factory_client.get("/api/v1/factory/work-items", params={"limit": 100, **params})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    [row] = (await work(category="deferred"))["items"]
+    assert row["item"]["id"] == deferred_id and row["category"] == "deferred"
+    assert row["display_state"] == {"kind": "deferred", "target_milestone": "v4.5",
+                                    "repository": {"owner": "fixture", "name": "shared"}}
+    finished = {r["item"]["id"] for r in (await work(category="finished"))["items"]}
+    assert cancelled_id in finished and deferred_id not in finished
+
+    everything = await work(category="all")
+    counts = everything["counts"]
+    assert counts["deferred"] == 1
+    assert sum(value for key, value in counts.items() if key != "total") == counts["total"] == everything["total"]
+    ordered = [r["item"]["id"] for r in (await work(category="all", sort="status"))["items"]]
+    assert ordered.index(deferred_id) < ordered.index(cancelled_id)
+
+    # A new item for the same issue ends the deferral: the old item is history again.
+    await add_item(factory_store.maker, factory_store.ids.scopes[1], 9020,
+                   url="https://github.com/Fixture/Shared/issues/9020")
+    # The read cache serves an identical request, so these reads differ by limit.
+    assert (await work(category="deferred", limit=99))["items"] == []
+    assert deferred_id in {r["item"]["id"] for r in (await work(category="finished", limit=99))["items"]}
+
+
 async def test_team_and_scope_filters(factory_client, factory_store):
     ids = factory_store.ids
     await add_wait(factory_store.maker, ids.scopes[0], 9007, "v4.5")
@@ -192,6 +233,8 @@ async def test_a_moved_scope_keeps_its_deferral_on_the_old_repository_and_drops_
     assert [(r["repository"]["scope_id"], r["issue_number"]) for r in after["waiting"]] == [(other, 9111)]
     assert [(r["repository"]["github"], r["issue_number"]) for r in after["deferred"]] == [
         ({"owner": "fixture", "name": "orig"}, 9112)]
+    # Work gives the same repository, not the renamed scope's, so its link opens the same issue (review 215).
+    assert await deferred_in_work(factory_client, scope_id=scope) == {9112: {"owner": "fixture", "name": "orig"}}
 
 
 async def test_a_case_only_change_of_the_repository_keeps_the_waits(factory_client, factory_store):
@@ -225,6 +268,8 @@ async def test_a_deferral_whose_stored_url_does_not_name_its_issue_is_omitted(fa
         item_id = await add_item(factory_store.maker, scope, number, url=url)
         await defer(factory_store.maker, scope, item_id, "v4.5")
     assert (await get_states(factory_client))["deferred"] == []
+    # Work still lists each deferred item, but no stored URL proves a repository, so none gets a link target.
+    assert await deferred_in_work(factory_client) == dict.fromkeys(urls)
 
 
 # #1337, review 6074734411: a stored row that cannot be shown never takes the place of one that can.

@@ -3,6 +3,7 @@ import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { categories, harnesses } from "./filterHelpers";
 import { useFactoryFilters, type FilterOption } from "./filterOptions";
+import { WORK_FILTER_CHANGE } from "./rememberedWorkFilters";
 
 const select = "h-9 rounded-md border bg-background px-2";
 
@@ -103,9 +104,11 @@ function FilterChips({ chips, onRemove }: { chips: { key: string; text: string }
 
 export function FactoryFilters({
   work = false,
+  defaultWorkCategory = "open",
 }: {
   work?: boolean;
   repository?: boolean;
+  defaultWorkCategory?: "open" | "all";
 }) {
   const [raw, setParams] = useSearchParams();
   const location = useLocation();
@@ -116,13 +119,16 @@ export function FactoryFilters({
     // Values that name nothing are dropped on any change.
     const next = new URLSearchParams(params);
     next.delete("cursor");
+    if (work && (name === "team_id" || name === "scope_id") && next.get("campaign_id") !== "all")
+      next.delete("campaign_id");
     if (value) next.set(name, value);
     else next.delete(name);
-    setParams(next);
+    setParams(next, { state: WORK_FILTER_CHANGE });
   };
   const active = ["team_id", "scope_id", "provider"].some((key) =>
     raw.has(key),
-  ) || (work && raw.has("owner_slot_id")) || (raw.has("category") && raw.get("category") !== "open");
+  ) || (work && (raw.has("owner_slot_id") || raw.has("campaign_id"))) ||
+    (raw.has("category") && raw.get("category") !== defaultWorkCategory);
   const names = unknown.map((key) => ({ team_id: "team", scope_id: "repository", owner_slot_id: "owner" })[key]);
   // The chips read the same name lists as the selects. A value that passed the check but is not in the list (the
   // list can be one page of many) still draws a chip, named by its number, so it can be removed. While the names load
@@ -151,15 +157,16 @@ export function FactoryFilters({
         <FilterChips chips={chips} onRemove={(key) => update(key, "")} />
         {work && (
           <CategoryChips
-            value={params.get("category") ?? "open"}
+            value={params.get("category") ?? defaultWorkCategory}
             showQueued={Boolean(owner)}
-            onChange={(value) => update("category", value === "open" ? "" : value)}
+            onChange={(value) => update("category", value === defaultWorkCategory ? "" : value)}
           />
         )}
         {active && (
           <Link
             className={buttonVariants({ variant: "outline" })}
             to={{ pathname: location.pathname }}
+            state={WORK_FILTER_CHANGE}
           >
             Reset filters
           </Link>

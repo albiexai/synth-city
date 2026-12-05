@@ -15,6 +15,7 @@ function Progress({ summary, retrospective }: { summary: AgentTeamSummary; retro
   const campaign = summary.campaign;
   if (!campaign || !campaignShown(campaign)) return <span className="text-sm text-muted-foreground">No active campaign</span>;
   const { text, backlogUnknown } = campaignProgress(campaign);
+  const closed = campaign.closed_without_delivery_count ?? 0;
   return (
     <div className="min-w-0 space-y-1">
       <p className="text-sm">
@@ -22,6 +23,7 @@ function Progress({ summary, retrospective }: { summary: AgentTeamSummary; retro
         {backlogUnknown && <span className="ml-2 rounded border px-2 text-xs font-medium">backlog unknown</span>}
       </p>
       <CampaignBar campaign={campaign} />
+      {closed > 0 && <p className="text-xs text-muted-foreground">{closed} closed without delivery</p>}
     </div>
   );
 }

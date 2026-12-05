@@ -61,8 +61,9 @@ describe("split parents and holds", () => {
     expect(screen.getByRole("link", { name: "#77" }).closest("strong")).toHaveTextContent("Waiting for #77");
   });
 
-  it("counts attention apart from the split and waiting items on the Overview", async () => {
-    const counts = { active: 0, attention: 1, finished: 0, queued: 0, review: 0, split: 8, waiting: 1, total: 10, unknown: 0 };
+  it("counts attention apart from the split, waiting and deferred items, each as a tile that shows above zero", async () => {
+    const base = { active: 0, attention: 1, finished: 0, queued: 0, review: 0, total: 10, unknown: 0 };
+    let counts: Record<string, number> = { ...base, split: 8, waiting: 1, deferred: 14 };
     fixtureFetch((path) => {
       if (path === "factory/overview") return jsonResponse({ ...overview.normal.response, counts });
       if (path === "agent-teams/presets") return jsonResponse({ presets: [] });
@@ -72,9 +73,18 @@ describe("split parents and holds", () => {
     await settle();
     await settle();
     expect(within(screen.getByRole("link", { name: /^Needs attention/ })).getByText("1")).toBeInTheDocument();
-    const line = screen.getByText(/Split or waiting/).closest("p") as HTMLElement;
-    expect(line).toHaveTextContent("Split or waiting: 9");
-    expect(within(line).getByRole("link", { name: /Split/ })).toHaveAttribute("href", "/work?category=split");
-    expect(within(line).getByRole("link", { name: /Waiting/ })).toHaveAttribute("href", "/work?category=waiting");
+    expect(screen.queryByText(/Split or waiting/)).toBeNull();
+    for (const [name, category, count] of [["Split", "split", "8"], ["Waiting", "waiting", "1"], ["Deferred", "deferred", "14"]]) {
+      const tile = screen.getByRole("link", { name: new RegExp(`^${name}`) });
+      expect(tile).toHaveAttribute("href", `/work?category=${category}`);
+      expect(within(tile).getByText(count)).toBeInTheDocument();
+    }
+    // At zero the counts are absent from the response, and no tile shows.
+    cleanup();
+    counts = base;
+    renderRoute(<OverviewPage />, "/", "/");
+    await settle();
+    await settle();
+    for (const name of ["Split", "Waiting", "Deferred"]) expect(screen.queryByRole("link", { name: new RegExp(`^${name}`) })).toBeNull();
   });
 });

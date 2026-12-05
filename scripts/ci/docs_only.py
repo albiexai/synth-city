@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Tell CI whether a pull request changes only documentation.
+"""Tell CI whether a pull request changes only documentation or standalone clients.
 
 Writes `run_suites=false` to $GITHUB_OUTPUT only when every changed file of a
-pull request is documentation. Every other case writes `run_suites=true`: a
-push, any API or parsing failure, and a file list that does not match the
-pull request's changed-file count. The required jobs keep running and finish
-`success` either way, because Albiex Synth City accepts a required check only with that
-conclusion. Standard library only: it runs before any setup step.
+pull request is documentation, mobile or TUI code. Pushes, API or parsing
+failures, and incomplete file lists write `run_suites=true`. Required jobs
+still report success when the detector verifies a skip. Standard library
+only: it runs before any setup step.
 """
 from __future__ import annotations
 
@@ -18,17 +17,23 @@ API = "https://api.github.com"
 MAX_FILES = 3000  # GitHub lists at most 3000 files for a pull request
 
 
-def is_documentation(path: str) -> bool:
+def is_non_product_path(path: object) -> bool:
     # Markdown elsewhere can be application content, so only docs/ and the root count.
-    return path.startswith("docs/") or ("/" not in path and path.endswith(".md"))
+    return isinstance(path, str) and (
+        path.startswith(("docs/", "clients/mobile/", "clients/synth/"))
+        or ("/" not in path and path.endswith(".md"))
+    )
 
 
-def is_docs_only(files: list[dict]) -> bool:
+def is_non_product_only(files: list[dict]) -> bool:
     if not files:
         return False
     for row in files:
-        paths = [row.get("filename"), row.get("previous_filename") or row.get("filename")]
-        if not all(isinstance(path, str) and is_documentation(path) for path in paths):
+        if not is_non_product_path(row.get("filename")):
+            return False
+        previous = row.get("previous_filename")
+        # A rename without its old path cannot establish that both sides can skip.
+        if (previous is not None or row.get("status") == "renamed") and not is_non_product_path(previous):
             return False
     return True
 
@@ -61,20 +66,22 @@ def decide() -> bool:
                                os.environ.get("GITHUB_TOKEN", ""))
     if len(files) != pull.get("changed_files") or len(files) >= MAX_FILES:
         return True  # an incomplete list proves nothing
-    return not is_docs_only(files)
+    return not is_non_product_only(files)
 
 
 def main() -> None:
     try:
         run_suites = decide()
     except Exception as exc:  # any doubt runs the suites
-        print(f"Docs-only detection failed ({exc.__class__.__name__}); running the suites.")
+        print(f"Non-product change detection failed ({exc.__class__.__name__}); running the suites.")
         run_suites = True
-    message = "Running the suites." if run_suites else "Docs-only change: the suites are skipped."
+    message = "Running the suites." if run_suites else "Non-product-only change: the product suites are skipped."
     print(message)
     if not run_suites and os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
-            stream.write(f"{message} Every changed file is under docs/ or is root Markdown.\n")
+            stream.write(
+                f"{message} Every changed path is under docs/, clients/mobile/, or clients/synth/, or is root Markdown.\n"
+            )
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
         stream.write(f"run_suites={'true' if run_suites else 'false'}\n")
 

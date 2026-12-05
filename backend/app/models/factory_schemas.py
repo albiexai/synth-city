@@ -16,7 +16,7 @@ def _utc(value: datetime) -> datetime:
 
 Timestamp = Annotated[datetime, AfterValidator(_utc)]
 PositiveId = Annotated[int, Field(gt=0)]
-Category = Literal["queued", "active", "review", "attention", "split", "waiting", "finished", "unknown"]
+Category = Literal["queued", "active", "review", "attention", "split", "waiting", "deferred", "finished", "unknown"]
 Eligibility = Literal["eligible", "blocked", "unknown"]
 
 
@@ -31,10 +31,12 @@ class FactoryFilters(FactoryModel):
 
 
 class WorkFilters(FactoryFilters):
+    campaign_id: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
     owner_slot_id: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
     issue_number: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = Field(
         default=None, exclude_if=lambda value: value is None)
-    category: Literal["all", "open", "queued", "active", "review", "attention", "split", "waiting", "finished", "unknown"] = "all"
+    category: Literal["all", "open", "queued", "active", "review", "attention", "split", "waiting", "deferred", "finished", "unknown"] = "all"
     sort: Literal["updated", "status", "priority"] = Field(default="updated", exclude_if=lambda value: value == "updated")
 
 
@@ -46,6 +48,7 @@ class FactoryCounts(FactoryModel):
     attention: int = 0
     split: int = Field(default=0, exclude_if=lambda value: value == 0)
     waiting: int = Field(default=0, exclude_if=lambda value: value == 0)
+    deferred: int = Field(default=0, exclude_if=lambda value: value == 0)
     finished: int = 0
     unknown: int = 0
 
@@ -271,6 +274,13 @@ class OverviewResponse(FactoryEnvelope):
     reminder_attention_complete: bool = True
 
 
+class WorkCampaign(FactoryModel):
+    id: PositiveId
+    selector: str
+    in_scope: int | None
+    done: int
+
+
 class WorkListResponse(FactoryEnvelope):
     filters: WorkFilters
     total: int
@@ -278,6 +288,7 @@ class WorkListResponse(FactoryEnvelope):
     next_cursor: str | None
     counts: FactoryCounts
     items: list[WorkProjection]
+    campaign: WorkCampaign | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkDetailResponse(FactoryEnvelope):
@@ -430,6 +441,8 @@ class TeamCampaignSummary(FactoryModel):
     backlog_observed_at: Timestamp | None = None
     backlog_stale: bool = False
     done_count: int = Field(ge=0)
+    in_scope_count: int | None = Field(default=None, ge=0)
+    closed_without_delivery_count: int | None = Field(default=None, ge=0)
     # The part of done_count merged into a branch other than the scope's current base (#1106).
     done_on_other_branch_count: int = Field(default=0, ge=0)
     latest_done: list[CampaignDoneItem]

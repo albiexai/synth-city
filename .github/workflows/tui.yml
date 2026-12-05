@@ -1,0 +1,33 @@
+name: TUI CI
+
+on:
+  pull_request:
+    paths:
+      - 'clients/synth/**'
+      - '.github/workflows/tui.yml'
+  push:
+    paths:
+      - 'clients/synth/**'
+      - '.github/workflows/tui.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  tui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: clients/synth
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/synth/go.mod
+          cache-dependency-path: clients/synth/go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: go build ./cmd/synth

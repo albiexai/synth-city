@@ -166,6 +166,8 @@ export interface TeamCampaignSummary {
   backlog_observed_at?: string | null
   backlog_stale?: boolean
   done_count: number
+  in_scope_count?: number | null
+  closed_without_delivery_count?: number | null
   /** The part of done_count merged into a branch other than the scope's base (#1106). */
   done_on_other_branch_count?: number
   latest_done: CampaignDoneItem[]

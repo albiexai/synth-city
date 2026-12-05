@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import type { AgentTeamPresetListResponse, AgentTeamSummary } from "@/types/agentTeams";
-import type { CampaignHealthResponse, CampaignListResponse, OverviewResponse, RepositoryListResponse } from "@/types/factory";
+import type { CampaignHealthResponse, CampaignListResponse, OverviewResponse, RepositoryListResponse, WorkListResponse } from "@/types/factory";
 import type { CampaignHealthRead } from "../components/overview/CampaignProgress";
 import { NeedsYou } from "../components/overview/NeedsYou";
 import { OperationsFindings } from "../components/OperationsFindings";
@@ -128,7 +128,15 @@ export function OverviewPage() {
   liveTeams.forEach(({ preset, campaignId }, index) => {
     health[preset.id] = { campaignId, state: healthStates[index] };
   });
-  const rows = needsYouRows(matching, summaries);
+  const rows = needsYouRows(matching, summaries, liveByTeam);
+  const selectedTeam = teamId ? Number(teamId) : owningTeam;
+  const campaignId = selectedTeam === undefined ? undefined : liveByTeam.get(selectedTeam);
+  const tileQuery = new URLSearchParams(query);
+  if (campaignId !== undefined) tileQuery.set("campaign_id", String(campaignId));
+  tileQuery.set("limit", "1");
+  const campaignTiles = useObservation<WorkListResponse>(
+    campaignId === undefined ? null : `factory/work-items?${tileQuery}`,
+  );
   const summariesLoading =
     presetList.data === null || needsReads.some((item) => item.data === null && item.error === null);
   // Every read that fills the sections above the Automation details. A read that failed has answered.
@@ -157,7 +165,7 @@ export function OverviewPage() {
           variant="outline"
           onClick={() => void Promise.all([
             state.refresh(), presetList.refresh(), refreshSummaries(),
-            liveList.refresh(), refreshFallback(), refreshHealth(),
+            liveList.refresh(), refreshFallback(), refreshHealth(), campaignTiles.refresh(),
           ])}
         >
           Refresh
@@ -186,7 +194,14 @@ export function OverviewPage() {
           <TeamRows presets={matching} reads={needsReads} health={health} />
           <ReadStatus state={presetList} />
           {presetList.data && !presetList.error && matching.length === 0 && <p>No teams to show.</p>}
-          <StatusTiles counts={state.data.counts} params={params} />
+          {campaignId === undefined ? <StatusTiles counts={state.data.counts} params={params} /> : (
+            <>
+              <ReadStatus state={campaignTiles} />
+              {campaignTiles.data && (
+                <StatusTiles counts={campaignTiles.data.counts} params={params} campaignId={campaignId} />
+              )}
+            </>
+          )}
           <details id="automation-details" open={automationOpen} onToggle={(event) => {
               const open = event.currentTarget.open;
               setAutomationOpen(open);

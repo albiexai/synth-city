@@ -26,7 +26,7 @@ bash backend/test_commands_api.sh                         # Curl-based API tests
 cd frontend && npm run lint      # ESLint
 
 # Version
-./scripts/bump-version.sh <X.Y.Z>  # Set the version in VERSION, package.json, pyproject.toml and the lock files
+./scripts/bump-version.sh <X.Y.Z>  # Set the version in VERSION, package.json, pyproject.toml and the lock files; sync docs/changelog.md
 ```
 
 ## Architecture
@@ -87,7 +87,8 @@ GitHub Actions workflows in `.github/workflows/`:
 - `codeql.yml` — CodeQL security analysis
 - `release.yml` — Manual release (builds frontend, creates GitHub release)
 - The Claude Code workflow (`claude.yml`, which ran on `@claude` mentions) was removed on 2026-11-13, until the Claude GitHub App is installed on the `albiexai` organisation. Restore it from git history (`git log -- .github/workflows/claude.yml`) when the app is installed.
-- Docs-only pull requests (every changed file under `docs/` or root Markdown) skip the expensive steps of the backend, frontend and e2e jobs. The jobs still finish `success`, because Synth City's delivery policy requires that conclusion. Detection: `scripts/ci/docs_only.py`; any doubt runs the suites. Pushes to `master` always run everything.
+- Pull requests limited to `docs/`, root Markdown, `clients/mobile/`, or `clients/synth/` skip the expensive backend, frontend and e2e steps. The required jobs still finish `success`. The detector in `scripts/ci/docs_only.py` checks both sides of renames. Pushes, workflow edits and uncertainty run the product suites.
+- `mobile.yml` runs the Android checks and `tui.yml` vets, race-tests and builds the Go client. Each workflow runs when its client or workflow file changes.
 
 ## Gotchas
 
@@ -97,3 +98,4 @@ GitHub Actions workflows in `.github/workflows/`:
 - Run `npm ci` in `frontend/` before `npm test`. This installs the locked test dependencies.
 - Backend dependencies are locked in `backend/uv.lock` and exported to `backend/requirements.txt`.
 - Backups stored in `~/.albiex-synth-city/backups/`
+- Release steps: add the `## [X.Y.Z]` section to `CHANGELOG.md` first, then run `./scripts/bump-version.sh X.Y.Z`. It sets every version field and regenerates `docs/changelog.md`, so the release-version test (`VERSION` must match the newest changelog section) and the docs changelog check both pass with no other edit. Bumping first only warns: add the section, then run the script again.

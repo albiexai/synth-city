@@ -35,6 +35,8 @@ from app.services.external_agent_mail_service import (
     external_agent_mail_service,
 )
 from app.services.factory_audit_service import AuditWriteError
+from app.services import campaign_pace_service as pace
+from app.services.campaign_pace_catalog import Submission
 from app.services.mail_redaction import redact_lease_thread
 from app.services.sqlite_busy_retry import SqliteBusyExhausted
 
@@ -266,6 +268,18 @@ async def read_supervisor_inbox(limit: int = 50, actor: MailExternalActor = Depe
         return [redact_lease_message(message) for message in await supervisor_inbox(db, actor, limit=limit)]
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="supervisor_actor_not_bound") from exc
+
+
+@router.post("/campaign-summaries/{request_id}")
+async def submit_supervisor_campaign_pace(
+    request_id: Annotated[int, Path(gt=0, lt=2**63)], request: Submission,
+    actor: MailExternalActor = Depends(external_actor), db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await pace.submit(db, request_id, request, actor_id=actor.id)
+    except pace.PaceError as error:
+        await db.rollback()
+        raise HTTPException(error.status, error.detail()) from None
 
 
 @router.post("/broadcasts", response_model=ExternalAgentMailSendResponse)

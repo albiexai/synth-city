@@ -12,6 +12,8 @@ describe('header harness summary', () => { // invariant
     expect(summary.problem).toBe(false)
     expect(summary.title).toContain('6 of 6 supported harnesses installed for this factory')
     expect(summary.title.split('\n').slice(1)).toEqual(['Claude Code v2.1.0', 'Codex CLI v0.50.0', 'Pi v1.0.0', 'OpenCode CLI v2.0.0', 'GitHub Copilot CLI v1.0.0', 'Muse Code v1.4.8'])
+    // The API names Codex "Codex"; the header uses the provider list's "Codex CLI".
+    expect(harnessSummary([{ id: 'codex-cli', ...harness('Codex', true, '0.50.0') }]).title.split('\n').at(1)).toBe('Codex CLI v0.50.0')
   })
 
   it('names a missing harness as a problem', () => {

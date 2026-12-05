@@ -1,6 +1,7 @@
 """Observational factory projections: bulk SQL, bounded runtime reads, no mutations."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -10,16 +11,21 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
-from sqlalchemy import Integer, and_, case, cast, exists, func, or_, select
+from sqlalchemy import Integer, and_, case, cast, exists, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.database import (
-    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, GithubPlanRefusal, GithubWorkItem, GithubWorkspace,
+    AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, Campaign, GithubPlanRefusal, GithubWorkItem, GithubWorkspace,
     MailAgentSession, MailPaneLifecycle, MailTeamMember, TeamGithubScope,
 )
 from app.models import factory_schemas as wire
+from app.services import campaign_progress_service as campaign_progress
+from app.services import campaign_record_service as campaigns
+from app.services.factory_audit_service import current_context_key
 from app.services.agent_mail_service import MCP_HEARTBEAT_TTL_SECONDS
+from app.services.agent_team_campaign_service import agent_team_campaign_service
+from app.services.github_client import github_client
 from app.services.github_coordination_service import hold_code
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
@@ -40,7 +46,7 @@ CATEGORY_STATUSES = {
 STATUS_CATEGORY = {status: category for category, statuses in CATEGORY_STATUSES.items() for status in statuses}
 # Status sort follows the displayed category, so split parents and deliberate holds (#1904)
 # never sort as attention.
-BOARD_STATUS_ORDER = ("attention", "review", "active", "queued", "waiting", "split", "finished")
+BOARD_STATUS_ORDER = ("attention", "review", "active", "queued", "waiting", "split", "deferred", "finished")
 
 # Schema-v1 summaries never interpolate freeform persisted/private diagnostics.
 REASON_SUMMARIES = {
@@ -210,10 +216,12 @@ def work_query(filters: wire.FactoryFilters):
     elif category == "open":
         # Every item that is not finished. Unknown future statuses stay in.
         query = query.where(GithubWorkItem.dispatch_status.not_in(CATEGORY_STATUSES["finished"]))
-    elif category in {"split", "waiting"}:
+    elif category in {"split", "waiting", "deferred"}:
         query = query.where(disposition_condition(category))
     elif category != "all":
         query = query.where(GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[category]), ~disposition_condition())
+        if category == "finished":
+            query = query.where(~disposition_condition("deferred"))
     return query
 
 
@@ -235,6 +243,7 @@ async def counts(db: AsyncSession, query) -> wire.FactoryCounts:
     category = case(
         (disposition_condition("split"), "split"),
         (disposition_condition("waiting"), "waiting"),
+        (disposition_condition("deferred"), "deferred"),
         else_=case(STATUS_CATEGORY, value=GithubWorkItem.dispatch_status, else_="unknown"),
     ).label("category")
     selected = query.with_only_columns(GithubWorkItem.id, category).subquery()
@@ -576,6 +585,7 @@ def _board_rank(sort: str):
         return case(
             (disposition_condition("split"), rank("split")),
             (disposition_condition("waiting"), rank("waiting")),
+            (disposition_condition("deferred"), rank("deferred")),
             *((GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[c]), rank(c))
               for c in BOARD_STATUS_ORDER if c in CATEGORY_STATUSES),
             else_=len(BOARD_STATUS_ORDER))
@@ -589,6 +599,12 @@ def _board_rank(sort: str):
 async def work_list(db, filters, limit, cursor):
     await validate_filters(db, filters)
     query = work_query(filters)
+    campaign = None
+    if filters.campaign_id is not None:
+        team_id, selected, campaign = await _campaign_work_scope(db, filters)
+        repository = func.lower(TeamGithubScope.repo_owner + "/" + TeamGithubScope.repo_name)
+        query = query.where(AgentTeamPreset.id == team_id,
+                            tuple_(repository, GithubWorkItem.issue_number).in_(sorted(selected)))
     kind, owner_positions = "work", None
     cursor_rank = None
     if filters.owner_slot_id is not None and filters.category == "queued" and filters.sort == "updated":
@@ -631,7 +647,54 @@ async def work_list(db, filters, limit, cursor):
     now = utc_now()
     return wire.WorkListResponse(generated_at=now, filters=filters, total=selected_counts.total,
         has_more=has_more, next_cursor=encode_cursor(kind, filters, rows[-1][0], cursor_rank) if has_more else None,
-        counts=selected_counts, items=await work_projections(db, rows, now, owner_positions))
+        counts=selected_counts, items=await work_projections(db, rows, now, owner_positions), campaign=campaign)
+
+
+async def _campaign_work_scope(db, filters: wire.WorkFilters):
+    campaign = await db.get(Campaign, filters.campaign_id)
+    if campaign is None or await current_context_key(db, "team", campaign.preset_id) != campaign.team_context_key:
+        raise FactoryReadError("resource_not_found", 404)
+    scope = await db.get(TeamGithubScope, filters.scope_id) if filters.scope_id is not None else None
+    owner = await db.get(AgentTeamSlot, filters.owner_slot_id) if filters.owner_slot_id is not None else None
+    team = campaign.preset_id
+    if ((filters.team_id is not None and filters.team_id != team) or (scope is not None and scope.preset_id != team)
+            or (owner is not None and owner.preset_id != team)):
+        raise FactoryReadError("invalid_filter", 422)
+
+    repositories = {f"{owner}/{name}".lower() for owner, name in (await db.execute(
+        repository_query(wire.FactoryFilters(team_id=team, scope_id=filters.scope_id))
+        .with_only_columns(TeamGithubScope.repo_owner, TeamGithubScope.repo_name))).all()}
+    backlog = await agent_team_campaign_service.campaign_backlog(db, campaign, filters.scope_id)
+    if backlog is not None:
+        states = {key: issue.state for key, issue in backlog.items()}
+        state_reasons = {key: issue.state_reason for key, issue in backlog.items()}
+    else:
+        # A cold read or a historical link may have no live observation. Use the existing selector reader.
+        membership = await asyncio.wait_for(campaigns.members(db, campaign, github_client), timeout=8)
+        if membership.unavailable == "team_retired":
+            raise FactoryReadError("resource_not_found", 404)
+        if membership.unavailable or any(not row.complete and row.repo.lower() in repositories
+                                         for row in membership.repositories):
+            raise FactoryReadError("projection_failed", 500)
+        states = {(member.repo.lower(), member.issue_number): member.state for member in membership.members
+                  if member.repo.lower() in repositories}
+        state_reasons = membership.state_reasons
+    if filters.provider is not None:
+        owned = work_query(wire.FactoryFilters(team_id=team, scope_id=filters.scope_id, provider=filters.provider))
+        keys = {(f"{owner}/{name}".lower(), issue) for owner, name, issue in (await db.execute(
+            owned.with_only_columns(TeamGithubScope.repo_owner, TeamGithubScope.repo_name, GithubWorkItem.issue_number)
+        )).all()}
+        states = {key: state for key, state in states.items() if key in keys}
+    recorded, done_work, unplaced = await campaign_progress.delivery_evidence(
+        db, campaign.team_context_key, states, repositories)
+    progress = campaign_progress.classify_progress(states, recorded.keys() | done_work.keys(),
+        state_reasons=state_reasons, unplaced_delivery=unplaced)
+    selected = progress.in_scope
+    if filters.category == "finished":
+        selected |= progress.closed_without_delivery
+    return team, selected, wire.WorkCampaign(
+        id=campaign.id, selector=campaign.selector,
+        in_scope=None if progress.uncertain else len(progress.in_scope), done=len(progress.done))
 
 
 async def work_detail(db, item_id):

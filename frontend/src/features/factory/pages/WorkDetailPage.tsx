@@ -1,4 +1,4 @@
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { WorkDetailResponse } from "@/types/factory";
 import { WorkItemPanel } from "@/features/agent-teams/WorkItemPanel";
 import { ContextLinks } from "../components/ContextLinks";
@@ -10,12 +10,15 @@ import { PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "../components
 import { anchor, panel } from "../components/styles";
 import { Time } from "../components/Time";
 import { SplitParts, StateText } from "../components/WorkTable";
+import { factoryQuery, isCampaignId } from "../filterHelpers";
 import { useObservation } from "../reads";
 import { ownerSessionEvidence, useNow } from "../sessionEvidence";
 import { waitingActorLabel } from "../waitingActor";
 
 export function WorkDetailPage() {
   const { workItemId } = useParams();
+  const [params] = useSearchParams();
+  const back = isCampaignId(params.get("campaign_id")) ? `/work?${factoryQuery(params, true)}` : "/work";
   const state = useObservation<WorkDetailResponse>(
     `factory/work-items/${encodeURIComponent(workItemId ?? "")}`,
   );
@@ -26,20 +29,16 @@ export function WorkDetailPage() {
   return (
     <section className="space-y-5">
       <nav aria-label="Breadcrumb" className="flex flex-wrap gap-2 text-sm">
-        <Link className={anchor} to="/work">
+        <Link className={anchor} to={back}>
           Work
         </Link>
-        {title && (
-          <>
-            <span aria-hidden="true">›</span>
-            <span className="font-medium">{title}</span>
-          </>
-        )}
+        {/* The heading below shows the title; the trail names it for screen readers only. */}
+        {title && <span className="sr-only" aria-current="page">{title}</span>}
       </nav>
       <h2 className="text-2xl font-semibold">{title ?? "Work item"}</h2>
       <ReadStatus
         state={state}
-        back={{ to: "/work", label: "Back to Work" }}
+        back={{ to: back, label: "Back to Work" }}
         missing="work item"
       />
       {w && (

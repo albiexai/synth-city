@@ -1,10 +1,11 @@
+import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import type { DeferredIssue, MilestoneStatesResponse, WaitingIssue } from "@/types/factory";
 import { useObservation } from "../reads";
 import { GithubLink } from "./GithubLink";
 import { ReadStatus } from "./ReadStatus";
 import { RelativeTime } from "./RelativeTime";
-import { panel } from "./styles";
+import { anchor, panel } from "./styles";
 
 const row = "flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm";
 
@@ -58,12 +59,31 @@ function Deferred({ item, showTeam }: { item: DeferredIssue; showTeam: boolean }
 
 // Issues whose milestone moved to another team, and ready issues that no team has the milestone for (#1337).
 // The view is read-only and shows nothing while there is nothing to show.
-export function MilestoneStates({ teamId, scopeId }: { teamId?: number; scopeId?: number }) {
+function statesEndpoint(teamId?: number, scopeId?: number) {
   const query = new URLSearchParams();
   if (teamId) query.set("team_id", String(teamId));
   if (scopeId) query.set("scope_id", String(scopeId));
   const text = query.toString();
-  const state = useObservation<MilestoneStatesResponse>(`factory/milestone-states${text ? `?${text}` : ""}`);
+  return `factory/milestone-states${text ? `?${text}` : ""}`;
+}
+
+// One line above the Work table when ready issues wait for a team (#1937). The list stays on the Teams page.
+// Nothing shows while none wait, and nothing shows when the read fails: Work is not a place for this card's errors.
+export function WaitingNotice({ teamId, scopeId }: { teamId?: number; scopeId?: number }) {
+  const state = useObservation<MilestoneStatesResponse>(statesEndpoint(teamId, scopeId));
+  const waiting = Array.isArray(state.data?.waiting) ? state.data.waiting : [];
+  if (!waiting.length) return null;
+  const count = state.data?.waiting_truncated ? `More than ${waiting.length}` : String(waiting.length);
+  return (
+    <p className="text-sm" data-testid="waiting-notice">
+      {count} ready {waiting.length === 1 && !state.data?.waiting_truncated ? "issue has" : "issues have"} no team for their milestone.{" "}
+      <Link className={anchor} to={teamId ? `/teams/${teamId}` : "/teams"}>See them on the Teams page</Link>
+    </p>
+  );
+}
+
+export function MilestoneStates({ teamId, scopeId }: { teamId?: number; scopeId?: number }) {
+  const state = useObservation<MilestoneStatesResponse>(statesEndpoint(teamId, scopeId));
   const data = state.data;
   const waiting = Array.isArray(data?.waiting) ? data.waiting : [];
   const deferred = Array.isArray(data?.deferred) ? data.deferred : [];

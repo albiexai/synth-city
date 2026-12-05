@@ -1,4 +1,4 @@
-"""The CI docs-only detector: a docs-only pull request skips the expensive suites."""
+"""When CI can skip product suites for documentation and standalone client changes."""
 import importlib.util
 import json
 from pathlib import Path
@@ -19,7 +19,7 @@ def change(filename, status="modified", previous=None):
 
 
 @pytest.mark.invariant
-def test_docs_only_classification():
+def test_non_product_only_classification():
     cases = [
         ([change("docs/plans/x/01-audit.md"), change("docs/guide/index.md")], True),
         ([change("README.md"), change("CHANGELOG.md")], True),
@@ -29,12 +29,25 @@ def test_docs_only_classification():
         ([change("backend/app/old.py", status="removed")], False),
         ([change("docs/moved.md", status="renamed", previous="backend/app/moved.md")], False),
         ([change("docs/new.md", status="renamed", previous="docs/old.md")], True),
+        ([change("clients/mobile/lib/main.dart")], True),
+        ([change("clients/mobile/lib/main.dart"), change("docs/guide/index.md")], True),
+        ([change("clients/mobile/lib/main.dart"), change("backend/app/main.py")], False),
+        ([change("backend/moved.py", status="renamed", previous="clients/mobile/moved.py")], False),
+        ([change("clients/mobile/moved.py", status="renamed", previous="backend/moved.py")], False),
+        ([change("clients/mobile/moved.py", status="renamed")], False),
+        ([change("clients/synth/cmd/synth/main.go")], True),
+        ([change("clients/synth/cmd/synth/main.go"), change("README.md"), change("clients/mobile/pubspec.yaml")], True),
+        ([change("clients/synth/cmd/synth/main.go"), change("backend/app/main.py")], False),
+        ([change("clients/synth/new.go", status="renamed", previous="clients/synth/old.go")], True),
+        ([change("clients/synth-scripts/run.sh")], False),
         ([change(".github/workflows/e2e.yml")], False),
+        ([change(".github/workflows/mobile.yml")], False),
+        ([change(".github/workflows/tui.yml")], False),
         ([change("README.txt")], False),
-        ([], False),  # nothing proves docs-only
+        ([], False),
     ]
     for files, expected in cases:
-        assert docs_only.is_docs_only(files) is expected
+        assert docs_only.is_non_product_only(files) is expected, files
 
 
 @pytest.mark.invariant
@@ -58,24 +71,30 @@ def test_any_failure_runs_the_suites(tmp_path, monkeypatch):
 @pytest.mark.invariant
 def test_a_push_always_runs_the_suites(tmp_path, monkeypatch):
     output = tmp_path / "out"
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 7, "changed_files": 1}}))
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setattr(docs_only, "pull_request_files", lambda *_args: [change("docs/a.md")])
+    monkeypatch.setattr(docs_only, "pull_request_files", lambda *_args: [change("clients/mobile/pubspec.yaml")])
     docs_only.main()
     assert output.read_text() == "run_suites=true\n"
 
 
 @pytest.mark.invariant
-def test_a_docs_only_pull_request_skips_the_suites(tmp_path, monkeypatch):
+def test_a_non_product_only_pull_request_skips_the_suites(tmp_path, monkeypatch):
     output = tmp_path / "out"
     event = tmp_path / "event.json"
-    event.write_text(json.dumps({"pull_request": {"number": 7, "changed_files": 2}}))
+    event.write_text(json.dumps({"pull_request": {"number": 7, "changed_files": 3}}))
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
     monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setattr(docs_only, "pull_request_files",
-                        lambda *_args: [change("docs/a.md"), change("README.md")])
+    monkeypatch.setattr(
+        docs_only, "pull_request_files",
+        lambda *_args: [change("README.md"), change("clients/mobile/pubspec.yaml"), change("clients/synth/go.mod")],
+    )
     docs_only.main()
     assert output.read_text() == "run_suites=false\n"
 

@@ -15,7 +15,7 @@ export function FinishedCampaigns({ presets, summaries }: { presets: AgentTeamPr
     if (count === 0) return [];
     const query = new URLSearchParams(params);
     query.set("team_id", String(preset.id));
-    return [{ preset, count, href: workLink(query, "finished") }];
+    return [{ preset, count, href: workLink(query, "finished", "all") }];
   });
   if (finished.length === 0) return null;
   const total = finished.reduce((sum, team) => sum + team.count, 0);

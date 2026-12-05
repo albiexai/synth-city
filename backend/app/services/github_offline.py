@@ -81,5 +81,9 @@ class OfflineCampaignClient:
         raise LookupError("Offline campaign issue unavailable")
 
     async def list_milestone_issues(self, owner, repo, milestone):
-        return copy.deepcopy([issue for issue in self._repo(owner, repo)["issues"]
-                              if issue.get("milestone", {}).get("number") == milestone])
+        issues = copy.deepcopy([issue for issue in self._repo(owner, repo)["issues"]
+                                if issue.get("milestone", {}).get("number") == milestone])
+        for issue in issues:
+            # Legacy seeds described open backlog issues without an explicit state.
+            issue.setdefault("state", "open")
+        return issues

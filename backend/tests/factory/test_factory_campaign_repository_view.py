@@ -210,9 +210,9 @@ async def test_each_repository_read_differs_correctly_and_the_campaign_read_is_u
     whole = (await _read(client, campaign)).json()
     first = (await _read(client, campaign, "o/a1")).json()
     second = (await _read(client, campaign, "o/a2")).json()
-    assert _counts(whole) == (3, 1, 1)
+    assert _counts(whole) == (2, 1, 1)
     assert _counts(first) == (2, 1, 0)
-    assert _counts(second) == (1, 0, 1)
+    assert _counts(second) == (0, 0, 1)
     assert whole["scope"]["kind"] == "campaign" and whole["scope"]["repository"] is None
     assert (first["scope"]["kind"], first["scope"]["repository"]) == ("repository", "o/a1")
     assert (second["scope"]["kind"], second["scope"]["repository"]) == ("repository", "o/a2")
@@ -287,11 +287,11 @@ async def test_a_repository_read_is_cached_under_its_own_key(db, world, client, 
     await _read(client, campaign, "o/a1")
     assert len(built) == 1  # a poll within the lifetime is served from the cache
     whole = (await _read(client, campaign)).json()
-    assert len(built) == 2 and _counts(whole) == (3, 1, 1)  # the campaign read built its own, with the campaign's numbers
+    assert len(built) == 2 and _counts(whole) == (2, 1, 1)  # the campaign read built its own, with the campaign's numbers
     again = (await _read(client, campaign, "o/a1")).json()
     assert len(built) == 2 and _counts(again) == (2, 1, 0)
     other = (await _read(client, campaign, "o/a2")).json()
-    assert len(built) == 3 and _counts(other) == (1, 0, 1)  # another repository has its own entry
+    assert len(built) == 3 and _counts(other) == (0, 0, 1)  # another repository has its own entry
     assert snapshots.cached_snapshot(campaign.id).model_dump(mode="json")["repositories"][1]["repo"] == "o/a2"
 
 

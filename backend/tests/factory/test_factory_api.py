@@ -8,10 +8,12 @@ import pytest
 from sqlalchemy import select, update
 
 from app.database import Base
-from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, TeamGithubScope
+from app.models.database import AgentTeamPreset, AgentTeamSlot, Campaign, FactoryContextKey, GithubWorkItem, TeamGithubScope
 from app.models import factory_schemas as wire
 from app.services import factory_projection_service as projection
 from app.services import shared_read_cache as cache_module
+from app.services.agent_team_campaign_service import AgentTeamCampaignService
+from app.services.factory_audit_service import context_key_for
 from app.services.github_dispatch_priority import dispatch_order_key
 from app.services.github_plan_refusal_service import record_plan_refusal
 
@@ -42,6 +44,92 @@ async def get_ok(client, path, **params):
     response = await client.get("/api/v1/factory/" + path, params=params)
     assert response.status_code == 200, response.text
     return response.json()
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("selector", ["milestone:current", "label:current"])
+async def test_work_campaign_scope_matches_progress_and_binds_counts_and_cursor(
+    factory_client, factory_store, expire_shared_reads, monkeypatch, selector,
+):
+    observed = AgentTeamCampaignService()
+    monkeypatch.setattr(projection, "agent_team_campaign_service", observed)
+    issues = [
+        {"number": number, "state": state, "state_reason": reason, "title": f"Scope {number}", "labels": []}
+        for number, state, reason in [
+            (901, "closed", "completed"), (902, "closed", "completed"), (903, "open", None),
+            (904, "closed", "not_planned"), (999, "open", None),
+        ]
+    ]
+    milestone = AsyncMock(return_value=issues)
+    label = AsyncMock(return_value=issues)
+    monkeypatch.setattr(projection.github_client, "list_milestones",
+                        AsyncMock(return_value=[{"number": 7, "title": "current"}]))
+    monkeypatch.setattr(projection.github_client, "list_milestone_issues", milestone)
+    monkeypatch.setattr(projection.github_client, "list_label_issues", label)
+    now = NOW.replace(tzinfo=None)
+    async with factory_store.maker() as db:
+        team = AgentTeamPreset(name="Example tooling", parent_issue_url="https://github.com/acme/tool/issues/999")
+        db.add(team)
+        await db.flush()
+        team_id = team.id
+        key = await context_key_for(db, "team", team_id)
+        campaign = Campaign(preset_id=team_id, team_context_key=key, selector=selector, started_at=now)
+        scope = TeamGithubScope(preset_id=team_id, repo_owner="Acme", repo_name="Tool", repo_path="/fake/tool")
+        db.add_all([campaign, scope])
+        await db.flush()
+        scope_id, campaign_id = scope.id, campaign.id
+        db.add_all([
+            GithubWorkItem(scope_id=scope_id, issue_number=number, issue_title=f"Work {number}",
+                           issue_url=f"https://github.com/acme/tool/issues/{number}", github_updated_at=now,
+                           dispatch_status=status)
+            for number, status in enumerate(["merged", "completed", "pending", *(["cancelled"] * 10)], 901)
+        ])
+        # Another team can watch the same GitHub repository and issue.
+        foreign = TeamGithubScope(preset_id=factory_store.ids.teams[1], repo_owner="acme", repo_name="tool",
+                                  repo_path="/fake/foreign-tool")
+        db.add(foreign)
+        await db.flush()
+        db.add(GithubWorkItem(scope_id=foreign.id, issue_number=903, issue_title="Other team",
+                              issue_url="https://github.com/acme/tool/issues/903", github_updated_at=now,
+                              dispatch_status="pending"))
+        await db.commit()
+    params = {"campaign_id": campaign_id, "limit": 1}
+    page = await get_ok(factory_client, "work-items", **params)
+    assert page["total"] == page["counts"]["total"] == 3
+    assert page["campaign"] == {"id": campaign_id, "selector": selector, "in_scope": 3, "done": 2}
+    assert page["items"][0]["team"]["id"] == team_id
+    assert (label if selector.startswith("label:") else milestone).await_count == 1
+    rest = await get_ok(factory_client, "work-items", campaign_id=campaign_id, cursor=page["next_cursor"])
+    assert {row["item"]["issue_number"] for row in page["items"] + rest["items"]} == {901, 902, 903}
+    finished = await get_ok(factory_client, "work-items", campaign_id=campaign_id, category="finished")
+    assert {row["item"]["issue_number"] for row in finished["items"]} == {901, 902, 904}
+    assert finished["campaign"]["in_scope"] == 3
+    all_time = await get_ok(factory_client, "work-items", team_id=team_id)
+    assert all_time["total"] == 13 and "campaign" not in all_time
+    for filters, status, code in [
+        ({"team_id": team_id, "cursor": page["next_cursor"]}, 422, "invalid_cursor"),
+        ({"campaign_id": campaign_id, "team_id": factory_store.ids.teams[1]}, 422, "invalid_filter"),
+        ({"campaign_id": 999999}, 404, "resource_not_found"),
+        ({"campaign_id": 0}, 422, "invalid_filter"),
+    ]:
+        response = await factory_client.get("/api/v1/factory/work-items", params=filters)
+        assert response.status_code == status and response.json()["detail"]["code"] == code
+
+    issues.append({"number": 9050, "title": "Not tracked", "state": "open", "labels": []})
+    async with factory_store.maker() as db:
+        await observed.refresh_scope(db, await db.get(TeamGithubScope, scope_id), projection.github_client)
+        summary = await observed.summary(db, team_id)
+        assert summary.done_count == 2 and summary.not_started_count == 1
+    expire_shared_reads()
+    warm = await get_ok(factory_client, "work-items", campaign_id=campaign_id, team_id=team_id, scope_id=scope_id)
+    assert warm["total"] == 3 and warm["campaign"]["in_scope"] == 4
+    assert warm["campaign"]["done"] == summary.done_count
+    async with factory_store.maker() as db:
+        await db.execute(update(FactoryContextKey).where(FactoryContextKey.context_key == key).values(retired_at=now))
+        await db.commit()
+    expire_shared_reads()
+    retired = await factory_client.get("/api/v1/factory/work-items", params=params)
+    assert retired.status_code == 404 and retired.json()["detail"]["code"] == "resource_not_found"
 
 
 @pytest.mark.invariant
@@ -588,9 +676,10 @@ async def test_sql_query_count_bounded_between_one_and_hundred_rows(factory_clie
         response = await get_ok(factory_client, "work-items", limit=limit)
         assert len(response["items"]) == limit
         measured.append(len(factory_store.statements))
-    # Only the hundred-row fixture page has pending items with owner queues.
-    assert measured[1] == measured[0] + 1
-    assert measured[1] <= 13
+    # Only the hundred-row fixture page has pending items with owner queues (one read) and cancelled items,
+    # whose deferral is read in one query (#1937). Neither read grows with the number of rows.
+    assert measured[1] == measured[0] + 2
+    assert measured[1] <= 14
     record_property("query_counts_one_hundred", measured)
 
 

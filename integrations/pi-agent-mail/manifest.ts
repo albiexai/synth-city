@@ -2087,6 +2087,37 @@ export const manifest = [
     }
   },
   {
+    "name": "synth_city_submit_campaign_summary",
+    "description": "Submit checked findings to a campaign pace request addressed to you.\n\n    Send 1\u201312 findings with a title, Markdown reading, 1\u20136 figures and optional section anchor links.\n    A figure has a catalog path, value and unit. Use catalog units for exact values, or convert seconds\n    to minutes/hours and fractions to percent. Converted values may differ by at most half a unit of\n    the last written decimal digit, inclusive. Use a decimal string to preserve trailing zeros.\n    Unknown and mismatched figures are refused together. Replaying the same content is safe.\n    ",
+    "inputSchema": {
+      "properties": {
+        "request_id": {
+          "title": "Request Id",
+          "type": "integer"
+        },
+        "snapshot_version": {
+          "title": "Snapshot Version",
+          "type": "integer"
+        },
+        "findings": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Findings",
+          "type": "array"
+        }
+      },
+      "required": [
+        "request_id",
+        "snapshot_version",
+        "findings"
+      ],
+      "title": "synth_city_submit_campaign_summaryArguments",
+      "type": "object"
+    }
+  },
+  {
     "name": "synth_city_supervisor_checkin",
     "description": "Promise the next supervisor check with an ISO 8601 UTC time.\n    Only the bound external actor can call this tool. The promise grants no authority.\n    The controller derives health. The next check must be within 24 hours.",
     "inputSchema": {
