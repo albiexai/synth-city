@@ -28,6 +28,7 @@ Albiex Synth City 4.4.4 is a short release that ran alongside planning for 4.5. 
 - **The team summary names its active campaign.** It now includes the active campaign's ID, so clients can link a team's progress to the exact campaign (#2034).
 
 - **Android preview:**
+  - campaign headlines from the controller's counts, and Work scoped to the team's live campaign, with a This campaign / All time choice (#2030, #2033);
   - a team member's live terminal, read-only, fitted to 80 columns, with full screen in landscape (#2045);
   - the Work count says how many issues are in scope, apart from the tracked Work rows shown (#2035);
   - navigation and factory identity: no Up arrow on the root tabs, a square mark with the factory name and origin, a visible Refresh, and orange kept for real actions (#2054, #2060);
@@ -35,9 +36,9 @@ Albiex Synth City 4.4.4 is a short release that ran alongside planning for 4.5. 
 
 ### Fixed
 
-- **Retrospective CI and review numbers.** The slowest required check uses the gate job's runtime. V1's review time is counted. Deferrals count issues, not attempts (#2036).
+- **Retrospective CI and review numbers.** The slowest required check now counts the time until the required job completes, including its shard jobs, not the gate job's own short runtime. V1's review time is counted. Deferrals count issues, not attempts (#2036).
 
-- **CI share of item time** shows a partial value with its coverage, instead of Unknown, when most items are measured (#2038).
+- **CI share of item time** shows a partial value with its coverage, instead of Unknown, when at least five items are measured (#2038).
 
 - **Pace summary readability.** The figure labels are readable, applied changes show their default values, dates use one format, and there is no zero-size chart (#2037).
 
