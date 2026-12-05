@@ -273,7 +273,7 @@ class _CampaignCard extends StatelessWidget {
           Text(
             source == null
                 ? 'No snapshot yet'
-                : 'Counts from a ${source.kind} snapshot · as of ${localStamp(source.asOf)} (local)',
+                : 'Counts from a ${source.kind} snapshot · as of ${date(source.asOf)}',
             style: meta,
           ),
           const SizedBox(height: 12),
