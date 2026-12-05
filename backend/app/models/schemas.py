@@ -3497,7 +3497,24 @@ class WaitingWorkItemDisplay(BaseModel):
     dependency_issue_number: _DispositionIssue
 
 
-WorkItemDisplayState = Annotated[SplitWorkItemDisplay | WaitingWorkItemDisplay, Field(discriminator="kind")]
+class DeferredWorkItemRepository(BaseModel):
+    owner: str
+    name: str
+
+
+class DeferredWorkItemDisplay(BaseModel):
+    """A work item that a milestone move ended. The target is unknown when the audit event does not name one.
+
+    The repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null
+    when that URL does not prove the issue, and then no GitHub link is given."""
+
+    kind: Literal["deferred"] = "deferred"
+    target_milestone: str | None = None
+    repository: DeferredWorkItemRepository | None = None
+
+
+WorkItemDisplayState = Annotated[
+    SplitWorkItemDisplay | WaitingWorkItemDisplay | DeferredWorkItemDisplay, Field(discriminator="kind")]
 
 
 class WorkItemDispositionResult(BaseModel):

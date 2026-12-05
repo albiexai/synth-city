@@ -177,46 +177,32 @@ describe('the pages', () => { // invariant
     has_more: false, next_cursor: null, generated_at: stamp, filters: {}, schema_version: 1,
   }
 
-  it('the Work page shows both states and passes the team of the URL', async () => {
+  it('the Work page shows one notice line, with no card, when issues wait for a team, and nothing when none wait', async () => {
+    let states = body({ deferred: [deferred()], waiting: [waiting(), waiting({ repository: null })] })
     const { optionRequests: requests } = fixtureFetch((path) => {
-      if (path === 'factory/milestone-states') return jsonResponse(body({ deferred: [deferred()], waiting: [waiting()] }))
+      if (path === 'factory/milestone-states') return jsonResponse(states)
       if (path === 'factory/work-items') return jsonResponse(listing)
       if (path === 'factory/repositories') return jsonResponse({ repositories: [{ scope_id: 4, team: { id: 1, name: 'Alpha' }, github: repository.github }], has_more: false, total: 1 })
       return jsonResponse({ detail: 'x' }, 404)
     })
-    render(
+    const page = () => render(
       <MemoryRouter initialEntries={['/work?team_id=1']}>
         <Routes><Route path="/work" element={<WorkPage />} /></Routes>
       </MemoryRouter>,
     )
-    const section = await screen.findByRole('region', { name: 'Milestone moves' })
+    page()
+    const notice = await screen.findByTestId('waiting-notice')
+    expect(notice).toHaveTextContent('2 ready issues have no team for their milestone.')
+    expect(within(notice).getByRole('link', { name: 'See them on the Teams page' })).toHaveAttribute('href', '/teams/1')
     expect(requests.find((r) => r.path === 'factory/milestone-states')?.query.get('team_id')).toBe('1')
-    // Both states show together: one deferred and one waiting issue, with no truncation flag.
-    expect(within(section).getAllByRole('listitem')).toHaveLength(2)
-  })
+    expect(screen.queryByRole('region', { name: 'Milestone moves' })).not.toBeInTheDocument()
 
-  it('the Work page links each stamped repository and leaves an unstamped row unlinked', async () => {
-    const second = { scope_id: 5, display_name: 'second/project', github: { owner: 'second', name: 'project' } }
-    fixtureFetch((path) => {
-      if (path === 'factory/milestone-states') return jsonResponse(body({ waiting: [
-        waiting(), waiting({ repository: second }), waiting({ repository: null }),
-      ] }))
-      if (path === 'factory/work-items') return jsonResponse(listing)
-      return jsonResponse({ detail: 'x' }, 404)
-    })
-    render(<MemoryRouter initialEntries={['/work']}>
-      <Routes><Route path="/work" element={<WorkPage />} /></Routes>
-    </MemoryRouter>)
-
-    const section = await screen.findByRole('region', { name: 'Milestone moves' })
-    const items = within(section).getAllByRole('listitem')
-    expect(items).toHaveLength(3)
-    expect(within(items[0]).getByRole('link', { name: 'albiexai/synth-city#1400' }))
-      .toHaveAttribute('href', 'https://github.com/albiexai/synth-city/issues/1400')
-    expect(within(items[1]).getByRole('link', { name: 'second/project#1400' }))
-      .toHaveAttribute('href', 'https://github.com/second/project/issues/1400')
-    expect(within(items[2]).getByText('#1400')).toBeInTheDocument()
-    expect(within(items[2]).queryByRole('link')).not.toBeInTheDocument()
+    cleanup()
+    resetFactoryReads()
+    states = body({ deferred: [deferred()] })
+    page()
+    await screen.findByText(/No work matches these filters/)
+    expect(screen.queryByTestId('waiting-notice')).not.toBeInTheDocument()
   })
 
   it('the Teams page shows the list on the Autonomy tab for the selected team', async () => {

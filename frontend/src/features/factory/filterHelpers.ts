@@ -8,6 +8,7 @@ export const categories = {
   attention: "Needs attention",
   split: "Split",
   waiting: "Waiting",
+  deferred: "Deferred",
   finished: "Finished",
   unknown: "Unknown",
 };
@@ -22,6 +23,7 @@ export function stateLabel(work: {
     return `Split into ${state.total_count} ${state.total_count === 1 ? "part" : "parts"} · ${state.merged_count} merged`;
   }
   if (state?.kind === "waiting") return `Waiting for #${state.dependency_issue_number}`;
+  if (state?.kind === "deferred") return `Moved to ${state.target_milestone ?? "another milestone"}`;
   return work.item.dispatch_status === "merged"
     ? "Merged"
     : categories[work.category];
