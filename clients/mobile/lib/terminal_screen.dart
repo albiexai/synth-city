@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -296,21 +297,24 @@ class _TerminalScreenState extends State<TerminalScreen>
                       label: 'Read-only terminal output',
                       excludeSemantics: true,
                       child: ExcludeFocus(
-                        child: xterm.TerminalView(
-                          terminal,
-                          key: ObjectKey(terminal),
-                          theme: _paneTheme,
-                          padding: const EdgeInsets.all(8),
-                          textStyle: xterm.TerminalStyle(fontSize: _fontSize),
-                          controller: _pointerPolicy,
-                          focusNode: _noFocus,
-                          readOnly: true,
-                          hardwareKeyboardOnly: true,
-                          simulateScroll: false,
-                          shortcuts: const {},
-                          onCopy: (_) async {},
-                          onPaste: () async {},
-                          onLongPressStart: (_, _) {},
+                        child: _WatchViewport(
+                          view: xterm.TerminalView(
+                            terminal,
+                            key: ObjectKey(terminal),
+                            theme: _paneTheme,
+                            padding: const EdgeInsets.all(8),
+                            textStyle: xterm.TerminalStyle(fontSize: _fontSize),
+                            controller: _pointerPolicy,
+                            focusNode: _noFocus,
+                            autoResize: false,
+                            readOnly: true,
+                            hardwareKeyboardOnly: true,
+                            simulateScroll: false,
+                            shortcuts: const {},
+                            onCopy: (_) async {},
+                            onPaste: () async {},
+                            onLongPressStart: (_, _) {},
+                          ),
                         ),
                       ),
                     ),
@@ -319,6 +323,38 @@ class _TerminalScreenState extends State<TerminalScreen>
         ),
       ),
     );
+  }
+}
+
+// The relay attaches tmux with an unsized PTY and this viewer sends no resize
+// frames. tmux and xterm therefore start at 80×24. Pan over that grid instead
+// of reflowing a remote cursor-addressed screen to the phone's dimensions.
+class _WatchViewport extends StatelessWidget {
+  const _WatchViewport({required this.view});
+  final xterm.TerminalView view;
+
+  @override
+  Widget build(BuildContext context) {
+    final cell = view.textStyle.measureCellSize(
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+    final padding = view.padding!;
+    final width = (cell.width * view.terminal.viewWidth).ceilToDouble() + padding.horizontal;
+    final height = (cell.height * view.terminal.viewHeight).ceilToDouble() + padding.vertical;
+    return LayoutBuilder(builder: (context, box) {
+      Widget canvas = SizedBox(
+        width: math.max(width, box.maxWidth),
+        height: math.max(height, box.maxHeight),
+        child: view,
+      );
+      if (height > box.maxHeight) {
+        canvas = SingleChildScrollView(primary: false, child: canvas);
+      }
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: canvas,
+      );
+    });
   }
 }
 
@@ -335,14 +371,10 @@ class _WatchTerminal extends xterm.Terminal {
         allowKittyClipboard: false,
       );
 
-  // Only the local renderer supplies cell pixel dimensions. Ignore the
-  // remote xterm window operation (CSI 8 t), including its allocation sizes.
+  // Ignore remote window operations (CSI 8 t). Neither terminal output nor
+  // the phone's layout owns the relay geometry.
   @override
-  void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {
-    if (pixelWidth != null && pixelHeight != null) {
-      super.resize(width, height, pixelWidth, pixelHeight);
-    }
-  }
+  void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {}
 
   // Display link text, not an actionable or retained OSC 8 URI.
   @override

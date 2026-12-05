@@ -228,6 +228,43 @@ void main() {
     expect(_view, findsNothing);
   });
 
+  testWidgets('full-width footer redraws never displace agent output', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    _protect(tester);
+    final feeds = _Feeds();
+    await _open(tester, feeds.connect);
+    feeds.send(const TerminalConnected());
+    feeds.send(const TerminalOutput('\x1b[2J\x1b[1;1Hagent output'));
+    await tester.pump();
+    final model = _model(tester);
+
+    Future<void> repaint(int tick) async {
+      final footer = 'working $tick'.padRight(79, '-') + '|';
+      feeds.send(TerminalOutput('\x1b[24;1H$footer\x1b[1;13H'));
+      await tester.pump();
+      expect(model.buffer.lines.length, 24);
+      expect(model.buffer.lines[0].getText(), startsWith('agent output'));
+      expect(model.buffer.lines[23].getText(), footer);
+    }
+
+    await repaint(1);
+    await repaint(2);
+    final left = tester.getTopLeft(_view).dx;
+    await tester.dragFrom(const Offset(290, 350), const Offset(-160, 0));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(_view).dx, lessThan(left));
+    await repaint(3);
+    await tester.tap(find.byTooltip('Increase terminal text size'));
+    await tester.pump();
+    await repaint(4);
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pump();
+    await repaint(5);
+  });
+
   testWidgets('scrollback is bounded, scrollable and local to this watch', (
     tester,
   ) async {
