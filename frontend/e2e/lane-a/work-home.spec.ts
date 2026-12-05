@@ -62,11 +62,24 @@ test('@active other screens link to Work with a filter instead of listing work i
   await expect(page, 'the Split filter is restored into the URL').toHaveURL(/\/work\?category=split$/)
   await expect(chip(/^Split/)).toHaveAttribute('aria-pressed', 'true')
 
+  // #2014: the sidebar link on filtered Work is a visit to plain Work, not a reset. The filter stays.
+  await sidebar.getByRole('link', { name: 'Work' }).click()
+  await expect(page, 'the sidebar link keeps the Split filter').toHaveURL(/\/work\?category=split$/)
+  await expect(chip(/^Split/)).toHaveAttribute('aria-pressed', 'true')
+
   // A link with explicit filters wins and becomes the remembered set.
   await page.goto('/work?category=finished')
   await throughTheSidebar()
   await expect(page).toHaveURL(/\/work\?category=finished$/)
   await expect(chip(/^Finished/)).toHaveAttribute('aria-pressed', 'true')
+
+  // Removing the last filter (the Active chip) is a deliberate clear: the remembered set goes too.
+  await chip(/^Active/).click()
+  await expect(page).toHaveURL(/\/work$/)
+  await throughTheSidebar()
+  await expect(page).toHaveURL(/\/work$/)
+  await expect(chip(/^Active/)).toHaveAttribute('aria-pressed', 'true')
+  await page.goto('/work?category=finished')
 
   // A new tab starts with the default view: nothing is shared between tabs.
   const other = await page.context().newPage()
