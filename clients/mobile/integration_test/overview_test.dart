@@ -193,6 +193,16 @@ void main() {
         find.text(supervisor['note'] as String? ?? 'No report provided'),
         findsOneWidget,
       );
+      final members = find.text('Team members');
+      await tester.ensureVisible(members);
+      await tester.tap(members);
+      await tester.pumpAndSettle(const Duration(milliseconds: 100));
+      expect(
+        find.text(const String.fromEnvironment('EXPECTED_MEMBER')),
+        findsOneWidget,
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       await tester.tap(row(unbound));

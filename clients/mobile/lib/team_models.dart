@@ -7,6 +7,55 @@ final class UnknownTeam extends FactoryReadException {
   String toString() => 'No team with that ID.';
 }
 
+final class TeamMember {
+  const TeamMember._(
+    this.name,
+    this.role,
+    this.harness,
+    this.model,
+    this.effort,
+  );
+
+  final String? name;
+  final String? role;
+  final String? harness;
+  final String? model;
+  final String? effort;
+
+  static String? _text(Object? value) {
+    final text = _expect<String?>(value);
+    return text == null || text.trim().isEmpty ? null : text;
+  }
+
+  static List<TeamMember> _members(_Json data, int presetId) {
+    if (_positiveId(data['id']) != presetId) throw const FactoryReadException();
+    final slots = _expect<List<Object?>>(data['slots']);
+    return List<TeamMember>.unmodifiable(
+      slots.map((value) {
+        final slot = _expect<_Json>(value);
+        final options = _expect<_Json?>(slot['launch_options']);
+        final harness = switch (_text(slot['provider'])) {
+          'claude-code' => 'Claude Code',
+          'codex-cli' => 'Codex CLI',
+          'copilot-cli' => 'Copilot CLI',
+          'opencode-cli' => 'OpenCode',
+          'pi-cli' => 'Pi',
+          'muse-cli' => 'Muse Code',
+          'antigravity-cli' => 'Antigravity CLI',
+          _ => null,
+        };
+        return TeamMember._(
+          _text(slot['display_name']),
+          _text(slot['role']),
+          harness,
+          _text(options?['model']) ?? _text(options?['bedrock_model']),
+          _text(options?['reasoning_effort']),
+        );
+      }),
+    );
+  }
+}
+
 final class TeamPreset {
   const TeamPreset._(this.id, this.name);
 

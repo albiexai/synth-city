@@ -168,6 +168,18 @@ final class FactoryClient {
   Future<List<TeamPreset>> teams(Uri origin) async =>
       TeamPreset._roster(await _getJson(origin, _teamsPath));
 
+  Future<List<TeamMember>> teamMembers(Uri origin, int presetId) async {
+    if (presetId <= 0) throw const FactoryReadException();
+    return TeamMember._members(
+      await _getJson(
+        origin,
+        '$_teamsPath/$presetId',
+        notFound: const UnknownTeam(),
+      ),
+      presetId,
+    );
+  }
+
   Future<TeamSummary> teamSummary(Uri origin, int id) async {
     if (id <= 0) throw const FactoryReadException();
     return TeamSummary._decode(

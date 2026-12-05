@@ -30,6 +30,27 @@ class TeamsScreen extends StatelessWidget {
   final bool pickTeam;
   final int? selectedTeamId;
 
+  void _openMembers(BuildContext context, TeamPreset team) {
+    Navigator.of(context).push<void>(
+      mobileRoute(
+        context,
+        (_) => _TeamReadPage<List<TeamMember>>(
+          title: 'Team members',
+          resource: 'team members',
+          refreshKey: 'team-members-refresh',
+          listKey: 'team-members',
+          unavailable: 'Team members unavailable',
+          onSignInRequired: onSignInRequired,
+          client: client,
+          origin: origin,
+          read: () => client.teamMembers(origin, team.id),
+          heading: _TeamHeading(team),
+          content: _memberList,
+        ),
+      ),
+    );
+  }
+
   void _select(BuildContext context, TeamPreset team) {
     if (pickTeam) {
       Navigator.pop(context, TeamSelection(team));
@@ -38,7 +59,7 @@ class TeamsScreen extends StatelessWidget {
     Navigator.of(context).push<void>(
       mobileRoute(
         context,
-        (_) => _TeamReadPage<TeamSummary>(
+        (context) => _TeamReadPage<TeamSummary>(
           title: 'Supervisor',
           resource: 'team summary',
           refreshKey: 'team-detail-refresh',
@@ -48,7 +69,19 @@ class TeamsScreen extends StatelessWidget {
           client: client,
           origin: origin,
           read: () => client.teamSummary(origin, team.id),
-          heading: _TeamHeading(team),
+          heading: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _TeamHeading(team),
+              _TeamRow(
+                rowKey: const ValueKey('open-team-members'),
+                title: 'Team members',
+                selected: false,
+                opensDetail: true,
+                onTap: () => _openMembers(context, team),
+              ),
+            ],
+          ),
           content: (value, _) => SliverToBoxAdapter(
             child: value == null
                 ? null
@@ -349,6 +382,54 @@ class _TeamHeading extends StatelessWidget {
         ],
       ),
     ),
+  );
+}
+
+Widget _memberList(List<TeamMember>? members, VoidCallback? refresh) {
+  if (members == null) return const SliverToBoxAdapter();
+  if (members.isEmpty) {
+    return SliverToBoxAdapter(
+      child: ReadNotice(
+        icon: Icons.group_outlined,
+        title: 'No team members',
+        message: 'This team has no members.',
+        action: refresh == null ? null : 'Refresh',
+        onAction: refresh,
+      ),
+    );
+  }
+  return SliverList.builder(
+    itemCount: members.length,
+    itemBuilder: (context, index) {
+      final member = members[index];
+      final name = member.name ?? 'Unknown';
+      final role = member.role ?? 'Unknown';
+      final harness = member.harness ?? 'Unknown';
+      final model = member.model ?? 'Unknown';
+      final effort = member.effort ?? 'Unknown';
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Semantics(
+          container: true,
+          excludeSemantics: true,
+          label:
+              'Name: $name\nRole: $role\nHarness: $harness\nModel: $model\nEffort: $effort',
+          child: ReadCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(name, style: Theme.of(context).textTheme.titleMedium),
+                Text('Role: $role'),
+                const Divider(),
+                Text('Harness: $harness'),
+                Text('Model: $model'),
+                Text('Effort: $effort'),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
   );
 }
 
