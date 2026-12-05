@@ -1,10 +1,9 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
 import 'overview_controller.dart';
-import 'read_scaffold.dart' show localStamp;
+import 'read_components.dart';
+import 'read_scaffold.dart' show ReadRefreshIndicator, localStamp;
 import 'relative_time.dart';
 import 'visible_refresh.dart';
 import 'work_screens.dart' show workCategoryLabels;
@@ -36,11 +35,10 @@ class OverviewDashboard extends StatelessWidget {
         alignment: Alignment.topCenter,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 640),
-          child: RefreshIndicator(
+          child: ReadRefreshIndicator(
             onRefresh: refresh,
-            semanticsLabel: 'Refresh overview',
-            notificationPredicate: (notification) =>
-                canRefresh && defaultScrollNotificationPredicate(notification),
+            label: 'Refresh overview',
+            enabled: canRefresh,
             child: ListView(
               key: PageStorageKey(('overview', controller.origin)),
               physics: const AlwaysScrollableScrollPhysics(),
@@ -90,29 +88,30 @@ class OverviewDashboard extends StatelessWidget {
                     counts: observation.counts,
                     openWork: openWork,
                   ),
-                ] else if (controller.status == OverviewStatus.loading)
+                ] else
                   Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 24),
-                    child: Semantics(
-                      liveRegion: true,
-                      child: const Text('Reading overview'),
-                    ),
-                  )
-                else if (controller.status == OverviewStatus.signInRequired)
-                  _Message(
-                    title: 'Sign-in required',
-                    message:
-                        'This prototype can only read from a disposable controller that does not require sign-in.',
-                    action: 'Change controller',
-                    onPressed: changeController,
-                  )
-                else
-                  _Message(
-                    title: 'Overview unavailable',
-                    message:
-                        'No observation has been received. Check the controller address and connection.',
-                    action: 'Retry',
-                    onPressed: canRefresh ? refresh : null,
+                    padding: const EdgeInsets.only(top: 20),
+                    child: switch (controller.status) {
+                      OverviewStatus.loading => const ReadSkeleton.tiles(
+                        label: 'Reading overview',
+                      ),
+                      OverviewStatus.signInRequired => ReadNotice(
+                        icon: Icons.lock_outline,
+                        title: 'Sign-in required',
+                        message:
+                            'This prototype can only read from a disposable controller that does not require sign-in.',
+                        action: 'Change controller',
+                        onAction: changeController,
+                      ),
+                      _ => ReadNotice(
+                        icon: Icons.cloud_off_outlined,
+                        title: 'Overview unavailable',
+                        message:
+                            'No observation has been received. Check the controller address and connection.',
+                        action: 'Retry',
+                        onAction: canRefresh ? refresh : null,
+                      ),
+                    },
                   ),
               ],
             ),
@@ -120,38 +119,6 @@ class OverviewDashboard extends StatelessWidget {
         ),
       );
     },
-  );
-}
-
-class _Message extends StatelessWidget {
-  const _Message({
-    required this.title,
-    required this.message,
-    required this.action,
-    required this.onPressed,
-  });
-  final String title, message, action;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 20),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Semantics(
-          header: true,
-          liveRegion: true,
-          child: Text(title, style: Theme.of(context).textTheme.titleLarge),
-        ),
-        const SizedBox(height: 8),
-        Text(message),
-        if (onPressed != null) ...[
-          const SizedBox(height: 12),
-          OutlinedButton(onPressed: onPressed, child: Text(action)),
-        ],
-      ],
-    ),
   );
 }
 
@@ -178,55 +145,35 @@ class _StatusMark extends StatelessWidget {
   );
 }
 
-class _ReadStatus extends StatefulWidget {
+class _ReadStatus extends StatelessWidget {
   const _ReadStatus({required this.controller});
   final OverviewController controller;
 
   @override
-  State<_ReadStatus> createState() => _ReadStatusState();
-}
-
-class _ReadStatusState extends State<_ReadStatus> {
-  Timer? _nextChange;
-
-  @override
-  void dispose() {
-    _nextChange?.cancel();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final controller = widget.controller;
-    final now = controller.now();
     final observed = controller.observation!.generatedAt;
-    final observationAge = now.difference(observed);
-    final live =
-        controller.status == OverviewStatus.current &&
-        isRecentObservation(observationAge);
-    // Keep the displayed age honest even during a long shared retry wait.
-    // This timer only redraws the visible header; it never schedules a read.
-    _nextChange?.cancel();
-    if (TickerMode.of(context) && ModalRoute.isCurrentOf(context) != false) {
-      final nextRead = nextAgeChange(now.difference(controller.lastRead!));
-      final nextObservation = nextAgeChange(observationAge);
-      _nextChange = Timer(
-        nextRead < nextObservation ? nextRead : nextObservation,
-        () => setState(() {}),
-      );
-    }
-    return Wrap(
-      spacing: 16,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        _StatusMark(
-          label: live ? 'Live' : 'Stale',
-          icon: live ? Icons.check_circle_outline : Icons.history,
-          color: live ? BlueHourRoles.of(context).success : null,
-        ),
-        RelativeTimeLabel.read(time: controller.lastRead!, now: now),
-        RelativeTimeLabel.observed(time: observed, now: now),
-      ],
+    return ReadAgeClock(
+      time: controller.lastRead!,
+      observedAt: observed,
+      clock: controller.now,
+      builder: (context, now) {
+        final live =
+            controller.status == OverviewStatus.current &&
+            isRecentObservation(now.difference(observed));
+        return Wrap(
+          spacing: 16,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            _StatusMark(
+              label: live ? 'Live' : 'Stale',
+              icon: live ? Icons.check_circle_outline : Icons.history,
+              color: live ? BlueHourRoles.of(context).success : null,
+            ),
+            RelativeTimeLabel.read(time: controller.lastRead!, now: now),
+            RelativeTimeLabel.observed(time: observed, now: now),
+          ],
+        );
+      },
     );
   }
 }

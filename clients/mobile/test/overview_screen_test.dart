@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show SemanticsAction;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -158,9 +159,34 @@ void main() {
     await open(t, transport);
     expect(find.text('Overview unavailable'), findsOneWidget);
     expect(_tile('attention'), findsNothing);
-    await refreshVisible(t);
+    await t.tap(find.text('Retry'));
+    await t.pumpAndSettle();
     _expectAttention(0);
     expect(find.text('Overview unavailable'), findsNothing);
+  });
+
+  testWidgets('a first-read backoff disables Retry until the shared deadline', (
+    t,
+  ) async {
+    final transport = _Transport()
+      ..replies.addAll([
+        () => const FactoryResponse(429, [], retryAfter: '60'),
+        () => counts(4),
+      ]);
+    await open(t, transport);
+    expect(find.textContaining('Rate limited'), findsOneWidget);
+    final retry = find.text('Retry');
+    expect(
+      t.getSemantics(retry).getSemanticsData().hasAction(SemanticsAction.tap),
+      isFalse,
+    );
+    await t.tap(retry);
+    await t.pump(const Duration(seconds: 59));
+    expect(transport.visits, hasLength(1));
+    await t.pump(const Duration(seconds: 1));
+    await t.pumpAndSettle();
+    _expectAttention(4);
+    expect(transport.visits, hasLength(2));
   });
 
   for (final failure in ['disconnect', '503']) {
@@ -208,6 +234,9 @@ void main() {
       expect(find.byTooltip(RegExp('Last successful read')), findsNothing);
       expect(find.text('Overview unavailable'), findsNothing);
       await expectRefreshDisabled(t);
+      await t.tap(find.text('Change controller'));
+      await t.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
       expect(transport.visits.map((uri) => uri.host), [
         '127.0.0.1',
         'second.invalid',

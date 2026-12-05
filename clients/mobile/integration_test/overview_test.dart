@@ -218,16 +218,27 @@ void main() {
     }
     final card = find.byKey(ValueKey(first['id'] as int));
     Finder inCard(Finder match) => find.descendant(of: card, matching: match);
-    expect(inCard(find.text('Selector: ${first['selector']}')), findsOneWidget);
+    expect(inCard(find.text(first['selector'] as String)), findsOneWidget);
     expect(inCard(find.text(first['team'] ?? 'Retired team')), findsOneWidget);
     if (first['source'] == null) {
-      expect(inCard(find.text('No snapshot yet')), findsOneWidget);
+      expect(inCard(find.textContaining('Counts from a')), findsNothing);
     } else {
-      final label = first['source'] == 'live' ? 'Live counts' : 'Frozen counts';
+      final label = first['source'] == 'live'
+          ? 'Counts from a live snapshot'
+          : 'Counts from a frozen snapshot';
       expect(inCard(find.textContaining(label)), findsOneWidget);
     }
     if (first['merged'] == null || first['scope'] == null) {
       expect(inCard(find.byType(LinearProgressIndicator)), findsNothing);
+      final reason = first['reason'];
+      final message = switch (reason) {
+        'not_read_yet' =>
+          'Progress not read yet. Open this campaign in the web UI to read it.',
+        'no_snapshot' => 'No snapshot was recorded for this campaign.',
+        'before_recording' => 'This campaign predates progress recording.',
+        _ => 'Progress unknown',
+      };
+      expect(inCard(find.text(message)), findsOneWidget);
     } else {
       expect(
         inCard(find.text('${first['merged']} of ${first['scope']} merged')),

@@ -73,6 +73,8 @@ final class WorkItem {
     required this.pullRequest,
     required this.title,
     required this.state,
+    required this.dependencyIssue,
+    required this.splitProgress,
     required this.category,
     required this.owner,
     required this.teamId,
@@ -86,6 +88,8 @@ final class WorkItem {
   final GitHubReference? pullRequest;
   final String title;
   final String state;
+  final int? dependencyIssue;
+  final ({int total, int merged})? splitProgress;
   final String category;
   final String? owner;
   final int teamId;
@@ -102,6 +106,7 @@ final class WorkItem {
       repository is _Json ? repository['github'] : null,
     );
     final pr = item['pr_number'];
+    final disposition = _expect<_Json?>(row['display_state']);
     return WorkItem._(
       id: _positiveId(item['id']),
       issue: GitHubReference._decode(item['issue_number'], github, 'issues'),
@@ -112,8 +117,18 @@ final class WorkItem {
       // A reported disposition supersedes the raw tracking status. Older
       // factories have no display_state; never infer one from category.
       state:
-          _optionalLabel(row['display_state'], 'kind') ??
+          (disposition == null ? null : _expect<String>(disposition['kind'])) ??
           _expect<String>(item['dispatch_status']),
+      dependencyIssue: switch (disposition) {
+        {'kind': 'waiting', 'dependency_issue_number': int n} when n > 0 => n,
+        _ => null,
+      },
+      splitProgress: switch (disposition) {
+        {'kind': 'split', 'total_count': int total, 'merged_count': int merged}
+            when total > 0 && merged >= 0 && merged <= total =>
+          (total: total, merged: merged),
+        _ => null,
+      },
       category: _expect<String>(row['category']),
       owner: _optionalLabel(row['owner'], 'name'),
       teamId: _positiveId(team['id']),

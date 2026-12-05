@@ -9,6 +9,39 @@ import 'visible_refresh.dart';
 String localStamp(DateTime time) =>
     time.toLocal().toIso8601String().split('.').first.replaceFirst('T', ' ');
 
+class ReadRefreshIndicator extends StatelessWidget {
+  const ReadRefreshIndicator({
+    super.key,
+    required this.enabled,
+    required this.onRefresh,
+    required this.label,
+    required this.child,
+  });
+
+  final bool enabled;
+  final RefreshCallback onRefresh;
+  final String label;
+  final Widget child;
+
+  bool _accept(ScrollNotification n) =>
+      enabled && defaultScrollNotificationPredicate(n);
+
+  @override
+  Widget build(BuildContext context) => MediaQuery.disableAnimationsOf(context)
+      ? RefreshIndicator.noSpinner(
+          onRefresh: onRefresh,
+          semanticsLabel: label,
+          notificationPredicate: _accept,
+          child: child,
+        )
+      : RefreshIndicator(
+          onRefresh: onRefresh,
+          semanticsLabel: label,
+          notificationPredicate: _accept,
+          child: child,
+        );
+}
+
 class ReadScaffold extends StatefulWidget {
   const ReadScaffold({
     super.key,
@@ -70,12 +103,10 @@ class _ReadScaffoldState extends State<ReadScaffold> {
           alignment: Alignment.topCenter,
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 640),
-            child: RefreshIndicator(
+            child: ReadRefreshIndicator(
               onRefresh: refresh,
-              semanticsLabel: widget.refreshTooltip,
-              notificationPredicate: (notification) =>
-                  canRefresh &&
-                  defaultScrollNotificationPredicate(notification),
+              label: widget.refreshTooltip,
+              enabled: canRefresh,
               child: widget.body(
                 context,
                 canRefresh ? refresh : null,

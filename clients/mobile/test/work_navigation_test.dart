@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
+import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/work_screens.dart';
 
 import 'factory_fixture.dart';
@@ -50,6 +51,13 @@ FactoryResponse page(
           'id': id,
           'issue_number': id + 1000,
           'issue_title': 'Item $id',
+          'dispatch_status': switch (categories[id] ?? category) {
+            'finished' => 'merged',
+            'attention' => 'escalated',
+            'review' => 'awaiting_human_review',
+            'unknown' => 'future_status',
+            _ => 'dispatched',
+          },
         },
         'team': {'id': team, 'name': 'Team $team'},
       },
@@ -116,6 +124,15 @@ void main() {
         ]) {
           final chip = find.widgetWithText(ActionChip, label);
           await t.ensureVisible(chip);
+          expect(
+            t
+                .widget<Text>(
+                  find.descendant(of: chip, matching: find.text(label)),
+                )
+                .style
+                ?.fontFamily,
+            'monospace',
+          );
           final bounds = t.getSize(chip);
           expect(bounds.width, greaterThanOrEqualTo(48));
           expect(bounds.height, greaterThanOrEqualTo(48));
@@ -214,40 +231,33 @@ void main() {
         ),
       );
       await t.pumpAndSettle();
-      final roles = BlueHourRoles.of(t.element(key('work-list')));
       final scroll = find.descendant(
         of: key('work-list'),
         matching: find.byType(Scrollable),
       );
-      for (final (id, label, fill, ink) in [
-        (1, 'Active', roles.success, roles.onSuccess),
-        (2, 'Finished', roles.success, roles.onSuccess),
-        (
-          3,
-          'Unknown',
-          theme.colorScheme.surfaceContainerHighest,
-          theme.colorScheme.onSurfaceVariant,
-        ),
-        (4, 'Needs attention', roles.warning, roles.onWarning),
-        (5, 'In review', roles.warning, roles.onWarning),
+      for (final (id, label, tone) in [
+        (1, 'Active', ChipTone.success),
+        (2, 'Finished', ChipTone.success),
+        (3, 'Unknown', ChipTone.quiet),
+        (4, 'Needs attention', ChipTone.warning),
+        (5, 'In review', ChipTone.warning),
       ]) {
         final row = key('work-item-$id');
         await t.scrollUntilVisible(row.hitTestable(), 100, scrollable: scroll);
-        final badge = t.widget<Badge>(
-          find.descendant(of: row, matching: find.widgetWithText(Badge, label)),
+        final chip = t.widget<StatusChip>(
+          find.descendant(of: row, matching: find.byType(StatusChip)),
         );
-        expect((badge.backgroundColor, badge.textColor), (fill, ink));
+        expect(chip.tone, tone);
         expect(find.semantics.byLabel(RegExp('Category: $label')), findsOne);
       }
 
       await t.tap(key('work-item-5'));
       await t.pumpAndSettle();
-      expect(find.semantics.byLabel('State: waiting'), findsOne);
-      expect(find.semantics.byLabel('Category: In review'), findsOne);
-      final badge = t.widget<Badge>(find.widgetWithText(Badge, 'In review'));
+      expect(find.semantics.byLabel(RegExp('State: Waiting')), findsOne);
+      expect(find.semantics.byLabel(RegExp('Category: In review')), findsOne);
       expect(
-        (badge.backgroundColor, badge.textColor),
-        (roles.warning, roles.onWarning),
+        t.widget<StatusChip>(find.byType(StatusChip)).tone,
+        ChipTone.warning,
       );
     });
   }
@@ -287,7 +297,7 @@ void main() {
       await t.pumpAndSettle();
       expect(wire.visits.last.path, '/api/v1/factory/work-items/16');
       expect(find.text('Work item no longer available'), findsOneWidget);
-      await t.pageBack();
+      await t.tap(find.text('Back to work items'));
       await t.pumpAndSettle();
       expect(key('work-item-16'), findsOneWidget);
       expect(t.state<ScrollableState>(scroll).position.pixels, offset);
@@ -308,6 +318,8 @@ void main() {
     await t.tap(key('work-load-more'));
     await t.pumpAndSettle();
     expect(key('work-item-1'), findsOneWidget);
+    await t.ensureVisible(key('work-load-more'));
+    await t.pump();
     await t.tap(key('work-load-more'));
     await t.pumpAndSettle();
     expect(key('work-item-1'), findsOneWidget);
@@ -383,7 +395,7 @@ void main() {
       await t.pumpAndSettle();
       expect(wire.visits.length, 4);
       expect(wire.visits.last.path, '/api/v1/factory/work-items/1');
-      expect(find.textContaining('Last successful read:'), findsOneWidget);
+      expect(find.text('Read just now'), findsOneWidget);
     },
   );
 
@@ -458,14 +470,17 @@ void main() {
       expect(find.text('Work item unavailable'), findsOneWidget);
       await t.drag(find.byType(ListView), const Offset(0, 450));
       await t.pumpAndSettle();
-      final stamp = t
-          .widget<Text>(find.textContaining('Last successful read:'))
-          .data!;
+      final stampFinder = find.byWidgetPredicate(
+        (w) =>
+            w is Tooltip &&
+            (w.message ?? '').startsWith('Last successful read:'),
+      );
+      final stamp = t.widget<Tooltip>(stampFinder).message;
       await t.pump(const Duration(seconds: 31));
       await t.pumpAndSettle();
       expect(find.text('Stale · refresh failed'), findsOneWidget);
       expect(find.text('Last observed title'), findsOneWidget);
-      expect(find.text(stamp), findsOneWidget);
+      expect(t.widget<Tooltip>(stampFinder).message, stamp);
       await t.tap(find.text('Retry'));
       await t.pumpAndSettle();
       expect(find.text('Work item no longer available'), findsOneWidget);
@@ -521,14 +536,14 @@ void main() {
         100,
         scrollable: scroll,
       );
-      expect(
-        find.bySemanticsLabel(RegExp(r'State: .*\. Owner: ')),
-        findsOneWidget,
-      );
+      expect(find.semantics.byLabel(RegExp('State: In progress')), findsOne);
       await t.tap(key('work-item-1'));
       await t.pumpAndSettle();
-      await t.scrollUntilVisible(find.text('State'), 120);
-      expect(find.bySemanticsLabel('State: waiting'), findsOneWidget);
+      await t.scrollUntilVisible(
+        find.widgetWithText(StatusChip, 'Waiting').hitTestable(),
+        100,
+      );
+      expect(find.semantics.byLabel(RegExp('State: Waiting')), findsOne);
       expect(t.takeException(), isNull);
     },
   );

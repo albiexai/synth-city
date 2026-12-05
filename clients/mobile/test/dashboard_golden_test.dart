@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data' as data;
@@ -10,24 +11,78 @@ import 'package:synth_mobile/main.dart';
 
 import 'factory_fixture.dart';
 
-// Fixed local wall time also keeps the Work list's local timestamp identical
-// when the golden is compared outside the machine that produced it.
+// Use fixed local wall times so timezone differences cannot move card dates.
 final _now = DateTime(2026, 12, 4, 10, 15);
 
 final class _Seed implements FactoryTransport {
+  _Seed(this.screen);
+  final String screen;
+  Completer<FactoryResponse>? pending;
+
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+    if (uri.path.endsWith('/overview')) {
+      if (screen == 'loading') {
+        pending = Completer<FactoryResponse>();
+        return pending!.future;
+      }
+      if (screen == 'unavailable') return const FactoryResponse(503, []);
+      if (screen == 'sign_in') return const FactoryResponse(401, []);
+    }
+    final stamp = _now.toUtc().toIso8601String();
     final snapshot = switch (uri.path) {
       '/api/v1/factory/overview' => fixture('overview', 'normal'),
       '/api/v1/factory/work-items' => fixture('work-items', 'first_page'),
+      '/api/v1/factory/work-items/132' => {
+        'schema_version': 1,
+        'work_item': fixture('work-items', 'first_page')['items'][0],
+      },
+      '/api/v1/agent-teams/presets' => {
+        'presets': [
+          {'id': 1, 'name': 'Release crew'},
+          {'id': 2, 'name': 'Quiet team'},
+        ],
+      },
+      '/api/v1/agent-teams/presets/1/summary' => {
+        'preset_id': 1,
+        'supervisor_observation': {
+          'actor_id': 3,
+          'address': {'actor_id': 3, 'display_name': 'Release Supervisor'},
+          'status': 'healthy',
+          'checked_at': stamp,
+          'next_check_at': _now
+              .add(const Duration(minutes: 20))
+              .toUtc()
+              .toIso8601String(),
+          'note': 'Two changes are ready for review.',
+        },
+      },
+      '/api/v1/factory/campaigns' => {
+        'schema_version': 1,
+        'campaigns': [
+          {
+            'id': 7,
+            'selector': 'milestone:Sample release',
+            'status': 'active',
+            'team': {'name': 'Release crew'},
+            'started_at': stamp,
+            'source': {'kind': 'live', 'as_of': stamp},
+            'merged': {'value': 34},
+            'in_scope': {'value': 63},
+          },
+        ],
+        'total': 1,
+        'counts': {'live': 1, 'finished': 0},
+        'has_more': false,
+        'next_cursor': null,
+      },
       _ => throw StateError('Unexpected read: $uri'),
     };
-    snapshot['generated_at'] = _now.toUtc().toIso8601String();
-    return ok(snapshot);
+    return ok({...snapshot, 'generated_at': stamp});
   }
 
   @override
-  void close() {}
+  void close() => pending?.complete(const FactoryResponse(503, []));
 }
 
 // Use Android's typeface rather than Ahem boxes. These files already ship in
@@ -38,9 +93,14 @@ Future<void> _loadSdkFonts() async {
   final flutter = packages.singleWhere((p) => p['name'] == 'flutter');
   final root = config.absolute.uri.resolve('${flutter['rootUri']}/');
   final fonts = root.resolve('../../bin/cache/artifacts/material_fonts/');
+  const mono = '../../dart-sdk/bin/resources/devtools/assets/fonts/Roboto_Mono';
   for (final (family, files) in [
     ('Roboto', ['Roboto-Regular.ttf', 'Roboto-Medium.ttf', 'Roboto-Bold.ttf']),
     ('MaterialIcons', ['MaterialIcons-Regular.otf']),
+    (
+      'monospace',
+      ['$mono/RobotoMono-Regular.ttf', '$mono/RobotoMono-Medium.ttf'],
+    ),
   ]) {
     final loader = FontLoader(family);
     for (final file in files) {
@@ -59,7 +119,19 @@ void main() {
   setUpAll(_loadSdkFonts);
 
   for (final mode in Brightness.values) {
-    for (final screen in ['overview', 'work']) {
+    for (final screen in [
+      'overview',
+      'work',
+      'item',
+      'picker',
+      'teams',
+      'supervisor',
+      'campaigns',
+      'about',
+      'loading',
+      'unavailable',
+      'sign_in',
+    ]) {
       testWidgets(
         '$screen at phone width in ${mode.name}',
         (t) async {
@@ -86,16 +158,46 @@ void main() {
             RepaintBoundary(
               key: frame,
               child: SynthMobile(
-                client: FactoryClient(transport: _Seed(), now: () => _now),
+                client: FactoryClient(
+                  transport: _Seed(screen),
+                  now: () => _now,
+                ),
               ),
             ),
           );
           await t.pumpAndSettle();
-          if (screen == 'work') {
-            await t.tap(find.byKey(const ValueKey('nav-work')));
+          Future<void> tap(Finder target) async {
+            await t.tap(target.hitTestable());
             await t.pumpAndSettle();
-            expect(find.byType(ListTile), findsWidgets);
-          } else {
+          }
+
+          if (['work', 'item', 'picker'].contains(screen)) {
+            await tap(find.byKey(const ValueKey('nav-work')));
+            final row = find.text('Fixture issue 132');
+            expect(row, findsOneWidget);
+            if (screen == 'item') {
+              await tap(row);
+              expect(find.text('Work item'), findsOneWidget);
+            } else if (screen == 'picker') {
+              await tap(find.byKey(const ValueKey('work-team')));
+              expect(find.byKey(const ValueKey('team-all')), findsOneWidget);
+            }
+          } else if (screen == 'teams' || screen == 'supervisor') {
+            await tap(find.byKey(const ValueKey('nav-teams')));
+            final team = find.byKey(const ValueKey('team-1'));
+            expect(team, findsOneWidget);
+            if (screen == 'supervisor') {
+              await tap(team);
+              expect(find.text('Release Supervisor'), findsOneWidget);
+            }
+          } else if (screen == 'campaigns') {
+            await tap(find.byKey(const ValueKey('nav-campaigns')));
+            expect(find.text('34 of 63 merged'), findsOneWidget);
+          } else if (screen == 'about') {
+            await tap(find.byTooltip('More options'));
+            await tap(find.text('About'));
+            expect(find.text('Read-only prototype'), findsOneWidget);
+          } else if (screen == 'overview') {
             expect(find.text('Live'), findsOneWidget);
             expect(t.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
           }

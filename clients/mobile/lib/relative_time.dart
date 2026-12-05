@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'read_scaffold.dart' show localStamp;
+import 'visible_refresh.dart' show VisibleRefresh;
 
 /// The Overview's first observation-age bucket is less than one minute old.
 /// A controller timestamp ahead of the device cannot establish freshness.
@@ -19,6 +22,82 @@ String _relativeAge(Duration age) {
   if (age.inHours == 0) return '${age.inMinutes} min ago';
   if (age.inDays == 0) return '${age.inHours} h ago';
   return '${age.inDays} d ago';
+}
+
+/// Redraw at the next visible age boundary, without triggering a factory read.
+/// A long Retry-After can outlive several labels; a hidden tab needs no timer.
+class ReadAgeClock extends StatefulWidget {
+  const ReadAgeClock({
+    super.key,
+    required this.time,
+    required this.clock,
+    required this.builder,
+    this.observedAt,
+  });
+
+  final DateTime time;
+  final DateTime? observedAt;
+  final DateTime Function() clock;
+  final Widget Function(BuildContext, DateTime) builder;
+
+  @override
+  State<ReadAgeClock> createState() => _ReadAgeClockState();
+}
+
+class _ReadAgeClockState extends State<ReadAgeClock>
+    with WidgetsBindingObserver {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _timer?.cancel();
+    if (state == AppLifecycleState.resumed) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final now = widget.clock();
+    final current = VisibleRefresh.isCurrentOf(context);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _timer?.cancel();
+    if (current &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed)) {
+      var delay = nextAgeChange(now.difference(widget.time));
+      if (widget.observedAt case final observed?) {
+        final next = nextAgeChange(now.difference(observed));
+        if (next < delay) delay = next;
+      }
+      _timer = Timer(delay, () => setState(() {}));
+    }
+    return widget.builder(context, now);
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+}
+
+class RelativeReadTime extends StatelessWidget {
+  const RelativeReadTime({super.key, required this.time, required this.clock});
+
+  final DateTime time;
+  final DateTime Function() clock;
+
+  @override
+  Widget build(BuildContext context) => ReadAgeClock(
+    time: time,
+    clock: clock,
+    builder: (_, now) => RelativeTimeLabel.read(time: time, now: now),
+  );
 }
 
 /// Short visible time, with the full device-local timestamp available without

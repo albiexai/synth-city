@@ -173,6 +173,8 @@ void main() {
       expect(item.id, 1);
       expect(item.issue.number, '9999');
       expect(item.state, 'waiting');
+      expect(item.dependencyIssue, 12);
+      expect(item.splitProgress, isNull);
       expect(item.category, 'waiting');
       expect(item.owner, isNull);
       expect(item.waitingSummary, isNull);

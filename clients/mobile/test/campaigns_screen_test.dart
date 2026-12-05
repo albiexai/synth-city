@@ -103,6 +103,14 @@ String _local(String iso) => DateTime.parse(
   iso,
 ).toLocal().toIso8601String().substring(0, 19).replaceFirst('T', ' ');
 
+String _cardDate(WidgetTester t, String iso) {
+  final time = DateTime.parse(iso).toLocal();
+  final local = MaterialLocalizations.of(
+    t.element(find.byType(CampaignsScreen)),
+  );
+  return '${local.formatCompactDate(time)}, ${local.formatTimeOfDay(TimeOfDay.fromDateTime(time))}';
+}
+
 Future<void> _screen(
   WidgetTester t,
   _Wire wire, {
@@ -170,18 +178,12 @@ void main() {
         );
         await _screen(t, wire);
         expect(find.text('Retired team'), findsOneWidget);
-        expect(find.text('Selector: label:release'), findsOneWidget);
-        expect(
-          find.text('Status: ${finished ? 'Finished' : 'Active'}'),
-          findsOneWidget,
-        );
-        expect(
-          find.text('Started: ${_local(_started)} (local)'),
-          findsOneWidget,
-        );
+        expect(find.text('label:release'), findsOneWidget);
+        expect(find.text(finished ? 'Finished' : 'Active'), findsOneWidget);
+        expect(find.text('Started: ${_cardDate(t, _started)}'), findsOneWidget);
         if (finished)
           expect(
-            find.text('Finished: ${_local(_finished)} (local)'),
+            find.text('Finished: ${_cardDate(t, _finished)}'),
             findsOneWidget,
           );
         expect(
@@ -243,7 +245,11 @@ void main() {
           wire.replies.add(
             _page([
               _row(
-                merged: _measure(value, unknown: value == 34 ? 2 : null),
+                merged: _measure(
+                  value,
+                  unknown: value == 34 ? 2 : null,
+                  reason: value == 34 ? 'unread_outcome' : null,
+                ),
                 inScope: _measure(63, unknown: value == 34 ? 5 : null),
               ),
             ]),
@@ -260,8 +266,8 @@ void main() {
           expect(bar.backgroundColor, BlueHourRoles.of(context).accent);
           expect(find.text('$value of 63 merged'), findsOneWidget);
           expect(
-            find.bySemanticsLabel(RegExp('$value of 63 merged')),
-            findsOneWidget,
+            t.getSemantics(find.bySemanticsLabel('Campaign progress')).value,
+            '$value of 63 merged',
           );
           expect(
             find.text('Merged: 2 unknown'),
@@ -272,7 +278,14 @@ void main() {
             value == 34 ? findsOneWidget : findsNothing,
           );
           expect(
-            find.text('Live counts · as of ${_local(_asOf)} (local)'),
+            find.text('unread_outcome'),
+            value == 34 ? findsOneWidget : findsNothing,
+          );
+          expect(find.text('Progress unknown'), findsNothing);
+          expect(
+            find.text(
+              'Counts from a live snapshot · as of ${_local(_asOf)} (local)',
+            ),
             findsOneWidget,
           );
         }
@@ -311,6 +324,7 @@ void main() {
       await refreshVisible(t);
       expect(find.text('0 of 0 merged'), findsOneWidget);
       expect(find.text('Progress unknown'), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
     },
   );
 
@@ -328,11 +342,17 @@ void main() {
         ..replies.add(_page([_row(team: team, selector: selector)]));
       await _screen(t, wire);
       expect(find.text(team), findsOneWidget);
-      expect(find.text('Selector: $selector'), findsOneWidget);
+      expect(
+        t.widget<Text>(find.text(selector)).style?.fontFamily,
+        'monospace',
+      );
       await t.ensureVisible(find.text('34 of 63 merged'));
       await t.pumpAndSettle();
-      expect(find.bySemanticsLabel(RegExp('34 of 63 merged')), findsOneWidget);
-      await t.ensureVisible(find.textContaining('Live counts'));
+      expect(
+        t.getSemantics(find.bySemanticsLabel('Campaign progress')).value,
+        '34 of 63 merged',
+      );
+      await t.ensureVisible(find.textContaining('Counts from a live snapshot'));
       await t.pumpAndSettle();
       expect(t.takeException(), isNull);
       await expectLater(t, meetsGuideline(labeledTapTargetGuideline));
@@ -346,6 +366,7 @@ void main() {
         ..replies.addAll([
           _counts(),
           _page([_row(status: 'finishing')], finished: 1),
+          const FactoryResponse(503, []),
           _page(
             [
               _row(
@@ -361,19 +382,31 @@ void main() {
           ),
         ]);
       await _overviewApp(t, wire);
-      expect(find.text('Status: Finishing'), findsOneWidget);
+      expect(find.text('Finishing'), findsOneWidget);
       expect(find.text('Retired backlog'), findsNothing);
       await t.ensureVisible(find.text('Load more'));
       await t.tap(find.text('Load more'));
       await t.pumpAndSettle();
+      await t.ensureVisible(find.text('Retry next page'));
+      expect(find.text('Retired backlog'), findsNothing);
+      await t.tap(find.text('Retry next page'));
+      await t.pumpAndSettle();
       await t.ensureVisible(find.text('Retired backlog'));
       expect(
-        find.text('Frozen counts · as of ${_local(_asOf)} (local)'),
+        find.text(
+          'Counts from a frozen snapshot · as of ${_local(_asOf)} (local)',
+        ),
         findsOneWidget,
       );
-      expect(wire.visits.map((uri) => uri.path), [_overview, _path, _path]);
+      expect(wire.visits.map((uri) => uri.path), [
+        _overview,
+        _path,
+        _path,
+        _path,
+      ]);
       expect(wire.visits.skip(1).map((uri) => uri.queryParameters['status']), [
         'live',
+        'finished',
         'finished',
       ]);
       await t.binding.handlePopRoute();
@@ -386,34 +419,50 @@ void main() {
     'pending, unavailable, empty, stale and sign-in states stay distinct',
     (t) async {
       final first = Completer<FactoryResponse>();
+      final pendingRefresh = Completer<FactoryResponse>();
       final wire = _Wire()
         ..replies.addAll([
           _counts(),
           first.future,
           _page([]),
           _page([_row()]),
-          const FactoryResponse(503, []),
+          pendingRefresh.future,
           const FactoryResponse(401, []),
         ]);
       await _overviewApp(t, wire);
-      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      expect(find.bySemanticsLabel('Reading campaigns'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
       expect(find.text('No campaigns'), findsNothing);
       first.complete(const FactoryResponse(503, []));
       await t.pumpAndSettle();
-      expect(find.text('Campaigns unavailable'), findsOneWidget);
+      expect(find.text('Controller unavailable'), findsOneWidget);
       expect(find.text('No campaigns'), findsNothing);
-      await refreshVisible(t);
+      await t.tap(find.text('Retry'));
+      await t.pumpAndSettle();
       expect(find.text('No campaigns'), findsOneWidget);
-      await refreshVisible(t);
+      await t.tap(find.text('Refresh'));
+      await t.pumpAndSettle();
       expect(find.text('34 of 63 merged'), findsOneWidget);
       final stamp = t
-          .widget<Text>(find.textContaining('Last successful read:'))
-          .data!;
-      await refreshVisible(t);
-      expect(find.text('Stale · refresh failed'), findsOneWidget);
-      expect(find.text(stamp), findsOneWidget);
+          .widget<Tooltip>(
+            find.byWidgetPredicate(
+              (w) =>
+                  w is Tooltip &&
+                  (w.message ?? '').startsWith('Last successful read:'),
+            ),
+          )
+          .message!;
+      expect(find.text('Read just now'), findsOneWidget);
+      await chooseOverflow(t, 'Refresh');
+      expect(find.bySemanticsLabel('Reading campaigns'), findsNothing);
       expect(find.text('34 of 63 merged'), findsOneWidget);
-      await refreshVisible(t);
+      pendingRefresh.complete(const FactoryResponse(503, []));
+      await t.pumpAndSettle();
+      expect(find.text('Stale · refresh failed'), findsOneWidget);
+      expect(find.byTooltip(stamp), findsOneWidget);
+      expect(find.text('34 of 63 merged'), findsOneWidget);
+      await t.tap(find.text('Retry'));
+      await t.pumpAndSettle();
       expect(find.text('Sign-in required'), findsOneWidget);
       expect(find.text('Release crew', skipOffstage: false), findsNothing);
       await t.tap(find.byKey(const ValueKey('nav-campaigns')));
@@ -442,6 +491,8 @@ void main() {
         ),
         findsOneWidget,
       );
+      expect(find.text('Retry'), findsNothing);
+      expect(find.bySemanticsLabel('Reading campaigns'), findsNothing);
       await expectRefreshDisabled(t);
       await t.drag(find.byType(CustomScrollView), const Offset(0, 360));
       await t.pumpAndSettle();
