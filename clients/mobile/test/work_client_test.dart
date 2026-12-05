@@ -188,6 +188,27 @@ void main() {
     },
   );
 
+  test(
+    'watch uses only a positive owner slot, never the mail member ID',
+    () async {
+      final fixture = _case('work-item', 'pending')['response'] as Json;
+      final row = fixture['work_item'] as Json;
+      final transport = _Transport(_json(fixture));
+      final client = FactoryClient(transport: transport);
+      addTearDown(client.close);
+      for (final (slot, expected) in [
+        (7, 7),
+        (0, null),
+        ('7', null),
+        (null, null),
+      ]) {
+        row['owner'] = {'name': 'Reviewer', 'member_id': 3, 'slot_id': slot};
+        transport.response = _json(fixture);
+        expect((await client.workItem(origin, 1)).ownerSlotId, expected);
+      }
+    },
+  );
+
   group('GitHub references', () {
     final fixture = _case('work-item', 'pending')['response'] as Json;
     final row = fixture['work_item'] as Json;

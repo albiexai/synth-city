@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 
 part 'campaign_models.dart';
 part 'team_models.dart';
+part 'terminal_watch.dart';
 part 'work_items.dart';
 
 const _maxResponseBytes = 1024 * 1024;
@@ -130,6 +131,7 @@ final class FactoryClient {
   /// The clock for this client's read deadlines and screen refresh decisions.
   final DateTime Function() now;
   final _retryAt = <Uri, DateTime>{};
+  final _watches = <_TerminalWatch>{};
   bool _closed = false;
 
   static String? _noCredential(Uri _) => null;
@@ -262,6 +264,15 @@ final class FactoryClient {
     return item;
   }
 
+  static bool _allowsRead(Uri base) =>
+      base.scheme == 'https' || (kDebugMode && base.host == '127.0.0.1');
+
+  Stream<TerminalWatchEvent> watchTerminal(
+    Uri origin, {
+    required int teamId,
+    required int slotId,
+  }) => _TerminalWatch(this, origin, teamId, slotId).events.stream;
+
   Future<_Envelope> _read(
     Uri origin,
     String path, {
@@ -318,8 +329,7 @@ final class FactoryClient {
       // Match the emulator's debug network policy even on platforms where
       // dart:io can open cleartext sockets independently of that policy.
       if (_closed ||
-          (base.scheme != 'https' &&
-              !(kDebugMode && base.host == '127.0.0.1')) ||
+          !_allowsRead(base) ||
           (authorization != null &&
               (authorization.isEmpty ||
                   _invalidHeader.hasMatch(authorization)))) {
@@ -332,39 +342,50 @@ final class FactoryClient {
         authorization: authorization,
       );
       if (_closed) throw const FactoryReadException();
-      if (response.statusCode == HttpStatus.unauthorized) {
-        throw const SignInRequired();
-      }
-      if (response.statusCode == HttpStatus.tooManyRequests) {
-        final next = _retryDeadline(response.retryAfter, now().toUtc());
-        final current = _retryAt[base];
-        final deadline = current != null && current.isAfter(next)
-            ? current
-            : next;
-        _retryAt[base] = deadline;
-        throw FactoryRateLimited(deadline);
-      }
+      // Share anonymous grant/discovery backoff with ordinary factory reads.
+      _checkReadStatus(base, response);
       if (notFound != null && response.statusCode == HttpStatus.notFound) {
         throw notFound;
       }
-      if (response.statusCode != HttpStatus.ok ||
-          response.body.length > _maxResponseBytes) {
-        throw const FactoryReadException();
-      }
-      return _expect<_Json>(jsonDecode(utf8.decode(response.body)));
+      return _decodeJson(response);
     } on FactoryReadException {
       rethrow;
     } on Exception {
-      // Socket, credential-source and codec exceptions may embed the request
-      // or part of the untrusted response. Never surface those details.
+      // Request and codec exceptions may contain credentials or response data.
       throw const FactoryReadException();
     }
+  }
+
+  void _checkReadStatus(Uri base, FactoryResponse response) {
+    if (response.statusCode == HttpStatus.unauthorized) {
+      throw const SignInRequired();
+    }
+    if (response.statusCode == HttpStatus.tooManyRequests) {
+      final next = _retryDeadline(response.retryAfter, now().toUtc());
+      final current = _retryAt[base];
+      final deadline = current != null && current.isAfter(next)
+          ? current
+          : next;
+      _retryAt[base] = deadline;
+      throw FactoryRateLimited(deadline);
+    }
+  }
+
+  static _Json _decodeJson(FactoryResponse response) {
+    if (response.statusCode != HttpStatus.ok ||
+        response.body.length > _maxResponseBytes) {
+      throw const FactoryReadException();
+    }
+    return _expect<_Json>(jsonDecode(utf8.decode(response.body)));
   }
 
   void close() {
     if (_closed) return;
     _closed = true;
     _transport.close();
+    for (final watch in _watches) {
+      watch.stop();
+    }
   }
 }
 

@@ -37,6 +37,9 @@ Work cards show the controller’s state in words. An unfamiliar code is shown u
 
 In the work list or an item’s details, tap **#1234** to open its issue or **PR #1240** to open its pull request. Android opens the link in the GitHub app or browser. Synth City does not fetch GitHub data or pass controller credentials to the other app. An invalid number or repository leaves the number as plain text; an item with no PR has no PR chip. Tap the work title to open its details without leaving Synth City.
 
+In an assigned item’s details, **Watch terminal** opens its owner’s live terminal on the disposable controller. The app matches the team and owner slot, not the display name. Watching is read-only: scroll or change the text size, but there is no keyboard or input channel. Leaving the view or backgrounding the app disconnects it; reconnect explicitly for a new grant. The app does not save terminal output or credentials.
+Android blocks screenshots and Recents previews from the first watch until this app activity is destroyed. Returning to the item does not briefly expose the last terminal frame.
+
 Open **Teams**, then select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint. Refreshing does not force the controller to recompute the summary. Status and check-in times come from the controller; times are displayed in the device’s local timezone. A missing observation is not the same as an explicit unbound Supervisor. If a refresh fails, the last observation for that team is marked stale, not missed.
 
 Choose **Team members** on that team’s detail screen to see each member’s role, harness, model and reasoning effort. Missing values show **Unknown**. The app does not show or save charters, prompts, session identifiers or other launch settings.
@@ -54,6 +57,9 @@ flutter analyze
 flutter test
 # With the disposable instance and reverse mapping above still running:
 EMULATOR="$EMULATOR" bash tool/test_disposable.sh
+# For the terminal test, start e2e-instance.sh with its private tmux enabled.
+# E2E_ROOT must match that instance's local directory.
+EMULATOR="$EMULATOR" E2E_ROOT="$E2E_ROOT" bash tool/test_disposable_terminal.sh
 adb -s "$EMULATOR" reverse --remove tcp:18765
 ```
 

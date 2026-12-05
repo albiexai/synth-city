@@ -8,6 +8,7 @@ import 'read_components.dart';
 import 'read_scaffold.dart';
 import 'relative_time.dart';
 import 'teams_screen.dart';
+import 'terminal_screen.dart';
 import 'visible_refresh.dart';
 import 'work_list_controller.dart';
 
@@ -422,6 +423,26 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
     ),
   );
 
+  void _watch(WorkItem owner, int slot) {
+    final client = widget.client;
+    final origin = widget.origin;
+    final onSignInRequired = widget.onSignInRequired;
+    // The full-screen terminal must not enter Flutter's transition snapshots.
+    Navigator.of(context, rootNavigator: true).push<void>(
+      PageRouteBuilder<void>(
+        allowSnapshotting: false,
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (_, _, _) => TerminalScreen(
+          memberName: owner.owner ?? 'Team member #$slot',
+          connect: () =>
+              client.watchTerminal(origin, teamId: owner.teamId, slotId: slot),
+          onSignInRequired: onSignInRequired,
+        ),
+      ),
+    );
+  }
+
   Widget _detail(BuildContext context, VoidCallback? retry, String? rateLimit) {
     final current = item;
     return ListView(
@@ -470,6 +491,13 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
                 ),
                 _WorkLinks(current),
                 _DetailField('Owner', current.owner ?? 'Not reported'),
+                if (current.ownerSlotId case final slot?)
+                  TextButton.icon(
+                    key: const ValueKey('watch-terminal'),
+                    onPressed: () => _watch(current, slot),
+                    icon: const Icon(Icons.terminal_outlined),
+                    label: const Text('Watch terminal'),
+                  ),
                 _DetailField('Team', '${current.teamName} · ${current.teamId}'),
                 if (current.waitingSummary case final summary?)
                   _DetailField('Waiting', summary),
