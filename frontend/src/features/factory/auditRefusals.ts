@@ -43,6 +43,13 @@ export const REFUSAL_REASONS: Record<string, string> = {
   unresolved_negative_review: "A current review requiring changes is still unresolved.",
   pending_approval_blocks_settlement: "A pending approval request blocks this settlement.",
   required_checks_not_successful: "Every required check must succeed on the exact head.",
+  accepted_delivery_approval_required: "A current acknowledged Leader plan is required to merge accepted delivery.",
+  accepted_delivery_context_changed: "The delivery context changed during the merge request.",
+  accepted_delivery_evidence_unavailable: "GitHub could not confirm the requested delivery evidence or merge outcome.",
+  accepted_delivery_item_ineligible: "Accepted delivery applies to an escalated implementation with a tracked pull request.",
+  accepted_delivery_merge_refused: "GitHub refused to merge the accepted head.",
+  accepted_delivery_policy_blocked: "This team and repository must allow automatic merges before accepted delivery can proceed.",
+  accepted_delivery_pr_ineligible: "The tracked pull request must match the dispatch, be ready to merge, and have no review hold.",
 
   allowed_actions_invalid: "Some actions are not allowed in this plan.",
   allowed_paths_invalid: "The plan's file paths are not valid.",
