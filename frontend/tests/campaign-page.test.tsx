@@ -918,10 +918,10 @@ describe("CI and friction", () => {
 
   // #1571 part 4: a pinned snapshot has no CI page of its own, so its recorded per-check detail follows the summary, from
   // the pinned snapshot, and it offers no link to the live page.
-  it("shows the recorded per-check CI detail of a pinned snapshot in place", async () => {
+  it("shows the recorded per-check CI detail of a pinned snapshot in place, on its own tabs that keep the pin", async () => {
     cleanup();
     resetFactoryReads();
-    window.history.replaceState({}, "", "/insights/retrospectives/41?version=7");
+    window.history.replaceState({}, "", "/insights/retrospectives/41?version=7&tab=quality");
     const pinnedCi = {
       observed_checks: metric("observed_checks", 16, { counting_unit: "check_run" }),
       required_checks: [check({ check_name: "Pinned gate" })], non_required_checks: [], slowest_required_check: null,
@@ -937,8 +937,26 @@ describe("CI and friction", () => {
     expect(within(within(detail).getByRole("list", { name: "Required checks" })).getByText("Pinned gate")).toBeInTheDocument();
     expect(within(detail).getByRole("list", { name: "Check outcomes" })).toBeInTheDocument();
     expect(within(screen.getByRole("region", { name: "CI" })).queryByRole("link", { name: /All CI checks/ })).not.toBeInTheDocument();
-    // #1839: the pinned page has no Overview tab, so its Overview heading stays visible.
-    expect(screen.getByRole("heading", { level: 3, name: "Overview" })).not.toHaveClass("sr-only");
+    // #1992: the pinned page has the campaign tabs. The CI detail is on Quality, and every tab link keeps the pin.
+    expect(detail.closest("[data-tab]")).toHaveAttribute("data-tab", "quality");
+    const strip = screen.getByRole("navigation", { name: "Campaign sections" });
+    const link = (name: string) => within(strip).getByRole("link", { name: new RegExp(`^${name}`) });
+    expect(link("Quality")).toHaveAttribute("aria-current", "page");
+    expect(link("Overview")).toHaveAttribute("href", "/insights/retrospectives/41?version=7");
+    expect(link("Lessons")).toHaveAttribute("href", "/insights/retrospectives/41?version=7&tab=lessons");
+    fireEvent.click(link("Lessons"));
+    expect(window.location.search).toBe("?version=7&tab=lessons");
+    expect(link("Lessons")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("region", { name: "CI" }).closest("[data-tab]")).toHaveClass("hidden");
+    // #1839 then #1992: the tab names the section, so the Overview heading is for screen readers, as on the live page.
+    expect(screen.getByRole("heading", { level: 3, name: "Overview" })).toHaveClass("sr-only");
+    // The former ?tab=details opens Quality on a pinned snapshot too.
+    cleanup();
+    resetFactoryReads();
+    window.history.replaceState({}, "", "/insights/retrospectives/41?version=7&tab=details");
+    mount();
+    expect(within(await screen.findByRole("navigation", { name: "Campaign sections" })).getByRole("link", { name: /^Quality/ }))
+      .toHaveAttribute("aria-current", "page");
   });
 
   it("labels CI and friction unknown on a snapshot that lacks the sections", async () => { // invariant

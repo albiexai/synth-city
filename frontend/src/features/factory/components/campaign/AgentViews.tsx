@@ -132,7 +132,8 @@ function Card({ asks, frozen, action }: { asks: CampaignAsk[]; frozen: Set<numbe
   );
 }
 
-/** A frozen view whose ask the live read does not list: read-only, from the final snapshot. */
+/** A frozen view whose ask the live read does not list: read-only, from the final snapshot. Like a listed ask, it carries
+ * the badge only for a reply that the freeze kept; a view that was not received stays visible without it. */
 function FrozenCard({ view }: { view: FrozenView }) {
   const who = view.role === "verifier" ? view.agent_label : ASK_ROLE[view.role];
   return (
@@ -140,7 +141,7 @@ function FrozenCard({ view }: { view: FrozenView }) {
       <h4 className="font-medium wrap-anywhere">{who}'s view</h4>
       <div className="flex flex-wrap items-center gap-2">
         <span className="rounded border px-2 text-xs font-medium">{KIND.finish}</span>
-        <Badge>{FROZEN}</Badge>
+        {view.status === "received" && <Badge>{FROZEN}</Badge>}
       </div>
       {view.status === "not_received" ? <p>Not received</p> : view.body ? <CampaignText text={view.body} /> : <p>View text unavailable.</p>}
     </article>

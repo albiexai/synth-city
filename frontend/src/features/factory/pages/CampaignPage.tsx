@@ -140,16 +140,16 @@ function recordingNote(snapshot: CampaignSnapshot): string | null {
 }
 
 /** One tab's sections. The other tabs stay mounted and hidden, so a disclosure, a selection or an open dialog keeps its
- * state when you change tab. ``all`` (a pinned snapshot) shows every panel. */
-const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab | "all"; children: ReactNode }) => (
-  <div className={show === "all" || show === name ? "flex min-w-0 flex-col gap-6" : "hidden"} data-tab={name}>{children}</div>
+ * state when you change tab. A pinned snapshot has the same tabs (#1992). */
+const Panel = ({ name, show, children }: { name: CampaignTab; show: CampaignTab; children: ReactNode }) => (
+  <div className={show === name ? "flex min-w-0 flex-col gap-6" : "hidden"} data-tab={name}>{children}</div>
 );
 
-function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, version, ciPage, tab = "all", asks, atTop }: {
+function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false, teamId, version, ciPage, tab, asks, atTop }: {
   snapshot: CampaignSnapshot; diagnosis: ReactNode; lessons?: ReactNode; repositoryView?: boolean; teamId?: number;
   version?: number | null; // the snapshot version: 1 is the freeze, a later one a Director's recomputation (#1889)
   ciPage?: string; // where the per-check CI detail is (#1571 part 4); none for a pinned snapshot
-  tab?: CampaignTab | "all"; asks?: ReactNode;
+  tab: CampaignTab; asks?: ReactNode;
   atTop?: ReactNode; // the Finish prompt and the finishing status: the first section of Overview (#1571 section table)
 }) {
   return (
@@ -158,7 +158,7 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
       <Panel name="overview" show={tab}>
         {atTop}
         <CoverageLine snapshot={snapshot} note={recordingNote(snapshot)} />
-        <CampaignTiles snapshot={snapshot} teamWide={repositoryView} hideTitle={tab !== "all"} />
+        <CampaignTiles snapshot={snapshot} teamWide={repositoryView} hideTitle />
         <CampaignSize size={snapshot.size} atLimitSeconds={snapshot.flow?.queued?.split?.at_limit_seconds} />
       </Panel>
       <Panel name="analysis" show={tab}>
@@ -293,6 +293,9 @@ const PIN_ERRORS = {
 const positiveId = /^[1-9]\d{0,18}$/;
 
 function PinnedCampaignPage({ campaignId, version }: { campaignId: string; version: string | null }) {
+  // #1992: a pinned snapshot has the same tabs. A tab link keeps ?version, so the pin stays while you switch.
+  const [tabParams] = useSearchParams();
+  const tab = tabFromValue(tabParams.get("tab"));
   const [read, setRead] = useState<PinnedSnapshot | keyof typeof PIN_ERRORS | null>(null);
   const [attempt, setAttempt] = useState(0);
   const valid = positiveId.test(campaignId) && version !== null;
@@ -338,9 +341,12 @@ function PinnedCampaignPage({ campaignId, version }: { campaignId: string; versi
             }}>Retry</Button>}
           </div>
         ) : (
-          <SnapshotSections snapshot={current.snapshot} version={current.snapshot_version}
-            diagnosis={<Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />}
-            lessons={current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />} />
+          <>
+            <CampaignTabs tab={tab} snapshot={current.snapshot} />
+            <SnapshotSections tab={tab} snapshot={current.snapshot} version={current.snapshot_version}
+              diagnosis={<Bottlenecks snapshot={current.snapshot} campaignId={current.snapshot.campaign_id} teamId={null} pinned />}
+              lessons={current.snapshot.lessons && <CampaignLessons lessons={current.snapshot.lessons} />} />
+          </>
         )}
     </section>
   );

@@ -221,23 +221,42 @@ describe("the cards", () => { // invariant
     expect(leader).not.toHaveTextContent("## Findings");
   });
 
-  it("caps a reply longer than twelve lines with Show more, keeping the full text in the page", () => {
-    const long = Array.from({ length: 20 }, (_, index) => `Line ${index + 1} of the view.`).join("\n");
+  it("caps a reply taller than twelve rendered lines, measured again when it becomes visible, keeping the full text", () => {
+    // jsdom has no layout: the stubs give a wrapped paragraph (one source line) a rendered height above the cap, a short
+    // reply a small one, and a hidden tab no height at all.
+    let visible = false;
+    const callbacks: (() => void)[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly callback: () => void) {}
+      observe() { callbacks.push(this.callback); this.callback(); }
+      disconnect() {}
+      unobserve() {}
+    });
+    const height = (element: HTMLElement) => (!visible ? 0 : (element.textContent ?? "").length > 500 ? 900 : 40);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) { return height(this); });
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) { return Math.min(height(this), 288); });
+    const wrapped = `The queue held ${"every item behind the previous review, ".repeat(28)}until the end.`; // about 1,100 characters, no line break
     const state = { error: null, refreshing: false, retrying: false, stopped: false, data: [
-      ask(40, "member:1", "L1", "leader", { reply: { ...LEADER.reply!, body: long } }),
+      ask(40, "member:1", "L1", "leader", { reply: { ...LEADER.reply!, body: wrapped } }),
       ask(41, "supervisor:6", "Supervisor", "supervisor", { reply: { ...LEADER.reply!, body: "A short view." } }),
     ] };
     render(<MemoryRouter><AgentViews state={state} onRetry={() => undefined} wholeCampaign={false} /></MemoryRouter>);
     const leader = screen.getByRole("article", { name: "Leader's view" });
+    expect(within(leader).queryByRole("button", { name: "Show more" })).toBeNull(); // hidden: nothing to measure yet
+    visible = true;
+    act(() => callbacks.forEach((callback) => callback()));
     const more = within(leader).getByRole("button", { name: "Show more" });
     const text = document.getElementById(more.getAttribute("aria-controls")!)!;
     expect(more).toHaveAttribute("aria-expanded", "false");
     expect(text).toHaveClass("max-h-72", "overflow-hidden");
-    expect(text).toHaveTextContent("Line 20 of the view."); // clipped, never removed
+    expect(text).toHaveTextContent("until the end."); // clipped, never removed
     fireEvent.click(more);
     expect(within(leader).getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
     expect(text).not.toHaveClass("max-h-72");
+    fireEvent.click(within(leader).getByRole("button", { name: "Show less" }));
+    expect(within(leader).getByRole("button", { name: "Show more" })).toHaveAttribute("aria-expanded", "false");
     expect(within(screen.getByRole("article", { name: "Supervisor's view" })).queryByRole("button", { name: "Show more" })).toBeNull();
+    vi.restoreAllMocks();
   });
 });
 
@@ -302,7 +321,7 @@ describe("hosts", () => { // invariant
     expect(await screen.findByRole("region", { name: "Lessons" })).toHaveTextContent("0 of 1 finish views received before the freeze");
     const view = await card("Leader's frozen view");
     expect(view).toHaveTextContent("Not received");
-    expect(view).toHaveTextContent("Frozen in the final snapshot");
+    expect(view).not.toHaveTextContent("Frozen in the final snapshot"); // the badge marks only a reply that the freeze kept
     expect(await section()).not.toHaveTextContent("No asks are available to display.");
     expect(await section()).not.toHaveTextContent("No agent has been asked");
   });

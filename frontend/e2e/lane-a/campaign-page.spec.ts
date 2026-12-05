@@ -228,6 +228,8 @@ for (const [width, theme, role] of [[1280, 'light', 'leader'], [1280, 'dark', 's
     expect(posted).toEqual({ role, director_question: stored, ...(role === 'verifier' ? { member_id: 4 } : {}) })
     await answered.getByRole('link', { name: 'snapshot version 3' }).click()
     await expect(page).toHaveURL(new RegExp(`${PIN_URL.replace('?', '\\?')}$`))
+    await tabLink(page, 'Analysis').click() // #1992: the pinned snapshot has the campaign tabs
+    await expect(page).toHaveURL(new RegExp(`${PIN_URL.replace('?', '\\?')}&tab=analysis$`))
     await expect(page.getByRole('region', { name: 'Top bottlenecks' })).toContainText('Waiting for the Leader')
   })
 }
@@ -255,6 +257,9 @@ for (const width of [1280, 390]) {
       await expect(headline.getByText('41', { exact: true })).toHaveCount(0)
       await expect(pinned.getByRole('button', { name: /^(Ask|Finish|Recompute)/ })).toHaveCount(0)
       await expect(pinned.getByRole('link', { name: /settings/i })).toHaveCount(0)
+      // #1992: the pinned snapshot has the campaign tabs, and a tab link keeps the pin.
+      await tabLink(page, 'Analysis').click()
+      await expect(page).toHaveURL(/\/retrospectives\/41\?version=7&tab=analysis$/)
       await expect(pinned.getByRole('region', { name: 'Top bottlenecks' })).toContainText('e2e')
       await expect(pinned.getByText('New since your last visit')).toHaveCount(0)
       await fits(page, pinned)
@@ -813,6 +818,25 @@ for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [
     await fits(page, region)
   })
 }
+
+// #1992: the cap reads the rendered height, so one long wrapped paragraph is capped too, at 390 px, and opens fully.
+test('@active at 390 px a long wrapped reply is capped with Show more on Lessons and opens fully', async ({ page }) => {
+  await open(page, 390, 'light', SNAPSHOT, 'lessons')
+  const paragraph = `The queue held ${'every item behind the previous review, '.repeat(27)}until the end.` // about 1,090 characters
+  await withAsks(page, () => [answered({ reply: { id: 1010, body: `## Why\n\n${paragraph}`, created_at: '2026-11-29T14:11:00', snapshot_version_id: 7 } })])
+  const card = page.getByRole('article', { name: `${LONG}'s view` })
+  const more = card.getByRole('button', { name: 'Show more' })
+  await expect(more).toBeVisible()
+  await expect(more).toHaveAttribute('aria-expanded', 'false')
+  const text = page.locator(`[id="${await more.getAttribute('aria-controls')}"]`)
+  const capped = (await text.boundingBox())!.height
+  expect(capped, 'the reply is clipped near twelve lines').toBeLessThanOrEqual(290)
+  await more.click()
+  await expect(card.getByRole('button', { name: 'Show less' })).toHaveAttribute('aria-expanded', 'true')
+  expect((await text.boundingBox())!.height, 'the whole reply opens').toBeGreaterThan(capped)
+  await expect(card.getByText('until the end.', { exact: false })).toBeVisible()
+  await fits(page, card)
+})
 
 // #1536, V1 of #1553: a long verifier name stays inside its Ask button, and the button inside its card, also for Ask again.
 const LONG_VERIFIER = 'V2 Release Candidate Integration and Deployment Verification Reviewer'
