@@ -14,7 +14,7 @@ unattended-safety controls, the activity signal, the auth route, and how much Pi
 
 | Label | Meaning |
 |---|---|
-| **observed** | Seen in this spike's isolated run of omp 19.4.4 on Bun 1.4.5 (see [Spike environment](#spike-environment)). Probe ids P1–P6 refer to the runs below. A stub model shows harness mechanics only, not real-model behaviour. |
+| **observed** | Seen in this spike's isolated run of omp 19.4.4 on Bun 1.4.5 (see [Spike environment](#spike-environment)). Probe ids P1–P8 refer to the runs in the [evidence record](#appendix-evidence-record). A stub model shows harness mechanics only, not real-model behaviour. |
 | **source** | Read in the TypeScript source shipped in the npm packages `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-agent-core` and `@oh-my-pi/pi-ai` 19.4.4. Paths are relative to the package's `src/`. Not run. |
 | **unknown** | Neither observed nor found in source. Must not be relied on. |
 
@@ -37,8 +37,9 @@ approvals (`--approval-mode yolo`, `--auto-approve`, `--yolo`), and the session 
 - Agent Mail ran the repository's real `backend/mcp_shim/agent_mail_server.py`, against a loopback recorder standing in
   for the Synth City API. The recorder logged method, path, payload keys and the `pid`, `provider` and `cwd` fields,
   never headers or tokens.
-- Nobody signed in, no real model was called, and nothing touched the live factory. Teardown killed the namespace's
-  PID 1 after re-checking its command line, parent and start time; afterwards no process remained in the namespace.
+- Nobody signed in, no real model was called, and nothing touched the live factory. P1–P6 ran in one namespace and
+  P7–P8 (review corrections) in a second one with the same manifest. Each teardown killed the namespace's PID 1
+  after re-checking its command line, parent and start time; afterwards no process remained in the namespace.
 
 Scratch configuration (the stub provider and the settings that keep the first-run wizard off):
 
@@ -72,26 +73,30 @@ omp --config <member overlay.yml>
 ```
 
 run in the slot's working directory, in a tmux pane, with the member's `HOME` (no `--cwd` needed when the pane starts
-in the directory; see Q2 for why resume must be validated first).
+in the directory; see Q2 for why resume must be validated first). The member environment adds `OMP_SKIP_SETUP=1`,
+`OMP_AUTH_BROKER_URL`, `OMP_AUTH_BROKER_TOKEN` and `OMP_AUTH_BROKER_SNAPSHOT_TTL_MS=0` (Q7), and no provider key
+variables.
 
 | Item | Finding | Class |
 |---|---|---|
-| Model | `--model provider/id` selects exactly; `provider/id:level` also sets thinking; `--provider` is "legacy" (`main.ts:1570-1628`). P1–P6 used `--model kitstub/stub`. | source, observed |
+| Model | `--model provider/id` selects exactly; `provider/id:level` also sets thinking; `--provider` is "legacy" (`main.ts:1570-1628`). Every TUI probe used a stub provider (`--model kitstub/stub`, or a per-probe `kit…/stub` with a scripted turn). | source, observed |
 | Effort | `--thinking off\|minimal\|low\|medium\|high\|xhigh\|max\|auto` (`thinking/cli-levels.ts:10`). The set matches Pi's `PI_THINKING_LEVELS` plus `auto`. | source |
 | Approvals | `--approval-mode always-ask\|always-ask-cached\|write\|yolo`; `--auto-approve` and `--yolo` mean `yolo` (`cli/flag-tables.ts:114-115, 175, 237`; `main.ts:1875-1876`). The setting `tools.approvalMode` defaults to `yolo`, but the flag is explicit and does not depend on the member's settings. Under `yolo`, a `bash` tool call ran with no prompt (P6). | source, observed |
 | Tool set | `--tools a,b` sets the active built-ins but **keeps MCP and extension tools**; `--no-tools --tools a,b` is strict and also disables MCP, extensions and LSP (`main.ts:1705-1712`; `sdk.ts:3112-3113, 4935-4947`). The launch does not pin `--tools`: the strict form would remove the Agent Mail extension, and `ask` is removed by setting instead (Q5). | source |
 | Per-run settings | `--config <file>` loads "an extra config.yml-style overlay for this run (repeatable)" (`commands/launch-help.ts:63-64`; `main.ts:1860`). P4b–P6 applied `ask.enabled: false`, `mcp.shared: false` and `tools.commands: false` this way without touching the agent dir's `config.yml`. Synth City writes the member overlay; the Director's global omp config is never changed. | source, observed |
-| First-run wizard | Shown in the TUI when the stored `setupVersion` is below 3, unless `OMP_SKIP_SETUP=1`, `startup.setupWizard: false`, a resume, or no TTY (`modes/view-model/setup/wizard.ts:20-29`). With the scratch `config.yml` above, no wizard, login or model-picker screen appeared in any run (P1–P6). Suppression through the overlay alone was **not** observed; the launch also sets `OMP_SKIP_SETUP=1`. | source, observed |
+| First-run wizard | Shown in the TUI when the stored `setupVersion` is below 3, unless `OMP_SKIP_SETUP=1`, `startup.setupWizard: false`, a resume, or no TTY (`modes/view-model/setup/wizard.ts:20-29`). With the scratch `config.yml` above, no wizard, login or model-picker screen appeared in any TUI run (P1–P7b). Suppression through the overlay alone was **not** observed; the launch also sets `OMP_SKIP_SETUP=1`. | source, observed |
 | Update check | Interactive runs fetch the latest version (5 s timeout) unless `startup.checkUpdate: false` (`main.ts:295-316, 2627`). | source |
 | Home directory | A launch in `$HOME` without `--cwd`/`--allow-home` silently moves to `~/tmp`, `/tmp` or `/var/tmp` (`cli/startup-cwd.ts:6-46`). Team workspaces are never `$HOME`; the provider refuses that case. | source |
-| Prompt | Positional arguments are prompts; `@file` arguments are file inputs (`cli/args.ts:253-260`); `--` ends option parsing. As for Pi, a prompt starting with `@` is refused. | source |
+| Prompt | Positional arguments are prompts; `@file` arguments are file inputs (`cli/args.ts:253-260`). omp skips leading options and **dispatches the first positional that names a subcommand**, so `omp --model x login now` runs `omp login` (`cli-commands.ts:151-159, 211-235`). After `--`, everything is a prompt (`cli/args.ts:195-202`). The launch therefore always puts `--` before the prompt, and, as for Pi, refuses a prompt starting with `@`. | source |
 
-Member overlay (decided; each key is from source, the first three were observed):
+Member overlay (decided; every key is from source. P4b–P7 applied `ask.enabled`, `mcp.shared` and `tools.commands`
+through `--config`; the other keys were not applied through an overlay in the spike):
 
 ```yaml
 ask: {enabled: false}          # Q5
 mcp: {shared: false, enableProjectConfig: false}   # Q4
 tools: {commands: false}
+tui: {titleState: true}        # Q6 (#2022 activity signal)
 startup: {setupWizard: false, checkUpdate: false}
 update: {auto: false}
 telemetry: {otlpExportEnabled: false}
@@ -137,11 +142,29 @@ path is source-only and #2022 verifies it before relying on it.
 `<configRoot>/run/session-owners/<session id>.lock` and writes `<session id>.draft.json` (`{"id","cwd","directories"}`)
 next to it; `<agentDir>/terminal-sessions/pts-<n>` records the terminal's cwd and session file (observed).
 
-**Decision:**
-- `is_process_match` and `classify_agent_argv`: `comm == "omp"` exactly, or argv[0] basename `omp`, or argv[0] basename
-  `bun` with argv[1] basename `omp` or ending in `/@oh-my-pi/pi-coding-agent/dist/cli.js`. Any argv containing
-  `__omp_worker_daemon`, or `comm == "omp daemon"`, is **not** a member. Other installers (Homebrew, the `omp.sh`
-  script, Nix, mise) were not observed; #2022 adds their argv only after observing them.
+**`comm` and the launcher shape do not identify a member.** `cli.ts:79` sets `process.title = "omp"` before any
+command is dispatched, so every omp subcommand has `comm == "omp"`. `cli-commands.ts` lists about 40 subcommands,
+including long-running ones (`auth-broker`, `auth-gateway`, `acp`, `join`, `collab`, `browser-relay`). P8 ran
+`omp auth-broker serve --bind 127.0.0.1:<port>` from a pane: `comm` was `omp`, argv was
+`bun <prefix>/node_modules/.bin/omp auth-broker serve --bind 127.0.0.1:<port>`, and it was in the pane shell's session,
+exactly like a member (observed).
+
+**Decision.** Two separate rules, as for the other harnesses:
+- **Audit classification** (`classify_agent_argv`, `factory_audit_service`): an omp process is classified `omp-cli`
+  only when its launcher argv (argv[0] basename `omp`, or argv[0] basename `bun` with argv[1] basename `omp` or ending
+  in `/@oh-my-pi/pi-coding-agent/dist/cli.js`) is followed by options only up to `--`, and those options include
+  `--session-dir` and one of `--session-id` or `--resume`, which only Synth City's launch passes together. This
+  mirrors omp's own dispatch (`cli-commands.ts:151-159, 211-235`): any positional before `--` that names a
+  subcommand or alias (about 60 names in `cli-commands.ts:29-341`, including `launch`, which Synth City never
+  emits), `__omp_worker_daemon`, and `comm == "omp daemon"` are never a member. Classification is an audit label; it proves nothing about ownership.
+- **Ownership proof** (`is_process_match` for a bound slot, native owner contact, observation pause): the process is
+  the bound pane's descendant, classifies as above, its argv names the slot's pinned session dir and the slot's
+  session id or exact session path, and that session file's header passes the Q2 check. A process that fails any part
+  is not the slot's member, whatever its `comm`.
+- **Negative controls for #2022's tests:** the P8 broker argv, `omp login`, `omp ps`, `omp acp`, the P1 daemon argv,
+  and a member argv for another slot's session dir. Each must not classify as, or prove ownership for, the slot.
+- Other installers (Homebrew, the `omp.sh` script, Nix, mise) were not observed; #2022 adds their argv only after
+  observing them.
 - The daemon is never treated as a member's process, never signalled by member teardown, and never used for pane
   binding. A Pi-style descendant check stops at the member process.
 
@@ -219,32 +242,81 @@ and escalates as for Muse.
 | Daemon mesh | The daemon keeps per-agent `status: running\|idle\|parked\|aborted`, reached over its socket only. | source |
 | Extension hooks | omp has Pi's events: `agent_start`, `turn_start`, `message_*`, `tool_execution_*`, `agent_end`, `session_stop` (`extensibility/extensions/types.ts:2062-2140`). | source |
 
-**Decision:** the extension writes the activity file, as `integrations/pi-agent-mail/activity.ts` does for Pi, and a new
-`omp` activity reader mirrors `pi_activity_service.py`. Pi's `agent_settled`, `ui_prompt_start` and `ui_prompt_end`
-were not found under those names in omp; #2023 maps them to `agent_end`/`session_stop` and
-`tool_approval_requested`/`resolved` and verifies the mapping live. Session-file mtime alone is never used for
-working or idle.
+**Title under WSL (P7).** `utils/title-generator.ts:841-845` keeps the working title static on WSL
+(`WSL_DISTRO_NAME`/`WSL_INTEROP`) and in VS Code. P6 ran with those variables stripped. P7 set dummy values: the title
+was `π :` for the whole 8 s tool call and `π >` afterwards, and an approval box showed `π !` (P7b). So the working
+mark is a spinner glyph **or** `:`; idle is `>`; waiting is `!` (observed).
+
+**Decision, split so that #2022 does not depend on #2023:**
+- **#2022 (no Mail, no extension):** the activity signal is the bound pane's title read through tmux
+  (`#{pane_title}`): `π ` followed by `>` is idle, `!` is waiting for input, `:` or a braille spinner glyph is
+  working, anything else is unknown. The member overlay pins `tui.titleState: true`. #2022's check: in the isolated
+  runtime, with no extension loaded, a member running a long tool call reads working, then idle after the turn, and
+  waiting while an approval box is open, both with and without the WSL variables.
+- **#2023 (Mail extension):** adds the extension-written activity file, as `integrations/pi-agent-mail/activity.ts`
+  does for Pi, read by an `omp` reader mirroring `pi_activity_service.py`. Pi's `agent_settled`, `ui_prompt_start`
+  and `ui_prompt_end` were not found under those names in omp; #2023 maps them to `agent_end`/`session_stop` and
+  `tool_approval_requested`/`resolved`. #2023's check: the file's working, idle and waiting states agree with the
+  #2022 title signal on the same turns, and the title signal still works when Mail startup fails (the extension
+  starts activity only after a successful Mail start, `extension.ts:27`).
+- Session-file mtime alone is never used for working or idle.
 
 ## Q7: auth on the controller host
 
-Not observed: nobody signed in. From source:
-- Credentials live in the SQLite store `<agentDir>/agent.db` (`auth_credentials`), optionally encrypted with an OS-vault
-  key (`pi-ai auth/sqlite-credential-store.ts`). `/login` and `omp login` write there. Token refresh is fenced by a
-  per-credential lease table, so several processes on one store are safe (`auth/store.ts:122-140`).
-- No setting points one agent dir at another's credential file. The supported way to share logins is the **auth
-  broker**: `omp auth-broker serve [--bind host:port]` holds the logins, and clients find it through
-  `OMP_AUTH_BROKER_URL` plus `OMP_AUTH_BROKER_TOKEN`, or `auth.broker.url`/`auth.broker.token` in `config.yml`
-  (`commands/auth-broker.ts`; `pi-ai auth-broker/discover.ts:94-97, 490-528`).
+Not observed with a login: nobody signed in. P8 started a broker with no logins. Everything else is source
+(`pi-ai` 19.4.4 unless noted).
 
-**Decision:** members use the Director's subscriptions through one broker on the controller host, bound to loopback,
-signed in once by the Director. Synth City passes the broker URL and token to the member's environment, like the other
-launch secrets, and never copies provider keys or `agent.db`. Members otherwise share the agent account's agent dir,
-as Pi members share `~/.pi/agent`.
+**What omp does:**
+- Logins live in the SQLite store `<agentDir>/agent.db`, table `auth_credentials` with a `credential_type` column
+  (`auth/sqlite-credential-store.ts`). Refresh is fenced by a per-credential lease table (`auth/store.ts:122-140`).
+- The **auth broker** (`omp auth-broker serve [--bind host:port]`, default `127.0.0.1:8765`) serves what is in its
+  host's `agent.db`. It loads credentials only through `login`, `import` (OAuth only) and `POST /v1/credential`;
+  `migrate` is a separate command that needs `--from-local`, and captures env keys only with `--include-env`
+  (coding-agent `cli/auth-broker-cli.ts:143-163, 585-588, 663`). P8: `serve` wrote its bearer token to
+  `<configRoot>/auth-broker.token` with mode `0600`.
+- Clients read `GET /v1/snapshot` with `Authorization: Bearer <token>`. An empty token list disables auth
+  (`auth-broker/server.ts:110-118, 858`). Each entry carries `provider` and `credential.type`, `api_key` or `oauth`
+  (`auth/types.ts:290-308`).
+- **What crosses the wire** (`auth/pool.ts:37-41`): an `api_key` credential is returned **unchanged, key included**.
+  An `oauth` credential keeps its access token, expiry and account fields; its refresh token becomes the sentinel
+  `__remote__`, and clients refresh through `POST /v1/credential/:id/refresh` (`server.ts:940-958`).
+- **No OAuth-only mode exists** (`server.ts:61-88`; the upload schema accepts both types). No command lists stored
+  credentials with their types (`auth-broker list` lists loginable providers).
+- **Client cache:** the snapshot is cached at `<configRoot>/cache/auth-broker-snapshot.enc` (override
+  `OMP_AUTH_BROKER_SNAPSHOT_CACHE`), AES-GCM with key `SHA-256(bearer token)`, mode `0600`, TTL 60 min
+  (`auth-broker/snapshot-cache.ts:116, 339-350`; `types.ts:197`). `OMP_AUTH_BROKER_SNAPSHOT_TTL_MS=0` disables reading
+  and writing it (`discover.ts:580-593`).
+- **The broker is not exclusive.** With a broker configured, the client store is hybrid: broker plus the local
+  `<agentDir>/agent.db` (`discover.ts:631-641`; `hybrid-store.ts:1-11`). The lookup order is "runtime → config → OAuth →
+  login key → env → stored key" (`auth/cascade.ts:173, 291-360`). Env keys come from the process environment, then
+  `<cwd>/.env`, then `~/.env` (`env-api-key.ts:51`), for names such as `ANTHROPIC_API_KEY`, `ANTHROPIC_OAUTH_TOKEN`,
+  `OPENAI_API_KEY`, `GEMINI_API_KEY` and `OPENROUTER_API_KEY` (the catalog list, `listProvidersWithEnvKey()`).
+  `--api-key` and a `models.yml` `apiKey` rank above all of them. No setting turns env lookup off.
 
-**Open decision for the Director:** omp is a third-party harness. Whether each provider's subscription terms permit its
-use from omp was **not reviewed** here (compare the Antigravity terms in
-[2026-11-15-antigravity-cli-harness-design.md](2026-11-15-antigravity-cli-harness-design.md)). #2022 stays on
-API-key or explicitly permitted providers until that decision is recorded.
+**Decision: an OAuth-only broker, verified at every launch, and a stripped member boundary.**
+1. **Credential source.** One broker on the controller host, bound to loopback, run under the agent account with its
+   own config root, holding **only the Director's OAuth subscription logins**. The Director signs in with
+   `omp auth-broker login <provider>`. Nobody runs `migrate`, `import` of keys or `POST /v1/credential` with an
+   `api_key`.
+2. **Launch check (refuses on any failure).** Before each `omp-cli` launch, Synth City reads `GET /v1/snapshot` with
+   the broker token, keeps only `provider` and `credential.type` per entry, discards the rest without logging it, and
+   refuses the launch (block code) if any entry is `api_key`, if the slot's provider has no `oauth` entry, or if the
+   broker cannot be read. It also refuses when:
+   - the member's agent dir `agent.db` has any `auth_credentials` row (a type count, no values read);
+   - the member's `models.yml` sets `apiKey` for the selected provider, or the launch would pass `--api-key`;
+   - a provider env name from omp's catalog list is in the member environment.
+   Synth City builds the member environment from an allowlist, so those names are not passed; the check proves it.
+   `<cwd>/.env` and `~/.env` are also read by omp: the check refuses when `~/.env` defines a catalog name, and #2022
+   documents that a workspace `.env` with a provider key would override the broker.
+3. **Member boundary.** A member receives the broker URL and bearer token (launch secrets, like the other
+   harnesses'), and through the snapshot the OAuth **access tokens** and account metadata of the broker's logins, never
+   a refresh token or a static key (step 2 guarantees none is served). The member environment sets
+   `OMP_AUTH_BROKER_SNAPSHOT_TTL_MS=0`, so no snapshot is cached on disk. Any process holding the bearer token can read
+   the same snapshot, so the token is treated like a credential: never in argv, logs or published artifacts.
+4. **Separate gate.** Whether each provider's subscription terms permit use from omp was **not reviewed** here (compare
+   the Antigravity terms in [2026-11-15-antigravity-cli-harness-design.md](2026-11-15-antigravity-cli-harness-design.md)).
+   Until the Director records that decision, #2022 builds and tests against the isolated stub only and launches no
+   real-provider member.
 
 ## Q8: what to share with Pi
 
@@ -255,7 +327,7 @@ API-key or explicitly permitted providers until that decision is recorded.
 | Launch contract and options | **Duplicate** in `launch_contract.py`, `launch_options.py` and `capabilities.py`: model `provider/id`, thinking levels as Q1, no Pi `platform=openrouter` requirement. |
 | Agent Mail extension | **Share** `integrations/pi-agent-mail` (it loads unchanged, P4e). Add an omp entry and the provider value; keep one manifest generated from the real tool list. |
 | Shim | **Share**; widen the `pi-cli` gates to `omp-cli` (#2023). |
-| Activity reader | **Duplicate** `pi_activity_service.py` for omp's session dir and file layout; share the activity-file format. |
+| Activity reader | #2022: a **new** pane-title reader (Q6), with no Pi equivalent. #2023: **duplicate** `pi_activity_service.py` for the extension activity file, sharing Pi's file format. |
 | Readiness and operations | **Duplicate** the Pi entries in `provider_readiness_service`, `provider_operations_service` and `pi_mail_readiness.py`, with a pinned omp version. |
 | Frontend and TUI | New `omp-cli` entries alongside `pi-cli`, as #2022 lists. |
 
@@ -268,8 +340,71 @@ API-key or explicitly permitted providers until that decision is recorded.
   and disables any speculative or background turns before a real-model trial.
 - Agent Mail ran against a loopback recorder, not a Synth City backend. Authentication, a ready generation, the
   activity file and `/agent/close` were not observed end to end.
-- Not observed: `--session-id` for a new session, OSC 7501, the auth broker, sign-in, other installers' argv, and a
-  `Move (re-root)` prompt.
+- Not observed: `--session-id` for a new session, OSC 7501, the auth broker serving any credential (P8 only started
+  it with no logins), sign-in, other installers' argv, and a `Move (re-root)` prompt.
 - P4e first failed with "unavailable or fenced" because the spike's tmux used a relative socket path that the pane
   could not reach from the project directory (a harness artifact, not omp behaviour); the run above is after that fix.
 - omp invoked `gh` during startup (it created `gh`'s device-id file in the scratch `HOME`); the purpose was not traced.
+
+## Appendix: evidence record
+
+Every run used omp 19.4.4 on Bun 1.4.5 (`omp --version` → `omp/19.4.4`; `bun --version` → `1.4.5`). Paths are
+sanitized: `$SPIKE` is the scratch root, `$PREFIX` the npm prefix, `$REPO` this repository. Output is quoted, not
+paraphrased, where it is shown.
+
+### Setup
+
+```text
+npm pack @oh-my-pi/pi-coding-agent@19.4.4 @oh-my-pi/pi-agent-core@19.4.4 @oh-my-pi/pi-ai@19.4.4 --ignore-scripts
+npm pack @oven/bun-linux-x64@1.4.5                      # bin/bun → "1.4.5"
+npm install --ignore-scripts @oh-my-pi/pi-coding-agent@19.4.4   # in $PREFIX; "added 62 packages"
+unshare -r -n -p -f --mount-proc --kill-child -- /bin/sh -c 'ip link set lo up && while :; do sleep 3600; done' <marker>
+nsenter -t <anchor> -U -n -m -p --preserve-credentials --wd=<dir> -- \
+  unshare --user --map-user=<uid> --map-group=<gid> -- \
+  env -i PATH=<bun>:<$PREFIX/node_modules/.bin>:/usr/bin:/bin HOME=$SPIKE/home TERM=xterm-256color LANG=C.UTF-8 <command>
+ip -o link                                   # "1: lo: <LOOPBACK,UP,LOWER_UP> …" only
+bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'       # "Network is unreachable"
+python3 -I <wrapper> $REPO/scripts/runtime-kit/stub_provider.py --port <p> --log <log> [--script <turns.json>]
+```
+
+### Probes
+
+| Probe | Answers | Command (in the namespace, in the private tmux pane) | Result |
+|---|---|---|---|
+| P1 | Q1, Q2, Q3 | `omp --model kitstub/stub --thinking off --approval-mode yolo 'P1 hello'` | Reply "stub reply from the isolated runtime kit"; no wizard. Tools offered: `ask, bash, edit, eval, glob, grep, read, task, todo, wait, web_search, write`. File `…/sessions/-tmp-…-proj/2026-12-05T18-00-39-024Z_01a2475d-7d70-762c-8e03-f0f8eb59bfd4.jsonl`; line 1 `{"type":"title","v":1,…,"pad":"   …"}`; line 2 `{"type":"session","version":3,"id":"01a2475d-…","timestamp":"2026-12-05T18:00:39.024Z","cwd":"$SPIKE/proj"}`. On `/exit`: "omp --resume 01a2475d-7d70-762c-8e03-f0f8eb59bfd4". |
+| P2a | Q2 | `omp … --resume 01a2475d-7d70-762c-8e03-f0f8eb59bfd4 'P2 resumed by id'` | Same file; earlier turn shown; the stub's next request carried 4 messages. |
+| P2b | Q2 | `omp … --resume 01a2475d-0000-7000-8000-000000000000 'P2 unknown'; echo EXIT=$?` | `Error: Session "01a2475d-0000-7000-8000-000000000000" not found.` / `EXIT=1` |
+| P2c | Q2 | `cd $SPIKE/other && omp … --resume 01a2475d-… 'P2 from other dir'` | Status bar and `/proc/<pid>/cwd` showed `$SPIKE/proj`; an empty `-tmp-…-other` bucket was created. |
+| P2d | Q2 | `omp … --session-dir <proj bucket> --resume <absolute .jsonl path> 'P2 by path'` | Same file; 4 user messages. |
+| P3 | Q3 | `/proc/<pid>/{cmdline,comm,exe,stat}` for the member and daemon (P1, P4) | Member `bun\|$PREFIX/node_modules/.bin/omp\|--model\|…`, comm `omp`, exe → Bun, pgid = pid, sid = pane shell. Daemon `$BUN\|$PREFIX/…/pi-coding-agent/dist/cli.js\|__omp_worker_daemon`, comm `omp daemon`, sid = pid, ppid 1 after the member exited. |
+| P4a | Q4 | Project `.mcp.json`: `{"mcpServers":{"albiex-synth-city-mail":{"command":"$REPO/backend/venv/bin/python","args":["$REPO/backend/mcp_shim/agent_mail_server.py"],"env":{"SYNTH_CITY_URL":"http://127.0.0.1:<recorder>","SYNTH_CITY_PROVIDER":"omp-cli"}}}}`; `omp --config <ask off> …` | "Connected to MCP server: albiex-synth-city-mail."; shim parent = daemon; recorder `POST /api/v1/agent-mail/agent/register` with `pid` = daemon; no `mcp__` tools offered. After `/exit`: shim gone within 8 s, no `/agent/close`. |
+| P4b | Q4 | `omp --config <ask.enabled:false, mcp.shared:false, tools.commands:false> …` | 56 `mcp__albiex_synth_city_mail_*` tools, 7 hashed (e.g. `…_request_work_ite_5x8mb7ra`); no shim process; no registration. |
+| P4c | Q4 | Same overlay; stub scripted to call `mcp__albiex_synth_city_mail_synth_city_whoami` | Shim parent = member; two `register` posts with `pid` = member; tool error from the recorder's reply shape. After `/exit`: shim gone within 6 s, no `/agent/close`. |
+| P4e | Q4 | `SYNTH_CITY_MAIL_OPT_IN=1 SYNTH_CITY_MAIL_PYTHON=<venv python> SYNTH_CITY_MAIL_SHIM=<shim> SYNTH_CITY_URL=http://127.0.0.1:<recorder> SYNTH_CITY_PROVIDER=pi-cli XDG_RUNTIME_DIR=<scratch> omp --config <overlay> --trusted-extension <copy>/extension.ts …` | 73 tools including the 56 `synth_city_*`; one `register` with `pid` = member, `provider` `pi-cli`; fence file `<pane pid>-<pane start>.json`; then "Albiex Synth City Agent Mail is unavailable or fenced" (the recorder's reply is not a registration). |
+| P5a | Q5 | Stub scripted `ask` with `questions:[{id:"q1",question:"P5 pick A or B?",options:[A,B]}]`; `--approval-mode yolo` | `╭─ Ask ─` form still open at 51 s; title `π !`. |
+| P5b | Q5 | `omp --config <ask.enabled:false> …`; same scripted `ask` | `ask` absent from the offered tools; "Tool ask not found"; the turn continued. |
+| P5c | Q5 | `--approval-mode always-ask`; stub scripted `bash` `echo P5-bash-ran > p5-bash.txt` | `╭─ Allow tool: bash` box (text in Q5); title `π !`; denied with Esc; the file was not created. |
+| P6 | Q6 | `--approval-mode yolo`; stub scripted `bash` `sleep 8`; WSL variables absent | Title `π ⣄`/`π ⡆` for 8 s, then `π >`; session file mtime and line count unchanged during the call. |
+| P7 | Q6 | P6 with `WSL_DISTRO_NAME=SpikeDistro WSL_INTEROP=/run/WSL/spike` | Title `π :` for the call, then `π >`. |
+| P7b | Q6 | P7 variables, `--approval-mode always-ask`, scripted `bash` `sleep 8` | Title `π !` with the `Allow tool: bash` box. |
+| P8 | Q3, Q7 | `omp auth-broker serve --bind 127.0.0.1:<port>` with no logins | "auth-broker listening" and "auth-broker bearer token loaded" (token file mode `0600` under the config root); comm `omp`, argv `bun\|$PREFIX/node_modules/.bin/omp\|auth-broker\|serve\|--bind\|127.0.0.1:<port>`, in the pane shell's session. Stopped by its recorded PID. |
+
+### Source checks
+
+Each source claim cites a file and line in the 19.4.4 packages. To reproduce: `npm pack` the package at 19.4.4,
+extract it, and read `package/src/<file>` at the cited line (for example `sed -n 79p package/src/cli.ts` shows
+`process.title = APP_NAME;`). Claims about `pi-utils` (agent dir, `isWsl`) were read in the bundled
+`package/dist/cli.js` of the coding-agent package, because `pi-utils` ships only inside that bundle.
+
+### Integration gates left open
+
+| Gate | Owner |
+|---|---|
+| Ready Mail generation against a real Synth City backend: capability token, heartbeat cadence, `/agent/close` from `session_shutdown` | #2023 |
+| Pi → omp activity event mapping and the extension activity file, agreeing with the title signal | #2023 |
+| `ask` block in the extension `tool_call` handler | #2023 |
+| `--session-id` creating a new session with the minted id | #2022 |
+| Title signal read by the product (Q6 #2022 check) | #2022 |
+| Process classification and ownership negative controls (Q3) | #2022 |
+| Other installers' argv; the cause of the extra model requests | #2022 |
+| Broker credential-type launch check and member credential boundary (Q7) against a broker holding a real login | #2022, after the Director's terms decision |
