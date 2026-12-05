@@ -16,6 +16,7 @@ from app.models.database import (
 )
 from app.services import campaign_ask_service as asks
 from app.services import campaign_design_review_service as design_reviews
+from app.services import campaign_pace_service as pace
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_snapshot_service as snapshots
 from app.services import factory_audit_service as audit
@@ -325,10 +326,13 @@ async def _publish(db, campaign_id, *, actor, now, due_at=None):
         await db.execute(update(Campaign).where(Campaign.id == campaign_id).values(
             status="finished", finished_at=now, finished_by=actor["actor_reference"],
         ))
-        db.add(CampaignSnapshot(campaign_id=campaign_id, version=1, purpose=snapshots.FINAL,
-                                payload=staged.payload | {"lessons": lessons.model_dump(mode="json")},
-                                calculation_version=staged.calculation_version,
-                                created_by=actor["actor_kind"], created_at=now))
+        final = CampaignSnapshot(campaign_id=campaign_id, version=1, purpose=snapshots.FINAL,
+                                 payload=staged.payload | {"lessons": lessons.model_dump(mode="json")},
+                                 calculation_version=staged.calculation_version,
+                                 created_by=actor["actor_kind"], created_at=now)
+        db.add(final)
+        await db.flush()
+        pace.enqueue(db, final)
         await _record_transition(db, campaign_id, team, now, actor, "finished")
         return snapshot
 
@@ -344,7 +348,7 @@ async def poll_once(sessions=AsyncSessionLocal) -> int:
         except Exception as error:
             failed += 1
             logger.warning("Campaign finish poll failed for campaign %s (%s)", campaign_id, type(error).__name__)
-    return failed
+    return failed + await pace.poll_once(sessions)
 
 
 @asynccontextmanager

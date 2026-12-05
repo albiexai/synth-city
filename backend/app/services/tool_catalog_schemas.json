@@ -1890,6 +1890,33 @@
     "title": "synth_city_settle_accepted_revisionArguments",
     "type": "object"
   },
+  "synth_city_submit_campaign_summary": {
+    "properties": {
+      "findings": {
+        "items": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "title": "Findings",
+        "type": "array"
+      },
+      "request_id": {
+        "title": "Request Id",
+        "type": "integer"
+      },
+      "snapshot_version": {
+        "title": "Snapshot Version",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "request_id",
+      "snapshot_version",
+      "findings"
+    ],
+    "title": "synth_city_submit_campaign_summaryArguments",
+    "type": "object"
+  },
   "synth_city_supervisor_checkin": {
     "properties": {
       "next_check_at": {

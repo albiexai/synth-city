@@ -11,6 +11,14 @@ import type { SnapshotReviews, SnapshotReviewStats } from '../../src/types/facto
 // #1493 (#1253 piece 4): one short spec for the whole live campaign page: the header, the five headline tiles and the
 // top bottlenecks with their evidence. The snapshot route is mocked. The page reads recorded data only and applies nothing.
 const ASK_LIST = `**${askListRoute.path.replace('{campaign_id}', '41')}`
+
+test.beforeEach(async ({ page }) => {
+  await page.route(url => url.pathname === '/api/v1/agent-teams/campaigns/41/pace-summary', route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    return route.fulfill({ json: { status: 'not_requested', author_role: null, pace_summary: null } })
+  })
+})
+
 const metric = (name: string, value: number | null, over = {}) => ({ name, counting_unit: 'issue', value, sample_count: 63, unknown_count: 0,
   unknown_reasons: [], source: 'x', coverage: 'full', ...over })
 const stage = (over = {}) => ({ key: 'waiting:decision:the Leader', group: 'waiting', stage: 'decision', actor: 'the Leader', credited_seconds: 15120,

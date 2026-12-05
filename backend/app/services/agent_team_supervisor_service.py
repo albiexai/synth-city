@@ -429,7 +429,14 @@ def is_supervisor_message(root) -> bool:
             or not isinstance(root.payload, dict) or "supervisor_actor_id" not in root.payload):
         return False
     if root.kind == "context_request":
-        return _is_campaign_ask(root)
+        payload = root.payload
+        is_pace_request = (root.sender_type == "system" and root.sender_member_id is None and root.sender_actor_id is None
+                           and root.recipient_member_id is None
+                           and set(payload) == {"kind", "campaign_id", "snapshot_version_id", "snapshot_version",
+                                                "supervisor_actor_id"}
+                           and payload["kind"] == "campaign_pace_summary"
+                           and all(type(payload[key]) is int and payload[key] > 0 for key in payload if key != "kind"))
+        return _is_campaign_ask(root) or is_pace_request
     return (root.kind == "message"
             and (root.sender_member_id is not None or _is_native_wait_notice(root)
                  or _is_leader_ack_wait_notice(root) or _is_auto_merge_not_fired_notice(root)

@@ -822,6 +822,30 @@ export type CampaignPageResponse = {
   reason: string | null;
 };
 // #1260: one ask of an agent about a campaign, from GET agent-teams/campaigns/{id}/asks. ``stale`` is null when it is unknown.
+export type CampaignPaceFigure = {
+  path: string;
+  value: number | string;
+  unit: string;
+  coverage: string;
+  sample_count: number | null;
+};
+
+export type CampaignPaceSummary = {
+  snapshot_version_id: number;
+  snapshot_version: number;
+  author_role: "leader" | "supervisor";
+  author_label: string;
+  findings: { title: string; figures: CampaignPaceFigure[]; reading: string; links: string[] }[];
+  created_at: string;
+  stale: boolean;
+};
+
+export type CampaignPaceRead = {
+  status: "not_requested" | "due" | "no_author" | "open" | "answered" | "closed";
+  author_role: "leader" | "supervisor" | null;
+  pace_summary: CampaignPaceSummary | null;
+};
+
 export type CampaignAsk = {
   id: number;
   campaign_id: number;

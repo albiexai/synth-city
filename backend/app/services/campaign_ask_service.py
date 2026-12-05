@@ -26,6 +26,7 @@ from app.models.database import (
     AgentTeamSlot,
     Campaign,
     CampaignFinishRun,
+    CampaignPaceRequest,
     CampaignSnapshot,
     MailExternalActor,
     MailMessage,
@@ -126,11 +127,16 @@ def _requests(campaign_id: int):
 
 
 async def read_pinned_snapshot(db: AsyncSession, campaign_id: int, version_id: int) -> PinnedCampaignSnapshot:
-    """Read the immutable payload saved for an ask, including superseded asks."""
+    """Read an immutable snapshot referenced by a campaign ask or a sent pace summary request."""
     pin = await db.scalar(_requests(campaign_id).with_only_columns(MailMessage.payload).where(
         MailMessage.payload["snapshot_version_id"].as_integer() == version_id).limit(1))
+    pace_pin = None
     if pin is None:
-        raise AskError("campaign_ask_pin_not_found", "No ask in this campaign references this snapshot version.")
+        pace_pin = await db.scalar(select(CampaignPaceRequest.snapshot_version).where(
+            CampaignPaceRequest.campaign_id == campaign_id, CampaignPaceRequest.snapshot_id == version_id,
+            CampaignPaceRequest.mail_root_id.is_not(None)).limit(1))
+        if pace_pin is None:
+            raise AskError("campaign_ask_pin_not_found", "No ask in this campaign references this snapshot version.")
 
     unavailable = AskError("campaign_ask_snapshot_unavailable", "The snapshot stored for this ask is unavailable.")
     try:
@@ -142,9 +148,11 @@ async def read_pinned_snapshot(db: AsyncSession, campaign_id: int, version_id: i
     except (json.JSONDecodeError, ValidationError):
         raise unavailable from None
     cutoff = stored.payload["as_of"]
-    if (snapshot.campaign_id != campaign_id or stored.version != pin.get("snapshot_version")
+    expected_version = pin["snapshot_version"] if pin is not None and "snapshot_version" in pin else pace_pin
+    recorded_calculation = pin.get("calculation_version") if pin is not None else stored.calculation_version
+    if (snapshot.campaign_id != campaign_id or stored.version != expected_version
             or snapshot.calculation_version != stored.calculation_version
-            or stored.calculation_version != pin.get("calculation_version") or not isinstance(cutoff, str)):
+            or stored.calculation_version != recorded_calculation or not isinstance(cutoff, str)):
         raise unavailable
 
     return PinnedCampaignSnapshot(snapshot_version_id=stored.id, snapshot_version=stored.version,

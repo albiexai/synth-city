@@ -773,6 +773,31 @@ def seed_native_workflows(s: Seeder, root: Path) -> None:
     )
 
 
+async def seed_pace_campaign() -> None:
+    from app.database import AsyncSessionLocal
+    from app.models.database import Campaign, CampaignSnapshot
+    from app.services.campaign_snapshot_service import CALCULATION_VERSION
+    from app.services.factory_audit_service import context_key_for
+
+    start, end = SEED_NOW - timedelta(days=3), SEED_NOW - timedelta(days=1)
+    campaign_id = 2901
+    selector = "label:pace-summary-e2e"
+    async with AsyncSessionLocal() as db:
+        lifetime = await context_key_for(db, "team", RELEASE_TEAM)
+        db.add(Campaign(id=campaign_id, team_context_key=lifetime, preset_id=RELEASE_TEAM, selector=selector,
+                        status="finished", started_at=start, finished_at=end, finished_by="operator", created_at=start))
+        db.add(CampaignSnapshot(campaign_id=campaign_id, version=1, calculation_version=CALCULATION_VERSION,
+                                created_by="operator", created_at=end, payload={
+            "campaign_id": campaign_id, "selector": selector, "started_at": start.isoformat(), "as_of": end.isoformat(),
+            "calculation_version": CALCULATION_VERSION, "metrics": [], "recorded_coverage": [],
+            "flow": {"coverage": "partial", "merges": 7, "unknown_merges": 2, "weeks": [], "markers": [],
+                     "marker_coverage": "full", "unknown_reasons": [],
+                     "queued": {"median_seconds": 542, "p85_seconds": None, "items": 5, "small_sample": True,
+                                "open": 2, "unknown": 1, "coverage": "partial", "unknown_reasons": []}},
+        }))
+        await db.commit()
+
+
 def seed_all(s: Seeder, *, root: Path) -> None:
     seed_core(s, root)
     seed_native_settings(root)
@@ -784,6 +809,7 @@ def seed_all(s: Seeder, *, root: Path) -> None:
     delete_retired_team(s)
     seed_campaign_backlogs(s, root)
     s.conn.commit()
+    asyncio.run(seed_pace_campaign())
     if os.environ.get("E2E_NO_PANES") != "1":
         start_panes(root)
         bind_mail_sessions(s, root)
