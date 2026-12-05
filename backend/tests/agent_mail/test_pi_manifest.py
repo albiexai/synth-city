@@ -1,5 +1,7 @@
 """Keep the Pi tool list equal to the real standalone MCP server."""
+import asyncio
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -45,6 +47,20 @@ def test_manifest_matches_real_mcp_tools_without_registration(sync_module, monke
     public, private = expected.split("export const privateTools = ")
     assert "__synth_city_mail_close_generation" not in public
     assert '"name": "__synth_city_mail_close_generation"' in private
+
+
+    # Check every name, description and schema as exposed to omp, including its private close control.
+    monkeypatch.setenv("SYNTH_CITY_PROVIDER", "omp-cli")
+    shim_file = path.parents[2] / "backend" / "mcp_shim" / "agent_mail_server.py"
+    spec = importlib.util.spec_from_file_location("omp_manifest_shim", shim_file)
+    shim = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shim)
+    tools = sorted(asyncio.run(shim.mcp.list_tools()), key=lambda tool: tool.name)
+    observed = [{"name": tool.name, "description": tool.description, "inputSchema": tool.inputSchema}
+                for tool in tools]
+    expected_tools = json.loads(public.removeprefix("export const manifest = ").split(" as const", 1)[0])
+    expected_tools.extend(json.loads(private.removesuffix(" as const\n")))
+    assert observed == sorted(expected_tools, key=lambda tool: tool["name"])
 
 
 def test_sync_manifest_check_reports_drift_and_write_mode_writes_the_list(sync_module, monkeypatch, tmp_path, capsys):

@@ -1156,9 +1156,11 @@ def _set_antigravity_hooks(hooks: dict, install: bool) -> bool:
 
 async def get_install_status() -> AgentMailInstallStatus:
     from app.services.opencode_version import REASON_REQUIRED, opencode_version_gate
+    from app.services.omp_mail_readiness import omp_mail_readiness
     from app.services.pi_mail_readiness import pi_mail_readiness
 
     pi_ready, pi_reason = pi_mail_readiness()
+    omp_ready, omp_reason = omp_mail_readiness()
     opencode_gate = opencode_version_gate()
     installed_hooks = _installed_mail_hooks()
     installed_events = sorted(
@@ -1189,6 +1191,8 @@ async def get_install_status() -> AgentMailInstallStatus:
         pi_cli_available=shutil.which("pi") is not None,
         pi_mail_ready=pi_ready,
         pi_mail_reason=pi_reason,
+        omp_mail_ready=omp_ready,
+        omp_mail_reason=omp_reason,
         claude_code_hooks=installed_events,
         claude_code_hooks_missing=missing,
         claude_code_prompt_block_installed="PreToolUse" in installed_events,

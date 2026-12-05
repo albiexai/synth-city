@@ -37,7 +37,7 @@ from app.models.schemas import (
     NativeInputWait,
 )
 from app.services import decision_wait_service as decision_waits
-from app.services.omp_activity_service import observe_omp_pane
+from app.services.omp_activity_service import observe_omp_extension, observe_omp_pane
 from app.services.pi_activity_service import observe_pi
 from app.services.provider_refusal_notice_service import send_provider_refusal_notices
 from app.services.team_observation_flight import TeamObservationFlights
@@ -524,16 +524,32 @@ def _observe(slot_id: int, provider: str, session_id: str | None,
         if provider == "omp-cli":
             if duplicate_identity or not session_id:
                 return result("unknown", "native_identity_mismatch")
-            binding = next(candidate for candidate in candidates if candidate.pane_pid == pid
-                           and candidate.pane_start == start and candidate.cwd == cwd)
+            matching = [candidate for candidate in candidates if candidate.pane_pid == pid
+                        and candidate.pane_start == start and candidate.cwd == cwd]
+            targets = {candidate.tmux_target for candidate in matching if candidate.tmux_target}
+            if len(targets) != 1:
+                return result("unknown", "observation_unavailable")
+            binding = next(candidate for candidate in matching if candidate.tmux_target in targets)
             state, reason = observe_omp_pane(pid, start, slot_id, session_id, cwd, binding.tmux_target)
+            observed_at = now
+            if reason not in {"binding_changed", "native_identity_mismatch"} and len(matching) == 1:
+                extension = observe_omp_extension(pid, start, slot_id, session_id, cwd, binding.native_pid,
+                                                  now, binding.registered_at)
+                # The live pane title wins any disagreement, including a prompt the extension never saw.
+                if extension is not None and (state is None or extension[0] == state):
+                    state, reason, observed_at, event_id, source = extension
+                    if provenance is not None:
+                        provenance.update(event_id=event_id, event_source=source)
             if state is None:
                 return result("unknown", reason)
-            if state == "waiting_input":
-                waiting_input = NativeInputWait(reason="question", observed_at=now)
             if provenance is not None:
                 provenance.update(session_id=session_id, pane_pid=pid, pane_start=start, provider=provider)
-            return result(state, reason, now)
+                if len(matching) == 1 and binding.native_pid:
+                    provenance.update(input_wait_known=True, input_wait_binding_id=binding.binding_id,
+                                      input_wait_reason="question" if state == "waiting_input" else "clear")
+            if state == "waiting_input":
+                waiting_input = NativeInputWait(reason="question", observed_at=now)
+            return result(state, reason, observed_at)
         if provider == "pi-cli":
             options = {"provenance": provenance} if provenance is not None else {}
             state, reason, observed_at = observe_pi(
@@ -744,11 +760,11 @@ def _inputs_from_rows(slots, options, members, bound_rows, identity: dict | None
             contributing.setdefault(binding.slot_id, []).append(session.id)
             bindings.setdefault(binding.slot_id, set()).add((session.provider, ActivityBinding(
                 binding.pane_pid, binding.pane_proc_start, session.cwd,
-                session.pid if session.provider == "pi-cli" else None,
-                session.created_at if session.provider == "pi-cli" else None,
+                session.pid if session.provider in {"pi-cli", "omp-cli"} else None,
+                session.created_at if session.provider in {"pi-cli", "omp-cli"} else None,
                 getattr(binding, "tmux_target", None) or getattr(session, "pane_id", None),
                 getattr(binding, "id", None))))
-    # A launcher-owned isolated pane can be displayed before extension integration. It
+    # A launcher-owned isolated pane can be displayed when the extension has not registered. It
     # supplies no authenticated session to the scheduler or owner authority.
     for binding, cwd in omp_bindings:
         if cwd and not any(provider == "omp-cli" and candidate.pane_pid == binding.pane_pid

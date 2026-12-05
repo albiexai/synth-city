@@ -114,6 +114,8 @@ export interface AgentMailInstallStatus {
   pi_cli_available?: boolean
   pi_mail_ready?: boolean
   pi_mail_reason?: string | null
+  omp_mail_ready?: boolean
+  omp_mail_reason?: string | null
   claude_code_hooks: string[]
   claude_code_hooks_missing: string[]
   claude_code_prompt_block_installed?: boolean

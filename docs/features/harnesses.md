@@ -29,7 +29,7 @@ OpenCode members launch as `opencode <directory> --standalone --session <id> [--
 
 Codex has no native Backup/Usage/Context/transcript adapter here; export and diagnostics API support is separate from browser-page access. See restore/usage limits in [Multi-Provider and Codex CLI](/guide/multi-provider-codex-v2). See [Teams](/features/agent-teams) for reviewed launch/reuse and [Live sessions](/features/agent-bridge) for standalone work. Existing Pi opt-in/runtime/exact-resume requirements remain; this index changes neither integration nor sandboxing.
 
-oh-my-pi appears as `omp-cli` in the harness catalog. The catalog supports isolated launch, exact resume and bound session observation. The harness has no dedicated settings pages. Teams and Live sessions link to those shared operations. Real-provider readiness stays blocked pending the credential boundary and the Director's subscription-terms decision. See [isolated installation](../guide/installation.md#oh-my-pi-isolated-test-setup).
+oh-my-pi appears as `omp-cli` in the harness catalog. The catalog supports isolated launch, authenticated Agent Mail, exact resume and bound session observation. The harness has no dedicated settings pages. Teams and Live sessions link to those shared operations. Real-provider readiness stays blocked pending the credential boundary and the Director's subscription-terms decision. See [isolated installation](../guide/installation.md#oh-my-pi-isolated-test-setup).
 
 ## Muse Code
 

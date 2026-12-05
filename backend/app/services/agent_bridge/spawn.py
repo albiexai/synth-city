@@ -160,7 +160,9 @@ def spawn_session(
     omp_session = None
     if provider.id == OMP_PROVIDER:
         member = omp_member_argv(command)
-        command = prepare_omp_launch(options, command)
+        command = prepare_omp_launch(
+            options, command, team_preset_id=(extra_env or {}).get("SYNTH_CITY_TEAM_PRESET_ID"),
+        )
         if member is not None:
             omp_session = Path(member.selector).stem.rsplit("_", 1)[-1] if member.resumed else member.selector
             # tmux atomically refuses a second pane for a running slot or standalone session.

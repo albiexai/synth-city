@@ -22,7 +22,7 @@ def configured(**changes):
         copilot_cli_available=True, copilot_mcp_installed=True, copilot_hooks_missing=[],
         opencode_cli_available=True, opencode_mcp_installed=True, opencode_plugin_events_missing=[],
         opencode_version_ready=True,
-        pi_mail_ready=True, pi_mail_reason=None,
+        pi_mail_ready=True, pi_mail_reason=None, omp_mail_ready=True, omp_mail_reason=None,
         muse_cli_available=True, muse_mcp_installed=True, muse_hooks_missing=[],
         antigravity_cli_available=True, antigravity_mcp_installed=True, antigravity_hooks_missing=[],
     )
@@ -274,6 +274,11 @@ async def test_observer_allowlist_never_returns_missing_hook_or_pi_diagnostic(mo
 
 @pytest.mark.invariant
 def test_real_launch_plan_configuration_agrees_for_same_snapshot(monkeypatch):
+    from app.services.providers import omp_cli
+    from app.services import agent_team_service as teams
+
+    monkeypatch.setattr(omp_cli, "isolated_omp_root", Path.cwd)
+    monkeypatch.setattr(teams, "isolated_omp_root", Path.cwd)
     installed_cases = [(True,True),(True,False),(False,True),(False,False)]
     provider_cases = [
         ("claude-code","claude_code_mcp_installed"),
@@ -281,6 +286,7 @@ def test_real_launch_plan_configuration_agrees_for_same_snapshot(monkeypatch):
         ("copilot-cli","copilot_mcp_installed"),
         ("opencode-cli","opencode_mcp_installed"),
         ("pi-cli","pi_mail_ready"),
+        ("omp-cli","omp_mail_ready"),
     ]
     for installed, mail in installed_cases:
         for provider, mail_key in provider_cases:

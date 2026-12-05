@@ -10,6 +10,7 @@ from app.models.schemas import AgentTeamLaunchRequest, AgentTeamPresetCreate, Ag
 from app.services import agent_activity_service as activity
 from app.services import agent_team_service as teams
 from app.services import omp_activity_service as omp_activity
+from app.services import omp_mail_readiness
 from app.services.providers import omp_cli as omp
 
 
@@ -19,6 +20,7 @@ async def test_omp_team_uses_saved_identity_and_separates_display_from_mail(db, 
     monkeypatch.setattr(settings, "test_instance", True)
     monkeypatch.setattr(teams, "isolated_omp_root", lambda: tmp_path)
     monkeypatch.setattr(omp, "isolated_omp_root", lambda: tmp_path)
+    monkeypatch.setattr(omp_mail_readiness, "omp_mail_readiness", lambda: (True, None))
     monkeypatch.setattr(omp.OmpCliProvider, "get_status", lambda self: {"installed": True})
     async def no_external_sessions(_db):
         return None
@@ -31,6 +33,10 @@ async def test_omp_team_uses_saved_identity_and_separates_display_from_mail(db, 
     ]))
     slot = await db.get(AgentTeamSlot, preset.slots[0].id)
     request = AgentTeamLaunchRequest(skip_plan_confirmation=True, reuse_existing=False)
+    with monkeypatch.context() as missing:
+        missing.setattr(omp_mail_readiness, "omp_mail_readiness", lambda: (False, "Missing extension"))
+        blocked = await teams.agent_team_service.plan_launch(db, preset.id, request, synchronize=False)
+        assert blocked.items[0].block_code == "agent_mail_not_configured"
     launches = []
 
     def spawn(provider, options, **kwargs):

@@ -1,12 +1,16 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import type { TSchema } from 'typebox'
-import { MailGeneration, PaneFence, failure, resolvePaneIdentity, toolResultOverride } from './client.ts'
+import { MailGeneration, type MailProvider, PaneFence, failure, resolvePaneIdentity, toolResultOverride } from './client.ts'
 import { manifest } from './manifest.ts'
 import { registerNativeActivity } from './activity.ts'
 
 export default function deckMail(pi: ExtensionAPI) {
+  registerMail(pi, 'pi-cli')
+}
+
+export function registerMail(pi: ExtensionAPI, provider: MailProvider) {
   if (process.env.SYNTH_CITY_MAIL_OPT_IN !== '1') return
-  const activity = registerNativeActivity(pi)
+  const activity = registerNativeActivity(pi, provider)
   let generation: MailGeneration | undefined
   let startup: Promise<void> | undefined
   const stop = async () => {
@@ -20,8 +24,8 @@ export default function deckMail(pi: ExtensionAPI) {
   pi.on('session_start', async (_event, ctx) => {
     await stop()
     try {
-      const pane = resolvePaneIdentity()
-      const selected = new MailGeneration(new PaneFence(pane))
+      const pane = resolvePaneIdentity(provider)
+      const selected = new MailGeneration(new PaneFence(pane), process.env, provider)
       generation = selected
       startup = selected.start(ctx.cwd)
       await startup

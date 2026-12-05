@@ -1,6 +1,6 @@
-# Pi Agent Mail tools
+# Pi and oh-my-pi Agent Mail tools
 
-The Pi tool list must match the real standalone MCP server. Keep the private close tool out of the public list.
+The shared Pi and oh-my-pi tool list must match the real standalone MCP server. Keep the private close tool out of the public list.
 
 After you change an MCP tool, run these commands from this directory. Use Python with the backend MCP dependencies installed.
 
@@ -46,3 +46,12 @@ The controller and this extension must both be updated. Load the extension at a
 safe session boundary. Do not reload or restart an agent during an active task
 only to update this display. Existing working animation and reduced-motion rules
 apply to verified Pi activity.
+
+
+## Isolated oh-my-pi
+
+The controller loads `omp-entry.ts` through the pinned CLI's trusted extension option. The entry uses the shared catalog, transport and pane fence with the `omp-cli` provider identity. It blocks `ask` independently of the launch overlay and denies tool approval requests the SDK lets it answer.
+
+oh-my-pi samples SDK idle after a native stop when the SDK has no pending messages. The controller checks the same process, pane and exact session header when it reads the activity file. It uses the pane title when the extension cannot start or the observed states disagree. A verified wait on a current authenticated binding uses the existing Supervisor or Leader notice.
+
+See the [isolated runtime kit](../../docs/guide/isolated-runtime-kit.md#oh-my-pi) to exercise the pinned CLI with a loopback stub.

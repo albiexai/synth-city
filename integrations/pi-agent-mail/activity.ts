@@ -2,6 +2,19 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { randomUUID } from 'node:crypto'
 import { closeSync, constants, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import type { MailProvider } from './client.ts'
+
+export type OmpContext = ExtensionContext & {
+  hasPendingMessages(): boolean
+  resolveToolApproval(approvalId: string, answer: 'deny'): boolean
+}
+export type OmpAPI = ExtensionAPI & {
+  on(event: 'session_stop', handler: (event: unknown, ctx: OmpContext) => void): void
+  on(event: 'tool_approval_requested', handler: (
+    event: { approvalId: string; answerable: boolean }, ctx: OmpContext
+  ) => void): void
+  on(event: 'tool_approval_resolved', handler: (event: { approvalId: string }, ctx: OmpContext) => void): void
+}
 
 type Activity = 'working' | 'idle' | 'unknown'
 type Identity = { pid: number; start: string }
@@ -15,7 +28,7 @@ function nativeIdentity(): Identity {
 }
 
 /** Local observation only. A failed write must never change Mail or agent work. */
-export function registerNativeActivity(pi: ExtensionAPI) {
+export function registerNativeActivity(pi: ExtensionAPI, provider: MailProvider = 'pi-cli') {
   let pane: Identity | undefined
   let native: Identity | undefined
   let owns = () => false
@@ -26,6 +39,8 @@ export function registerNativeActivity(pi: ExtensionAPI) {
   let terminalReason = 'native_turn_completed'
   let context: ExtensionContext | undefined
   let latest: NativeEvent | undefined
+  const approvals = new Set<string>()
+  let settleTimer: ReturnType<typeof setTimeout> | undefined
   let attestationTimer: ReturnType<typeof setInterval> | undefined
 
   const matches = (ctx: ExtensionContext) => {
@@ -75,7 +90,8 @@ export function registerNativeActivity(pi: ExtensionAPI) {
     try {
       // Observe current SDK state. Do not renew cached completion or a Mail heartbeat.
       if (context && matches(context) && !active && !inputPending && context.isIdle()
-        && latest?.state === 'idle' && latest.source === 'agent_settled') {
+        && latest?.state === 'idle' && (latest.source === 'agent_settled'
+          || ['session_stop', 'agent_end'].includes(latest.source) && !(context as OmpContext).hasPendingMessages())) {
         publish(latest.state, latest.reason, false, latest.source, latest)
       }
     } catch { /* Missing SDK evidence remains unknown after its bounded expiry. */ }
@@ -92,6 +108,8 @@ export function registerNativeActivity(pi: ExtensionAPI) {
     inputPending = 0
     context = undefined
     latest = undefined
+    approvals.clear()
+    clearTimeout(settleTimer)
     clearInterval(attestationTimer)
     attestationTimer = undefined
   }
@@ -119,6 +137,7 @@ export function registerNativeActivity(pi: ExtensionAPI) {
   pi.on('agent_start', (_event, ctx) => {
     if (!matches(ctx)) return
     active = true
+    clearTimeout(settleTimer)
     terminalReason = 'native_turn_completed'
     if (!inputPending) publish('working', 'native_turn_started', false, 'agent_start')
   })
@@ -136,24 +155,55 @@ export function registerNativeActivity(pi: ExtensionAPI) {
   pi.on('tool_execution_start', (_event, ctx) => progress(ctx, true))
   pi.on('tool_execution_update', (_event, ctx) => progress(ctx))
   pi.on('tool_execution_end', (_event, ctx) => progress(ctx, true))
-  // agent_end can precede a retry or queued continuation. It does not prove idle.
-  pi.on('agent_settled', (_event, ctx) => {
-    if (!matches(ctx)) return
-    active = false
-    if (!inputPending) publish('idle', terminalReason, false, 'agent_settled')
-  })
-  pi.on('ui_prompt_start', (_event, ctx) => {
-    if (!matches(ctx)) return
+  const requested = (source: string) => {
     inputPending++
-    publish('idle', 'native_input_requested', false, 'ui_prompt_start')
-  })
-  pi.on('ui_prompt_end', (_event, ctx) => {
-    if (!matches(ctx)) return
+    publish('idle', 'native_input_requested', false, source)
+  }
+  const resolved = (source: string) => {
     inputPending = Math.max(0, inputPending - 1)
     if (!inputPending) {
       if (active) publish('working', 'native_progress')
-      else publish('idle', terminalReason, false, 'ui_prompt_end')
+      else publish('idle', terminalReason, false, source)
     }
-  })
+  }
+  if (provider === 'pi-cli') {
+    // agent_end can precede a retry or queued continuation. It does not prove idle.
+    pi.on('agent_settled', (_event, ctx) => {
+      if (!matches(ctx)) return
+      active = false
+      if (!inputPending) publish('idle', terminalReason, false, 'agent_settled')
+    })
+    pi.on('ui_prompt_start', (_event, ctx) => { if (matches(ctx)) requested('ui_prompt_start') })
+    pi.on('ui_prompt_end', (_event, ctx) => { if (matches(ctx)) resolved('ui_prompt_end') })
+  } else {
+    const omp = pi as OmpAPI
+    const confirmIdle = (ctx: OmpContext, source: 'agent_end' | 'session_stop') => {
+      if (!matches(ctx)) return
+      clearTimeout(settleTimer)
+      // Let the stop handlers and queued work settle before sampling the SDK.
+      const settle = (remaining: number) => {
+        if (!matches(ctx)) return
+        if (!inputPending && ctx.isIdle() && !ctx.hasPendingMessages()) {
+          active = false
+          publish('idle', terminalReason, false, source)
+        } else if (remaining > 0) {
+          settleTimer = setTimeout(() => settle(remaining - 1), 250)
+          settleTimer.unref()
+        }
+      }
+      settleTimer = setTimeout(() => settle(20), source === 'session_stop' ? 150 : 1000)
+      settleTimer.unref()
+    }
+    omp.on('agent_end', (_event, ctx) => confirmIdle(ctx as OmpContext, 'agent_end'))
+    omp.on('session_stop', (_event, ctx) => confirmIdle(ctx, 'session_stop'))
+    omp.on('tool_approval_requested', (event, ctx) => {
+      if (!matches(ctx) || approvals.has(event.approvalId)) return
+      approvals.add(event.approvalId)
+      requested('tool_approval_requested')
+    })
+    omp.on('tool_approval_resolved', (event, ctx) => {
+      if (matches(ctx) && approvals.delete(event.approvalId)) resolved('tool_approval_resolved')
+    })
+  }
   return { start, stop, attest }
 }

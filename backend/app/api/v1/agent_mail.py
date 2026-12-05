@@ -1239,6 +1239,15 @@ async def register_agent(
         if not opencode_version.member_gate_for_peer(resolution.pane, resolution.walked_pids).ready:
             raise HTTPException(status_code=409, detail=opencode_version.BLOCK_CODE)
 
+    if request.provider == "omp-cli":
+        from app.services.omp_activity_service import omp_registration_matches
+
+        if (
+            not settings.mail_capability_tokens_required or request.source != "mcp" or pane is None
+            or not omp_registration_matches(pane, request.pid, request.cwd, derived_slot_id)
+        ):
+            raise HTTPException(status_code=409, detail="omp_mail_binding_unverified")
+
     request = request.model_copy(
         update={
             "team_slot_id": derived_slot_id,

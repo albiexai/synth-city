@@ -8,11 +8,11 @@ import httpx
 import pytest
 
 
-@pytest.fixture
-def shim(monkeypatch):
+@pytest.fixture(params=["pi-cli", "omp-cli"])
+def shim(monkeypatch, request):
     import mcp_shim.agent_mail_server as module
 
-    monkeypatch.setattr(module, "PROVIDER", "pi-cli")
+    monkeypatch.setattr(module, "PROVIDER", request.param)
     monkeypatch.setattr(module, "_state", {
         "member_id": None, "capability_token": None, "session_key": "mcp:fixture",
         "offline_until": 0.0, "last_error": None, "closing": False, "closed": False,
@@ -32,6 +32,7 @@ def test_pi_bind_pending_handshake_uses_one_key_and_one_heartbeat(shim, monkeypa
         {"ok": True, "data": {"member": {"id": 1}, "capability_token": "synthetic-token"}},
     ])
     def request(method, path, **kwargs):
+        assert kwargs["json"]["provider"] == shim.PROVIDER
         sent.append(kwargs["json"]["session_key"])
         return next(responses)
     monkeypatch.setattr(shim, "_request", request)
@@ -93,16 +94,16 @@ def test_post_transport_failure_preserves_outcome_uncertainty(shim, monkeypatch)
     assert "Do not repeat" in result["suggestion"]
 
 
-@pytest.mark.parametrize("provider", ["pi-cli", "codex-cli", "claude-code", "unknown"])
+@pytest.mark.parametrize("provider", ["pi-cli", "omp-cli", "codex-cli", "claude-code", "unknown"])
 @pytest.mark.invariant
-def test_actual_mcp_tool_list_keeps_close_private_to_pi(monkeypatch, provider):
+def test_actual_mcp_tool_list_keeps_close_private_to_extensions(monkeypatch, provider):
     monkeypatch.setenv("SYNTH_CITY_PROVIDER", provider)
     location = Path(__file__).resolve().parents[2] / "mcp_shim/agent_mail_server.py"
     spec = importlib.util.spec_from_file_location(f"fixture_shim_{provider}", location)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     names = {tool.name for tool in asyncio.run(module.mcp.list_tools())}
-    assert ("__synth_city_mail_close_generation" in names) == (provider == "pi-cli")
+    assert ("__synth_city_mail_close_generation" in names) == (provider in {"pi-cli", "omp-cli"})
     assert "synth_city_decide_continuation" in names
     assert len({name for name in names if name.startswith("synth_city_")}) == 56
     assert "synth_city_submit_campaign_summary" in names

@@ -1,6 +1,6 @@
 # Agent Mail
 
-Agent Mail lets local Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, and Pi sessions coordinate as a user-directed team. Albiex Synth City keeps durable mail participants, groups them by repository, tracks ephemeral sessions under those participants, and gives agents structured mailboxes for context requests, handoffs, broadcasts, and replies.
+Agent Mail lets local Claude Code, Codex CLI, GitHub Copilot CLI, OpenCode CLI, Pi, and isolated oh-my-pi sessions coordinate as a user-directed team. Albiex Synth City keeps durable mail participants, groups them by repository, tracks ephemeral sessions under those participants, and gives agents structured mailboxes for context requests, handoffs, broadcasts, and replies.
 
 Broadcasts require an explicit audience: an Agent Team preset, repository, or GitHub work item. Synth City stores that audience with the message and creates receipts only for members in it. Direct messages and replies retain their addressed recipients. An all-member maintenance broadcast requires the operator credential and explicit global intent; a missing audience never means “everyone.” Historical messages keep their original receipts.
 
@@ -101,6 +101,14 @@ Everything is read and checked first. A malformed config file is refused before 
 If a team member still opens a question or a permission prompt, the plugin reports it and Synth City sends the bound Supervisor (or the Leader) the usual "Waiting for input" notice. When the order of reports cannot be proven, the wait is kept rather than cleared. This is a notice only: the activity view does not show OpenCode waits yet.
 
 Pi uses the repository-local Agent Mail extension. Synth City passes it explicitly on Synth City launches and changes no global Pi configuration. The Install tab shows only its readiness; it has no Pi install action.
+
+### oh-my-pi Agent Mail
+
+Synth City loads the shared Agent Mail extension through the trusted oh-my-pi entry on pinned isolated launches. It verifies the tool catalog, registers the member with its own process and pane, maintains a heartbeat, and closes the authenticated generation at session shutdown. The Harnesses page shows readiness. An unavailable extension blocks launch.
+
+The launch overlay disables `ask`, and the extension denies attempts to call it. The extension also denies tool approvals that oh-my-pi lets it answer. If the provider restricts an approval to the host, a verified input wait appears in activity and sends one notice per continuous wait to the Supervisor or Leader. The pane title remains available for activity observation if Mail fails to register.
+
+See [isolated installation](../guide/installation.md#oh-my-pi-isolated-test-setup).
 
 ## Delivery Nudges
 

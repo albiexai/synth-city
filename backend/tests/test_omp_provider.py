@@ -1,5 +1,6 @@
 """Contract, identity, and isolation checks for the pinned oh-my-pi adapter."""
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 
 from app.config import settings
 from app.services import omp_activity_service as activity
+from app.services import omp_mail_readiness
 from app.services.factory_audit_service import classify_agent_argv
 from app.services.providers import omp_cli as omp
 from app.services.providers.base import ProviderLaunchError, SpawnCommandOptions
@@ -65,7 +67,7 @@ def test_omp_launch_and_exact_resume(isolated_model, monkeypatch):
             if prepared is None:
                 provider.build_spawn_command(launch_options)
             else:
-                omp.prepare_omp_launch(launch_options, prepared)
+                omp.prepare_omp_launch(launch_options, prepared, team_preset_id="1")
         assert error.value.block_code == omp.OMP_SESSION_CODE
 
     rejected()  # absent
@@ -113,15 +115,17 @@ def test_omp_launch_and_exact_resume(isolated_model, monkeypatch):
 
     # Build and prepare are separate stages. A collision, moved session-dir or
     # changed header after planning must fail before returning an executable command.
-    monkeypatch.setattr(omp.shutil, "which", lambda program, *, path: f"/fixture/{program}")
-
-    def installed_version(argv, **kwargs):
-        assert argv[1] == "--version"
-        version = omp.OMP_BUN_VERSION if argv[0].endswith("/bun") else f"omp/{omp.OMP_VERSION}"
-        return SimpleNamespace(returncode=0, stdout=version)
-
-    monkeypatch.setattr(omp.subprocess, "run", installed_version)
-    assert omp.prepare_omp_launch(resume, resume_command)[-3:] == ["--resume", str(path), "--"]
+    monkeypatch.setattr(omp_mail_readiness, "omp_mail_runtime", lambda **_kwargs: ("/fixture/omp", "/fixture/bun"))
+    prepared = omp.prepare_omp_launch(resume, resume_command, team_preset_id="1")
+    assert prepared[-3:] == ["--resume", str(path), "--"]
+    assert prepared[2] == 'umask 077; exec /usr/bin/env -i "TMUX_PANE=$TMUX_PANE" "$@"'
+    assert f"SYNTH_CITY_OMP_TMUX_SOCKET={Path(options.directory).parent / 't/s'}" in prepared
+    assert "SYNTH_CITY_TEAM_SLOT_ID=15" in prepared
+    assert "SYNTH_CITY_TEAM_PRESET_ID=1" in prepared
+    assert all("TOKEN=" not in part for part in prepared)
+    argv = launch.copy()
+    argv[argv.index("--trusted-extension") + 1] = "/tmp/untrusted-entry.ts"
+    assert omp.omp_member_argv(argv) is None
     minted = replace(options, omp_plain_session_id=member.selector)
     rejected(minted)
     rejected(minted, prepared=launch)
@@ -191,6 +195,40 @@ def test_omp_argv_and_bound_pane_identity(isolated_model, monkeypatch, tmp_path)
 
     match = bound()
     assert match is not None and match.pid == member
+    peer = activity.peer_process.PeerPane(pane, "100", "isolated:0.0", 22)
+    identities[peer.peer_pid] = (member, "110")
+    assert activity.omp_registration_matches(peer, member, options.directory, options.omp_slot_id)
+    assert not activity.omp_registration_matches(peer, pane, options.directory, options.omp_slot_id)
+    assert not activity.omp_registration_matches(peer, member, options.directory, options.omp_slot_id + 1)
+    identities[peer.peer_pid] = (pane, "110")
+    assert not activity.omp_registration_matches(peer, member, options.directory, options.omp_slot_id)
+
+    now = datetime.now(timezone.utc)
+    marker = session_path.with_name(f".deck-native-{pane}-100.json")
+    record = {
+        "version": 1, "pane": {"pid": pane, "start": "100"}, "native": {"pid": member, "start": "101"},
+        "cwd": options.directory, "session_id": parsed.selector, "session_file": str(session_path),
+        "session_header": {"type": "session", "version": 3, "id": parsed.selector, "cwd": options.directory},
+        "state": "idle", "reason": "native_input_requested", "event_source": "tool_approval_requested",
+        "event_id": "018eeb70-0533-4f4f-8ae6-48cab4460f23", "observed_at": now.isoformat(),
+        "attested_at": now.isoformat(), "attestation_source": "native_event",
+    }
+
+    marker.touch(mode=0o600)
+
+    def extension(**overrides):
+        marker.write_text(json.dumps({**record, **overrides}))
+        return activity.observe_omp_extension(pane, "100", options.omp_slot_id, parsed.selector,
+                                              options.directory, member, now, now - timedelta(seconds=3))
+
+    assert extension()[0] == "waiting_input"
+    assert extension(native={"pid": member, "start": "0"}) is None
+    assert extension(session_file=str(session_path.with_name("other.jsonl"))) is None
+    assert extension(observed_at=(now - timedelta(minutes=80)).isoformat()) is None
+    assert extension(state="working") is None
+    marker.chmod(0o666)
+    assert extension() is None
+
     children = proc / str(pane) / "task" / str(pane) / "children"
     children.write_text(f"{member} {second_member}")
     assert bound() is None
@@ -306,7 +344,7 @@ def test_omp_runtime_rejects_unproven_isolation(monkeypatch, tmp_path):
     dotenv = repo / ".env"
     dotenv.touch()
     with pytest.raises(ProviderLaunchError) as workspace_env:
-        omp.prepare_omp_launch(options, argv)
+        omp.prepare_omp_launch(options, argv, team_preset_id="1")
     assert workspace_env.value.block_code == omp.OMP_ISOLATION_CODE
     dotenv.unlink()
 
@@ -321,3 +359,38 @@ def test_omp_runtime_rejects_unproven_isolation(monkeypatch, tmp_path):
         with pytest.raises(ProviderLaunchError) as foreign_server:
             omp.verified_omp_tmux_command()
         assert foreign_server.value.block_code == omp.OMP_ISOLATION_CODE
+
+
+@pytest.mark.invariant
+def test_omp_mail_readiness_requires_fixed_versions_and_dependencies(isolated_model, monkeypatch):
+    root = Path(isolated_model.directory).parent
+    monkeypatch.setattr(omp_mail_readiness, "isolated_omp_root", lambda: root)
+    monkeypatch.setattr(omp_mail_readiness.shutil, "which", lambda binary, **_kwargs: f"/fixture/{binary}")
+    omp_mail_readiness._cached_probe.cache_clear()
+    version = b"omp/19.4.4"
+    dependency = b"ready"
+
+    def run(args, **kwargs):
+        assert kwargs["env"]["HOME"] == str(root)
+        assert not any("TOKEN" in key for key in kwargs["env"])
+        if args == ("/fixture/bun", "--version"):
+            return SimpleNamespace(returncode=0, stdout=b"1.4.5\n")
+        if args == ("/fixture/omp", "--version"):
+            return SimpleNamespace(returncode=0, stdout=version)
+        if args[0] == "/fixture/bun":
+            return SimpleNamespace(returncode=0, stdout=dependency)
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    monkeypatch.setattr(omp_mail_readiness.subprocess, "run", run)
+    assert omp_mail_readiness.omp_mail_readiness() == (True, None)
+    dependency = b"missing"
+    with pytest.raises(ProviderLaunchError, match="prerequisites"):
+        omp_mail_readiness.omp_mail_runtime(fresh=True)
+    omp_mail_readiness._cached_probe.cache_clear()
+    assert omp_mail_readiness.omp_mail_readiness()[0] is False
+    version = b"omp/19.4.3"
+    omp_mail_readiness._cached_probe.cache_clear()
+    assert "19.4.4" in omp_mail_readiness.omp_mail_readiness()[1]
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
+    assert omp_mail_readiness.omp_mail_readiness()[0] is False
+    omp_mail_readiness._cached_probe.cache_clear()
