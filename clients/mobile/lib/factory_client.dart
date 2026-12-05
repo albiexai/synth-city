@@ -163,6 +163,22 @@ final class FactoryClient {
   Future<Overview> overview(Uri origin) async =>
       Overview._decode(await _read(origin, '/api/v1/factory/overview'));
 
+  static final _nonDisplayText = RegExp(r'[\p{C}\u2028\u2029]', unicode: true);
+
+  /// Project the public status response to its display label only. Older
+  /// instances without name_configured use the web header's hostname fallback.
+  Future<String?> factoryName(Uri origin) async {
+    final status = await _getJson(origin, '/api/v1/status');
+    final instance = status['instance'];
+    if (instance is! _Json) return null;
+    final configured = instance['name_configured'] ?? false;
+    if (configured is! bool) return null;
+    final value = instance[configured ? 'name' : 'short_hostname'];
+    if (value is! String || _nonDisplayText.hasMatch(value)) return null;
+    final label = value.trim();
+    return label.isEmpty ? null : label;
+  }
+
   static const _teamsPath = '/api/v1/agent-teams/presets';
 
   Future<List<TeamPreset>> teams(Uri origin) async =>

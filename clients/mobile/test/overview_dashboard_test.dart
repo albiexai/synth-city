@@ -41,6 +41,7 @@ class _Observation implements FactoryTransport {
 
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+    if (uri.path == '/api/v1/status') return const FactoryResponse(404, []);
     reads++;
     if (status != 200) return FactoryResponse(status, []);
     return FactoryResponse(

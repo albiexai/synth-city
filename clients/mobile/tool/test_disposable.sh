@@ -19,6 +19,7 @@ read_local /health | jq -e '(.test_instance | type) == "object"' >/dev/null || {
 }
 factory=/api/v1/factory
 teams=/api/v1/agent-teams/presets
+factory_name=$(read_local /api/v1/status | jq -er '.instance | if .name_configured then .name else .short_hostname end | select(type == "string" and length > 0)')
 counts=$(read_local "$factory/overview" | jq -ce .counts)
 id=$(read_local "$factory/work-items?category=attention" | jq -er '.items[0].item.id')
 item=$(read_local "$factory/work-items/$id" | jq -ce '.work_item | {category,id:.item.id,title:.item.issue_title,issue:.item.issue_number,pr:.item.pr_number,owner:.owner.name,teamId:.team.id,teamName:.team.name}')
@@ -34,6 +35,7 @@ fi
 campaign=$(jq -c 'if . == null then null else {id,selector,team:.team.name,merged:.merged.value,scope:.in_scope.value,source:.source.kind,reason:(.merged.reason // .in_scope.reason)} end' <<<"$campaign")
 adb -s "$EMULATOR" reverse tcp:18765 tcp:"$port"
 flutter test integration_test/overview_test.dart -d "$EMULATOR" \
+  --dart-define="EXPECTED_FACTORY=$factory_name" \
   --dart-define="EXPECTED_COUNTS=$counts" --dart-define="EXPECTED_ITEM=$item" \
   --dart-define="EXPECTED_TEAMS=$roster" --dart-define="BOUND_TEAM=$bound" \
   --dart-define="EXPECTED_CAMPAIGN=$campaign" \

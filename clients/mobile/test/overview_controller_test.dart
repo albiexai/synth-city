@@ -9,6 +9,9 @@ class _Delayed implements FactoryTransport {
   final pending = <Completer<FactoryResponse>>[];
   @override
   Future<FactoryResponse> get(Uri uri, {String? authorization}) {
+    if (uri.path == '/api/v1/status') {
+      return Future.value(const FactoryResponse(404, []));
+    }
     final completer = Completer<FactoryResponse>();
     pending.add(completer);
     return completer.future;

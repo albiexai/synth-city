@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'factory_client.dart';
@@ -16,6 +18,9 @@ class OverviewController extends ChangeNotifier {
   Object get refreshScope => (_client, _origin);
   DateTime now() => _client.now();
   Duration retryIn() => _client.retryIn(_origin);
+  String? _factoryName;
+  String? get factoryName => _factoryName;
+  bool _nameRequested = false;
   Overview? _observation;
   Overview? get observation => _observation;
   DateTime? _lastRead;
@@ -37,6 +42,7 @@ class OverviewController extends ChangeNotifier {
     if (generation != _generation) return;
     _generation++;
     _busy = false;
+    _factoryName = null;
     _observation = null;
     _lastRead = null;
     _status = OverviewStatus.signInRequired;
@@ -47,6 +53,8 @@ class OverviewController extends ChangeNotifier {
     if (origin == _origin) return;
     _generation++;
     _origin = origin;
+    _factoryName = null;
+    _nameRequested = false;
     _observation = null;
     _lastRead = null;
     _busy = false;
@@ -54,14 +62,38 @@ class OverviewController extends ChangeNotifier {
     notifyListeners(); // The newly visible origin owns its initial read.
   }
 
+  Future<void> _readName(int generation) async {
+    try {
+      final name = await _client.factoryName(_origin);
+      if (generation != _generation || name == null) return;
+      _factoryName = name;
+      notifyListeners();
+    } on SignInRequired {
+      _requireSignIn(generation);
+    } on FactoryRateLimited {
+      if (generation != _generation) return;
+      _nameRequested = false; // Try on a visible refresh after shared backoff.
+      notifyListeners();
+    } on FactoryReadException {
+      // Optional identity: keep the origin alone, without affecting counts.
+    }
+  }
+
   Future<void> refresh() async {
     if (!canRefresh) return;
     final generation = _generation;
     _busy = true;
     if (_observation == null) _status = OverviewStatus.loading;
+    final read = _client.overview(_origin);
+    // Instance metadata is stable for the backend's lifetime. Request it
+    // once per selection, without making overview freshness wait for it.
+    if (!_nameRequested) {
+      _nameRequested = true;
+      unawaited(_readName(generation));
+    }
     notifyListeners();
     try {
-      final value = await _client.overview(_origin);
+      final value = await read;
       if (generation != _generation) return;
       _observation = value;
       _lastRead = _clock();
