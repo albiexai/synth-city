@@ -1307,6 +1307,8 @@ async def test_ci_share_measures_only_the_recorded_cohort_and_reports_its_covera
     measured = list(range(10, 24))
     unmeasured, timed_without_ci = 24, 25
     for issue in [*measured, timed_without_ci]:
+        offset = 240 if issue >= measured[7] else 0
+        dispatched_at = T0 + timedelta(seconds=offset)
         pr = 100 + issue
         item = GithubWorkItem(
             scope_id=scope_id, issue_number=issue, issue_title=f"Issue {issue}",
@@ -1315,16 +1317,23 @@ async def test_ci_share_measures_only_the_recorded_cohort_and_reports_its_covera
         db.add(item)
         await db.flush()
         nonce = f"fixture-2038-{issue}"
-        await _dispatch(db, item, launch.id, T0, current_nonce=nonce)
+        await _dispatch(db, item, launch.id, dispatched_at, current_nonce=nonce)
         if issue in measured:
             db.add(GithubRequiredCheckWatch(
                 work_item_id=item.id, dispatch_nonce=nonce, scope_revision=0, pr_number=pr, head_sha="a" * 40,
-                owner_slot_id=1, policy_digest=nonce, observed_at=T0, changed_at=T0,
+                owner_slot_id=1, policy_digest=nonce, observed_at=dispatched_at, changed_at=dispatched_at,
             ))
-            db.add(_ci_run(world, issue, pr=pr, queued=30, started=40, completed=60))
-        merged_at = T0 + timedelta(seconds=120)
+            db.add(_ci_run(world, issue, pr=pr, queued=offset + 30, started=offset + 40, completed=offset + 60))
+        merged_at = dispatched_at + timedelta(seconds=120)
         await _record_merge_fixture(db, item.id, observed_at=merged_at, fact_time=merged_at,
                                     artifact=f"o/a1/pull/{pr}", launch_attempt=audit.launch_attempt_key(item.id, launch.id))
+    marker_at = T0 + timedelta(seconds=180)
+    await audit.record_event(
+        db, event_kind="policy_change", source="agent_teams.update_github_scope", occurred_at=marker_at,
+        actor=OPERATOR, team_preset_id=world.team, scope_id=scope_id,
+        before_values={"max_approval_rounds": 3}, after_values={"max_approval_rounds": 2},
+        operation_id="fixture-2038-policy-marker", action_outcome="applied",
+    )
     await db.commit()
 
     async def build(issues):
@@ -1359,6 +1368,11 @@ async def test_ci_share_measures_only_the_recorded_cohort_and_reports_its_covera
     assert (sample.coverage, sample.sample_count, sample.unknown_count) == ("partial", 14, 2)
     assert sample.value == pytest.approx((14 * 30) / (14 * 120))
     assert "ci_time_not_measured_for_item" in sample.unknown_reasons
+    [marker] = missing_ci.flow.markers
+    assert (marker.before.items, marker.after.items) == (7, 8)
+    for side in (marker.ci_share.before, marker.ci_share.after):
+        assert (side.share, side.coverage) == (None, "unavailable")
+        assert "ci_time_not_measured_for_item" in side.unknown_reasons
 
     # A missing check identity for an otherwise substantial cohort cannot be hidden behind partial coverage.
     db.add(_ci_run(world, 30, pr=100 + measured[0], head="b" * 40))
