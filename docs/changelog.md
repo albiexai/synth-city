@@ -17,6 +17,7 @@ Albiex Synth City 4.4.3 is a short cleanup release. It finishes work left open b
 - **Campaign progress** means the same thing on every screen.
 - **Work** opens on the active campaign.
 - **Fewer runs need a Supervisor:** routing and merge dead ends are closed.
+- **Two client previews:** a terminal client (Go TUI) and a read-only Android app.
 
 The backend test baseline is about 7,500 cases. The planned cut to 5,600 was dropped (#1577).
 
@@ -25,6 +26,12 @@ The backend test baseline is about 7,500 cases. The planned cut to 5,600 was dro
 ### Added
 
 - **A "Pace at a glance" card on a finished campaign's Overview.** After the freeze, the team's Supervisor (or the Leader when there is no Supervisor) writes a short, numbered distillation of the campaign's pace with a structured tool. The controller checks every quoted figure against the frozen snapshot and refuses any submission whose numbers don't match. Only checked summaries are stored. The card is marked as judgement, names its author and shows its snapshot version (#1995).
+
+- **A terminal client (preview).** The Go TUI observes a controller's teams, work and Supervisor status from the terminal, including a team's Supervisor that runs outside tmux, and can watch an agent's pane read-only (#1919, #1954, #1966).
+
+- **An Android app (preview).** A read-only Android prototype shows a factory's Overview dashboard, Work and item details with GitHub links, Teams and Supervisor status, and campaign progress, in the Blue-Hour theme. Until sign-in lands in 4.5 it is meant for a disposable controller only (#1973, #1977, #1978, #1982, #1983, #1987, #1988, #1989, #1990).
+
+- **Groundwork for managed Supervisor runs.** The controller can own and observe a Supervisor run on the factory's own machine. It is not enabled in this release; launching managed Supervisors arrives with 4.6 (#1958).
 
 - **Work opens on the active campaign.** When the team has an active campaign, the Work view shows that campaign's items by default, with an explicit "All time" choice. Counts always name their scope. The work-items read accepts a `campaign_id` filter (#2020).
 
@@ -40,7 +47,7 @@ The backend test baseline is about 7,500 cases. The planned cut to 5,600 was dro
 
 - **One definition of campaign progress.** Issues closed without delivery, such as duplicates or not-planned issues, are left out of the campaign's scope and reported separately. The web Overview and the campaigns read now agree on "done of in scope" (#2019).
 
-- **The release script syncs the docs changelog and the pinned release-version test.** The release step is: add the version's changelog section, then run `bump-version.sh` (#1957).
+- **`bump-version.sh` syncs `docs/changelog.md`, and the release-version test reads the version from the newest `CHANGELOG.md` section** instead of a pinned value. The release step is: add the version's changelog section, then run `bump-version.sh` (#1957).
 
 - **Mobile-only and TUI-only pull requests skip the product test suites.** The Go TUI client has its own CI workflow (#1971).
 
@@ -52,15 +59,15 @@ The backend test baseline is about 7,500 cases. The planned cut to 5,600 was dro
 
 - **Amendment, recovery and handoff dead ends are closed:** a revision active when the first PR opens can be submitted; a base conflict after a settled accepted revision has a route at the amendment cap; and a new owner after a handoff can amend (#1379).
 
-- **An in-progress dispatch report must carry the current lease token,** so a stale or foreign lease is refused instead of silently accepted (#1910).
+- **An in-progress dispatch report that names a lease must name the item's current one.** A stale or foreign lease is refused and recorded, instead of silently accepted. A report without a lease still counts as activity (#1910).
 
 - **The retrospective's CI section reads end sizes and recent timings,** not only start sizes (#1952).
 
-- **The Work view shows deferred, split and waiting items like the other categories, and remembers its filters per tab,** including when the sidebar reopens the current page (#1937, #2014).
+- **The Work view shows deferred, split and waiting items like the other categories, and remembers its filters per tab,** including when the sidebar reopens the current page (#1937, #1938, #2014).
 
 - **The Overview keeps its seven status tiles in one row on desktop** (#2015).
 
-- **Dates and joined lists use one consistent format** (#1167).
+- **Dates and joined lists use one consistent format**, including backup dates. The Work and Repository pages show an item's title once, harness headings are no longer doubled, and the Codex CLI harness has its correct name (#1167).
 
 ## [4.4.2] - 2026-12-03
 
