@@ -2,21 +2,11 @@
 
 Where Albiex Synth City is heading, release by release. Plans change as we learn, and each release's milestone on GitHub is the source of truth for its exact contents. What has shipped is in the [changelog](CHANGELOG.md).
 
-## Now: 4.4.2 (released 2026-12-03)
+## Now: 4.4.3 (released 2026-12-05)
 
-A richer campaign retrospective (tabs, a CI section with test-suite growth, review rounds and their causes), a summary-first Overview, lower server load from many clients, and a backend test suite cut by a third. The Go TUI client and its read-only Supervisor screen are on `master`.
+A short cleanup release. The campaign retrospective is easier to read: the Details tab splits into Quality and Lessons, and a checked "Pace at a glance" summary appears on a finished campaign. Campaign progress means the same thing on every screen, and Work opens on the active campaign. Routing and merge dead ends that needed a Supervisor are closed. The Go TUI and a read-only Android app are available as previews. The backend test baseline is about 7,500 cases.
 
-## Next: 4.4.3, cleanup
-
-A short release that finishes what the earlier campaigns left open, so 4.5 can stay focused on sharing a factory.
-
-- **An easier retrospective to read:** the Details tab splits into Quality and Lessons, agents' replies render as Markdown and appear once (#1992), and the CI section reads end sizes too (#1952).
-- **Less supervision needed:** auto-merge no longer stalls on a pending optional check (#1955), and the remaining amendment, handoff and lease dead ends are closed.
-- **Work view fixes:** deferred, split and waiting items are shown like other categories, and filters survive navigation.
-- **Operations:** idle memory growth is fixed (#1576), the release script pins the version test and syncs the changelog (#1957), and mobile-only or TUI-only pull requests skip the product suites.
-- **A stable test baseline:** the backend suite stays at about 7,500 cases, down from about 11,200 before 4.4.2. The remaining cut to 5,600 was dropped (#1577).
-
-## Then: 4.5, a shared factory's foundation
+## Next: 4.5, a shared factory's foundation
 
 Today a factory serves one person: one shared key, no users. 4.5 starts making it a factory that a small group of developers can share, each running their own agent teams.
 
@@ -25,9 +15,10 @@ Today a factory serves one person: one shared key, no users. 4.5 starts making i
 - **Team Directors in the UI and TUI:** see every team, act on yours, and add another Director when you are away.
 - **Installation health** (#978): one place that says whether a factory is set up correctly.
 - **Merging accepted work after its budget is spent** (#1956), through a route that checks the evidence.
+- **Idle memory growth** (#1576): reproduced live in 4.4.3 at about 50 MB an hour under campaign load.
 - **A new harness: oh-my-pi (`omp`)** (#2021, #2022, #2023). Team members can run on omp, a fork of Pi, with exact session resume, Agent Mail, and a guarantee that an unattended member never stops on a question nobody answers.
 
-## After that: 4.6, teams of humans
+## Then: 4.6, teams of humans
 
 - **A team's own GitHub identity (optional),** through its own GitHub App installation, so its pull requests come from that identity.
 - **Supervisors as delegates of their user:** a Supervisor can act only on teams its human runs. A **factory Supervisor** handles factory matters and covers teams without a Supervisor of their own, so team Supervisors are truly optional and escalations always reach someone.
