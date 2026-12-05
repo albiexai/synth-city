@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.3] - 2026-12-05
+
+Albiex Synth City 4.4.3 is a short cleanup release. It finishes work left open by earlier campaigns, so that 4.5 can focus on sharing a factory.
+
+- **Campaign retrospectives** are easier to read and gain a pace summary.
+- **Campaign progress** means the same thing on every screen.
+- **Work** opens on the active campaign.
+- **Fewer runs need a Supervisor:** routing and merge dead ends are closed.
+
+The backend test baseline is about 7,500 cases. The planned cut to 5,600 was dropped (#1577).
+
+**Not in this release:** idle backend memory growth (#1576, reproduced live, planned for 4.5); further test-suite folds (#1694, #1710, moved to the Backlog).
+
+### Added
+
+- **A "Pace at a glance" card on a finished campaign's Overview.** After the freeze, the team's Supervisor (or the Leader when there is no Supervisor) writes a short, numbered distillation of the campaign's pace with a structured tool. The controller checks every quoted figure against the frozen snapshot and refuses any submission whose numbers don't match. Only checked summaries are stored. The card is marked as judgement, names its author and shows its snapshot version (#1995).
+
+- **Work opens on the active campaign.** When the team has an active campaign, the Work view shows that campaign's items by default, with an explicit "All time" choice. Counts always name their scope. The work-items read accepts a `campaign_id` filter (#2020).
+
 ### Changed
 
 - **The controller UI and documentation adopt the Blue-Hour Control Room and Transit Enamel theme**, replacing the legacy near-black and green palette with Blue-Hour navy dark surfaces, warm fog light surfaces, and Signal Orange interactive accents (#1974).
@@ -14,6 +33,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Healthy, running, active and completed states now use `--success` (AI Teal)** instead of sharing `--primary` with buttons, links and active navigation, reserving Signal Orange for user actions and armed Interactive terminals (#1974).
 
 - **Documentation typography uses self-hosted SIL OFL 1.1 fonts (`Newsreader`, `Hanken Grotesk`, `JetBrains Mono`)** bundled with their licence, removing the external Google Fonts request for private-network factories (#1974).
+
+- **The retrospective's Details tab is split into Quality (CI, Friction, Design reviews) and Lessons (agents' views, applied changes, unacted suggestions).** Agents' replies, lessons and suggestions render as Markdown. Each agent's views appear once, with replies frozen in the final snapshot marked, and long or older replies collapse. Old `?tab=details` links open Quality (#1992).
+
+- **One definition of campaign progress.** Issues closed without delivery, such as duplicates or not-planned issues, are left out of the campaign's scope and reported separately. The web Overview and the campaigns read now agree on "done of in scope" (#2019).
+
+- **The release script syncs the docs changelog and the pinned release-version test.** The release step is: add the version's changelog section, then run `bump-version.sh` (#1957).
+
+- **Mobile-only and TUI-only pull requests skip the product test suites.** The Go TUI client has its own CI workflow (#1971).
+
+### Fixed
+
+- **Dispatch routes an area's item to any free builder with that area,** not only the first one listed, so a second builder in an area is no longer idle while items queue (#1864).
+
+- **Auto-merge proceeds when only optional checks are unstable** and every required check is green (#1955).
+
+- **Amendment, recovery and handoff dead ends are closed:** a revision active when the first PR opens can be submitted; a base conflict after a settled accepted revision has a route at the amendment cap; and a new owner after a handoff can amend (#1379).
+
+- **An in-progress dispatch report must carry the current lease token,** so a stale or foreign lease is refused instead of silently accepted (#1910).
+
+- **The retrospective's CI section reads end sizes and recent timings,** not only start sizes (#1952).
+
+- **The Work view shows deferred, split and waiting items like the other categories, and remembers its filters per tab,** including when the sidebar reopens the current page (#1937, #2014).
+
+- **The Overview keeps its seven status tiles in one row on desktop** (#2015).
+
+- **Dates and joined lists use one consistent format** (#1167).
 
 ## [4.4.2] - 2026-12-03
 
