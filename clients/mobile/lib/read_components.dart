@@ -9,6 +9,9 @@ ButtonStyle _readActionStyle(BuildContext context) {
   final still = MediaQuery.disableAnimationsOf(context);
   return ButtonStyle(
     minimumSize: const WidgetStatePropertyAll(Size(48, 48)),
+    foregroundColor: WidgetStateProperty.resolveWith(
+      (states) => states.contains(WidgetState.disabled) ? null : primary,
+    ),
     side: WidgetStateProperty.resolveWith(
       (states) => states.contains(WidgetState.focused)
           ? BorderSide(color: primary, width: 2)

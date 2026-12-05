@@ -103,8 +103,8 @@ class _ShellState extends State<_Shell> {
                   16,
               title: Row(
                 children: [
-                  const CompactLogo(width: 112),
-                  const SizedBox(width: 12),
+                  const SquareMark(),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: FactoryIdentity(
                       origin: origin,
@@ -117,6 +117,7 @@ class _ShellState extends State<_Shell> {
               actions: [
                 ReadOverflow(
                   refreshKey: 'overview-refresh',
+                  promoteRefresh: true,
                   canRefresh:
                       VisibleRefresh.isCurrentOf(context) &&
                       controller.canRefresh &&
@@ -183,8 +184,6 @@ class _ShellState extends State<_Shell> {
   @override
   Widget build(BuildContext context) {
     final shellRoute = ModalRoute.of(context)!;
-    final roles = BlueHourRoles.of(context);
-    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
     return PopScope<Object?>(
       canPop: tab == 0,
       onPopInvokedWithResult: (popped, _) {
@@ -193,7 +192,6 @@ class _ShellState extends State<_Shell> {
       child: ShellActions(
         changeController: changeController,
         about: about,
-        overview: overview,
         child: Column(
           children: [
             Expanded(
@@ -209,35 +207,28 @@ class _ShellState extends State<_Shell> {
                 ),
               ),
             ),
-            NavigationBarTheme(
-              data: NavigationBarThemeData(
-                iconTheme: WidgetStateProperty.resolveWith(
-                  (states) => IconThemeData(
-                    color: states.contains(WidgetState.selected)
-                        ? roles.onAccent
-                        : muted,
+            Divider(
+              height: 1,
+              thickness: 1,
+              color: Theme.of(context).colorScheme.outlineVariant,
+            ),
+            NavigationBar(
+              selectedIndex: tab,
+              onDestinationSelected: select,
+              animationDuration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+              destinations: [
+                for (final (label, icon, selected) in destinations)
+                  NavigationDestination(
+                    key: ValueKey('nav-${label.toLowerCase()}'),
+                    label: label,
+                    enabled: !denied || label == 'Overview',
+                    icon: Icon(icon),
+                    selectedIcon: Icon(selected),
                   ),
-                ),
-              ),
-              child: NavigationBar(
-                selectedIndex: tab,
-                onDestinationSelected: select,
-                indicatorColor: roles.accent,
-                animationDuration: MediaQuery.disableAnimationsOf(context)
-                    ? Duration.zero
-                    : const Duration(milliseconds: 180),
-                labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-                destinations: [
-                  for (final (label, icon, selected) in destinations)
-                    NavigationDestination(
-                      key: ValueKey('nav-${label.toLowerCase()}'),
-                      label: label,
-                      enabled: !denied || label == 'Overview',
-                      icon: Icon(icon),
-                      selectedIcon: Icon(selected),
-                    ),
-                ],
-              ),
+              ],
             ),
           ],
         ),

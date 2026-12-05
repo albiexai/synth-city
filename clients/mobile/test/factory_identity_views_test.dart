@@ -98,7 +98,7 @@ void main() {
       expect(find.byKey(const ValueKey('tile-attention')), findsOneWidget);
       _expectIdentity(tester, toolbar, name);
       expect(
-        tester.getTopRight(_in(toolbar, find.byType(CompactLogo))).dx,
+        tester.getTopRight(_in(toolbar, find.byType(SquareMark))).dx,
         lessThan(tester.getTopLeft(_in(toolbar, find.text(_origin))).dx),
       );
       await chooseOverflow(tester, 'About');
@@ -122,19 +122,19 @@ void main() {
     await tester.pumpAndSettle();
     await tester.ensureVisible(_in(about, find.text(name)));
     await tester.pumpAndSettle();
-    void expectLongName(Finder root) {
+    void expectLongName(Finder root, {required bool inToolbar}) {
       _expectIdentity(tester, root, name);
       final label = _in(root, find.text(name));
       final title = tester.widget<Text>(label);
-      expect(title.maxLines, 1);
-      expect(title.overflow, TextOverflow.ellipsis);
+      expect(title.maxLines, inToolbar ? 1 : isNull);
+      if (inToolbar) expect(title.overflow, TextOverflow.ellipsis);
       expect(tester.getSemantics(label).label, contains(name));
       expect(tester.takeException(), isNull);
     }
 
-    expectLongName(about);
+    expectLongName(about, inToolbar: false);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
-    expectLongName(toolbar);
+    expectLongName(toolbar, inToolbar: true);
   });
 }

@@ -102,10 +102,11 @@ ThemeData _buildTheme(Brightness brightness) {
     surfaceTint: Colors.transparent,
   );
   final iconBrightness = dark ? Brightness.light : Brightness.dark;
-  final actionStyle = ButtonStyle(
+  final chromeStyle = ButtonStyle(
     foregroundColor: WidgetStateProperty.resolveWith(
-      (states) =>
-          states.contains(WidgetState.disabled) ? p.mutedForeground : p.primary,
+      (states) => states.contains(WidgetState.disabled)
+          ? p.mutedForeground
+          : p.foreground,
     ),
   );
   return ThemeData(
@@ -133,13 +134,23 @@ ThemeData _buildTheme(Brightness brightness) {
       ),
     ),
     listTileTheme: ListTileThemeData(
-      iconColor: p.primary,
+      iconColor: p.mutedForeground,
       selectedTileColor: p.accent,
       selectedColor: p.accentForeground,
     ),
-    iconButtonTheme: IconButtonThemeData(style: actionStyle),
-    outlinedButtonTheme: OutlinedButtonThemeData(style: actionStyle),
-    textButtonTheme: TextButtonThemeData(style: actionStyle),
+    navigationBarTheme: NavigationBarThemeData(
+      indicatorColor: p.accent,
+      iconTheme: WidgetStateProperty.resolveWith(
+        (states) => IconThemeData(
+          color: states.contains(WidgetState.selected)
+              ? p.accentForeground
+              : p.mutedForeground,
+        ),
+      ),
+    ),
+    iconButtonTheme: IconButtonThemeData(style: chromeStyle),
+    outlinedButtonTheme: OutlinedButtonThemeData(style: chromeStyle),
+    textButtonTheme: TextButtonThemeData(style: chromeStyle),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         disabledForegroundColor: p.mutedForeground,

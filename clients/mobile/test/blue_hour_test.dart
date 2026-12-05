@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
+import 'package:synth_mobile/read_components.dart';
 
 import '../tool/generate_blue_hour.dart' show cssColors;
 
@@ -117,12 +118,25 @@ void main() {
                 OutlinedButton(onPressed: () {}, child: const Text('Filter')),
                 const OutlinedButton(onPressed: null, child: Text('Load more')),
                 FilledButton(onPressed: () {}, child: const Text('Connect')),
+                ReadNotice(
+                  icon: Icons.cloud_off,
+                  title: 'Offline',
+                  message: 'No connection',
+                  action: 'Retry',
+                  onAction: () {},
+                ),
                 ListTile(
                   title: const Text('Selected team'),
                   trailing: const Icon(Icons.check),
                   selected: true,
                   onTap: () {},
                 ),
+              ],
+            ),
+            bottomNavigationBar: NavigationBar(
+              destinations: const [
+                NavigationDestination(icon: Icon(Icons.home), label: 'Overview'),
+                NavigationDestination(icon: Icon(Icons.group), label: 'Teams'),
               ],
             ),
           ),
@@ -138,11 +152,46 @@ void main() {
           .text
           .style!
           .color!;
-      Color icon(IconData glyph) =>
-          IconTheme.of(tester.element(find.byIcon(glyph))).color!;
-      expect(icon(Icons.refresh), c.primary);
+      Color icon(IconData glyph) => tester
+          .widget<RichText>(
+            find.descendant(
+              of: find.byIcon(glyph),
+              matching: find.byType(RichText),
+            ),
+          )
+          .text
+          .style!
+          .color!;
+      Color surface(Type component) => tester
+          .widget<Material>(
+            find.descendant(
+              of: find.byType(component),
+              matching: find.byType(Material),
+            ).first,
+          )
+          .color!;
+      final page = surface(Scaffold);
+      final card = surface(ReadNotice);
+      final appBar = surface(AppBar);
+      final bar = surface(NavigationBar);
+      final selected = tester
+          .widgetList<NavigationIndicator>(find.byType(NavigationIndicator))
+          .singleWhere((indicator) => indicator.animation.isCompleted)
+          .color!;
+      expect(selected, roles.accent);
+      expect(icon(Icons.home), roles.onAccent);
+      expect(icon(Icons.group), c.onSurfaceVariant);
+      _aa('Selected tab icon', icon(Icons.home), selected);
+      _aa('Inactive tab icon', icon(Icons.group), bar);
+      _aa('Selected tab label', label('Overview'), bar);
+      _aa('Inactive tab label', label('Teams'), bar);
+      expect(icon(Icons.refresh), c.onSurface);
       expect(icon(Icons.sync), c.onSurfaceVariant);
-      expect(label('Filter'), c.primary);
+      _aa('App bar chrome', icon(Icons.refresh), appBar);
+      expect(label('Filter'), c.onSurface);
+      _aa('Filter on page', label('Filter'), page);
+      expect(label('Retry'), c.primary);
+      _aa('Retry on card', label('Retry'), card);
       expect(label('Load more'), c.onSurfaceVariant);
       expect(label('Connect'), c.onPrimary);
       expect(label('Selected team'), roles.onAccent);

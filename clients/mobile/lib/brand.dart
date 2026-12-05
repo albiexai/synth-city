@@ -3,6 +3,20 @@ import 'package:flutter/material.dart';
 import 'app_version.g.dart';
 import 'read_components.dart';
 
+class SquareMark extends StatelessWidget {
+  const SquareMark({super.key, this.size = 32});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => Image.asset(
+    'assets/brand/synth_city_mark.png',
+    width: size,
+    height: size,
+    excludeFromSemantics: true,
+  );
+}
+
 class CompactLogo extends StatelessWidget {
   const CompactLogo({super.key, this.width = 168});
 
@@ -44,8 +58,8 @@ class FactoryIdentity extends StatelessWidget {
         if (name != null && name != url)
           Text(
             name!,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+            maxLines: inToolbar ? 1 : null,
+            overflow: inToolbar ? TextOverflow.ellipsis : null,
             style: theme.textTheme.titleLarge,
           ),
         Text(

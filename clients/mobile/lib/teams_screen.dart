@@ -433,6 +433,7 @@ Widget _memberList(
       final model = member.model ?? 'Unknown';
       final effort = member.effort ?? 'Unknown';
       final slotId = member.slotId;
+      final theme = Theme.of(context);
       return Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: ReadCard(
@@ -459,12 +460,18 @@ Widget _memberList(
                   const SizedBox(height: 8),
                   Row(
                     children: [
-                      const Icon(Icons.terminal_outlined, size: 20),
+                      Icon(
+                        Icons.terminal_outlined,
+                        size: 20,
+                        color: theme.colorScheme.primary,
+                      ),
                       const SizedBox(width: 8),
                       Flexible(
                         child: Text(
                           'Watch terminal',
-                          style: Theme.of(context).textTheme.labelLarge,
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            color: theme.colorScheme.primary,
+                          ),
                         ),
                       ),
                     ],

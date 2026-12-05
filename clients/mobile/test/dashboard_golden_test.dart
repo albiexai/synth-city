@@ -159,26 +159,33 @@ void main() {
   setUpAll(_loadSdkFonts);
 
   for (final mode in Brightness.values) {
-    for (final screen in [
-      'overview',
-      'work',
-      'item',
-      'picker',
-      'teams',
-      'supervisor',
-      'members',
-      'campaigns',
-      'about',
-      'loading',
-      'unavailable',
-      'sign_in',
+    for (final (screen, scale) in [
+      for (final screen in [
+        'overview',
+        'work',
+        'item',
+        'picker',
+        'teams',
+        'supervisor',
+        'members',
+        'campaigns',
+        'about',
+        'loading',
+        'unavailable',
+        'sign_in',
+      ]) (screen, 1.0),
+      for (final root in ['overview', 'work', 'teams', 'campaigns'])
+        (root, 2.0),
     ]) {
+      final scaleSuffix = scale == 1.0 ? '' : '_200pct';
       testWidgets(
-        '$screen at phone width in ${mode.name}',
+        '$screen at phone width, ${scale}x text in ${mode.name}',
         (t) async {
           t.view.devicePixelRatio = 1;
           t.view.physicalSize = const Size(390, 844);
           t.platformDispatcher.platformBrightnessTestValue = mode;
+          t.platformDispatcher.textScaleFactorTestValue = scale;
+          addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
           addTearDown(t.view.reset);
           addTearDown(t.platformDispatcher.clearPlatformBrightnessTestValue);
 
@@ -187,12 +194,15 @@ void main() {
           const warmup = SizedBox.shrink();
           await t.pumpWidget(warmup);
           final suffix = mode == Brightness.dark ? '-dark' : '';
-          await t.runAsync(
-            () => precacheImage(
-              AssetImage('assets/brand/albiex-logo-compact$suffix.png'),
-              t.element(find.byWidget(warmup)),
-            ),
-          );
+          final warmupContext = t.element(find.byWidget(warmup));
+          await t.runAsync(() async {
+            for (final asset in [
+              'assets/brand/synth_city_mark.png',
+              'assets/brand/albiex-logo-compact$suffix.png',
+            ]) {
+              await precacheImage(AssetImage(asset), warmupContext);
+            }
+          });
 
           const frame = ValueKey('golden-frame');
           await t.pumpWidget(
@@ -259,7 +269,7 @@ void main() {
           }
           await expectLater(
             find.byKey(frame),
-            matchesGoldenFile('goldens/${screen}_${mode.name}.png'),
+            matchesGoldenFile('goldens/${screen}_${mode.name}$scaleSuffix.png'),
           );
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),

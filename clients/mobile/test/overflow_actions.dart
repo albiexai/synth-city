@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Future<void> _openOverflow(WidgetTester t) async {
@@ -14,12 +15,27 @@ Future<void> chooseOverflow(WidgetTester t, String label) async {
   await t.pump(const Duration(milliseconds: 400));
 }
 
+Future<void> tapRefresh(WidgetTester t) async {
+  final direct = find.byKey(const ValueKey('overview-refresh')).hitTestable();
+  if (direct.evaluate().isEmpty) {
+    await chooseOverflow(t, 'Refresh');
+  } else {
+    await t.tap(direct);
+    await t.pump();
+  }
+}
+
 Future<void> refreshVisible(WidgetTester t) async {
-  await chooseOverflow(t, 'Refresh');
+  await tapRefresh(t);
   await t.pumpAndSettle();
 }
 
 Future<void> expectRefreshDisabled(WidgetTester t) async {
+  final direct = find.byKey(const ValueKey('overview-refresh')).hitTestable();
+  if (direct.evaluate().isNotEmpty) {
+    expect(t.widget<TextButton>(direct).enabled, isFalse);
+    return;
+  }
   await _openOverflow(t);
   final refresh = find.text('Refresh');
   await t.tap(refresh, warnIfMissed: false);
