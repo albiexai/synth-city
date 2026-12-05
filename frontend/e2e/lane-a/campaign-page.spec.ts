@@ -60,7 +60,7 @@ const open = async (page: import('@playwright/test').Page, width: number, theme:
 }
 const tabLink = (page: import('@playwright/test').Page, name: string) =>
   page.getByRole('navigation', { name: 'Campaign sections' }).getByRole('link', { name })
-const TAB_HEADING = { Overview: 'Size', Analysis: 'Where the time went', Details: 'Friction' } as const
+const TAB_HEADING = { Overview: 'Size', Analysis: 'Where the time went', Quality: 'Friction', Lessons: "Agents' views" } as const
 type CampaignTabName = keyof typeof TAB_HEADING
 const openTab = async (page: import('@playwright/test').Page, name: CampaignTabName) => {
   const link = tabLink(page, name)
@@ -112,7 +112,7 @@ test('@active the page shows the header, the five tiles and the top three bottle
   for (const name of ['Merged against scope', 'Item time, dispatch to merge', 'Cost so far (API-equivalent)', 'Hand merges', 'Waits on a decision']) {
     await expect(tiles.getByText(name)).toBeVisible()
   }
-  // #1571 part 5: each tab is a navigation. The bottlenecks are on Analysis, and the agents' views and CI are on Details.
+  // #1571 part 5: each tab is a navigation. The bottlenecks are on Analysis, the agents' views on Lessons and CI on Quality (#1992).
   await tabLink(page, 'Analysis').click()
   await expect(page).toHaveURL(/\?tab=analysis$/)
   const top = page.getByRole('region', { name: 'Top bottlenecks' })
@@ -120,12 +120,12 @@ test('@active the page shows the header, the five tiles and the top three bottle
   await expect(top.getByRole('article').first()).toContainText('Waiting for the Leader')
   await expect(top).toContainText('Also above the thresholds: Review: V1')
   await expect(page.getByRole('button', { name: /ask|finish/i })).toHaveCount(0)
-  await tabLink(page, 'Details').click()
-  await expect(page).toHaveURL(/\?tab=details$/)
+  await tabLink(page, 'Lessons').click()
+  await expect(page).toHaveURL(/\?tab=lessons$/)
   await expect(page.getByRole('region', { name: "Agents' views" })).toContainText('No asks are available to display.')
   await page.goBack()
   await expect(tabLink(page, 'Analysis')).toHaveAttribute('aria-current', 'page')
-  await tabLink(page, 'Details').click()
+  await tabLink(page, 'Quality').click()
   // #1571 part 4: the summary shows the flakiest check and links to the CI page; a required-check card links to its check there.
   await expect(page.getByRole('region', { name: 'CI' })).toContainText('Flakiest check')
   await page.getByRole('region', { name: 'CI' }).getByRole('link', { name: 'All CI checks ›' }).click()
@@ -219,7 +219,7 @@ for (const [width, theme, role] of [[1280, 'light', 'leader'], [1280, 'dark', 's
     await dialog.getByLabel('Your question (optional)').fill('Keep the original evidence.')
     await fits(page, dialog)
     await dialog.getByRole('button', { name: 'Send' }).click()
-    await tabLink(page, 'Details').click() // the answered ask is a card of the agents' views
+    await tabLink(page, 'Lessons').click() // the answered ask is a card of the agents' views
     const answered = page.getByRole('article', { name: `${to.label}'s view` })
     await expect(answered.getByText('Judgement')).toBeVisible()
     await expect(answered).toContainText('Batch the decision waits.')
@@ -244,7 +244,7 @@ for (const width of [1280, 390]) {
       await expect(headline.getByText('17', { exact: true })).toBeVisible()
       await page.getByRole('button', { name: 'Refresh' }).click()
       await expect(headline.getByText('41', { exact: true })).toBeVisible()
-      await tabLink(page, 'Details').click()
+      await tabLink(page, 'Lessons').click()
       await page.getByRole('link', { name: 'snapshot version 3' }).click()
       await expect(page).toHaveURL(/\/retrospectives\/41\?version=7$/)
       const pinned = page.getByRole('region', { name: 'Pinned campaign snapshot' })
@@ -394,7 +394,7 @@ test('@active a design finding blocks Finish until the Director accepts it with 
   await finish.click()
   await expect.poll(() => confirmation).toEqual({ confirm: 'FINISH', expected_open_issues: [['o/a1', 7], ['o/b2', 3]] })
   await page.getByRole('button', { name: 'Refresh' }).click()
-  await tabLink(page, 'Details').click()
+  await tabLink(page, 'Quality').click()
   const evidence = page.getByRole('region', { name: 'Design reviews' })
   await expect(evidence).toContainText('o/a1#9 · Differs')
   await expect(evidence).toContainText(reason)
@@ -670,8 +670,8 @@ for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [
 for (const [width, theme] of [[1440, 'light'], [1440, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
   test(`@active the page fits ${width} px in the ${theme} theme, with a long selector and a long actor name`, async ({ page }) => {
     await open(page, width, theme)
-    // #1571 part 5: each tab fits on its own.
-    for (const name of ['Overview', 'Analysis', 'Details'] as const) {
+    // #1571 part 5: each tab fits on its own; #1992: also Quality and Lessons, so no tab panel scrolls sideways at 390 px.
+    for (const name of ['Overview', 'Analysis', 'Quality', 'Lessons'] as const) {
       if (name !== 'Overview') await openTab(page, name)
       if (name === 'Analysis') await expect(page.getByRole('region', { name: 'Top bottlenecks' })).toBeVisible()
       const document_ = await page.evaluate(() => ({ s: document.documentElement.scrollWidth, c: document.documentElement.clientWidth }))
@@ -759,7 +759,7 @@ const withAsks = async (page: import('@playwright/test').Page, list: () => objec
 }
 
 test('@active the Director records a lesson from an answered ask, and the card shows it', async ({ page }) => {
-  await open(page, 1280, 'light', SNAPSHOT, 'details')
+  await open(page, 1280, 'light', SNAPSHOT, 'lessons')
   let list = [answered()]
   await withAsks(page, () => list)
   let sent: { body: unknown; key: string | null } | null = null
@@ -788,7 +788,7 @@ test('@active a frozen page lists the recorded lesson and offers no Record a les
     snapshot: { ...SNAPSHOT.snapshot, calculation_version: 'campaign-snapshot-v13', lessons: { changes: [], change_coverage: 'full',
       timing_coverage: 'full', timing_unknown_reasons: [], unacted_suggestions: [{ id: 2001, text: 'Split the e2e queue.' }], views: [] } } }
   // The key is entered on the live page: a frozen page offers no key entry. The next read is the frozen one.
-  await open(page, 1280, 'dark', SNAPSHOT, 'details')
+  await open(page, 1280, 'dark', SNAPSHOT, 'lessons')
   await enterDirectorKey(page)
   await page.route('**/api/v1/factory/campaigns/41/snapshot', route => route.fulfill({ json: FROZEN }))
   await withAsks(page, () => [answered()])
@@ -799,7 +799,7 @@ test('@active a frozen page lists the recorded lesson and offers no Record a les
 
 for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [390, 'dark']] as [number, Theme][]) {
   test(`@active the agents' views with Record a lesson, and its dialog, fit ${width} px in the ${theme} theme`, async ({ page }) => {
-    await open(page, width, theme, SNAPSHOT, 'details')
+    await open(page, width, theme, SNAPSHOT, 'lessons')
     await withAsks(page, () => [answered()])
     await page.route(LESSON, route => route.abort())
     await enterDirectorKey(page)
@@ -836,7 +836,7 @@ for (const [width, theme] of [[1280, 'light'], [1280, 'dark'], [390, 'light'], [
     await page.route('**/api/v1/agent-mail/team*', route => route.fulfill({ json: { members } }))
     await page.route('**/api/v1/agent-teams/presets/*/github-scopes*', route => route.fulfill({ json: { scopes: [] } }))
     await page.route('**/api/v1/agent-teams/presets/*', route => route.fulfill({ json: { id: 9, slots: [{ id: 3, role: 'verifier', enabled: true }, { id: 4, role: 'verifier', enabled: true }] } }))
-    await page.goto('/insights/retrospectives/41?tab=details')
+    await page.goto('/insights/retrospectives/41?tab=lessons')
     await enterDirectorKey(page)
     const again = page.getByRole('button', { name: `Ask ${LONG_VERIFIER} again`, exact: true })
     await expect(again).toBeVisible()
@@ -870,10 +870,10 @@ const tabTo = async (page: import('@playwright/test').Page, target: import('@pla
 }
 test('@active at 390 px the tab strip and the CI page work by keyboard with visible focus', async ({ page }) => {
   await open(page, 390, 'dark', WITH_CI)
-  await expectKeyboardReachable(page, page.getByRole('navigation', { name: 'Campaign sections' }), 3)
-  await tabTo(page, tabLink(page, 'Details'))
+  await expectKeyboardReachable(page, page.getByRole('navigation', { name: 'Campaign sections' }), 4)
+  await tabTo(page, tabLink(page, 'Quality'))
   await page.keyboard.press('Enter')
-  await expect(page).toHaveURL(/\?tab=details$/)
+  await expect(page).toHaveURL(/\?tab=quality$/)
   await tabTo(page, page.getByRole('region', { name: 'CI' }).getByRole('link', { name: 'All CI checks ›' }))
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\/insights\/retrospectives\/41\/ci$/)

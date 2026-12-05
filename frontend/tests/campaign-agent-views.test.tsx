@@ -39,6 +39,10 @@ const SUPERVISOR = ask(11, "supervisor:6", "Supervisor", "supervisor", {
   lesson: { id: 2001, text: "Raise the hand-merge quota.", created_at: "2026-11-28T14:30:00", snapshot_version_id: 7 } });
 const VERIFIER = ask(12, "member:3", "V1", "verifier", { status: "open", reply: null });
 
+const frozenPage = (views: unknown[]) => ({ ...live, source: "frozen", frozen_at: "2026-11-27T10:00:00",
+  snapshot: { ...snapshot, lessons: { changes: [], change_coverage: "full", timing_coverage: "full", timing_unknown_reasons: [], unacted_suggestions: [], views } },
+  campaign: { ...campaign, status: "finished", finished_at: "2026-11-27T09:00:00" } });
+
 type Handler = (path: string, query: URLSearchParams) => Response | undefined;
 function serve(asks: unknown = [LEADER, SUPERVISOR, VERIFIER], body: unknown = live, url = "/insights/retrospectives/41", over: Handler = () => undefined) {
   window.history.replaceState({}, "", url);
@@ -112,6 +116,14 @@ describe("the cards", () => { // invariant
       expect(leader).toHaveTextContent(text);
     }
     expect(leader.textContent!.indexOf("Finish lesson")).toBeLessThan(leader.textContent!.indexOf("Your question"));
+    // #1992: the newest ask shows; the earlier one is behind a toggle and stays in the DOM.
+    expect(within(leader).getByText("The queue was the limit.")).toBeVisible();
+    expect(within(leader).getByText("Forty.")).not.toBeVisible();
+    const toggle = within(leader).getByRole("button", { name: "Show 1 earlier ask" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(within(leader).getByText("Forty.")).toBeVisible();
+    expect(within(leader).getByRole("button", { name: "Hide 1 earlier ask" })).toHaveAttribute("aria-expanded", "true");
   });
 
   it("shows a request that the finish closed as closed, keeps a late reply, and offers no lesson for it", () => {
@@ -194,6 +206,39 @@ describe("the cards", () => { // invariant
     expect(leader).toHaveTextContent("<b>bold</b><img src=x onerror=alert(1)>");
     expect(leader.querySelector("b, img")).toBeNull();
   });
+
+  // #1992: a reply is Markdown. Raw HTML stays text (above), and a script link has no target.
+  it("renders a reply's Markdown: a heading, a list, a code block and a link", async () => {
+    const body = "## Findings\n\n- The queue\n- The reviews\n\n```python\nprint('rerun')\n```\n\nSee [the run](https://example.com/run) and [this](javascript:alert(1)).";
+    serve([ask(18, "member:1", "L1", "leader", { reply: { ...LEADER.reply, body } })]);
+    mount();
+    const leader = await card("Leader's view");
+    expect(within(leader).getByRole("heading", { name: "Findings" })).toBeInTheDocument();
+    expect(within(leader).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["The queue", "The reviews"]);
+    expect([...leader.querySelectorAll("code")].some((code) => code.textContent?.includes("print('rerun')"))).toBe(true);
+    expect(within(leader).getByRole("link", { name: "the run" })).toHaveAttribute("href", "https://example.com/run");
+    expect(within(leader).getByText("this").getAttribute("href") ?? "").not.toContain("javascript");
+    expect(leader).not.toHaveTextContent("## Findings");
+  });
+
+  it("caps a reply longer than twelve lines with Show more, keeping the full text in the page", () => {
+    const long = Array.from({ length: 20 }, (_, index) => `Line ${index + 1} of the view.`).join("\n");
+    const state = { error: null, refreshing: false, retrying: false, stopped: false, data: [
+      ask(40, "member:1", "L1", "leader", { reply: { ...LEADER.reply!, body: long } }),
+      ask(41, "supervisor:6", "Supervisor", "supervisor", { reply: { ...LEADER.reply!, body: "A short view." } }),
+    ] };
+    render(<MemoryRouter><AgentViews state={state} onRetry={() => undefined} wholeCampaign={false} /></MemoryRouter>);
+    const leader = screen.getByRole("article", { name: "Leader's view" });
+    const more = within(leader).getByRole("button", { name: "Show more" });
+    const text = document.getElementById(more.getAttribute("aria-controls")!)!;
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    expect(text).toHaveClass("max-h-72", "overflow-hidden");
+    expect(text).toHaveTextContent("Line 20 of the view."); // clipped, never removed
+    fireEvent.click(more);
+    expect(within(leader).getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+    expect(text).not.toHaveClass("max-h-72");
+    expect(within(screen.getByRole("article", { name: "Supervisor's view" })).queryByRole("button", { name: "Show more" })).toBeNull();
+  });
 });
 
 describe("the pinned snapshot route", () => { // invariant
@@ -251,16 +296,33 @@ describe("what is not known", () => { // invariant
 });
 
 describe("hosts", () => { // invariant
-  it("on a frozen campaign with a stored view that was not received and no listed asks, claims no agent was never asked", async () => {
-    const lessons = { changes: [], change_coverage: "full", timing_coverage: "full", timing_unknown_reasons: [], unacted_suggestions: [],
-      views: [{ request_id: 31, role: "leader", agent_label: "L1", status: "not_received", body: null }] };
-    const frozen = { ...live, source: "frozen", frozen_at: "2026-11-27T10:00:00", snapshot: { ...snapshot, lessons },
-      campaign: { ...campaign, status: "finished", finished_at: "2026-11-27T09:00:00" } };
-    serve([], frozen);
+  it("on a frozen campaign with a stored view that was not received and no listed asks, keeps its card and claims no agent was never asked", async () => {
+    serve([], frozenPage([{ request_id: 31, role: "leader", agent_label: "L1", status: "not_received", body: null }]));
     mount();
-    expect(await screen.findByRole("region", { name: "Lessons" })).toHaveTextContent("Not received");
-    expect(await section()).toHaveTextContent("No asks are available to display.");
+    expect(await screen.findByRole("region", { name: "Lessons" })).toHaveTextContent("0 of 1 finish views received before the freeze");
+    const view = await card("Leader's frozen view");
+    expect(view).toHaveTextContent("Not received");
+    expect(view).toHaveTextContent("Frozen in the final snapshot");
+    expect(await section()).not.toHaveTextContent("No asks are available to display.");
     expect(await section()).not.toHaveTextContent("No agent has been asked");
+  });
+
+  // #1992: the live list is the one list of the agents' views. The freeze's own copy marks the replies that it kept.
+  it("badges a finish reply that the freeze kept, never a view frozen as not received, and keeps a frozen view whose ask is not listed", async () => {
+    serve([{ ...LEADER, kind: "finish" }, { ...SUPERVISOR, kind: "finish" }], frozenPage([
+      { request_id: LEADER.id, role: "leader", agent_label: "L1", status: "received", body: "L1 says the queue was the limit." },
+      { request_id: SUPERVISOR.id, role: "supervisor", agent_label: "Supervisor", status: "not_received", body: null },
+      { request_id: 40, role: "verifier", agent_label: "V2", status: "received", body: "V2 says the reviews were late." },
+    ]));
+    mount();
+    expect(await card("Leader's view")).toHaveTextContent("Frozen in the final snapshot");
+    expect(await card("Supervisor's view")).not.toHaveTextContent("Frozen in the final snapshot");
+    const unlisted = await card("V2's frozen view");
+    expect(unlisted).toHaveTextContent("V2 says the reviews were late.");
+    expect(unlisted).toHaveTextContent("Frozen in the final snapshot");
+    expect(within(unlisted).queryByRole("button")).toBeNull();
+    expect(screen.getByRole("region", { name: "Lessons" })).toHaveTextContent("2 of 3 finish views received before the freeze");
+    expect(screen.getByRole("region", { name: "Lessons" })).not.toHaveTextContent("V2 says the reviews were late.");
   });
 
   it("says in a repository view that asks cover the whole campaign and leaves the cards unchanged, and does not say it for the whole campaign", async () => {

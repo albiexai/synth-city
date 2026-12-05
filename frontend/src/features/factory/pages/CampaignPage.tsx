@@ -168,14 +168,18 @@ function SnapshotSections({ snapshot, diagnosis, lessons, repositoryView = false
         <CampaignFlow snapshot={snapshot} teamId={teamId} />
         {!repositoryView && <CampaignRepositories rows={snapshot.repositories} labels={snapshot.actor_labels} />}
       </Panel>
-      <Panel name="details" show={tab}>
-        {lessons}
-        {!repositoryView && <CampaignDesignReviews reviews={snapshot.design_reviews} notes={snapshot.design_review_notes} />}
+      {/* #1992: what the checks and reviews recorded. */}
+      <Panel name="quality" show={tab}>
         <CampaignCI ci={snapshot.ci} detail={ciPage} />
         {/* A pinned snapshot has no page of its own: its recorded detail follows the summary, from the pinned snapshot. */}
         {!ciPage && snapshot.ci && <CampaignCIDetail ci={snapshot.ci} inline team={teamId ?? null} version={version ?? null} reviews={snapshot.reviews ?? null} />}
         <CampaignFriction friction={snapshot.friction} />
+        {!repositoryView && <CampaignDesignReviews reviews={snapshot.design_reviews} notes={snapshot.design_review_notes} />}
+      </Panel>
+      {/* #1992: what the team and the Director concluded (the one list of the agents' views), then what changed. */}
+      <Panel name="lessons" show={tab}>
         {asks}
+        {lessons}
       </Panel>
     </div>
   );
@@ -223,6 +227,8 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
     );
   }
   if (!data) return <p role="status" className="rounded border p-3 text-sm">Reading the campaign snapshot…</p>;
+  // The frozen lessons are campaign-wide: a frozen whole-campaign page shows them, a repository view does not.
+  const frozenLessons = data.source === "frozen" && data.scope?.kind !== "repository";
   // The Finish prompt and the finishing status, under the same campaign, repository and Director guards as before.
   const finishing = (
     <>
@@ -255,12 +261,13 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
         </p>
       ) : (
         <>
-          <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"} />
+          <CampaignTabs tab={tab} snapshot={data.snapshot} showsDiagnosis={data.source !== "frozen"}
+            asks={Array.isArray(around.asks?.state.data) ? (around.asks.state.data as CampaignAsk[]) : undefined} />
           <SnapshotSections tab={tab} atTop={finishing} snapshot={data.snapshot} repositoryView={data.scope?.kind === "repository"} teamId={data.campaign.team?.id} version={data.snapshot_version}
             asks={around.asks && <AgentViews {...around.asks} wholeCampaign={data.scope?.kind === "repository"} onAsk={around.ask && ((role, verifier) => around.ask?.open(role, undefined, verifier))} onLesson={around.lesson} supervisor={around.ask?.supervisor}
-            verifiers={around.ask?.verifiers} />}
+            verifiers={around.ask?.verifiers} frozen={frozenLessons ? data.snapshot.lessons?.views ?? [] : []} />}
             ciPage={`/insights/retrospectives/${data.campaign.id}/ci${data.scope?.kind === "repository" && data.scope.repository ? `?repository=${encodeURIComponent(data.scope.repository)}` : ""}`}
-            lessons={data.source === "frozen" && data.scope?.kind !== "repository" && <CampaignLessons lessons={data.snapshot.lessons} />}
+            lessons={frozenLessons && <CampaignLessons lessons={data.snapshot.lessons} listed={Boolean(around.asks)} />}
             diagnosis={data.source === "frozen" ? null
               : <Bottlenecks snapshot={data.snapshot} campaignId={data.campaign.id} teamId={data.campaign.team?.id ?? null}
                   repository={data.scope?.kind === "repository" ? data.scope.repository : null}
