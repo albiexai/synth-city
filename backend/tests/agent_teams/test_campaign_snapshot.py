@@ -202,11 +202,65 @@ async def test_a_campaign_without_a_recording_marker_is_unknown_not_zero(db, wor
 
 
 @pytest.mark.invariant
-async def test_a_departure_counts_as_deferred(db, world):
+@pytest.mark.parametrize("later_disposition", [
+    "deferred", "superseded", "merged", "merged_closed", "closed", "active", "other_selector", "before_return", "unreadable",
+    "unreadable_mixed", "after_cutoff_read", "same_item",
+])
+async def test_the_latest_departure_counts_once_per_issue(db, world, later_disposition):
     campaign = await _campaign(db, world)
     await _stopped(db, world.items[("a1", 1)], "deferred", T0 + timedelta(days=1), target_milestone="v4.5")
-    by_name = _measures(await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF, cached=False))
-    assert (by_name["deferred"].value, by_name["issues_in_scope"].value) == (1, 1)
+    original = await db.get(GithubWorkItem, world.items[("a1", 1)])
+    if later_disposition == "same_item":
+        original.created_at = T0 + timedelta(days=2)
+        returned = original
+    else:
+        original.milestone_replaced_at = T0 + timedelta(days=2)
+        await db.flush()
+        returned = GithubWorkItem(scope_id=world.scopes["a1"], issue_number=1, issue_title="Issue 1",
+                                  issue_url="https://x/a1/1", github_updated_at=T0 + timedelta(days=2),
+                                  created_at=T0 + timedelta(days=2))
+        db.add(returned)
+    await db.flush()
+    later = T0 + timedelta(days=3)
+    if later_disposition == "deferred":
+        await _stopped(db, returned.id, "deferred", later, target_milestone="v4.6")
+    elif later_disposition == "superseded":
+        await _stopped(db, returned.id, "superseded", later, superseding_pr_number=77)
+    elif later_disposition in {"merged", "merged_closed"}:
+        await _deliver(db, returned.id, later)
+    elif later_disposition == "closed":
+        await _close_undelivered(db, returned.id, later)
+    elif later_disposition == "unreadable_mixed":
+        await _stopped(db, world.items[("a2", 3)], "deferred", later, target_milestone="v4.6")
+    client = _client(broken={"a1"}) if later_disposition.startswith("unreadable") else _client()
+    if later_disposition == "other_selector":
+        client.labelled["a1"] = [issue for issue in client.labelled["a1"] if issue["number"] != 1]
+    elif later_disposition in {"merged_closed", "closed"}:
+        returned_issue = next(issue for issue in client.labelled["a1"] if issue["number"] == 1)
+        returned_issue["state"] = "closed"
+        if later_disposition == "closed":
+            returned_issue["state_reason"] = "not_planned"
+    cutoff = T0 + timedelta(hours=36) if later_disposition == "before_return" else AS_OF
+    observed = AS_OF + timedelta(days=1) if later_disposition == "after_cutoff_read" else cutoff
+    snapshot = await snapshots.build_snapshot(db, campaign, client, as_of=cutoff, observed_at=observed, cached=False)
+    by_name = _measures(snapshot)
+    deferred = by_name["deferred"]
+    if later_disposition in {"unreadable", "after_cutoff_read"}:
+        assert (deferred.value, deferred.sample_count, deferred.coverage, deferred.unknown_count) == (
+            None, 0, "unavailable", 1)
+        assert deferred.unknown_reasons == ["readmission_selector_unavailable"]
+    elif later_disposition == "unreadable_mixed":
+        assert (deferred.value, deferred.sample_count, deferred.coverage, deferred.unknown_count) == (1, 1, "partial", 1)
+        assert deferred.unknown_reasons == ["readmission_selector_unavailable"]
+    else:
+        expected = int(later_disposition in {"deferred", "other_selector", "before_return", "same_item"})
+        assert (deferred.value, deferred.sample_count, deferred.coverage) == (expected, expected, "full")
+    if later_disposition == "active":
+        assert (by_name["issues_in_scope"].value, by_name["merged"].value) == (2, 1)
+    if later_disposition in {"merged", "merged_closed"}:
+        assert (by_name["issues_in_scope"].value, by_name["merged"].value) == (2, 2)
+    if later_disposition == "closed":
+        assert (by_name["issues_in_scope"].value, by_name["closed_without_delivery"].value) == (1, 2)
 
 
 # The cache
@@ -1206,13 +1260,13 @@ async def test_ci_measures_work_for_two_apps_and_preserve_their_evidence(db, wor
     first = await snapshots.build_snapshot(db, campaign, _client(), as_of=AS_OF)
     rows = {(row.repository, row.app_slug, row.check_name): row for row in first.ci.required_checks}
     actions = rows["o/a1", "github-actions", "Compile"]
-    assert actions.median_seconds.value == 30 and actions.p85_seconds.value == 70
+    assert actions.median_seconds.value == 40 and actions.p85_seconds.value == 90
     assert actions.median_seconds.sample_count == 3 and actions.median_seconds.coverage == "full"
     assert actions.queue_seconds.value == 10 and actions.queue_seconds.sample_count == 3
     outcomes = {(row.repository, row.app_slug, row.check_name): row for row in first.ci.check_outcomes}
     actions_outcomes = outcomes["o/a1", "github-actions", "Compile"]
     assert (actions_outcomes.reruns.value, actions_outcomes.flaky_heads.value) == (1, 1)
-    assert first.ci.slowest_required_check == rows["o/a2", "buildbot", "Nightly suite"]
+    assert first.ci.slowest_required_check == actions
     assert len(rows) == 3 and outcomes["o/a1", "buildbot", "Compile"].reruns.value == 0
     buildbot = rows["o/a2", "buildbot", "Nightly suite"]
     assert buildbot.median_seconds.value == 32.5

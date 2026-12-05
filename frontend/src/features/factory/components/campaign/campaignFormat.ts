@@ -1,4 +1,5 @@
 import type { HealthBottleneckStage, SnapshotReviewStats, SnapshotReviews } from "@/types/factory";
+import { formatServerTime } from "@/lib/serverTime";
 import { actorText, type ActorLabels } from "../../actorNames";
 
 // #1663 part B: the campaign views format money, lists, stage labels, percentages and role names in one place.
@@ -13,6 +14,12 @@ export function formatUsd(value: number): string {
     USD.set(digits, format);
   }
   return format.format(value);
+}
+
+/** #2037: the one date-time format of the retrospective page: a medium date and the time to the minute. A span of seconds
+ * (a pause) asks for the seconds. */
+export function formatCampaignTime(value: string, { seconds = false }: { seconds?: boolean } = {}): string {
+  return formatServerTime(value, { dateStyle: "medium", ...(seconds ? { timeStyle: "medium" } : { timeStyle: "short" }) });
 }
 
 /** "a", "a and b", "a, b and c". */

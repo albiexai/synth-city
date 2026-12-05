@@ -29,7 +29,7 @@ import { CampaignTimeWent } from "../components/campaign/CampaignTimeWent";
 import { ReadStatus } from "../components/ReadStatus";
 import { RelativeTime } from "../components/RelativeTime";
 import { anchor } from "../components/styles";
-import { CAMPAIGN_STATUS, joinWithAnd } from "../components/campaign/campaignFormat";
+import { CAMPAIGN_STATUS, formatCampaignTime, joinWithAnd } from "../components/campaign/campaignFormat";
 import { reasonText } from "../components/campaign/campaignReasons";
 import { useObservation, type ReadState } from "../reads";
 import { useOperatorKeyStored } from "@/features/agent-teams/operatorAuth";
@@ -67,7 +67,7 @@ function Header({ data, onRefresh, picker, finish }: { data: CampaignPageRespons
           {snapshot && (
             <p className="text-sm text-muted-foreground">
               {data.source === "frozen" && data.frozen_at
-                ? <>Frozen {formatServerTime(data.frozen_at, { dateStyle: "medium" })} · counts as of {formatServerTime(snapshot.as_of)}</>
+                ? <>Frozen {formatServerTime(data.frozen_at, { dateStyle: "medium" })} · counts as of {formatCampaignTime(snapshot.as_of)}</>
                 : <>Snapshot <RelativeTime value={snapshot.as_of} /></>}
             </p>
           )}
@@ -123,7 +123,7 @@ function recordingNote(snapshot: CampaignSnapshot): string | null {
     if (entry.started_at && new Date(entry.started_at) > new Date(snapshot.as_of)) {
       missing.push({ name: measureName(entry.measure), why: "its recording began after this snapshot" });
     } else if (entry.started_at) {
-      const at = formatServerTime(entry.started_at, { dateStyle: "medium", timeStyle: "short" });
+      const at = formatCampaignTime(entry.started_at);
       began.set(at, [...(began.get(at) ?? []), measureName(entry.measure)]);
     } else {
       const why = entry.reason ? reasonText(entry.reason) : null;
@@ -259,7 +259,7 @@ export function CampaignView({ state, onRefresh, around = {} }: { state: ReadSta
       {notes}
       {state.error && (
         <p role="status" className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/60 p-3 text-sm">
-          <span><strong>Showing the snapshot of {data.snapshot ? formatServerTime(data.snapshot.as_of, { timeStyle: "short" }) : "an earlier read"}.</strong> The latest read failed.</span>
+          <span><strong>Showing the snapshot of {data.snapshot ? formatCampaignTime(data.snapshot.as_of) : "an earlier read"}.</strong> The latest read failed.</span>
           <Button variant="outline" size="sm" onClick={onRefresh}>Retry</Button>
         </p>
       )}
@@ -341,7 +341,7 @@ function PinnedCampaignPage({ campaignId, version }: { campaignId: string; versi
         {current && typeof current !== "string" && (
           <p className="text-sm text-muted-foreground wrap-anywhere">
             Snapshot version {current.snapshot_version} · Calculation version {current.calculation_version} · Counts as of{" "}
-            <time dateTime={current.cutoff}>{formatServerTime(current.cutoff)}</time>
+            <time dateTime={current.cutoff}>{formatCampaignTime(current.cutoff)}</time>
           </p>
         )}
       </header>

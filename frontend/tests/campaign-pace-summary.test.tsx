@@ -10,7 +10,7 @@ const result: PaceResult = {
   snapshot_version_id: 7, snapshot_version: 1, author_role: "leader", author_label: "L1",
   created_at: "2026-12-05T00:00:00Z", stale: true, findings: [{
     title: "Queue delay", reading: "Evidence was **partial**.",
-    figures: [{ path: "flow.queued.median_seconds", value: 542, unit: "seconds", coverage: "partial", sample_count: 5 }],
+    figures: [{ path: "flow.queued.median_seconds", value: 542, unit: "seconds", coverage: "partial", sample_count: 5, label: "Flow, queued: median" }],
     links: ["#campaign-flow", "#campaign-friction", "#campaign-ci", "#agents-views"],
   }],
 };
@@ -39,6 +39,9 @@ it.each(cases)("shows the applicable pace summary evidence and action ($text)", 
   if (action) expect(card.getByRole("button", { name: action })).toBeInTheDocument();
   if (data?.pace_summary) {
     expect(card.getByText("partial", { selector: "strong" })).toBeInTheDocument();
+    // #2037: the short label is shown; the catalog path stays in the tooltip and in the Figure paths disclosure.
+    expect(card.getByText("Flow, queued: median")).toHaveAttribute("title", "flow.queued.median_seconds");
+    expect(card.getByText("flow.queued.median_seconds", { selector: "code" })).toBeInTheDocument();
     expect(card.getByText("The summary covers the whole campaign, not the chosen repository.")).toBeInTheDocument();
     expect(card.getByRole("link", { name: "Pinned to snapshot version 1" })).toHaveAttribute("href", "/insights/retrospectives/41?version=7");
     expect(card.getByRole("link", { name: "Flow" })).toHaveAttribute("href", "/insights/retrospectives/41?version=7&tab=analysis#campaign-flow");

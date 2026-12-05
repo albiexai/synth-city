@@ -68,6 +68,13 @@ async def test_catalog_addresses_figures_by_key_and_uses_written_precision(db, t
     assert figures[UNAVAILABLE].coverage == "unavailable"
     assert figures[UNAVAILABLE].value is None
     assert "untrusted.arbitrary_id" not in figures
+    # #2037: the catalog labels the paths it builds. A path it did not build, also one under a supported root, keeps its path.
+    assert figures["item_time.bands[band=101-400].median_seconds"].label == "Item time, 101–400 lines: median"
+    assert figures[QUEUE].label == "Flow, queued: median"
+    stored = SimpleNamespace(snapshot_id=1, snapshot_version=1, author_role="leader", author_label="L1", answered_at=NOW,
+                             findings=[{"figures": [{"path": QUEUE}, {"path": "friction.future_metric.value"}]}])
+    shown = pace._summary(stored, None, pace._labels(figures))["findings"][0]["figures"]
+    assert [figure["label"] for figure in shown] == ["Flow, queued: median", "friction.future_metric.value"]
     good = _submission(_quote(), _quote(RATE, "60.0", "percent"))
     assert figure_failures(good.findings, figures) == []
     bad = _submission(_quote(QUEUE, "9.00"), _quote(RATE, "60.1", "percent"))
@@ -121,6 +128,7 @@ async def test_bad_figures_never_store_and_only_the_pinned_author_can_submit(db,
     good = _submission(_quote(), _quote(RATE, "60.0", "percent"))
     result = await pace.submit(db, request_id, good, actor_id=supervisor, now=NOW)
     assert result["findings"][0]["figures"][0]["coverage"] == "partial"
+    assert result["findings"][0]["figures"][0]["label"] == "Flow, queued: median"
     assert await pace.submit(db, request_id, good, actor_id=supervisor, now=NOW) == result
     await refused("campaign_summary_already_recorded", _submission(title="Different"))
 
@@ -198,7 +206,9 @@ async def test_freeze_delivery_retries_and_ask_again_keeps_pinned_history(db, te
     submission = _submission(_quote(path, 3, "count"))
     result = await pace.submit(db, root_id, submission, now=NOW, **author)
     assert result["snapshot_version"] == 1
-    assert (await pace.read(db, campaign_id))["pace_summary"]["stale"] is True
+    read = (await pace.read(db, campaign_id))["pace_summary"]
+    assert read["stale"] is True
+    assert read["findings"][0]["figures"][0]["label"] == "Flow, 2026-11-20: merges"  # #2037: also a read, not only the submit result
     assert (await pace.ask_again(db, campaign_id, now=NOW))["status"] == "open"
     old = await db.scalar(select(CampaignPaceRequest).where(CampaignPaceRequest.status == "open"))
     assert old.snapshot_version == 2
