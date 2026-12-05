@@ -631,7 +631,7 @@ def test_required_gates_keep_their_names_and_source_contract():
     assert backend["name"] == "Full backend regression tests"
     assert refs(backend) == ["${{ github.event.pull_request.head.sha || github.sha }}", workflow_sha]
     backend_commands = {s.get("name"): s for s in backend["steps"]}
-    assert backend_commands["Detect a docs-only change"]["run"] == "python3 .workflow-ci/scripts/ci/docs_only.py"
+    assert backend_commands["Detect a non-product-only change"]["run"] == "python3 .workflow-ci/scripts/ci/docs_only.py"
     assert backend_commands["Collect the full backend suite"]["working-directory"] == "candidate/backend"
     assert ".workflow-ci/scripts/ci/backend_shard_identities.py" in backend_commands[
         "Prove that the shards ran every test exactly once"

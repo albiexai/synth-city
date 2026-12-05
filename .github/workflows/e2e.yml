@@ -9,7 +9,7 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read  # the docs-only detector lists the changed files
+  pull-requests: read  # the change detector lists the changed files
 
 concurrency:
   group: e2e-${{ github.event.pull_request.number || github.ref }}
@@ -28,7 +28,7 @@ jobs:
           ref: ${{ github.workflow_sha }}
           sparse-checkout: scripts/ci
           persist-credentials: false
-      - name: Detect a docs-only change
+      - name: Detect a non-product-only change
         id: changes
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -124,7 +124,7 @@ jobs:
             frontend/e2e-logs/
           retention-days: 7
 
-  # Required check. It also succeeds when the detector confirms a docs-only change.
+  # Required check. It also succeeds when the detector confirms a non-product-only change.
   e2e:
     name: e2e
     needs: [e2e-scope, e2e-shards]
@@ -132,7 +132,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Require successful shards or a verified docs-only skip
+      - name: Require successful shards or a verified non-product-only skip
         env:
           SCOPE_RESULT: ${{ needs.e2e-scope.result }}
           RUN_SUITES: ${{ needs.e2e-scope.outputs.run_suites }}

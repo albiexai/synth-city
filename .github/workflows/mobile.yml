@@ -3,12 +3,14 @@ name: Mobile Overview
 on:
   pull_request:
     paths:
+      - '.github/workflows/mobile.yml'
       - 'clients/mobile/**'
       - 'frontend/src/index.css'
       - 'frontend/public/albiex-logo-compact.svg'
       - 'frontend/public/albiex-logo-compact-dark.svg'
   push:
     paths:
+      - '.github/workflows/mobile.yml'
       - 'clients/mobile/**'
       - 'frontend/src/index.css'
       - 'frontend/public/albiex-logo-compact.svg'
