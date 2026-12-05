@@ -31,7 +31,7 @@ class OmpProcess:
 
 def _process_tree(pane_pid: int, pane_start: str):
     """Walk only the controller's bound pane descendants, with lifetime fences."""
-    pending = [(pane_pid, pane_start, None, 0)]
+    pending: list[tuple[int, str, int | None, int]] = [(pane_pid, pane_start, None, 0)]
     visited: set[int] = set()
     while pending:
         if len(visited) >= _MAX_PROCESSES:

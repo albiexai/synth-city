@@ -296,9 +296,9 @@ def prepare_omp_launch(options: SpawnCommandOptions, command: list[str]) -> list
         bun = shutil.which("bun", path=cli_search_path())
         if not omp or not bun:
             raise ProviderLaunchError(f"oh-my-pi {OMP_VERSION} and Bun {OMP_BUN_VERSION} are required", OMP_RUNTIME_CODE)
-        path = os.pathsep.join((str(Path(bun).parent), str(Path(omp).parent), "/usr/bin", "/bin"))
+        launch_path = os.pathsep.join((str(Path(bun).parent), str(Path(omp).parent), "/usr/bin", "/bin"))
         env = {
-            "PATH": path, "HOME": str(home), "PI_CONFIG_DIR": ".omp", "PI_CODING_AGENT_DIR": str(agent),
+            "PATH": launch_path, "HOME": str(home), "PI_CONFIG_DIR": ".omp", "PI_CODING_AGENT_DIR": str(agent),
             "OMP_SKIP_SETUP": "1", "TERM": "xterm-256color", "LANG": "C.UTF-8",
         }
         for name in ("WSL_DISTRO_NAME", "WSL_INTEROP"):
