@@ -9995,18 +9995,20 @@ async def _dispatched(db, scope):
 
 
 @pytest.mark.parametrize(
-    ("busy_positions", "ambiguous_first", "free_after_queue", "expected_position"),
+    ("busy_positions", "ambiguous_first", "lost_position", "free_after_queue", "expected_position"),
     [
-        pytest.param((), False, None, 0, id="selects-first-free"),
-        pytest.param((0,), False, None, 1, id="first-busy"),
-        pytest.param((), True, None, 1, id="first-ambiguous"),
-        pytest.param((0, 1), False, 0, 0, id="both-busy-first-frees"),
-        pytest.param((0, 1), False, 1, 1, id="both-busy-second-frees"),
+        pytest.param((), False, None, None, 0, id="selects-first-free"),
+        pytest.param((0,), False, None, None, 1, id="first-busy"),
+        pytest.param((), True, None, None, 1, id="first-ambiguous"),
+        pytest.param((0, 1), False, None, 0, 0, id="both-busy-first-frees"),
+        pytest.param((0, 1), False, None, 1, 1, id="both-busy-second-frees"),
+        pytest.param((1,), False, 0, None, None, id="first-lost-session-second-busy"),
+        pytest.param((), True, 1, None, None, id="first-ambiguous-second-lost-session"),
     ],
 )
 @pytest.mark.asyncio
 async def test_shared_area_dispatch_chooses_first_available_slot(
-    db, monkeypatch, busy_positions, ambiguous_first, free_after_queue, expected_position,
+    db, monkeypatch, busy_positions, ambiguous_first, lost_position, free_after_queue, expected_position,
 ):
     preset, slots, scope = await _team(db)
     scope.max_concurrent_dispatched = 3
@@ -10019,23 +10021,43 @@ async def test_shared_area_dispatch_chooses_first_available_slot(
         busy_items[position] = busy
         db.add(busy)
 
+    panes = []
     if ambiguous_first:
         first = owners[0]
         await _seed_observed_panes(db, preset, first, [("%1", "w:0.1"), ("%2", "w:0.2")])
-        monkeypatch.setattr(
-            "app.services.agent_mail_service.discover_agent_sessions",
-            lambda: [
-                _pane(pane_id="%1", target="w:0.1", cwd=first.repo_path),
-                _pane(pane_id="%2", target="w:0.2", cwd=first.repo_path),
-            ],
-        )
+        panes = [
+            _pane(pane_id="%1", target="w:0.1", cwd=first.repo_path),
+            _pane(pane_id="%2", target="w:0.2", cwd=first.repo_path),
+        ]
+    if lost_position is not None:
+        lost_owner = owners[lost_position]
+        lost_owner.repo_path = "/tmp/r-lost"
+        await _seed_observed_panes(db, preset, lost_owner, [("%3", "w:0.3")])
+    monkeypatch.setattr("app.services.agent_mail_service.discover_agent_sessions", lambda: panes)
 
     item = _ranked_item(scope, 922, 1)
     db.add(item)
-    await db.commit()
     labels = {922: [scope.dispatch_label, "area:backend", "priority:1"]}
+    if lost_position is not None:
+        follower = _ranked_item(scope, 923, 2)
+        db.add(follower)
+        labels[923] = [scope.dispatch_label, "area:backend", "priority:2"]
+    await db.commit()
     launched = []
     await _poll(db, scope, [slots[0], *reversed(owners)], labels, launched)
+
+    if expected_position is None:
+        await db.refresh(item)
+        await db.refresh(follower)
+        assert launched == []
+        for waiting in (item, follower):
+            assert waiting.dispatch_status == "pending"
+            assert waiting.pending_reason == "queued_ambiguous_sessions"
+            assert waiting.dispatch_nonce is None
+            assert not await db.scalar(select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == waiting.id))
+        if not ambiguous_first:
+            assert item.status_note and "unverified" in item.status_note
+        return
 
     if free_after_queue is not None:
         await db.refresh(item)
