@@ -44,6 +44,7 @@ class Figure:
     unit: str
     coverage: str
     sample_count: int | None
+    label: str = ""
 
 
 def _object(value) -> dict:
@@ -89,7 +90,7 @@ class _Catalog:
             value = None
         elif not Decimal(str(value)).is_finite():
             value = None
-        self.figures[path] = Figure(value, unit, coverage, samples if type(samples) is int else None)
+        self.figures[path] = Figure(value, unit, coverage, samples if type(samples) is int else None, _label(path))
 
     def fields(self, path, row, fields, coverage="unknown", samples=None):
         coverage = row.get("coverage", coverage)
@@ -210,7 +211,8 @@ def _ci_figures(catalog, ci):
                                "partial" if timing.get("unknown") else "full", timing.get("n"))
 
 
-# #2037: the short label of a figure, from the same path grammar the catalog writes. A path that no rule knows is its own label.
+# #2037: the short label of a figure, from the path grammar the catalog writes. Only the catalog gives a label, to a path it built
+# (Figure.label). A path the catalog did not build has no label and keeps its path.
 _TOKEN = re.compile(r"\[[^\]]*\]|[^.\[]+")
 _ROOTS = {"flow", "item_time", "time_went", "bottlenecks", "reviews", "friction", "size", "ci"}
 _DROPPED = {"friction", "bottlenecks", "whole_campaign", "stages", "bands", "by_size", "days", "overall"}
@@ -232,8 +234,8 @@ def _selector(token: str) -> str:
     return ", ".join(_BANDS.get(value, _words(value)) if key == "band" else _words(value) for key, value in zip(pairs, values))
 
 
-def figure_label(path: str) -> str:
-    """A short human label such as "Waiting for dispatch (builder free): share"; the path itself when it is not known."""
+def _label(path: str) -> str:
+    """A short human label such as "Waiting for dispatch (builder free): share" for a path the catalog built."""
     tokens = _TOKEN.findall(path)
     if not tokens or tokens[0] not in _ROOTS or tokens[-1].startswith("["):
         return path

@@ -11,7 +11,7 @@ from app.services import campaign_finish_service as finish
 from app.services import campaign_pace_service as pace
 from app.services import campaign_snapshot_service as snapshots
 from app.services.agent_team_supervisor_service import supervisor_inbox
-from app.services.campaign_pace_catalog import Finding, Submission, figure_failures, figure_label, quotable_figures
+from app.services.campaign_pace_catalog import Finding, Submission, figure_failures, quotable_figures
 from tests.agent_teams.test_campaign_asks import OPERATOR, T0, db, fresh_cache, team, world
 from tests.agent_teams.test_campaign_record import FakeGithub
 
@@ -68,20 +68,17 @@ async def test_catalog_addresses_figures_by_key_and_uses_written_precision(db, t
     assert figures[UNAVAILABLE].coverage == "unavailable"
     assert figures[UNAVAILABLE].value is None
     assert "untrusted.arbitrary_id" not in figures
+    # #2037: the catalog labels the paths it builds. A path it did not build, also one under a supported root, keeps its path.
+    assert figures["item_time.bands[band=101-400].median_seconds"].label == "Item time, 101–400 lines: median"
+    assert figures[QUEUE].label == "Flow, queued: median"
+    stored = SimpleNamespace(snapshot_id=1, snapshot_version=1, author_role="leader", author_label="L1", answered_at=NOW,
+                             findings=[{"figures": [{"path": QUEUE}, {"path": "friction.future_metric.value"}]}])
+    shown = pace._summary(stored, None, pace._labels(figures))["findings"][0]["figures"]
+    assert [figure["label"] for figure in shown] == ["Flow, queued: median", "friction.future_metric.value"]
     good = _submission(_quote(), _quote(RATE, "60.0", "percent"))
     assert figure_failures(good.findings, figures) == []
     bad = _submission(_quote(QUEUE, "9.00"), _quote(RATE, "60.1", "percent"))
     assert [row["path"] for row in figure_failures(bad.findings, figures)] == [QUEUE, RATE]
-
-
-@pytest.mark.parametrize("path, label", [
-    ("bottlenecks.whole_campaign.stages[stage=dispatch_builder_free,actor=dispatch].share", "Waiting for dispatch (builder free): share"),
-    ("item_time.bands[band=0-100].median_seconds", "Item time, 0–100 lines: median"),
-    ("friction.hand_merges.value", "Hand merges"),
-    ("untrusted.arbitrary_id", "untrusted.arbitrary_id"),
-])
-async def test_figure_label_is_short_and_unknown_paths_keep_the_path(path, label):
-    assert figure_label(path) == label
 
 
 @pytest.mark.invariant
@@ -209,7 +206,9 @@ async def test_freeze_delivery_retries_and_ask_again_keeps_pinned_history(db, te
     submission = _submission(_quote(path, 3, "count"))
     result = await pace.submit(db, root_id, submission, now=NOW, **author)
     assert result["snapshot_version"] == 1
-    assert (await pace.read(db, campaign_id))["pace_summary"]["stale"] is True
+    read = (await pace.read(db, campaign_id))["pace_summary"]
+    assert read["stale"] is True
+    assert read["findings"][0]["figures"][0]["label"] == "Flow, 2026-11-20: merges"  # #2037: also a read, not only the submit result
     assert (await pace.ask_again(db, campaign_id, now=NOW))["status"] == "open"
     old = await db.scalar(select(CampaignPaceRequest).where(CampaignPaceRequest.status == "open"))
     assert old.snapshot_version == 2

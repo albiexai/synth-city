@@ -121,25 +121,34 @@ function Comparison({ label, side }: { label: string; side: SnapshotMarkerSide }
 type Marker = SnapshotFlow["markers"][number];
 const markerKey = ({ at, source, fields }: Marker) => `${at}-${source}-${fields.join()}`;
 const fieldName = (field: string) => `${field.charAt(0).toUpperCase()}${field.slice(1).replaceAll("_", " ")}`;
-// #2037: what an unset scope setting means, as the backend scope defaults set it (TeamGithubScope columns and
-// DEFAULT_* in schemas.py). A setting left out is a default, never "none". A free-text or optional setting has no default.
+// #2037: what an unset (null) setting means. A scope setting with a fixed default in the code reads as that value, marked as
+// the default: DEFAULT_PLAN_ESTIMATE_MINUTES, every continuable escalation reason (CONTINUABLE_ESCALATIONS) and
+// DEFAULT_HEAD_VERIFIER_ROLES in the backend. A team work setting, and the Supervisor grace, are unset when they inherit
+// the installation's configuration (app/config.py, which the environment can override) or a value worked out at the time.
+// The audit records the unset value and not what it was, so these read "unknown (not set)", never "none".
 const SCOPE_DEFAULTS: Record<string, SnapshotFieldValue> = {
-  max_plan_estimate_minutes: 60, max_item_effort_minutes: 120, merge_check_wait_minutes: 60,
-  effort_extension_cap_minutes: 30, effort_extension_cap_percent: 25, max_approval_rounds: 3,
-  max_concurrent_dispatched: 3, max_verification_retries: 2, max_auto_merges_per_day: 5, max_build_parallelism: 4,
-  initial_paths_required: false, continuation_enabled: false, max_continuation_revisions: 6,
-  max_continuation_failed_heads: 8, max_failed_heads_per_revision: 2, max_scope_paths: 32, max_scope_commands: 16,
-  max_scope_amendments: 3, max_scope_amendment_requests: 8, max_amendment_added_paths: 16, max_companion_paths: 32,
+  max_plan_estimate_minutes: 60,
+  continuation_allowed_reasons: [
+    "retry_count_exhausted", "plan_blocked", "owner_idle_timeout", "owner_offline", "leader_offline", "leader_ack_timeout",
+    "continuation_revision_exhausted", "amendment_budget_exhausted", "integration_update_conflict",
+  ],
   verifier_roles: ["verifier"],
 };
+const UNSET_UNKNOWN = new Set([
+  "mail_request_unanswered_seconds", "github_team_idle_timeout_seconds", "github_publish_summaries_enabled",
+  "github_owner_idle_timeout_seconds", "github_nudge_grace_seconds", "wake_followup_enabled", "wake_followup_delay_seconds",
+  "supervisor_grace_seconds",
+]);
 const text = (recorded: SnapshotFieldValue) => {
   if (recorded === null || (Array.isArray(recorded) && recorded.length === 0)) return "none";
   if (typeof recorded === "boolean") return recorded ? "on" : "off";
   return Array.isArray(recorded) ? recorded.join(", ") : String(recorded);
 };
-/** A recorded "before" of null on a setting with a default shows the effective value, marked: "60 (default)". */
-const value = (recorded: SnapshotFieldValue, field?: string) =>
-  recorded === null && field !== undefined && field in SCOPE_DEFAULTS ? `${text(SCOPE_DEFAULTS[field])} (default)` : text(recorded);
+const value = (recorded: SnapshotFieldValue, field?: string) => {
+  if (recorded !== null || field === undefined) return text(recorded);
+  if (field in SCOPE_DEFAULTS) return `${text(SCOPE_DEFAULTS[field])} (default)`;
+  return UNSET_UNKNOWN.has(field) ? "unknown (not set)" : text(recorded);
+};
 /** "Max concurrent dispatched: 4 → 3". A snapshot from before the values were carried names only the field. */
 const changeText = (field: string, change?: SnapshotFieldChange) =>
   change === undefined ? fieldName(field)

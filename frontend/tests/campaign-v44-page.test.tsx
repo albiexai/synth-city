@@ -90,13 +90,17 @@ describe("before and after each change (#1565 item 8)", () => {
   it("shows each change's recorded before and after values in plain words", async () => { // invariant
     open(page((snapshot) => {
       (snapshot.flow as Json).markers = [
-        marker("2026-11-26T01:32:31", { fields: ["max_concurrent_dispatched", "max_plan_estimate_minutes", "review_hold_label", "wake_followup_enabled"],
+        marker("2026-11-26T01:32:31", { fields: ["max_concurrent_dispatched", "max_plan_estimate_minutes", "continuation_allowed_reasons", "github_nudge_grace_seconds", "review_hold_label", "wake_followup_enabled"],
           changes: [
             { field: "max_concurrent_dispatched", before: 4, after: 3, recorded: true },
             { field: "review_hold_label", before: null, after: "hold", recorded: true },
             { field: "wake_followup_enabled", before: true, after: false, recorded: true },
             // #2037: an unset setting with a default shows the effective value; one without a default stays "none"
             { field: "max_plan_estimate_minutes", before: null, after: 240, recorded: true },
+            // an unset list with a fixed default reads as that list; a work setting that inherits the installation's
+            // configuration reads as unknown, because the audit does not record what it inherited
+            { field: "continuation_allowed_reasons", before: null, after: ["plan_blocked"], recorded: true },
+            { field: "github_nudge_grace_seconds", before: null, after: 300, recorded: true },
           ] }),
         marker("2026-11-26T11:10:39", { fields: ["build_command_hint"],
           changes: [{ field: "build_command_hint", before: null, after: null, recorded: false }] }),
@@ -106,6 +110,8 @@ describe("before and after each change (#1565 item 8)", () => {
     const changes = within((await region("Flow")).getByRole("list", { name: "Changes" })).getAllByRole("listitem");
     expect(changes[0]).toHaveTextContent("Max concurrent dispatched: 4 → 3");
     expect(changes[0]).toHaveTextContent("Max plan estimate minutes: 60 (default) → 240");
+    expect(changes[0]).toHaveTextContent(/Continuation allowed reasons: retry_count_exhausted, plan_blocked, .*integration_update_conflict \(default\) → plan_blocked/);
+    expect(changes[0]).toHaveTextContent("Github nudge grace seconds: unknown (not set) → 300");
     expect(changes[0]).toHaveTextContent("Review hold label: none → hold");
     expect(changes[0]).toHaveTextContent("Wake followup enabled: on → off");
     expect(changes[1]).toHaveTextContent("Build command hint: value not recorded");
