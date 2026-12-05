@@ -75,7 +75,8 @@ omp --config <member overlay.yml>
 run in the slot's working directory, in a tmux pane, with the member's `HOME` (no `--cwd` needed when the pane starts
 in the directory; see Q2 for why resume must be validated first). The member environment adds `OMP_SKIP_SETUP=1`,
 `OMP_AUTH_BROKER_URL`, `OMP_AUTH_BROKER_TOKEN` and `OMP_AUTH_BROKER_SNAPSHOT_TTL_MS=0` (Q7), and no provider key
-variables.
+variables. Real-provider launches are refused until the Q7 subscription-only gate holds; until then only the
+isolated stub provider launches.
 
 | Item | Finding | Class |
 |---|---|---|
@@ -288,35 +289,46 @@ Not observed with a login: nobody signed in. P8 started a broker with no logins.
   and writing it (`discover.ts:580-593`).
 - **The broker is not exclusive.** With a broker configured, the client store is hybrid: broker plus the local
   `<agentDir>/agent.db` (`discover.ts:631-641`; `hybrid-store.ts:1-11`). The lookup order is "runtime → config → OAuth →
-  login key → env → stored key" (`auth/cascade.ts:173, 291-360`). Env keys come from the process environment, then
-  `<cwd>/.env`, then `~/.env` (`env-api-key.ts:51`), for names such as `ANTHROPIC_API_KEY`, `ANTHROPIC_OAUTH_TOKEN`,
-  `OPENAI_API_KEY`, `GEMINI_API_KEY` and `OPENROUTER_API_KEY` (the catalog list, `listProvidersWithEnvKey()`).
-  `--api-key` and a `models.yml` `apiKey` rank above all of them. No setting turns env lookup off.
+  login key → env → stored key" (`auth/cascade.ts:173, 291-360`). `getEnvApiKey` "Checks Bun.env, then cwd/.env, then
+  ~/.env" (`env-api-key.ts:51-58`), so the **workspace's** `.env` is a credential source. Variable names come from each
+  catalog provider's `envVars` (some providers list several names, picked in order) and from registry `envKeys`, which
+  can be **computed resolvers** (Foundry, Vertex ADC and Bedrock probes) that read sources other than named variables
+  (`env-api-key.ts:25-45`). `listProvidersWithEnvKey()` returns provider ids, not variable names (`:74-79`).
+  `--api-key` and a `models.yml` `apiKey` rank above all of them. No setting turns env or `.env` lookup off.
+- **The broker keeps serving after launch.** Connected clients receive later credential generations through the
+  snapshot stream (`auth-broker/server.ts` `SnapshotStreamHub`, around `:645-650`), and the serializer keeps
+  `api_key` entries unchanged. A check made at launch therefore says nothing about what a running member receives later.
 
-**Decision: an OAuth-only broker, verified at every launch, and a stripped member boundary.**
-1. **Credential source.** One broker on the controller host, bound to loopback, run under the agent account with its
-   own config root, holding **only the Director's OAuth subscription logins**. The Director signs in with
-   `omp auth-broker login <provider>`. Nobody runs `migrate`, `import` of keys or `POST /v1/credential` with an
-   `api_key`.
-2. **Launch check (refuses on any failure).** Before each `omp-cli` launch, Synth City reads `GET /v1/snapshot` with
-   the broker token, keeps only `provider` and `credential.type` per entry, discards the rest without logging it, and
-   refuses the launch (block code) if any entry is `api_key`, if the slot's provider has no `oauth` entry, or if the
-   broker cannot be read. It also refuses when:
-   - the member's agent dir `agent.db` has any `auth_credentials` row (a type count, no values read);
-   - the member's `models.yml` sets `apiKey` for the selected provider, or the launch would pass `--api-key`;
-   - a provider env name from omp's catalog list is in the member environment.
-   Synth City builds the member environment from an allowlist, so those names are not passed; the check proves it.
-   `<cwd>/.env` and `~/.env` are also read by omp: the check refuses when `~/.env` defines a catalog name, and #2022
-   documents that a workspace `.env` with a provider key would override the broker.
-3. **Member boundary.** A member receives the broker URL and bearer token (launch secrets, like the other
-   harnesses'), and through the snapshot the OAuth **access tokens** and account metadata of the broker's logins, never
-   a refresh token or a static key (step 2 guarantees none is served). The member environment sets
-   `OMP_AUTH_BROKER_SNAPSHOT_TTL_MS=0`, so no snapshot is cached on disk. Any process holding the bearer token can read
-   the same snapshot, so the token is treated like a credential: never in argv, logs or published artifacts.
+**Decision: the subscription-only boundary is an implementation gate, and real-provider launches stay disabled until
+it holds.** omp 19.4.4 cannot keep a member subscription-only by itself, and a check at launch cannot guarantee it for
+a session's lifetime. So:
+
+1. **Gate (owned by #2022).** `omp-cli` launches a member against a real provider only when both of these hold for
+   the member's **whole session**. Until then #2022 ships the provider with real-provider launches refused (a block
+   code); only the isolated stub provider can launch, and the capability matrix says so.
+   - **(a) OAuth-only delivery.** Nothing the member can reach serves an `api_key` credential at any time. omp has no
+     such rule, so this needs either an upstream omp option or a Synth City component in front of the broker that
+     passes only `oauth` entries on every snapshot, stream frame and refresh reply, with tests for each path. Choosing
+     and building that component is #2022's decision, under its own plan.
+   - **(b) No static-key source.** Every credential source omp enables for the member passes a value-free exclusion
+     check (names and types only, never values): the process environment, `<cwd>/.env` in the workspace, `~/.env`, the
+     member's `models.yml`, its `agent.db` (`auth_credentials` type count) and the `--api-key` flag. The name set is the
+     **union of every catalog provider's `envVars` and every registry `envKeys` name**, multi-name providers included,
+     not `listProvidersWithEnvKey()`. Providers whose env fallback is a computed resolver (Foundry, Vertex ADC, Bedrock)
+     are refused, because a name check cannot cover them. Because the workspace `.env` can change during a session,
+     (b) also needs either proof from source that omp reads it only at startup, or a re-check before each model call;
+     until one exists, (b) is not met.
+2. **Launch check (necessary, not sufficient).** When the gate is met, every launch still reads the broker snapshot's
+   `provider` and `credential.type` only, discards the rest without logging it, runs the (b) check, and refuses on any
+   `api_key` entry, a missing `oauth` entry for the slot's provider, an unreadable broker, or any (b) failure. This
+   check alone does **not** establish the boundary.
+3. **Member boundary when the gate holds.** A member receives the broker URL and bearer token (launch secrets, never
+   in argv, logs or published artifacts) and, through the filtered broker, OAuth **access tokens** and account metadata,
+   never refresh tokens. The member environment sets `OMP_AUTH_BROKER_SNAPSHOT_TTL_MS=0`, so no snapshot is cached on
+   disk. Any process holding the bearer token can read the same snapshot.
 4. **Separate gate.** Whether each provider's subscription terms permit use from omp was **not reviewed** here (compare
    the Antigravity terms in [2026-11-15-antigravity-cli-harness-design.md](2026-11-15-antigravity-cli-harness-design.md)).
-   Until the Director records that decision, #2022 builds and tests against the isolated stub only and launches no
-   real-provider member.
+   That Director decision is independent of the gate above: both must be met before any real-provider omp member.
 
 ## Q8: what to share with Pi
 
@@ -407,4 +419,5 @@ extract it, and read `package/src/<file>` at the cited line (for example `sed -n
 | Title signal read by the product (Q6 #2022 check) | #2022 |
 | Process classification and ownership negative controls (Q3) | #2022 |
 | Other installers' argv; the cause of the extra model requests | #2022 |
-| Broker credential-type launch check and member credential boundary (Q7) against a broker holding a real login | #2022, after the Director's terms decision |
+| Subscription-only boundary gate (Q7 (a) OAuth-only delivery for the session, (b) value-free exclusion of every credential source); real-provider launches refused until it holds | #2022 |
+| Launch check and member boundary (Q7) against a broker holding a real login | #2022, after the gate and the Director's terms decision |
