@@ -1,9 +1,13 @@
 import { scopedVersionBadge } from "../../features/harnesses/versionLine";
+import { harnesses as shortNames } from "../../features/factory/filterHelpers";
 
 type HarnessStatus = {
-  display_name: string; installed: boolean; version?: string | null; unavailable_reason?: string | null;
+  id?: string; display_name: string; installed: boolean; version?: string | null; unavailable_reason?: string | null;
   version_user?: string | null; version_source?: string | null; version_unknown_reason?: string | null;
 };
+
+// The provider list names Codex "Codex CLI"; its API display name is the shorter "Codex".
+const nameOf = (harness: HarnessStatus) => (harness.id === "codex-cli" ? shortNames["codex-cli"] : harness.display_name);
 
 /** One header badge for every harness, so the header keeps one row as harnesses are added. */
 export function harnessSummary(harnesses: HarnessStatus[], selected?: Pick<HarnessStatus, "installed"> | null) {
@@ -19,12 +23,12 @@ export function harnessSummary(harnesses: HarnessStatus[], selected?: Pick<Harne
         if (scoped) {
           const named = harness.version ? `${scoped} (${harness.version_user})` : scoped;
           return harness.installed
-            ? `${harness.display_name} ${named}`
-            : `${harness.display_name} ${named}; controller binary missing${harness.unavailable_reason ? `: ${harness.unavailable_reason}` : ""}`;
+            ? `${nameOf(harness)} ${named}`
+            : `${nameOf(harness)} ${named}; controller binary missing${harness.unavailable_reason ? `: ${harness.unavailable_reason}` : ""}`;
         }
         return harness.installed
-          ? `${harness.display_name} ${harness.version ? `v${harness.version}` : "installed"}`
-          : `${harness.display_name} missing${harness.unavailable_reason ? `: ${harness.unavailable_reason}` : ""}`;
+          ? `${nameOf(harness)} ${harness.version ? `v${harness.version}` : "installed"}`
+          : `${nameOf(harness)} missing${harness.unavailable_reason ? `: ${harness.unavailable_reason}` : ""}`;
       }),
     ].join("\n"),
   };
