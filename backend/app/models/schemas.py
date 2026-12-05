@@ -2583,6 +2583,8 @@ class AgentMailInstallStatus(BaseModel):
     pi_cli_available: bool = False
     pi_mail_ready: bool = False
     pi_mail_reason: Optional[str] = None
+    omp_mail_ready: bool = False
+    omp_mail_reason: Optional[str] = None
     claude_code_hooks: List[str]
     claude_code_hooks_missing: List[str]
     claude_code_prompt_block_installed: bool = False

@@ -1,4 +1,4 @@
-"""Pinned oh-my-pi adapter for the isolated pre-Mail runtime."""
+"""Pinned oh-my-pi adapter for the isolated stub runtime."""
 from __future__ import annotations
 
 import hashlib
@@ -6,16 +6,16 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from app.services.providers.base import AgentProvider, ProviderLaunchError, SpawnCommandOptions, cli_search_path
+from app.services.providers.base import AgentProvider, ProviderLaunchError, SpawnCommandOptions
 from app.services.providers.launch_contract import OMP_THINKING_LEVELS, PROVIDER_OMP_CLI as OMP_PROVIDER
 
 OMP_VERSION = "19.4.4"
@@ -29,7 +29,10 @@ OMP_SESSION_CODE = "omp_session_invalid"
 _STUB_PORT = 18781
 _MAX_HEADER_LINE_BYTES = 16384
 _SESSION_FILE = re.compile(r".+_([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl")
-_VALUE_OPTIONS = {"--config", "--model", "--thinking", "--approval-mode", "--session-dir", "--session-id", "--resume"}
+_VALUE_OPTIONS = {
+    "--config", "--model", "--thinking", "--approval-mode", "--session-dir", "--session-id", "--resume",
+    "--trusted-extension",
+}
 _SWITCH_OPTIONS = {"--no-extensions", "--no-skills", "--no-title"}
 _OVERLAY = {
     "ask": {"enabled": False},
@@ -50,6 +53,10 @@ _STUB_MODELS_CONFIG = {
         "models": [{"id": "stub", "reasoning": False, "contextWindow": 32000, "maxTokens": 1024}],
     }},
 }
+
+
+def omp_trusted_extension() -> Path:
+    return Path(__file__).resolve().parents[4] / "integrations" / "pi-agent-mail" / "omp-entry.ts"
 
 
 def new_omp_session_id() -> str:
@@ -210,6 +217,7 @@ class OmpMemberArgv:
     session_dir: Path
     selector: str
     resumed: bool
+    trusted_mail: bool
 
 
 def omp_member_argv(argv: list[str] | None) -> OmpMemberArgv | None:
@@ -246,12 +254,16 @@ def omp_member_argv(argv: list[str] | None) -> OmpMemberArgv | None:
         index += 1
     path = Path(parsed.get("--session-dir", ""))
     plain, resumed = parsed.get("--session-id"), parsed.get("--resume")
-    if not path.is_absolute() or bool(plain) == bool(resumed):
+    if (
+        not path.is_absolute() or bool(plain) == bool(resumed)
+        or parsed.get("--trusted-extension") not in (None, str(omp_trusted_extension()))
+    ):
         return None
+    trusted_mail = "--trusted-extension" in parsed
     if plain and omp_session_id(plain) is not None:
-        return OmpMemberArgv(path, plain, False)
+        return OmpMemberArgv(path, plain, False, trusted_mail)
     if resumed and Path(resumed).is_absolute() and _SESSION_FILE.fullmatch(Path(resumed).name):
-        return OmpMemberArgv(path, resumed, True)
+        return OmpMemberArgv(path, resumed, True, trusted_mail)
     return None
 
 
@@ -280,47 +292,56 @@ def _private_directory(path: Path) -> None:
     _check_private_directory(path)
 
 
-def prepare_omp_launch(options: SpawnCommandOptions, command: list[str]) -> list[str]:
+def prepare_omp_launch(
+    options: SpawnCommandOptions, command: list[str], *, team_preset_id: str | None = None,
+) -> list[str]:
     """Prepare fixed test inputs and discard the inherited tmux environment before exec."""
+    from app.services.agent_mail_install_service import shim_path, synth_city_base_url
+    from app.services.omp_mail_readiness import omp_mail_runtime
+
+    root = isolated_omp_root()
     sessions = omp_session_directory(options.directory, options.omp_slot_id)
     private = sessions.parent
-    home, agent = private / "home", private / "agent"
+    home, agent, runtime = private / "home", private / "agent", private / "runtime"
+    if (options.omp_slot_id is None) != (team_preset_id is None) or (
+        team_preset_id is not None and not re.fullmatch(r"[1-9][0-9]{0,9}", team_preset_id)
+    ):
+        raise _isolation_error()
     try:
-        for path in (private.parent, private, home, agent, sessions):
+        for path in (private.parent, private, home, agent, sessions, runtime):
             _private_directory(path)
         # Bun and omp can independently read workspace dotenv files. The stub accepts no key.
         if any((Path(options.directory) / name).exists() or (Path(options.directory) / name).is_symlink()
                for name in (".env", ".env.local", ".env.development", ".env.production", ".env.test")):
             raise _isolation_error()
-        _write_private_config(private / "overlay.yml", _OVERLAY)
-        _write_private_config(agent / "models.yml", _STUB_MODELS_CONFIG)
-        omp = shutil.which("omp", path=cli_search_path())
-        bun = shutil.which("bun", path=cli_search_path())
-        if not omp or not bun:
-            raise ProviderLaunchError(f"oh-my-pi {OMP_VERSION} and Bun {OMP_BUN_VERSION} are required", OMP_RUNTIME_CODE)
-        launch_path = os.pathsep.join((str(Path(bun).parent), str(Path(omp).parent), "/usr/bin", "/bin"))
-        env = {
-            "PATH": launch_path, "HOME": str(home), "PI_CONFIG_DIR": ".omp", "PI_CODING_AGENT_DIR": str(agent),
-            "OMP_SKIP_SETUP": "1", "TERM": "xterm-256color", "LANG": "C.UTF-8",
-        }
-        for name in ("WSL_DISTRO_NAME", "WSL_INTEROP"):
-            if name in os.environ:
-                env[name] = os.environ[name]
-        for executable, expected in ((bun, OMP_BUN_VERSION), (omp, f"omp/{OMP_VERSION}")):
-            completed = subprocess.run([executable, "--version"], env=env, check=False,
-                                       cwd=private, capture_output=True, text=True, timeout=5)
-            if completed.returncode != 0 or completed.stdout.strip() != expected:
-                raise ProviderLaunchError(f"oh-my-pi {OMP_VERSION} and Bun {OMP_BUN_VERSION} are required", OMP_RUNTIME_CODE)
         # Revalidate after materializing the directories and before handing anything to tmux.
         member = omp_member_argv(command)
-        if member is None or member.session_dir != sessions:
+        if member is None or member.session_dir != sessions or not member.trusted_mail:
             raise _session_error()
         if member.resumed:
             resolve_omp_session(options.directory, sessions, member.selector)
         elif _session_candidates(sessions, member.selector):
             raise _session_error()
-        return ["/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()),
-                "/bin/sh", "-c", 'umask 077; exec "$@"', "omp-launch", omp, *command[1:]]
+        omp, bun = omp_mail_runtime(fresh=True)
+        _write_private_config(private / "overlay.yml", _OVERLAY)
+        _write_private_config(agent / "models.yml", _STUB_MODELS_CONFIG)
+        path = os.pathsep.join((str(Path(bun).parent), str(Path(omp).parent), "/usr/bin", "/bin"))
+        env = {
+            "PATH": path, "HOME": str(home), "PI_CONFIG_DIR": ".omp", "PI_CODING_AGENT_DIR": str(agent),
+            "OMP_SKIP_SETUP": "1", "TERM": "xterm-256color", "LANG": "C.UTF-8", "XDG_RUNTIME_DIR": str(runtime),
+            "SYNTH_CITY_MAIL_OPT_IN": "1", "SYNTH_CITY_MAIL_PYTHON": str(Path(sys.executable).absolute()),
+            "SYNTH_CITY_MAIL_SHIM": shim_path(), "SYNTH_CITY_URL": synth_city_base_url(),
+            "SYNTH_CITY_OMP_TMUX_SOCKET": str(root / "t" / "s"),
+        }
+        if team_preset_id is not None:
+            env["SYNTH_CITY_TEAM_PRESET_ID"] = team_preset_id
+            env["SYNTH_CITY_TEAM_SLOT_ID"] = str(options.omp_slot_id)
+        for name in ("WSL_DISTRO_NAME", "WSL_INTEROP"):
+            if name in os.environ:
+                env[name] = os.environ[name]
+        # Expand only the tmux-provided pane ID before clearing the environment.
+        return ["/bin/sh", "-c", 'umask 077; exec /usr/bin/env -i "TMUX_PANE=$TMUX_PANE" "$@"',
+                "omp-launch", *(f"{key}={value}" for key, value in env.items()), omp, *command[1:]]
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ProviderLaunchError("Cannot prepare the pinned oh-my-pi runtime", OMP_RUNTIME_CODE) from exc
 
@@ -361,7 +382,7 @@ class OmpCliProvider(AgentProvider):
         if options.prompt and options.prompt.startswith("@"):
             raise ProviderLaunchError("oh-my-pi requires a literal prompt", "omp_literal_prompt_required")
         command = ["omp", "--config", str(sessions.parent / "overlay.yml"), "--no-extensions", "--no-skills",
-                   "--no-title", "--model", OMP_STUB_MODEL]
+                   "--trusted-extension", str(omp_trusted_extension()), "--no-title", "--model", OMP_STUB_MODEL]
         if options.reasoning_effort:
             if options.reasoning_effort not in OMP_THINKING_LEVELS:
                 raise ProviderLaunchError("Invalid oh-my-pi thinking level", "invalid_reasoning_effort")

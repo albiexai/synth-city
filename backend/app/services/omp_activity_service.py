@@ -1,12 +1,16 @@
-"""Read the pinned oh-my-pi pane title under current process and session identity."""
+"""Read pinned oh-my-pi activity under the current process and session identity."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 from app.services.providers.base import ProviderLaunchError, cli_search_path
 from app.services.providers.omp_cli import (
@@ -19,6 +23,14 @@ _PROC = Path("/proc")
 _MAX_PROCESSES = 64
 _MAX_DEPTH = 6
 _MAX_PROC_INPUT = 4096
+_MAX_MARKER_BYTES = 16384
+_MARKER_EVENTS = {
+    ("working", "agent_start"): {"native_turn_started"},
+    ("working", "native_progress"): {"native_progress"},
+    ("idle", "session_stop"): {"native_turn_completed", "native_turn_interrupted"},
+    ("idle", "agent_end"): {"native_turn_completed", "native_turn_interrupted"},
+    ("idle", "tool_approval_requested"): {"native_input_requested"},
+}
 _TITLE = re.compile(r"π ([>!:\u2801-\u28ff])(?: [^\n\r]*)?")
 
 
@@ -93,6 +105,32 @@ def omp_pane_has_member(pid: str) -> bool:
         return False
 
 
+def omp_registration_matches(pane: peer_process.PeerPane, claimed_pid: int | None,
+                             cwd: str, slot_id: int | None) -> bool:
+    """The authenticated request's shim must be a child of the exact trusted OMP member."""
+    try:
+        matches = _matches(pane.pane_pid, pane.pane_proc_start)
+        if len(matches) != 1:
+            return False
+        member = matches[0]
+        peer = peer_process.read_proc_stat(pane.peer_pid)
+        if peer is None or peer[0] != member.pid or claimed_pid != member.pid or not member.argv.trusted_mail:
+            return False
+        # The request value is compared as text. Only the verified process directory is used for filesystem access.
+        native_cwd = (_PROC / str(member.pid) / "cwd").resolve(strict=True)
+        if cwd != str(native_cwd):
+            return False
+        session_dir = omp_session_directory(str(native_cwd), slot_id)
+        native = peer_process.read_proc_stat(member.pid)
+        return bool(
+            member.argv.session_dir == session_dir
+            and native and native[1] == member.start
+            and peer_process.pane_is_alive(pane.pane_pid, pane.pane_proc_start)
+        )
+    except (OSError, ValueError, RuntimeError, ProviderLaunchError):
+        return False
+
+
 def bound_omp_process(pane_pid: int, pane_start: str, slot_id: int, session_id: str | None,
                       cwd: str) -> OmpProcess | None:
     if omp_session_id(session_id) is None:
@@ -147,3 +185,64 @@ def observe_omp_pane(pane_pid: int, pane_start: str, slot_id: int, session_id: s
         return state, "native_pane_title" if state else "observation_unavailable"
     except (OSError, subprocess.SubprocessError, UnicodeError, ProviderLaunchError):
         return None, "observation_unavailable"
+
+
+def _read_marker(path: Path) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError("Unsafe oh-my-pi activity file")
+        data = stream.read(_MAX_MARKER_BYTES + 1)
+    if len(data) > _MAX_MARKER_BYTES:
+        raise ValueError("Oversized oh-my-pi activity file")
+    return data
+
+
+def observe_omp_extension(pane_pid: int, pane_start: str, slot_id: int, session_id: str,
+                          cwd: str, native_pid: int | None, now: datetime,
+                          registered_at: datetime | None) -> tuple[str, str, datetime, str, str] | None:
+    if native_pid is None or registered_at is None:
+        return None
+    try:
+        member = bound_omp_process(pane_pid, pane_start, slot_id, session_id, cwd)
+        if member is None or member.pid != native_pid or not member.argv.trusted_mail:
+            return None
+        _, path = resolve_omp_session(cwd, member.argv.session_dir, member.argv.selector)
+        marker = path.with_name(f".deck-native-{pane_pid}-{pane_start}.json")
+        raw = _read_marker(marker)
+        value = json.loads(raw)
+        header = value["session_header"]
+        if (
+            type(value["version"]) is not int or value["version"] != 1
+            or value["pane"] != {"pid": pane_pid, "start": pane_start}
+            or value["native"] != {"pid": member.pid, "start": member.start}
+            or value["session_id"] != session_id or value["session_file"] != str(path)
+            or Path(value["cwd"]).resolve(strict=True) != Path(cwd).resolve(strict=True)
+            or header["type"] != "session" or type(header["version"]) is not int or header["version"] != 3
+            or header["id"] != session_id or Path(header["cwd"]).resolve(strict=True) != Path(cwd).resolve(strict=True)
+        ):
+            return None
+        state, source, reason = value["state"], value["event_source"], value["reason"]
+        if reason not in _MARKER_EVENTS.get((state, source), ()):
+            return None
+        event_id = value["event_id"]
+        observed_at = datetime.fromisoformat(value["observed_at"].replace("Z", "+00:00"))
+        attested_at = datetime.fromisoformat(value["attested_at"].replace("Z", "+00:00"))
+        registered_at = registered_at.replace(tzinfo=now.tzinfo) if registered_at.tzinfo is None else registered_at
+        if (
+            str(UUID(event_id)) != event_id or not registered_at <= observed_at <= attested_at
+            or attested_at > now + timedelta(seconds=5)
+        ):
+            return None
+        sdk_idle = source in {"session_stop", "agent_end"} and value["attestation_source"] == "sdk_idle"
+        timestamp = attested_at if sdk_idle else observed_at
+        if now - timestamp > timedelta(seconds=30):
+            return None
+        if _read_marker(marker) != raw or bound_omp_process(pane_pid, pane_start, slot_id, session_id, cwd) != member:
+            return None
+        if source == "tool_approval_requested":
+            state = "waiting_input"
+        return state, reason, observed_at, event_id, source
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, ProviderLaunchError):
+        return None

@@ -6,6 +6,8 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFi
 import { join } from 'node:path'
 import { manifest, privateTools } from './manifest.ts'
 
+export type MailProvider = 'pi-cli' | 'omp-cli'
+
 export type Envelope = Record<string, unknown> & { ok: boolean }
 export type MailResult = {
   content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>
@@ -53,10 +55,10 @@ export function toolResultOverride(event: { toolName: string; content: MailResul
   if (details?.deckError) return { content: event.content, details, isError: true }
 }
 
-export function childEnvironment(environment: NodeJS.ProcessEnv): Record<string, string> {
+export function childEnvironment(environment: NodeJS.ProcessEnv, provider: MailProvider = 'pi-cli'): Record<string, string> {
   const allowed = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'TMUX', 'TMUX_PANE',
     'SYNTH_CITY_URL', 'SYNTH_CITY_TEAM_PRESET_ID', 'SYNTH_CITY_TEAM_SLOT_ID']
-  const clean: Record<string, string> = { SYNTH_CITY_PROVIDER: 'pi-cli', PYTHONUNBUFFERED: '1' }
+  const clean: Record<string, string> = { SYNTH_CITY_PROVIDER: provider, PYTHONUNBUFFERED: '1' }
   for (const key of allowed) if (environment[key]) clean[key] = environment[key]!
   return clean
 }
@@ -67,10 +69,15 @@ function processIdentity(pid: number) {
   return { parent: Number(fields[1]), start: fields[19] }
 }
 
-export function resolvePaneIdentity(): { pid: number; start: string } {
+export function resolvePaneIdentity(provider: MailProvider = 'pi-cli'): { pid: number; start: string } {
   const pane = process.env.TMUX_PANE
   if (!pane || !/^%\d+$/.test(pane)) throw new Error('pane_unresolved')
-  const pid = Number(execFileSync('tmux', ['display-message', '-p', '-t', pane, '#{pane_pid}'], { timeout: 1000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim())
+  const socket = process.env.SYNTH_CITY_OMP_TMUX_SOCKET
+  if (provider === 'omp-cli' && !socket?.startsWith('/')) throw new Error('pane_unresolved')
+  const tmux = provider === 'omp-cli' ? ['/usr/bin/tmux', '-N', '-S', socket!] : ['tmux']
+  const [binary, ...options] = tmux
+  const pid = Number(execFileSync(binary, [...options, 'display-message', '-p', '-t', pane, '#{pane_pid}'],
+    { timeout: 1000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim())
   if (!Number.isSafeInteger(pid) || pid < 1) throw new Error('pane_unresolved')
   let ancestor = process.pid
   for (let depth = 0; depth < 32 && ancestor > 0; depth++) {
@@ -143,7 +150,7 @@ export class MailGeneration {
   private closePromise?: Promise<void>
   private registrationDispatched = false
 
-  constructor(private fence: PaneFence, private environment = process.env) {}
+  constructor(private fence: PaneFence, private environment = process.env, private provider: MailProvider = 'pi-cli') {}
 
   ownsActivity(): boolean {
     return this.ready && !this.closing && this.fence.isCurrent()
@@ -153,7 +160,7 @@ export class MailGeneration {
     const command = this.environment.SYNTH_CITY_MAIL_PYTHON
     const shim = this.environment.SYNTH_CITY_MAIL_SHIM
     if (!command?.startsWith('/') || !shim?.startsWith('/')) throw new Error('mail_paths_invalid')
-    this.transport = new StdioClientTransport({ command, args: [shim], cwd, env: childEnvironment(this.environment), stderr: 'ignore' })
+    this.transport = new StdioClientTransport({ command, args: [shim], cwd, env: childEnvironment(this.environment, this.provider), stderr: 'ignore' })
     try {
       await this.client.connect(this.transport, { timeout: 5000 })
       if (this.closing) throw new Error('mail_generation_closing')

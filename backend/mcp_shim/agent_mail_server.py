@@ -17,6 +17,7 @@ DECK_URL = os.environ.get("SYNTH_CITY_URL", "http://127.0.0.1:8000").rstrip("/")
 # Managed runs use the existing actor identity with a report-only grant. Never register a slot session.
 _MANAGED_RUN = os.environ.get("SYNTH_CITY_SUPERVISOR_RUN_ID")
 PROVIDER = os.environ.get("SYNTH_CITY_PROVIDER", "unknown")
+_EXTENSION_PROVIDERS = {"pi-cli", "omp-cli"}
 DECK_API = f"{DECK_URL}/api/v1"
 API = f"{DECK_API}/agent-mail"
 DECK_HTTP_TIMEOUT = httpx.Timeout(connect=0.5, read=15.0, write=5.0, pool=0.5)
@@ -305,13 +306,13 @@ def _ensure_registered() -> dict:
         delay = 0.25
         while True:
             remaining = deadline - time.monotonic()
-            if PROVIDER == "pi-cli" and (remaining <= 0 or _heartbeat_stop.is_set()):
+            if PROVIDER in _EXTENSION_PROVIDERS and (remaining <= 0 or _heartbeat_stop.is_set()):
                 return {"ok": False, "error": {"code": "mail_startup_expired"}}
             result = _request("POST", "/agent/register", json=payload, **(
-                {"total_timeout": remaining} if PROVIDER == "pi-cli" else {}
+                {"total_timeout": remaining} if PROVIDER in _EXTENSION_PROVIDERS else {}
             ))
             if (
-                PROVIDER != "pi-cli"
+                PROVIDER not in _EXTENSION_PROVIDERS
                 or result.get("ok")
                 or result.get("error", {}).get("code") != "bind_pending"
                 or time.monotonic() >= deadline
@@ -326,7 +327,7 @@ def _ensure_registered() -> dict:
             minted = result["data"].get("capability_token")
             if minted:
                 _state["capability_token"] = minted
-            if PROVIDER == "pi-cli" and _heartbeat_thread is None and not _heartbeat_stop.is_set():
+            if PROVIDER in _EXTENSION_PROVIDERS and _heartbeat_thread is None and not _heartbeat_stop.is_set():
                 _start_heartbeat_thread()
         return result
 
@@ -376,7 +377,7 @@ def __synth_city_mail_close_generation() -> dict:
         _register_lock.release()
 
 
-if PROVIDER == "pi-cli":
+if PROVIDER in _EXTENSION_PROVIDERS:
     mcp.tool()(__synth_city_mail_close_generation)
     mcp._tool_manager.get_tool("__synth_city_mail_close_generation").parameters["additionalProperties"] = False
 
@@ -406,7 +407,7 @@ def synth_city_whoami() -> dict:
     """Register with Albiex Synth City Agent Mail and return your participant identity, role,
     charter, repo, live status, and unread/pending inbox counts. Call this once when
     starting coordinated work."""
-    if PROVIDER != "pi-cli":
+    if PROVIDER not in _EXTENSION_PROVIDERS:
         return _whoami()
     _request_budget.deadline = time.monotonic() + 15.0
     try:
@@ -1943,6 +1944,6 @@ if __name__ == "__main__":
     except ModuleNotFoundError:
         from environment_warning import warn_legacy_environment
     warn_legacy_environment()
-    if PROVIDER != "pi-cli" and not _UPGRADE_PROBE and not _MANAGED_RUN:
+    if PROVIDER not in _EXTENSION_PROVIDERS and not _UPGRADE_PROBE and not _MANAGED_RUN:
         _start_heartbeat_thread()
     mcp.run()

@@ -88,6 +88,12 @@ describe('mailSetupState', () => { // invariant
     expect(mailSetupState('opencode-cli', status({ opencode_mcp_installed: true }))).toBe('connected')
     expect(mailSetupState('pi-cli', status())).toBe('automatic_ready')
     expect(mailSetupState('pi-cli', status({ pi_mail_ready: false }))).toBe('automatic_unavailable')
+    const omp = status({ omp_mail_ready: true })
+    expect(mailSetupState('omp-cli', omp)).toBe('automatic_ready')
+    expect(mailSetupState('omp-cli', status())).toBe('automatic_unavailable')
+    expect(mailSetupLine('automatic_ready', 'omp-cli')).toContain('isolated oh-my-pi')
+    expect(mailTechnicalLines('omp-cli', status({ omp_mail_reason: 'Pinned runtime missing' })))
+      .toContainEqual({ label: 'Reason', value: 'Pinned runtime missing' })
   })
 
   it('shows an OpenCode 1 setup as needing an update that Set up replaces (#732)', () => {

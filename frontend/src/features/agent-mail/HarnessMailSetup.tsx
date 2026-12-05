@@ -107,7 +107,7 @@ export function HarnessMailSetup({ providerId, harnessInstalled, setup }: Harnes
         <p className="text-sm">
           <span className="font-medium">Agent Mail:</span>{' '}
           {/* data-plain: "Restart sessions" is a plain phrase, not a code name (see the harness page checks). */}
-          <span data-plain="mail-state">{mailSetupLine(state)}</span>
+          <span data-plain="mail-state">{mailSetupLine(state, providerId)}</span>
         </p>
         {setup.needsKey && setup.enterKey && (
           <Button size="sm" variant="outline" onClick={() => void setup.enterKey()}>Enter the Director key</Button>

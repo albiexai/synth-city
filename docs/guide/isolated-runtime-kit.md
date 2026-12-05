@@ -163,3 +163,15 @@ The end-to-end test `backend/tests/test_isolated_runtime_kit.py` runs a fake pro
 - **One OS user.** Factory members share one OS user, so ownership is proved by the instance id and namespace, never by the user id alone.
 - **Local checks only.** The stub model doesn't model a real provider; a real-provider check is a separate decision with its own approval.
 - **One kit per root.** The ports (18780 for the backend, 18781 for the stub) belong to the kit's own network namespace, so separate kits don't collide.
+
+
+## oh-my-pi
+
+Use the pinned oh-my-pi 19.4.4 and Bun 1.4.5 executables. Prepare the Agent Mail extension dependencies as described in [isolated installation](installation.md#oh-my-pi-isolated-test-setup).
+
+```bash
+scripts/isolated-runtime-kit.sh up --root /tmp/synth-city-omp --provider omp-cli \
+  --cli /path/to/omp --bun /path/to/bun
+```
+
+The kit starts the loopback stub and verifies that the launched slot registers with Agent Mail. Synth City selects the trusted Mail extension and disables interactive questions. An optional `--stub-script` can exercise tool calls and activity changes with deterministic replies.

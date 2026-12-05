@@ -141,7 +141,7 @@ INSTALL_FIELDS = {
     "copilot_cli_available": bool, "copilot_mcp_installed": bool, "copilot_hooks_missing": list,
     "opencode_cli_available": bool, "opencode_mcp_installed": bool, "opencode_plugin_events_missing": list,
     "opencode_version_ready": bool,
-    "pi_mail_ready": bool,
+    "pi_mail_ready": bool, "omp_mail_ready": bool,
 }
 
 
@@ -230,12 +230,18 @@ def operations(provider_id):
     result["interactive_terminal"].evidence.append("backend/app/services/agent_bridge/discovery.py")
     if provider_id == "omp-cli":
         for key in result:
-            if key not in {"launch", "observe_session", "resume_exact"}:
+            if key not in {"launch", "observe_session", "resume_exact", "mail_identity", "receive_work",
+                           "report_work_status", "approval_participation", "workspace_association"}:
                 result[key] = wire.Operation(state="unknown", reason="This oh-my-pi operation has no verified contract.",
                                              evidence=sources)
         result["launch"].reason = "Only the isolated oh-my-pi stub has a launch contract."
-        result["launch"].conditions = ["Private loopback-only test instance", "Pinned oh-my-pi and Bun versions"]
-        result["observe_session"].conditions = ["Current bound pane and exact session header", "Recognized pane title"]
+        result["launch"].conditions = ["Private loopback-only test instance", "Pinned oh-my-pi and Bun versions",
+                                       "Trusted Agent Mail extension ready"]
+        result["observe_session"].conditions = ["Current bound pane and exact session header",
+                                                "Extension activity or a recognized pane title"]
+        for key in ("mail_identity", "receive_work", "report_work_status", "approval_participation", "workspace_association"):
+            result[key].conditions += ["Trusted Agent Mail extension in the isolated stub runtime"]
+            result[key].evidence.append("backend/app/services/omp_mail_readiness.py")
         result["resume_exact"].conditions = ["One full UUIDv7 or exact file in the pinned session directory",
                                              "Session header matches the working directory and ID"]
     elif provider_id == "pi-cli":
