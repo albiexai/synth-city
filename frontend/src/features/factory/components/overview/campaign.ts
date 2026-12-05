@@ -31,8 +31,8 @@ export function campaignBarLabel(c: TeamCampaignSummary) {
  */
 export function campaignProgress(c: TeamCampaignSummary) {
   const known = c.done_count + c.under_way_count + (c.attention_count ?? 0) + c.queued_count;
-  const backlogUnknown = c.backlog_state !== "available";
-  const done = !backlogUnknown ? `${c.done_count} of ${known + (c.not_started_count ?? 0)} done`
+  const backlogUnknown = c.backlog_state !== "available" || c.in_scope_count === null;
+  const done = !backlogUnknown ? `${c.done_count} of ${c.in_scope_count ?? (known + (c.not_started_count ?? 0))} done`
     : known > 0 ? `${c.done_count} of ${known} known ${known === 1 ? "item" : "items"} done` : `${c.done_count} done`;
   return { text: `${done} · ${c.under_way_count} under way`, backlogUnknown };
 }

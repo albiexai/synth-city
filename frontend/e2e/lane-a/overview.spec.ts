@@ -38,9 +38,22 @@ test('@active the idle Overview does not scroll inside the page', async ({ page 
   expect(scroll, 'the idle Overview fits the main area').toBeLessThanOrEqual(client)
 })
 
-test('@active no empty section shows a filter message when no filter is set', async ({ page }) => {
+test('@active campaign progress shows campaign scope without an empty-filter prompt', async ({ page }) => {
+  const summary = await (await page.request.get('/api/v1/agent-teams/presets/1/summary')).json()
+  await page.route('**/api/v1/agent-teams/presets/1/summary*', route => route.fulfill({
+    json: {
+      ...summary,
+      campaign: {
+        ...summary.campaign, campaign_status: 'active', backlog_state: 'available',
+        done_count: 2, in_scope_count: 3, closed_without_delivery_count: 3,
+        under_way_count: 0, attention_count: 0, queued_count: 0, not_started_count: 1,
+      },
+    },
+  }))
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible()
+  await expect(page.getByText('2 of 3 done · 0 under way', { exact: true })).toBeVisible()
+  await expect(page.getByText('3 closed without delivery', { exact: true })).toBeVisible()
   await page.waitForLoadState('networkidle').catch(() => undefined)
   await expect(page.locator('main')).not.toContainText(/(no|nothing) (items? )?(match|matches|matching) (the|this|these|your) filters?/i)
   await expect(page.locator('main')).not.toContainText(/reset filters to see/i)

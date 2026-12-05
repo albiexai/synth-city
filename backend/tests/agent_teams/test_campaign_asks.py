@@ -443,7 +443,7 @@ async def test_a_second_labelled_issue_makes_a_new_version_and_the_old_ask_stale
     second = await _ask(db, team, "supervisor", client=grown)
     assert second.referenced_version_id != first.referenced_version_id
     row = await db.get(CampaignSnapshot, second.referenced_version_id)
-    assert next(m for m in row.payload["metrics"] if m["name"] == "issues_in_scope")["value"] == 4
+    assert next(m for m in row.payload["metrics"] if m["name"] == "issues_in_scope")["value"] == 2
     views = {v.id: v for v in await _list(db, team, grown)}
     assert (views[second.id].stale, views[first.id].stale) == (False, True)
     assert views[first.id].current_version_id == second.referenced_version_id
@@ -570,12 +570,12 @@ async def test_a_snapshot_counts_the_changes_required_verdicts_of_its_attempts(d
 async def test_metrics_unchanged_compares_the_repository_counts_too(db, team):
     await snapshots.freeze(db, team.campaign, _client(), actor=SYSTEM, as_of=T0 + timedelta(days=10))
     await _ask(db, team)
-    moved = FakeGithub(labelled={"a1": [_issue("a1", 1)], "a2": [_issue("a2", 3, state="closed"),
-                                                                 _issue("a2", 2, state="closed")]})
+    moved = FakeGithub(labelled={"a1": [_issue("a1", 2, state="closed")],
+                                 "a2": [_issue("a2", 3, state="closed"), _issue("a2", 1)]})
     await snapshots.recompute(db, team.campaign, moved, actor=OPERATOR, as_of=CUTOFF, observed_at=CUTOFF)
     first, second = (await db.scalars(select(CampaignSnapshot).order_by(CampaignSnapshot.version))).all()
     scope = lambda row: next(m for m in row.payload["metrics"] if m["name"] == "issues_in_scope")  # noqa: E731
-    assert scope(first)["value"] == scope(second)["value"] == 3  # the totals match
+    assert scope(first)["value"] == scope(second)["value"] == 1  # the totals match
     assert [r["issues"] for r in first.payload["repositories"]] != [r["issues"] for r in second.payload["repositories"]]
     assert (await _list(db, team, moved))[0].metrics_unchanged is False
 
@@ -658,10 +658,10 @@ async def test_the_payload_and_its_identity_come_from_one_membership_observation
     github = Flapping([small, big, small], labelled={"a2": [_issue("a2", 3, state="closed")]})
     first = await _ask(db, team, client=github)  # one read: the first answer
     row = await db.get(CampaignSnapshot, first.referenced_version_id)
-    assert _measure(row, "issues_in_scope")["value"] == 2 and github.reads == 1 + 1  # the view reads once more
+    assert _measure(row, "issues_in_scope")["value"] == 1 and github.reads == 1 + 1  # the view reads once more
     again = await _ask(db, team, "supervisor", client=github)  # membership is back at the first answer
     assert again.referenced_version_id == first.referenced_version_id  # the stored payload says what the identity says
-    assert _measure(await db.get(CampaignSnapshot, again.referenced_version_id), "issues_in_scope")["value"] == 2
+    assert _measure(await db.get(CampaignSnapshot, again.referenced_version_id), "issues_in_scope")["value"] == 1
 
 
 @pytest.mark.invariant

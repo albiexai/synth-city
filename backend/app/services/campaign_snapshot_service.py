@@ -53,6 +53,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from app.models.database import (
+    AgentTeamPreset,
     AgentTeamSlot,
     Campaign,
     CampaignSnapshot,
@@ -78,6 +79,8 @@ from app.models.database import (
 )
 from app.models.schemas import FactoryMetricSample
 from app.services.campaign_cost_service import CampaignCost, campaign_cost
+from app.services import campaign_progress_service as progress
+from app.services.campaign_progress_service import team_lifetime as _lifetime
 from app.services import campaign_record_service as campaigns
 from app.services import campaign_upgrade_service as upgrade
 from app.services import factory_audit_service as audit
@@ -110,7 +113,8 @@ FINAL, ASK = "final", "ask"  # #1260: the purpose of a stored version
 # decision wait
 # v15 (#1765): exact-head commit status timing and CI source provenance.
 # v20 (#1853): the ranking credits the queue's below-the-limit time as "waiting for dispatch (a builder was free)".
-CALCULATION_VERSION = "campaign-snapshot-v20"
+# v21 (#2019): campaign progress separates closed issues without delivery from the in-scope totals.
+CALCULATION_VERSION = "campaign-snapshot-v21"
 SMALL_SAMPLE = 5
 BANDS = (("0-100", 100), ("101-400", 400), ("over-400", None))  # by lines changed, upper bound inclusive
 CACHE_SECONDS = 120.0  # the Overview panel polls; #1565: a page load, a Refresh and the Overview share one build
@@ -615,13 +619,6 @@ def _sample(name: str, unit: str, value: float | None, sample_count: int, *, sou
                                coverage=coverage, calculation_version=CALCULATION_VERSION)
 
 
-def _lifetime(key: str):
-    """The team lifetime's own scopes, while it is current: a replacement team reusing the preset id never joins the
-    old campaign, even when it arrives during a read (V1 review 6086713296)."""
-    return ((FactoryContextKey.key_kind == "team") & (FactoryContextKey.numeric_id == TeamGithubScope.preset_id)
-            & (FactoryContextKey.context_key == key) & FactoryContextKey.retired_at.is_(None))
-
-
 async def _team_events(db, campaign: Campaign):
     """The newest audit event that this team lifetime's measures can read (#1260 V1 review 128). The events are
     placed as ``_deliveries``, ``_markers`` and the pull facts place them: by the lifetime key, or, without a key,
@@ -653,7 +650,8 @@ async def _fingerprint(db, campaign: Campaign, *, scoped: bool = False) -> tuple
     """
     events = await (_team_events(db, campaign) if scoped else db.scalar(select(func.max(FactoryAuditEvent.id))))
     scopes = tuple((await db.execute(select(TeamGithubScope.id, TeamGithubScope.repo_owner, TeamGithubScope.repo_name,
-                                            TeamGithubScope.created_at)
+                                            TeamGithubScope.created_at, AgentTeamPreset.parent_issue_url)
+                                     .join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
                                      .join(FactoryContextKey, _lifetime(campaign.team_context_key))
                                      .order_by(TeamGithubScope.id))).all())
     items = tuple((await db.execute(select(GithubWorkItem.id, GithubWorkItem.dispatch_status, GithubWorkItem.updated_at,
@@ -951,6 +949,7 @@ async def _refresh_rate_limited(db, campaign: Campaign, hit: tuple, cache_key=No
 @dataclass
 class _ScopeMeasures:
     members: dict[tuple[str, int], campaigns.CampaignMember]
+    campaign_progress: progress.CampaignProgress
     facts: _Deliveries
     coverage: str
     gaps: list[str]
@@ -973,7 +972,8 @@ _READ = object()  # #1685: a reader not given the build's coverage marker reads 
 async def _measure_scope(db, campaign, membership, coverage, as_of, observed, collected,
                          only: str | None, pull_facts: dict[str, dict], *, facts: _Deliveries | None = None,
                          queue_pieces: list[QueuePiece] | None = None, marker=_READ,
-                         merged_at: dict[str, datetime] | None = None) -> _ScopeMeasures:
+                         merged_at: dict[str, datetime] | None = None,
+                         done_work: dict[progress.IssueKey, datetime] | None = None) -> _ScopeMeasures:
     """The counts and timings used by both a snapshot and a row in its repository table. ``queue_pieces`` are the
     snapshot's queue split (#1853); a repository row passes none (#1906). A build passes its coverage ``marker`` and
     its PRs' ``merged_at`` once for every scope (#1685); each one not given is read by its reader."""
@@ -990,7 +990,10 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
     members: dict[tuple[str, int], campaigns.CampaignMember] = {}
     for m in membership.members:
         members.setdefault(_identity(m.repo, m.issue_number), m)
-    delivered = {key: facts.delivered.get(key, []) for key in members}
+    if done_work is None:
+        done_work = await progress.done_work_times(db, campaign.team_context_key)
+    delivered = {key: facts.delivered[key] for key in members if key in facts.delivered}
+    dated_work = {key for key, at in done_work.items() if key in members and _naive_utc(at) <= as_of}
     # The cutoff (V1 review 6079984028): only facts recorded by ``as_of`` count. GitHub reports today's membership,
     # so a later departure, a later delivery of a member, or a read after the cutoff leaves it unknown.
     if observed > as_of:
@@ -1001,39 +1004,39 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
         gaps.append("delivery_after_cutoff")
     known = complete and len(gaps) == 0
     label = "full" if known else ("partial" if any(r.complete for r in membership.repositories) else "unavailable")
-    done = {key for key, times in delivered.items() if times}  # a delivery after the cutoff made these unknown
-    merged = len(done)
-    # #1395: a closed issue is undelivered only on a recorded non-delivery by the cutoff. Missing history is unknown,
-    # and so is every closed issue while a delivery can't be placed: it may be that issue's merge.
-    closed = [key for key, m in members.items() if m.state == "closed" and key not in done]
-    undelivered = [key for key in closed if not facts.unidentified
-                   and any(at <= as_of for at in facts.undelivered.get(key, ()))]
-    unknown = len(closed) - len(undelivered)
-    reason = "delivery_identity_unknown" if facts.unidentified else "delivery_history_missing"
+    campaign_progress = progress.classify_progress(
+        {key: member.state for key, member in members.items()}, delivered.keys() | dated_work,
+        state_reasons={key: member.state_reason for key, member in members.items()},
+        unplaced_delivery=facts.unidentified,
+    )
 
     def membership_sample(name: str, value: int) -> FactoryMetricSample:
         return _sample(name, "issue", value if known else None, len(members), source="github_membership",
                        reasons=gaps, coverage=label)
 
-    def delivery_sample(name: str, value: int) -> FactoryMetricSample:
-        if not known or not unknown:
+    def progress_sample(name: str, value: int) -> FactoryMetricSample:
+        if not known or not campaign_progress.uncertain:
             return membership_sample(name, value)
-        if not merged and unknown == sum(1 for m in members.values() if m.state == "closed"):  # nothing known
-            return _sample(name, "issue", None, len(members), source="github_membership", reasons=[reason],
-                           coverage="unavailable", unknown=unknown)
-        return _sample(name, "issue", value, len(members), source="github_membership", reasons=[reason],
-                       coverage="partial", unknown=unknown)
+        unavailable = not value and not campaign_progress.done
+        return _sample(name, "issue", None if unavailable else value, len(members), source="github_membership",
+                       reasons=["delivery_identity_unknown"], coverage="unavailable" if unavailable else "partial",
+                       unknown=len(campaign_progress.uncertain))
 
     deferred = sum(1 for departure in membership.departures
                    if departure.outcome == "deferred" and _naive_utc(departure.at) <= as_of)
     metrics = {sample.name: sample for sample in (
-        membership_sample("issues_in_scope", len(members)),
-        delivery_sample("merged", merged),
-        delivery_sample("closed_without_delivery", len(undelivered)),
+        progress_sample("issues_in_scope", len(campaign_progress.in_scope)),
+        progress_sample("merged", len(campaign_progress.done)),
+        progress_sample("closed_without_delivery", len(campaign_progress.closed_without_delivery)),
         _sample("deferred", "issue", deferred, deferred, source="factory_audit_events"),
     )}
-    # Missing delivery history the counts already know of makes item time partial too (V1 review 448).
-    delivery_gaps = [reason] if unknown else []
+    # Timing and PR statistics still need historical evidence for delivery placement.
+    closed_without_history = campaign_progress.closed_without_delivery
+    delivery_gaps = []
+    if campaign_progress.uncertain:
+        delivery_gaps.append("delivery_identity_unknown")
+    elif any(not any(at <= as_of for at in facts.undelivered.get(key, ())) for key in closed_without_history):
+        delivery_gaps.append("delivery_history_missing")
     spans: list[tuple[datetime | None, datetime | None, list[str]]] = []
     span_members: list[tuple[str, int]] = []
     item_bands: dict[tuple[str, int], str] = {}
@@ -1047,9 +1050,8 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
     ci = await _ci_measures(db, campaign, members, facts, coverage, as_of, gaps, time_went, placed_required_runs, **scoped)
     ready = None
     if known:
-        ready = bool(members or membership.departures) and all(
-            member.state == "closed" or key in done for key, member in members.items())
-    return _ScopeMeasures(members, facts, label, gaps, delivery_gaps, metrics, item_time, spans, time_went,
+        ready = bool(members or membership.departures) and not campaign_progress.remaining
+    return _ScopeMeasures(members, campaign_progress, facts, label, gaps, delivery_gaps, metrics, item_time, spans, time_went,
                           bottlenecks, wait_durations, ci, ready, item_bands=item_bands, span_members=span_members)
 
 
@@ -1159,6 +1161,7 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
     pull_rows = await _pull_fact_rows(db, campaign.team_context_key)
     pull_facts = await _recorded_pull_facts(db, campaign.team_context_key, rows=pull_rows)
     merged_at = _pull_merged_at(pull_rows)
+    done_work = await progress.done_work_times(db, campaign.team_context_key)
     facts = None
     members = {_identity(member.repo, member.issue_number) for member in membership.members}  # as _measure_scope
     if historical_sizes:
@@ -1180,7 +1183,8 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
             pieces = split_queue(measurable, collected.item_scope, limits, autonomy, leases, coverage_from, as_of)
             split = _queue_split(pieces)
     measured = await _measure_scope(db, campaign, membership, coverage, as_of, observed, collected, only,
-                                    pull_facts, facts=facts, queue_pieces=pieces, marker=marker, merged_at=merged_at)
+                                    pull_facts, facts=facts, queue_pieces=pieces, marker=marker, merged_at=merged_at,
+                                    done_work=done_work)
     gap_reasons = measured.gaps + measured.delivery_gaps
     rate_limit = await _rate_limited(db, coverage, started, as_of)
     flow = await _flow(db, campaign, measured.spans, as_of, gap_reasons, measured.coverage,
@@ -1206,14 +1210,16 @@ async def _build(db, campaign: Campaign, client, as_of: datetime, observed: date
         factory_results=time_went.factory_results)
     cost_end = min(as_of, _naive_utc(campaign.finished_at)) if campaign.finished_at else as_of
     cost = await campaign_cost(db, campaign, started.replace(tzinfo=UTC), cost_end.replace(tzinfo=UTC))
-    rows = _repositories(membership, measured.members, [gap for gap in measured.gaps if gap in _CUTOFF_GAPS])
+    rows = _repositories(membership, measured.campaign_progress.in_scope, [
+        gap for gap in measured.gaps if gap in _CUTOFF_GAPS
+    ])
     repositories = []
     for row in rows:
         evidence = None
         if row.issues is not None:
             evidence = measured if only is not None else await _measure_scope(
                 db, campaign, _restrict(membership, row.repo), coverage, as_of, observed, collected,
-                row.repo.lower(), pull_facts, marker=marker, merged_at=merged_at)
+                row.repo.lower(), pull_facts, marker=marker, merged_at=merged_at, done_work=done_work)
         repositories.append(_repository_row(row, evidence))
     snapshot = Snapshot(
         campaign_id=campaign.id, selector=campaign.selector, started_at=started, as_of=as_of,
@@ -1335,6 +1341,8 @@ def _repository_row(row: SnapshotRepository, measured: _ScopeMeasures | None) ->
                                sample_count=stage.items if stage is not None else window.items,
                                stage=stage, unknown_reasons=window.unknown_reasons)
     return row.model_copy(update={
+        "issues": None if measured.campaign_progress.uncertain else row.issues,
+        "reason": "delivery_identity_unknown" if measured.campaign_progress.uncertain else row.reason,
         "issue_count": measured.metrics["issues_in_scope"], "merged": measured.metrics["merged"],
         "item_time": item_time, "ci_share": measured.ci.item_time_share, "top_bottleneck": top,
     })
@@ -2441,25 +2449,7 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None, *,
     ``merged_at`` (#1685); a direct call reads them.
     """
     key = campaign.team_context_key
-    lifetime = (select(GithubWorkItem.id).join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
-                .join(FactoryContextKey, _lifetime(key)))
-    scopes = select(TeamGithubScope.id).join(FactoryContextKey, _lifetime(key))
-    team = select(FactoryContextKey.numeric_id).where(  # the team reference counts only while this lifetime is current
-        FactoryContextKey.key_kind == "team", FactoryContextKey.context_key == key, FactoryContextKey.retired_at.is_(None))
-    references = [FactoryAuditEvent.item_id.in_(lifetime), FactoryAuditEvent.scope_id.in_(scopes),
-                  FactoryAuditEvent.team_preset_id.in_(team)]
-    rows = (await db.execute(
-        select(FactoryAuditEvent.delivery_outcome, FactoryAuditEvent.fact_time, FactoryAuditEvent.occurred_at,
-               FactoryAuditEvent.context_snapshot, FactoryAuditEvent.fact_source, FactoryAuditEvent.item_context_key,
-               FactoryAuditEvent.scope_context_key,
-               GithubWorkItem.issue_number, TeamGithubScope.repo_owner,
-               TeamGithubScope.repo_name)
-        .outerjoin(GithubWorkItem, GithubWorkItem.id == FactoryAuditEvent.item_id)
-        .outerjoin(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
-        .where(FactoryAuditEvent.event_kind == "delivery_evidence",
-               FactoryAuditEvent.delivery_outcome.in_(("delivered", "closed_without_delivery")),
-               or_(FactoryAuditEvent.team_context_key == key,
-                   FactoryAuditEvent.team_context_key.is_(None) & or_(*references))))).all()
+    rows = await progress.delivery_rows(db, key, outcomes=("delivered", "closed_without_delivery"))
     facts = _Deliveries()
     scope_repos = await _scope_repositories(db) if only is not None else {}
     sourced: set[tuple[str, str | None]] = set()  # each sourced merge's (PR artifact, item lifetime)
@@ -2472,15 +2462,12 @@ async def _deliveries(db, campaign: Campaign, only: str | None = None, *,
                     else scope_repos.get(row.scope_context_key))
             if hint is not None and hint.lower() != only:
                 continue
-        owner, name, number = (recorded.get("repo_owner"), recorded.get("repo_name"), recorded.get("issue_number"))
-        if not (owner and name and isinstance(number, int)):
-            owner, name, number = row.repo_owner, row.repo_name, row.issue_number
+        member = progress.delivery_issue(row)
         delivered = row.delivery_outcome == "delivered"
-        if not (owner and name and isinstance(number, int)):
+        if member is None:
             facts.unidentified = facts.unidentified or delivered
             continue
         outcomes = facts.delivered if delivered else facts.undelivered
-        member = _identity(f"{owner}/{name}", number)
         observed_at = _naive_utc(row.occurred_at)
         fact_time = _naive_utc(row.fact_time) if row.fact_time is not None else None
         at = fact_time or observed_at
@@ -3114,7 +3101,7 @@ def _membership_part(membership) -> tuple:
     state (a closed issue is another measurement), and the departures."""
     return (membership.unavailable or "",
             tuple(sorted((r.repo.lower(), r.complete, r.reason or "") for r in membership.repositories)),
-            tuple(sorted((_identity(m.repo, m.issue_number), m.state) for m in membership.members)),
+            tuple(sorted((_identity(m.repo, m.issue_number), m.state, m.state_reason or "") for m in membership.members)),
             tuple(sorted((_identity(d.repo, d.issue_number), d.outcome, d.destination, d.reason or "",
                           _naive_utc(d.at).isoformat()) for d in membership.departures)))
 
