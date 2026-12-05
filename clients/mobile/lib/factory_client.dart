@@ -184,6 +184,18 @@ final class FactoryClient {
   Future<List<TeamPreset>> teams(Uri origin) async =>
       TeamPreset._roster(await _getJson(origin, _teamsPath));
 
+  Future<List<TeamMember>> teamMembers(Uri origin, int presetId) async {
+    if (presetId <= 0) throw const FactoryReadException();
+    return TeamMember._members(
+      await _getJson(
+        origin,
+        '$_teamsPath/$presetId',
+        notFound: const UnknownTeam(),
+      ),
+      presetId,
+    );
+  }
+
   Future<TeamSummary> teamSummary(Uri origin, int id) async {
     if (id <= 0) throw const FactoryReadException();
     return TeamSummary._decode(
@@ -437,6 +449,12 @@ final class _IoTransport implements FactoryTransport {
     Uri uri,
     String? authorization,
   ) async {
+    // Both the preset list and its detail can contain private launch settings.
+    // DevTools' HTTP profiler retains the raw body before our field projection.
+    if (HttpClient.enableTimelineLogging &&
+        uri.path.startsWith(FactoryClient._teamsPath)) {
+      throw const FactoryReadException();
+    }
     final request = await client.getUrl(uri);
     request.followRedirects = false;
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');

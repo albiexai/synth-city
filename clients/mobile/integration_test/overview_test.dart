@@ -44,7 +44,10 @@ void main() {
     );
     final counts = jsonDecode(expected) as Map<String, dynamic>;
     app.main();
-    await tester.pumpAndSettle(const Duration(milliseconds: 100));
+    // A settled skeleton is not proof that the real controller has replied.
+    for (var i = 0; i < 80 && find.text('Needs you').evaluate().isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(find.text('Needs you'), findsOneWidget);
     const factoryName = String.fromEnvironment('EXPECTED_FACTORY');
     expect(factoryName, isNotEmpty);
@@ -201,6 +204,16 @@ void main() {
         find.text(supervisor['note'] as String? ?? 'No report provided'),
         findsOneWidget,
       );
+      final members = find.text('Team members');
+      await tester.ensureVisible(members);
+      await tester.tap(members);
+      await tester.pumpAndSettle(const Duration(milliseconds: 100));
+      expect(
+        find.text(const String.fromEnvironment('EXPECTED_MEMBER')),
+        findsOneWidget,
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       await tester.tap(row(unbound));

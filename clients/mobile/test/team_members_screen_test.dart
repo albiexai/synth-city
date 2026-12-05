@@ -1,0 +1,246 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/teams_screen.dart';
+
+import 'overflow_actions.dart';
+
+const _path = '/api/v1/agent-teams/presets';
+const _name = '[Pat](https://example.test)';
+const _role = '<b>Reviewer</b>';
+const _private = 'NEVER_DISPLAY_THIS';
+
+FactoryResponse _ok(Map<String, Object?> data) =>
+    FactoryResponse(200, utf8.encode(jsonEncode(data)));
+
+FactoryResponse _members(int id, List<Map<String, Object?>> slots) =>
+    _ok({'id': id, 'description': _private, 'slots': slots});
+
+final class _Wire implements FactoryTransport {
+  final replies = Queue<FutureOr<FactoryResponse>>();
+  final paths = <String>[];
+
+  @override
+  Future<FactoryResponse> get(Uri uri, {String? authorization}) async {
+    paths.add(uri.path);
+    if (uri.path == _path) {
+      return _ok({
+        'presets': [
+          {'id': 1, 'name': 'First team'},
+          {'id': 2, 'name': 'Second team'},
+        ],
+      });
+    }
+    if (uri.path.endsWith('/summary')) {
+      return _ok({'preset_id': int.parse(uri.pathSegments[4])});
+    }
+    return replies.removeFirst();
+  }
+
+  @override
+  void close() {}
+}
+
+Future<void> _open(
+  WidgetTester t,
+  _Wire wire, {
+  double textScale = 1,
+  VoidCallback? onAuth,
+}) async {
+  final client = FactoryClient(transport: wire, now: t.binding.clock.now);
+  await t.pumpWidget(
+    MaterialApp(
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(
+          context,
+        ).copyWith(textScaler: TextScaler.linear(textScale)),
+        child: child!,
+      ),
+      home: TeamsScreen(
+        client: client,
+        origin: Uri.parse('https://factory.test'),
+        onSignInRequired: onAuth ?? () => fail('Unexpected rejection'),
+      ),
+    ),
+  );
+  await t.pumpAndSettle();
+}
+
+Future<void> _select(WidgetTester t, int id) async {
+  await t.tap(find.byKey(ValueKey('team-$id')));
+  await t.pumpAndSettle();
+}
+
+Future<void> _showMembers(WidgetTester t) async {
+  await t.tap(find.text('Team members'));
+  await t.pump();
+  await t.pump(const Duration(milliseconds: 400));
+  await t.pump();
+}
+
+void main() {
+  testWidgets('reads only the visible team route and polls members on demand', (
+    t,
+  ) async {
+    final pending = Completer<FactoryResponse>();
+    final wire = _Wire()
+      ..replies.addAll([
+        pending.future,
+        _members(1, [
+          {'display_name': 'New arrival'},
+        ]),
+      ]);
+    await _open(t, wire);
+    expect(wire.paths, [_path]);
+    await _select(t, 1);
+    expect(wire.paths, [_path, '$_path/1/summary']);
+    expect(find.semantics.byLabel('Team members'), findsOne);
+    await _showMembers(t);
+    expect(find.semantics.byLabel('Loading team members'), findsOne);
+    expect(find.text('No team members'), findsNothing);
+    pending.complete(_members(1, []));
+    await t.pumpAndSettle();
+    expect(find.text('No team members'), findsOneWidget);
+    await t.pump(const Duration(seconds: 30));
+    await t.pumpAndSettle();
+    expect(find.text('New arrival'), findsOneWidget);
+    expect(wire.paths, [_path, '$_path/1/summary', '$_path/1', '$_path/1']);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    await t.pump(const Duration(seconds: 30));
+    await t.pumpAndSettle();
+    expect(wire.paths.last, '$_path/1/summary');
+    expect(wire.paths.where((p) => p == '$_path/1'), hasLength(2));
+  });
+
+  testWidgets('members remain literal, grouped and readable at 200%', (
+    t,
+  ) async {
+    await t.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final wire = _Wire()
+      ..replies.add(
+        _members(2, [
+          {
+            'display_name': _name,
+            'role': _role,
+            'provider': 'codex-cli',
+            'repo_path': _private,
+            'bootstrap_prompt': _private,
+            'launch_options': {
+              'model': 'test-model',
+              'reasoning_effort': 'high',
+              'env': {'API_KEY': _private},
+            },
+          },
+          {'provider': '$_private-provider'},
+        ]),
+      );
+    await _open(t, wire, textScale: 2);
+    await _select(t, 2);
+    await _showMembers(t);
+    final list = find.byKey(const ValueKey('team-members'));
+    final scroll = find.descendant(of: list, matching: find.byType(Scrollable));
+    for (final (name, role, harness, model, effort) in [
+      (_name, _role, 'Codex CLI', 'test-model', 'high'),
+      ('Unknown', 'Unknown', 'Unknown', 'Unknown', 'Unknown'),
+    ]) {
+      await t.scrollUntilVisible(find.text(name), 100, scrollable: scroll);
+      await t.pumpAndSettle();
+      expect(
+        find.semantics.byLabel(
+          'Name: $name\nRole: $role\nHarness: $harness\nModel: $model\nEffort: $effort',
+        ),
+        findsOne,
+      );
+      for (final label in [
+        'Role: $role',
+        'Harness: $harness',
+        'Model: $model',
+        'Effort: $effort',
+      ]) {
+        final field = find.text(label);
+        await t.ensureVisible(field);
+        expect(field, findsOneWidget);
+      }
+      expect(find.textContaining(_private), findsNothing);
+      expect(find.semantics.byLabel(RegExp(_private)), findsNothing);
+    }
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('switching teams rejects mismatches; removal clears rows', (
+    t,
+  ) async {
+    final wire = _Wire()
+      ..replies.addAll([
+        _members(1, [
+          {'display_name': 'First member'},
+        ]),
+        _members(1, [
+          {'display_name': 'Wrong team member'},
+        ]),
+        _members(2, [
+          {'display_name': 'Second member'},
+        ]),
+        const FactoryResponse(503, []),
+        const FactoryResponse(404, []),
+      ]);
+    await _open(t, wire);
+    await _select(t, 1);
+    await _showMembers(t);
+    expect(find.text('First member'), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await _select(t, 2);
+    await _showMembers(t);
+    expect(wire.paths.last, '$_path/2');
+    expect(find.text('First member'), findsNothing);
+    expect(find.text('Wrong team member'), findsNothing);
+    expect(find.text('Team members unavailable'), findsOneWidget);
+    expect(find.text('No team members'), findsNothing);
+    await t.tap(find.text('Retry'));
+    await t.pumpAndSettle();
+    expect(find.text('Second member'), findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('Stale · refresh failed'), findsOneWidget);
+    expect(find.text('Second member'), findsOneWidget);
+    await refreshVisible(t);
+    expect(find.text('Team no longer available'), findsOneWidget);
+    expect(find.text('Second member'), findsNothing);
+    expect(find.text('Retry'), findsNothing);
+    final reads = wire.paths.length;
+    await t.pump(const Duration(minutes: 2));
+    expect(wire.paths, hasLength(reads));
+  });
+
+  testWidgets('rejected refresh clears both member rows and the team heading', (
+    t,
+  ) async {
+    final wire = _Wire()
+      ..replies.addAll([
+        _members(1, [
+          {'display_name': 'Private member'},
+        ]),
+        const FactoryResponse(401, []),
+      ]);
+    var rejections = 0;
+    await _open(t, wire, onAuth: () => rejections++);
+    await _select(t, 1);
+    await _showMembers(t);
+    expect(find.text('Private member'), findsOneWidget);
+    await refreshVisible(t);
+    expect(rejections, 1);
+    expect(find.text('Private member'), findsNothing);
+    expect(find.text('First team'), findsNothing);
+    final reads = wire.paths.length;
+    await t.pump(const Duration(minutes: 2));
+    expect(wire.paths, hasLength(reads));
+  });
+}

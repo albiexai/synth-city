@@ -7,6 +7,74 @@ final class UnknownTeam extends FactoryReadException {
   String toString() => 'No team with that ID.';
 }
 
+final class TeamMember {
+  const TeamMember._(
+    this.name,
+    this.role,
+    this.harness,
+    this.model,
+    this.effort,
+  );
+
+  final String? name;
+  final String? role;
+  final String? harness;
+  final String? model;
+  final String? effort;
+
+  static String? _text(Object? value) {
+    final text = _expect<String?>(value);
+    return text == null || text.trim().isEmpty ? null : text;
+  }
+
+  // [geography.]vendor.model, or an already bare model. A dot inside
+  // the model introduces a numeric version, not another provider segment.
+  static final _bedrockRegion = RegExp(r'^(?:us|eu|apac|au|jp|global|ca|sa)\.');
+  static final _bedrockVendor = RegExp(r'[a-z][a-z0-9-]*\.(?=[a-z])');
+  static final _modelName = RegExp(
+    r'^[a-z][a-z0-9_-]*(?:\.[0-9][a-z0-9_-]*)*(?::[0-9]+)?$',
+    caseSensitive: false,
+  );
+
+  static String? _bedrockModel(Object? value) {
+    final id = _text(value)?.trim();
+    if (id == null) return null;
+    final region = _bedrockRegion.matchAsPrefix(id);
+    final vendor = _bedrockVendor.matchAsPrefix(id, region?.end ?? 0);
+    if (region != null && vendor == null) return null;
+    final model = vendor == null ? id : id.substring(vendor.end);
+    return _modelName.hasMatch(model) ? model : null;
+  }
+
+  static List<TeamMember> _members(_Json data, int presetId) {
+    if (_positiveId(data['id']) != presetId) throw const FactoryReadException();
+    final slots = _expect<List<Object?>>(data['slots']);
+    return List<TeamMember>.unmodifiable(
+      slots.map((value) {
+        final slot = _expect<_Json>(value);
+        final options = _expect<_Json?>(slot['launch_options']);
+        final harness = switch (_text(slot['provider'])) {
+          'claude-code' => 'Claude Code',
+          'codex-cli' => 'Codex CLI',
+          'copilot-cli' => 'Copilot CLI',
+          'opencode-cli' => 'OpenCode',
+          'pi-cli' => 'Pi',
+          'muse-cli' => 'Muse Code',
+          'antigravity-cli' => 'Antigravity CLI',
+          _ => null,
+        };
+        return TeamMember._(
+          _text(slot['display_name']),
+          _text(slot['role']),
+          harness,
+          _text(options?['model']) ?? _bedrockModel(options?['bedrock_model']),
+          _text(options?['reasoning_effort']),
+        );
+      }),
+    );
+  }
+}
+
 final class TeamPreset {
   const TeamPreset._(this.id, this.name);
 

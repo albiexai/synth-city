@@ -60,6 +60,22 @@ final class _Seed implements FactoryTransport {
           'note': 'Two changes are ready for review.',
         },
       },
+      '/api/v1/agent-teams/presets/1' => {
+        'id': 1,
+        'slots': [
+          {
+            'display_name': 'Release coordinator',
+            'role': 'lead',
+            'provider': 'codex-cli',
+            'launch_options': {'model': 'gpt-5.2', 'reasoning_effort': 'high'},
+          },
+          {
+            'display_name': 'Review desk',
+            'role': 'reviewer',
+            'provider': 'claude-code',
+          },
+        ],
+      },
       '/api/v1/factory/campaigns' => {
         'schema_version': 1,
         'campaigns': [
@@ -129,6 +145,7 @@ void main() {
       'picker',
       'teams',
       'supervisor',
+      'members',
       'campaigns',
       'about',
       'loading',
@@ -185,13 +202,19 @@ void main() {
               await tap(find.byKey(const ValueKey('work-team')));
               expect(find.byKey(const ValueKey('team-all')), findsOneWidget);
             }
-          } else if (screen == 'teams' || screen == 'supervisor') {
+          } else if (['teams', 'supervisor', 'members'].contains(screen)) {
             await tap(find.byKey(const ValueKey('nav-teams')));
             final team = find.byKey(const ValueKey('team-1'));
             expect(team, findsOneWidget);
-            if (screen == 'supervisor') {
+            if (screen != 'teams') {
               await tap(team);
               expect(find.text('Release Supervisor'), findsOneWidget);
+              if (screen == 'members') {
+                final members = find.text('Team members');
+                await t.ensureVisible(members);
+                await tap(members);
+                expect(find.text('Release coordinator'), findsOneWidget);
+              }
             }
           } else if (screen == 'campaigns') {
             await tap(find.byKey(const ValueKey('nav-campaigns')));

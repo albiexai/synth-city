@@ -39,6 +39,8 @@ In the work list or an item’s details, tap **#1234** to open its issue or **PR
 
 Open **Teams**, then select a team to see its Supervisor. The app reads the selected team’s cached summary, never the protected Supervisor endpoint. Refreshing does not force the controller to recompute the summary. Status and check-in times come from the controller; times are displayed in the device’s local timezone. A missing observation is not the same as an explicit unbound Supervisor. If a refresh fails, the last observation for that team is marked stale, not missed.
 
+Choose **Team members** on that team’s detail screen to see each member’s role, harness, model and reasoning effort. Missing values show **Unknown**. The app does not show or save charters, prompts, session identifiers or other launch settings.
+
 Open **Campaigns** to see live campaigns first. **Load more** continues the list. The status chip describes the campaign; **Counts from a live snapshot** or **Counts from a frozen snapshot** describes its figures. The progress bar shows merged issues out of those in scope. The snapshot time is local and is separate from the time the phone refreshed. If a count is missing, the card explains why instead of drawing a zero-percent bar. The app reads only the campaign list; it does not fetch GitHub data or request a new snapshot.
 
 A `429` pauses reads across **all** screens for that factory, including manual refresh. The app waits for `Retry-After` (one minute if missing or invalid), up to one hour per refusal. Only the visible screen retries. Other factories have independent waits.

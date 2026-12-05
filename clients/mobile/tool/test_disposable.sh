@@ -27,6 +27,7 @@ roster=$(read_local "$teams" | jq -ce '[.presets[] | {id,name}]')
 bound=$(jq -er '.[] | select(.name == "Release crew") | .id' <<<"$roster")
 unbound=$(jq -er '.[] | select(.name == "Quiet team") | .id' <<<"$roster")
 supervisor=$(read_local "$teams/$bound/summary" | jq -ce '.supervisor_observation | select(.actor_id != null) | {status,actor_id,name:.address.display_name,checked_at,next_check_at,note}')
+member=$(read_local "$teams/$bound" | jq -er '.slots[0].display_name | select(type == "string" and length > 0)')
 read_local "$teams/$unbound/summary" | jq -e '.supervisor_observation.status == "none"' >/dev/null
 campaign=$(read_local "$factory/campaigns?status=live&limit=1" | jq -c '.campaigns[0]')
 if [[ "$campaign" == null ]]; then
@@ -39,4 +40,5 @@ flutter test integration_test/overview_test.dart -d "$EMULATOR" \
   --dart-define="EXPECTED_COUNTS=$counts" --dart-define="EXPECTED_ITEM=$item" \
   --dart-define="EXPECTED_TEAMS=$roster" --dart-define="BOUND_TEAM=$bound" \
   --dart-define="EXPECTED_CAMPAIGN=$campaign" \
+  --dart-define="EXPECTED_MEMBER=$member" \
   --dart-define="UNBOUND_TEAM=$unbound" --dart-define="EXPECTED_SUPERVISOR=$supervisor"
