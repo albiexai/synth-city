@@ -1,6 +1,7 @@
 """Agent Team Preset endpoints."""
 from __future__ import annotations
 
+import hmac
 import logging
 import ipaddress
 from datetime import datetime, timedelta, timezone
@@ -1215,6 +1216,22 @@ async def report_dispatch_status(
         raise HTTPException(status_code=409, detail="use_synth_city_approve_work_item")
     scope = await db.get(TeamGithubScope, item.scope_id)
     await _authorize_dispatch_report(db, item, report, session)
+
+    if report.status == "in_progress" and report.lease_token is not None:
+        workspace = await github_workspace_service.get_leased_workspace(db, item.id)
+        if workspace is None or workspace.lease_token is None or not hmac.compare_digest(
+            workspace.lease_token.encode("utf-8"), report.lease_token.encode("utf-8"),
+        ):
+            await _observe_refusal(
+                db,
+                event_kind="owner_status_report",
+                source="agent_teams.report_dispatch_status.in_progress",
+                actor=_session_actor(session),
+                code="lease_token_mismatch",
+                scope_id=item.scope_id,
+                item_id=item.id,
+            )
+            raise HTTPException(status_code=403, detail="lease_token_mismatch")
 
     if report.status == "handoff_withdrawn":
         from app.services.github_coordination_service import CoordinationError
