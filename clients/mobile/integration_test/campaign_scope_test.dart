@@ -65,15 +65,17 @@ void main() {
     await waitFor(find.text('${expected['allTime']} items, all time'));
     expect(selected('All time'), findsOneWidget);
     final list = keyed('work-list');
+    final scroll = find.descendant(of: list, matching: find.byType(Scrollable));
     await tester.scrollUntilVisible(
       outside,
       200,
-      scrollable: find.descendant(of: list, matching: find.byType(Scrollable)),
+      scrollable: scroll,
     );
     expect(outside, findsOneWidget);
 
     // A previous team filter and campaign preference must not narrow a
     // factory-wide count. Verify actual row identities, not just the label.
+    await tester.scrollUntilVisible(keyed('work-team'), -200, scrollable: scroll);
     await tap(keyed('work-team'));
     await tap(keyed('team-${expected['team']}'));
     await tap(keyed('nav-overview'));
@@ -94,7 +96,7 @@ void main() {
     for (final id in expected['campaignItems'] as List) {
       await tester.scrollUntilVisible(
         keyed('work-item-$id'), 150,
-        scrollable: find.descendant(of: list, matching: find.byType(Scrollable)),
+        scrollable: scroll,
       );
       expect(keyed('work-item-$id'), findsOneWidget);
     }
