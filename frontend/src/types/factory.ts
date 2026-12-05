@@ -33,6 +33,8 @@ export type FactoryCounts = {
   queued: number;
   review: number;
   // #1905: a split parent and a deliberate hold are counted apart from attention. Absent when zero.
+  // #1937: so is a deferred item (ended by a milestone move).
+  deferred?: number;
   split?: number;
   total: number;
   unknown: number;
@@ -232,14 +234,15 @@ export type WorkPolicy = {
 // #1905: what a split parent or a held item shows instead of an attention state.
 export type WorkItemDisplayState =
   | { kind: "split"; part_issue_numbers: number[]; merged_count: number; total_count: number; ready_to_end: boolean }
-  | { kind: "waiting"; dependency_issue_number: number };
+  | { kind: "waiting"; dependency_issue_number: number }
+  | { kind: "deferred"; target_milestone: string | null };
 
 export type WorkProjection = {
   actions: FactoryAction[];
   approver: ApproverReference | null;
   approver_session: SessionAssociation;
   category:
-    "queued" | "active" | "review" | "attention" | "split" | "waiting" | "finished" | "unknown";
+    "queued" | "active" | "review" | "attention" | "split" | "waiting" | "deferred" | "finished" | "unknown";
   display_state?: WorkItemDisplayState;
   item: SafeWorkItem;
   links: LinkHints;

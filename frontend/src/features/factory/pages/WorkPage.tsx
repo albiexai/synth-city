@@ -1,10 +1,12 @@
-import { MilestoneStates } from "../components/MilestoneStates";
+import { WaitingNotice } from "../components/MilestoneStates";
 import { WorkResults } from "../components/WorkResults";
 import { factoryQuery } from "../filterHelpers";
 import { FactoryFilters } from "../filters";
 import { useFactoryFilters } from "../filterOptions";
+import { useRememberedWorkFilters } from "../rememberedWorkFilters";
 
 export function WorkPage() {
+  useRememberedWorkFilters();
   const { params, ready } = useFactoryFilters(true);
   // Active work is the default: every item that is not finished.
   const withDefault = new URLSearchParams(params);
@@ -19,7 +21,7 @@ export function WorkPage() {
       </p>
       <FactoryFilters work />
       {ready && !owner && (
-        <MilestoneStates
+        <WaitingNotice
           teamId={Number(params.get("team_id")) || undefined}
           scopeId={Number(params.get("scope_id")) || undefined}
         />

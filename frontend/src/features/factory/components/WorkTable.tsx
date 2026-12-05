@@ -14,6 +14,7 @@ const STATE_STYLE: Record<WorkProjection["category"], string> = {
   queued: "border-border text-muted-foreground",
   split: "border-border text-muted-foreground",
   waiting: "border-border text-muted-foreground",
+  deferred: "border-border text-muted-foreground",
   finished: "border-border text-muted-foreground",
   unknown: "border-border text-muted-foreground",
 };
@@ -27,6 +28,13 @@ function waitingText(work: WorkProjection) {
 /** The state word of one item (#1905). A held item names the issue that it waits for, as a link. */
 export function StateText({ work }: { work: WorkProjection }) {
   const state = work.display_state;
+  if (state?.kind === "deferred") {
+    return (
+      <GithubLink identity={work.repository.github} kind="issues" id={work.item.issue_number}>
+        {stateLabel(work)}
+      </GithubLink>
+    );
+  }
   if (state?.kind !== "waiting") return <>{stateLabel(work)}</>;
   return (
     <>
