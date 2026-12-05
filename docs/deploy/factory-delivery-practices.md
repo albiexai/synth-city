@@ -85,6 +85,14 @@ B4 runs independent checks for changed contracts. Root reads the evidence and so
 Reuse valid results for unchanged source and dependencies. Keep required hosted checks on the final PR head.
 Do not add a broad type checker until its baseline and useful rules are agreed.
 
+On pull requests, `scripts/ci/docs_only.py` skips the expensive backend, frontend, and e2e steps when all changed paths
+are under `docs/`, `clients/mobile/`, or `clients/synth/`, or are root Markdown. The required gate jobs still report
+`success` for a verified skip. Pushes, product changes (including the workflow files), and uncertain or incomplete
+file lists run the product suites. The detector checks both paths of a rename.
+
+The mobile Android and Go TUI workflows run independently of the required product gates. Each runs when its client
+or workflow file changes. The TUI job uses the version in `clients/synth/go.mod` to run vet, race tests, and a build.
+
 ## Record known flakes
 
 Add confirmed flakes to `.github/known-flakes.json`. Each record specifies a unique pytest node ID or exact Playwright title, a Python regular expression for the failure, an issue number in this repository, and an expiry.
@@ -100,7 +108,7 @@ Add confirmed flakes to `.github/known-flakes.json`. Each record specifies a uni
 
 Entries remain valid through the expiry date in UTC. Use `null` to record a flake without expiry. Remove the entry when the issue is fixed or update the date after an explicit renewal. Keep the registry file even when its array is empty.
 
-`Full backend regression tests` and `e2e` reject invalid or expired records, including on docs-only changes. On pull requests they read the registry from the merge result, which includes inherited base records and edits made by the pull request. On pushes they read the pushed tree.
+`Full backend regression tests` and `e2e` reject invalid or expired records, including on pull requests that skip the product suites. On pull requests they read the registry from the merge result, which includes inherited base records and edits made by the pull request. On pushes they read the pushed tree.
 
 The backend gate runs every test exactly once. It can tolerate a failure in the test body when the pytest node ID matches exactly and the regex matches the entire concise pytest exception message in the shard's `failure_signature` field. Fixture errors, interrupted runs, mismatched failures, and incomplete evidence fail the gate.
 

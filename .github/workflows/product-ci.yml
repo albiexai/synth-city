@@ -9,7 +9,7 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read  # the docs-only detector lists the changed files
+  pull-requests: read  # the change detector lists the changed files
 
 concurrency:
   group: product-ci-${{ github.event.pull_request.number || github.ref }}
@@ -28,7 +28,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Detect a docs-only change
+      - name: Detect a non-product-only change
         id: changes
         working-directory: .
         env:

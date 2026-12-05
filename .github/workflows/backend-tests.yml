@@ -9,7 +9,7 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read  # the docs-only detector lists the changed files
+  pull-requests: read  # the change detector lists the changed files
 
 env:
   BACKEND_SHARDS: '4'   # must equal the length of the shard matrix below (a test checks it)
@@ -38,7 +38,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect a docs-only change
+      - name: Detect a non-product-only change
         id: changes
         working-directory: .
         env:
@@ -154,7 +154,7 @@ jobs:
           persist-credentials: false
       - name: Validate the known-flakes registry
         run: python3 .workflow-ci/scripts/ci/known_flakes.py .workflow-ci/.github/known-flakes.json
-      - name: Detect a docs-only change
+      - name: Detect a non-product-only change
         id: changes
         working-directory: .
         env:
@@ -228,7 +228,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect a docs-only change
+      - name: Detect a non-product-only change
         id: changes
         working-directory: .
         env:
