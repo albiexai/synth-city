@@ -5123,9 +5123,60 @@
           "title": "WaitingWorkItemDisplay",
           "type": "object"
         },
+        "WorkCampaign": {
+          "additionalProperties": false,
+          "properties": {
+            "done": {
+              "title": "Done",
+              "type": "integer"
+            },
+            "id": {
+              "exclusiveMinimum": 0,
+              "title": "Id",
+              "type": "integer"
+            },
+            "in_scope": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "In Scope"
+            },
+            "selector": {
+              "title": "Selector",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "selector",
+            "in_scope",
+            "done"
+          ],
+          "title": "WorkCampaign",
+          "type": "object"
+        },
         "WorkFilters": {
           "additionalProperties": false,
           "properties": {
+            "campaign_id": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9223372036854775807,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Campaign Id"
+            },
             "category": {
               "default": "all",
               "enum": [
@@ -5452,6 +5503,17 @@
       },
       "additionalProperties": false,
       "properties": {
+        "campaign": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkCampaign"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "counts": {
           "$ref": "#/$defs/FactoryCounts"
         },

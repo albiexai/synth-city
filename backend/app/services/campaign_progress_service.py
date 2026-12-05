@@ -76,6 +76,23 @@ def delivery_issue(row) -> IssueKey | None:
     return None
 
 
+async def delivery_evidence(db, team_key: str, issues: Collection[IssueKey], repositories: Collection[str]):
+    """Return recorded delivery times, done Work times, and unplaced delivery for these repositories."""
+    recorded: dict[IssueKey, datetime] = {}
+    unplaced = False
+    for fact in await delivery_rows(db, team_key, outcomes=("delivered",)):
+        key = delivery_issue(fact)
+        if key in issues:
+            at = fact.fact_time or fact.occurred_at
+            recorded[key] = max(recorded.get(key, datetime.min), at)
+        elif key is None:
+            evidence = fact.context_snapshot or {}
+            owner = evidence.get("repo_owner") or fact.repo_owner
+            name = evidence.get("repo_name") or fact.repo_name
+            unplaced |= not (owner and name) or f"{owner}/{name}".lower() in repositories
+    return recorded, await done_work_times(db, team_key), unplaced
+
+
 async def done_work_times(db, team_key: str) -> dict[IssueKey, datetime]:
     """Read done-work timestamps, excluding completed rows that only record closure."""
     item_facts = select(FactoryAuditEvent.id).where(

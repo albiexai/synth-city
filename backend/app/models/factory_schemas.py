@@ -31,6 +31,8 @@ class FactoryFilters(FactoryModel):
 
 
 class WorkFilters(FactoryFilters):
+    campaign_id: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
     owner_slot_id: PositiveId | None = Field(default=None, exclude_if=lambda value: value is None)
     issue_number: Annotated[int, Field(gt=0, le=2**63 - 1)] | None = Field(
         default=None, exclude_if=lambda value: value is None)
@@ -272,6 +274,13 @@ class OverviewResponse(FactoryEnvelope):
     reminder_attention_complete: bool = True
 
 
+class WorkCampaign(FactoryModel):
+    id: PositiveId
+    selector: str
+    in_scope: int | None
+    done: int
+
+
 class WorkListResponse(FactoryEnvelope):
     filters: WorkFilters
     total: int
@@ -279,6 +288,7 @@ class WorkListResponse(FactoryEnvelope):
     next_cursor: str | None
     counts: FactoryCounts
     items: list[WorkProjection]
+    campaign: WorkCampaign | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkDetailResponse(FactoryEnvelope):

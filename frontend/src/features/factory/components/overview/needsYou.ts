@@ -17,12 +17,16 @@ export interface NeedsYouRow {
 export function needsYouRows(
   presets: AgentTeamPreset[],
   summaries: (AgentTeamSummary | null)[],
+  liveCampaigns?: ReadonlyMap<number, number>,
 ): NeedsYouRow[] {
   const rows: NeedsYouRow[] = [];
   presets.forEach((preset, index) => {
     const summary = summaries[index];
     if (!summary) return;
-    const fallback = `/work?team_id=${preset.id}`;
+    const campaign = liveCampaigns?.get(preset.id);
+    const team = `team_id=${preset.id}`;
+    const context = campaign === undefined ? "" : `?${team}&campaign_id=${campaign}`;
+    const work = (id?: number | null) => id ? `/work/${id}${context}` : `/work${context || `?${team}`}`;
     const actions = summary.human_actions.filter(
       (action) => action.state === "requested" || action.state === "context_pending",
     );
@@ -36,7 +40,7 @@ export function needsYouRows(
         title: `${ACTION_TEXT[action.kind]}${action.pull_request_number ? ` #${action.pull_request_number}` : ""}`,
         detail: `on #${action.issue_number}${status ? ` · ${status}` : ""}`,
         team: preset.name,
-        href: action.work_item_id ? `/work/${action.work_item_id}` : fallback,
+        href: work(action.work_item_id),
         cta: `Open #${action.issue_number}`,
       });
     }
@@ -50,7 +54,7 @@ export function needsYouRows(
         title: ATTENTION_TEXT[item.code],
         detail: `on #${item.issue_number}`,
         team: preset.name,
-        href: item.work_item_id ? `/work/${item.work_item_id}` : fallback,
+        href: work(item.work_item_id),
         cta: `Open #${item.issue_number}`,
       });
     }
@@ -84,7 +88,7 @@ export function needsYouRows(
         title: reminderSentence(row),
         detail: `reminder ${Math.min(row.count, row.cap)} of ${row.cap}${row.elapsedSeconds !== null ? ` · waiting ${reminderAge(row.elapsedSeconds)}` : ""}`,
         team: preset.name,
-        href: row.kind === "workspace_release" && row.workItemId ? `/work/${row.workItemId}` : `/teams/${preset.id}`,
+        href: row.kind === "workspace_release" && row.workItemId ? work(row.workItemId) : `/teams/${preset.id}`,
         cta: row.kind === "workspace_release" && row.issueNumber ? `Open #${row.issueNumber}` : "Open the team",
       });
     }
@@ -94,7 +98,7 @@ export function needsYouRows(
         title: item.label,
         detail: `on #${item.issue_number} · check GitHub access`,
         team: preset.name,
-        href: `/work/${item.work_item_id}`,
+        href: work(item.work_item_id),
         cta: `Open #${item.issue_number}`,
       });
     }

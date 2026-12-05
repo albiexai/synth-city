@@ -402,12 +402,13 @@ def filters(
 
 def work_filters(
     selected: wire.FactoryFilters = Depends(filters),
+    campaign_id: int | None = Query(None, ge=1, le=2**63 - 1),
     category: str = Query("all", pattern="^(all|open|queued|active|review|attention|split|waiting|deferred|finished|unknown)$"),
     owner_slot_id: int | None = Query(None, ge=1, le=2**63 - 1),
     issue_number: int | None = Query(None, ge=1, le=2**63 - 1),
     sort: str = Query("updated", pattern="^(updated|status|priority)$"),
 ):
-    return wire.WorkFilters(**selected.model_dump(), category=category, owner_slot_id=owner_slot_id,
+    return wire.WorkFilters(**selected.model_dump(), campaign_id=campaign_id, category=category, owner_slot_id=owner_slot_id,
                             issue_number=issue_number, sort=sort)
 
 

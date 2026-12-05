@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 import { ApiHttpError, apiClient, onApiWrite } from "@/lib/api";
+import type { WorkCampaign } from "@/types/factory";
 
 // Shared per-URL read state. No mutation, credential, owner claim or GitHub poll.
 export interface ReadState<T> {
@@ -304,6 +305,7 @@ export interface Page<T> {
   has_more: boolean;
   next_cursor: string | null;
   rows: T[];
+  campaign?: WorkCampaign;
 }
 export interface ListState<T> extends ReadState<Page<T>> {
   paused: boolean;
@@ -375,6 +377,7 @@ class CursorList<T> {
           has_more: raw.has_more as boolean,
           next_cursor: raw.next_cursor as string | null,
           rows: unique,
+          campaign: raw.campaign as WorkCampaign | undefined,
         },
         error: null,
         refreshing: false,
