@@ -7,6 +7,7 @@ import 'navigation_controls.dart';
 import 'read_components.dart';
 import 'read_scaffold.dart';
 import 'relative_time.dart';
+import 'terminal_screen.dart';
 import 'visible_refresh.dart';
 
 /// A null route result cancels; a selection with no team clears the filter.
@@ -35,7 +36,7 @@ class TeamsScreen extends StatelessWidget {
     Navigator.of(context).push<void>(
       mobileRoute(
         context,
-        (_) => _TeamReadPage<List<TeamMember>>(
+        (context) => _TeamReadPage<List<TeamMember>>(
           title: 'Team members',
           resource: 'team members',
           refreshKey: 'team-members-refresh',
@@ -46,7 +47,19 @@ class TeamsScreen extends StatelessWidget {
           origin: origin,
           read: () => client.teamMembers(origin, team.id),
           heading: _TeamHeading(team),
-          content: _memberList,
+          content: (members, refresh) => _memberList(
+            members,
+            refresh,
+            (slotId, name) => openTerminalWatch(
+              context,
+              client: client,
+              origin: origin,
+              teamId: team.id,
+              slotId: slotId,
+              memberName: name,
+              onSignInRequired: onSignInRequired,
+            ),
+          ),
         ),
       ),
     );
@@ -393,7 +406,11 @@ class _TeamHeading extends StatelessWidget {
   );
 }
 
-Widget _memberList(List<TeamMember>? members, VoidCallback? refresh) {
+Widget _memberList(
+  List<TeamMember>? members,
+  VoidCallback? refresh,
+  void Function(int, String?) watch,
+) {
   if (members == null) return const SliverToBoxAdapter();
   if (members.isEmpty) {
     return SliverToBoxAdapter(
@@ -415,14 +432,20 @@ Widget _memberList(List<TeamMember>? members, VoidCallback? refresh) {
       final harness = member.harness ?? 'Unknown';
       final model = member.model ?? 'Unknown';
       final effort = member.effort ?? 'Unknown';
+      final slotId = member.slotId;
       return Padding(
         padding: const EdgeInsets.only(bottom: 10),
-        child: Semantics(
-          container: true,
-          excludeSemantics: true,
-          label:
-              'Name: $name\nRole: $role\nHarness: $harness\nModel: $model\nEffort: $effort',
-          child: ReadCard(
+        child: ReadCard(
+          actionKey: slotId == null
+              ? null
+              : ValueKey('watch-member-terminal-$slotId'),
+          onTap: slotId == null ? null : () => watch(slotId, member.name),
+          child: Semantics(
+            container: slotId == null,
+            excludeSemantics: true,
+            label:
+                'Name: $name\nRole: $role\nHarness: $harness\nModel: $model\nEffort: $effort',
+            hint: slotId == null ? null : 'Watch read-only terminal',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -432,6 +455,21 @@ Widget _memberList(List<TeamMember>? members, VoidCallback? refresh) {
                 Text('Harness: $harness'),
                 Text('Model: $model'),
                 Text('Effort: $effort'),
+                if (slotId != null) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      const Icon(Icons.terminal_outlined, size: 20),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          'Watch terminal',
+                          style: Theme.of(context).textTheme.labelLarge,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),

@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm2/xterm.dart' as xterm;
@@ -7,6 +9,31 @@ import 'package:xterm2/xterm.dart' as xterm;
 import 'blue_hour.dart';
 import 'factory_client.dart';
 import 'read_components.dart';
+
+void openTerminalWatch(
+  BuildContext context, {
+  required FactoryClient client,
+  required Uri origin,
+  required int teamId,
+  required int slotId,
+  required String? memberName,
+  required VoidCallback onSignInRequired,
+}) {
+  // The full-screen terminal must not enter Flutter's transition snapshots.
+  Navigator.of(context, rootNavigator: true).push<void>(
+    PageRouteBuilder<void>(
+      allowSnapshotting: false,
+      transitionDuration: Duration.zero,
+      reverseTransitionDuration: Duration.zero,
+      pageBuilder: (_, _, _) => TerminalScreen(
+        memberName: memberName ?? 'Team member #$slotId',
+        connect: () =>
+            client.watchTerminal(origin, teamId: teamId, slotId: slotId),
+        onSignInRequired: onSignInRequired,
+      ),
+    ),
+  );
+}
 
 class TerminalScreen extends StatefulWidget {
   const TerminalScreen({
@@ -48,7 +75,9 @@ class _TerminalScreenState extends State<TerminalScreen>
   ModalRoute<dynamic>? _route;
   bool _started = false;
   bool _protected = false;
-  double _fontSize = 14;
+  bool _hasWatched = false;
+  bool _showLandscapeControls = false;
+  int _zoomSteps = 0; // Zero shows every column; each step enlarges by 25%.
   final _pointerPolicy = xterm.TerminalController(
     pointerInputs: const xterm.PointerInputs.none(),
   );
@@ -70,6 +99,9 @@ class _TerminalScreenState extends State<TerminalScreen>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _route = ModalRoute.of(context);
+    if (MediaQuery.orientationOf(context) == Orientation.portrait) {
+      _showLandscapeControls = false;
+    }
     if (!_visible) {
       _interrupt();
     } else if (!_started) {
@@ -120,6 +152,7 @@ class _TerminalScreenState extends State<TerminalScreen>
     setState(() {
       _status = _Status.connecting;
       _message = null;
+      _showLandscapeControls = false;
       _protected = false;
     });
 
@@ -151,6 +184,7 @@ class _TerminalScreenState extends State<TerminalScreen>
                 // The relay can reconnect once after a grant expiry.
                 _forgetTerminal();
                 _terminal = _WatchTerminal();
+                _hasWatched = true;
                 _status = _Status.live;
               });
             case TerminalOutput(:final text):
@@ -202,35 +236,55 @@ class _TerminalScreenState extends State<TerminalScreen>
   Widget build(BuildContext context) {
     final terminal = _terminal;
     final canReconnect = _status == _Status.ended || _status == _Status.failed;
+    final landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
+    final landscapeLive = landscape && _status == _Status.live;
+    final hideSystemBars = landscape && _hasWatched && !_showLandscapeControls;
+    final fullscreen = landscapeLive && !_showLandscapeControls;
+    void toggleControls() =>
+        setState(() => _showLandscapeControls = !_showLandscapeControls);
     return Scaffold(
-      appBar: AppBar(
+      appBar: fullscreen ? null : AppBar(
         title: Text(
           _protected ? widget.memberName : 'Watch terminal',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          if (landscapeLive)
+            IconButton(
+              tooltip: 'Hide terminal controls',
+              onPressed: toggleControls,
+              icon: const Icon(Icons.fullscreen),
+            ),
+          if (_zoomSteps > 0)
+            IconButton(
+              tooltip: 'Fit terminal to width',
+              onPressed: () => setState(() => _zoomSteps = 0),
+              icon: const Icon(Icons.fit_screen),
+            ),
           IconButton(
             tooltip: 'Decrease terminal text size',
-            onPressed: terminal != null && _fontSize > 10
-                ? () => setState(() => _fontSize -= 2)
+            onPressed: terminal != null && _zoomSteps > 0
+                ? () => setState(() => _zoomSteps--)
                 : null,
             icon: const Icon(Icons.text_decrease),
           ),
           IconButton(
             tooltip: 'Increase terminal text size',
-            onPressed: terminal != null && _fontSize < 28
-                ? () => setState(() => _fontSize += 2)
+            onPressed: terminal != null && _zoomSteps < 8
+                ? () => setState(() => _zoomSteps++)
                 : null,
             icon: const Icon(Icons.text_increase),
           ),
         ],
       ),
       body: SafeArea(
-        top: false,
+        top: fullscreen,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (hideSystemBars) const _ImmersiveBars(),
+            if (!fullscreen)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: Wrap(
@@ -269,23 +323,32 @@ class _TerminalScreenState extends State<TerminalScreen>
                   ? ColoredBox(color: _paneTheme.background)
                   : Semantics(
                       label: 'Read-only terminal output',
+                      hint: landscapeLive
+                          ? (fullscreen ? 'Show terminal controls' : 'Hide terminal controls')
+                          : null,
+                      onTap: landscapeLive ? toggleControls : null,
                       excludeSemantics: true,
                       child: ExcludeFocus(
-                        child: xterm.TerminalView(
-                          terminal,
-                          key: ObjectKey(terminal),
-                          theme: _paneTheme,
-                          padding: const EdgeInsets.all(8),
-                          textStyle: xterm.TerminalStyle(fontSize: _fontSize),
-                          controller: _pointerPolicy,
-                          focusNode: _noFocus,
-                          readOnly: true,
-                          hardwareKeyboardOnly: true,
-                          simulateScroll: false,
-                          shortcuts: const {},
-                          onCopy: (_) async {},
-                          onPaste: () async {},
-                          onLongPressStart: (_, _) {},
+                        child: _WatchViewport(
+                          zoom: 1 + _zoomSteps / 4,
+                          view: xterm.TerminalView(
+                            terminal,
+                            key: ObjectKey(terminal),
+                            theme: _paneTheme,
+                            padding: const EdgeInsets.all(8),
+                            textStyle: const xterm.TerminalStyle(fontSize: 14),
+                            controller: _pointerPolicy,
+                            focusNode: _noFocus,
+                            autoResize: false,
+                            readOnly: true,
+                            hardwareKeyboardOnly: true,
+                            simulateScroll: false,
+                            shortcuts: const {},
+                            onCopy: (_) async {},
+                            onTapUp: landscapeLive ? (_, _) => toggleControls() : null,
+                            onPaste: () async {},
+                            onLongPressStart: (_, _) {},
+                          ),
                         ),
                       ),
                     ),
@@ -294,6 +357,80 @@ class _TerminalScreenState extends State<TerminalScreen>
         ),
       ),
     );
+  }
+}
+
+// Android's first-use immersive prompt can take focus. Clear the stream on
+// focus loss, but leave the system prompt visible until the user dismisses it.
+class _ImmersiveBars extends StatefulWidget {
+  const _ImmersiveBars();
+
+  @override
+  State<_ImmersiveBars> createState() => _ImmersiveBarsState();
+}
+
+class _ImmersiveBarsState extends State<_ImmersiveBars> {
+  static const _display = MethodChannel('synth_mobile/terminal_display');
+
+  void _setFullscreen(bool enabled) {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_display.invokeMethod<void>('setFullscreen', enabled));
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _setFullscreen(true);
+  }
+
+  @override
+  void dispose() {
+    _setFullscreen(false);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
+}
+
+// The relay attaches tmux with an unsized PTY and this viewer sends no resize
+// frames. tmux and xterm therefore start at 80×24. Scale the rendered grid,
+// never its row/column counts, when the phone or the reader changes zoom.
+class _WatchViewport extends StatelessWidget {
+  const _WatchViewport({required this.view, required this.zoom});
+  final double zoom;
+  final xterm.TerminalView view;
+
+  @override
+  Widget build(BuildContext context) {
+    final cell = view.textStyle.measureCellSize(
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+    final padding = view.padding!;
+    final width = (cell.width * view.terminal.viewWidth).ceilToDouble() + padding.horizontal;
+    final height = (cell.height * view.terminal.viewHeight).ceilToDouble() + padding.vertical;
+    return LayoutBuilder(builder: (context, box) {
+      if (box.maxWidth <= 0 || box.maxHeight <= 0) return const SizedBox.shrink();
+      final displayWidth = box.maxWidth * zoom;
+      final scale = displayWidth / width;
+      final displayHeight = math.max(box.maxHeight, height * scale);
+      Widget canvas = SizedBox(
+        width: displayWidth,
+        height: displayHeight,
+        child: FittedBox(
+          fit: BoxFit.fill,
+          child: SizedBox(width: width, height: displayHeight / scale, child: view),
+        ),
+      );
+      if (displayHeight > box.maxHeight) {
+        canvas = SingleChildScrollView(primary: false, child: canvas);
+      }
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: canvas,
+      );
+    });
   }
 }
 
@@ -310,14 +447,10 @@ class _WatchTerminal extends xterm.Terminal {
         allowKittyClipboard: false,
       );
 
-  // Only the local renderer supplies cell pixel dimensions. Ignore the
-  // remote xterm window operation (CSI 8 t), including its allocation sizes.
+  // Ignore remote window operations (CSI 8 t). Neither terminal output nor
+  // the phone's layout owns the relay geometry.
   @override
-  void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {
-    if (pixelWidth != null && pixelHeight != null) {
-      super.resize(width, height, pixelWidth, pixelHeight);
-    }
-  }
+  void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {}
 
   // Display link text, not an actionable or retained OSC 8 URI.
   @override

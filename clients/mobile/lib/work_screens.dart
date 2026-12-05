@@ -468,26 +468,6 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
     ),
   );
 
-  void _watch(WorkItem owner, int slot) {
-    final client = widget.client;
-    final origin = widget.origin;
-    final onSignInRequired = widget.onSignInRequired;
-    // The full-screen terminal must not enter Flutter's transition snapshots.
-    Navigator.of(context, rootNavigator: true).push<void>(
-      PageRouteBuilder<void>(
-        allowSnapshotting: false,
-        transitionDuration: Duration.zero,
-        reverseTransitionDuration: Duration.zero,
-        pageBuilder: (_, _, _) => TerminalScreen(
-          memberName: owner.owner ?? 'Team member #$slot',
-          connect: () =>
-              client.watchTerminal(origin, teamId: owner.teamId, slotId: slot),
-          onSignInRequired: onSignInRequired,
-        ),
-      ),
-    );
-  }
-
   Widget _detail(BuildContext context, VoidCallback? retry, String? rateLimit) {
     final current = item;
     return ListView(
@@ -539,7 +519,15 @@ class _WorkDetailScreenState extends State<_WorkDetailScreen> {
                 if (current.ownerSlotId case final slot?)
                   TextButton.icon(
                     key: const ValueKey('watch-terminal'),
-                    onPressed: () => _watch(current, slot),
+                    onPressed: () => openTerminalWatch(
+                      context,
+                      client: widget.client,
+                      origin: widget.origin,
+                      teamId: current.teamId,
+                      slotId: slot,
+                      memberName: current.owner,
+                      onSignInRequired: widget.onSignInRequired,
+                    ),
                     icon: const Icon(Icons.terminal_outlined),
                     label: const Text('Watch terminal'),
                   ),

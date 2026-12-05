@@ -83,6 +83,8 @@ final class _Seed implements FactoryTransport {
         'id': 1,
         'slots': [
           {
+            'id': 42,
+            'preset_id': 1,
             'display_name': 'Release coordinator',
             'role': 'lead',
             'provider': 'codex-cli',
@@ -237,6 +239,7 @@ void main() {
                 await t.ensureVisible(members);
                 await tap(members);
                 expect(find.text('Release coordinator'), findsOneWidget);
+                expect(find.text('Watch terminal'), findsOneWidget);
               }
             }
           } else if (screen == 'campaigns') {

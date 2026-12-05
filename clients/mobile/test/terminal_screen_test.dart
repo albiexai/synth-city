@@ -46,6 +46,10 @@ Future<void> _open(
   Stream<TerminalWatchEvent> Function() connect, {
   VoidCallback? signIn,
 }) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = const Size(390, 844);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  addTearDown(tester.view.resetPhysicalSize);
   await tester.pumpWidget(
     MaterialApp(
       theme: blueHourTheme(Brightness.light),
@@ -228,6 +232,86 @@ void main() {
     expect(_view, findsNothing);
   });
 
+  testWidgets('full-width footer redraws never displace agent output', (tester) async {
+    final nativeModes = <bool>[];
+    const display = MethodChannel('synth_mobile/terminal_display');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(display, (call) async {
+      expect(call.method, 'setFullscreen');
+      nativeModes.add(call.arguments as bool);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(display, null));
+    _protect(tester);
+    final feeds = _Feeds();
+    await _open(tester, feeds.connect);
+    feeds.send(const TerminalConnected());
+    feeds.send(const TerminalOutput('\x1b[2J\x1b[1;1Hagent output'));
+    await tester.pump();
+    final model = _model(tester);
+
+    Future<void> repaint(int tick) async {
+      final footer = 'working $tick'.padRight(79, '-') + '|';
+      feeds.send(TerminalOutput('\x1b[24;1H$footer\x1b[1;13H'));
+      await tester.pump();
+      expect(model.buffer.lines.length, 24);
+      expect(model.buffer.lines[0].getText(), startsWith('agent output'));
+      expect(model.buffer.lines[23].getText(), footer);
+    }
+
+    await repaint(1);
+    await repaint(2);
+    double paintedWidth() => tester.getTopRight(_view).dx - tester.getTopLeft(_view).dx;
+    expect(paintedWidth(), closeTo(390, 0.01));
+    final left = tester.getTopLeft(_view).dx;
+    await tester.dragFrom(const Offset(290, 350), const Offset(-160, 0));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(_view).dx, closeTo(left, 0.01));
+    await repaint(3);
+    await tester.tap(find.byTooltip('Increase terminal text size'));
+    await tester.pump();
+    await repaint(4);
+    expect(paintedWidth(), greaterThan(390));
+    await tester.dragFrom(const Offset(290, 350), const Offset(-160, 0));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(_view).dx, lessThan(left));
+    await tester.tap(find.byTooltip('Fit terminal to width'));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(_view).dx, closeTo(left, 0.01));
+    expect(paintedWidth(), closeTo(390, 0.01));
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pump();
+    await repaint(5);
+    expect(paintedWidth(), closeTo(844, 0.01));
+    expect(find.byType(AppBar), findsNothing);
+    expect(find.text('Read-only'), findsNothing);
+    expect(nativeModes, [true]);
+    await tester.tapAt(const Offset(100, 100));
+    await tester.pumpAndSettle();
+    expect(find.text('Live'), findsOneWidget);
+    await tester.tap(find.byTooltip('Hide terminal controls'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AppBar), findsNothing);
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
+    expect(find.text('Live'), findsOneWidget);
+    expect(_model(tester), same(model));
+    expect(feeds.attempts, hasLength(1));
+    expect(nativeModes, [true, false, true, false]);
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pumpAndSettle();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(_view, findsNothing);
+    expect(nativeModes.last, isTrue);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(find.text('Reconnect'), findsOneWidget);
+    expect(feeds.attempts, hasLength(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(nativeModes.last, isFalse);
+  });
+
   testWidgets('scrollback is bounded, scrollable and local to this watch', (
     tester,
   ) async {
@@ -319,19 +403,14 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.drag(_view, const Offset(0, -100));
-    final initial = tester.widget<xterm.TerminalView>(_view).textStyle.fontSize;
+    double paintedWidth() => tester.getTopRight(_view).dx - tester.getTopLeft(_view).dx;
+    final initial = paintedWidth();
     await tester.tap(find.byTooltip('Increase terminal text size'));
     await tester.pump();
-    expect(
-      tester.widget<xterm.TerminalView>(_view).textStyle.fontSize,
-      greaterThan(initial),
-    );
+    expect(paintedWidth(), greaterThan(initial));
     await tester.tap(find.byTooltip('Decrease terminal text size'));
     await tester.pump();
-    expect(
-      tester.widget<xterm.TerminalView>(_view).textStyle.fontSize,
-      initial,
-    );
+    expect(paintedWidth(), closeTo(initial, 0.01));
     expect(tester.testTextInput.isVisible, isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(

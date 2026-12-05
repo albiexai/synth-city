@@ -9,6 +9,7 @@ final class UnknownTeam extends FactoryReadException {
 
 final class TeamMember {
   const TeamMember._(
+    this.slotId,
     this.name,
     this.role,
     this.harness,
@@ -16,6 +17,7 @@ final class TeamMember {
     this.effort,
   );
 
+  final int? slotId;
   final String? name;
   final String? role;
   final String? harness;
@@ -49,9 +51,18 @@ final class TeamMember {
   static List<TeamMember> _members(_Json data, int presetId) {
     if (_positiveId(data['id']) != presetId) throw const FactoryReadException();
     final slots = _expect<List<Object?>>(data['slots']);
+    // IDs are database slot IDs, not positions, mail members or sessions.
+    final seen = <int>{};
+    final duplicates = <int>{};
+    for (final value in slots) {
+      final id = _expect<_Json>(value)['id'];
+      if (id is int && id > 0 && !seen.add(id)) duplicates.add(id);
+    }
     return List<TeamMember>.unmodifiable(
       slots.map((value) {
         final slot = _expect<_Json>(value);
+        final id = slot['id'];
+        final parent = slot['preset_id'];
         final options = _expect<_Json?>(slot['launch_options']);
         final harness = switch (_text(slot['provider'])) {
           'claude-code' => 'Claude Code',
@@ -64,6 +75,13 @@ final class TeamMember {
           _ => null,
         };
         return TeamMember._(
+          parent is int &&
+                  parent == presetId &&
+                  id is int &&
+                  id > 0 &&
+                  !duplicates.contains(id)
+              ? id
+              : null,
           _text(slot['display_name']),
           _text(slot['role']),
           harness,
