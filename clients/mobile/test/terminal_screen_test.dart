@@ -46,6 +46,10 @@ Future<void> _open(
   Stream<TerminalWatchEvent> Function() connect, {
   VoidCallback? signIn,
 }) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = const Size(390, 844);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  addTearDown(tester.view.resetPhysicalSize);
   await tester.pumpWidget(
     MaterialApp(
       theme: blueHourTheme(Brightness.light),
@@ -229,10 +233,15 @@ void main() {
   });
 
   testWidgets('full-width footer redraws never displace agent output', (tester) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(390, 844);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
+    final nativeModes = <bool>[];
+    const display = MethodChannel('synth_mobile/terminal_display');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(display, (call) async {
+      expect(call.method, 'setFullscreen');
+      nativeModes.add(call.arguments as bool);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(display, null));
     _protect(tester);
     final feeds = _Feeds();
     await _open(tester, feeds.connect);
@@ -274,6 +283,21 @@ void main() {
     await tester.pump();
     await repaint(5);
     expect(paintedWidth(), closeTo(844, 0.01));
+    expect(find.byType(AppBar), findsNothing);
+    expect(find.text('Read-only'), findsNothing);
+    expect(nativeModes, [true]);
+    await tester.tapAt(const Offset(100, 100));
+    await tester.pumpAndSettle();
+    expect(find.text('Live'), findsOneWidget);
+    await tester.tap(find.byTooltip('Hide terminal controls'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AppBar), findsNothing);
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
+    expect(find.text('Live'), findsOneWidget);
+    expect(_model(tester), same(model));
+    expect(feeds.attempts, hasLength(1));
+    expect(nativeModes, [true, false, true, false]);
   });
 
   testWidgets('scrollback is bounded, scrollable and local to this watch', (

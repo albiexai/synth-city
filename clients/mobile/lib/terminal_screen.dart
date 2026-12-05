@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm2/xterm.dart' as xterm;
@@ -74,6 +75,7 @@ class _TerminalScreenState extends State<TerminalScreen>
   ModalRoute<dynamic>? _route;
   bool _started = false;
   bool _protected = false;
+  bool _showLandscapeControls = false;
   int _zoomSteps = 0; // Zero shows every column; each step enlarges by 25%.
   final _pointerPolicy = xterm.TerminalController(
     pointerInputs: const xterm.PointerInputs.none(),
@@ -96,6 +98,9 @@ class _TerminalScreenState extends State<TerminalScreen>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _route = ModalRoute.of(context);
+    if (MediaQuery.orientationOf(context) == Orientation.portrait) {
+      _showLandscapeControls = false;
+    }
     if (!_visible) {
       _interrupt();
     } else if (!_started) {
@@ -146,6 +151,7 @@ class _TerminalScreenState extends State<TerminalScreen>
     setState(() {
       _status = _Status.connecting;
       _message = null;
+      _showLandscapeControls = false;
       _protected = false;
     });
 
@@ -228,14 +234,25 @@ class _TerminalScreenState extends State<TerminalScreen>
   Widget build(BuildContext context) {
     final terminal = _terminal;
     final canReconnect = _status == _Status.ended || _status == _Status.failed;
+    final landscapeLive = _status == _Status.live &&
+        MediaQuery.orientationOf(context) == Orientation.landscape;
+    final fullscreen = landscapeLive && !_showLandscapeControls;
+    void toggleControls() =>
+        setState(() => _showLandscapeControls = !_showLandscapeControls);
     return Scaffold(
-      appBar: AppBar(
+      appBar: fullscreen ? null : AppBar(
         title: Text(
           _protected ? widget.memberName : 'Watch terminal',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          if (landscapeLive)
+            IconButton(
+              tooltip: 'Hide terminal controls',
+              onPressed: toggleControls,
+              icon: const Icon(Icons.fullscreen),
+            ),
           if (_zoomSteps > 0)
             IconButton(
               tooltip: 'Fit terminal to width',
@@ -259,10 +276,11 @@ class _TerminalScreenState extends State<TerminalScreen>
         ],
       ),
       body: SafeArea(
-        top: false,
+        top: fullscreen,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (fullscreen) const _ImmersiveBars() else
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: Wrap(
@@ -301,6 +319,10 @@ class _TerminalScreenState extends State<TerminalScreen>
                   ? ColoredBox(color: _paneTheme.background)
                   : Semantics(
                       label: 'Read-only terminal output',
+                      hint: landscapeLive
+                          ? (fullscreen ? 'Show terminal controls' : 'Hide terminal controls')
+                          : null,
+                      onTap: landscapeLive ? toggleControls : null,
                       excludeSemantics: true,
                       child: ExcludeFocus(
                         child: _WatchViewport(
@@ -319,6 +341,7 @@ class _TerminalScreenState extends State<TerminalScreen>
                             simulateScroll: false,
                             shortcuts: const {},
                             onCopy: (_) async {},
+                            onTapUp: landscapeLive ? (_, _) => toggleControls() : null,
                             onPaste: () async {},
                             onLongPressStart: (_, _) {},
                           ),
@@ -331,6 +354,40 @@ class _TerminalScreenState extends State<TerminalScreen>
       ),
     );
   }
+}
+
+// Scope the native bars to the visible live viewer. Leaving the route,
+// rotating back, or losing the feed removes this widget and restores them.
+class _ImmersiveBars extends StatefulWidget {
+  const _ImmersiveBars();
+
+  @override
+  State<_ImmersiveBars> createState() => _ImmersiveBarsState();
+}
+
+class _ImmersiveBarsState extends State<_ImmersiveBars> {
+  static const _display = MethodChannel('synth_mobile/terminal_display');
+
+  void _setFullscreen(bool enabled) {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_display.invokeMethod<void>('setFullscreen', enabled));
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _setFullscreen(true);
+  }
+
+  @override
+  void dispose() {
+    _setFullscreen(false);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }
 
 // The relay attaches tmux with an unsized PTY and this viewer sends no resize

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:synth_mobile/main.dart' as app;
@@ -31,7 +32,7 @@ void main() {
       await t.pump();
     }
 
-    Future<void> watchAndReturn(String banner, Finder returnTo) async {
+    Future<void> watchAndReturn(String banner, Finder returnTo, {bool rotate = false}) async {
       // Assert booleans only. Never put pane text in a diagnostic or artifact.
       var sawBanner = false;
       final view = find.byType(TerminalView);
@@ -46,12 +47,27 @@ void main() {
       expect(t.widget<TerminalView>(view).readOnly, isTrue);
       expect(find.text('Read-only'), findsOneWidget);
       expect(find.text('Live'), findsOneWidget);
+      if (rotate) {
+        final model = t.widget<TerminalView>(view).terminal;
+        await SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft]);
+        for (var i = 0; i < 100 && find.byType(AppBar).evaluate().isNotEmpty; i++) {
+          await t.pump(const Duration(milliseconds: 100));
+        }
+        expect(find.byType(AppBar), findsNothing);
+        expect(find.text('Read-only'), findsNothing);
+        expect(t.widget<TerminalView>(view).terminal, same(model));
+      }
       await t.binding.handlePopRoute();
       await t.pumpAndSettle();
       expect(view, findsNothing);
       expect(returnTo, findsOneWidget);
+      if (rotate) {
+        await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+        await t.pumpAndSettle();
+      }
     }
 
+    addTearDown(() => SystemChrome.setPreferredOrientations([]));
     app.main();
     await waitFor(find.text('http://127.0.0.1:18765'));
     await tap(keyed('nav-teams'));
@@ -67,7 +83,7 @@ void main() {
       scrollable: find.descendant(of: roster, matching: find.byType(Scrollable)),
     );
     await tap(member);
-    await watchAndReturn('codex e2e fake ready', roster);
+    await watchAndReturn('codex e2e fake ready', roster, rotate: true);
 
     await tap(keyed('nav-overview'));
     await tap(keyed('count-attention'));
