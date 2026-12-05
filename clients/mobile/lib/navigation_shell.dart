@@ -66,9 +66,19 @@ class _ShellState extends State<_Shell> {
   }
 
   void about() {
-    Navigator.of(
-      context,
-    ).push<void>(mobileRoute(context, (_) => AboutScreen(origin: origin)));
+    final controller = widget.controller;
+    Navigator.of(context).push<void>(
+      mobileRoute(
+        context,
+        (_) => ListenableBuilder(
+          listenable: controller,
+          builder: (_, _) => AboutScreen(
+            origin: controller.origin,
+            factoryName: controller.factoryName,
+          ),
+        ),
+      ),
+    );
   }
 
   Widget root(int index) {
@@ -84,7 +94,23 @@ class _ShellState extends State<_Shell> {
           onRefresh: controller.refresh,
           child: Scaffold(
             appBar: AppBar(
-              title: const CompactLogo(),
+              toolbarHeight:
+                  kToolbarHeight *
+                  MediaQuery.textScalerOf(context).scale(16) /
+                  16,
+              title: Row(
+                children: [
+                  const CompactLogo(width: 112),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FactoryIdentity(
+                      origin: origin,
+                      name: controller.factoryName,
+                      inToolbar: true,
+                    ),
+                  ),
+                ],
+              ),
               actions: [
                 ReadOverflow(
                   refreshKey: 'overview-refresh',

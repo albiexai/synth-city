@@ -31,6 +31,9 @@ final class _Seed implements FactoryTransport {
     }
     final stamp = _now.toUtc().toIso8601String();
     final snapshot = switch (uri.path) {
+      '/api/v1/status' => {
+        'instance': {'name_configured': true, 'name': 'Atlas Factory'},
+      },
       '/api/v1/factory/overview' => fixture('overview', 'normal'),
       '/api/v1/factory/work-items' => fixture('work-items', 'first_page'),
       '/api/v1/factory/work-items/132' => {

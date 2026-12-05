@@ -44,13 +44,6 @@ class OverviewDashboard extends StatelessWidget {
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
               children: [
-                Semantics(
-                  header: true,
-                  child: Text(
-                    controller.origin.toString(),
-                    style: Theme.of(context).textTheme.titleLarge,
-                  ),
-                ),
                 if (observation != null)
                   _ReadStatus(controller: controller)
                 else if (controller.status == OverviewStatus.unavailable)

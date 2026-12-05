@@ -46,6 +46,14 @@ void main() {
     app.main();
     await tester.pumpAndSettle(const Duration(milliseconds: 100));
     expect(find.text('Needs you'), findsOneWidget);
+    const factoryName = String.fromEnvironment('EXPECTED_FACTORY');
+    expect(factoryName, isNotEmpty);
+    final identity = find.text(factoryName);
+    for (var i = 0; i < 50 && identity.evaluate().isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(identity, findsOneWidget);
+    expect(find.text('http://127.0.0.1:18765'), findsOneWidget);
     final lastRead = find.byWidgetPredicate(
       (w) =>
           w is Tooltip && (w.message ?? '').startsWith('Last successful read:'),

@@ -21,10 +21,51 @@ class CompactLogo extends StatelessWidget {
   }
 }
 
-class AboutScreen extends StatelessWidget {
-  const AboutScreen({required this.origin, super.key});
+class FactoryIdentity extends StatelessWidget {
+  const FactoryIdentity({
+    super.key,
+    required this.origin,
+    required this.name,
+    this.inToolbar = false,
+  });
 
   final Uri origin;
+  final String? name;
+  final bool inToolbar;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final url = origin.origin;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (name != null && name != url)
+          Text(
+            name!,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.titleLarge,
+          ),
+        Text(
+          url,
+          maxLines: inToolbar ? 1 : null,
+          overflow: inToolbar ? TextOverflow.ellipsis : null,
+          style: theme.textTheme.bodyMedium!.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class AboutScreen extends StatelessWidget {
+  const AboutScreen({required this.origin, this.factoryName, super.key});
+
+  final Uri origin;
+  final String? factoryName;
 
   @override
   Widget build(BuildContext context) {
@@ -79,7 +120,7 @@ class AboutScreen extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(height: 6),
-                        Text(origin.origin, style: text.bodyLarge),
+                        FactoryIdentity(origin: origin, name: factoryName),
                       ],
                     ),
                   ),
