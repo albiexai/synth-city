@@ -148,7 +148,8 @@ final class WorkItem {
   }
 }
 
-/// Scope and progress confirmed by the Work projection, not the discovery read.
+/// Scope and progress confirmed on this page, not inferred from a request
+/// filter, discovery read, or another page from the same cursor chain.
 final class WorkCampaign {
   const WorkCampaign._(this.id, this.selector, this.inScope, this.done);
 

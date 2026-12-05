@@ -71,5 +71,35 @@ void main() {
       scrollable: find.descendant(of: list, matching: find.byType(Scrollable)),
     );
     expect(outside, findsOneWidget);
+
+    // A previous team filter and campaign preference must not narrow a
+    // factory-wide count. Verify actual row identities, not just the label.
+    await tap(keyed('work-team'));
+    await tap(keyed('team-${expected['team']}'));
+    await tap(keyed('nav-overview'));
+    final attention = expected['attentionItems'] as List;
+    expect(tester.widget<Text>(keyed('count-attention')).data, '${attention.length}');
+    await tap(keyed('tile-attention'));
+    final noun = attention.length == 1 ? 'item' : 'items';
+    await waitFor(find.text('${attention.length} $noun, all time'));
+    expect(find.text('All teams'), findsOneWidget);
+    for (final id in attention) {
+      await waitFor(keyed('work-item-$id'));
+    }
+
+    // Open this exact campaign from the dashboard, not the last Work filter.
+    await tap(keyed('nav-overview'));
+    await tap(headline);
+    await waitFor(find.text('${expected['scope']} issues in scope · ${expected['selector']}'));
+    for (final id in expected['campaignItems'] as List) {
+      await tester.scrollUntilVisible(
+        keyed('work-item-$id'), 150,
+        scrollable: find.descendant(of: list, matching: find.byType(Scrollable)),
+      );
+      expect(keyed('work-item-$id'), findsOneWidget);
+    }
+    for (final id in attention) {
+      expect(keyed('work-item-$id'), findsNothing);
+    }
   });
 }

@@ -514,7 +514,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('tile-total')),
-          matching: find.text('1'),
+          matching: find.text('View all 1'),
         ),
         findsOneWidget,
       );

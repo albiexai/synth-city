@@ -110,8 +110,12 @@ def probe(root, version):
     require(set(items) == {104, 105} and scoped["total"] == 2 and len(outside) == 1
             and all_time["total"] > scope and all_time.get("campaign") is None,
             "fixture does not distinguish campaign scope, tracked Work and all time")
+    attention = [i["item"]["id"] for i in all_time["items"] if i["category"] == "attention"]
+    require(len(attention) > 0 and not set(attention).intersection(items.values()),
+            "expected attention items outside the active campaign")
     print(json.dumps(dict(team=TEAM, done=done, scope=scope, closed=closed, selector=campaign["selector"],
-                          allTime=all_time["total"], mergedItem=items[104], outsideItem=outside[0])))
+                          allTime=all_time["total"], mergedItem=items[104], outsideItem=outside[0],
+                          campaignItems=sorted(items.values()), attentionItems=attention)))
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
+import 'package:synth_mobile/read_scaffold.dart' show localStamp;
 
 import 'overflow_actions.dart';
 import 'overview_campaign_fixture.dart';
@@ -143,7 +144,12 @@ void main() {
         for (final size in [const Size(390, 844), const Size(844, 390)]) {
           t.view.physicalSize = size;
           await t.pumpAndSettle();
-          await t.ensureVisible(_tile('attention'));
+          // A resize preserves the old scroll offset, which can now be past
+          // the attention tile. Start at the heading before searching forward.
+          final scroll = t.state<ScrollableState>(find.byType(Scrollable));
+          scroll.position.jumpTo(scroll.position.minScrollExtent);
+          await t.pumpAndSettle();
+          await t.scrollUntilVisible(_tile('attention'), 100);
           await t.pumpAndSettle();
           expect(t.takeException(), isNull);
           expect(
@@ -209,7 +215,9 @@ void main() {
     expect(_tile('attention'), findsNothing);
     await t.tap(find.text('Retry'));
     await t.pumpAndSettle();
-    _expectAttention(0);
+    expect(find.text('No work items need attention or review.'), findsOneWidget);
+    expect(_tile('attention'), findsNothing);
+    expect(find.text('View all 0'), findsOneWidget);
     expect(find.text('Overview unavailable'), findsNothing);
   });
 
@@ -250,12 +258,8 @@ void main() {
             () => counts(9),
           ]);
         await open(t, transport);
-        final read = find.byWidgetPredicate(
-          (w) =>
-              w is Tooltip &&
-              (w.message ?? '').startsWith('Last successful read:'),
-        );
-        final stamp = t.widget<Tooltip>(read).message!;
+        final stamp = 'Last successful read: ${localStamp(DateTime.utc(2026, 1, 1, 10))} (local)';
+        expect(find.byTooltip(RegExp('Last successful read')), findsNothing);
         await t.pump(const Duration(seconds: 5));
         await refreshVisible(t);
         _expectAttention(12);
@@ -279,6 +283,8 @@ void main() {
       await t.pump(const Duration(hours: 2));
       expect(find.text('Sign-in required'), findsOneWidget);
       expect(_tile('attention'), findsNothing);
+      expect(_tile('total'), findsNothing);
+      expect(find.byTooltip(RegExp('Observation time')), findsNothing);
       expect(find.byTooltip(RegExp('Last successful read')), findsNothing);
       expect(find.text('Overview unavailable'), findsNothing);
       await expectRefreshDisabled(t);
@@ -296,11 +302,16 @@ void main() {
     t,
   ) async {
     final transport = _Transport()
-      ..replies.addAll([() => counts(2), () => FactoryResponse(401, [])]);
+      ..replies.addAll([() => counts(0), () => FactoryResponse(401, [])]);
     await open(t, transport);
+    final clear = find.text('No work items need attention or review.');
+    expect(clear, findsOneWidget);
     await refreshVisible(t);
     expect(find.text('Sign-in required'), findsOneWidget);
     expect(_tile('attention'), findsNothing);
+    expect(clear, findsNothing);
+    expect(find.byTooltip(RegExp('Observation time')), findsNothing);
+    expect(_tile('total'), findsNothing);
     expect(find.textContaining('Stale'), findsNothing);
   });
 

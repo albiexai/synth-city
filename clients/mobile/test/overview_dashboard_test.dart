@@ -27,7 +27,6 @@ const _counts = {
 const _tiles = [
   ('attention', 'Needs attention', 3),
   ('review', 'In review', 2),
-  ('total', 'Total', 24),
   ('active', 'Active', 10),
   ('queued', 'Queued', 1),
   ('split', 'Split', 0),
@@ -87,6 +86,7 @@ Future<void> _open(
   Brightness brightness = Brightness.light,
   double scale = 1,
   ValueChanged<String>? openWork,
+  ValueChanged<int>? openCampaign,
 }) async {
   t.view.devicePixelRatio = 1;
   t.view.physicalSize = const Size(390, 844);
@@ -100,6 +100,7 @@ Future<void> _open(
         body: OverviewDashboard(
           controller: controller,
           openWork: openWork ?? (_) => fail('Unexpected navigation'),
+          openCampaign: openCampaign ?? (_) => fail('Unexpected campaign navigation'),
           changeController: () => fail('Unexpected controller change'),
         ),
       ),
@@ -124,7 +125,7 @@ void main() {
           if (empty) return liveCampaignPage([]);
           if (uri.queryParameters['cursor'] == 'next') {
             return liveCampaignPage([
-              liveCampaignRow(22, 1),
+              liveCampaignRow(22, 3),
               liveCampaignRow(33, 2, status: 'finishing'),
               liveCampaignRow(44, 3, status: 'finished'),
             ]);
@@ -135,27 +136,47 @@ void main() {
         expect(uri.hasQuery, isFalse);
         return ok({
           'preset_id': team,
-          'campaign': team == 1
-              ? teamCampaign()
-              : teamCampaign(status: 'finishing', done: 0, scope: null, closed: 0),
+          'campaign': switch (team) {
+            1 => {...teamCampaign(), 'backlog_stale': true},
+            2 => teamCampaign(status: 'finishing', done: 0, scope: null, closed: 0),
+            _ => teamCampaign(done: 0, scope: 0, closed: 0),
+          },
         });
       };
     final controller = _controller(t, wire);
     await controller.refresh();
-    await _open(t, controller);
+    final opened = <int>[];
+    await _open(t, controller, openCampaign: opened.add);
     expect(requests.map((u) => u.path), [
       campaignListPath,
       campaignListPath,
       '/api/v1/agent-teams/presets/1/summary',
+      '/api/v1/agent-teams/presets/3/summary',
       '/api/v1/agent-teams/presets/2/summary',
     ]);
-    expect(find.text('Active campaign · Crew 1 · #1'), findsOneWidget);
+    expect(t.getTopLeft(find.text('Observed just now')).dy,
+        lessThan(t.getTopLeft(find.text('Needs you')).dy));
+    expect(t.getBottomLeft(_tile('attention')).dy,
+        lessThan(t.getTopLeft(find.text('Active campaigns')).dy));
+    expect(find.text('Crew 1 · #1'), findsOneWidget);
     expect(find.text('12 of 18 done'), findsOneWidget);
     expect(find.text('6 closed without delivery'), findsOneWidget);
-    expect(find.text('Active campaign · Crew 2 · #2'), findsOneWidget);
+    expect(find.text('Backlog observation is stale'), findsOneWidget);
+    expect(find.text('Crew 2 · #2'), findsOneWidget);
+    expect(find.text('0 of 0 done'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
     expect(find.text('0 done'), findsOneWidget);
     expect(find.text('scope unknown'), findsOneWidget);
     expect(find.text('0 closed without delivery'), findsNothing);
+    for (final (label, id) in [('Crew 1 · #1', 11), ('Crew 3 · #3', 22), ('Crew 2 · #2', 33)]) {
+      final team = find.text(label);
+      await t.ensureVisible(team);
+      await t.pump();
+      final card = find.bySemanticsLabel(RegExp('^milestone:$id, '));
+      expect(t.getSemantics(card).getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+      await t.tap(team);
+      expect(opened.last, id);
+    }
     empty = true;
     await controller.refresh();
     await t.pump();
@@ -170,7 +191,7 @@ void main() {
     final wire = _Observation(t.binding.clock.now());
     final controller = _controller(t, wire);
     final slow = Completer<FactoryResponse>();
-    var listStatus = 200, firstTeamStatus = 200;
+    var listStatus = 503, firstTeamStatus = 200;
     wire.campaignRead = (uri) {
       if (uri.path == campaignListPath) {
         return listStatus == 200
@@ -184,8 +205,12 @@ void main() {
       }
       return slow.future;
     };
-    final reading = controller.refresh();
+    await controller.refresh();
     await _open(t, controller);
+    expect(find.text('Campaign progress unavailable'), findsOneWidget);
+    expect(find.text('12 of 18 done'), findsNothing);
+    listStatus = 200;
+    final reading = controller.refresh();
     expect(t.widget<Text>(_number('attention')).data, '3');
     slow.complete(const FactoryResponse(503, []));
     await reading;
@@ -199,11 +224,14 @@ void main() {
     await t.pump();
     expect(find.text('Campaign progress is stale · refresh failed'), findsOneWidget);
     expect(find.text('12 of 18 done'), findsOneWidget);
+    final staleCard = find.bySemanticsLabel(RegExp('^milestone:1, '));
+    expect(t.getSemantics(staleCard).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
     expect(t.widget<Text>(_number('attention')).data, '3');
     listStatus = 200;
     firstTeamStatus = 401;
     await controller.refresh();
     await t.pump();
+    expect(find.byTooltip(RegExp('Observation time')), findsNothing);
     expect(find.text('Sign-in required'), findsOneWidget);
     expect(find.text('12 of 18 done'), findsNothing);
     expect(_tile('attention'), findsNothing);
@@ -224,7 +252,8 @@ void main() {
           : FactoryResponse(status, []);
     };
     await controller.refresh();
-    await _open(t, controller);
+    final opened = <int>[];
+    await _open(t, controller, openCampaign: opened.add);
     final stale = find.text('Campaign progress is stale · refresh failed');
     final unavailable = find.text('Campaign progress unavailable');
     Future<void> refresh() async {
@@ -237,6 +266,8 @@ void main() {
     expect(find.text('2 of 18 done'), findsOneWidget);
     expect(stale, findsOneWidget);
     expect(unavailable, findsNothing);
+    await t.tap(find.text('2 of 18 done'));
+    expect(opened, [11]);
     expect(find.text('Live'), findsOneWidget);
     status = 200;
     done = 5;
@@ -256,7 +287,7 @@ void main() {
     status = 503;
     teamId = 2;
     await refresh();
-    expect(find.text('Active campaign · Crew 2 · #2'), findsOneWidget);
+    expect(find.text('Crew 2 · #2'), findsOneWidget);
     expect(find.text('5 of 18 done'), findsNothing);
     expect(unavailable, findsOneWidget);
     expect(stale, findsNothing);
@@ -287,17 +318,21 @@ void main() {
     await controller.refresh();
     await t.pump();
     expect(summaryReads, ['/api/v1/agent-teams/presets/1/summary']);
-    for (final id in [1, 2, 3]) {
-      expect(find.text('Active campaign · Crew $id · #$id'), findsOneWidget);
-    }
-    expect(find.text('1 of 18 done'), findsOneWidget);
-    expect(find.text('2 of 18 done'), findsOneWidget);
-    expect(find.text('Campaign progress is stale · refresh failed'), findsNWidgets(2));
-    expect(find.text('Campaign progress unavailable'), findsOneWidget);
     expect(find.textContaining('Rate limited'), findsOneWidget);
+    for (final id in [1, 2, 3]) {
+      final team = find.text('Crew $id · #$id');
+      await t.scrollUntilVisible(team, 160);
+      final card = find.ancestor(of: team, matching: find.byType(Card));
+      expect(find.descendant(
+        of: card, matching: find.text(id == 3 ? 'Campaign progress unavailable' : '$id of 18 done'),
+      ), findsOneWidget);
+      expect(find.descendant(
+        of: card, matching: find.text('Campaign progress is stale · refresh failed'),
+      ), id == 3 ? findsNothing : findsOneWidget);
+    }
   });
 
-  testWidgets('a broken cursor chain keeps only identified teams, once', (
+  testWidgets('a broken cursor chain cannot identify exact campaign work', (
     t,
   ) async {
     final requests = <Uri>[];
@@ -316,9 +351,59 @@ void main() {
     final controller = _controller(t, wire);
     await controller.refresh();
     await _open(t, controller);
+    await t.scrollUntilVisible(find.text('Some active campaigns could not be read'), 160);
+    expect(find.text('12 of 18 done'), findsNothing);
+    final title = find.text('Campaign #2');
+    await t.ensureVisible(title);
+    final card = find.bySemanticsLabel(RegExp('^Campaign #2, '));
+    expect(t.getSemantics(card).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
+  });
+
+  testWidgets('ambiguous campaign identity and wrong-team summaries have no links', (t) async {
+    final wire = _Observation(t.binding.clock.now())
+      ..campaignRead = (uri) {
+        if (uri.path == campaignListPath) {
+          return liveCampaignPage([
+            liveCampaignRow(11, 1),
+            liveCampaignRow(12, 1),
+            liveCampaignRow(23, 2),
+          ]);
+        }
+        return ok({'preset_id': 1, 'campaign': teamCampaign()});
+      };
+    final controller = _controller(t, wire);
+    await controller.refresh();
+    await _open(t, controller);
+    expect(find.text('12 of 18 done'), findsNothing);
+    expect(find.text('Crew 1 · #1'), findsNWidgets(2));
+    expect(find.text('Crew 2 · #2'), findsOneWidget);
+    final missing = find.text('Campaign progress unavailable');
+    expect(missing, findsNWidgets(3));
+    for (final id in [11, 12, 23]) {
+      final title = find.text('milestone:$id');
+      await t.ensureVisible(title);
+      await t.pump();
+      final card = find.bySemanticsLabel(RegExp('^milestone:$id, '));
+      expect(t.getSemantics(card).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
+    }
+  });
+
+  testWidgets('a malformed neighbour does not poison an exact campaign link', (t) async {
+    final wire = _Observation(t.binding.clock.now())
+      ..campaignRead = (uri) => uri.path == campaignListPath
+          ? liveCampaignPage([liveCampaignRow(11, null), liveCampaignRow(22, 2)])
+          : ok({'preset_id': 2, 'campaign': teamCampaign()});
+    final controller = _controller(t, wire);
+    await controller.refresh();
+    final opened = <int>[];
+    await _open(t, controller, openCampaign: opened.add);
     expect(find.text('Some active campaigns could not be read'), findsOneWidget);
-    expect(find.text('12 of 18 done'), findsOneWidget);
-    expect(requests.where((u) => u.path.endsWith('/summary')), hasLength(1));
+    expect(find.text('Campaign progress unavailable'), findsOneWidget);
+    final unknown = find.bySemanticsLabel(RegExp('^milestone:11, '));
+    expect(t.getSemantics(unknown).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
+    await t.ensureVisible(find.text('12 of 18 done'));
+    await t.tap(find.text('12 of 18 done'));
+    expect(opened, [22]);
   });
 
   testWidgets('urgency comes first and each whole tile opens its own filter', (
@@ -333,7 +418,14 @@ void main() {
     expect(top(find.text('Needs you')), lessThan(top(_tile('attention'))));
     expect(top(_tile('attention')), top(_tile('review')));
     expect(top(_tile('review')), lessThan(top(find.text('Work'))));
-    expect(top(find.text('Work')), lessThan(top(_tile('total'))));
+    expect(t.getRect(find.text('Work')).center.dy,
+        closeTo(t.getRect(_tile('total')).center.dy, 1));
+    expect(find.text('Total'), findsNothing);
+    final viewAll = find.text('View all 24');
+    expect(t.getSemantics(viewAll).getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    expect(t.getSize(_tile('total')).shortestSide, greaterThanOrEqualTo(48));
+    await t.tap(viewAll);
+    expect(filters, ['all']);
 
     final boxes = _tiles.map((entry) => t.getRect(_tile(entry.$1))).toList();
     for (var i = 1; i < boxes.length; i++) {
@@ -357,9 +449,9 @@ void main() {
       expect(t.getSize(tile).shortestSide, greaterThanOrEqualTo(48));
       // Deliberately tap the padding, rather than the number or label.
       await t.tapAt(t.getRect(tile).topLeft + const Offset(8, 8));
-      expect(filters.last, category == 'total' ? 'all' : category);
+      expect(filters.last, category);
     }
-    expect(filters, hasLength(_tiles.length));
+    expect(filters, ['all', for (final entry in _tiles) entry.$1]);
   });
 
   testWidgets('resolving the last attention item mutes but keeps its filter', (
@@ -395,9 +487,7 @@ void main() {
         final controller = _controller(t, wire);
         await controller.refresh();
         await _open(t, controller, brightness: brightness, scale: 2);
-        final theme = blueHourTheme(brightness);
-        final colors = theme.colorScheme;
-        final roles = theme.extension<BlueHourRoles>()!;
+        final colors = blueHourTheme(brightness).colorScheme;
         expect(
           t.getTopLeft(_tile('review')).dx,
           t.getTopLeft(_tile('attention')).dx,
@@ -416,32 +506,16 @@ void main() {
             text.style!.fontFeatures,
             contains(const FontFeature.tabularFigures()),
           );
-          final material = t.widget<Material>(
-            find.descendant(of: tile, matching: find.byType(Material)),
-          );
-          expect(
-            material.color,
-            count == 0
-                ? colors.surfaceContainerHighest
-                : colors.surfaceContainer,
-          );
-          final role = roles.workCategory(category);
-          if (count != 0 && role != null) {
-            final box = t.widget<DecoratedBox>(
-              find
-                  .ancestor(
-                    of: _number(category),
-                    matching: find.byType(DecoratedBox),
-                  )
-                  .first,
-            );
-            expect((box.decoration as BoxDecoration).color, role.fill);
-            expect(text.style!.color, role.ink);
-          } else {
-            expect(
-              text.style!.color,
-              count == 0 ? colors.onSurfaceVariant : colors.onSurface,
-            );
+          expect(text.style!.color,
+              count == 0 ? colors.onSurfaceVariant : colors.onSurface);
+          if (category == 'queued') {
+            expect(t.getTopLeft(tile).dy, greaterThan(t.getBottomLeft(_tile('active')).dy));
+          }
+          if (category == 'attention' || category == 'review') {
+            // A distinct shape, not just an amber tint, marks nonzero needs.
+            expect(find.descendant(of: tile, matching: find.byIcon(
+                category == 'attention' ? Icons.error_outline : Icons.rate_review_outlined)),
+                findsOneWidget);
           }
           expect(t.getSize(tile).shortestSide, greaterThanOrEqualTo(48));
           expect(t.takeException(), isNull);
@@ -485,29 +559,46 @@ void main() {
     (t) async {
       final wire = _Observation(
         t.binding.clock.now().subtract(const Duration(seconds: 59)),
-      );
+      )..counts = {..._counts, 'attention': 0, 'review': 0, 'unknown': 0};
       final controller = _controller(t, wire);
       await controller.refresh();
       await _open(t, controller);
       expect(find.text('Live'), findsOneWidget);
+      final clear = find.text('No work items need attention or review.');
+      expect(clear, findsOneWidget);
+      expect(_tile('attention'), findsNothing);
+      expect(_tile('unknown'), findsNothing);
       await t.pump(const Duration(seconds: 1));
       expect(find.text('Stale'), findsOneWidget);
+      expect(clear, findsNothing);
+      expect(_number('attention'), findsOneWidget);
+      expect(wire.reads, 1);
       expect(find.text('Observed 1 min ago'), findsOneWidget);
       wire.observed = t.binding.clock.now();
       await controller.refresh();
       await t.pump();
       expect(find.text('Live'), findsOneWidget);
+      expect(clear, findsOneWidget);
       wire.status = 503;
       await controller.refresh();
       await t.pump();
       expect(find.text('Stale'), findsOneWidget);
-      expect(t.widget<Text>(_number('attention')).data, '3');
+      expect(clear, findsNothing);
+      expect(t.widget<Text>(_number('attention')).data, '0');
       wire.status = 200;
       wire.observed = t.binding.clock.now().add(const Duration(seconds: 5));
       await controller.refresh();
       await t.pump();
       expect(find.text('Stale'), findsOneWidget);
+      expect(clear, findsNothing);
       expect(find.text('Controller time is ahead'), findsOneWidget);
+
+      wire.observed = t.binding.clock.now();
+      wire.counts = Map.of(wire.counts)..remove('review');
+      await controller.refresh();
+      await t.pump();
+      expect(clear, findsNothing, reason: 'Missing is not a confirmed zero.');
+      expect(find.text('Stale'), findsOneWidget);
     },
   );
 

@@ -9,12 +9,24 @@ class SquareMark extends StatelessWidget {
   final double size;
 
   @override
-  Widget build(BuildContext context) => Image.asset(
-    'assets/brand/synth_city_mark.png',
-    width: size,
-    height: size,
-    excludeFromSemantics: true,
-  );
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final mark = Image.asset(
+      'assets/brand/synth_city_mark.png',
+      width: size,
+      height: size,
+      excludeFromSemantics: true,
+    );
+    if (theme.brightness == Brightness.light) return mark;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(size / 5),
+        border: Border.all(color: theme.colorScheme.outline),
+      ),
+      position: DecorationPosition.foreground,
+      child: mark,
+    );
+  }
 }
 
 class CompactLogo extends StatelessWidget {

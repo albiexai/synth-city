@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
 import 'campaign_headline.dart';
+import 'overview_status_strip.dart';
 import 'overview_controller.dart';
 import 'read_components.dart';
 import 'read_scaffold.dart' show ReadRefreshIndicator, localStamp;
@@ -15,11 +16,13 @@ class OverviewDashboard extends StatelessWidget {
     super.key,
     required this.controller,
     required this.openWork,
+    required this.openCampaign,
     required this.changeController,
   });
 
   final OverviewController controller;
   final ValueChanged<String> openWork;
+  final ValueChanged<int> openCampaign;
   final VoidCallback changeController;
 
   @override
@@ -27,11 +30,19 @@ class OverviewDashboard extends StatelessWidget {
     listenable: controller,
     builder: (context, _) {
       final observation = controller.observation;
-      final now = controller.now();
+      final lastRead = controller.lastRead;
       final wait = controller.retryIn();
       final limited = wait > Duration.zero;
       final canRefresh = controller.canRefresh && !limited;
       Future<void> refresh() => VisibleRefresh.manual(context);
+      final rateNotice = limited && controller.status != OverviewStatus.signInRequired
+          ? Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Text(
+                'Rate limited · retry after ${localStamp(controller.now().add(wait))} (local)',
+              ),
+            )
+          : null;
       return Align(
         alignment: Alignment.topCenter,
         child: ConstrainedBox(
@@ -45,57 +56,89 @@ class OverviewDashboard extends StatelessWidget {
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
               children: [
-                if (observation != null)
-                  _ReadStatus(controller: controller)
-                else if (controller.status == OverviewStatus.unavailable)
-                  const _StatusMark(
-                    label: 'Unavailable',
-                    icon: Icons.cloud_off_outlined,
+                if (observation != null && lastRead != null) ...[
+                  ReadAgeClock(
+                    time: lastRead,
+                    observedAt: observation.generatedAt,
+                    clock: controller.now,
+                    builder: (context, now) {
+                      final fresh = controller.status == OverviewStatus.current &&
+                          isRecentObservation(now.difference(observation.generatedAt));
+                      final counts = observation.counts;
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          OverviewStatusStrip(
+                            observation: observation,
+                            lastRead: lastRead,
+                            now: now,
+                            fresh: fresh,
+                          ),
+                          if (rateNotice != null) Semantics(container: true, child: rateNotice),
+                          const _SectionHeading('Needs you'),
+                          if (fresh && counts['attention'] == 0 && counts['review'] == 0)
+                            Semantics(
+                              container: true,
+                              child: const Text('No work items need attention or review.'),
+                            )
+                          else
+                            _CountGrid(
+                              categories: const ['attention', 'review'],
+                              counts: counts,
+                              openWork: openWork,
+                              maxColumns: 2,
+                            ),
+                        ],
+                      );
+                    },
                   ),
-                if (limited &&
-                    controller.status != OverviewStatus.signInRequired)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Text(
-                      'Rate limited · retry after ${localStamp(now.add(wait))} (local)',
+                  if (controller.headlines.isNotEmpty ||
+                      controller.discovery != CampaignDiscovery.current) ...[
+                    const _SectionHeading('Active campaigns'),
+                    if (controller.discovery == CampaignDiscovery.stale)
+                      const Text('Active campaign list is stale'),
+                    for (final row in controller.headlines)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: OverviewCampaignCard(
+                          headline: row,
+                          stale: row.stale || controller.discovery == CampaignDiscovery.stale,
+                          onOpen: row.campaignId != null &&
+                                  controller.discovery != CampaignDiscovery.stale
+                              ? () => openCampaign(row.campaignId!)
+                              : null,
+                        ),
+                      ),
+                    if (controller.discovery == CampaignDiscovery.incomplete)
+                      const Text('Some active campaigns could not be read'),
+                    if (controller.discovery == CampaignDiscovery.unavailable)
+                      const Text('Campaign progress unavailable'),
+                  ],
+                  _SectionHeading(
+                    'Work',
+                    action: TextButton(
+                      key: const ValueKey('tile-total'),
+                      onPressed: () => openWork('all'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: Theme.of(context).colorScheme.primary,
+                        minimumSize: const Size(48, 48),
+                      ),
+                      child: Text('View all ${observation.counts['total']}'),
                     ),
                   ),
-                if (observation != null) ...[
-                  const Divider(height: 1),
-                  if (controller.discovery == CampaignDiscovery.stale)
-                    const Text('Campaign progress is stale · refresh failed'),
-                  for (final row in controller.headlines)
-                    CampaignHeadline(
-                      team: row.team,
-                      progress: row.progress,
-                      stale: row.stale &&
-                          controller.discovery != CampaignDiscovery.stale,
-                    ),
-                  if (controller.discovery == CampaignDiscovery.incomplete)
-                    const Text('Some active campaigns could not be read'),
-                  if (controller.discovery == CampaignDiscovery.unavailable)
-                    const Text('Campaign progress unavailable'),
-                  _CountSection(
-                    title: 'Needs you',
-                    categories: const ['attention', 'review'],
-                    counts: observation.counts,
-                    openWork: openWork,
-                  ),
-                  _CountSection(
-                    title: 'Work',
-                    categories: const [
-                      'total',
-                      'active',
-                      'queued',
-                      'split',
-                      'waiting',
-                      'finished',
-                      'unknown',
+                  _CountGrid(
+                    categories: [
+                      'active', 'queued', 'split', 'waiting', 'finished',
+                      if (observation.counts['unknown']! > 0) 'unknown',
                     ],
                     counts: observation.counts,
                     openWork: openWork,
+                    maxColumns: 3,
                   ),
-                ] else
+                ] else ...[
+                  if (controller.status == OverviewStatus.unavailable)
+                    const _StatusMark(label: 'Unavailable', icon: Icons.cloud_off_outlined),
+                  if (rateNotice != null) rateNotice,
                   Padding(
                     padding: const EdgeInsets.only(top: 20),
                     child: switch (controller.status) {
@@ -120,6 +163,7 @@ class OverviewDashboard extends StatelessWidget {
                       ),
                     },
                   ),
+                ],
               ],
             ),
           ),
@@ -130,10 +174,9 @@ class OverviewDashboard extends StatelessWidget {
 }
 
 class _StatusMark extends StatelessWidget {
-  const _StatusMark({required this.label, required this.icon, this.color});
+  const _StatusMark({required this.label, required this.icon});
   final String label;
   final IconData icon;
-  final Color? color;
 
   @override
   Widget build(BuildContext context) => Row(
@@ -142,100 +185,78 @@ class _StatusMark extends StatelessWidget {
       Icon(
         icon,
         size: 20,
-        color: color ?? Theme.of(context).colorScheme.onSurfaceVariant,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
       ),
       const SizedBox(width: 6),
-      Flexible(
-        child: Text(label, style: Theme.of(context).textTheme.labelLarge),
-      ),
+      Flexible(child: Text(label, style: Theme.of(context).textTheme.labelLarge)),
     ],
   );
 }
 
-class _ReadStatus extends StatelessWidget {
-  const _ReadStatus({required this.controller});
-  final OverviewController controller;
+class _SectionHeading extends StatelessWidget {
+  const _SectionHeading(this.title, {this.action});
+  final String title;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
-    final observed = controller.observation!.generatedAt;
-    return ReadAgeClock(
-      time: controller.lastRead!,
-      observedAt: observed,
-      clock: controller.now,
-      builder: (context, now) {
-        final live =
-            controller.status == OverviewStatus.current &&
-            isRecentObservation(now.difference(observed));
-        return Wrap(
-          spacing: 16,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            _StatusMark(
-              label: live ? 'Live' : 'Stale',
-              icon: live ? Icons.check_circle_outline : Icons.history,
-              color: live ? BlueHourRoles.of(context).success : null,
+    final heading = Semantics(
+      container: true,
+      header: true,
+      child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+    );
+    return Padding(
+      padding: EdgeInsets.only(top: 16, bottom: action == null ? 8 : 0),
+      child: action == null
+          ? heading
+          : OverflowBar(
+              alignment: MainAxisAlignment.spaceBetween,
+              children: [heading, action!],
             ),
-            RelativeTimeLabel.read(time: controller.lastRead!, now: now),
-            RelativeTimeLabel.observed(time: observed, now: now),
-          ],
-        );
-      },
     );
   }
 }
 
-class _CountSection extends StatelessWidget {
-  const _CountSection({
-    required this.title,
+class _CountGrid extends StatelessWidget {
+  const _CountGrid({
     required this.categories,
     required this.counts,
     required this.openWork,
+    required this.maxColumns,
   });
-  final String title;
   final List<String> categories;
   final Map<String, int> counts;
   final ValueChanged<String> openWork;
+  final int maxColumns;
 
   @override
   Widget build(BuildContext context) {
-    final type = Theme.of(context).textTheme;
-    final scaler = MediaQuery.textScalerOf(context);
-    return Padding(
-      padding: const EdgeInsets.only(top: 20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Semantics(header: true, child: Text(title, style: type.titleLarge)),
-          const SizedBox(height: 10),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              const gutter = 10.0;
-              // Budget for the label in scaled ems, then add tile padding.
-              final half = (constraints.maxWidth - gutter) / 2;
-              final minWidth =
-                  28 + 9 * scaler.scale(type.labelLarge!.fontSize!);
-              final width = half >= minWidth ? half : constraints.maxWidth;
-              return Wrap(
-                spacing: gutter,
-                runSpacing: gutter,
-                children: [
-                  for (final category in categories)
-                    SizedBox(
-                      width: width,
-                      child: _CountTile(
-                        category: category,
-                        count: counts[category]!,
-                        onTap: () =>
-                            openWork(category == 'total' ? 'all' : category),
-                      ),
-                    ),
-                ],
-              );
-            },
-          ),
-        ],
-      ),
+    final labelSize = MediaQuery.textScalerOf(context)
+        .scale(Theme.of(context).textTheme.labelLarge!.fontSize!);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const gap = 8.0;
+        // Needs attention is the longest label; Work labels need less room.
+        final minWidth = 28 + (maxColumns == 2 ? 8.5 : 5.5) * labelSize;
+        final columns = ((constraints.maxWidth + gap) / (minWidth + gap))
+            .floor().clamp(1, maxColumns);
+        final width = (constraints.maxWidth - gap * (columns - 1)) / columns;
+        return Wrap(
+          spacing: gap,
+          runSpacing: gap,
+          children: [
+            for (final category in categories)
+              SizedBox(
+                width: width,
+                child: _CountTile(
+                  category: category,
+                  count: counts[category]!,
+                  onTap: () => openWork(category),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 }
@@ -255,14 +276,13 @@ class _CountTile extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final muted = count == 0;
-    final status = muted
-        ? null
-        : BlueHourRoles.of(context).workCategory(category);
-    final label = category == 'total' ? 'Total' : workCategoryLabels[category]!;
+    final roles = BlueHourRoles.of(context);
+    final urgent = !muted && (category == 'attention' || category == 'review');
+    final label = workCategoryLabels[category]!;
     final ink = muted ? colors.onSurfaceVariant : colors.onSurface;
     final shape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(12),
-      side: BorderSide(color: colors.outlineVariant),
+      side: BorderSide(color: urgent ? roles.warning : colors.outlineVariant),
     );
     final number = Text(
       '$count',
@@ -271,7 +291,7 @@ class _CountTile extends StatelessWidget {
         height: 1.15,
         fontWeight: FontWeight.w600,
         fontFeatures: const [FontFeature.tabularFigures()],
-        color: status?.ink ?? ink,
+        color: ink,
       ),
     );
     return Semantics(
@@ -281,7 +301,9 @@ class _CountTile extends StatelessWidget {
       label: '$label, $count, open work items',
       onTap: onTap,
       child: Material(
-        color: muted ? colors.surfaceContainerHighest : colors.surfaceContainer,
+        color: urgent
+            ? Color.alphaBlend(roles.warning.withValues(alpha: 0.1), colors.surfaceContainer)
+            : colors.surfaceContainer,
         shape: shape,
         child: InkWell(
           onTap: onTap,
@@ -289,32 +311,28 @@ class _CountTile extends StatelessWidget {
           customBorder: shape,
           child: ExcludeSemantics(
             child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
+              padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Flexible(
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: status?.fill,
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: status == null ? 0 : 6,
-                              vertical: 2,
-                            ),
-                            child: number,
-                          ),
-                        ),
-                      ),
+                      Flexible(child: number),
                       Icon(
-                        Icons.chevron_right,
+                        switch (category) {
+                          'attention' when urgent => Icons.error_outline,
+                          'review' when urgent => Icons.rate_review_outlined,
+                          'active' when !muted => Icons.play_circle_outline,
+                          'finished' => Icons.check,
+                          _ => Icons.chevron_right,
+                        },
                         size: 18,
-                        color: colors.onSurfaceVariant,
+                        color: urgent
+                            ? (theme.brightness == Brightness.dark ? roles.warning : roles.onWarning)
+                            : category == 'active' && !muted
+                                ? roles.success
+                                : colors.onSurfaceVariant,
                       ),
                     ],
                   ),

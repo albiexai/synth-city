@@ -15,9 +15,13 @@ class WorkListController extends ChangeNotifier {
     this._origin, {
     required String category,
     int? teamId,
+    bool startAllTime = false,
+    int? campaignId,
     required this.onSignInRequired,
   }) : _category = category,
-       _teamId = teamId;
+       _teamId = teamId,
+       _entryCampaignId = campaignId,
+       _allTime = startAllTime;
 
   final FactoryClient _client;
   final Uri _origin;
@@ -34,9 +38,12 @@ class WorkListController extends ChangeNotifier {
   int? get total => _total;
   WorkCampaign? _campaign;
   WorkCampaign? get campaign => _campaign;
+  // Keep the campaign the user opened across category and scope switches.
+  // Choosing a different team returns to that team's normal scope discovery.
+  int? _entryCampaignId;
   _ScopeControl _scopeControl = _ScopeControl.hidden;
   bool get canChooseScope => _scopeControl == _ScopeControl.available;
-  bool _allTime = false;
+  bool _allTime;
   bool get allTime => _allTime;
   WorkRead? _pending;
   WorkRead? get pending => _pending;
@@ -60,6 +67,7 @@ class WorkListController extends ChangeNotifier {
     if (_signInRequired || (_category == category && _teamId == teamId)) return;
     _generation++;
     _category = category;
+    if (_teamId != teamId) _entryCampaignId = null;
     _teamId = teamId;
     _clearResults();
     notifyListeners();
@@ -126,10 +134,10 @@ class WorkListController extends ChangeNotifier {
       var campaignId = _campaign?.id;
       var control = _scopeControl;
       if (!append) {
-        int? active;
+        int? candidate;
         try {
-          active = await _activeCampaignId();
-          control = active == null ? _ScopeControl.hidden : _ScopeControl.available;
+          candidate = _entryCampaignId ?? await _activeCampaignId();
+          control = candidate == null ? _ScopeControl.hidden : _ScopeControl.available;
         } on FactoryReadException catch (error) {
           // All time is an explicit choice, not a result of discovery. Its
           // list is still useful if the optional campaign read is unavailable.
@@ -137,7 +145,7 @@ class WorkListController extends ChangeNotifier {
               error is FactoryRateLimited || error is UnknownTeam) rethrow;
         }
         if (generation != _generation) return;
-        campaignId = _allTime ? null : active;
+        campaignId = _allTime ? null : candidate;
         if (campaignId != null && _scopeControl != _ScopeControl.unsupported) {
           // A controller can report a live campaign but fail to read its
           // membership. Keep All time reachable without attributing any rows.

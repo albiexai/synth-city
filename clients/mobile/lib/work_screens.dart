@@ -58,6 +58,8 @@ class WorkListScreen extends StatefulWidget {
     required this.origin,
     required this.category,
     this.teamId,
+    this.startAllTime = false,
+    this.campaignId,
     required this.onSignInRequired,
   });
 
@@ -65,6 +67,8 @@ class WorkListScreen extends StatefulWidget {
   final Uri origin;
   final String category;
   final int? teamId;
+  final bool startAllTime;
+  final int? campaignId;
   final VoidCallback onSignInRequired;
 
   @override
@@ -86,6 +90,8 @@ class _WorkListScreenState extends State<WorkListScreen> {
       widget.origin,
       category: widget.category,
       teamId: widget.teamId,
+      startAllTime: widget.startAllTime,
+      campaignId: widget.campaignId,
       onSignInRequired: widget.onSignInRequired,
     );
   }

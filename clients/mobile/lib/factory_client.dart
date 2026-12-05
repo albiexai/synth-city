@@ -56,12 +56,58 @@ final class FactoryRateLimited extends FactoryReadException {
 typedef _Json = Map<String, Object?>;
 typedef _Envelope = ({_Json data, DateTime generatedAt});
 
+enum SchedulerState { running, stopped, unknown }
+
+enum AutomationMode { normal, recoveryOnly, unknown }
+
+final class OverviewAutomation {
+  const OverviewAutomation._(
+    this.scheduler,
+    this.mode,
+    this.eligible,
+    this.configured,
+  );
+
+  final SchedulerState scheduler;
+  final AutomationMode mode;
+  final int? eligible;
+  final int? configured;
+
+  static OverviewAutomation _decode(Object? value) {
+    final summary = value is _Json ? value : null;
+    final raw = summary?['runtime'];
+    final runtime = raw is _Json ? raw : null;
+    final scheduler = switch (runtime?['scheduler_state']) {
+      'running' => SchedulerState.running,
+      'stopped' => SchedulerState.stopped,
+      _ => SchedulerState.unknown,
+    };
+    final mode = switch (runtime?['mode']) {
+      'normal' => AutomationMode.normal,
+      'recovery_only' => AutomationMode.recoveryOnly,
+      _ => AutomationMode.unknown,
+    };
+    int? count(Object? n) => n is int && n >= 0 ? n : null;
+    final configured = count(summary?['configured_scopes']);
+    var eligible = count(summary?['intake_eligible_scopes']);
+    if (eligible != null &&
+        ((configured != null && eligible > configured) ||
+            (eligible > 0 &&
+                (scheduler == SchedulerState.stopped ||
+                    mode == AutomationMode.recoveryOnly)))) {
+      eligible = null;
+    }
+    return OverviewAutomation._(scheduler, mode, eligible, configured);
+  }
+}
+
 final class Overview {
-  Overview._(this.generatedAt, Map<String, int> counts)
+  Overview._(this.generatedAt, Map<String, int> counts, this.automation)
     : counts = Map.unmodifiable(counts);
 
   final DateTime generatedAt;
   final Map<String, int> counts;
+  final OverviewAutomation automation;
 
   static const _categories = [
     'total',
@@ -90,7 +136,11 @@ final class Overview {
       if (value is! int || value < 0) throw const FactoryReadException();
       counts[category] = value;
     }
-    return Overview._(envelope.generatedAt, counts);
+    return Overview._(
+      envelope.generatedAt,
+      counts,
+      OverviewAutomation._decode(envelope.data['automation']),
+    );
   }
 }
 

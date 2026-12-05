@@ -22,6 +22,8 @@ class _ShellState extends State<_Shell> {
   final visited = {0};
   int tab = 0;
   String workCategory = 'all';
+  bool workAllTime = false;
+  int? workCampaign;
   late final origin = widget.controller.origin;
   bool get denied => widget.controller.status == OverviewStatus.signInRequired;
 
@@ -35,12 +37,14 @@ class _ShellState extends State<_Shell> {
 
   void overview() => select(0);
 
-  void openWork(String category) {
+  void openWork(String category, {int? campaignId}) {
     if (denied) return;
     // A tile requests a new result set, independent of the last team's
     // filter or detail. Ordinary bottom-bar switches preserve the stack.
     setState(() {
       workCategory = category;
+      workCampaign = campaignId;
+      workAllTime = campaignId == null;
       navigators[1] = GlobalKey<NavigatorState>();
       visited.add(1);
       tab = 1;
@@ -129,6 +133,7 @@ class _ShellState extends State<_Shell> {
               child: OverviewDashboard(
                 controller: controller,
                 openWork: openWork,
+                openCampaign: (id) => openWork('all', campaignId: id),
                 changeController: changeController,
               ),
             ),
@@ -139,6 +144,8 @@ class _ShellState extends State<_Shell> {
         client: widget.client,
         origin: origin,
         category: workCategory,
+        startAllTime: workAllTime,
+        campaignId: workCampaign,
         onSignInRequired: controller.onSignInRequired,
       ),
       2 => TeamsScreen(
