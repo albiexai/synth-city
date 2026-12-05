@@ -1,5 +1,6 @@
 """Record and project deliberate dispatch dispositions without changing the attempt state."""
 
+import re
 from datetime import datetime
 
 from sqlalchemy import and_, func, or_, select, update
@@ -9,6 +10,7 @@ from sqlalchemy.orm import aliased
 from app.models.database import FactoryAuditEvent, GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.models.schemas import (
     DeferredWorkItemDisplay,
+    DeferredWorkItemRepository,
     SplitWorkItemDisplay,
     SplitWorkItemRequest,
     WaitingWorkItemDisplay,
@@ -18,6 +20,21 @@ from app.models.schemas import (
 )
 from app.services import factory_audit_service as audit
 from app.services.work_item_states import DISPOSITION_STATUSES, DONE_STATUSES, disposition_kind
+
+
+# The same owner and name rules as the factory reads, applied to a stored issue reference.
+REPOSITORY_PATH = r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/([A-Za-z0-9_.-]{1,100})"
+ISSUE_URL = re.compile(rf"https://github\.com/{REPOSITORY_PATH}/issues/([0-9]+)")
+
+
+def recorded_issue_repository(issue_url: str | None, number: int) -> tuple[str, str] | None:
+    """The owner and name that a stored issue URL gives, or None when the URL does not prove them for this issue.
+
+    A scope can move to another repository, so a deferred item names the repository that its own issue URL records."""
+    match = ISSUE_URL.fullmatch(issue_url or "")
+    if match is None or int(match.group(3)) != number or match.group(2) in (".", ".."):
+        return None
+    return match.group(1), match.group(2)
 
 
 def deferral_facts():
@@ -84,14 +101,17 @@ async def load_deferred_displays(db: AsyncSession, items) -> dict[int, DeferredW
     if not ids:
         return {}
     rows = await db.execute(
-        select(GithubWorkItem.id, FactoryAuditEvent.after_values)
+        select(GithubWorkItem.id, GithubWorkItem.issue_url, GithubWorkItem.issue_number, FactoryAuditEvent.after_values)
         .join(FactoryAuditEvent, FactoryAuditEvent.item_id == GithubWorkItem.id)
         .where(GithubWorkItem.id.in_(ids), deferred_condition(), *deferral_facts())
         .order_by(FactoryAuditEvent.id))
     displays = {}
-    for item_id, after in rows:
+    for item_id, issue_url, issue_number, after in rows:
         target = (after or {}).get("target_milestone")
-        displays[item_id] = DeferredWorkItemDisplay(target_milestone=target if isinstance(target, str) and target else None)
+        recorded = recorded_issue_repository(issue_url, issue_number)
+        displays[item_id] = DeferredWorkItemDisplay(
+            target_milestone=target if isinstance(target, str) and target else None,
+            repository=DeferredWorkItemRepository(owner=recorded[0], name=recorded[1]) if recorded else None)
     return displays
 
 

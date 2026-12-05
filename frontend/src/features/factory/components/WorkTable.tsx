@@ -28,9 +28,11 @@ function waitingText(work: WorkProjection) {
 /** The state word of one item (#1905). A held item names the issue that it waits for, as a link. */
 export function StateText({ work }: { work: WorkProjection }) {
   const state = work.display_state;
+  // The move links to the issue that its own recorded URL names, never to the current scope repository (#1937).
   if (state?.kind === "deferred") {
+    if (!state.repository) return <>{stateLabel(work)}</>;
     return (
-      <GithubLink identity={work.repository.github} kind="issues" id={work.item.issue_number}>
+      <GithubLink identity={state.repository} kind="issues" id={work.item.issue_number}>
         {stateLabel(work)}
       </GithubLink>
     );

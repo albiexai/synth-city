@@ -23,13 +23,12 @@ from app.models.database import (
 from app.services.factory_projection_service import utc_now
 # One definition of "deferred by milestone": the watcher writes it, so this view reads the same facts.
 from app.services.github_watcher_service import _milestone_deferral_facts
+from app.services.github_work_item_disposition_service import REPOSITORY_PATH, recorded_issue_repository
 
 ROW_LIMIT = 100
 
-# The same owner and name rules as the factory reads, applied to the stored references.
-_REPOSITORY_PATH = r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/([A-Za-z0-9_.-]{1,100})"
-_REPOSITORY_STAMP = re.compile(_REPOSITORY_PATH)
-_ISSUE_URL = re.compile(rf"https://github\.com/{_REPOSITORY_PATH}/issues/([0-9]+)")
+# The owner and name rules are shared with the Work projection, so the two views cannot drift (#1937).
+_REPOSITORY_STAMP = re.compile(REPOSITORY_PATH)
 
 
 def _selected_scopes(query, filters: wire.FactoryFilters):
@@ -49,10 +48,8 @@ def _repository(scope_id: int, owner: str, name: str) -> wire.WorkRepository | N
 
 def _recorded_repository(scope_id: int, issue_url: str, number: int) -> wire.WorkRepository | None:
     """The repository named by a stored issue URL, or None when the URL does not name this issue."""
-    match = _ISSUE_URL.fullmatch(issue_url or "")
-    if match is None or int(match.group(3)) != number:
-        return None
-    return _repository(scope_id, match.group(1), match.group(2))
+    recorded = recorded_issue_repository(issue_url, number)
+    return _repository(scope_id, *recorded) if recorded else None
 
 
 # The characters that make a milestone title blank: exactly those that Python's str.strip() removes. The query

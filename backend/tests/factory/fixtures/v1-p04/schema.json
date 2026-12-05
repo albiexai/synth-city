@@ -230,13 +230,24 @@
           "type": "object"
         },
         "DeferredWorkItemDisplay": {
-          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.",
+          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
           "properties": {
             "kind": {
               "const": "deferred",
               "default": "deferred",
               "title": "Kind",
               "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeferredWorkItemRepository"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "target_milestone": {
               "anyOf": [
@@ -252,6 +263,24 @@
             }
           },
           "title": "DeferredWorkItemDisplay",
+          "type": "object"
+        },
+        "DeferredWorkItemRepository": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "owner": {
+              "title": "Owner",
+              "type": "string"
+            }
+          },
+          "required": [
+            "owner",
+            "name"
+          ],
+          "title": "DeferredWorkItemRepository",
           "type": "object"
         },
         "ReminderAttention": {
@@ -2813,13 +2842,24 @@
           "type": "object"
         },
         "DeferredWorkItemDisplay": {
-          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.",
+          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
           "properties": {
             "kind": {
               "const": "deferred",
               "default": "deferred",
               "title": "Kind",
               "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeferredWorkItemRepository"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "target_milestone": {
               "anyOf": [
@@ -2835,6 +2875,24 @@
             }
           },
           "title": "DeferredWorkItemDisplay",
+          "type": "object"
+        },
+        "DeferredWorkItemRepository": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "owner": {
+              "title": "Owner",
+              "type": "string"
+            }
+          },
+          "required": [
+            "owner",
+            "name"
+          ],
+          "title": "DeferredWorkItemRepository",
           "type": "object"
         },
         "FactoryAction": {
@@ -4130,13 +4188,24 @@
           "type": "object"
         },
         "DeferredWorkItemDisplay": {
-          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.",
+          "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
           "properties": {
             "kind": {
               "const": "deferred",
               "default": "deferred",
               "title": "Kind",
               "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeferredWorkItemRepository"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "target_milestone": {
               "anyOf": [
@@ -4152,6 +4221,24 @@
             }
           },
           "title": "DeferredWorkItemDisplay",
+          "type": "object"
+        },
+        "DeferredWorkItemRepository": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "owner": {
+              "title": "Owner",
+              "type": "string"
+            }
+          },
+          "required": [
+            "owner",
+            "name"
+          ],
+          "title": "DeferredWorkItemRepository",
           "type": "object"
         },
         "FactoryAction": {

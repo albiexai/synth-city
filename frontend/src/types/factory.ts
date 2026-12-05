@@ -235,7 +235,8 @@ export type WorkPolicy = {
 export type WorkItemDisplayState =
   | { kind: "split"; part_issue_numbers: number[]; merged_count: number; total_count: number; ready_to_end: boolean }
   | { kind: "waiting"; dependency_issue_number: number }
-  | { kind: "deferred"; target_milestone: string | null };
+  // The repository is the one that the stored issue URL records. It is null when that URL does not prove the issue.
+  | { kind: "deferred"; target_milestone: string | null; repository: GithubIdentity | null };
 
 export type WorkProjection = {
   actions: FactoryAction[];
