@@ -122,6 +122,37 @@ async def test_a_new_item_for_the_same_issue_hides_the_deferral(factory_client, 
     assert {r["issue_number"] for r in states["deferred"]} == {9010, 9011}
 
 
+async def test_a_deferred_item_is_its_own_work_category(factory_client, factory_store):
+    """#1937: a deferral is counted and listed once as Deferred with its move, never as Finished."""
+    scope = factory_store.ids.scopes[0]
+    deferred_id = await add_item(factory_store.maker, scope, 9020)
+    await defer(factory_store.maker, scope, deferred_id, "v4.5")
+    cancelled_id = await add_item(factory_store.maker, scope, 9021, status="cancelled")
+
+    async def work(**params):
+        response = await factory_client.get("/api/v1/factory/work-items", params={"limit": 100, **params})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    [row] = (await work(category="deferred"))["items"]
+    assert row["item"]["id"] == deferred_id and row["category"] == "deferred"
+    assert row["display_state"] == {"kind": "deferred", "target_milestone": "v4.5"}
+    finished = {r["item"]["id"] for r in (await work(category="finished"))["items"]}
+    assert cancelled_id in finished and deferred_id not in finished
+
+    everything = await work(category="all")
+    counts = everything["counts"]
+    assert counts["deferred"] == 1
+    assert sum(value for key, value in counts.items() if key != "total") == counts["total"] == everything["total"]
+    ordered = [r["item"]["id"] for r in (await work(category="all", sort="status"))["items"]]
+    assert ordered.index(deferred_id) < ordered.index(cancelled_id)
+
+    # A new item for the same issue ends the deferral: the old item is history again.
+    await add_item(factory_store.maker, scope, 9020)
+    assert (await work(category="deferred"))["items"] == []
+    assert deferred_id in {r["item"]["id"] for r in (await work(category="finished"))["items"]}
+
+
 async def test_team_and_scope_filters(factory_client, factory_store):
     ids = factory_store.ids
     await add_wait(factory_store.maker, ids.scopes[0], 9007, "v4.5")

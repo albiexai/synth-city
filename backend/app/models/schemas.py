@@ -3497,7 +3497,15 @@ class WaitingWorkItemDisplay(BaseModel):
     dependency_issue_number: _DispositionIssue
 
 
-WorkItemDisplayState = Annotated[SplitWorkItemDisplay | WaitingWorkItemDisplay, Field(discriminator="kind")]
+class DeferredWorkItemDisplay(BaseModel):
+    """A work item that a milestone move ended. The target is unknown when the audit event does not name one."""
+
+    kind: Literal["deferred"] = "deferred"
+    target_milestone: str | None = None
+
+
+WorkItemDisplayState = Annotated[
+    SplitWorkItemDisplay | WaitingWorkItemDisplay | DeferredWorkItemDisplay, Field(discriminator="kind")]
 
 
 class WorkItemDispositionResult(BaseModel):

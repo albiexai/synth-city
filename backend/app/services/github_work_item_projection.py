@@ -18,7 +18,7 @@ from app.services.github_dispatch_difficulty import project_issue_difficulty
 from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL, github_dispatch_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.services.github_rate_limit_service import github_rate_limit_service
-from app.services.github_work_item_disposition_service import load_display_states
+from app.services.github_work_item_disposition_service import load_deferred_displays, load_display_states
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
 from app.services import required_ci_attention
 
@@ -261,7 +261,7 @@ async def _load_work_item_authority(
                 revision,
             )
 
-    display_states = await load_display_states(db, items)
+    display_states = {**await load_display_states(db, items), **await load_deferred_displays(db, items)}
 
     projections: dict[int, _WorkItemAuthorityProjection] = {}
     for item in items:

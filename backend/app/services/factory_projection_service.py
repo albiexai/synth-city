@@ -40,7 +40,7 @@ CATEGORY_STATUSES = {
 STATUS_CATEGORY = {status: category for category, statuses in CATEGORY_STATUSES.items() for status in statuses}
 # Status sort follows the displayed category, so split parents and deliberate holds (#1904)
 # never sort as attention.
-BOARD_STATUS_ORDER = ("attention", "review", "active", "queued", "waiting", "split", "finished")
+BOARD_STATUS_ORDER = ("attention", "review", "active", "queued", "waiting", "split", "deferred", "finished")
 
 # Schema-v1 summaries never interpolate freeform persisted/private diagnostics.
 REASON_SUMMARIES = {
@@ -210,10 +210,12 @@ def work_query(filters: wire.FactoryFilters):
     elif category == "open":
         # Every item that is not finished. Unknown future statuses stay in.
         query = query.where(GithubWorkItem.dispatch_status.not_in(CATEGORY_STATUSES["finished"]))
-    elif category in {"split", "waiting"}:
+    elif category in {"split", "waiting", "deferred"}:
         query = query.where(disposition_condition(category))
     elif category != "all":
         query = query.where(GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[category]), ~disposition_condition())
+        if category == "finished":
+            query = query.where(~disposition_condition("deferred"))
     return query
 
 
@@ -235,6 +237,7 @@ async def counts(db: AsyncSession, query) -> wire.FactoryCounts:
     category = case(
         (disposition_condition("split"), "split"),
         (disposition_condition("waiting"), "waiting"),
+        (disposition_condition("deferred"), "deferred"),
         else_=case(STATUS_CATEGORY, value=GithubWorkItem.dispatch_status, else_="unknown"),
     ).label("category")
     selected = query.with_only_columns(GithubWorkItem.id, category).subquery()
@@ -576,6 +579,7 @@ def _board_rank(sort: str):
         return case(
             (disposition_condition("split"), rank("split")),
             (disposition_condition("waiting"), rank("waiting")),
+            (disposition_condition("deferred"), rank("deferred")),
             *((GithubWorkItem.dispatch_status.in_(CATEGORY_STATUSES[c]), rank(c))
               for c in BOARD_STATUS_ORDER if c in CATEGORY_STATUSES),
             else_=len(BOARD_STATUS_ORDER))
