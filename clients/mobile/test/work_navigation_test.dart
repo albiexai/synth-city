@@ -93,6 +93,7 @@ Future<void> openWork(
   WidgetTester t,
   _Queue wire, {
   String category = 'attention',
+  bool fromTab = false,
 }) async {
   wire.replies.addFirst((_) => ok(fixture('overview', 'normal')));
   await t.pumpWidget(
@@ -101,7 +102,9 @@ Future<void> openWork(
     ),
   );
   await t.pumpAndSettle();
-  final tile = key('tile-${category == 'all' ? 'total' : category}');
+  final tile = fromTab
+      ? key('nav-work')
+      : key('tile-${category == 'all' ? 'total' : category}');
   await t.ensureVisible(tile);
   await t.tap(tile);
   await t.pumpAndSettle();
@@ -121,7 +124,7 @@ void main() {
         (uri) => page(uri, [6], total: 18),
         (uri) => page(uri, [7], campaign: scope),
       ]);
-    await openWork(t, wire, category: 'all');
+    await openWork(t, wire, category: 'all', fromTab: true);
     expect(wire.visits.last.queryParameters['campaign_id'], '42');
     expect(find.text('This campaign'), findsOneWidget);
     expect(find.text('7 issues in scope · milestone:release'), findsOneWidget);
@@ -159,7 +162,7 @@ void main() {
     final wire = _Queue()
       ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
       ..replies.add((uri) => page(uri, [], campaign: {...scope, 'in_scope': 1, 'done': 0}));
-    await openWork(t, wire, category: 'all');
+    await openWork(t, wire, category: 'all', fromTab: true);
     expect(find.text('1 issue in scope · milestone:release'), findsOneWidget);
     expect(find.text('0 tracked work items match.'), findsOneWidget);
   });
@@ -168,7 +171,7 @@ void main() {
     final wire = _Queue()
       ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
       ..replies.add((uri) => page(uri, [1], total: 348, next: 'old'));
-    await openWork(t, wire, category: 'all');
+    await openWork(t, wire, category: 'all', fromTab: true);
     expect(wire.visits.last.queryParameters['campaign_id'], '42');
     expect(find.text('348 items, all time'), findsOneWidget);
     expect(key('work-scope'), findsNothing);
@@ -180,7 +183,7 @@ void main() {
     final wire = _Queue()
       ..workCampaigns = ((_) => liveCampaigns(rows: [liveCampaign(42)]))
       ..replies.add((uri) => page(uri, [], campaign: {...scope, 'in_scope': null}));
-    await openWork(t, wire, category: 'all');
+    await openWork(t, wire, category: 'all', fromTab: true);
     expect(find.text('0 items in milestone:release'), findsOneWidget);
     expect(find.text('Campaign total unavailable.'), findsOneWidget);
     expect(find.text('No tracked work items'), findsOneWidget);
@@ -193,7 +196,7 @@ void main() {
         (_) => const FactoryResponse(500, []),
         (uri) => page(uri, [1]),
       ]);
-    await openWork(t, wire, category: 'all');
+    await openWork(t, wire, category: 'all', fromTab: true);
     expect(wire.visits.last.queryParameters['campaign_id'], '42');
     expect(find.text('Work items unavailable'), findsOneWidget);
     expect(key('work-count'), findsNothing);

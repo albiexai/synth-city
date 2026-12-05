@@ -21,13 +21,16 @@ final class _Read {
         '../../backend/tests/factory/fixtures/v1-p04/work-items.json',
       ).readAsStringSync(),
     );
-    final data = fixtures['active']['response'];
+    final category = uri.queryParameters['category']!;
+    final data = fixtures[category == 'all' ? 'active' : category]['response'];
+    data['filters']['category'] = category;
     final team = int.tryParse(uri.queryParameters['team_id'] ?? '');
     data['items'][0]['item']['id'] = id;
     if (team != null) data['items'][0]['team']['id'] = team;
     data['filters']['team_id'] = team;
     if (campaign != null) {
-      data['filters']['campaign_id'] = campaign;
+      // The filter echo can be correct even when the projection is not.
+      data['filters']['campaign_id'] = int.parse(uri.queryParameters['campaign_id']!);
       data['campaign'] = {'id': campaign, 'selector': 'milestone:release', 'done': 2, 'in_scope': 7};
     }
     data['has_more'] = next != null;
@@ -67,21 +70,37 @@ final class _Transport implements FactoryTransport {
 
 void main() {
   late _Transport transport;
+  late FactoryClient client;
   late WorkListController work;
   late int signInRequests;
   late bool disposed;
 
+  WorkListController open({
+    String category = 'active',
+    bool startAllTime = false,
+    int? campaignId,
+  }) => WorkListController(
+    client,
+    Uri.https('controller.invalid'),
+    category: category,
+    startAllTime: startAllTime,
+    campaignId: campaignId,
+    onSignInRequired: () => signInRequests++,
+  );
+
+  Future<_Read> nextList(Map<String, String> query) async {
+    final read = await transport.next();
+    expect(read.uri.path, '/api/v1/factory/work-items');
+    expect(read.uri.queryParameters, query);
+    return read;
+  }
+
   setUp(() {
     transport = _Transport();
-    final client = FactoryClient(transport: transport);
+    client = FactoryClient(transport: transport);
     signInRequests = 0;
     disposed = false;
-    work = WorkListController(
-      client,
-      Uri.https('controller.invalid'),
-      category: 'active',
-      onSignInRequired: () => signInRequests++,
-    );
+    work = open();
     addTearDown(() {
       if (!disposed) work.dispose();
       client.close();
@@ -128,6 +147,100 @@ void main() {
     await more;
     expect(work.items.map((row) => row.id), [1, 2]);
     expect(work.campaign!.id, 7);
+  });
+
+  test('a factory-wide tile stays all time despite one live campaign', () async {
+    transport.captureDiscovery = true;
+    final list = open(category: 'attention', startAllTime: true);
+    addTearDown(list.dispose);
+    final read = list.refresh();
+    final lookup = await transport.next();
+    expect(lookup.uri.path, '/api/v1/factory/campaigns');
+    expect(lookup.uri.queryParameters, {'status': 'live', 'limit': '1'});
+    lookup.response.complete(liveCampaigns(rows: [liveCampaign(7)]));
+    (await nextList({'category': 'attention'})).page(93);
+    await read;
+    expect(list.allTime, isTrue);
+    expect(list.canChooseScope, isTrue);
+    expect(list.campaign, isNull);
+    expect(list.items.map((row) => row.id), [93]);
+  });
+
+  for (final (id, item) in [(7, 31), (11, 64)]) {
+    test('campaign $id stays exact across categories and scope switches', () async {
+      transport.captureDiscovery = true;
+      final list = open(category: 'all', campaignId: id);
+      addTearDown(list.dispose);
+      final first = list.refresh();
+      (await nextList({'category': 'all', 'campaign_id': '$id'})).page(item, campaign: id);
+      await first;
+      expect(list.items.single.id, item);
+      expect(list.campaign!.id, id);
+
+      list.selectFilter(category: 'attention');
+      final attention = list.refresh();
+      (await nextList({'category': 'attention', 'campaign_id': '$id'})).page(item, campaign: id);
+      await attention;
+      list.selectScope(allTime: true);
+      final wide = list.refresh();
+      (await nextList({'category': 'attention'})).page(93);
+      await wide;
+      expect(list.items.single.id, 93);
+      expect(list.campaign, isNull);
+
+      list.selectScope(allTime: false);
+      final back = list.refresh();
+      (await nextList({'category': 'attention', 'campaign_id': '$id'})).page(item, campaign: id);
+      await back;
+      expect(list.items.single.id, item);
+      expect(list.campaign!.id, id);
+
+      list.selectFilter(category: 'attention', teamId: 3);
+      final team = list.refresh();
+      final discovery = await transport.next();
+      expect(discovery.uri.path, '/api/v1/factory/campaigns');
+      expect(discovery.uri.queryParameters, {'status': 'live', 'limit': '1', 'team_id': '3'});
+      discovery.response.complete(liveCampaigns(rows: [liveCampaign(29, team: 3)]));
+      (await nextList({'category': 'attention', 'team_id': '3', 'campaign_id': '29'}))
+          .page(86, campaign: 29);
+      await team;
+      expect(list.campaign!.id, 29);
+      expect(list.items.single.id, 86);
+    });
+  }
+
+  test('an incorrect campaign on either page never publishes its rows', () async {
+    transport.captureDiscovery = true;
+    final list = open(campaignId: 11);
+    addTearDown(list.dispose);
+    const head = {'category': 'active', 'campaign_id': '11'};
+    const tail = {...head, 'cursor': 'second'};
+
+    final wrongHead = list.refresh();
+    (await nextList(head)).page(71, campaign: 7);
+    await wrongHead;
+    expect(list.failed, WorkRead.firstPage);
+    expect(list.campaign, isNull);
+    expect(list.items, isEmpty);
+
+    final first = list.refresh();
+    (await nextList(head)).page(51, campaign: 11, next: 'second');
+    await first;
+    final wrongTail = list.loadMore();
+    (await nextList(tail)).page(72, campaign: 7);
+    await wrongTail;
+    expect(list.failed, WorkRead.nextPage);
+    expect(list.campaign!.id, 11);
+    expect(list.items.map((row) => row.id), [51]);
+
+    final retry = list.loadMore();
+    (await nextList(tail)).fail(401);
+    await retry;
+    expect(signInRequests, 1);
+    expect(list.signInRequired, isTrue);
+    expect(list.campaign, isNull);
+    expect(list.items, isEmpty);
+    expect(list.lastRead, isNull);
   });
 
   test('a cursor cannot join a campaign head to an all-time tail', () async {

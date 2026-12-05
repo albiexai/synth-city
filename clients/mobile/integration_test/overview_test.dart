@@ -57,26 +57,26 @@ void main() {
     }
     expect(identity, findsOneWidget);
     expect(find.text('http://127.0.0.1:18765'), findsOneWidget);
-    final lastRead = find.byWidgetPredicate(
-      (w) =>
-          w is Tooltip && (w.message ?? '').startsWith('Last successful read:'),
+    final observed = find.byWidgetPredicate(
+      (w) => w is Tooltip && (w.message ?? '').startsWith('Observation time:'),
     );
-    expect(lastRead, findsOneWidget);
+    expect(observed, findsOneWidget);
     for (final category in [
       'attention',
       'review',
-      'total',
       'active',
       'queued',
       'split',
       'waiting',
       'finished',
-      'unknown',
+      if ((counts['unknown'] ?? 0) > 0) 'unknown',
     ]) {
       final value = find.byKey(ValueKey('count-$category'));
       await tester.scrollUntilVisible(value, 180);
       expect(tester.widget<Text>(value).data, '${counts[category] ?? 0}');
     }
+    await tester.ensureVisible(find.byKey(const ValueKey('tile-total')));
+    expect(find.text('View all ${counts['total']}'), findsOneWidget);
     expect(find.byKey(const ValueKey('nav-overview')), findsOneWidget);
   });
 

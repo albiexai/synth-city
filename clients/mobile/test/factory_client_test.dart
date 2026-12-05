@@ -50,6 +50,10 @@ void main() {
 
       expect(transport.requests, [(uri: endpoint, authorization: null)]);
       expect(overview.generatedAt, DateTime.utc(2026, 9, 30, 12));
+      expect(overview.automation.scheduler, SchedulerState.running);
+      expect(overview.automation.mode, AutomationMode.normal);
+      expect(overview.automation.eligible, 2);
+      expect(overview.automation.configured, 3);
       expect(overview.counts, {
         ...fixture['counts'] as Map<String, dynamic>,
         'split': 0,
@@ -57,6 +61,49 @@ void main() {
       });
     });
   }
+
+  test('unknown automation does not discard the observation or imply zero', () async {
+    for (final automation in [
+      null,
+      'new shape',
+      {'runtime': false, 'configured_scopes': '4', 'intake_eligible_scopes': -1},
+      {
+        'runtime': {'scheduler_state': true, 'mode': 'resuming'},
+        'enabled_scopes': 3,
+      },
+    ]) {
+      final fixture = _fixture('v1')..remove('automation');
+      if (automation != null) fixture['automation'] = automation;
+      final client = FactoryClient(transport: _RecordingTransport(_json(fixture)));
+      addTearDown(client.close);
+      final observation = await client.overview(origin);
+      expect(observation.counts['total'], fixture['counts']['total']);
+      expect(observation.automation.scheduler, SchedulerState.unknown);
+      expect(observation.automation.mode, AutomationMode.unknown);
+      expect(observation.automation.configured, isNull);
+      expect(observation.automation.eligible, isNull);
+    }
+  });
+
+  test('contradictory eligibility is unknown without losing independent facts', () async {
+    for (final (state, mode, eligible) in [
+      ('running', 'normal', 4),
+      ('stopped', 'normal', 1),
+      ('running', 'recovery_only', 1),
+    ]) {
+      final fixture = _fixture('v1');
+      fixture['automation'] = {
+        'runtime': {'scheduler_state': state, 'mode': mode},
+        'configured_scopes': 3,
+        'intake_eligible_scopes': eligible,
+      };
+      final client = FactoryClient(transport: _RecordingTransport(_json(fixture)));
+      addTearDown(client.close);
+      final automation = (await client.overview(origin)).automation;
+      expect(automation.configured, 3);
+      expect(automation.eligible, isNull);
+    }
+  });
 
   test(
     'consults the one source on every read, including public reads',

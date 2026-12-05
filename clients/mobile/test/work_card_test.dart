@@ -27,6 +27,7 @@ Future<void> mount(
   FutureOr<FactoryResponse> Function(Uri) reply, {
   String category = 'all',
   int? teamId,
+  int? campaignId,
 }) async {
   final client = FactoryClient(
     transport: _Wire(reply),
@@ -41,6 +42,7 @@ Future<void> mount(
         origin: Uri.https('controller.invalid'),
         category: category,
         teamId: teamId,
+        campaignId: campaignId,
         onSignInRequired: () => fail('Unexpected 401'),
       ),
     ),
@@ -170,6 +172,20 @@ void main() {
       expect(find.text('Retry'), findsOneWidget);
     },
   );
+
+  testWidgets('a campaign link on an older controller labels its actual rows all time', (t) async {
+    await mount(
+      t,
+      (uri) {
+        expect(uri.queryParameters, {'category': 'all', 'campaign_id': '57'});
+        return ok(fixture('work-items', 'first_page'));
+      },
+      campaignId: 57,
+    );
+    expect(find.text('132 items, all time'), findsOneWidget);
+    expect(find.text('Fixture issue 132'), findsOneWidget);
+    expect(find.byKey(const ValueKey('work-scope')), findsNothing);
+  });
 
   testWidgets(
     'Clear filters resets both filters; a truly empty list offers Refresh',

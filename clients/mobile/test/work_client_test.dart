@@ -103,6 +103,8 @@ void main() {
     Future<WorkPage> read() => client.workItems(origin, category: 'all', campaignId: 7);
     expect((await read()).campaign, isNull); // Old server ignored the filter.
     body['filters']['campaign_id'] = 7;
+    transport.response = _json({...body, 'campaign': null});
+    expect((await read()).campaign, isNull); // Echoing the filter is not proof.
     final campaign = <String, dynamic>{'id': 7, 'selector': 'milestone:release', 'done': 2, 'in_scope': 180};
     transport.response = _json({...body, 'campaign': campaign});
     final scoped = await read();
