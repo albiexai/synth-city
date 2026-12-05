@@ -5,10 +5,14 @@ on:
     paths:
       - 'clients/mobile/**'
       - 'frontend/src/index.css'
+      - 'frontend/public/albiex-logo-compact.svg'
+      - 'frontend/public/albiex-logo-compact-dark.svg'
   push:
     paths:
       - 'clients/mobile/**'
       - 'frontend/src/index.css'
+      - 'frontend/public/albiex-logo-compact.svg'
+      - 'frontend/public/albiex-logo-compact-dark.svg'
 
 permissions:
   contents: read

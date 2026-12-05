@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'factory_client.dart';
+import 'navigation_controls.dart';
 import 'visible_refresh.dart';
 
 String localStamp(DateTime time) =>
@@ -43,7 +44,7 @@ class _ReadScaffoldState extends State<ReadScaffold> {
 
   @override
   Widget build(BuildContext context) {
-    final current = ModalRoute.isCurrentOf(context) ?? true;
+    final current = VisibleRefresh.isCurrentOf(context);
     final remaining = widget.client.retryIn(widget.origin);
     final limited = remaining > Duration.zero;
     if (current && limited) {
@@ -58,14 +59,10 @@ class _ReadScaffoldState extends State<ReadScaffold> {
     return Scaffold(
       resizeToAvoidBottomInset: false,
       appBar: AppBar(
+        leading: ShellActions.leading(context),
         title: Text(widget.title),
         actions: [
-          IconButton(
-            key: ValueKey(widget.refreshKey),
-            tooltip: widget.refreshTooltip,
-            icon: const Icon(Icons.refresh),
-            onPressed: canRefresh ? refresh : null,
-          ),
+          ReadOverflow(refreshKey: widget.refreshKey, canRefresh: canRefresh),
         ],
       ),
       body: SafeArea(

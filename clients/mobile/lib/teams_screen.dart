@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'blue_hour.dart';
 import 'factory_client.dart';
+import 'navigation_controls.dart';
 import 'visible_refresh.dart';
 
 /// A null route result cancels; a selection with no team clears the filter.
@@ -34,8 +35,9 @@ class TeamsScreen extends StatelessWidget {
       return;
     }
     Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => _TeamReadPage<TeamSummary>(
+      mobileRoute(
+        context,
+        (_) => _TeamReadPage<TeamSummary>(
           title: 'Supervisor',
           refreshLabel: 'Refresh team summary',
           refreshKey: 'team-detail-refresh',
@@ -194,7 +196,7 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
     final error = failure;
     final remaining = widget.client.retryIn(widget.origin);
     final limited = remaining > Duration.zero;
-    final current = ModalRoute.isCurrentOf(context) ?? true;
+    final current = VisibleRefresh.isCurrentOf(context);
     if (eligible && current && limited) {
       // Repaint the toolbar at expiry. Only VisibleRefresh initiates a read.
       retryTimer ??= Timer(remaining, () => setState(() => retryTimer = null));
@@ -209,15 +211,12 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
       child: Builder(
         builder: (context) => Scaffold(
           appBar: AppBar(
+            leading: ShellActions.leading(context),
             title: Text(widget.title),
             actions: [
-              IconButton(
-                key: ValueKey(widget.refreshKey),
-                tooltip: widget.refreshLabel,
-                icon: const Icon(Icons.refresh),
-                onPressed: canRefresh
-                    ? () => VisibleRefresh.manual(context)
-                    : null,
+              ReadOverflow(
+                refreshKey: widget.refreshKey,
+                canRefresh: canRefresh,
               ),
             ],
           ),

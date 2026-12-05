@@ -1,7 +1,5 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,18 +9,8 @@ import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 import 'package:synth_mobile/work_screens.dart';
 
-// Keep the wire shape in the versioned contract, vary only the observations
-// and timing needed to exercise navigation failures across real routes.
-Map<String, dynamic> fixture(String file, String scenario) =>
-    jsonDecode(
-          File(
-            '../../backend/tests/factory/fixtures/v1-p04/$file.json',
-          ).readAsStringSync(),
-        )[scenario]['response']
-        as Map<String, dynamic>;
-
-FactoryResponse ok(Map<String, dynamic> value) =>
-    FactoryResponse(200, utf8.encode(jsonEncode(value)));
+import 'factory_fixture.dart';
+import 'overflow_actions.dart';
 
 final class _Queue implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse> Function(Uri)>();
@@ -91,9 +79,9 @@ Future<void> openWork(
     ),
   );
   await t.pumpAndSettle();
-  await t.tap(
-    category == 'all' ? find.text('Work items · 132') : key('count-$category'),
-  );
+  final tile = key('tile-${category == 'all' ? 'total' : category}');
+  await t.ensureVisible(tile);
+  await t.tap(tile);
   await t.pumpAndSettle();
   expect(wire.visits[1].queryParameters['category'] ?? 'all', category);
 }
@@ -386,10 +374,7 @@ void main() {
         find.textContaining('Rate limited. Try again at '),
         findsOneWidget,
       );
-      expect(
-        t.widget<IconButton>(key('work-detail-refresh')).onPressed,
-        isNull,
-      );
+      await expectRefreshDisabled(t);
       await t.pump(const Duration(seconds: 60));
       await t.drag(find.byType(ListView), const Offset(0, 450));
       await t.pumpAndSettle();
@@ -566,8 +551,7 @@ void main() {
     await t.tap(key('team-2'));
     await t.pumpAndSettle();
     expect(find.text('Item 2'), findsOneWidget);
-    await t.tap(key('work-refresh'));
-    await t.pumpAndSettle();
+    await refreshVisible(t);
     expect(find.text('No team with that ID'), findsOneWidget);
     expect(find.text('Item 2'), findsNothing);
     expect(find.text('Work items unavailable'), findsNothing);
@@ -578,6 +562,43 @@ void main() {
     expect(find.text('Item 3'), findsOneWidget);
     expect(wire.visits.last.queryParameters.containsKey('team_id'), isFalse);
     expect(wire.visits.where((u) => u.path.endsWith('/summary')), isEmpty);
+  });
+
+  testWidgets('a category read finishing under Teams stays in Work', (t) async {
+    final pending = Completer<FactoryResponse>();
+    final wire = _Queue()
+      ..replies.addAll([
+        (uri) => page(uri, [1]),
+        (_) => pending.future,
+        (_) => roster(),
+      ]);
+    await openWork(t, wire);
+    await t.tap(key('work-category'));
+    await t.pumpAndSettle();
+    await t.tap(key('work-category-review'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    final request = wire.visits.last;
+    expect(request.queryParameters['category'], 'review');
+    await t.tap(key('nav-teams'));
+    await t.pump();
+    pending.complete(page(request, [2]));
+    await t.pumpAndSettle();
+    expect(find.text('Second team'), findsOneWidget);
+    expect(find.text('Item 2'), findsNothing);
+    final reads = wire.visits.length;
+    await t.tap(key('nav-work'));
+    await t.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: key('work-category'),
+        matching: find.text('In review'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Item 2'), findsOneWidget);
+    expect(find.text('Item 1'), findsNothing);
+    expect(wire.visits.length, reads);
   });
 
   for (final refused in ['roster', 'summary']) {
@@ -593,22 +614,18 @@ void main() {
           ]);
         await t.pumpWidget(SynthMobile(client: FactoryClient(transport: wire)));
         await t.pumpAndSettle();
-        await t.tap(find.byTooltip('Teams'));
+        await t.tap(key('nav-teams'));
         await t.pumpAndSettle();
         if (refused == 'summary') {
           await t.tap(key('team-2'));
           await t.pumpAndSettle();
         }
         expect(find.text('Sign-in required'), findsOneWidget);
-        expect(find.text('Work items · 132'), findsNothing);
-        expect(
-          t
-              .widget<IconButton>(
-                find.widgetWithIcon(IconButton, Icons.groups_outlined),
-              )
-              .onPressed,
-          isNull,
-        );
+        expect(key('tile-total'), findsNothing);
+        await t.tap(key('nav-teams'));
+        await t.pumpAndSettle();
+        expect(find.text('Sign-in required'), findsOneWidget);
+        expect(wire.visits.length, refused == 'summary' ? 3 : 2);
       },
     );
   }
@@ -638,15 +655,10 @@ void main() {
       }
       await t.pumpAndSettle();
       expect(find.text('Sign-in required'), findsOneWidget);
-      expect(find.text('Work items · 132'), findsNothing);
-      expect(find.text('Item 1'), findsNothing);
+      expect(key('tile-total'), findsNothing);
+      expect(find.text('Item 1', skipOffstage: false), findsNothing);
       expect(find.byType(BackButton), findsNothing);
-      expect(
-        t
-            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.refresh))
-            .onPressed,
-        isNull,
-      );
+      await expectRefreshDisabled(t);
       final n = wire.visits.length;
       await t.pump(const Duration(hours: 2));
       expect(wire.visits.length, n);

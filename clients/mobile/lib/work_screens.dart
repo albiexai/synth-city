@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import 'blue_hour.dart';
 import 'factory_client.dart';
+import 'navigation_controls.dart';
 import 'read_scaffold.dart';
 import 'teams_screen.dart';
 import 'visible_refresh.dart';
@@ -44,6 +45,8 @@ class _WorkListScreenState extends State<WorkListScreen> {
   late final WorkListController work;
   final scroll = ScrollController();
   String? selectedTeamName;
+  bool categoryMenuOpen = false;
+  bool interrupted = false;
 
   @override
   void initState() {
@@ -80,7 +83,7 @@ class _WorkListScreenState extends State<WorkListScreen> {
     );
     final choice = await Navigator.of(
       context,
-    ).push<TeamSelection>(MaterialPageRoute(builder: (_) => picker));
+    ).push<TeamSelection>(mobileRoute(context, (_) => picker));
     if (choice != null && mounted) {
       setState(() => selectedTeamName = choice.team?.name);
       selectFilter(work.category, choice.team?.id);
@@ -94,14 +97,13 @@ class _WorkListScreenState extends State<WorkListScreen> {
       id: id,
       onSignInRequired: widget.onSignInRequired,
     );
-    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => detail));
+    Navigator.of(context).push<void>(mobileRoute(context, (_) => detail));
   }
 
   bool _isVisible() {
-    final state = WidgetsBinding.instance.lifecycleState;
-    return mounted &&
-        (state == null || state == AppLifecycleState.resumed) &&
-        (ModalRoute.of(context)?.isCurrent ?? true);
+    interrupted =
+        !mounted || categoryMenuOpen || !VisibleRefresh.isVisible(context);
+    return !interrupted;
   }
 
   @override
@@ -113,7 +115,8 @@ class _WorkListScreenState extends State<WorkListScreen> {
       now: widget.client.now,
       retryIn: () => widget.client.retryIn(widget.origin),
       onRefresh: () => work.refresh(isVisible: _isVisible),
-      enabled: work.eligible,
+      interrupted: () => interrupted,
+      enabled: work.eligible && !categoryMenuOpen,
       child: ReadScaffold(
         title: 'Work items',
         refreshTooltip: 'Refresh work items',
@@ -138,6 +141,8 @@ class _WorkListScreenState extends State<WorkListScreen> {
         spacing: 8,
         children: [
           MenuAnchor(
+            onOpen: () => setState(() => categoryMenuOpen = true),
+            onClose: () => setState(() => categoryMenuOpen = false),
             menuChildren: [
               for (final entry in workCategoryLabels.entries)
                 Semantics(

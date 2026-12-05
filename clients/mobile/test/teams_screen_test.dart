@@ -8,6 +8,8 @@ import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/teams_screen.dart';
 
+import 'overflow_actions.dart';
+
 const _path = '/api/v1/agent-teams/presets';
 const _teamName = '[Crew](https://example.test/crew)';
 const _actor = '<b>Sam</b> https://example.test/sam';
@@ -119,11 +121,6 @@ Future<void> _detail(WidgetTester t, int id) async {
   await t.pump();
 }
 
-Future<void> _refresh(WidgetTester t, String key) async {
-  await t.tap(_key(key));
-  await t.pumpAndSettle();
-}
-
 Future<void> _pull(WidgetTester t, String key) async {
   await t.drag(_key(key), const Offset(0, 360));
   await t.pumpAndSettle();
@@ -171,7 +168,7 @@ void main() {
         ('No Supervisor bound', neutral, onNeutral),
       ]) {
         if (label != 'Check-in: Healthy') {
-          await _refresh(t, 'team-detail-refresh');
+          await refreshVisible(t);
         }
         final badge = t.widget<Badge>(find.widgetWithText(Badge, label));
         expect((badge.backgroundColor, badge.textColor), (fill, ink));
@@ -251,7 +248,7 @@ void main() {
     expect(wire.visits.map((u) => u.path), [_path]);
     await _detail(t, 1);
     expect(find.text('First report'), findsOneWidget);
-    await t.tap(_key('team-detail-refresh'));
+    await chooseOverflow(t, 'Refresh');
     await t.pump();
     await t.binding.handlePopRoute();
     await t.pumpAndSettle();
@@ -307,12 +304,12 @@ void main() {
       expect(find.text(_report), findsOneWidget);
       expect(find.text('Missed check-in'), findsNothing);
       expect(t.widget<Text>(detailStamp).data, lastGood);
-      await _refresh(t, 'team-detail-refresh');
+      await refreshVisible(t);
       expect(find.text('Stale · refresh failed'), findsNothing);
       expect(find.text('Check-in: Late'), findsOneWidget);
       expect(find.text('Supervisor check-in overdue'), findsNothing);
       expect(find.text('No report provided'), findsOneWidget);
-      await _refresh(t, 'team-detail-refresh');
+      await refreshVisible(t);
       expect(find.text('Team no longer available'), findsOneWidget);
       expect(find.text('Check-in: Late'), findsNothing);
       expect(detailStamp, findsNothing);
@@ -385,7 +382,7 @@ void main() {
         'Missed check-in',
       ];
       for (final current in labels) {
-        await _refresh(t, 'team-detail-refresh');
+        await refreshVisible(t);
         for (final label in labels) {
           expect(
             find.text(label),
@@ -416,10 +413,10 @@ void main() {
       expect(find.text('No saved teams'), findsNothing);
       await _pull(t, 'teams-roster');
       expect(find.text(_teamName), findsOneWidget);
-      await _refresh(t, 'teams-refresh');
+      await refreshVisible(t);
       expect(find.text('Stale · refresh failed'), findsOneWidget);
       expect(find.text(_teamName), findsOneWidget);
-      await _refresh(t, 'teams-refresh');
+      await refreshVisible(t);
       expect(find.text('Stale · refresh failed'), findsNothing);
       expect(find.text(_teamName), findsNothing);
       expect(find.text('No saved teams'), findsOneWidget);
@@ -531,8 +528,7 @@ void main() {
           var authCalls = 0;
           await _open(t, wire, onAuth: () => authCalls++);
           if (detail) await _detail(t, 1);
-          final refreshKey = detail ? 'team-detail-refresh' : 'teams-refresh';
-          await t.tap(_key(refreshKey));
+          await chooseOverflow(t, 'Refresh');
           await t.pump();
           if (popped) {
             await t.binding.handlePopRoute();
@@ -544,7 +540,7 @@ void main() {
           if (!popped) {
             expect(find.text(_report), findsNothing);
             expect(find.text(_teamName), findsNothing);
-            expect(t.widget<IconButton>(_key(refreshKey)).onPressed, isNull);
+            await expectRefreshDisabled(t);
           }
           if (!popped || !detail) {
             await t.pump(const Duration(minutes: 5));
@@ -567,18 +563,16 @@ void main() {
           ]);
         await _open(t, wire);
         if (detail) await _detail(t, 1);
-        final refreshKey = detail ? 'team-detail-refresh' : 'teams-refresh';
         final listKey = detail ? 'team-detail' : 'teams-roster';
         final deadline = t.binding.clock.now().add(const Duration(minutes: 1));
-        await _refresh(t, refreshKey);
+        await refreshVisible(t);
         final count = wire.visits.length;
         expect(
           find.textContaining('Rate limited. Try again at '),
           findsOneWidget,
         );
         expect(find.text('Stale · refresh failed'), findsOneWidget);
-        expect(t.widget<IconButton>(_key(refreshKey)).onPressed, isNull);
-        await t.tap(_key(refreshKey));
+        await expectRefreshDisabled(t);
         await _pull(t, listKey);
         expect(wire.visits.length, count);
         await t.pump(

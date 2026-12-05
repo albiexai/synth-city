@@ -9,6 +9,8 @@ import 'package:synth_mobile/campaigns_screen.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/main.dart';
 
+import 'overflow_actions.dart';
+
 const _path = '/api/v1/factory/campaigns';
 const _overview = '/api/v1/factory/overview';
 const _started = '2026-03-01T00:15:00+05:30';
@@ -128,15 +130,10 @@ Future<void> _overviewApp(WidgetTester t, _Wire wire) async {
     ),
   );
   await t.pumpAndSettle();
-  await t.tap(find.text('Campaigns'));
+  await t.tap(find.byKey(const ValueKey('nav-campaigns')));
   await t.pump();
   await t.pump(const Duration(milliseconds: 400));
   await t.pump();
-}
-
-Future<void> _refresh(WidgetTester t) async {
-  await t.tap(find.byTooltip('Refresh campaigns'));
-  await t.pumpAndSettle();
 }
 
 void main() {
@@ -231,7 +228,7 @@ void main() {
     );
     expect(find.text('Progress unknown'), findsOneWidget);
     expect(find.text('incomplete_inventory'), findsOneWidget);
-    await _refresh(t);
+    await refreshVisible(t);
     expect(find.text('Progress unknown'), findsOneWidget);
     expect(find.text('incomplete_inventory'), findsNothing);
     expect(find.byType(LinearProgressIndicator), findsNothing);
@@ -254,7 +251,7 @@ void main() {
         }
         await _screen(t, wire, mode: mode);
         for (final value in [0, 34, 63]) {
-          if (value != 0) await _refresh(t);
+          if (value != 0) await refreshVisible(t);
           final indicator = find.byType(LinearProgressIndicator);
           final bar = t.widget<LinearProgressIndicator>(indicator);
           final context = t.element(indicator);
@@ -307,11 +304,11 @@ void main() {
       expect(find.text('missing_events'), findsOneWidget);
       expect(find.text('Merged: 1 unknown'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsNothing);
-      await _refresh(t);
+      await refreshVisible(t);
       expect(find.text('Merged: 0'), findsOneWidget);
       expect(find.text('missing_scope'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsNothing);
-      await _refresh(t);
+      await refreshVisible(t);
       expect(find.text('0 of 0 merged'), findsOneWidget);
       expect(find.text('Progress unknown'), findsNothing);
     },
@@ -381,7 +378,7 @@ void main() {
       ]);
       await t.binding.handlePopRoute();
       await t.pumpAndSettle();
-      expect(find.text('Factory overview'), findsOneWidget);
+      expect(find.text('Needs you'), findsOneWidget);
     },
   );
 
@@ -405,21 +402,21 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text('Campaigns unavailable'), findsOneWidget);
       expect(find.text('No campaigns'), findsNothing);
-      await _refresh(t);
+      await refreshVisible(t);
       expect(find.text('No campaigns'), findsOneWidget);
-      await _refresh(t);
+      await refreshVisible(t);
       expect(find.text('34 of 63 merged'), findsOneWidget);
       final stamp = t
           .widget<Text>(find.textContaining('Last successful read:'))
           .data!;
-      await _refresh(t);
+      await refreshVisible(t);
       expect(find.text('Stale · refresh failed'), findsOneWidget);
       expect(find.text(stamp), findsOneWidget);
       expect(find.text('34 of 63 merged'), findsOneWidget);
-      await _refresh(t);
+      await refreshVisible(t);
       expect(find.text('Sign-in required'), findsOneWidget);
       expect(find.text('Release crew', skipOffstage: false), findsNothing);
-      await t.tap(find.text('Campaigns'));
+      await t.tap(find.byKey(const ValueKey('nav-campaigns')));
       await t.pumpAndSettle();
       expect(find.text('Sign-in required'), findsOneWidget);
       await t.pump(const Duration(minutes: 2));
@@ -445,12 +442,7 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(
-        t
-            .widget<IconButton>(find.byKey(const ValueKey('campaigns-refresh')))
-            .onPressed,
-        isNull,
-      );
+      await expectRefreshDisabled(t);
       await t.drag(find.byType(CustomScrollView), const Offset(0, 360));
       await t.pumpAndSettle();
       expect(wire.visits.map((u) => u.path), [_overview]);
@@ -467,7 +459,13 @@ void main() {
       expect(wire.visits.map((u) => u.path), [_overview, _path]);
       await t.binding.handlePopRoute();
       await t.pumpAndSettle();
-      expect(find.text('Work items · 1'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('tile-total')),
+          matching: find.text('1'),
+        ),
+        findsOneWidget,
+      );
       expect(wire.visits.map((u) => u.path), [_overview, _path, _overview]);
     },
   );

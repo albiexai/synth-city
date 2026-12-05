@@ -1,0 +1,123 @@
+import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:synth_mobile/blue_hour.dart';
+import 'package:synth_mobile/brand.dart';
+
+Future<ByteData> _rgba(Uint8List png) async {
+  final codec = await ui.instantiateImageCodec(png);
+  try {
+    final image = (await codec.getNextFrame()).image;
+    try {
+      return (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+    } finally {
+      image.dispose();
+    }
+  } finally {
+    codec.dispose();
+  }
+}
+
+void main() {
+  late Directory fresh;
+  setUpAll(() async {
+    fresh = await Directory.systemTemp.createTemp('synth-brand-');
+    final generation = await Process.run('bash', [
+      'tool/generate_brand.sh',
+      fresh.path,
+    ]);
+    expect(generation.exitCode, 0, reason: '${generation.stderr}');
+  });
+  tearDownAll(() => fresh.delete(recursive: true));
+
+  for (final brightness in Brightness.values) {
+    testWidgets('$brightness About shows the current app, origin and artwork', (
+      tester,
+    ) async {
+      final origin = Uri.parse('https://disposable-controller.example:8443');
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 720);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: blueHourTheme(brightness),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(2)),
+            child: child!,
+          ),
+          home: AboutScreen(origin: origin),
+        ),
+      );
+      final pubspec = File('pubspec.yaml').readAsLinesSync();
+      final version = pubspec.singleWhere((s) => s.startsWith('version:'));
+      expect(
+        find.text('Version ${version.substring(8).trim()}'),
+        findsOneWidget,
+      );
+      expect(find.text('Read-only prototype'), findsOneWidget);
+      await tester.ensureVisible(find.text(origin.origin));
+      expect(find.text(origin.origin).hitTestable(), findsOneWidget);
+
+      final logo = tester.widget<Image>(find.byType(Image));
+      expect(logo.semanticLabel, 'Albiex Synth City');
+      final name =
+          'albiex-logo-compact${brightness == Brightness.dark ? '-dark' : ''}';
+      final source = File('../../frontend/public/$name.svg').readAsStringSync();
+      final wordmark = RegExp(
+        r'<g\b[^>]*-wordmark"[^>]*>',
+      ).firstMatch(source)![0]!;
+      final ink = RegExp(r'fill="#([a-fA-F0-9]{6})"').firstMatch(wordmark)![1]!;
+      final opaqueInk = int.parse('${ink}ff', radix: 16);
+
+      // Resolve the very ImageProvider About/Overview give Flutter, including
+      // density selection. Compare decoded pixels, not filenames, hashes or
+      // compressed PNG bytes (zlib implementations can encode them differently).
+      await tester.runAsync(() async {
+        final provider = logo.image as AssetImage;
+        for (var density = 1; density <= 4; density++) {
+          final key = await provider.obtainKey(
+            ImageConfiguration(devicePixelRatio: density.toDouble()),
+          );
+          final bytes = await key.bundle.load(key.name);
+          final actual = await _rgba(Uint8List.sublistView(bytes));
+          final dir = density == 1 ? '' : '$density.0x/';
+          final expected = await _rgba(
+            File('${fresh.path}/assets/brand/$dir$name.png').readAsBytesSync(),
+          );
+          expect(
+            listEquals(
+              Uint8List.sublistView(actual),
+              Uint8List.sublistView(expected),
+            ),
+            isTrue,
+            reason:
+                '$name at ${density}x differs from its SVG; run tool/generate_brand.sh',
+          );
+          if (density == 1) {
+            // Independently catch a blank render or a converter that substitutes
+            // the same foreground for the light and dark source wordmarks.
+            var hasWordmarkInk = false;
+            for (var offset = 0; offset < actual.lengthInBytes; offset += 4) {
+              if (actual.getUint32(offset) == opaqueInk) {
+                hasWordmarkInk = true;
+                break;
+              }
+            }
+            expect(
+              hasWordmarkInk,
+              isTrue,
+              reason: '$name is missing SVG ink #$ink',
+            );
+          }
+        }
+      });
+    });
+  }
+}
