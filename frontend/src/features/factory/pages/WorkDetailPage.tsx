@@ -29,12 +29,8 @@ export function WorkDetailPage() {
         <Link className={anchor} to="/work">
           Work
         </Link>
-        {title && (
-          <>
-            <span aria-hidden="true">›</span>
-            <span className="font-medium">{title}</span>
-          </>
-        )}
+        {/* The heading below shows the title; the trail names it for screen readers only. */}
+        {title && <span className="sr-only" aria-current="page">{title}</span>}
       </nav>
       <h2 className="text-2xl font-semibold">{title ?? "Work item"}</h2>
       <ReadStatus
