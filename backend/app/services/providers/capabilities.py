@@ -58,6 +58,11 @@ PROVIDER_CAPABILITY_MATRIX: dict[str, dict[str, dict[str, str]]] = {
         "hooks": capability("write_capable", "Hooks", "Agent Mail can install Muse Code SessionStart and UserPromptSubmit hooks."),
         "permissions": capability("unsupported", "Permissions", "Questions are detected and escalated; a hook cannot block them."),
     },
+    "omp-cli": {
+        "spawn": capability("write_capable", "Spawn Sessions", "Launch the pinned oh-my-pi stub in an isolated test instance."),
+        "resume": capability("write_capable", "Resume Sessions", "Resume the exact oh-my-pi UUIDv7 session in the isolated stub runtime."),
+        "sessions": capability("read_only", "Agent Bridge Sessions", "Observe the bound oh-my-pi pane title for the isolated stub."),
+    },
     "pi-cli": {
         "spawn": capability("write_capable", "Spawn Sessions", "Albiex Synth City can launch Pi with its opt-in mail extension."),
         "resume": capability("write_capable", "Resume Sessions", "Exact project-local Pi sessions can be resumed."),

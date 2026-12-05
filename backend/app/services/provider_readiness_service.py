@@ -98,6 +98,22 @@ def agent_mail_ready_reason(provider: str, install_status: Any) -> str | None:
 def configuration_readiness(provider_id: str, display_name: str, installed: bool | None, install_status: Any) -> Configuration:
     if installed is not None and type(installed) is not bool:
         installed = None
+    if provider_id == "omp-cli":
+        from app.services.providers.base import ProviderLaunchError
+        from app.services.providers.omp_cli import isolated_omp_root
+
+        try:
+            isolated_omp_root()
+        except ProviderLaunchError as exc:
+            return Configuration(state="blocked", checks=[Check(
+                state="blocked", code=exc.block_code, reason=str(exc), source="providers/omp_cli.py",
+            )])
+        check = Check(
+            state="unknown" if installed is None else "ready" if installed else "blocked",
+            code="omp_isolated_stub" if installed else "provider_unavailable" if installed is False else "binary_unknown",
+            reason="Only the isolated stub can launch after the runtime version check.", source="providers/omp_cli.py",
+        )
+        return Configuration(state=check.state, checks=[check])
     binary = Check(state="unknown" if installed is None else "ready" if installed else "blocked", code="binary_unknown" if installed is None else "binary_installed" if installed else "provider_unavailable", reason="Binary availability was not observed." if installed is None else "Provider binary is installed." if installed else f"{display_name} is not available on this machine", source="providers/base.py:get_status")
     fields = {
         "claude-code": {"claude_code_mcp_installed": bool, "claude_code_hooks_missing": list},

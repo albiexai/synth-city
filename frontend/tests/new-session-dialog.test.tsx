@@ -27,7 +27,7 @@ vi.mock('../src/contexts/ProviderContext', () => ({
   useOptionalProviderContext: () => undefined,
   useProviderContext: () => ({
     selectedProviderId: 'claude-code',
-    providers: [{ id: 'claude-code', display_name: 'Claude Code', installed: true }, { id: 'codex-cli', display_name: 'Codex CLI', installed: true }, { id: 'muse-cli', display_name: 'Muse Code', installed: true }, { id: 'antigravity-cli', display_name: 'Antigravity CLI', installed: true }, { id: 'opencode-cli', display_name: 'OpenCode CLI', installed: true }],
+    providers: [{ id: 'claude-code', display_name: 'Claude Code', installed: true }, { id: 'codex-cli', display_name: 'Codex CLI', installed: true }, { id: 'muse-cli', display_name: 'Muse Code', installed: true }, { id: 'antigravity-cli', display_name: 'Antigravity CLI', installed: true }, { id: 'opencode-cli', display_name: 'OpenCode CLI', installed: true }, { id: 'omp-cli', display_name: 'oh-my-pi', installed: true }],
   }),
 }))
 const folders = vi.hoisted(() => ({ value: [] as Array<{ path: string; name: string; source: 'team' | 'tracked'; detail?: string }> }))
@@ -129,6 +129,29 @@ describe('NewSessionDialog', () => {
     const request = vi.mocked(spawnSession).mock.calls[0][0]
     expect(request).toMatchObject({ provider: 'antigravity-cli', mode: 'plain', prompt: 'check the inbox' })
     expect(JSON.stringify(request)).not.toMatch(/bedrock|aws_region|platform|use_last/)
+  })
+
+  it('resumes oh-my-pi only by an exact session reference', async () => { // invariant
+    setOperatorToken('stored-key')
+    open()
+    fireEvent.change(selects()[0], { target: { value: 'omp-cli' } })
+    fireEvent.change(selects()[1], { target: { value: 'resume' } })
+    fireEvent.change(selects()[2], { target: { value: TEAM } })
+
+    const start = screen.getByRole('button', { name: 'Start session' })
+    const session = screen.getByLabelText('oh-my-pi session ID or file')
+    fireEvent.change(session, { target: { value: 'last' } })
+    expect(start).toBeDisabled()
+    fireEvent.change(session, { target: { value: '0193cb99-620c-71cc-92db-282365a6c38d' } })
+    expect(start).toBeEnabled()
+    const exactPath = '/private/test/sessions/2026-12-05_0193cb99-620c-71cc-92db-282365a6c38d.jsonl'
+    fireEvent.change(session, { target: { value: exactPath } })
+    fireEvent.click(start)
+
+    await waitFor(() => expect(spawnSession).toHaveBeenCalledTimes(1))
+    const request = vi.mocked(spawnSession).mock.calls[0][0]
+    expect(request).toMatchObject({ provider: 'omp-cli', mode: 'resume', session_id: exactPath })
+    expect(request).not.toHaveProperty('use_last')
   })
 
   it('resumes an Antigravity CLI member only by its exact conversation id', async () => { // invariant

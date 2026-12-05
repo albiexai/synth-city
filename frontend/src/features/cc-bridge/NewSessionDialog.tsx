@@ -68,6 +68,8 @@ const OPENCODE_MODE_OPTIONS: { value: Mode; label: string }[] = [
 ]
 
 const OTHER_FOLDER = '__other_folder__'
+const OMP_SESSION_ID = /[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/
+const OMP_SESSION_REFERENCE = new RegExp(`^(?:${OMP_SESSION_ID.source}|/.+_${OMP_SESSION_ID.source}\\.jsonl)$`)
 const OPENCODE_SESSION_ID = /^ses[0-9A-Za-z_-]{1,96}$/
 // Antigravity CLI conversation ids are UUIDs (#952); a resume names the exact conversation.
 const ANTIGRAVITY_CONVERSATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -150,9 +152,10 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
   const isPi = provider === 'pi-cli'
   const isMuse = provider === 'muse-cli'
   const isAntigravity = provider === 'antigravity-cli'
+  const isOmp = provider === 'omp-cli'
   const supportsPlatform = launchDescriptor?.bedrock_supported ?? false
   const isBedrock = supportsPlatform && launchOptions.platform === 'bedrock'
-  const modeOptions = isOpenCode || isPi || isMuse || isAntigravity
+  const modeOptions = isOpenCode || isPi || isMuse || isAntigravity || isOmp
     ? OPENCODE_MODE_OPTIONS
     : isCopilot
       ? COPILOT_MODE_OPTIONS
@@ -196,6 +199,11 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
     }
     if (provider === 'muse-cli') {
       setLaunchOptions({}) // Muse runs only on Meta; a remembered platform does not apply.
+      setMode('plain')
+      return
+    }
+    if (provider === 'omp-cli') {
+      setLaunchOptions({})
       setMode('plain')
       return
     }
@@ -293,6 +301,9 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
     if (isAntigravity && mode === 'resume') {
       return directory.trim().length > 0 && ANTIGRAVITY_CONVERSATION_ID.test(codexSessionId.trim())
     }
+    if (isOmp && mode === 'resume') {
+      return directory.trim().length > 0 && OMP_SESSION_REFERENCE.test(codexSessionId.trim())
+    }
     if (isClaude && mode === 'resume') return directory.trim().length > 0 && selectedSession !== null
     return directory.trim().length > 0
   })()
@@ -341,9 +352,9 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
         }),
         ...(provider === 'claude-code' && skipPermissions && { skip_permissions: true }),
         ...(isCodex && prompt.trim() && { prompt: prompt.trim() }),
-        ...((isCopilot || isOpenCode || isPi || isAntigravity) && prompt.trim() && { prompt: prompt.trim() }),
+        ...((isCopilot || isOpenCode || isPi || isAntigravity || isOmp) && prompt.trim() && { prompt: prompt.trim() }),
         ...(isCodex && !isBedrock && optionModel && { model: optionModel }),
-        ...((isCopilot || isOpenCode || isPi || isAntigravity) && optionModel && { model: optionModel }),
+        ...((isCopilot || isOpenCode || isPi || isAntigravity || isOmp) && optionModel && { model: optionModel }),
         ...(isCodex && optionProfile && { profile: optionProfile }),
         ...(isCodex && optionProfileV2 && { profile_v2: optionProfileV2 }),
         ...(isCodex && optionSandbox && { sandbox: optionSandbox }),
@@ -366,11 +377,11 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
           ...(!useLast && codexSessionId.trim() && { session_id: codexSessionId.trim() }),
         }),
         ...(isOpenCode && mode === 'resume' && { session_id: codexSessionId.trim() }),
-        ...(isAntigravity && mode === 'resume' && { session_id: codexSessionId.trim() }),
+        ...((isAntigravity || isOmp) && mode === 'resume' && { session_id: codexSessionId.trim() }),
         ...(isOpenCode && boolOption(launchOptions, 'skip_permissions') && { skip_permissions: true }),
         ...((isCopilot || isOpenCode) && optionAgent && { agent: optionAgent }),
         ...(isCopilot && optionContextTier && { context_tier: optionContextTier }),
-        ...((isCodex || isCopilot || isPi || isAntigravity) && optionReasoningEffort && { reasoning_effort: optionReasoningEffort }),
+        ...((isCodex || isCopilot || isPi || isAntigravity || isOmp) && optionReasoningEffort && { reasoning_effort: optionReasoningEffort }),
         ...(isPi && { platform: 'openrouter' as const }),
         ...(isCopilot && boolOption(launchOptions, 'plan') && { plan: true }),
         ...(isCopilot && boolOption(launchOptions, 'remote') && { remote: true }),
@@ -575,6 +586,15 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
             </div>
           )}
 
+          {isOmp && mode === 'resume' && (
+            <div className="space-y-1.5">
+              <Label htmlFor="omp-session-reference">oh-my-pi session ID or file</Label>
+              <Input id="omp-session-reference" value={codexSessionId}
+                onChange={(event) => setCodexSessionId(event.target.value)} />
+              <p className="text-xs text-muted-foreground">Enter the full session ID or absolute session file path for this workspace.</p>
+            </div>
+          )}
+
           {(isCodex || isCopilot || isPi) && (mode === 'resume' || mode === 'fork') && (
             <div className="space-y-2">
               <div className="flex items-center space-x-2">
@@ -617,7 +637,7 @@ export function NewSessionDialog({ open, onOpenChange, onSpawned, initialProvide
             </p>
           )}
 
-          {(isCodex || isCopilot || isOpenCode || isPi || isAntigravity) && (
+          {(isCodex || isCopilot || isOpenCode || isPi || isAntigravity || isOmp) && (
             <div className="space-y-1.5">
               <Label htmlFor="session-prompt">Initial Prompt</Label>
               <Input

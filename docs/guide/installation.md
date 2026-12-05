@@ -30,6 +30,12 @@ Agent Mail has no Pi install action. Its **Pi Agent Mail** card on the Install t
 
 Pi supports OpenRouter (default model `moonshotai/kimi-k3`), plain launches and exact project-local resume. No global Pi configuration is installed, and Synth City does not sandbox Pi tools. Read [Pi rollout and team migration](https://github.com/albiexai/synth-city/blob/master/docs/deploy/pi-provider-rollout.md) before deploying Pi or replacing existing team sessions.
 
+### oh-my-pi isolated test setup
+
+oh-my-pi uses CLI 19.4.4 and Bun 1.4.5 on Linux. For isolated tests, put both executables on the controller's PATH and use the runtime kit's private test root and tmux socket. Start the repository's stub model server on loopback port 18781 in the same network namespace as the controller and tmux. Keep the fixture workspace under the private test root and use the `kitstub/stub` model.
+
+The controller supplies a private config, home and session directory. Real-provider launches remain blocked pending the lifetime OAuth-only credential boundary and the Director's subscription-terms decision. See the [oh-my-pi design](../superpowers/specs/2026-12-05-omp-harness-design.md).
+
 **Linux for team pane binding.** Synth City reads `/proc/net/tcp` and `/proc/<pid>/stat` to find the tmux pane a registering agent runs in. On macOS and Windows every other feature works, but agents register unbound, and Agent Mail capability-token enforcement ([rollout notes](https://github.com/albiexai/synth-city/blob/master/docs/deploy/pr0-capability-tokens-rollout.md)) cannot be turned on.
 
 ### Steps

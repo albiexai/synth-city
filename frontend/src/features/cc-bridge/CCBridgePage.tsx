@@ -39,6 +39,7 @@ const PROVIDER_FILTERS: { value: ProviderFilter; label: string }[] = [
   { value: 'opencode-cli', label: 'OpenCode' },
   { value: 'pi-cli', label: 'Pi' },
   { value: 'muse-cli', label: 'Muse Code' },
+  { value: 'omp-cli', label: 'oh-my-pi' },
   { value: 'antigravity-cli', label: 'Antigravity CLI' },
 ]
 
@@ -173,6 +174,7 @@ export function CCBridgePage() {
     'opencode-cli': sessions.filter((session) => session.provider === 'opencode-cli').length,
     'pi-cli': sessions.filter((session) => session.provider === 'pi-cli').length,
     'muse-cli': sessions.filter((session) => session.provider === 'muse-cli').length,
+    'omp-cli': sessions.filter((session) => session.provider === 'omp-cli').length,
     'antigravity-cli': sessions.filter((session) => session.provider === 'antigravity-cli').length,
   }
 

@@ -36,7 +36,7 @@ def test_contract_matrix(provider):
         if operation.state == "conditional":
             assert operation.conditions
     # Antigravity CLI has no Agent Mail install yet (#736), so its configuration fails closed.
-    assert report.readiness.configuration.state == ("blocked" if provider.id == "antigravity-cli" else "ready")
+    assert report.readiness.configuration.state == ("blocked" if provider.id in {"antigravity-cli", "omp-cli"} else "ready")
     assert report.readiness.credentials.state == report.readiness.session.state == "unknown"
     assert report.readiness.credentials.observed_at is None
     if provider.id == "pi-cli":

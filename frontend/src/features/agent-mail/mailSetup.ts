@@ -34,6 +34,7 @@ export const HARNESS_NAMES: Record<AgentProviderId, string> = {
   'pi-cli': 'Pi',
   'muse-cli': 'Muse Code',
   'antigravity-cli': 'Antigravity CLI',
+  'omp-cli': 'oh-my-pi',
 }
 
 export function hasMailAction(providerId: AgentProviderId): providerId is MailActionHarness {
@@ -85,6 +86,8 @@ export function mailSetupState(providerId: AgentProviderId, status: AgentMailIns
       const some = status.opencode_mcp_installed || status.opencode_plugin_events.length > 0
       return whole ? 'connected' : some ? 'partial' : 'not_set_up'
     }
+    case 'omp-cli':
+      return 'not_set_up'
     default:
       return status.pi_mail_ready ? 'automatic_ready' : 'automatic_unavailable'
   }
@@ -212,6 +215,8 @@ export function mailTechnicalLines(providerId: AgentProviderId, status: AgentMai
         ...common,
       ]
     }
+    case 'omp-cli':
+      return [{ label: 'Integration', value: 'Unavailable for isolated oh-my-pi' }]
     default:
       return [
         { label: 'Pi CLI', value: status.pi_cli_available ? 'available' : 'missing' },

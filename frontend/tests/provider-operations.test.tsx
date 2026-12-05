@@ -81,23 +81,23 @@ describe('accepted provider operations', () => {
   }
  })
  // invariant
- it('shows seven compact harness cards without technical details', async () => {
+ it('shows compact harness cards without technical details', async () => {
   localStorage.setItem('albiex-synth-city:selected-provider','pi-cli')
   const {requests}=fixtureFetch(answer)
   renderRoute(<ProviderProvider><HarnessesPage/></ProviderProvider>,'/harnesses','/harnesses'); await settle()
-  expect(screen.getAllByRole('article')).toHaveLength(7)
-  // Antigravity CLI readiness stays blocked by design (#736, #952).
+  expect(screen.getAllByRole('article')).toHaveLength(8)
+  // Antigravity CLI and real-provider oh-my-pi launch are blocked.
   expect(screen.getAllByText('Ready')).toHaveLength(6)
-  expect(screen.getAllByText('No settings pages in Synth City')).toHaveLength(5)
+  expect(screen.getAllByText('No settings pages in Synth City')).toHaveLength(6)
   expect(screen.queryByText(/Credentials|Operations and conditions|No team slot selected/)).toBeNull()
   expect(screen.queryByRole('button',{name:'Refresh observations'})).toBeNull()
-  expect(requests.filter(r=>r.path.endsWith('/operations'))).toHaveLength(7)
+  expect(requests.filter(r=>r.path.endsWith('/operations'))).toHaveLength(8)
   expect(requests.every(r=>r.method==='GET')).toBe(true)
   expect(localStorage.getItem('albiex-synth-city:selected-provider')).toBe('pi-cli')
  })
  // invariant
  it("shows sourced operations, credentials and generic session unknowns on ready harness pages", async () => {
-  for (const id of ids.filter(id => id !== 'antigravity-cli')) {
+  for (const id of ids.filter(id => catalogs[id].readiness.configuration.state === 'ready')) {
    resetProviderScenario()
    try {
     window.history.replaceState({},'',`/harnesses/${id}`)

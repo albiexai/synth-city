@@ -238,6 +238,7 @@
     "opencode-cli": {},
     "pi-cli": {},
     "muse-cli": {},
-    "antigravity-cli": {}
+    "antigravity-cli": {},
+    "omp-cli": {}
   }
 }

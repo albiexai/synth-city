@@ -510,15 +510,16 @@ _PI_NODE_BUNDLE = "/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
 def classify_agent_argv(argv: list[str] | None) -> str | None:
     """A20: the provider proven by one native argument vector, or None.
 
-    Argument boundaries are kept. Only argv[0] is classified, plus argv[1]
-    for the pi node bundle form. Other arguments are never searched, so an
-    unrelated argument named like a provider proves nothing. A wrapper form
-    that the provider modules prove only through child processes stays
-    unsupported.
+    Argument boundaries are kept. Most providers are identified at argv[0],
+    with a fixed argv[1] for the Pi node bundle. oh-my-pi uses its member
+    launch grammar. Child discovery and slot ownership are separate checks.
     """
     if not argv or not isinstance(argv[0], str) or not argv[0]:
         return None
     name = argv[0].rsplit("/", 1)[-1]
+    if name in {"omp", "bun"}:
+        from app.services.providers.omp_cli import omp_member_argv
+        return "omp-cli" if omp_member_argv(argv) is not None else None
     if name == "pi":
         return "pi-cli"
     provider = _AGENT_EXECUTABLES.get(name.lower())

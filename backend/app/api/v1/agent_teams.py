@@ -3863,7 +3863,17 @@ async def read_activation_readiness(
             # supported argument positions are exact. Provider text anywhere
             # else, shell wrappers, arbitrary scripts and oversized commands
             # never confirm identity.
-            argv = pane_agent_argv(session.bound_pane_pid, session.bound_pane_proc_start)
+            omp_member = None
+            if slot.provider == "omp-cli":
+                from app.services.omp_activity_service import bound_omp_process
+                omp_member = bound_omp_process(
+                    session.bound_pane_pid, session.bound_pane_proc_start, slot.id,
+                    (slot.launch_options or {}).get("session_id"), session.cwd,
+                ) if session.cwd else None
+                if omp_member is None or omp_member.pid != session.pid:
+                    return False, "native_identity", member.id, None, None
+            argv = (pane_agent_argv(omp_member.pid, omp_member.start) if omp_member
+                    else pane_agent_argv(session.bound_pane_pid, session.bound_pane_proc_start))
             if argv is None:
                 return False, "native_identity", member.id, None, None
             argv0 = argv[0].rsplit("/", 1)[-1]
@@ -3900,7 +3910,7 @@ async def read_activation_readiness(
                 from app.services.providers.antigravity_cli import is_agy_executable
                 if not is_agy_executable(argv[0]):
                     return False, "native_identity", member.id, None, None
-            elif not (argv0 == marker or argv0 == slot.provider):
+            elif omp_member is None and not (argv0 == marker or argv0 == slot.provider):
                 return False, "native_identity", member.id, None, None
             if slot.provider == "opencode-cli":
                 # The exact v2 member for the slot's saved session, on OpenCode 2:
@@ -3955,8 +3965,10 @@ async def read_activation_readiness(
                         or started_at > registered_at):
                     return False, "mcp_process_gap", member.id, None, None
                 current_pid = session.pid
-                anchored = False
-                for _hop in range(4):
+                anchored = omp_member is not None and omp_member.start == first_start
+                if omp_member is not None and not anchored:
+                    return False, "mcp_process_gap", member.id, None, None
+                for _hop in range(0 if anchored else 4):
                     stat = read_proc_stat(current_pid)
                     if stat is None or not isinstance(stat[1], str) or not stat[1]:
                         return False, "mcp_process_gap", member.id, None, None

@@ -4,7 +4,7 @@ Agent Bridge discovers and manages local agent CLIs running inside tmux. It supp
 
 ## Overview
 
-The bridge performs a provider-aware tmux discovery pass and classifies each matching pane as `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, or `pi-cli`. The UI can show all sessions together or filter to one provider.
+The bridge performs a provider-aware tmux discovery pass and classifies each matching pane as `claude-code`, `codex-cli`, `copilot-cli`, `opencode-cli`, `pi-cli`, `muse-cli`, `antigravity-cli`, or `omp-cli`. The UI can show all sessions together or filter to one provider.
 
 Session cards include:
 
@@ -26,6 +26,7 @@ Provider filters are explicit:
 - **Copilot** — GitHub Copilot CLI panes only
 - **OpenCode** — OpenCode CLI panes only
 - **Pi** — Pi panes only
+- **oh-my-pi** — oh-my-pi panes only
 
 When Agent Team sessions are running, Agent Bridge also shows a team filter row. Team filters compose with provider filters, so selecting a team and a provider shows only matching session cards. Selecting a specific team also detaches any open terminal panes that do not belong to that team; it does not auto-attach that team's sessions or kill any tmux sessions. New sessions launched from Agent Bridge remain standalone and are not attached while a specific team filter is active.
 
@@ -53,6 +54,9 @@ When a bridge terminal is focused, press `Ctrl+Space` to arm the Agent Bridge le
 The displayed order is the grid attachment order, the team-lane slot order, or the single fullscreen pane. If the next key is not a shortcut, Agent Bridge forwards the `Ctrl+Space` terminal input and the following key in interactive mode; read-only panes intentionally drop input. Some OS or input-method configurations reserve `Ctrl+Space` before it reaches the browser.
 
 ## New Sessions
+
+oh-my-pi supports **New session** and **Resume a previous session** in the [isolated test instance](../guide/installation.md#oh-my-pi-isolated-test-setup). Use the exact UUIDv7 or its absolute session-file path for the same workspace. Standalone sessions have their own per-workspace directory. A team session resumes from its own slot. A missing or mismatched file is refused. The stub uses a literal initial prompt and rejects a leading `@`.
+
 
 The new session dialog starts with a provider choice.
 

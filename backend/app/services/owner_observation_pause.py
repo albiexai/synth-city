@@ -146,6 +146,11 @@ def _process_identity(slot, session, workspace):
         state, _uid = _native_process(session.pid, auxiliary_start, pid, start, session.cwd)
         if state in activity._STOPPED_STATES:
             raise ValueError("owner_native_identity_changed")
+    elif slot.provider == "omp-cli":
+        from app.services.omp_activity_service import bound_omp_process
+        member = bound_omp_process(pid, start, slot.id, options.get("session_id"), session.cwd)
+        if member is None or (member.pid, member.start) != (session.pid, auxiliary_start):
+            raise ValueError("owner_native_identity_changed")
     elif slot.provider == "opencode-cli":
         from app.services.opencode_process_identity import is_current_member
         # The exact `opencode <dir> --standalone --session <saved id>` member on OpenCode 2,

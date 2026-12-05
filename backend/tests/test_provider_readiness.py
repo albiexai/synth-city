@@ -38,6 +38,10 @@ def test_binary_and_shared_mail_agreement():
             status = configured()
             readiness = configuration_readiness(provider.id, provider.display_name, installed, status)
             reason = agent_mail_ready_reason(provider.id, status)
+            if provider.id == "omp-cli":
+                assert readiness.state == "blocked"
+                assert readiness.checks[0].code == "omp_real_provider_unavailable"
+                continue
             assert (readiness.state == "ready") == (installed is True and reason is None)
             # Antigravity CLI keeps unproven gates after its Agent Mail install (#736), so a complete snapshot still blocks it.
             assert readiness.state == ("blocked" if installed is False or reason else "ready" if installed else "unknown")
@@ -75,7 +79,7 @@ def test_pi_private_wrapper_and_unknown_default_preserved():
 def test_failed_snapshot_is_unknown_not_credentials_or_ready():
     for provider in get_providers():
         report = ops.catalog(provider, ops.Snapshot({provider.id: True}, None, NOW, NOW, 0, True))
-        assert report.readiness.configuration.state == "unknown"
+        assert report.readiness.configuration.state == ("blocked" if provider.id == "omp-cli" else "unknown")
         assert report.readiness.credentials.state == "unknown"
         assert report.readiness.probe_state == "failed"
         assert report.readiness.session.state == "unknown"

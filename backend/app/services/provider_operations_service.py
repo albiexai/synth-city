@@ -228,7 +228,17 @@ def operations(provider_id):
         result[key].evidence.append("backend/app/services/agent_mail_service.py")
     result["workspace_association"].evidence.append("backend/app/services/github_workspace_service.py")
     result["interactive_terminal"].evidence.append("backend/app/services/agent_bridge/discovery.py")
-    if provider_id == "pi-cli":
+    if provider_id == "omp-cli":
+        for key in result:
+            if key not in {"launch", "observe_session", "resume_exact"}:
+                result[key] = wire.Operation(state="unknown", reason="This oh-my-pi operation has no verified contract.",
+                                             evidence=sources)
+        result["launch"].reason = "Only the isolated oh-my-pi stub has a launch contract."
+        result["launch"].conditions = ["Private loopback-only test instance", "Pinned oh-my-pi and Bun versions"]
+        result["observe_session"].conditions = ["Current bound pane and exact session header", "Recognized pane title"]
+        result["resume_exact"].conditions = ["One full UUIDv7 or exact file in the pinned session directory",
+                                             "Session header matches the working directory and ID"]
+    elif provider_id == "pi-cli":
         result["launch"].conditions += ["Explicit extension opt-in", "Supported Pi/Node/Python integration runtime", "platform=openrouter"]
         result["resume_exact"].conditions += ["Exact full ID or project-local session file and matching header", "No foreign or guessed session"]
         result["execution_controls"] = wire.Operation(state="unsupported", reason="Albiex Synth City does not provide a Pi sandbox or native permission-enforcement controls.", evidence=sources, conditions=["Pi integration must not imply added isolation"])

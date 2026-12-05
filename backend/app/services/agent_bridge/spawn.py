@@ -1,6 +1,7 @@
 """Spawn and kill agent provider sessions in tmux."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import shlex
@@ -13,6 +14,9 @@ from app.services.providers import get_provider
 from app.services.providers.base import ProviderLaunchError, SpawnCommandOptions
 from app.services.providers.claude_code import ClaudeCodeProvider
 from app.services.providers.launch_contract import option_keys_for, reasoning_efforts_for, supports_bedrock
+from app.services.providers.omp_cli import (
+    OMP_PROVIDER, OMP_STUB_MODEL, omp_member_argv, prepare_omp_launch, verified_omp_tmux_command,
+)
 from app.services.providers.pi_cli import pi_launch_model
 from app.services.providers.platform_env import build_platform_env
 from app.services.team_workspace_trust import prepare_workspace_trust
@@ -73,6 +77,8 @@ def _launch_metadata(provider_id: str, options: SpawnCommandOptions) -> dict[str
     elif provider_id == "pi-cli":
         metadata["platform"] = "openrouter"
         model = pi_launch_model(model)
+    elif provider_id == OMP_PROVIDER:
+        model = OMP_STUB_MODEL
     elif provider_id == "muse-cli":
         metadata["platform"] = "meta"
     elif provider_id == "antigravity-cli":
@@ -151,6 +157,16 @@ def spawn_session(
             raise ProviderLaunchError(f"agent_mail_not_configured: {reason}", "agent_mail_not_configured")
         command[1:1] = ["--extension", str(integration_path() / "extension.ts")]
         extra_env = {**(extra_env or {}), **pi_mail_environment()}
+    omp_session = None
+    if provider.id == OMP_PROVIDER:
+        member = omp_member_argv(command)
+        command = prepare_omp_launch(options, command)
+        if member is not None:
+            omp_session = Path(member.selector).stem.rsplit("_", 1)[-1] if member.resumed else member.selector
+            # tmux atomically refuses a second pane for a running slot or standalone session.
+            # Keep raw session IDs out of the tmux name.
+            name = (f"omp-slot-{options.omp_slot_id}" if options.omp_slot_id is not None
+                    else "omp-" + hashlib.sha256(omp_session.encode()).hexdigest()[:20])
     shell_command = " ".join(shlex.quote(part) for part in command)
 
     platform_env = build_platform_env(
@@ -171,10 +187,11 @@ def spawn_session(
             raise AgentConfigError
         trust_changed = prepare_workspace_trust(provider.id, directory)
 
+    tmux_command = verified_omp_tmux_command() if provider.id == OMP_PROVIDER else ["tmux"]
     try:
         result = subprocess.run(
             [
-                "tmux",
+                *tmux_command,
                 "new-session",
                 "-d",
                 "-s",
@@ -223,6 +240,7 @@ def spawn_session(
         "workspace_trust_changed": trust_changed,
         **({"tools_on_launch_path": tools_status} if team_spawn else {}),
         **({"session_id": options.session_id} if provider.id == "opencode-cli" else {}),
+        **({"session_id": omp_session} if omp_session else {}),
     }
 
 
