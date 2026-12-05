@@ -1,7 +1,41 @@
 # Installation, 4.5 slice: "install it properly" — design
 
-Date: 2026-11-24. Status: **draft for the Director's review**. Not approved for building.
+Date: 2026-11-24. Status: **4.5 cut approved for building (W1 Health only), 2026-12-05**. W2–W4, the docs workstream and the acceptance run in §9.1 move to **5.0**.
 Programme: the installation programme (#979). Earlier documents: `2026-11-16-installation-health-design.md` (project 1 design and the decisions A–Q of 24 Nov) and the three guides in `2026-11-16-installation-guides/`. **Where this document and the earlier ones differ, this document wins.**
+
+## 0. The 4.5 cut (Director, 2026-12-05). This section wins over the rest of this document.
+
+The v4.5 campaign (`2026-12-05-v45-campaign-design.md`) is the multi-user foundation **plus installation health**. Only **W1 Health** is built in 4.5. W2 (Dedicated installer), W3 (upgrades), W4 (Quick start), the docs workstream and the Pablo acceptance run (§9.1) move to **5.0**, unchanged, as the base for that release.
+
+**In 4.5:**
+- **The layout file and model** (§3.1, H1): `InstallationLayout`, the TOML layout file, Quick start defaults, WSL detection, and the configured settings path. It stays a new model, **not** an extension of `InstallationProfile` (the builder-check reversal in §3.1 stands). This corrects the v4.5 campaign design §10, which said otherwise.
+- **The check engine, `synth-city doctor` and `/health` degraded** (§3.2, H2, H5, H6). Checks run periodically (default 10 minutes) and on demand, with a freshness cache; a stale result is `unknown`. A failed required check opens a #941 `OperationsFinding`.
+- **The check catalogue** (project 1 design, H3, H4), plus the new checks in §3.2 (loopback only, WSL systemd, Codex login expiry, user service) and the §9.1 resource checks (available memory against the dispatch threshold; free disk).
+- **The Installation page** with **Settings in force** (A, H7, H8).
+- **Autonomy readiness** with blockers and acknowledged warnings, shared with the doctor (B, H9).
+- **Multi-user checks** (new, from the v4.5 campaign design §5, §10): sign-in configured or not, and why it is off (OAuth ID and secret present? operator key present?); the emergency (operator) key is present; the first admin exists; every team has at least one Director; the allowlist is not empty when sign-in is on. **Credentials in the environment:** the operator key, any GitHub token and the OAuth secret are **required** absent from the tmux global environment, and **recommended** absent from the controller process environment. These checks are ready once step 1's users and Directors model (S1-b) is on the branch; until then they report `unknown` ("users not available").
+
+**Fixes in 4.5 (Director, 2026-12-05):**
+- One-click only for actions the controller **already** performs through existing routes: re-register a member, re-run activation readiness, refresh the cached checks. Each has a preview, a confirmation and an audit record.
+- **Everything that writes into the agent user's files or changes the security boundary is a printed command** with the configured names filled in. That includes Agent Mail install or repair for the agent user, `safe.directory`, `sudoers`, capabilities, units and harness logins. The page re-checks afterwards.
+- **The `agent-config` helper and its sudoers rule (decision H, I4) move to 5.0** with the installer. The page shows the helper's absence as information, not as a failed check.
+
+**Agent access** (author's call 4 in the project 1 design): out of 4.5. Supervisors reading health through Mail waits for step 5 of the multi-user design (v4.6).
+
+**Items for 4.5** (replacing H1–H9 in §8; one PR each, under 1,500 changed lines):
+
+| Key | Item | Covers | Depends on |
+|---|---|---|---|
+| **IH-1** | Layout model and file, configured settings path, check engine, freshness cache, `synth-city doctor` (`--json`, exit codes) | H1, H2, H5 | — |
+| **IH-2** | The check catalogue: layout, permissions, services, secrets, git and GitHub (including CI on the base branch), harnesses (including Codex expiry), teams, the §3.2 and §9.1 checks; the multi-user checks report `unknown` until S1-b | H3, H4 | IH-1 |
+| **IH-3** | `/health` degraded and the #941 findings; autonomy readiness (blockers and acknowledged warnings) shared with the doctor and `activation-readiness` | H6, H9 | IH-2 |
+| **IH-4** | Installation page: checks by area with evidence and fixes (printed commands, one-click owned actions), and Settings in force | H7, H8 | IH-2 |
+| **IH-5** | The multi-user checks become real (users, Directors, sign-in state, allowlist) | new | IH-2, step 1 S1-b; sign-in state after step 2's sessions item |
+
+**Acceptance for 4.5:**
+1. On the live factory after the release upgrade, the doctor and the page report no failed required check, or only known findings each with its fix.
+2. A deliberately broken setting (for example the operator key added to the tmux global environment on the isolated instance) fails the right check with the right printed command, then passes after the fix.
+3. The readiness view and `synth-city doctor` agree on every blocker.
 
 ## 1. Intent
 

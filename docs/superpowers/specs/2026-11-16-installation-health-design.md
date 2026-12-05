@@ -1,6 +1,8 @@
 # Installation health — design
 
-Date: 2026-11-16. Status: draft, accepted by the Director for now (2026-11-16), to be refined later. Not approved for building. Project 1 of 4 in the installation programme.
+Date: 2026-11-16. Status: draft, accepted by the Director for now (2026-11-16), to be refined later. Not approved for building.
+
+**2026-12-05:** the 4.5 build of this project is defined by §0 of `2026-11-24-installation-v45-design.md` (the 4.5 cut), which wins where they differ: printed-command fixes for agent-user writes, the `agent-config` helper in 5.0, and the new multi-user checks. Project 1 of 4 in the installation programme.
 
 ## The programme (context)
 
