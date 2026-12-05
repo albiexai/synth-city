@@ -306,8 +306,21 @@ void main() {
       for (final literal in [_actor, _report]) {
         expect(t.widget<Text>(find.text(literal)).data, literal);
       }
-      expect(find.text(_expectedLocal(_checked)), findsOneWidget);
-      expect(find.text(_expectedLocal(_next)), findsOneWidget);
+      for (final instant in [_checked, _next]) {
+        final absolute = _expectedLocal(instant);
+        final local = absolute.split(' UTC').first;
+        expect(find.text('$local (local)'), findsOneWidget);
+        await t.ensureVisible(find.text('$local (local)'));
+        await t.pumpAndSettle();
+        expect(find.byTooltip(absolute), findsOneWidget);
+        expect(
+          find.semantics.byLabel(RegExp(RegExp.escape(absolute))),
+          findsOne,
+        );
+      }
+      // The dates can be below the fold. A pull-to-refresh starts at the top.
+      Scrollable.of(t.element(find.text(_actor))).position.jumpTo(0);
+      await t.pumpAndSettle();
       // These deadlines are long past; a healthy controller report stays healthy.
       expect(find.text('Check-in: Healthy'), findsOneWidget);
       expect(find.text('Supervisor check-in overdue'), findsNothing);

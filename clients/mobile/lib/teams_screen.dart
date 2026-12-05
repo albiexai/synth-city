@@ -318,7 +318,7 @@ class _TeamReadPageState<T extends Object> extends State<_TeamReadPage<T>> {
 
 String _localTime(DateTime time) {
   final local = time.toLocal();
-  final stamp = local.toIso8601String().split('.').first.replaceFirst('T', ' ');
+  final stamp = localStamp(local);
   final minutes = local.timeZoneOffset.inMinutes;
   String pad(int n) => n.toString().padLeft(2, '0');
   return '$stamp UTC${minutes < 0 ? '-' : '+'}'
@@ -423,8 +423,8 @@ class _SupervisorDetails extends StatelessWidget {
               _reportedText(o.actorName, 'Name not reported'),
               detail: 'Actor #${o.actorId}',
             ),
-            _Field('Last check-in', _reportedTime(o.checkedAt)),
-            _Field('Next check due', _reportedTime(o.nextCheckAt)),
+            _Field.time('Last check-in', o.checkedAt),
+            _Field.time('Next check due', o.nextCheckAt),
           ],
           if (o.status != 'none')
             _Field('Last report', _reportedText(o.note, 'No report provided')),
@@ -433,28 +433,43 @@ class _SupervisorDetails extends StatelessWidget {
     );
   }
 
-  static String _reportedTime(DateTime? t) =>
-      t == null ? 'Not reported' : _localTime(t);
-
   static String _reportedText(String? value, String missing) =>
       value == null || value.trim().isEmpty ? missing : value;
 }
 
 class _Field extends StatelessWidget {
-  const _Field(this.label, this.value, {this.detail});
+  const _Field(this.label, this.value, {this.detail, this.absoluteTime});
+
+  factory _Field.time(String label, DateTime? time) => time == null
+      ? _Field(label, 'Not reported')
+      : _Field(
+          label,
+          '${localStamp(time)} (local)',
+          absoluteTime: _localTime(time),
+        );
   final String label, value;
-  final String? detail;
+  final String? detail, absoluteTime;
 
   @override
-  Widget build(BuildContext context) => MergeSemantics(
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Divider(),
-        Text(label, style: Theme.of(context).textTheme.labelLarge),
-        Text(value, style: Theme.of(context).textTheme.bodyLarge),
-        if (detail case final text?) Text(text),
-      ],
-    ),
-  );
+  Widget build(BuildContext context) {
+    final field = MergeSemantics(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Divider(),
+          Text(label, style: Theme.of(context).textTheme.labelLarge),
+          Text(
+            value,
+            semanticsLabel: absoluteTime,
+            style: Theme.of(context).textTheme.bodyLarge,
+          ),
+          if (detail case final text?) Text(text),
+        ],
+      ),
+    );
+    final absolute = absoluteTime;
+    return absolute == null
+        ? field
+        : Tooltip(message: absolute, excludeFromSemantics: true, child: field);
+  }
 }
