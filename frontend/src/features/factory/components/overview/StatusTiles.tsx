@@ -17,10 +17,11 @@ const XL_COLUMNS: Record<number, string> = {
   5: "xl:grid-cols-5", 6: "xl:grid-cols-6", 7: "xl:grid-cols-7", 8: "xl:grid-cols-4", 9: "xl:grid-cols-3",
 };
 
+// The md span of three columns is reset at xl, where the grid gives every tile its own column (#2015).
 function lastTileSpan(count: number) {
-  if (count % 2 === 1 && count % 3 === 1) return "col-span-2 md:col-span-3";
+  if (count % 2 === 1 && count % 3 === 1) return "col-span-2 md:col-span-3 xl:col-span-1";
   if (count % 2 === 1) return "col-span-2 md:col-span-1";
-  return count % 3 === 1 ? "md:col-span-3" : "";
+  return count % 3 === 1 ? "md:col-span-3 xl:col-span-1" : "";
 }
 
 // Zero values are muted. Unknown, Split, Waiting and Deferred show only when they are above zero.
