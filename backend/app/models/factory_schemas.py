@@ -437,6 +437,9 @@ class CampaignDecision(FactoryModel):
 
 
 class TeamCampaignSummary(FactoryModel):
+    # Identity of the open campaign. Finished campaigns are represented by status and count below.
+    campaign_id: PositiveId | None = None
+    selector: str | None = None
     backlog_state: Literal["available", "backlog unavailable"]
     backlog_observed_at: Timestamp | None = None
     backlog_stale: bool = False

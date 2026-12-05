@@ -660,6 +660,19 @@
               "title": "Backlog State",
               "type": "string"
             },
+            "campaign_id": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Campaign Id"
+            },
             "campaign_status": {
               "anyOf": [
                 {
@@ -778,6 +791,18 @@
               "minimum": 0,
               "title": "Queued Count",
               "type": "integer"
+            },
+            "selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Selector"
             },
             "under_way": {
               "items": {
